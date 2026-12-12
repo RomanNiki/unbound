@@ -1,13 +1,17 @@
 //! Lock-free/low-overhead main-thread bridge between `EditorApp` (GUI) and `EditSession` (CoreCLR).
 //!
-//! All live Editor GUI panel reads and polling (`Hierarchy`, `AssetList`, `InspectorTransform`,
-//! `InspectorProps`, `InspectorCustomGui`, `CustomWindowsList`, `CustomWindowRender`,
-//! `RuntimeStats`) travel over the typed `NativeGuiRequest` / `NativeGuiResponse` channel backed
-//! by direct binary FFI (`Unbound.Host.EditorGuiNativeBridge`) with zero JSON serialization.
+//! ALL Editor GUI panel reads, live polls, custom IMGUI/UITK event dispatches, mutations,
+//! Undo/Redo actions, and interactive tools travel over strongly typed `NativeGuiRequest` /
+//! `NativeGuiCommand` / `NativeGuiResponse` channels backed by direct binary FFI
+//! (`Unbound.Host.EditorGuiNativeBridge`) with zero JSON serialization and zero `McpCommand`
+//! routing.
 
 use crate::{
     imgui_stream::{GuiEvent, GuiStreamSnapshot},
-    state::{AssetEntry, RuntimeStatsData, SceneTree, SerializedProp, TransformData},
+    state::{
+        AssetEntry, DynamicMenuItem, PrefabOverridesData, RuntimeStatsData, SceneTree,
+        SerializedProp, TransformData,
+    },
 };
 use serde_json::Value;
 use std::{
@@ -18,10 +22,10 @@ use std::{
     },
     time::Duration,
 };
-use unbound_mcp::{SharedState, ToolOutput};
+use unbound_mcp::SharedState;
 
 /// Parses the Unity `instanceID` suffix out of a session object/window handle
-/// (`"obj:{gen}:{id}"` or `"win:{gen}:{id}"`).
+/// (`"go:{gen}:{id}"`, `"comp:{gen}:{id}"`, `"obj:{gen}:{id}"`, or `"win:{gen}:{id}"`).
 pub fn parse_instance_id_from_handle(handle: &str) -> Option<i32> {
     handle.rsplit(':').next()?.parse::<i32>().ok()
 }
@@ -35,8 +39,56 @@ pub struct CustomWindowMeta {
     pub title: String,
 }
 
-/// Typed native-FFI panel read / custom-GUI event request dispatched directly by `EditSession`
-/// without JSON or `McpCommand` routing.
+/// Panel refresh hints attached to a queued typed GUI command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefreshFlags {
+    pub hierarchy: bool,
+    pub inspector: bool,
+    pub assets: bool,
+}
+
+impl RefreshFlags {
+    pub const NONE: Self = Self {
+        hierarchy: false,
+        inspector: false,
+        assets: false,
+    };
+
+    pub const INSPECTOR: Self = Self {
+        hierarchy: false,
+        inspector: true,
+        assets: false,
+    };
+
+    pub const ASSETS: Self = Self {
+        hierarchy: false,
+        inspector: false,
+        assets: true,
+    };
+
+    pub const HIERARCHY_AND_INSPECTOR: Self = Self {
+        hierarchy: true,
+        inspector: true,
+        assets: false,
+    };
+
+    pub const fn new(hierarchy: bool, inspector: bool, assets: bool) -> Self {
+        Self {
+            hierarchy,
+            inspector,
+            assets,
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.hierarchy |= other.hierarchy;
+        self.inspector |= other.inspector;
+        self.assets |= other.assets;
+    }
+}
+
+/// Typed native-FFI panel read or custom-GUI event request dispatched directly by `EditSession`
+/// over binary FFI without JSON or `McpCommand` routing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeGuiRequest {
     Hierarchy,
@@ -74,9 +126,361 @@ pub enum NativeGuiRequest {
         events: Vec<GuiEvent>,
     },
     RuntimeStats,
+    TagsLayers,
+    RenderSettings,
+    PhysicsSettings,
+    BuildSettings,
+    QualitySettings,
+    PlayerSettings,
+    ProjectSettings {
+        key: &'static str,
+        section: String,
+        asset_name: Option<String>,
+    },
+    PackagesList,
+    MenuList {
+        include_disabled: bool,
+    },
+    PrefabOverrides {
+        go_id: String,
+    },
+    AssetInfo {
+        path: String,
+    },
+    AssetProperties {
+        path: String,
+    },
+    AssetFind {
+        query_id: u64,
+        query: Option<String>,
+        asset_type: Option<String>,
+        limit: usize,
+    },
+    AnimationClipGet {
+        path: String,
+    },
+    AnimatorControllerInspect {
+        path: String,
+    },
+    SceneValidate,
 }
 
-/// Strongly typed native-FFI panel read response returned directly to `EditorApp` (zero JSON).
+/// Strongly typed Editor GUI authoring command dispatched directly by `EditSession` over binary FFI
+/// (preserving the single shared Undo/Redo stack, dirty tracking, and round-trip YAML saves).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeGuiCommand {
+    // Play Mode
+    PlayEnter,
+    PlayStop,
+    PlayPause,
+    PlayResume,
+    PlayStep {
+        frames: u32,
+    },
+
+    // Undo / Redo
+    Undo {
+        steps: i32,
+    },
+    Redo {
+        steps: i32,
+    },
+    UndoBeginGroup {
+        name: String,
+    },
+    UndoEndGroup {
+        collapse: bool,
+    },
+
+    // Editor Selection / Tool / Camera
+    EditorSelectionSet {
+        clear: bool,
+        ids: Vec<String>,
+        active_id: Option<String>,
+    },
+    EditorToolSet {
+        tool: Option<String>,
+        pivot_space: Option<String>,
+    },
+    EditorCameraSet {
+        patch: Value,
+    },
+    EditorCameraFocus {
+        target_id: Option<String>,
+    },
+
+    // Scenes
+    SceneNew {
+        setup: String,
+        mode: String,
+    },
+    SceneOpen {
+        path: String,
+        mode: String,
+    },
+    SceneClose {
+        scene: Option<String>,
+        remove: bool,
+    },
+    SceneSetActive {
+        scene: String,
+    },
+    SceneSave {
+        scene: Option<String>,
+        path: Option<String>,
+    },
+    SceneSaveAll,
+
+    // GameObjects / Transform / Components / Properties / UI
+    GameObjectCreate {
+        name: String,
+        primitive: Option<String>,
+        parent_id: Option<String>,
+        scene: Option<String>,
+        position: Option<[f32; 3]>,
+        local_euler: Option<[f32; 3]>,
+        components: Vec<String>,
+        light_type: Option<i32>,
+        select: bool,
+        undo_group_name: Option<String>,
+    },
+    GameObjectDuplicate {
+        id: String,
+    },
+    GameObjectDelete {
+        id: String,
+    },
+    GameObjectModify {
+        id: String,
+        name: Option<String>,
+        active: Option<bool>,
+        tag: Option<String>,
+        layer: Option<i32>,
+        is_static: Option<bool>,
+        parent_id: Option<Option<String>>,
+        world_position_stays: Option<bool>,
+        sibling_index: Option<i32>,
+        undo_group_name: Option<String>,
+    },
+    TransformSet {
+        id: String,
+        space: String,
+        position: Option<[f32; 3]>,
+        local_position: Option<[f32; 3]>,
+        euler_angles: Option<[f32; 3]>,
+        local_euler_angles: Option<[f32; 3]>,
+        local_scale: Option<[f32; 3]>,
+        undo_group_name: Option<String>,
+    },
+    ComponentAdd {
+        game_object_id: String,
+        type_name: String,
+    },
+    ComponentRemove {
+        id: String,
+    },
+    ComponentSetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    ComponentReorder {
+        id: String,
+        direction: String,
+    },
+    PropertySet {
+        target_id: String,
+        property_path: String,
+        value: Value,
+        undo_group_name: Option<String>,
+    },
+    UiCreate {
+        kind: String,
+        parent_id: Option<String>,
+        scene: Option<String>,
+    },
+
+    // Prefabs
+    PrefabInstantiate {
+        asset_path: String,
+        parent_id: Option<String>,
+        scene: Option<String>,
+        position: Option<[f32; 3]>,
+    },
+    PrefabCreate {
+        game_object_id: String,
+        asset_path: String,
+        connect: bool,
+    },
+    PrefabUnpack {
+        id: String,
+        mode: String,
+    },
+    PrefabOverrideApply {
+        id: String,
+        target_id: Option<String>,
+        property_path: Option<String>,
+    },
+    PrefabOverrideRevert {
+        id: String,
+        target_id: Option<String>,
+        property_path: Option<String>,
+    },
+    PrefabEditOpen {
+        asset_path: String,
+    },
+
+    // Assets
+    AssetPropertySet {
+        path: String,
+        property_path: String,
+        value: Value,
+        save: bool,
+    },
+    AssetCreate {
+        kind: String,
+        path: String,
+        shader: Option<String>,
+        contents: Option<String>,
+        type_name: Option<String>,
+    },
+    AssetCopy {
+        source_path: String,
+        dest_path: String,
+    },
+    AssetMove {
+        source_path: String,
+        dest_path: String,
+    },
+    AssetDelete {
+        path: String,
+    },
+    AssetRefresh,
+    AssetReimport {
+        path: String,
+    },
+
+    // Menus, Custom Windows & Scripts
+    MenuExecute {
+        path: String,
+    },
+    CustomWindowClose {
+        window_id: String,
+        instance_id: i32,
+    },
+    ScriptsCompile {
+        reload: bool,
+        force: bool,
+    },
+
+    // Project Settings & Animation
+    TagsLayersSet {
+        patch: Value,
+    },
+    RenderSettingsSet {
+        patch: Value,
+    },
+    PhysicsSettingsSet {
+        patch: Value,
+    },
+    BuildSettingsSet {
+        patch: Value,
+    },
+    QualitySettingsSet {
+        patch: Value,
+    },
+    PlayerSettingsSet {
+        patch: Value,
+    },
+    ProjectSettingsSet {
+        key: &'static str,
+        section: String,
+        asset_name: Option<String>,
+        property_path: Option<String>,
+        values: Value,
+    },
+    AnimationClipSetCurve {
+        path: String,
+        patch: Value,
+    },
+    AnimatorControllerEdit {
+        path: String,
+        patch: Value,
+    },
+}
+
+impl NativeGuiCommand {
+    /// Coarse discriminant tag used to ensure coalesced commands only replace matching kinds.
+    pub fn kind_key(&self) -> &'static str {
+        match self {
+            Self::PlayEnter => "play_enter",
+            Self::PlayStop => "play_stop",
+            Self::PlayPause => "play_pause",
+            Self::PlayResume => "play_resume",
+            Self::PlayStep { .. } => "play_step",
+            Self::Undo { .. } => "undo",
+            Self::Redo { .. } => "redo",
+            Self::UndoBeginGroup { .. } => "undo_begin_group",
+            Self::UndoEndGroup { .. } => "undo_end_group",
+            Self::EditorSelectionSet { .. } => "editor_selection_set",
+            Self::EditorToolSet { .. } => "editor_tool_set",
+            Self::EditorCameraSet { .. } => "editor_camera_set",
+            Self::EditorCameraFocus { .. } => "editor_camera_focus",
+            Self::SceneNew { .. } => "scene_new",
+            Self::SceneOpen { .. } => "scene_open",
+            Self::SceneClose { .. } => "scene_close",
+            Self::SceneSetActive { .. } => "scene_set_active",
+            Self::SceneSave { .. } => "scene_save",
+            Self::SceneSaveAll => "scene_save_all",
+            Self::GameObjectCreate { .. } => "gameobject_create",
+            Self::GameObjectDuplicate { .. } => "gameobject_duplicate",
+            Self::GameObjectDelete { .. } => "gameobject_delete",
+            Self::GameObjectModify { .. } => "gameobject_modify",
+            Self::TransformSet { .. } => "transform_set",
+            Self::ComponentAdd { .. } => "component_add",
+            Self::ComponentRemove { .. } => "component_remove",
+            Self::ComponentSetEnabled { .. } => "component_set_enabled",
+            Self::ComponentReorder { .. } => "component_reorder",
+            Self::PropertySet { .. } => "property_set",
+            Self::UiCreate { .. } => "ui_create",
+            Self::PrefabInstantiate { .. } => "prefab_instantiate",
+            Self::PrefabCreate { .. } => "prefab_create",
+            Self::PrefabUnpack { .. } => "prefab_unpack",
+            Self::PrefabOverrideApply { .. } => "prefab_override_apply",
+            Self::PrefabOverrideRevert { .. } => "prefab_override_revert",
+            Self::PrefabEditOpen { .. } => "prefab_edit_open",
+            Self::AssetPropertySet { .. } => "asset_property_set",
+            Self::AssetCreate { .. } => "asset_create",
+            Self::AssetCopy { .. } => "asset_copy",
+            Self::AssetMove { .. } => "asset_move",
+            Self::AssetDelete { .. } => "asset_delete",
+            Self::AssetRefresh => "asset_refresh",
+            Self::AssetReimport { .. } => "asset_reimport",
+            Self::MenuExecute { .. } => "menu_execute",
+            Self::CustomWindowClose { .. } => "custom_window_close",
+            Self::ScriptsCompile { .. } => "scripts_compile",
+            Self::TagsLayersSet { .. } => "tags_layers_set",
+            Self::RenderSettingsSet { .. } => "render_settings_set",
+            Self::PhysicsSettingsSet { .. } => "physics_settings_set",
+            Self::BuildSettingsSet { .. } => "build_settings_set",
+            Self::QualitySettingsSet { .. } => "quality_settings_set",
+            Self::PlayerSettingsSet { .. } => "player_settings_set",
+            Self::ProjectSettingsSet { .. } => "project_settings_set",
+            Self::AnimationClipSetCurve { .. } => "animation_clip_set_curve",
+            Self::AnimatorControllerEdit { .. } => "animator_controller_edit",
+        }
+    }
+}
+
+/// One queued typed GUI command executed on the main thread by `EditSession` over binary FFI.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueuedGuiCommand {
+    pub command: NativeGuiCommand,
+    pub label: String,
+    pub refresh: RefreshFlags,
+    pub coalesce_key: Option<String>,
+}
+
+/// Strongly typed native-FFI response returned directly to `EditorApp` (zero JSON / zero `ToolOutput`).
 #[derive(Clone, Debug)]
 pub enum NativeGuiResponse {
     Hierarchy {
@@ -110,72 +514,76 @@ pub enum NativeGuiResponse {
     RuntimeStats {
         stats: RuntimeStatsData,
     },
-}
-
-/// Tag identifying which GUI cache/panel requested a legacy one-shot tool call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RequestTag {
+    TagsLayers {
+        data: Value,
+    },
+    RenderSettings {
+        data: Value,
+    },
+    PhysicsSettings {
+        data: Value,
+    },
+    BuildSettings {
+        data: Value,
+    },
+    QualitySettings {
+        data: Value,
+    },
+    PlayerSettings {
+        data: Value,
+    },
+    ProjectSettingsPage {
+        key: &'static str,
+        result: Result<Value, String>,
+    },
+    ProjectSettingsWritten {
+        key: &'static str,
+        data: Value,
+    },
+    PackagesList {
+        data: Value,
+    },
+    DynamicMenus {
+        items: Vec<DynamicMenuItem>,
+    },
     PrefabOverrides {
         go_id: String,
+        overrides: PrefabOverridesData,
     },
     AssetInfo {
         path: String,
+        info: Value,
     },
-    AssetProps {
+    AssetProperties {
         path: String,
+        props: Vec<SerializedProp>,
     },
-    TagsLayers,
-    PhysicsSettings,
-    BuildSettings,
-    QualitySettings,
-    PlayerSettings,
-    SettingsPage(&'static str),
-    SettingsWritten(&'static str),
-    RenderSettings,
-    PackagesList,
-    SceneValidate,
+    AssetFind {
+        query_id: u64,
+        results: Vec<AssetEntry>,
+    },
     AnimationClip {
         path: String,
+        data: Value,
     },
     AnimatorController {
         path: String,
+        data: Value,
     },
-    DynamicMenus,
-    ObjectPickerSearch {
-        query_id: u64,
+    SceneValidate {
+        report: Value,
     },
-    ScenePickRaycast,
-    Action {
+    CommandApplied {
         label: String,
-        refresh_hierarchy: bool,
-        refresh_inspector: bool,
-        refresh_assets: bool,
+        refresh: RefreshFlags,
+        error: Option<String>,
     },
 }
 
-/// One queued GUI-originated tool invocation executed on the main thread by `EditSession`.
-#[derive(Clone, Debug)]
-pub struct GuiToolRequest {
-    pub tool: String,
-    pub arguments: Value,
-    pub tag: RequestTag,
-    pub is_mutation: bool,
-    pub coalesce_key: Option<String>,
-}
-
-/// Completed tool response returned to `EditorApp` after `EditSession` executes it.
-#[derive(Clone, Debug)]
-pub struct GuiToolResponse {
-    pub tool: String,
-    pub tag: RequestTag,
-    pub output: ToolOutput,
-}
-
-/// Shared channel connecting `EditorApp` and `EditSession` on the main thread.
+/// Shared typed channel connecting `EditorApp` and `EditSession` on the main thread.
 pub struct EditorBridge {
     shared: Arc<SharedState>,
-    pending_requests: Mutex<VecDeque<GuiToolRequest>>,
-    pending_responses: Mutex<VecDeque<GuiToolResponse>>,
+    pending_commands: Mutex<VecDeque<QueuedGuiCommand>>,
     pending_native_reads: Mutex<VecDeque<NativeGuiRequest>>,
     pending_native_responses: Mutex<VecDeque<NativeGuiResponse>>,
     mutation_revision: AtomicU64,
@@ -191,8 +599,7 @@ impl EditorBridge {
     pub fn new(shared: Arc<SharedState>) -> Arc<Self> {
         Arc::new(Self {
             shared,
-            pending_requests: Mutex::new(VecDeque::new()),
-            pending_responses: Mutex::new(VecDeque::new()),
+            pending_commands: Mutex::new(VecDeque::new()),
             pending_native_reads: Mutex::new(VecDeque::new()),
             pending_native_responses: Mutex::new(VecDeque::new()),
             mutation_revision: AtomicU64::new(1),
@@ -222,7 +629,7 @@ impl EditorBridge {
 
     /// Monotonic counter incremented for Inspector-only mutations (transforms, properties,
     /// material/light/camera/physics tweaks) so they refresh Inspector without forcing a
-    /// full `scene_hierarchy` JSON dump.
+    /// full hierarchy rebuild.
     pub fn inspector_revision(&self) -> u64 {
         self.inspector_revision.load(Ordering::Acquire)
     }
@@ -231,7 +638,7 @@ impl EditorBridge {
         self.inspector_revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Monotonic counter incremented when assets change (watcher, `asset_*` calls, refresh).
+    /// Monotonic counter incremented when assets change (watcher, asset CRUD, refresh).
     pub fn asset_revision(&self) -> u64 {
         self.asset_revision.load(Ordering::Acquire)
     }
@@ -240,8 +647,7 @@ impl EditorBridge {
         self.asset_revision.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Monotonic counter incremented when the runtime scene hierarchy structurally changes
-    /// (object create/destroy/reparent/reorder/rename/SetActive/component add-remove/scene load).
+    /// Monotonic counter incremented when the runtime scene hierarchy structurally changes.
     pub fn hierarchy_revision(&self) -> u64 {
         self.hierarchy_revision.load(Ordering::Acquire)
     }
@@ -263,8 +669,8 @@ impl EditorBridge {
         self.has_custom_windows.store(open, Ordering::Release);
     }
 
-    /// Enqueues a direct typed/binary native panel read or event dispatch, deduplicating identical
-    /// pending read-only polls while preserving every user interaction event.
+    /// Enqueues a direct typed/binary native panel read or custom-GUI event dispatch, deduplicating
+    /// identical pending read-only polls while preserving every user interaction event.
     pub fn request_native(&self, req: NativeGuiRequest) {
         let mut q = self
             .pending_native_reads
@@ -289,7 +695,70 @@ impl EditorBridge {
             .pop_front()
     }
 
-    /// Pushes a completed typed native GUI read response back to `EditorApp`.
+    /// Enqueues a strongly typed GUI authoring command (executed over direct binary FFI).
+    pub fn send_command(
+        &self,
+        command: NativeGuiCommand,
+        label: impl Into<String>,
+        refresh: RefreshFlags,
+    ) {
+        let mut q = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.push_back(QueuedGuiCommand {
+            command,
+            label: label.into(),
+            refresh,
+            coalesce_key: None,
+        });
+    }
+
+    /// Enqueues a coalesced typed GUI command, replacing any un-popped command with the same
+    /// `(kind, coalesce_key)` up to the nearest non-coalesced barrier (such as Undo group
+    /// boundaries) so 60 FPS interactive drags never accumulate stale writes.
+    pub fn coalesce_command(
+        &self,
+        coalesce_key: impl Into<String>,
+        command: NativeGuiCommand,
+        label: impl Into<String>,
+        refresh: RefreshFlags,
+    ) {
+        let key = coalesce_key.into();
+        let kind = command.kind_key();
+        let mut q = self
+            .pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for existing in q.iter_mut().rev() {
+            if existing.coalesce_key.is_none() {
+                break;
+            }
+            if existing.command.kind_key() == kind
+                && existing.coalesce_key.as_deref() == Some(key.as_str())
+            {
+                existing.command = command;
+                existing.refresh.merge(refresh);
+                return;
+            }
+        }
+        q.push_back(QueuedGuiCommand {
+            command,
+            label: label.into(),
+            refresh,
+            coalesce_key: Some(key),
+        });
+    }
+
+    /// Pops the next queued typed GUI command (called by `EditSession` on the main thread).
+    pub fn pop_native_command(&self) -> Option<QueuedGuiCommand> {
+        self.pending_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    /// Pushes a completed typed native GUI response back to `EditorApp`.
     pub fn push_native_response(&self, resp: NativeGuiResponse) {
         self.pending_native_responses
             .lock()
@@ -297,7 +766,7 @@ impl EditorBridge {
             .push_back(resp);
     }
 
-    /// Drains all completed typed native GUI read responses (called by `EditorApp`).
+    /// Drains all completed typed native GUI responses (called by `EditorApp`).
     pub fn drain_native_responses(&self, out: &mut Vec<NativeGuiResponse>) {
         let mut q = self
             .pending_native_responses
@@ -335,203 +804,76 @@ impl EditorBridge {
             self.animator_changed.store(true, Ordering::Release);
         }
     }
+
     pub(crate) fn take_editor_changes(&self) -> (bool, bool) {
         (
             self.settings_changed.swap(false, Ordering::AcqRel),
             self.animator_changed.swap(false, Ordering::AcqRel),
         )
     }
-
-    /// Enqueues a read-only tool request from the GUI.
-    pub fn request(&self, tool: impl Into<String>, arguments: Value, tag: RequestTag) {
-        let mut q = self
-            .pending_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        q.push_back(GuiToolRequest {
-            tool: tool.into(),
-            arguments,
-            tag,
-            is_mutation: false,
-            coalesce_key: None,
-        });
-    }
-
-    /// Enqueues a mutating tool request from the GUI.
-    pub fn mutate(
-        &self,
-        tool: impl Into<String>,
-        arguments: Value,
-        label: impl Into<String>,
-        refresh_hierarchy: bool,
-        refresh_inspector: bool,
-        refresh_assets: bool,
-    ) {
-        let mut q = self
-            .pending_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        q.push_back(GuiToolRequest {
-            tool: tool.into(),
-            arguments,
-            tag: RequestTag::Action {
-                label: label.into(),
-                refresh_hierarchy,
-                refresh_inspector,
-                refresh_assets,
-            },
-            is_mutation: true,
-            coalesce_key: None,
-        });
-    }
-
-    /// Enqueues a mutating tool request, replacing any un-popped request with the same
-    /// `(tool, coalesce_key)` so 60 FPS interactive drags never accumulate stale queued writes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn coalesce_mutate(
-        &self,
-        tool: impl Into<String>,
-        coalesce_key: impl Into<String>,
-        arguments: Value,
-        label: impl Into<String>,
-        refresh_hierarchy: bool,
-        refresh_inspector: bool,
-        refresh_assets: bool,
-    ) {
-        let tool = tool.into();
-        let key = coalesce_key.into();
-        let mut q = self
-            .pending_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Scan backward only up to the nearest non-coalesced barrier (e.g. undo_begin_group,
-        // undo_end_group, undo, redo, scene_save, gameobject_delete) so coalescing never crosses
-        // an Undo group or ordering boundary.
-        for existing in q.iter_mut().rev() {
-            if existing.coalesce_key.is_none() {
-                break;
-            }
-            if existing.tool == tool && existing.coalesce_key.as_deref() == Some(key.as_str()) {
-                existing.arguments = arguments;
-                if let RequestTag::Action {
-                    refresh_hierarchy: rh,
-                    refresh_inspector: ri,
-                    refresh_assets: ra,
-                    ..
-                } = &mut existing.tag
-                {
-                    *rh |= refresh_hierarchy;
-                    *ri |= refresh_inspector;
-                    *ra |= refresh_assets;
-                }
-                return;
-            }
-        }
-        q.push_back(GuiToolRequest {
-            tool,
-            arguments,
-            tag: RequestTag::Action {
-                label: label.into(),
-                refresh_hierarchy,
-                refresh_inspector,
-                refresh_assets,
-            },
-            is_mutation: true,
-            coalesce_key: Some(key),
-        });
-    }
-
-    /// Enqueues a mutating tool request with a custom response tag.
-    pub fn mutate_tagged(&self, tool: impl Into<String>, arguments: Value, tag: RequestTag) {
-        let mut q = self
-            .pending_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        q.push_back(GuiToolRequest {
-            tool: tool.into(),
-            arguments,
-            tag,
-            is_mutation: true,
-            coalesce_key: None,
-        });
-    }
-
-    /// Pops the next queued GUI request (called by `EditSession` each frame).
-    pub fn pop_request(&self) -> Option<GuiToolRequest> {
-        self.pending_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-    }
-
-    /// Pushes a completed response back to `EditorApp` (called by `EditSession`).
-    pub fn push_response(&self, resp: GuiToolResponse) {
-        self.pending_responses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(resp);
-    }
-
-    /// Drains all completed responses (called by `EditorApp` once per frame).
-    pub fn drain_responses(&self, out: &mut Vec<GuiToolResponse>) {
-        let mut q = self
-            .pending_responses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        while let Some(resp) = q.pop_front() {
-            out.push(resp);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn coalesce_mutate_replaces_pending_writes_and_preserves_refresh_flags() {
+    fn coalesce_command_replaces_pending_writes_and_preserves_refresh_flags() {
         let bridge = EditorBridge::new(Arc::new(SharedState::new()));
         for i in 0..60 {
-            bridge.coalesce_mutate(
-                "transform_set",
+            bridge.coalesce_command(
                 "tf::pos::go1",
-                json!({ "id": "go1", "localPosition": [i as f32, 0.0, 0.0] }),
+                NativeGuiCommand::TransformSet {
+                    id: "go1".into(),
+                    space: "local".into(),
+                    position: None,
+                    local_position: Some([i as f32, 0.0, 0.0]),
+                    euler_angles: None,
+                    local_euler_angles: None,
+                    local_scale: None,
+                    undo_group_name: None,
+                },
                 "Move Transform",
-                false,
-                i == 10,
-                false,
+                RefreshFlags::new(false, i == 10, false),
             );
         }
-        bridge.coalesce_mutate(
-            "transform_set",
+        bridge.coalesce_command(
             "tf::rot::go1",
-            json!({ "id": "go1", "localEulerAngles": [0.0, 45.0, 0.0] }),
+            NativeGuiCommand::TransformSet {
+                id: "go1".into(),
+                space: "local".into(),
+                position: None,
+                local_position: None,
+                euler_angles: None,
+                local_euler_angles: Some([0.0, 45.0, 0.0]),
+                local_scale: None,
+                undo_group_name: None,
+            },
             "Rotate Transform",
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
 
-        let first = bridge.pop_request().expect("coalesced pos request");
-        assert_eq!(first.tool, "transform_set");
-        assert_eq!(first.arguments["localPosition"], json!([59.0, 0.0, 0.0]));
+        let first = bridge.pop_native_command().expect("coalesced pos command");
         assert!(matches!(
-            first.tag,
-            RequestTag::Action {
-                refresh_hierarchy: false,
-                refresh_inspector: true,
-                refresh_assets: false,
+            first.command,
+            NativeGuiCommand::TransformSet {
+                local_position: Some([x, 0.0, 0.0]),
                 ..
-            }
+            } if (x - 59.0).abs() < 1e-4
         ));
+        assert_eq!(first.refresh, RefreshFlags::new(false, true, false));
 
-        let second = bridge.pop_request().expect("separate key rot request");
-        assert_eq!(
-            second.arguments["localEulerAngles"],
-            json!([0.0, 45.0, 0.0])
-        );
-        assert!(bridge.pop_request().is_none());
+        let second = bridge
+            .pop_native_command()
+            .expect("separate key rot command");
+        assert!(matches!(
+            second.command,
+            NativeGuiCommand::TransformSet {
+                local_euler_angles: Some([0.0, y, 0.0]),
+                ..
+            } if (y - 45.0).abs() < 1e-4
+        ));
+        assert!(bridge.pop_native_command().is_none());
     }
 
     #[test]
@@ -549,77 +891,63 @@ mod tests {
     }
 
     #[test]
-    fn coalesce_mutate_does_not_cross_undo_or_non_coalesced_barriers() {
+    fn coalesce_command_does_not_cross_undo_or_non_coalesced_barriers() {
         let bridge = EditorBridge::new(Arc::new(SharedState::new()));
-        // Drag 1: begin_group -> transform_set(1.0) -> end_group
-        bridge.mutate(
-            "undo_begin_group",
-            json!({ "name": "Move 1" }),
+        let make_tf = |x: f32| NativeGuiCommand::TransformSet {
+            id: "go1".into(),
+            space: "local".into(),
+            position: None,
+            local_position: Some([x, 0.0, 0.0]),
+            euler_angles: None,
+            local_euler_angles: None,
+            local_scale: None,
+            undo_group_name: None,
+        };
+        bridge.send_command(
+            NativeGuiCommand::UndoBeginGroup {
+                name: "Move 1".into(),
+            },
             "Begin 1",
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
-        bridge.coalesce_mutate(
-            "transform_set",
+        bridge.coalesce_command(
             "tf::pos::go1",
-            json!({ "id": "go1", "localPosition": [1.0, 0.0, 0.0] }),
+            make_tf(1.0),
             "Move 1",
-            false,
-            true,
-            false,
+            RefreshFlags::new(false, true, false),
         );
-        bridge.mutate(
-            "undo_end_group",
-            json!({ "collapse": true }),
+        bridge.send_command(
+            NativeGuiCommand::UndoEndGroup { collapse: true },
             "End 1",
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
-        // Drag 2 on the exact same key before EditSession drains Drag 1:
-        bridge.mutate(
-            "undo_begin_group",
-            json!({ "name": "Move 2" }),
+        bridge.send_command(
+            NativeGuiCommand::UndoBeginGroup {
+                name: "Move 2".into(),
+            },
             "Begin 2",
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
-        bridge.coalesce_mutate(
-            "transform_set",
+        bridge.coalesce_command("tf::pos::go1", make_tf(2.0), "Move 2", RefreshFlags::NONE);
+        bridge.coalesce_command(
             "tf::pos::go1",
-            json!({ "id": "go1", "localPosition": [2.0, 0.0, 0.0] }),
+            make_tf(3.0),
             "Move 2",
-            false,
-            false,
-            false,
+            RefreshFlags::new(false, true, false),
         );
-        bridge.coalesce_mutate(
-            "transform_set",
-            "tf::pos::go1",
-            json!({ "id": "go1", "localPosition": [3.0, 0.0, 0.0] }),
-            "Move 2",
-            false,
-            true,
-            false,
-        );
-        bridge.mutate(
-            "undo_end_group",
-            json!({ "collapse": true }),
+        bridge.send_command(
+            NativeGuiCommand::UndoEndGroup { collapse: true },
             "End 2",
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
 
         let mut drained = Vec::new();
-        while let Some(req) = bridge.pop_request() {
-            drained.push(req);
+        while let Some(cmd) = bridge.pop_native_command() {
+            drained.push(cmd);
         }
-        let tools: Vec<&str> = drained.iter().map(|r| r.tool.as_str()).collect();
+        let kinds: Vec<&str> = drained.iter().map(|c| c.command.kind_key()).collect();
         assert_eq!(
-            tools,
+            kinds,
             vec![
                 "undo_begin_group",
                 "transform_set",
@@ -629,14 +957,81 @@ mod tests {
                 "undo_end_group",
             ]
         );
-        // Drag 1 kept [1.0, 0, 0]; Drag 2 coalesced 2.0 -> 3.0 without crossing the barrier!
-        assert_eq!(
-            drained[1].arguments["localPosition"],
-            json!([1.0, 0.0, 0.0])
-        );
-        assert_eq!(
-            drained[4].arguments["localPosition"],
-            json!([3.0, 0.0, 0.0])
+        assert!(matches!(
+            drained[1].command,
+            NativeGuiCommand::TransformSet {
+                local_position: Some([x, 0.0, 0.0]),
+                ..
+            } if (x - 1.0).abs() < 1e-4
+        ));
+        assert!(matches!(
+            drained[4].command,
+            NativeGuiCommand::TransformSet {
+                local_position: Some([x, 0.0, 0.0]),
+                ..
+            } if (x - 3.0).abs() < 1e-4
+        ));
+    }
+
+    #[test]
+    fn static_guard_editor_ui_has_zero_legacy_json_bridge_or_mcp_command_calls() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src_dir = manifest_dir.join("src");
+        let mut stack = vec![src_dir];
+        let mut violations = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).expect("read rs");
+                    let rel = path
+                        .strip_prefix(manifest_dir)
+                        .unwrap_or(&path)
+                        .display()
+                        .to_string();
+                    let mut in_static_guard = false;
+                    for (idx, line) in content.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if rel == "src/bridge.rs"
+                            && trimmed.starts_with(
+                                "fn static_guard_editor_ui_has_zero_legacy_json_bridge_or_mcp_command_calls",
+                            )
+                        {
+                            in_static_guard = true;
+                        }
+                        if in_static_guard || trimmed.starts_with("//") {
+                            continue;
+                        }
+                        for forbidden in [
+                            "McpCommand",
+                            "EditMcpBridge",
+                            "GuiToolRequest",
+                            "GuiToolResponse",
+                            "RequestTag",
+                            "bridge.request(",
+                            "bridge.mutate(",
+                            "bridge.coalesce_mutate(",
+                            "bridge.mutate_tagged(",
+                            "b.request(",
+                            "b.mutate(",
+                            "b.coalesce_mutate(",
+                            "b.mutate_tagged(",
+                        ] {
+                            if line.contains(forbidden) {
+                                violations
+                                    .push(format!("{rel}:{}: contains `{forbidden}`", idx + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "Found legacy JSON / McpCommand bridge calls in unbound-editor-ui:\n{}",
+            violations.join("\n")
         );
     }
 }

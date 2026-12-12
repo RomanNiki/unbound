@@ -2,7 +2,7 @@
 //! authoring layer, including for array elements and rational time values.
 use super::project_settings::{commit_text_row, settings_card};
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     state::{EditorState, ProjectSettingsSection as Section},
     theme::Theme,
     widgets,
@@ -31,12 +31,16 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
         _ => return,
     };
     if !s.settings_page.as_ref().is_some_and(|p| p.key == key) {
-        let args = if matches!(key, "editor" | "scriptOrder") {
-            json!({"section":key})
+        let (section, asset_name) = if matches!(key, "editor" | "scriptOrder") {
+            (key.to_string(), None)
         } else {
-            json!({"section":"asset","assetName":key})
+            ("asset".to_string(), Some(key.to_string()))
         };
-        b.request("project_settings_get", args, RequestTag::SettingsPage(key));
+        b.request_native(NativeGuiRequest::ProjectSettings {
+            key,
+            section,
+            asset_name,
+        });
         s.settings_page = Some(Page { key, data: None });
     }
     let data = match s.settings_page.as_ref().and_then(|p| p.data.as_ref()) {
@@ -187,10 +191,16 @@ struct Fields<'a> {
 
 impl Fields<'_> {
     fn set(&self, path: &str, value: Value) {
-        self.b.mutate_tagged(
-            "project_settings_set",
-            json!({"section":"asset","assetName":self.key,"propertyPath":path,"value":value}),
-            RequestTag::SettingsWritten(self.key),
+        self.b.send_command(
+            NativeGuiCommand::ProjectSettingsSet {
+                key: self.key,
+                section: "asset".into(),
+                asset_name: Some(self.key.into()),
+                property_path: Some(path.into()),
+                values: value,
+            },
+            format!("Set {}", self.key),
+            RefreshFlags::NONE,
         );
     }
     fn row(&self, ui: &mut Ui, path: &str, label: &str, value: &Value) {
@@ -366,10 +376,16 @@ impl Fields<'_> {
             if let Some(payload) =
                 build_editor_settings_patch(enter_options_changed, ram_cache_changed, settings)
             {
-                self.b.mutate_tagged(
-                    "project_settings_set",
-                    payload,
-                    RequestTag::SettingsWritten(self.key),
+                self.b.send_command(
+                    NativeGuiCommand::ProjectSettingsSet {
+                        key: self.key,
+                        section: "editor".into(),
+                        asset_name: None,
+                        property_path: None,
+                        values: payload.get("values").cloned().unwrap_or(Value::Null),
+                    },
+                    "Update Editor Settings",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -486,25 +502,44 @@ impl Fields<'_> {
             }
             let max_height = (ui.clip_rect().height() - 160.).max(120.);
             egui::ScrollArea::vertical()
-                .id_salt(("script_rows",&search.query))
+                .id_salt(("script_rows", &search.query))
                 .max_height(max_height)
-                .show_rows(ui, crate::theme::FIELD_HEIGHT, matches.len(), |ui, range| {
-                    for &index in &matches[range] {
-                        let row = &rows[index];
-                        let (Some(path), Some(order)) = (row["path"].as_str(), row["order"].as_i64()) else { continue };
-                        let name = path.strip_prefix("Assets/").unwrap_or(path);
-                        let Some(text) = commit_text_row(ui,self.t,path,name,&order.to_string()) else {continue};
-                        let value = text.trim().parse::<i16>();
-                        search.invalid_order = value.is_err();
-                        if let Ok(order) = value {
-                            self.b.mutate_tagged(
-                                "project_settings_set",
-                                json!({"section": self.key, "values": {"path":path, "order":order}}),
-                                RequestTag::SettingsWritten(self.key),
-                            );
+                .show_rows(
+                    ui,
+                    crate::theme::FIELD_HEIGHT,
+                    matches.len(),
+                    |ui, range| {
+                        for &index in &matches[range] {
+                            let row = &rows[index];
+                            let (Some(path), Some(order)) =
+                                (row["path"].as_str(), row["order"].as_i64())
+                            else {
+                                continue;
+                            };
+                            let name = path.strip_prefix("Assets/").unwrap_or(path);
+                            let Some(text) =
+                                commit_text_row(ui, self.t, path, name, &order.to_string())
+                            else {
+                                continue;
+                            };
+                            let value = text.trim().parse::<i16>();
+                            search.invalid_order = value.is_err();
+                            if let Ok(order) = value {
+                                self.b.send_command(
+                                    NativeGuiCommand::ProjectSettingsSet {
+                                        key: self.key,
+                                        section: self.key.into(),
+                                        asset_name: None,
+                                        property_path: None,
+                                        values: json!({"path": path, "order": order}),
+                                    },
+                                    "Set Script Execution Order",
+                                    RefreshFlags::NONE,
+                                );
+                            }
                         }
-                    }
-                });
+                    },
+                );
         });
     }
 }

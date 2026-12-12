@@ -2,7 +2,7 @@
 //! aspect-ratio letterboxing, live Game stats overlay, and 3D orientation gizmo.
 
 use crate::{
-    bridge::EditorBridge,
+    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
     panels::gizmo_overlay,
     state::{EditorState, GameAspect, GamePlayFocusMode, SceneShadingMode},
     widgets::{self, IconKind},
@@ -50,13 +50,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     },
                 );
                 if state.scene_shading != prev_shading {
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "shadingMode": state.scene_shading.as_int() }),
+                    bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({ "shadingMode": state.scene_shading.as_int() }),
+                        },
                         "Set Shading Mode",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
 
@@ -74,17 +73,16 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 {
                     state.scene_2d_mode = !state.scene_2d_mode;
                     state.scene_orthographic = state.scene_2d_mode;
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "is2D": state.scene_2d_mode }),
+                    bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({ "is2D": state.scene_2d_mode }),
+                        },
                         if state.scene_2d_mode {
                             "Enable 2D View"
                         } else {
                             "Disable 2D View"
                         },
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
 
@@ -100,13 +98,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .clicked()
                 {
                     state.scene_lighting = !state.scene_lighting;
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "sceneLighting": state.scene_lighting }),
+                    bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({ "sceneLighting": state.scene_lighting }),
+                        },
                         "Toggle Scene Lighting",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
 
@@ -133,13 +130,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         .checkbox(&mut state.scene_effect_skybox, "Skybox")
                         .changed()
                     {
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({ "showSkybox": state.scene_effect_skybox }),
+                        bridge.send_command(
+                            NativeGuiCommand::EditorCameraSet {
+                                patch: json!({ "showSkybox": state.scene_effect_skybox }),
+                            },
                             "Toggle Skybox",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
                     ui.checkbox(&mut state.scene_effect_fog, "Fog");
@@ -167,13 +163,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .clicked()
                 {
                     state.scene_show_grid = !state.scene_show_grid;
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "showGrid": state.scene_show_grid }),
+                    bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({ "showGrid": state.scene_show_grid }),
+                        },
                         "Toggle Grid",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
 
@@ -227,19 +222,18 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 .changed();
                         });
                         if changed {
-                            bridge.coalesce_mutate(
-                                "editor_camera_set",
+                            bridge.coalesce_command(
                                 "grid_snap",
-                                json!({
-                                    "snapEnabled": state.scene_snap_enabled,
-                                    "moveSnap": state.scene_snap_step,
-                                    "rotateSnap": state.scene_rotate_snap_step,
-                                    "scaleSnap": state.scene_scale_snap_step,
-                                }),
+                                NativeGuiCommand::EditorCameraSet {
+                                    patch: json!({
+                                        "snapEnabled": state.scene_snap_enabled,
+                                        "moveSnap": state.scene_snap_step,
+                                        "rotateSnap": state.scene_rotate_snap_step,
+                                        "scaleSnap": state.scene_scale_snap_step,
+                                    }),
+                                },
                                 "Update Grid Snap",
-                                false,
-                                false,
-                                false,
+                                RefreshFlags::NONE,
                             );
                         }
                     },
@@ -275,17 +269,17 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 .changed();
                             if changed {
                                 state.scene_show_gizmos = true;
-                                bridge.mutate(
-                                    "editor_camera_set",
-                                    json!({"showGizmos":true,
-                                    "showSelectionWire":state.scene_show_selection_wire,
-                                    "showColliders":state.scene_show_colliders,
-                                    "showMarkers":state.scene_show_markers,
-                                    }),
+                                bridge.send_command(
+                                    NativeGuiCommand::EditorCameraSet {
+                                        patch: json!({
+                                            "showGizmos": true,
+                                            "showSelectionWire": state.scene_show_selection_wire,
+                                            "showColliders": state.scene_show_colliders,
+                                            "showMarkers": state.scene_show_markers,
+                                        }),
+                                    },
                                     "Scene guides",
-                                    false,
-                                    false,
-                                    false,
+                                    RefreshFlags::NONE,
                                 );
                             }
                         },
@@ -302,13 +296,12 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     .clicked()
                     {
                         state.scene_show_gizmos = !state.scene_show_gizmos;
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({ "showGizmos": state.scene_show_gizmos }),
+                        bridge.send_command(
+                            NativeGuiCommand::EditorCameraSet {
+                                patch: json!({ "showGizmos": state.scene_show_gizmos }),
+                            },
                             "Toggle Gizmos",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
 
@@ -337,14 +330,13 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 )
                                 .changed()
                             {
-                                bridge.coalesce_mutate(
-                                    "editor_camera_set",
+                                bridge.coalesce_command(
                                     "scene_fov",
-                                    json!({ "fov": state.scene_fov }),
+                                    NativeGuiCommand::EditorCameraSet {
+                                        patch: json!({ "fov": state.scene_fov }),
+                                    },
                                     "Set Camera FOV",
-                                    false,
-                                    false,
-                                    false,
+                                    RefreshFlags::NONE,
                                 );
                             }
                         });
@@ -364,16 +356,15 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             if !state.scene_orthographic {
                                 state.scene_2d_mode = false;
                             }
-                            bridge.mutate(
-                                "editor_camera_set",
-                                json!({
-                                    "orthographic": state.scene_orthographic,
-                                    "is2D": state.scene_2d_mode,
-                                }),
+                            bridge.send_command(
+                                NativeGuiCommand::EditorCameraSet {
+                                    patch: json!({
+                                        "orthographic": state.scene_orthographic,
+                                        "is2D": state.scene_2d_mode,
+                                    }),
+                                },
                                 "Toggle Orthographic",
-                                false,
-                                false,
-                                false,
+                                RefreshFlags::NONE,
                             );
                         }
 
@@ -389,19 +380,18 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             state.scene_fov = 60.0;
                             state.scene_orthographic = false;
                             state.scene_2d_mode = false;
-                            bridge.mutate(
-                                "editor_camera_set",
-                                json!({
-                                    "is2D": false,
-                                    "position": state.scene_cam_pos,
-                                    "eulerAngles": state.scene_cam_euler,
-                                    "fov": state.scene_fov,
-                                    "orthographic": false,
-                                }),
+                            bridge.send_command(
+                                NativeGuiCommand::EditorCameraSet {
+                                    patch: json!({
+                                        "is2D": false,
+                                        "position": state.scene_cam_pos,
+                                        "eulerAngles": state.scene_cam_euler,
+                                        "fov": state.scene_fov,
+                                        "orthographic": false,
+                                    }),
+                                },
                                 "Reset Camera",
-                                false,
-                                false,
-                                false,
+                                RefreshFlags::NONE,
                             );
                             ui.close();
                         }
@@ -499,16 +489,15 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
         if ui.input(|i| i.pointer.any_released()) {
             state.project_drag_asset = None;
-            bridge.mutate(
-                "prefab_instantiate",
-                json!({
-                    "assetPath": prefab_path,
-                    "position": state.scene_cam_pivot,
-                }),
+            bridge.send_command(
+                NativeGuiCommand::PrefabInstantiate {
+                    asset_path: prefab_path.clone(),
+                    parent_id: None,
+                    scene: None,
+                    position: Some(state.scene_cam_pivot),
+                },
                 format!("Instantiate {name}"),
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
             state.toast(format!("Instantiated {name}"));
         }
@@ -552,13 +541,12 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         }
                     });
                 if state.game_display != prev_display {
-                    bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "gameViewDisplay": state.game_display }),
+                    bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({ "gameViewDisplay": state.game_display }),
+                        },
                         "Set Game Display",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
 
@@ -603,13 +591,12 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     .clicked()
                     {
                         state.game_show_gizmos = !state.game_show_gizmos;
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({ "gameViewGizmos": state.game_show_gizmos }),
+                        bridge.send_command(
+                            NativeGuiCommand::EditorCameraSet {
+                                patch: json!({ "gameViewGizmos": state.game_show_gizmos }),
+                            },
                             "Toggle Game Gizmos",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
 
@@ -635,13 +622,12 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     .clicked()
                     {
                         state.game_mute_audio = !state.game_mute_audio;
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({ "muteAudio": state.game_mute_audio }),
+                        bridge.send_command(
+                            NativeGuiCommand::EditorCameraSet {
+                                patch: json!({ "muteAudio": state.game_mute_audio }),
+                            },
                             "Toggle Mute Audio",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
 

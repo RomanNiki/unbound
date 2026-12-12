@@ -1,7 +1,7 @@
 //! Animator controller authoring. The summary belongs to EditorState. Layout and
 //! interaction stay local, with a single edit sent on release of a state drag.
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     state::{AssetEntry, EditorState},
     theme::{BAR_HEIGHT, LABEL_FONT, Theme},
     widgets::{self, IconKind},
@@ -34,11 +34,7 @@ fn file_name(path: &str) -> &str {
 }
 
 fn inspect(bridge: &EditorBridge, path: &str) {
-    bridge.request(
-        "animator_controller_inspect",
-        json!({"path": path}),
-        RequestTag::AnimatorController { path: path.into() },
-    );
+    bridge.request_native(NativeGuiRequest::AnimatorControllerInspect { path: path.into() });
 }
 
 struct Editor<'a> {
@@ -55,12 +51,13 @@ impl Editor<'_> {
         }
         args["path"] = self.path.into();
         args["layer"] = self.layer.into();
-        self.bridge.mutate_tagged(
-            "animator_controller_edit",
-            args,
-            RequestTag::AnimatorController {
+        self.bridge.send_command(
+            NativeGuiCommand::AnimatorControllerEdit {
                 path: self.path.into(),
+                patch: args,
             },
+            "Edit Animator Controller",
+            RefreshFlags::NONE,
         );
     }
 }
@@ -1469,21 +1466,28 @@ mod tests {
         for down in [true, false] {
             frame(&ctx, &mut state, &bridge, button(set, down));
         }
+        let NativeGuiCommand::AnimatorControllerEdit { patch, .. } =
+            bridge.pop_native_command().unwrap().command
+        else {
+            panic!("expected AnimatorControllerEdit");
+        };
         assert_eq!(
-            bridge.pop_request().unwrap().arguments,
+            patch,
             json!({"path":state.animator_controller_path,"layer":0,"op":"set_default_state","name":"Run"})
         );
         let zoom = state.animator_zoom;
         frame(&ctx, &mut state, &bridge, button(idle, true));
         let finish = idle + vec2(60., 30.);
         frame(&ctx, &mut state, &bridge, vec![Event::PointerMoved(finish)]);
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_command().is_none());
         frame(&ctx, &mut state, &bridge, button(finish, false));
-        let req = bridge.pop_request().unwrap();
-        assert!(req.is_mutation);
-        assert_eq!(req.tool, "animator_controller_edit");
-        assert_eq!(req.arguments["name"], "Idle");
-        let p = &req.arguments["position"];
+        let NativeGuiCommand::AnimatorControllerEdit { patch, .. } =
+            bridge.pop_native_command().unwrap().command
+        else {
+            panic!("expected AnimatorControllerEdit");
+        };
+        assert_eq!(patch["name"], "Idle");
+        let p = &patch["position"];
         assert!((p[0].as_f64().unwrap() as f32 * zoom - 60.).abs() < 0.01);
         assert!((p[1].as_f64().unwrap() as f32 * zoom - 30.).abs() < 0.01);
         assert_eq!(p[2].as_f64(), Some(7.));
@@ -1491,13 +1495,16 @@ mod tests {
             frame(&ctx, &mut state, &bridge, button(overlay, down));
         }
         assert_eq!(state.animator_selected_state, None);
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_command().is_none());
         state.animator_controller_path = "Assets/Other.controller".into();
         frame(&ctx, &mut state, &bridge, vec![]);
         frame(&ctx, &mut state, &bridge, vec![]);
-        let req = bridge.pop_request().unwrap();
-        assert_eq!(req.tool, "animator_controller_inspect");
-        assert_eq!(req.arguments["path"], state.animator_controller_path);
+        assert_eq!(
+            bridge.pop_native_read().unwrap(),
+            NativeGuiRequest::AnimatorControllerInspect {
+                path: state.animator_controller_path.clone(),
+            }
+        );
         assert!(state.animator_controller_raw.is_null());
         state.status_toast = Some((
             "animator_controller_inspect: Asset not found".into(),
@@ -1505,7 +1512,8 @@ mod tests {
         ));
         let out = frame(&ctx, &mut state, &bridge, vec![]);
         label(&out, "animator_controller_inspect: Asset not found");
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_read().is_none());
+        assert!(bridge.pop_native_command().is_none());
     }
 
     #[test]
@@ -1538,7 +1546,7 @@ mod tests {
             vec![Event::PointerMoved(start), Event::Zoom(1.25)],
         );
         assert!(state.animator_zoom > zoom);
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_command().is_none());
         let plus = label(&out, "+ State");
         for down in [true, false] {
             frame(&ctx, &mut state, &bridge, button(plus, down));
@@ -1553,8 +1561,13 @@ mod tests {
         for down in [true, false] {
             frame(&ctx, &mut state, &bridge, button(create, down));
         }
+        let NativeGuiCommand::AnimatorControllerEdit { patch, .. } =
+            bridge.pop_native_command().unwrap().command
+        else {
+            panic!("expected AnimatorControllerEdit");
+        };
         assert_eq!(
-            bridge.pop_request().unwrap().arguments,
+            patch,
             json!({"path":"Assets/Move.controller","layer":0,"op":"add_state","name":"Stop"})
         );
     }
@@ -1590,7 +1603,7 @@ mod tests {
         for down in [true, false] {
             frame(&ctx, &mut state, &bridge, button(add, down));
         }
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_command().is_none());
         let out = frame(&ctx, &mut state, &bridge, vec![]);
         let field = label(&out, "Moving");
         for down in [true, false] {
@@ -1615,8 +1628,13 @@ mod tests {
         for down in [true, false] {
             frame(&ctx, &mut state, &bridge, button(add, down));
         }
+        let NativeGuiCommand::AnimatorControllerEdit { patch, .. } =
+            bridge.pop_native_command().unwrap().command
+        else {
+            panic!("expected AnimatorControllerEdit");
+        };
         assert_eq!(
-            bridge.pop_request().unwrap().arguments,
+            patch,
             json!({"path":"Assets/Move.controller","layer":0,"op":"add_parameter","name":"MovingSpeed","type":"Float"})
         );
     }
@@ -1644,11 +1662,15 @@ mod tests {
                 frame(&ctx, &mut state, &bridge, button(pos, down));
             }
         }
-        let req = bridge.pop_request().unwrap();
+        let NativeGuiCommand::AnimatorControllerEdit { patch, .. } =
+            bridge.pop_native_command().unwrap().command
+        else {
+            panic!("expected AnimatorControllerEdit");
+        };
         assert_eq!(
-            req.arguments,
+            patch,
             json!({"path":"Assets/Move.controller","op":"add_transition","layer":1,"from":"Entry","to":"Idle"})
         );
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_command().is_none());
     }
 }

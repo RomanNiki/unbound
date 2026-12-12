@@ -3,7 +3,7 @@
 //! and `.prefab` drag-and-drop instantiation from the Project Browser.
 
 use crate::{
-    bridge::EditorBridge,
+    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
     state::{EditorState, GameObjectNode, SceneTree},
     theme::Theme,
     widgets::{self, IconKind},
@@ -12,7 +12,6 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, Response, Sense, Stroke, Ui,
     pos2, vec2,
 };
-use serde_json::{Value, json};
 use std::collections::HashSet;
 
 const ROW_HEIGHT: f32 = crate::theme::FIELD_HEIGHT;
@@ -1298,13 +1297,14 @@ fn apply_action(
             state.last_clicked_hierarchy_id = Some(id.clone());
             state.selected_asset_path = None;
             state.inspector_dirty = true;
-            bridge.mutate(
-                "editor_selection_set",
-                json!({ "id": id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorSelectionSet {
+                    clear: false,
+                    ids: vec![id],
+                    active_id: None,
+                },
                 "Select GameObject",
-                false,
-                true,
-                false,
+                RefreshFlags::new(false, true, false),
             );
         }
         HierarchyAction::ToggleMultiSelect(id) => {
@@ -1321,25 +1321,24 @@ fn apply_action(
             state.selected_asset_path = None;
             state.inspector_dirty = true;
             if state.selected_ids.is_empty() {
-                bridge.mutate(
-                    "editor_selection_set",
-                    json!({ "clear": true }),
+                bridge.send_command(
+                    NativeGuiCommand::EditorSelectionSet {
+                        clear: true,
+                        ids: Vec::new(),
+                        active_id: None,
+                    },
                     "Clear Selection",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             } else {
-                bridge.mutate(
-                    "editor_selection_set",
-                    json!({
-                        "ids": state.selected_ids,
-                        "activeId": state.active_selection_id,
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::EditorSelectionSet {
+                        clear: false,
+                        ids: state.selected_ids.clone(),
+                        active_id: state.active_selection_id.clone(),
+                    },
                     "Toggle Selection",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
         }
@@ -1362,36 +1361,37 @@ fn apply_action(
             state.active_selection_id = Some(target_id.clone());
             state.selected_asset_path = None;
             state.inspector_dirty = true;
-            bridge.mutate(
-                "editor_selection_set",
-                json!({ "ids": ids, "activeId": target_id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorSelectionSet {
+                    clear: false,
+                    ids,
+                    active_id: Some(target_id),
+                },
                 "Range Select",
-                false,
-                true,
-                false,
+                RefreshFlags::new(false, true, false),
             );
         }
         HierarchyAction::ClearSelection => {
             state.selected_ids.clear();
             state.active_selection_id = None;
             state.inspector_dirty = true;
-            bridge.mutate(
-                "editor_selection_set",
-                json!({ "clear": true }),
+            bridge.send_command(
+                NativeGuiCommand::EditorSelectionSet {
+                    clear: true,
+                    ids: Vec::new(),
+                    active_id: None,
+                },
                 "Clear Selection",
-                false,
-                true,
-                false,
+                RefreshFlags::new(false, true, false),
             );
         }
         HierarchyAction::FocusObject(id) => {
-            bridge.mutate(
-                "editor_camera_focus",
-                json!({ "targetId": id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorCameraFocus {
+                    target_id: Some(id),
+                },
                 "Frame Selected",
-                false,
-                false,
-                false,
+                RefreshFlags::NONE,
             );
         }
         HierarchyAction::ToggleExpand(id) => {
@@ -1411,13 +1411,21 @@ fn apply_action(
         }
         HierarchyAction::CommitRename(id, new_name) => {
             state.hierarchy_rename = None;
-            bridge.mutate(
-                "gameobject_modify",
-                json!({ "id": id, "name": new_name, "undoGroupName": "Rename GameObject" }),
+            bridge.send_command(
+                NativeGuiCommand::GameObjectModify {
+                    id,
+                    name: Some(new_name),
+                    active: None,
+                    tag: None,
+                    layer: None,
+                    is_static: None,
+                    parent_id: None,
+                    world_position_stays: None,
+                    sibling_index: None,
+                    undo_group_name: Some("Rename GameObject".into()),
+                },
                 "Rename GameObject",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::CancelRename => {
@@ -1429,8 +1437,22 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let args = build_create_args("GameObject", None, parent_id, scene, None);
-            bridge.mutate("gameobject_create", args, "Create Empty", true, true, false);
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCreate {
+                    name: "GameObject".into(),
+                    primitive: None,
+                    parent_id,
+                    scene,
+                    position: None,
+                    local_euler: None,
+                    components: Vec::new(),
+                    light_type: None,
+                    select: false,
+                    undo_group_name: None,
+                },
+                "Create Empty",
+                RefreshFlags::new(true, true, false),
+            );
         }
         HierarchyAction::CreatePrimitive {
             primitive,
@@ -1442,14 +1464,21 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let args = build_create_args(primitive, Some(primitive), parent_id, scene, None);
-            bridge.mutate(
-                "gameobject_create",
-                args,
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCreate {
+                    name: primitive.into(),
+                    primitive: Some(primitive.into()),
+                    parent_id,
+                    scene,
+                    position: None,
+                    local_euler: None,
+                    components: Vec::new(),
+                    light_type: None,
+                    select: false,
+                    undo_group_name: None,
+                },
                 format!("Create {primitive}"),
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::CreateLight {
@@ -1464,22 +1493,21 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let go_args = build_create_args(name, None, parent_id, scene, euler);
-            bridge.mutate(
-                "batch_execute",
-                json!({
-                    "undoGroupName": format!("Create {name}"),
-                    "operations": [
-                        { "tool": "gameobject_create", "arguments": go_args },
-                        { "tool": "component_add", "arguments": { "gameObjectId": "$0.id", "type": "Light" } },
-                        { "tool": "property_set", "arguments": { "targetId": "$1.id", "propertyPath": "m_Type", "value": light_type } },
-                        { "tool": "editor_selection_set", "arguments": { "id": "$0.id" } }
-                    ]
-                }),
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCreate {
+                    name: name.into(),
+                    primitive: None,
+                    parent_id,
+                    scene,
+                    position: None,
+                    local_euler: euler,
+                    components: vec!["Light".into()],
+                    light_type: Some(light_type),
+                    select: true,
+                    undo_group_name: Some(format!("Create {name}")),
+                },
                 format!("Create {name}"),
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::CreateWithComponent {
@@ -1493,21 +1521,21 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let go_args = build_create_args(name, None, parent_id, scene, None);
-            bridge.mutate(
-                "batch_execute",
-                json!({
-                    "undoGroupName": format!("Create {name}"),
-                    "operations": [
-                        { "tool": "gameobject_create", "arguments": go_args },
-                        { "tool": "component_add", "arguments": { "gameObjectId": "$0.id", "type": component } },
-                        { "tool": "editor_selection_set", "arguments": { "id": "$0.id" } }
-                    ]
-                }),
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCreate {
+                    name: name.into(),
+                    primitive: None,
+                    parent_id,
+                    scene,
+                    position: None,
+                    local_euler: None,
+                    components: vec![component.into()],
+                    light_type: None,
+                    select: true,
+                    undo_group_name: Some(format!("Create {name}")),
+                },
                 format!("Create {name}"),
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::CreateUi {
@@ -1520,50 +1548,46 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let mut map = serde_json::Map::new();
-            map.insert("kind".into(), json!(kind));
-            if let Some(pid) = parent_id {
-                map.insert("parentId".into(), json!(pid));
-            } else if let Some(s) = scene {
-                map.insert("scene".into(), json!(s));
-            }
-            bridge.mutate(
-                "ui_create",
-                Value::Object(map),
+            bridge.send_command(
+                NativeGuiCommand::UiCreate {
+                    kind: kind.into(),
+                    parent_id,
+                    scene,
+                },
                 format!("Create UI {kind}"),
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::Duplicate(id) => {
-            bridge.mutate(
-                "gameobject_duplicate",
-                json!({ "id": id }),
+            bridge.send_command(
+                NativeGuiCommand::GameObjectDuplicate { id },
                 "Duplicate",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::Delete(id) => {
-            bridge.mutate(
-                "gameobject_delete",
-                json!({ "id": id }),
+            bridge.send_command(
+                NativeGuiCommand::GameObjectDelete { id },
                 "Delete",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::ToggleActive(id, active) => {
-            bridge.mutate(
-                "gameobject_modify",
-                json!({ "id": id, "active": active }),
+            bridge.send_command(
+                NativeGuiCommand::GameObjectModify {
+                    id,
+                    name: None,
+                    active: Some(active),
+                    tag: None,
+                    layer: None,
+                    is_static: None,
+                    parent_id: None,
+                    world_position_stays: None,
+                    sibling_index: None,
+                    undo_group_name: None,
+                },
                 "Toggle Active",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::CreatePrefab { id, name } => {
@@ -1574,17 +1598,14 @@ fn apply_action(
                 "Assets"
             };
             let asset_path = format!("{folder}/{safe}.prefab");
-            bridge.mutate(
-                "prefab_create",
-                json!({
-                    "gameObjectId": id,
-                    "assetPath": asset_path,
-                    "connect": true,
-                }),
+            bridge.send_command(
+                NativeGuiCommand::PrefabCreate {
+                    game_object_id: id,
+                    asset_path: asset_path.clone(),
+                    connect: true,
+                },
                 "Create Prefab",
-                true,
-                true,
-                true,
+                RefreshFlags::new(true, true, true),
             );
             state.toast(format!("Created prefab {asset_path}"));
         }
@@ -1594,13 +1615,13 @@ fn apply_action(
             } else {
                 "OutermostRoot"
             };
-            bridge.mutate(
-                "prefab_unpack",
-                json!({ "id": id, "mode": mode }),
+            bridge.send_command(
+                NativeGuiCommand::PrefabUnpack {
+                    id,
+                    mode: mode.into(),
+                },
                 "Unpack Prefab",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::Reparent {
@@ -1615,26 +1636,21 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let mut map = serde_json::Map::new();
-            map.insert("id".into(), json!(drag_id));
-            map.insert(
-                "parentId".into(),
-                match new_parent_id {
-                    Some(pid) => json!(pid),
-                    None => Value::Null,
+            bridge.send_command(
+                NativeGuiCommand::GameObjectModify {
+                    id: drag_id,
+                    name: None,
+                    active: None,
+                    tag: None,
+                    layer: None,
+                    is_static: None,
+                    parent_id: Some(new_parent_id),
+                    world_position_stays: Some(true),
+                    sibling_index: sibling_index.map(|i| i as i32),
+                    undo_group_name: None,
                 },
-            );
-            map.insert("worldPositionStays".into(), json!(true));
-            if let Some(idx) = sibling_index {
-                map.insert("siblingIndex".into(), json!(idx));
-            }
-            bridge.mutate(
-                "gameobject_modify",
-                Value::Object(map),
                 "Reorder / Reparent",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::InstantiatePrefab {
@@ -1647,20 +1663,15 @@ fn apply_action(
             {
                 state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
             }
-            let mut map = serde_json::Map::new();
-            map.insert("assetPath".into(), json!(asset_path));
-            if let Some(pid) = parent_id {
-                map.insert("parentId".into(), json!(pid));
-            } else if let Some(s) = scene {
-                map.insert("scene".into(), json!(s));
-            }
-            bridge.mutate(
-                "prefab_instantiate",
-                Value::Object(map),
+            bridge.send_command(
+                NativeGuiCommand::PrefabInstantiate {
+                    asset_path,
+                    parent_id,
+                    scene,
+                    position: None,
+                },
                 "Instantiate Prefab",
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
         HierarchyAction::SaveScene {
@@ -1668,76 +1679,50 @@ fn apply_action(
             has_path,
         } => {
             if has_path {
-                bridge.mutate(
-                    "scene_save",
-                    json!({ "scene": scene_ref }),
+                bridge.send_command(
+                    NativeGuiCommand::SceneSave {
+                        scene: Some(scene_ref),
+                        path: None,
+                    },
                     "Save Scene",
-                    true,
-                    false,
-                    false,
+                    RefreshFlags::new(true, false, false),
                 );
                 state.toast("Scene saved");
             } else {
                 let fallback = format!("Assets/{}.unity", sanitize_filename(&scene_ref));
-                bridge.mutate(
-                    "scene_save",
-                    json!({ "scene": scene_ref, "path": fallback }),
+                bridge.send_command(
+                    NativeGuiCommand::SceneSave {
+                        scene: Some(scene_ref),
+                        path: Some(fallback.clone()),
+                    },
                     "Save Scene",
-                    true,
-                    false,
-                    true,
+                    RefreshFlags::new(true, false, true),
                 );
                 state.toast(format!("Saved scene to {fallback}"));
             }
         }
         HierarchyAction::SetActiveScene(scene_ref) => {
-            bridge.mutate(
-                "scene_set_active",
-                json!({ "scene": scene_ref }),
+            bridge.send_command(
+                NativeGuiCommand::SceneSetActive { scene: scene_ref },
                 "Set Active Scene",
-                true,
-                false,
-                false,
+                RefreshFlags::new(true, false, false),
             );
         }
         HierarchyAction::CloseScene { scene_ref, remove } => {
-            bridge.mutate(
-                "scene_close",
-                json!({ "scene": scene_ref, "remove": remove }),
+            bridge.send_command(
+                NativeGuiCommand::SceneClose {
+                    scene: Some(scene_ref),
+                    remove,
+                },
                 if remove {
                     "Remove Scene"
                 } else {
                     "Unload Scene"
                 },
-                true,
-                true,
-                false,
+                RefreshFlags::new(true, true, false),
             );
         }
     }
-}
-
-fn build_create_args(
-    name: &str,
-    primitive: Option<&str>,
-    parent_id: Option<String>,
-    scene: Option<String>,
-    local_euler: Option<[f32; 3]>,
-) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert("name".into(), json!(name));
-    if let Some(prim) = primitive {
-        map.insert("primitive".into(), json!(prim));
-    }
-    if let Some(pid) = parent_id {
-        map.insert("parentId".into(), json!(pid));
-    } else if let Some(s) = scene {
-        map.insert("scene".into(), json!(s));
-    }
-    if let Some(euler) = local_euler {
-        map.insert("localEulerAngles".into(), json!(euler));
-    }
-    Value::Object(map)
 }
 
 fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color32) {

@@ -3,7 +3,7 @@
 //! catalog, and Asset inspection.
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     imgui_stream,
     layout::EditorTab,
     panels::property_drawers::{self, PropTarget},
@@ -217,13 +217,21 @@ fn show_gameobject_inspector(
                     .on_hover_text("Active Self")
                     .changed()
                 {
-                    bridge.mutate(
-                        "gameobject_modify",
-                        json!({ "id": go_id, "active": active }),
+                    bridge.send_command(
+                        NativeGuiCommand::GameObjectModify {
+                            id: go_id.clone(),
+                            name: None,
+                            active: Some(active),
+                            tag: None,
+                            layer: None,
+                            is_static: None,
+                            parent_id: None,
+                            world_position_stays: None,
+                            sibling_index: None,
+                            undo_group_name: None,
+                        },
                         "Toggle Active",
-                        true,
-                        true,
-                        false,
+                        RefreshFlags::new(true, true, false),
                     );
                 }
 
@@ -246,13 +254,21 @@ fn show_gameobject_inspector(
                     if (resp.lost_focus() || enter) && name_buf.trim() != node.name {
                         let trimmed = name_buf.trim().to_string();
                         if !trimmed.is_empty() {
-                            bridge.mutate(
-                                "gameobject_modify",
-                                json!({ "id": go_id, "name": trimmed }),
+                            bridge.send_command(
+                                NativeGuiCommand::GameObjectModify {
+                                    id: go_id.clone(),
+                                    name: Some(trimmed),
+                                    active: None,
+                                    tag: None,
+                                    layer: None,
+                                    is_static: None,
+                                    parent_id: None,
+                                    world_position_stays: None,
+                                    sibling_index: None,
+                                    undo_group_name: None,
+                                },
                                 "Rename GameObject",
-                                true,
-                                true,
-                                false,
+                                RefreshFlags::new(true, true, false),
                             );
                         }
                     }
@@ -267,17 +283,15 @@ fn show_gameobject_inspector(
                     .changed()
                 {
                     let flags: i64 = if is_static { i32::MAX as i64 } else { 0 };
-                    bridge.mutate(
-                        "property_set",
-                        json!({
-                            "targetId": go_id,
-                            "propertyPath": "m_StaticEditorFlags",
-                            "value": flags,
-                        }),
+                    bridge.send_command(
+                        NativeGuiCommand::PropertySet {
+                            target_id: go_id.clone(),
+                            property_path: "m_StaticEditorFlags".into(),
+                            value: json!(flags),
+                            undo_group_name: None,
+                        },
                         "Toggle Static",
-                        true,
-                        true,
-                        false,
+                        RefreshFlags::new(true, true, false),
                     );
                 }
             });
@@ -318,13 +332,21 @@ fn show_gameobject_inspector(
                             if ui.selectable_label(&node.tag == tag, tag).clicked()
                                 && &node.tag != tag
                             {
-                                bridge.mutate(
-                                    "gameobject_modify",
-                                    json!({ "id": go_id, "tag": tag }),
+                                bridge.send_command(
+                                    NativeGuiCommand::GameObjectModify {
+                                        id: go_id.clone(),
+                                        name: None,
+                                        active: None,
+                                        tag: Some(tag.clone()),
+                                        layer: None,
+                                        is_static: None,
+                                        parent_id: None,
+                                        world_position_stays: None,
+                                        sibling_index: None,
+                                        undo_group_name: None,
+                                    },
                                     "Change Tag",
-                                    true,
-                                    true,
-                                    false,
+                                    RefreshFlags::new(true, true, false),
                                 );
                             }
                         }
@@ -347,13 +369,21 @@ fn show_gameobject_inspector(
                                 .clicked()
                                 && node.layer != idx
                             {
-                                bridge.mutate(
-                                    "gameobject_modify",
-                                    json!({ "id": go_id, "layer": idx }),
+                                bridge.send_command(
+                                    NativeGuiCommand::GameObjectModify {
+                                        id: go_id.clone(),
+                                        name: None,
+                                        active: None,
+                                        tag: None,
+                                        layer: Some(idx),
+                                        is_static: None,
+                                        parent_id: None,
+                                        world_position_stays: None,
+                                        sibling_index: None,
+                                        undo_group_name: None,
+                                    },
                                     "Change Layer",
-                                    true,
-                                    true,
-                                    false,
+                                    RefreshFlags::new(true, true, false),
                                 );
                             }
                         }
@@ -505,13 +535,9 @@ fn show_prefab_bar(
                     {
                         state.prefab_overrides_popup_open = !state.prefab_overrides_popup_open;
                         if state.prefab_overrides_popup_open {
-                            bridge.request(
-                                "prefab_overrides_get",
-                                json!({ "id": go_id }),
-                                RequestTag::PrefabOverrides {
-                                    go_id: go_id.clone(),
-                                },
-                            );
+                            bridge.request_native(NativeGuiRequest::PrefabOverrides {
+                                go_id: go_id.clone(),
+                            });
                         }
                     }
 
@@ -559,13 +585,12 @@ fn show_prefab_bar(
                             .on_hover_text("Open Prefab asset for editing")
                             .clicked()
                         {
-                            bridge.mutate(
-                                "prefab_edit_open",
-                                json!({ "assetPath": prefab_path }),
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabEditOpen {
+                                    asset_path: prefab_path.clone(),
+                                },
                                 "Open Prefab",
-                                true,
-                                true,
-                                false,
+                                RefreshFlags::new(true, true, false),
                             );
                             state.toast(format!("Opened prefab {prefab_path}"));
                         }
@@ -666,39 +691,35 @@ fn show_prefab_bar(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     if ui.small_button("Apply").clicked() {
-                                                        let mut args = json!({ "id": go_id });
-                                                        if let Some(tid) = &resolved_target_id {
-                                                            args["targetId"] = json!(tid);
-                                                            if !entry.property_path.is_empty() {
-                                                                args["propertyPath"] =
-                                                                    json!(entry.property_path);
-                                                            }
-                                                        }
-                                                        bridge.mutate(
-                                                            "prefab_override_apply",
-                                                            args,
+                                                        let prop_path =
+                                                            (!entry.property_path.is_empty()
+                                                                && resolved_target_id.is_some())
+                                                            .then(|| entry.property_path.clone());
+                                                        bridge.send_command(
+                                                            NativeGuiCommand::PrefabOverrideApply {
+                                                                id: go_id.clone(),
+                                                                target_id: resolved_target_id
+                                                                    .clone(),
+                                                                property_path: prop_path,
+                                                            },
                                                             "Apply Prefab Override",
-                                                            true,
-                                                            true,
-                                                            true,
+                                                            RefreshFlags::new(true, true, true),
                                                         );
                                                     }
                                                     if ui.small_button("Revert").clicked() {
-                                                        let mut args = json!({ "id": go_id });
-                                                        if let Some(tid) = &resolved_target_id {
-                                                            args["targetId"] = json!(tid);
-                                                            if !entry.property_path.is_empty() {
-                                                                args["propertyPath"] =
-                                                                    json!(entry.property_path);
-                                                            }
-                                                        }
-                                                        bridge.mutate(
-                                                            "prefab_override_revert",
-                                                            args,
+                                                        let prop_path =
+                                                            (!entry.property_path.is_empty()
+                                                                && resolved_target_id.is_some())
+                                                            .then(|| entry.property_path.clone());
+                                                        bridge.send_command(
+                                                            NativeGuiCommand::PrefabOverrideRevert {
+                                                                id: go_id.clone(),
+                                                                target_id: resolved_target_id
+                                                                    .clone(),
+                                                                property_path: prop_path,
+                                                            },
                                                             "Revert Prefab Override",
-                                                            true,
-                                                            true,
-                                                            false,
+                                                            RefreshFlags::new(true, true, false),
                                                         );
                                                     }
                                                 },
@@ -720,13 +741,14 @@ fn show_prefab_bar(
                         )
                         .clicked()
                     {
-                        bridge.mutate(
-                            "prefab_override_revert",
-                            json!({ "id": go_id }),
+                        bridge.send_command(
+                            NativeGuiCommand::PrefabOverrideRevert {
+                                id: go_id.clone(),
+                                target_id: None,
+                                property_path: None,
+                            },
                             "Revert All Overrides",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                         state.prefab_overrides_popup_open = false;
                     }
@@ -743,13 +765,14 @@ fn show_prefab_bar(
                             )
                             .clicked()
                         {
-                            bridge.mutate(
-                                "prefab_override_apply",
-                                json!({ "id": go_id }),
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabOverrideApply {
+                                    id: go_id.clone(),
+                                    target_id: None,
+                                    property_path: None,
+                                },
                                 "Apply All Overrides",
-                                true,
-                                true,
-                                true,
+                                RefreshFlags::new(true, true, true),
                             );
                             state.prefab_overrides_popup_open = false;
                         }
@@ -879,13 +902,13 @@ fn show_component_card(
                                 .on_hover_text("Component enabled")
                                 .changed()
                         {
-                            bridge.mutate(
-                                "component_set_enabled",
-                                json!({ "id": comp_id, "enabled": enabled }),
+                            bridge.send_command(
+                                NativeGuiCommand::ComponentSetEnabled {
+                                    id: comp_id.clone(),
+                                    enabled,
+                                },
                                 format!("Toggle {}", comp.short_name),
-                                true,
-                                true,
-                                false,
+                                RefreshFlags::new(true, true, false),
                             );
                         }
 
@@ -1081,31 +1104,28 @@ fn show_component_card(
     }
 
     if action_remove {
-        bridge.mutate(
-            "component_remove",
-            json!({ "id": comp_id }),
+        bridge.send_command(
+            NativeGuiCommand::ComponentRemove { id: comp_id },
             format!("Remove {}", comp.short_name),
-            true,
-            true,
-            false,
+            RefreshFlags::new(true, true, false),
         );
     } else if action_move_up {
-        bridge.mutate(
-            "component_reorder",
-            json!({ "id": comp_id, "direction": "up" }),
+        bridge.send_command(
+            NativeGuiCommand::ComponentReorder {
+                id: comp_id,
+                direction: "up".into(),
+            },
             format!("Move {} Up", comp.short_name),
-            true,
-            true,
-            false,
+            RefreshFlags::new(true, true, false),
         );
     } else if action_move_down {
-        bridge.mutate(
-            "component_reorder",
-            json!({ "id": comp_id, "direction": "down" }),
+        bridge.send_command(
+            NativeGuiCommand::ComponentReorder {
+                id: comp_id,
+                direction: "down".into(),
+            },
             format!("Move {} Down", comp.short_name),
-            true,
-            true,
-            false,
+            RefreshFlags::new(true, true, false),
         );
     } else if action_copy {
         if let Some(props) = state.inspected_component_props.get(&comp_id).cloned() {
@@ -1123,17 +1143,15 @@ fn show_component_card(
                 {
                     continue;
                 }
-                bridge.mutate(
-                    "property_set",
-                    json!({
-                        "targetId": comp_id,
-                        "propertyPath": prop.property_path,
-                        "value": prop.value,
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::PropertySet {
+                        target_id: comp_id.clone(),
+                        property_path: prop.property_path,
+                        value: prop.value,
+                        undo_group_name: None,
+                    },
                     format!("Paste {}", comp.short_name),
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             state.toast(format!("Pasted {} values", comp.short_name));
@@ -1143,17 +1161,15 @@ fn show_component_card(
             let mut reset_count = 0usize;
             for prop in &props {
                 if let Some(default_val) = default_reset_value_for_prop(prop) {
-                    bridge.mutate(
-                        "property_set",
-                        json!({
-                            "targetId": comp_id,
-                            "propertyPath": prop.property_path,
-                            "value": default_val,
-                        }),
+                    bridge.send_command(
+                        NativeGuiCommand::PropertySet {
+                            target_id: comp_id.clone(),
+                            property_path: prop.property_path.clone(),
+                            value: default_val,
+                            undo_group_name: None,
+                        },
                         format!("Reset {}", comp.short_name),
-                        false,
-                        true,
-                        false,
+                        RefreshFlags::new(false, true, false),
                     );
                     reset_count += 1;
                 }
@@ -1311,16 +1327,13 @@ fn show_add_component_popup(
     state.add_component_open = open;
 
     if let Some(comp_type) = chosen_type {
-        bridge.mutate(
-            "component_add",
-            json!({
-                "gameObjectId": go_id,
-                "type": comp_type,
-            }),
+        bridge.send_command(
+            NativeGuiCommand::ComponentAdd {
+                game_object_id: go_id.into(),
+                type_name: comp_type.clone(),
+            },
             format!("Add {comp_type}"),
-            true,
-            true,
-            false,
+            RefreshFlags::new(true, true, false),
         );
         state.add_component_open = false;
         state.add_component_search.clear();
@@ -1424,13 +1437,12 @@ fn show_asset_inspector(
                         )
                         .clicked()
                     {
-                        bridge.mutate(
-                            "asset_reimport",
-                            json!({ "path": asset_path }),
+                        bridge.send_command(
+                            NativeGuiCommand::AssetReimport {
+                                path: asset_path.to_string(),
+                            },
                             "Reimport Asset",
-                            false,
-                            true,
-                            true,
+                            RefreshFlags::new(false, true, true),
                         );
                         state.toast(format!("Reimporting {file_name}"));
                     }

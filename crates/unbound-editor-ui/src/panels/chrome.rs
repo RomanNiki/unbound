@@ -3,7 +3,7 @@
 //! and clean Unity-style bottom Status Bar.
 
 use crate::{
-    bridge::EditorBridge,
+    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
     layout::{EditorDockLayout, EditorTab, LayoutPreset},
     shortcuts,
     state::{AssetEntry, DynamicMenuItem, EditorState, EditorTool},
@@ -72,24 +72,24 @@ pub fn show_menu_bar(
                 ui.menu_button("File", |ui| {
                     ui.set_min_width(210.0);
                     if ui.button("New Scene").clicked() {
-                        bridge.mutate(
-                            "scene_new",
-                            json!({ "setup": "DefaultGameObjects", "mode": "Single" }),
+                        bridge.send_command(
+                            NativeGuiCommand::SceneNew {
+                                setup: "DefaultGameObjects".into(),
+                                mode: "Single".into(),
+                            },
                             "New Scene",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                         ui.close();
                     }
                     if ui.button("New Empty Scene").clicked() {
-                        bridge.mutate(
-                            "scene_new",
-                            json!({ "setup": "EmptyScene", "mode": "Single" }),
+                        bridge.send_command(
+                            NativeGuiCommand::SceneNew {
+                                setup: "EmptyScene".into(),
+                                mode: "Single".into(),
+                            },
                             "New Empty Scene",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                         ui.close();
                     }
@@ -100,18 +100,22 @@ pub fn show_menu_bar(
                     }
                     ui.separator();
                     if menu_item_shortcut(ui, "Save", &format!("{cmd}+S"), true) {
-                        bridge.mutate("scene_save", json!({}), "Save Scene", true, false, false);
+                        bridge.send_command(
+                            NativeGuiCommand::SceneSave {
+                                scene: None,
+                                path: None,
+                            },
+                            "Save Scene",
+                            RefreshFlags::new(true, false, false),
+                        );
                         state.toast("Scene saved");
                         ui.close();
                     }
                     if ui.button("Save All").clicked() {
-                        bridge.mutate(
-                            "scene_save_all",
-                            json!({}),
+                        bridge.send_command(
+                            NativeGuiCommand::SceneSaveAll,
                             "Save All Scenes",
-                            true,
-                            false,
-                            false,
+                            RefreshFlags::new(true, false, false),
                         );
                         state.toast("All scenes saved");
                         ui.close();
@@ -133,24 +137,29 @@ pub fn show_menu_bar(
                 ui.menu_button("Edit", |ui| {
                     ui.set_min_width(220.0);
                     if menu_item_shortcut(ui, "Undo", &format!("{cmd}+Z"), true) {
-                        bridge.mutate("undo", json!({}), "Undo", true, true, false);
+                        bridge.send_command(
+                            NativeGuiCommand::Undo { steps: 1 },
+                            "Undo",
+                            RefreshFlags::new(true, true, false),
+                        );
                         ui.close();
                     }
                     if menu_item_shortcut(ui, "Redo", &format!("{cmd}+Shift+Z"), true) {
-                        bridge.mutate("redo", json!({}), "Redo", true, true, false);
+                        bridge.send_command(
+                            NativeGuiCommand::Redo { steps: 1 },
+                            "Redo",
+                            RefreshFlags::new(true, true, false),
+                        );
                         ui.close();
                     }
                     ui.separator();
                     let has_sel = state.active_selection_id.is_some();
                     if menu_item_shortcut(ui, "Duplicate", &format!("{cmd}+D"), has_sel) {
                         if let Some(id) = state.active_selection_id.clone() {
-                            bridge.mutate(
-                                "gameobject_duplicate",
-                                json!({ "id": id }),
+                            bridge.send_command(
+                                NativeGuiCommand::GameObjectDuplicate { id },
                                 "Duplicate",
-                                true,
-                                true,
-                                false,
+                                RefreshFlags::new(true, true, false),
                             );
                         }
                         ui.close();
@@ -167,13 +176,10 @@ pub fn show_menu_bar(
                         !state.selected_ids.is_empty(),
                     ) {
                         for id in state.selected_ids.clone() {
-                            bridge.mutate(
-                                "gameobject_delete",
-                                json!({ "id": id }),
+                            bridge.send_command(
+                                NativeGuiCommand::GameObjectDelete { id },
                                 "Delete",
-                                true,
-                                true,
-                                false,
+                                RefreshFlags::new(true, true, false),
                             );
                         }
                         ui.close();
@@ -208,13 +214,10 @@ pub fn show_menu_bar(
                         &format!("{cmd}+Alt+P"),
                         state.status.is_playing,
                     ) {
-                        bridge.mutate(
-                            "play_step",
-                            json!({ "frames": 1 }),
+                        bridge.send_command(
+                            NativeGuiCommand::PlayStep { frames: 1 },
                             "Step Frame",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                         ui.close();
                     }
@@ -256,13 +259,16 @@ pub fn show_menu_bar(
                     ui.menu_button("Create", |ui| {
                         if ui.button("Folder").clicked() {
                             let path = unique_asset_path(&state.assets, &folder, "New Folder", "");
-                            bridge.mutate(
-                                "asset_create",
-                                json!({ "kind": "folder", "path": path }),
+                            bridge.send_command(
+                                NativeGuiCommand::AssetCreate {
+                                    kind: "folder".into(),
+                                    path,
+                                    shader: None,
+                                    contents: None,
+                                    type_name: None,
+                                },
                                 "Create Folder",
-                                false,
-                                false,
-                                true,
+                                RefreshFlags::new(false, false, true),
                             );
                             ui.close();
                         }
@@ -273,68 +279,70 @@ pub fn show_menu_bar(
                                 "NewBehaviourScript",
                                 ".cs",
                             );
-                            bridge.mutate(
-                                "asset_create",
-                                json!({ "kind": "script", "path": path }),
+                            bridge.send_command(
+                                NativeGuiCommand::AssetCreate {
+                                    kind: "script".into(),
+                                    path,
+                                    shader: None,
+                                    contents: None,
+                                    type_name: None,
+                                },
                                 "Create C# Script",
-                                false,
-                                false,
-                                true,
+                                RefreshFlags::new(false, false, true),
                             );
                             ui.close();
                         }
                         if ui.button("Material").clicked() {
                             let path =
                                 unique_asset_path(&state.assets, &folder, "New Material", ".mat");
-                            bridge.mutate(
-                                "asset_create",
-                                json!({ "kind": "material", "path": path }),
+                            bridge.send_command(
+                                NativeGuiCommand::AssetCreate {
+                                    kind: "material".into(),
+                                    path,
+                                    shader: None,
+                                    contents: None,
+                                    type_name: None,
+                                },
                                 "Create Material",
-                                false,
-                                false,
-                                true,
+                                RefreshFlags::new(false, false, true),
                             );
                             ui.close();
                         }
                         if ui.button("Scene").clicked() {
                             let path =
                                 unique_asset_path(&state.assets, &folder, "New Scene", ".unity");
-                            bridge.mutate(
-                                "asset_create",
-                                json!({
-                                    "kind": "text",
-                                    "path": path,
-                                    "contents": MINIMAL_SCENE_YAML,
-                                }),
+                            bridge.send_command(
+                                NativeGuiCommand::AssetCreate {
+                                    kind: "text".into(),
+                                    path,
+                                    shader: None,
+                                    contents: Some(MINIMAL_SCENE_YAML.into()),
+                                    type_name: None,
+                                },
                                 "Create Scene",
-                                false,
-                                false,
-                                true,
+                                RefreshFlags::new(false, false, true),
                             );
                             ui.close();
                         }
                     });
                     ui.separator();
                     if ui.button("Refresh").clicked() {
-                        bridge.mutate(
-                            "asset_refresh",
-                            json!({}),
+                        bridge.send_command(
+                            NativeGuiCommand::AssetRefresh,
                             "Refresh Assets",
-                            false,
-                            false,
-                            true,
+                            RefreshFlags::new(false, false, true),
                         );
                         state.toast("Assets refreshed");
                         ui.close();
                     }
                     if ui.button("Recompile Scripts").clicked() {
-                        bridge.mutate(
-                            "scripts_compile",
-                            json!({ "reload": true }),
+                        bridge.send_command(
+                            NativeGuiCommand::ScriptsCompile {
+                                reload: true,
+                                force: false,
+                            },
                             "Recompile Scripts",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                         state.toast("Compiling scripts...");
                         ui.close();
@@ -348,32 +356,43 @@ pub fn show_menu_bar(
                     let parent_id = state.active_selection_id.clone();
 
                     if menu_item_shortcut(ui, "Create Empty", &format!("{cmd}+Shift+N"), true) {
-                        let args = match &parent_id {
-                            Some(pid) => json!({ "name": "GameObject", "parentId": pid }),
-                            None => json!({ "name": "GameObject" }),
-                        };
-                        bridge.mutate("gameobject_create", args, "Create Empty", true, true, false);
+                        bridge.send_command(
+                            NativeGuiCommand::GameObjectCreate {
+                                name: "GameObject".into(),
+                                primitive: None,
+                                parent_id: parent_id.clone(),
+                                scene: None,
+                                position: None,
+                                local_euler: None,
+                                components: Vec::new(),
+                                light_type: None,
+                                select: false,
+                                undo_group_name: None,
+                            },
+                            "Create Empty",
+                            RefreshFlags::new(true, true, false),
+                        );
                         ui.close();
                     }
 
                     ui.menu_button("3D Object", |ui| {
                         for prim in ["Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"] {
                             if ui.button(prim).clicked() {
-                                let args = match &parent_id {
-                                    Some(pid) => json!({
-                                        "name": prim,
-                                        "primitive": prim,
-                                        "parentId": pid,
-                                    }),
-                                    None => json!({ "name": prim, "primitive": prim }),
-                                };
-                                bridge.mutate(
-                                    "gameobject_create",
-                                    args,
+                                bridge.send_command(
+                                    NativeGuiCommand::GameObjectCreate {
+                                        name: prim.into(),
+                                        primitive: Some(prim.into()),
+                                        parent_id: parent_id.clone(),
+                                        scene: None,
+                                        position: None,
+                                        local_euler: None,
+                                        components: Vec::new(),
+                                        light_type: None,
+                                        select: false,
+                                        undo_group_name: None,
+                                    },
                                     format!("Create {prim}"),
-                                    true,
-                                    true,
-                                    false,
+                                    RefreshFlags::new(true, true, false),
                                 );
                                 ui.close();
                             }
@@ -434,17 +453,14 @@ pub fn show_menu_bar(
                             ("Button", "button"),
                         ] {
                             if ui.button(label).clicked() {
-                                let args = match &parent_id {
-                                    Some(pid) => json!({ "kind": kind, "parentId": pid }),
-                                    None => json!({ "kind": kind }),
-                                };
-                                bridge.mutate(
-                                    "ui_create",
-                                    args,
+                                bridge.send_command(
+                                    NativeGuiCommand::UiCreate {
+                                        kind: kind.into(),
+                                        parent_id: parent_id.clone(),
+                                        scene: None,
+                                    },
                                     format!("Create UI {label}"),
-                                    true,
-                                    true,
-                                    false,
+                                    RefreshFlags::new(true, true, false),
                                 );
                                 ui.close();
                             }
@@ -458,31 +474,31 @@ pub fn show_menu_bar(
                         .clicked()
                     {
                         if let Some(id) = state.active_selection_id.clone() {
-                            bridge.mutate(
-                                "transform_set",
-                                json!({
-                                    "id": id,
-                                    "space": "world",
-                                    "position": state.scene_cam_pos,
-                                    "eulerAngles": state.scene_cam_euler,
-                                }),
+                            bridge.send_command(
+                                NativeGuiCommand::TransformSet {
+                                    id,
+                                    space: "world".into(),
+                                    position: Some(state.scene_cam_pos),
+                                    local_position: None,
+                                    euler_angles: Some(state.scene_cam_euler),
+                                    local_euler_angles: None,
+                                    local_scale: None,
+                                    undo_group_name: None,
+                                },
                                 "Align With View",
-                                false,
-                                true,
-                                false,
+                                RefreshFlags::new(false, true, false),
                             );
                         }
                         ui.close();
                     }
                     if menu_item_shortcut(ui, "Frame Selected", "F", has_sel) {
                         if let Some(id) = state.active_selection_id.clone() {
-                            bridge.mutate(
-                                "editor_camera_focus",
-                                json!({ "targetId": id }),
+                            bridge.send_command(
+                                NativeGuiCommand::EditorCameraFocus {
+                                    target_id: Some(id),
+                                },
                                 "Frame Selected",
-                                false,
-                                false,
-                                false,
+                                RefreshFlags::NONE,
                             );
                         }
                         ui.close();
@@ -866,13 +882,13 @@ pub fn show_toolbar(
                         if widgets::toolbar_icon_btn(ui, &theme, active, false, icon, tip).clicked()
                         {
                             state.active_tool = tool;
-                            bridge.mutate(
-                                "editor_tool_set",
-                                json!({ "tool": tool.as_mcp_str() }),
+                            bridge.send_command(
+                                NativeGuiCommand::EditorToolSet {
+                                    tool: Some(tool.as_mcp_str().into()),
+                                    pivot_space: None,
+                                },
                                 format!("Set {}", tool.display_name()),
-                                false,
-                                false,
-                                false,
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -892,13 +908,12 @@ pub fn show_toolbar(
                     .clicked()
                     {
                         state.pivot_mode = state.pivot_mode.toggle();
-                        bridge.mutate(
-                            "editor_camera_set",
-                            json!({ "pivotMode": state.pivot_mode.as_mcp_str() }),
+                        bridge.send_command(
+                            NativeGuiCommand::EditorCameraSet {
+                                patch: json!({ "pivotMode": state.pivot_mode.as_mcp_str() }),
+                            },
                             "Toggle Pivot Mode",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
                     if widgets::toolbar_label(
@@ -912,13 +927,13 @@ pub fn show_toolbar(
                     .clicked()
                     {
                         state.pivot_space = state.pivot_space.toggle();
-                        bridge.mutate(
-                            "editor_tool_set",
-                            json!({ "pivotSpace": state.pivot_space.as_mcp_str() }),
+                        bridge.send_command(
+                            NativeGuiCommand::EditorToolSet {
+                                tool: None,
+                                pivot_space: Some(state.pivot_space.as_mcp_str().into()),
+                            },
                             "Toggle Pivot Space",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
                 });
@@ -1043,13 +1058,10 @@ pub fn show_toolbar(
                     )
                     .clicked()
                     {
-                        bridge.mutate(
-                            "play_step",
-                            json!({ "frames": 1 }),
+                        bridge.send_command(
+                            NativeGuiCommand::PlayStep { frames: 1 },
                             "Step Frame",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                     }
                 });
@@ -1218,12 +1230,20 @@ fn menu_item_shortcut(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -
 
 fn toggle_play(state: &mut EditorState, bridge: &EditorBridge) {
     if state.status.is_playing {
-        bridge.mutate("play_stop", json!({}), "Stop Play", true, true, false);
+        bridge.send_command(
+            NativeGuiCommand::PlayStop,
+            "Stop Play",
+            RefreshFlags::new(true, true, false),
+        );
     } else {
         if state.console_clear_on_play {
             let _ = bridge.shared().console_clear();
         }
-        bridge.mutate("play_enter", json!({}), "Enter Play", true, true, false);
+        bridge.send_command(
+            NativeGuiCommand::PlayEnter,
+            "Enter Play",
+            RefreshFlags::new(true, true, false),
+        );
     }
 }
 
@@ -1231,22 +1251,22 @@ fn toggle_pause(state: &mut EditorState, bridge: &EditorBridge) {
     if !state.status.is_playing {
         return;
     }
-    let tool = if state.status.is_paused {
-        "play_resume"
+    let cmd = if state.status.is_paused {
+        NativeGuiCommand::PlayResume
     } else {
-        "play_pause"
+        NativeGuiCommand::PlayPause
     };
-    bridge.mutate(tool, json!({}), "Toggle Pause", false, false, false);
+    bridge.send_command(cmd, "Toggle Pause", RefreshFlags::NONE);
 }
 
 fn add_component(bridge: &EditorBridge, go_id: &str, comp_type: &str) {
-    bridge.mutate(
-        "component_add",
-        json!({ "gameObjectId": go_id, "type": comp_type }),
+    bridge.send_command(
+        NativeGuiCommand::ComponentAdd {
+            game_object_id: go_id.into(),
+            type_name: comp_type.into(),
+        },
         format!("Add {comp_type}"),
-        true,
-        true,
-        false,
+        RefreshFlags::new(true, true, false),
     );
 }
 
@@ -1256,33 +1276,21 @@ fn create_object_with_components(
     components: &[&str],
     parent_id: Option<&str>,
 ) {
-    let mut create_args = json!({ "name": name });
-    if let Some(pid) = parent_id {
-        create_args["parentId"] = json!(pid);
-    }
-    let mut ops = vec![json!({
-        "tool": "gameobject_create",
-        "arguments": create_args,
-    })];
-    for comp in components {
-        ops.push(json!({
-            "tool": "component_add",
-            "arguments": {
-                "gameObjectId": "$0.id",
-                "type": comp,
-            },
-        }));
-    }
-    bridge.mutate(
-        "batch_execute",
-        json!({
-            "operations": ops,
-            "undoGroupName": format!("Create {name}"),
-        }),
+    bridge.send_command(
+        NativeGuiCommand::GameObjectCreate {
+            name: name.into(),
+            primitive: None,
+            parent_id: parent_id.map(str::to_string),
+            scene: None,
+            position: None,
+            local_euler: None,
+            components: components.iter().map(|c| (*c).to_string()).collect(),
+            light_type: None,
+            select: false,
+            undo_group_name: Some(format!("Create {name}")),
+        },
         format!("Create {name}"),
-        true,
-        true,
-        false,
+        RefreshFlags::new(true, true, false),
     );
 }
 
@@ -1292,41 +1300,21 @@ fn create_light_object(
     light_type: i32,
     parent_id: Option<&str>,
 ) {
-    let mut create_args = json!({ "name": name });
-    if let Some(pid) = parent_id {
-        create_args["parentId"] = json!(pid);
-    }
-    let ops = vec![
-        json!({
-            "tool": "gameobject_create",
-            "arguments": create_args,
-        }),
-        json!({
-            "tool": "component_add",
-            "arguments": {
-                "gameObjectId": "$0.id",
-                "type": "Light",
-            },
-        }),
-        json!({
-            "tool": "property_set",
-            "arguments": {
-                "targetId": "$1.id",
-                "propertyPath": "m_Type",
-                "value": light_type,
-            },
-        }),
-    ];
-    bridge.mutate(
-        "batch_execute",
-        json!({
-            "operations": ops,
-            "undoGroupName": format!("Create {name}"),
-        }),
+    bridge.send_command(
+        NativeGuiCommand::GameObjectCreate {
+            name: name.into(),
+            primitive: None,
+            parent_id: parent_id.map(str::to_string),
+            scene: None,
+            position: None,
+            local_euler: None,
+            components: vec!["Light".into()],
+            light_type: Some(light_type),
+            select: false,
+            undo_group_name: Some(format!("Create {name}")),
+        },
         format!("Create {name}"),
-        true,
-        true,
-        false,
+        RefreshFlags::new(true, true, false),
     );
 }
 
@@ -1511,13 +1499,12 @@ fn render_menu_tree(ui: &mut Ui, node: &MenuNode, bridge: &EditorBridge) {
                     .add_enabled(item.enabled, egui::Button::new(label))
                     .clicked()
                 {
-                    bridge.mutate(
-                        "menu_execute",
-                        json!({ "path": item.path }),
+                    bridge.send_command(
+                        NativeGuiCommand::MenuExecute {
+                            path: item.path.clone(),
+                        },
                         item.path.clone(),
-                        true,
-                        true,
-                        true,
+                        RefreshFlags::new(true, true, true),
                     );
                     ui.close();
                 }

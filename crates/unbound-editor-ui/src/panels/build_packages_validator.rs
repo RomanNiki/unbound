@@ -1,13 +1,13 @@
 //! Package Manager and Scene Validator.
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     state::EditorState,
     theme::Theme,
     widgets::{self, IconKind},
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 // ── Package Manager ──────────────────────────────────────────────────────────────────────────────
 
@@ -77,7 +77,7 @@ pub fn show_package_manager(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                         )
                         .clicked()
                     {
-                        bridge.request("packages_list", json!({}), RequestTag::PackagesList);
+                        bridge.request_native(NativeGuiRequest::PackagesList);
                     }
                 });
             });
@@ -212,7 +212,7 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
                     )
                     .clicked()
                 {
-                    bridge.request("scene_validate", json!({}), RequestTag::SceneValidate);
+                    bridge.request_native(NativeGuiRequest::SceneValidate);
                     state.toast("Running scene validation...");
                 }
 
@@ -431,21 +431,21 @@ pub fn show_scene_validator(ui: &mut Ui, state: &mut EditorState, bridge: &Edito
             state.selected_ids = vec![id.clone()];
             state.selected_asset_path = None;
             state.inspector_dirty = true;
-            bridge.mutate(
-                "editor_selection_set",
-                json!({ "id": id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorSelectionSet {
+                    clear: false,
+                    ids: vec![id.clone()],
+                    active_id: None,
+                },
                 "Select Validation Target",
-                false,
-                true,
-                false,
+                RefreshFlags::new(false, true, false),
             );
-            bridge.mutate(
-                "editor_camera_focus",
-                json!({ "targetId": id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorCameraFocus {
+                    target_id: Some(id),
+                },
                 "Focus Validation Target",
-                false,
-                false,
-                false,
+                RefreshFlags::NONE,
             );
         } else {
             state.toast(format!(

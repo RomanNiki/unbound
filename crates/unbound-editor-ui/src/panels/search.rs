@@ -3,7 +3,7 @@
 //! commands, and Standard Editor Windows with filter chips and Up/Down/Enter/Escape navigation.
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     layout::EditorTab,
     state::{EditorState, GameObjectNode},
     theme::Theme,
@@ -13,7 +13,6 @@ use egui::{
     Align2, Color32, Context, CornerRadius, FontId, Id, Key, Margin, Order, Rect, Sense, Shadow,
     Stroke, Ui, pos2, vec2,
 };
-use serde_json::json;
 
 const FILTER_CHIPS: &[&str] = &["All", "Hierarchy", "Assets", "Files", "Menus", "Windows"];
 const MAX_RESULTS: usize = 100;
@@ -643,21 +642,21 @@ fn execute_target(target: &SearchTarget, state: &mut EditorState, bridge: &Edito
             state.active_selection_id = Some(id.clone());
             state.selected_asset_path = None;
             state.inspector_dirty = true;
-            bridge.mutate(
-                "editor_selection_set",
-                json!({ "id": id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorSelectionSet {
+                    clear: false,
+                    ids: vec![id.clone()],
+                    active_id: None,
+                },
                 "Quick Search Select",
-                false,
-                true,
-                false,
+                RefreshFlags::new(false, true, false),
             );
-            bridge.mutate(
-                "editor_camera_focus",
-                json!({ "targetId": id }),
+            bridge.send_command(
+                NativeGuiCommand::EditorCameraFocus {
+                    target_id: Some(id.clone()),
+                },
                 "Quick Search Focus",
-                false,
-                false,
-                false,
+                RefreshFlags::NONE,
             );
         }
         SearchTarget::Asset {
@@ -679,63 +678,54 @@ fn execute_target(target: &SearchTarget, state: &mut EditorState, bridge: &Edito
             state.active_selection_id = None;
             state.inspector_dirty = true;
             if had_go {
-                bridge.mutate(
-                    "editor_selection_set",
-                    json!({ "clear": true }),
+                bridge.send_command(
+                    NativeGuiCommand::EditorSelectionSet {
+                        clear: true,
+                        ids: Vec::new(),
+                        active_id: None,
+                    },
                     "Select Asset",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
 
             let lower = path.to_ascii_lowercase();
             if lower.ends_with(".unity") {
-                bridge.mutate(
-                    "scene_open",
-                    json!({ "path": path, "mode": "Single" }),
+                bridge.send_command(
+                    NativeGuiCommand::SceneOpen {
+                        path: path.clone(),
+                        mode: "Single".into(),
+                    },
                     "Open Scene",
-                    true,
-                    true,
-                    false,
+                    RefreshFlags::new(true, true, false),
                 );
             } else if lower.ends_with(".prefab") {
-                bridge.mutate(
-                    "prefab_edit_open",
-                    json!({ "assetPath": path }),
+                bridge.send_command(
+                    NativeGuiCommand::PrefabEditOpen {
+                        asset_path: path.clone(),
+                    },
                     "Open Prefab",
-                    true,
-                    true,
-                    false,
+                    RefreshFlags::new(true, true, false),
                 );
             } else if lower.ends_with(".anim") {
                 state.animation_clip_path = path.clone();
-                bridge.request(
-                    "animation_clip_get",
-                    json!({ "path": path }),
-                    RequestTag::AnimationClip { path: path.clone() },
-                );
+                bridge.request_native(NativeGuiRequest::AnimationClipGet { path: path.clone() });
                 state.open_tab(EditorTab::Animation);
             } else if lower.ends_with(".controller") {
                 state.animator_controller_path = path.clone();
-                bridge.request(
-                    "animator_controller_inspect",
-                    json!({ "path": path }),
-                    RequestTag::AnimatorController { path: path.clone() },
-                );
+                bridge.request_native(NativeGuiRequest::AnimatorControllerInspect {
+                    path: path.clone(),
+                });
                 state.open_tab(EditorTab::Animator);
             } else {
                 state.open_tab(EditorTab::Inspector);
             }
         }
         SearchTarget::MenuItem { path } => {
-            bridge.mutate(
-                "menu_execute",
-                json!({ "path": path }),
+            bridge.send_command(
+                NativeGuiCommand::MenuExecute { path: path.clone() },
                 format!("Menu: {path}"),
-                true,
-                true,
-                true,
+                RefreshFlags::new(true, true, true),
             );
             state.toast(format!("Executed {path}"));
         }

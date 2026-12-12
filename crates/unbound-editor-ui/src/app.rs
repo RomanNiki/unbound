@@ -2,7 +2,7 @@
 
 use crate::{
     bridge::{
-        EditorBridge, GuiToolResponse, NativeGuiRequest, NativeGuiResponse, RequestTag,
+        EditorBridge, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse, RefreshFlags,
         parse_instance_id_from_handle,
     },
     imgui_stream::{self, GuiStreamSnapshot},
@@ -29,7 +29,6 @@ use std::{
 use unbound_app::overlay::{
     EditorOverlay, OverlayRenderContext, OverlayViewportRouting, ViewportBlitter,
 };
-use unbound_mcp::ToolOutput;
 use winit::{event::WindowEvent, window::Window};
 
 struct ViewportGpuTarget {
@@ -52,7 +51,6 @@ pub struct EditorApp {
     lock_tabs: bool,
     dock_targets: Vec<(EditorTab, usize, bool)>,
     bridge: Arc<EditorBridge>,
-    response_scratch: Vec<GuiToolResponse>,
     native_response_scratch: Vec<NativeGuiResponse>,
     last_runtime_stats_poll: Instant,
     last_hierarchy_completed: Instant,
@@ -135,7 +133,6 @@ impl EditorApp {
             lock_tabs: false,
             dock_targets: Vec::new(),
             bridge,
-            response_scratch: Vec::with_capacity(32),
             native_response_scratch: Vec::with_capacity(32),
             last_runtime_stats_poll: now - Duration::from_secs(5),
             last_hierarchy_completed: now - Duration::from_secs(5),
@@ -419,8 +416,11 @@ impl EditorApp {
                 Ok(Some(_))
             )
         {
-            self.bridge
-                .mutate("play_pause", json!({}), "Error Pause", false, false, false);
+            self.bridge.send_command(
+                NativeGuiCommand::PlayPause,
+                "Error Pause",
+                RefreshFlags::NONE,
+            );
         }
 
         let console_visible = self.layout.is_tab_visible(&EditorTab::Console);
@@ -454,7 +454,7 @@ impl EditorApp {
             }
         }
 
-        // 3. Drain completed responses (both native binary reads and discrete tool responses).
+        // 3. Drain completed typed native responses.
         let mut native_responses = std::mem::take(&mut self.native_response_scratch);
         native_responses.clear();
         self.bridge.drain_native_responses(&mut native_responses);
@@ -462,14 +462,6 @@ impl EditorApp {
             self.apply_native_response(resp);
         }
         self.native_response_scratch = native_responses;
-
-        let mut responses = std::mem::take(&mut self.response_scratch);
-        responses.clear();
-        self.bridge.drain_responses(&mut responses);
-        for resp in responses.drain(..) {
-            self.apply_response(resp);
-        }
-        self.response_scratch = responses;
     }
 
     fn dispatch_bridge_requests(&mut self) {
@@ -569,35 +561,22 @@ impl EditorApp {
         if self.state.settings_dirty {
             self.state.settings_dirty = false;
             self.state.settings_page = None;
+            self.bridge.request_native(NativeGuiRequest::TagsLayers);
+            self.bridge.request_native(NativeGuiRequest::RenderSettings);
             self.bridge
-                .request("tags_layers_get", json!({}), RequestTag::TagsLayers);
+                .request_native(NativeGuiRequest::PhysicsSettings);
+            self.bridge.request_native(NativeGuiRequest::BuildSettings);
             self.bridge
-                .request("render_settings_get", json!({}), RequestTag::RenderSettings);
-            self.bridge.request(
-                "physics_settings_get",
-                json!({}),
-                RequestTag::PhysicsSettings,
-            );
-            self.bridge
-                .request("build_settings_get", json!({}), RequestTag::BuildSettings);
-            self.bridge.request(
-                "quality_settings_get",
-                json!({}),
-                RequestTag::QualitySettings,
-            );
-            self.bridge
-                .request("player_settings_get", json!({}), RequestTag::PlayerSettings);
-            self.bridge
-                .request("packages_list", json!({}), RequestTag::PackagesList);
+                .request_native(NativeGuiRequest::QualitySettings);
+            self.bridge.request_native(NativeGuiRequest::PlayerSettings);
+            self.bridge.request_native(NativeGuiRequest::PackagesList);
         }
 
         if self.state.dynamic_menus_dirty {
             self.state.dynamic_menus_dirty = false;
-            self.bridge.request(
-                "menu_list",
-                json!({ "includeDisabled": true }),
-                RequestTag::DynamicMenus,
-            );
+            self.bridge.request_native(NativeGuiRequest::MenuList {
+                include_disabled: true,
+            });
         }
 
         // In Play Mode, refresh only the single currently selected GameObject in the Inspector
@@ -669,20 +648,17 @@ impl EditorApp {
                 ActiveViewportKind::Scene => "scene",
                 ActiveViewportKind::Game => "game",
             };
-            self.bridge.request(
-                "editor_camera_set",
-                json!({
-                    "nativeOverlayOwnsShortcuts": true,
-                    "viewportMode": mode,
-                    "renderBothViewports": both_visible,
-                    "renderSceneInPlayMode": want_scene_in_play,
-                }),
-                RequestTag::Action {
-                    label: "Sync Viewport".into(),
-                    refresh_hierarchy: false,
-                    refresh_inspector: false,
-                    refresh_assets: false,
+            self.bridge.send_command(
+                NativeGuiCommand::EditorCameraSet {
+                    patch: json!({
+                        "nativeOverlayOwnsShortcuts": true,
+                        "viewportMode": mode,
+                        "renderBothViewports": both_visible,
+                        "renderSceneInPlayMode": want_scene_in_play,
+                    }),
                 },
+                "Sync Viewport",
+                RefreshFlags::NONE,
             );
         }
     }
@@ -692,11 +668,8 @@ impl EditorApp {
         self.state.settings_dirty |= settings;
         let path = &self.state.animator_controller_path;
         if animator && !path.is_empty() && !self.state.animator_controller_raw.is_null() {
-            self.bridge.request(
-                "animator_controller_inspect",
-                json!({"path":path}),
-                RequestTag::AnimatorController { path: path.clone() },
-            );
+            self.bridge
+                .request_native(NativeGuiRequest::AnimatorControllerInspect { path: path.clone() });
         }
     }
 
@@ -712,13 +685,10 @@ impl EditorApp {
             }
             if let Some(node) = self.state.find_gameobject(&go_id).cloned() {
                 if node.is_prefab_instance && !self.state.status.is_playing {
-                    self.bridge.request(
-                        "prefab_overrides_get",
-                        json!({ "id": go_id }),
-                        RequestTag::PrefabOverrides {
+                    self.bridge
+                        .request_native(NativeGuiRequest::PrefabOverrides {
                             go_id: go_id.clone(),
-                        },
-                    );
+                        });
                 } else if !node.is_prefab_instance {
                     self.state.inspected_prefab_overrides = None;
                 }
@@ -748,18 +718,11 @@ impl EditorApp {
                 self.state.inspected_asset_info = None;
                 self.state.inspected_asset_props.clear();
             }
-            self.bridge.request(
-                "asset_info",
-                json!({ "path": asset_path }),
-                RequestTag::AssetInfo {
-                    path: asset_path.clone(),
-                },
-            );
-            self.bridge.request(
-                "asset_property_get",
-                json!({ "path": asset_path }),
-                RequestTag::AssetProps { path: asset_path },
-            );
+            self.bridge.request_native(NativeGuiRequest::AssetInfo {
+                path: asset_path.clone(),
+            });
+            self.bridge
+                .request_native(NativeGuiRequest::AssetProperties { path: asset_path });
         }
     }
 
@@ -783,13 +746,14 @@ impl EditorApp {
                     {
                         self.state.active_selection_id = Some(first.id.clone());
                         self.state.selected_ids = vec![first.id.clone()];
-                        self.bridge.mutate(
-                            "editor_selection_set",
-                            json!({ "id": first.id }),
+                        self.bridge.send_command(
+                            NativeGuiCommand::EditorSelectionSet {
+                                clear: false,
+                                ids: vec![first.id.clone()],
+                                active_id: None,
+                            },
                             "Select Initial Object",
-                            false,
-                            true,
-                            false,
+                            RefreshFlags::new(false, true, false),
                         );
                     }
                 }
@@ -938,90 +902,63 @@ impl EditorApp {
                 }
                 self.state.runtime_stats = stats;
             }
-        }
-    }
-
-    fn apply_response(&mut self, resp: GuiToolResponse) {
-        let val = match resp.output {
-            ToolOutput::Json(v) => v,
-            ToolOutput::Error { message, .. } => {
-                if let RequestTag::SettingsPage(key) = &resp.tag
-                    && let Some(page) = self.state.settings_page.as_mut()
-                    && page.key == *key
-                {
-                    page.data = Some(Err(message.clone()));
-                }
-                if !matches!(resp.tag, RequestTag::AssetProps { .. }) {
-                    self.state.toast(format!("{}: {message}", resp.tool));
-                }
-                return;
-            }
-            ToolOutput::Image { .. } => return,
-        };
-
-        match resp.tag {
-            RequestTag::PrefabOverrides { go_id } => {
-                self.state.inspected_prefab_overrides = Some(parse_prefab_overrides(go_id, &val));
-            }
-            RequestTag::AssetInfo { path } => {
-                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
-                    self.state.inspected_asset_info = Some(val);
-                }
-            }
-            RequestTag::AssetProps { path } => {
-                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
-                    self.state.inspected_asset_props = parse_serialized_props(&val);
-                }
-            }
-            RequestTag::TagsLayers => self.state.tags_layers_raw = val,
-            RequestTag::PhysicsSettings => self.state.physics_settings_raw = val,
-            RequestTag::BuildSettings => self.state.build_settings_raw = val,
-            RequestTag::QualitySettings => self.state.quality_settings_raw = val,
-            RequestTag::PlayerSettings => self.state.player_settings_raw = val,
-            RequestTag::SettingsPage(key) => {
+            NativeGuiResponse::TagsLayers { data } => self.state.tags_layers_raw = data,
+            NativeGuiResponse::RenderSettings { data } => self.state.render_settings_raw = data,
+            NativeGuiResponse::PhysicsSettings { data } => self.state.physics_settings_raw = data,
+            NativeGuiResponse::BuildSettings { data } => self.state.build_settings_raw = data,
+            NativeGuiResponse::QualitySettings { data } => self.state.quality_settings_raw = data,
+            NativeGuiResponse::PlayerSettings { data } => self.state.player_settings_raw = data,
+            NativeGuiResponse::ProjectSettingsPage { key, result } => {
                 if let Some(page) = self.state.settings_page.as_mut()
                     && page.key == key
                 {
-                    page.data = Some(if key == "editor" {
-                        val.get("editor")
-                            .cloned()
-                            .ok_or_else(|| "Editor settings unavailable".to_string())
-                    } else if key == "scriptOrder" {
-                        let mut data = val;
-                        if let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut) {
-                            rows.sort_by_key(|row| row["order"].as_i64());
-                            self.state.script_search.matches = None;
-                            Ok(data[key].take())
-                        } else {
-                            Err("Script order unavailable".into())
-                        }
-                    } else if let Some(props) = val.get("properties").and_then(Value::as_array) {
-                        let mut map = serde_json::Map::new();
-                        for p in props {
-                            if let Some(path) = p["propertyPath"].as_str() {
-                                // Managed JSON can encode a floating-point value as an integer literal.
-                                let value = if p["propertyType"] == "Float"
-                                    && let Some(v) = p["value"].as_f64()
+                    page.data = Some(match result {
+                        Err(e) => Err(e),
+                        Ok(val) => {
+                            if key == "editor" {
+                                val.get("editor")
+                                    .cloned()
+                                    .ok_or_else(|| "Editor settings unavailable".to_string())
+                            } else if key == "scriptOrder" {
+                                let mut data = val;
+                                if let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut)
                                 {
-                                    json!(v)
+                                    rows.sort_by_key(|row| row["order"].as_i64());
+                                    self.state.script_search.matches = None;
+                                    Ok(data[key].take())
                                 } else {
-                                    p["value"].clone()
-                                };
-                                map.insert(path.to_string(), value);
+                                    Err("Script order unavailable".into())
+                                }
+                            } else if let Some(props) =
+                                val.get("properties").and_then(Value::as_array)
+                            {
+                                let mut map = serde_json::Map::new();
+                                for p in props {
+                                    if let Some(path) = p["propertyPath"].as_str() {
+                                        let value = if p["propertyType"] == "Float"
+                                            && let Some(v) = p["value"].as_f64()
+                                        {
+                                            json!(v)
+                                        } else {
+                                            p["value"].clone()
+                                        };
+                                        map.insert(path.to_string(), value);
+                                    }
+                                }
+                                Ok(Value::Object(map))
+                            } else {
+                                Err(format!("No settings found for {key}"))
                             }
                         }
-                        Ok(Value::Object(map))
-                    } else {
-                        Err(format!("No settings found for {key}"))
                     });
                 }
             }
-            RequestTag::SettingsWritten(key) => {
+            NativeGuiResponse::ProjectSettingsWritten { key, data } => {
                 if let Some(page) = self.state.settings_page.as_mut()
                     && page.key == key
                 {
                     if key == "editor"
-                        && let Some(editor) = val.get("editor").filter(|v| v.is_object())
+                        && let Some(editor) = data.get("editor").filter(|v| v.is_object())
                     {
                         page.data = Some(Ok(editor.clone()));
                     } else {
@@ -1029,60 +966,61 @@ impl EditorApp {
                     }
                 }
             }
-            RequestTag::RenderSettings => self.state.render_settings_raw = val,
-            RequestTag::PackagesList => self.state.packages_raw = val,
-            RequestTag::SceneValidate => self.state.validation_report_raw = val,
-            RequestTag::AnimationClip { .. } => self.state.animation_clip_raw = val,
-            RequestTag::AnimatorController { path } => {
-                if path == self.state.animator_controller_path {
-                    self.state.animator_controller_raw = val;
-                }
-            }
-            RequestTag::DynamicMenus => {
+            NativeGuiResponse::PackagesList { data } => self.state.packages_raw = data,
+            NativeGuiResponse::DynamicMenus { items } => {
                 self.state.search_cache = None;
-                self.state.dynamic_menus = parse_dynamic_menus(&val);
+                self.state.dynamic_menus = items;
                 self.state.dynamic_menus_by_root =
                     Arc::new(group_dynamic_menus_by_root(&self.state.dynamic_menus));
             }
-            RequestTag::ObjectPickerSearch { query_id } => {
+            NativeGuiResponse::PrefabOverrides { overrides, .. } => {
+                self.state.inspected_prefab_overrides = Some(overrides);
+            }
+            NativeGuiResponse::AssetInfo { path, info } => {
+                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
+                    self.state.inspected_asset_info = Some(info);
+                }
+            }
+            NativeGuiResponse::AssetProperties { path, props } => {
+                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
+                    self.state.inspected_asset_props = props;
+                }
+            }
+            NativeGuiResponse::AssetFind { query_id, results } => {
                 if let Some(picker) = self.state.object_picker.as_mut()
                     && picker.query_id == query_id
                 {
-                    picker.results = parse_assets(&val);
+                    picker.results = results;
                 }
             }
-            RequestTag::ScenePickRaycast => {
-                if let Some(hit_id) = val
-                    .get("hits")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|h| h.get("id"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.bridge.mutate(
-                        "editor_selection_set",
-                        json!({ "id": hit_id }),
-                        "Select Hit Object",
-                        false,
-                        true,
-                        false,
-                    );
+            NativeGuiResponse::AnimationClip { data, .. } => {
+                self.state.animation_clip_raw = data;
+            }
+            NativeGuiResponse::AnimatorController { path, data } => {
+                if path == self.state.animator_controller_path {
+                    self.state.animator_controller_raw = data;
                 }
             }
-            RequestTag::Action {
-                refresh_hierarchy,
-                refresh_inspector,
-                refresh_assets,
-                ..
+            NativeGuiResponse::SceneValidate { report } => {
+                self.state.validation_report_raw = report;
+            }
+            NativeGuiResponse::CommandApplied {
+                label,
+                refresh,
+                error,
             } => {
-                if refresh_hierarchy {
-                    self.state.hierarchy_dirty = true;
-                }
-                if refresh_inspector {
-                    self.state.inspector_dirty = true;
-                }
-                if refresh_assets {
-                    self.state.assets_dirty = true;
+                if let Some(msg) = error {
+                    self.state.toast(format!("{label}: {msg}"));
+                } else {
+                    if refresh.hierarchy {
+                        self.state.hierarchy_dirty = true;
+                    }
+                    if refresh.inspector {
+                        self.state.inspector_dirty = true;
+                    }
+                    if refresh.assets {
+                        self.state.assets_dirty = true;
+                    }
                 }
             }
         }
@@ -1093,46 +1031,44 @@ impl EditorApp {
             match action {
                 ShortcutAction::SetTool(tool) => {
                     self.state.active_tool = tool;
-                    self.bridge.mutate(
-                        "editor_tool_set",
-                        json!({ "tool": tool.as_mcp_str() }),
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorToolSet {
+                            tool: Some(tool.as_mcp_str().into()),
+                            pivot_space: None,
+                        },
                         "Set Tool",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
                 ShortcutAction::TogglePivotMode => {
                     self.state.pivot_mode = self.state.pivot_mode.toggle();
-                    self.bridge.mutate(
-                        "editor_camera_set",
-                        json!({ "pivotMode": self.state.pivot_mode.as_mcp_str() }),
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({ "pivotMode": self.state.pivot_mode.as_mcp_str() }),
+                        },
                         "Toggle Pivot Mode",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
                 ShortcutAction::TogglePivotSpace => {
                     self.state.pivot_space = self.state.pivot_space.toggle();
-                    self.bridge.mutate(
-                        "editor_tool_set",
-                        json!({ "pivotSpace": self.state.pivot_space.as_mcp_str() }),
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorToolSet {
+                            tool: None,
+                            pivot_space: Some(self.state.pivot_space.as_mcp_str().into()),
+                        },
                         "Toggle Pivot Space",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
                 ShortcutAction::FrameSelected => {
                     if let Some(id) = self.state.active_selection_id.clone() {
-                        self.bridge.mutate(
-                            "editor_camera_focus",
-                            json!({ "targetId": id }),
+                        self.bridge.send_command(
+                            NativeGuiCommand::EditorCameraFocus {
+                                target_id: Some(id),
+                            },
                             "Frame Selected",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
                 }
@@ -1141,56 +1077,52 @@ impl EditorApp {
                     if self.state.scene_lock_to_selected
                         && let Some(id) = self.state.active_selection_id.clone()
                     {
-                        self.bridge.mutate(
-                            "editor_camera_focus",
-                            json!({ "targetId": id }),
+                        self.bridge.send_command(
+                            NativeGuiCommand::EditorCameraFocus {
+                                target_id: Some(id),
+                            },
                             "Lock to Selected",
-                            false,
-                            false,
-                            false,
+                            RefreshFlags::NONE,
                         );
                     }
                 }
                 ShortcutAction::Undo => {
-                    self.bridge
-                        .mutate("undo", json!({}), "Undo", true, true, false);
+                    self.bridge.send_command(
+                        NativeGuiCommand::Undo { steps: 1 },
+                        "Undo",
+                        RefreshFlags::new(true, true, false),
+                    );
                 }
                 ShortcutAction::Redo => {
-                    self.bridge
-                        .mutate("redo", json!({}), "Redo", true, true, false);
+                    self.bridge.send_command(
+                        NativeGuiCommand::Redo { steps: 1 },
+                        "Redo",
+                        RefreshFlags::new(true, true, false),
+                    );
                 }
                 ShortcutAction::SaveScene => {
-                    self.bridge.mutate(
-                        "scene_save_all",
-                        json!({}),
+                    self.bridge.send_command(
+                        NativeGuiCommand::SceneSaveAll,
                         "Save Scene",
-                        true,
-                        false,
-                        false,
+                        RefreshFlags::new(true, false, false),
                     );
                     self.state.toast("Scene saved");
                 }
                 ShortcutAction::DuplicateSelected => {
                     if let Some(id) = self.state.active_selection_id.clone() {
-                        self.bridge.mutate(
-                            "gameobject_duplicate",
-                            json!({ "id": id }),
+                        self.bridge.send_command(
+                            NativeGuiCommand::GameObjectDuplicate { id },
                             "Duplicate",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                     }
                 }
                 ShortcutAction::DeleteSelected => {
                     for id in self.state.selected_ids.clone() {
-                        self.bridge.mutate(
-                            "gameobject_delete",
-                            json!({ "id": id }),
+                        self.bridge.send_command(
+                            NativeGuiCommand::GameObjectDelete { id },
                             "Delete",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                     }
                 }
@@ -1203,58 +1135,58 @@ impl EditorApp {
                 }
                 ShortcutAction::CreateEmpty => {
                     let parent_id = self.state.active_selection_id.clone();
-                    let args = if let Some(pid) = parent_id {
-                        json!({ "name": "GameObject", "parentId": pid })
-                    } else {
-                        json!({ "name": "GameObject" })
-                    };
-                    self.bridge.mutate(
-                        "gameobject_create",
-                        args,
+                    self.bridge.send_command(
+                        NativeGuiCommand::GameObjectCreate {
+                            name: "GameObject".into(),
+                            primitive: None,
+                            parent_id,
+                            scene: None,
+                            position: None,
+                            local_euler: None,
+                            components: Vec::new(),
+                            light_type: None,
+                            select: false,
+                            undo_group_name: None,
+                        },
                         "Create Empty",
-                        true,
-                        true,
-                        false,
+                        RefreshFlags::new(true, true, false),
                     );
                 }
                 ShortcutAction::TogglePlay => {
                     if self.state.status.is_playing {
-                        self.bridge
-                            .mutate("play_stop", json!({}), "Stop Play", true, true, false);
+                        self.bridge.send_command(
+                            NativeGuiCommand::PlayStop,
+                            "Stop Play",
+                            RefreshFlags::new(true, true, false),
+                        );
                     } else {
                         if self.state.console_clear_on_play {
                             let _ = self.bridge.shared().console_clear();
                         }
-                        self.bridge.mutate(
-                            "play_enter",
-                            json!({}),
+                        self.bridge.send_command(
+                            NativeGuiCommand::PlayEnter,
                             "Enter Play",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                     }
                 }
                 ShortcutAction::TogglePause => {
                     if self.state.status.is_playing {
-                        let tool = if self.state.status.is_paused {
-                            "play_resume"
+                        let cmd = if self.state.status.is_paused {
+                            NativeGuiCommand::PlayResume
                         } else {
-                            "play_pause"
+                            NativeGuiCommand::PlayPause
                         };
                         self.bridge
-                            .mutate(tool, json!({}), "Toggle Pause", false, false, false);
+                            .send_command(cmd, "Toggle Pause", RefreshFlags::NONE);
                     }
                 }
                 ShortcutAction::StepFrame => {
                     if self.state.status.is_playing {
-                        self.bridge.mutate(
-                            "play_step",
-                            json!({ "frames": 1 }),
+                        self.bridge.send_command(
+                            NativeGuiCommand::PlayStep { frames: 1 },
                             "Step",
-                            true,
-                            true,
-                            false,
+                            RefreshFlags::new(true, true, false),
                         );
                     }
                 }
@@ -1341,26 +1273,24 @@ impl EditorTabViewer<'_> {
                     .checkbox(&mut self.state.scene_show_grid, "Show grid")
                     .changed()
                 {
-                    self.bridge.mutate(
-                        "editor_camera_set",
-                        json!({"showGrid":self.state.scene_show_grid}),
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({"showGrid": self.state.scene_show_grid}),
+                        },
                         "Toggle grid",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
                 if ui
                     .checkbox(&mut self.state.scene_show_gizmos, "Show gizmos")
                     .changed()
                 {
-                    self.bridge.mutate(
-                        "editor_camera_set",
-                        json!({"showGizmos":self.state.scene_show_gizmos}),
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: json!({"showGizmos": self.state.scene_show_gizmos}),
+                        },
                         "Toggle gizmos",
-                        false,
-                        false,
-                        false,
+                        RefreshFlags::NONE,
                     );
                 }
             }
@@ -2068,14 +1998,16 @@ impl EditorApp {
         }
 
         for wid in closed_custom_windows {
-            self.bridge.mutate(
-                "_editor_gui_window_close",
-                json!({ "windowId": wid }),
-                "Close EditorWindow",
-                false,
-                false,
-                false,
-            );
+            if let Some(inst_id) = parse_instance_id_from_handle(&wid) {
+                self.bridge.send_command(
+                    NativeGuiCommand::CustomWindowClose {
+                        window_id: wid.clone(),
+                        instance_id: inst_id,
+                    },
+                    "Close EditorWindow",
+                    RefreshFlags::NONE,
+                );
+            }
             self.state.custom_windows.retain(|w| w.window_id != wid);
         }
 
@@ -2180,7 +2112,7 @@ fn parse_vec3(v: &Value, fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn parse_serialized_props(v: &Value) -> Vec<SerializedProp> {
+pub fn parse_serialized_props(v: &Value) -> Vec<SerializedProp> {
     let Some(arr) = v.get("properties").and_then(|p| p.as_array()) else {
         return Vec::new();
     };
@@ -2208,7 +2140,7 @@ fn parse_serialized_props(v: &Value) -> Vec<SerializedProp> {
         .collect()
 }
 
-fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
+pub fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
     let mut entries = Vec::new();
     let mut overridden_paths = HashSet::new();
     let prefab_asset_path = v
@@ -2276,7 +2208,7 @@ fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
     }
 }
 
-fn parse_assets(v: &Value) -> Vec<AssetEntry> {
+pub fn parse_assets(v: &Value) -> Vec<AssetEntry> {
     let Some(arr) = v.get("assets").and_then(|a| a.as_array()) else {
         return Vec::new();
     };
@@ -2321,7 +2253,7 @@ fn parse_assets(v: &Value) -> Vec<AssetEntry> {
         .collect()
 }
 
-fn parse_dynamic_menus(v: &Value) -> Vec<DynamicMenuItem> {
+pub fn parse_dynamic_menus(v: &Value) -> Vec<DynamicMenuItem> {
     let Some(arr) = v.get("items").and_then(|i| i.as_array()) else {
         return Vec::new();
     };

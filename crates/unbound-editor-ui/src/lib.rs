@@ -14,8 +14,8 @@ pub mod widgets;
 
 pub use app::EditorApp;
 pub use bridge::{
-    CustomWindowMeta, EditorBridge, GuiToolRequest, GuiToolResponse, NativeGuiRequest,
-    NativeGuiResponse, RequestTag, parse_instance_id_from_handle,
+    CustomWindowMeta, EditorBridge, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse,
+    QueuedGuiCommand, RefreshFlags, parse_instance_id_from_handle,
 };
 pub use launcher::{LauncherOptions, LauncherOutcome, ProjectsStore, run_launcher};
 pub use theme::{Theme, ThemePreset, ThemeSpec};

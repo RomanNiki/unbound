@@ -1,7 +1,7 @@
 //! Global scene list and per-platform player and build options.
 use super::project_settings::{platform_defines, settings_card};
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
     build_job::{self, Job},
     layout::EditorTab,
     state::{EditorState, ProjectSettingsSection},
@@ -310,7 +310,11 @@ fn scene_list(ui: &mut Ui, t: &Theme, s: &mut EditorState, b: &EditorBridge) {
         }
     }
     if let Some(args) = action {
-        b.mutate_tagged("build_settings_set", args, RequestTag::BuildSettings);
+        b.send_command(
+            NativeGuiCommand::BuildSettingsSet { patch: args },
+            "Update Build Settings",
+            RefreshFlags::NONE,
+        );
     }
 }
 

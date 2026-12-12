@@ -3,7 +3,7 @@
 //! and the searchable Object Picker modal.
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     state::{
         AssetEntry, EditorState, LiveDragUndoState, ObjectPickerState, PickerTarget,
         SerializedProp, TransformData,
@@ -23,30 +23,17 @@ const LIVE_DRAG_PREVIEW_INTERVAL: Duration = Duration::from_millis(40);
 /// Flushes any pending abandoned-drag write (saving dirty assets if needed) and closes an open
 /// live-drag undo group.
 fn close_abandoned_drag(prev: LiveDragUndoState, bridge: &EditorBridge) {
-    if let Some(mut final_args) = prev.pending_abandon_args {
-        if prev.tool == "asset_property_set"
-            && let Some(obj) = final_args.as_object_mut()
-        {
-            obj.insert("save".into(), Value::Bool(true));
+    if let Some(mut final_cmd) = prev.pending_abandon_cmd {
+        if let NativeGuiCommand::AssetPropertySet { save, .. } = &mut final_cmd {
+            *save = true;
         }
-        bridge.coalesce_mutate(
-            prev.tool,
-            prev.key,
-            final_args,
-            prev.label,
-            prev.refresh_hierarchy,
-            prev.refresh_inspector,
-            prev.refresh_assets,
-        );
+        bridge.coalesce_command(prev.key, final_cmd, prev.label, prev.refresh);
     }
     if prev.undo_group_open {
-        bridge.mutate(
-            "undo_end_group",
-            json!({ "collapse": true }),
+        bridge.send_command(
+            NativeGuiCommand::UndoEndGroup { collapse: true },
             "End Drag Undo",
-            false,
-            true,
-            false,
+            RefreshFlags::new(false, true, false),
         );
     }
 }
@@ -72,12 +59,9 @@ pub fn commit_coalesced_edit(
     bridge: &EditorBridge,
     drag_key: &str,
     undo_group_name: &str,
-    tool: &str,
-    args: Value,
+    command: NativeGuiCommand,
     change: DragChange,
-    refresh_hierarchy: bool,
-    refresh_inspector: bool,
-    refresh_assets: bool,
+    refresh: RefreshFlags,
 ) {
     if change.dragging {
         if !change.changed {
@@ -85,47 +69,36 @@ pub fn commit_coalesced_edit(
         }
         let now = Instant::now();
         let need_open = active_live_drag.as_ref().is_none_or(|d| d.key != drag_key);
+        let is_asset_prop = matches!(command, NativeGuiCommand::AssetPropertySet { .. });
         if need_open {
             if let Some(prev) = active_live_drag.take() {
                 close_abandoned_drag(prev, bridge);
             }
-            bridge.mutate(
-                "undo_begin_group",
-                json!({ "name": undo_group_name }),
+            bridge.send_command(
+                NativeGuiCommand::UndoBeginGroup {
+                    name: undo_group_name.to_string(),
+                },
                 "Begin Drag Undo",
-                false,
-                false,
-                false,
+                RefreshFlags::NONE,
             );
-            let pending_abandon_args = if tool == "asset_property_set" {
-                Some(args.clone())
-            } else {
-                None
-            };
-            bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
+            let pending_abandon_cmd = is_asset_prop.then(|| command.clone());
+            bridge.coalesce_command(drag_key, command, undo_group_name, RefreshFlags::NONE);
             *active_live_drag = Some(LiveDragUndoState {
                 key: drag_key.to_string(),
-                tool: tool.to_string(),
                 label: undo_group_name.to_string(),
                 undo_group_open: true,
                 last_preview_sent: now,
-                pending_abandon_args,
-                refresh_hierarchy,
-                refresh_inspector,
-                refresh_assets,
+                pending_abandon_cmd,
+                refresh,
             });
         } else if let Some(cur) = active_live_drag.as_mut() {
             if now.saturating_duration_since(cur.last_preview_sent) >= LIVE_DRAG_PREVIEW_INTERVAL {
-                cur.pending_abandon_args = if tool == "asset_property_set" {
-                    Some(args.clone())
-                } else {
-                    None
-                };
-                bridge.coalesce_mutate(tool, drag_key, args, undo_group_name, false, false, false);
+                cur.pending_abandon_cmd = is_asset_prop.then(|| command.clone());
+                bridge.coalesce_command(drag_key, command, undo_group_name, RefreshFlags::NONE);
                 cur.last_preview_sent = now;
             } else {
                 // Keep the newest throttled value so an abandoned drag never drops the final delta.
-                cur.pending_abandon_args = Some(args);
+                cur.pending_abandon_cmd = Some(command);
             }
         }
         return;
@@ -134,27 +107,16 @@ pub fn commit_coalesced_edit(
     if change.stopped {
         let was_active = active_live_drag.as_ref().is_some_and(|d| d.key == drag_key);
         if was_active || change.changed {
-            bridge.coalesce_mutate(
-                tool,
-                drag_key,
-                args,
-                undo_group_name,
-                refresh_hierarchy,
-                refresh_inspector,
-                refresh_assets,
-            );
+            bridge.coalesce_command(drag_key, command, undo_group_name, refresh);
         }
         if was_active
             && let Some(prev) = active_live_drag.take()
             && prev.undo_group_open
         {
-            bridge.mutate(
-                "undo_end_group",
-                json!({ "collapse": true }),
+            bridge.send_command(
+                NativeGuiCommand::UndoEndGroup { collapse: true },
                 "End Drag Undo",
-                false,
-                false,
-                false,
+                RefreshFlags::NONE,
             );
         }
         return;
@@ -165,23 +127,13 @@ pub fn commit_coalesced_edit(
             && let Some(prev) = active_live_drag.take()
             && prev.undo_group_open
         {
-            bridge.mutate(
-                "undo_end_group",
-                json!({ "collapse": true }),
+            bridge.send_command(
+                NativeGuiCommand::UndoEndGroup { collapse: true },
                 "End Drag Undo",
-                false,
-                false,
-                false,
+                RefreshFlags::NONE,
             );
         }
-        bridge.mutate(
-            tool,
-            args,
-            undo_group_name,
-            refresh_hierarchy,
-            refresh_inspector,
-            refresh_assets,
-        );
+        bridge.send_command(command, undo_group_name, refresh);
     }
 }
 
@@ -231,16 +183,14 @@ impl<'a> PropTarget<'a> {
                     bridge,
                     &drag_key,
                     label,
-                    "property_set",
-                    json!({
-                        "targetId": comp_id,
-                        "propertyPath": prop_path,
-                        "value": value,
-                    }),
+                    NativeGuiCommand::PropertySet {
+                        target_id: comp_id.to_string(),
+                        property_path: prop_path.to_string(),
+                        value,
+                        undo_group_name: None,
+                    },
                     change,
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             Self::Asset { asset_path } => {
@@ -249,17 +199,14 @@ impl<'a> PropTarget<'a> {
                     bridge,
                     &drag_key,
                     label,
-                    "asset_property_set",
-                    json!({
-                        "path": asset_path,
-                        "propertyPath": prop_path,
-                        "value": value,
-                        "save": !change.dragging,
-                    }),
+                    NativeGuiCommand::AssetPropertySet {
+                        path: asset_path.to_string(),
+                        property_path: prop_path.to_string(),
+                        value,
+                        save: !change.dragging,
+                    },
                     change,
-                    false,
-                    true,
-                    true,
+                    RefreshFlags::new(false, true, true),
                 );
             }
         }
@@ -268,32 +215,27 @@ impl<'a> PropTarget<'a> {
     fn commit(self, bridge: &EditorBridge, prop_path: &str, value: Value, label: &str) {
         match self {
             Self::Component { comp_id, .. } => {
-                bridge.mutate(
-                    "property_set",
-                    json!({
-                        "targetId": comp_id,
-                        "propertyPath": prop_path,
-                        "value": value,
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::PropertySet {
+                        target_id: comp_id.to_string(),
+                        property_path: prop_path.to_string(),
+                        value,
+                        undo_group_name: None,
+                    },
                     label,
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             Self::Asset { asset_path } => {
-                bridge.mutate(
-                    "asset_property_set",
-                    json!({
-                        "path": asset_path,
-                        "propertyPath": prop_path,
-                        "value": value,
-                        "save": true,
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::AssetPropertySet {
+                        path: asset_path.to_string(),
+                        property_path: prop_path.to_string(),
+                        value,
+                        save: true,
+                    },
                     label,
-                    false,
-                    true,
-                    true,
+                    RefreshFlags::new(false, true, true),
                 );
             }
         }
@@ -541,68 +483,70 @@ pub fn draw_transform_card(
                 tf.local_position = [0.0; 3];
                 tf.local_euler_angles = [0.0; 3];
                 tf.local_scale = [1.0; 3];
-                bridge.mutate(
-                    "transform_set",
-                    json!({
-                        "id": go_id,
-                        "space": "local",
-                        "localPosition": [0.0, 0.0, 0.0],
-                        "localEulerAngles": [0.0, 0.0, 0.0],
-                        "localScale": [1.0, 1.0, 1.0],
-                        "undoGroupName": "Reset Transform",
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::TransformSet {
+                        id: go_id.into(),
+                        space: "local".into(),
+                        position: None,
+                        local_position: Some([0.0, 0.0, 0.0]),
+                        euler_angles: None,
+                        local_euler_angles: Some([0.0, 0.0, 0.0]),
+                        local_scale: Some([1.0, 1.0, 1.0]),
+                        undo_group_name: Some("Reset Transform".into()),
+                    },
                     "Reset Transform",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             "pos" => {
                 tf.local_position = [0.0; 3];
-                bridge.mutate(
-                    "transform_set",
-                    json!({
-                        "id": go_id,
-                        "space": "local",
-                        "localPosition": [0.0, 0.0, 0.0],
-                        "undoGroupName": "Reset Position",
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::TransformSet {
+                        id: go_id.into(),
+                        space: "local".into(),
+                        position: None,
+                        local_position: Some([0.0, 0.0, 0.0]),
+                        euler_angles: None,
+                        local_euler_angles: None,
+                        local_scale: None,
+                        undo_group_name: Some("Reset Position".into()),
+                    },
                     "Reset Position",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             "rot" => {
                 tf.local_euler_angles = [0.0; 3];
-                bridge.mutate(
-                    "transform_set",
-                    json!({
-                        "id": go_id,
-                        "space": "local",
-                        "localEulerAngles": [0.0, 0.0, 0.0],
-                        "undoGroupName": "Reset Rotation",
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::TransformSet {
+                        id: go_id.into(),
+                        space: "local".into(),
+                        position: None,
+                        local_position: None,
+                        euler_angles: None,
+                        local_euler_angles: Some([0.0, 0.0, 0.0]),
+                        local_scale: None,
+                        undo_group_name: Some("Reset Rotation".into()),
+                    },
                     "Reset Rotation",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             "scale" => {
                 tf.local_scale = [1.0; 3];
-                bridge.mutate(
-                    "transform_set",
-                    json!({
-                        "id": go_id,
-                        "space": "local",
-                        "localScale": [1.0, 1.0, 1.0],
-                        "undoGroupName": "Reset Scale",
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::TransformSet {
+                        id: go_id.into(),
+                        space: "local".into(),
+                        position: None,
+                        local_position: None,
+                        euler_angles: None,
+                        local_euler_angles: None,
+                        local_scale: Some([1.0, 1.0, 1.0]),
+                        undo_group_name: Some("Reset Scale".into()),
+                    },
                     "Reset Scale",
-                    false,
-                    true,
-                    false,
+                    RefreshFlags::new(false, true, false),
                 );
             }
             _ => {}
@@ -612,18 +556,14 @@ pub fn draw_transform_card(
     }
 
     if let Some(prop_path) = revert_prop {
-        let mut args = json!({ "id": go_id });
-        if let Some(tid) = transform_comp_id {
-            args["targetId"] = json!(tid);
-            args["propertyPath"] = json!(prop_path);
-        }
-        bridge.mutate(
-            "prefab_override_revert",
-            args,
+        bridge.send_command(
+            NativeGuiCommand::PrefabOverrideRevert {
+                id: go_id.into(),
+                target_id: transform_comp_id.map(str::to_string),
+                property_path: transform_comp_id.map(|_| prop_path.to_string()),
+            },
             "Revert Transform Override",
-            true,
-            true,
-            false,
+            RefreshFlags::new(true, true, false),
         );
         return;
     }
@@ -635,17 +575,18 @@ pub fn draw_transform_card(
             bridge,
             &key,
             "Move Transform",
-            "transform_set",
-            json!({
-                "id": go_id,
-                "space": "local",
-                "localPosition": tf.local_position,
-                "undoGroupName": "Move Transform",
-            }),
+            NativeGuiCommand::TransformSet {
+                id: go_id.into(),
+                space: "local".into(),
+                position: None,
+                local_position: Some(tf.local_position),
+                euler_angles: None,
+                local_euler_angles: None,
+                local_scale: None,
+                undo_group_name: Some("Move Transform".into()),
+            },
             pos_change,
-            false,
-            true,
-            false,
+            RefreshFlags::new(false, true, false),
         );
         state.inspected_transform = Some(tf);
     } else if rot_change.changed || rot_change.stopped {
@@ -655,17 +596,18 @@ pub fn draw_transform_card(
             bridge,
             &key,
             "Rotate Transform",
-            "transform_set",
-            json!({
-                "id": go_id,
-                "space": "local",
-                "localEulerAngles": tf.local_euler_angles,
-                "undoGroupName": "Rotate Transform",
-            }),
+            NativeGuiCommand::TransformSet {
+                id: go_id.into(),
+                space: "local".into(),
+                position: None,
+                local_position: None,
+                euler_angles: None,
+                local_euler_angles: Some(tf.local_euler_angles),
+                local_scale: None,
+                undo_group_name: Some("Rotate Transform".into()),
+            },
             rot_change,
-            false,
-            true,
-            false,
+            RefreshFlags::new(false, true, false),
         );
         state.inspected_transform = Some(tf);
     } else if scale_change.changed || scale_change.stopped {
@@ -675,17 +617,18 @@ pub fn draw_transform_card(
             bridge,
             &key,
             "Scale Transform",
-            "transform_set",
-            json!({
-                "id": go_id,
-                "space": "local",
-                "localScale": tf.local_scale,
-                "undoGroupName": "Scale Transform",
-            }),
+            NativeGuiCommand::TransformSet {
+                id: go_id.into(),
+                space: "local".into(),
+                position: None,
+                local_position: None,
+                euler_angles: None,
+                local_euler_angles: None,
+                local_scale: Some(tf.local_scale),
+                undo_group_name: Some("Scale Transform".into()),
+            },
             scale_change,
-            false,
-            true,
-            false,
+            RefreshFlags::new(false, true, false),
         );
         state.inspected_transform = Some(tf);
     }
@@ -1518,32 +1461,26 @@ pub fn draw_serialized_prop(
         let prop_path = prop.property_path.clone();
         row_resp.response.context_menu(|ui| {
             if ui.button("Revert Override").clicked() {
-                bridge.mutate(
-                    "prefab_override_revert",
-                    json!({
-                        "id": go_id,
-                        "targetId": comp_id,
-                        "propertyPath": prop_path,
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::PrefabOverrideRevert {
+                        id: go_id.into(),
+                        target_id: Some(comp_id.into()),
+                        property_path: Some(prop_path.clone()),
+                    },
                     "Revert Override",
-                    true,
-                    true,
-                    false,
+                    RefreshFlags::new(true, true, false),
                 );
                 ui.close();
             }
             if ui.button("Apply Override to Prefab").clicked() {
-                bridge.mutate(
-                    "prefab_override_apply",
-                    json!({
-                        "id": go_id,
-                        "targetId": comp_id,
-                        "propertyPath": prop_path,
-                    }),
+                bridge.send_command(
+                    NativeGuiCommand::PrefabOverrideApply {
+                        id: go_id.into(),
+                        target_id: Some(comp_id.into()),
+                        property_path: Some(prop_path.clone()),
+                    },
                     "Apply Override",
-                    true,
-                    true,
-                    false,
+                    RefreshFlags::new(true, true, false),
                 );
                 ui.close();
             }
@@ -1919,17 +1856,14 @@ fn search_picker(picker: &mut ObjectPickerState, bridge: &EditorBridge) {
     static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
     picker.query_id = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
     picker.results.clear();
-    let mut args = json!({"query":picker.search,"limit":200});
-    if !picker.expected_type.is_empty() && picker.expected_type != "Object" {
-        args["type"] = json!(picker.expected_type);
-    }
-    bridge.request(
-        "asset_find",
-        args,
-        RequestTag::ObjectPickerSearch {
-            query_id: picker.query_id,
-        },
-    );
+    let asset_type = (!picker.expected_type.is_empty() && picker.expected_type != "Object")
+        .then(|| picker.expected_type.clone());
+    bridge.request_native(NativeGuiRequest::AssetFind {
+        query_id: picker.query_id,
+        query: (!picker.search.is_empty()).then(|| picker.search.clone()),
+        asset_type,
+        limit: 200,
+    });
 }
 
 /// Renders the floating searchable Object Picker modal when `state.object_picker` is active.
@@ -2197,33 +2131,43 @@ pub fn show_object_picker_modal(
             }]
         };
         match picker.target {
-            PickerTarget::Asset(asset_path) => bridge.mutate(
-                "asset_property_set",
-                json!({"path":asset_path, "propertyPath":picker.property_path, "value":val, "save":true}),
-                "Assign Asset Reference", false, true, true,
+            PickerTarget::Asset(asset_path) => bridge.send_command(
+                NativeGuiCommand::AssetPropertySet {
+                    path: asset_path,
+                    property_path: picker.property_path,
+                    value: val,
+                    save: true,
+                },
+                "Assign Asset Reference",
+                RefreshFlags::new(false, true, true),
             ),
-            PickerTarget::Component(comp_id) => bridge.mutate(
-                "property_set",
-                json!({"targetId":comp_id, "propertyPath":picker.property_path, "value":val}),
-                "Assign Object Reference", false, true, false,
+            PickerTarget::Component(comp_id) => bridge.send_command(
+                NativeGuiCommand::PropertySet {
+                    target_id: comp_id,
+                    property_path: picker.property_path,
+                    value: val,
+                    undo_group_name: None,
+                },
+                "Assign Object Reference",
+                RefreshFlags::new(false, true, false),
             ),
-            PickerTarget::Window(window_id) => bridge.request_native(
-                crate::bridge::NativeGuiRequest::CustomWindowEvents {
+            PickerTarget::Window(window_id) => {
+                bridge.request_native(crate::bridge::NativeGuiRequest::CustomWindowEvents {
                     instance_id: crate::bridge::parse_instance_id_from_handle(&window_id)
                         .unwrap_or(0),
                     window_id,
                     events: gui_events().into(),
-                },
-            ),
-            PickerTarget::Inspector { go_id, comp_id } => bridge.request_native(
-                crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
+                })
+            }
+            PickerTarget::Inspector { go_id, comp_id } => {
+                bridge.request_native(crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
                     go_id,
                     instance_id: crate::bridge::parse_instance_id_from_handle(&comp_id)
                         .unwrap_or(0),
                     comp_id,
                     events: gui_events().into(),
-                },
-            ),
+                })
+            }
         }
         state.object_picker = None;
         return;
@@ -2591,40 +2535,46 @@ mod tests {
         let bridge = EditorBridge::new(Arc::new(SharedState::new()));
         let mut drag_state: Option<LiveDragUndoState> = None;
 
+        let make_pos = |x: f32| NativeGuiCommand::TransformSet {
+            id: "go1".into(),
+            space: "local".into(),
+            position: None,
+            local_position: Some([x, 0.0, 0.0]),
+            euler_angles: None,
+            local_euler_angles: None,
+            local_scale: None,
+            undo_group_name: None,
+        };
+        let refresh = RefreshFlags::new(false, true, false);
+
         // Control 1: pressing and releasing without changing value emits zero requests.
         commit_coalesced_edit(
             &mut drag_state,
             &bridge,
             "tf::pos::go1",
             "Move Transform",
-            "transform_set",
-            json!({ "id": "go1", "localPosition": [0.0, 0.0, 0.0] }),
+            make_pos(0.0),
             DragChange {
                 changed: false,
                 dragging: true,
                 stopped: false,
             },
-            false,
-            true,
-            false,
+            refresh,
         );
         commit_coalesced_edit(
             &mut drag_state,
             &bridge,
             "tf::pos::go1",
             "Move Transform",
-            "transform_set",
-            json!({ "id": "go1", "localPosition": [0.0, 0.0, 0.0] }),
+            make_pos(0.0),
             DragChange {
                 changed: false,
                 dragging: false,
                 stopped: true,
             },
-            false,
-            true,
-            false,
+            refresh,
         );
-        assert!(bridge.pop_request().is_none());
+        assert!(bridge.pop_native_command().is_none());
         assert!(drag_state.is_none());
 
         // 10 rapid drag frames -> 1 undo_begin_group + coalesced preview (no hierarchy/inspector spam).
@@ -2634,16 +2584,13 @@ mod tests {
                 &bridge,
                 "tf::pos::go1",
                 "Move Transform",
-                "transform_set",
-                json!({ "id": "go1", "localPosition": [step as f32, 0.0, 0.0] }),
+                make_pos(step as f32),
                 DragChange {
                     changed: true,
                     dragging: true,
                     stopped: false,
                 },
-                false,
-                true,
-                false,
+                refresh,
             );
         }
         assert!(drag_state.as_ref().is_some_and(|d| d.undo_group_open));
@@ -2654,42 +2601,41 @@ mod tests {
             &bridge,
             "tf::pos::go1",
             "Move Transform",
-            "transform_set",
-            json!({ "id": "go1", "localPosition": [10.0, 0.0, 0.0] }),
+            make_pos(10.0),
             DragChange {
                 changed: false,
                 dragging: false,
                 stopped: true,
             },
-            false,
-            true,
-            false,
+            refresh,
         );
         assert!(drag_state.is_none());
 
         let mut drained = Vec::new();
-        while let Some(req) = bridge.pop_request() {
-            drained.push(req);
+        while let Some(cmd) = bridge.pop_native_command() {
+            drained.push(cmd);
         }
-        let tools: Vec<&str> = drained.iter().map(|r| r.tool.as_str()).collect();
+        let kinds: Vec<&str> = drained.iter().map(|c| c.command.kind_key()).collect();
         assert_eq!(
-            tools,
+            kinds,
             vec!["undo_begin_group", "transform_set", "undo_end_group"]
         );
-        assert_eq!(drained[0].arguments["name"], "Move Transform");
-        assert_eq!(
-            drained[1].arguments["localPosition"],
-            json!([10.0, 0.0, 0.0])
-        );
         assert!(matches!(
-            drained[1].tag,
-            RequestTag::Action {
-                refresh_hierarchy: false,
-                refresh_inspector: true,
-                ..
-            }
+            &drained[0].command,
+            NativeGuiCommand::UndoBeginGroup { name } if name == "Move Transform"
         ));
-        assert_eq!(drained[2].arguments["collapse"], json!(true));
+        assert!(matches!(
+            &drained[1].command,
+            NativeGuiCommand::TransformSet {
+                local_position: Some([x, 0.0, 0.0]),
+                ..
+            } if (*x - 10.0).abs() < 1e-4
+        ));
+        assert_eq!(drained[1].refresh, refresh);
+        assert!(matches!(
+            &drained[2].command,
+            NativeGuiCommand::UndoEndGroup { collapse: true }
+        ));
 
         // Control 2: discrete edit (typing + Enter) commits immediately without undo_begin_group.
         commit_coalesced_edit(
@@ -2697,21 +2643,23 @@ mod tests {
             &bridge,
             "tf::pos::go1",
             "Move Transform",
-            "transform_set",
-            json!({ "id": "go1", "localPosition": [25.0, 0.0, 0.0] }),
+            make_pos(25.0),
             DragChange {
                 changed: true,
                 dragging: false,
                 stopped: false,
             },
-            false,
-            true,
-            false,
+            refresh,
         );
-        let discrete = bridge.pop_request().expect("discrete commit");
-        assert_eq!(discrete.tool, "transform_set");
-        assert_eq!(discrete.arguments["localPosition"], json!([25.0, 0.0, 0.0]));
-        assert!(bridge.pop_request().is_none());
+        let discrete = bridge.pop_native_command().expect("discrete commit");
+        assert!(matches!(
+            discrete.command,
+            NativeGuiCommand::TransformSet {
+                local_position: Some([x, 0.0, 0.0]),
+                ..
+            } if (x - 25.0).abs() < 1e-4
+        ));
+        assert!(bridge.pop_native_command().is_none());
 
         // Control 3: abandoned drag closes open undo group when pointer is released elsewhere.
         commit_coalesced_edit(
@@ -2719,22 +2667,28 @@ mod tests {
             &bridge,
             "tf::rot::go1",
             "Rotate Transform",
-            "transform_set",
-            json!({ "id": "go1", "localEulerAngles": [0.0, 30.0, 0.0] }),
+            NativeGuiCommand::TransformSet {
+                id: "go1".into(),
+                space: "local".into(),
+                position: None,
+                local_position: None,
+                euler_angles: None,
+                local_euler_angles: Some([0.0, 30.0, 0.0]),
+                local_scale: None,
+                undo_group_name: None,
+            },
             DragChange {
                 changed: true,
                 dragging: true,
                 stopped: false,
             },
-            false,
-            true,
-            false,
+            refresh,
         );
         finish_live_drag_if_pointer_up(&mut drag_state, false, &bridge);
         assert!(drag_state.is_none());
         let mut after_abandon = Vec::new();
-        while let Some(req) = bridge.pop_request() {
-            after_abandon.push(req.tool);
+        while let Some(cmd) = bridge.pop_native_command() {
+            after_abandon.push(cmd.command.kind_key());
         }
         assert_eq!(
             after_abandon,
@@ -2758,11 +2712,13 @@ mod tests {
                 stopped: false,
             },
         );
-        let begin_req = bridge.pop_request().expect("asset drag begin");
-        assert_eq!(begin_req.tool, "undo_begin_group");
-        let preview_req = bridge.pop_request().expect("asset drag preview");
-        assert_eq!(preview_req.tool, "asset_property_set");
-        assert_eq!(preview_req.arguments["save"], json!(false));
+        let begin_req = bridge.pop_native_command().expect("asset drag begin");
+        assert_eq!(begin_req.command.kind_key(), "undo_begin_group");
+        let preview_req = bridge.pop_native_command().expect("asset drag preview");
+        assert!(matches!(
+            preview_req.command,
+            NativeGuiCommand::AssetPropertySet { save: false, .. }
+        ));
 
         asset_target.commit_coalesced(
             &mut drag_state,
@@ -2776,12 +2732,15 @@ mod tests {
                 stopped: true,
             },
         );
-        let commit_req = bridge.pop_request().expect("asset drag release commit");
-        assert_eq!(commit_req.tool, "asset_property_set");
-        assert_eq!(commit_req.arguments["value"], json!(5.0));
-        assert_eq!(commit_req.arguments["save"], json!(true));
-        let end_req = bridge.pop_request().expect("asset drag end");
-        assert_eq!(end_req.tool, "undo_end_group");
+        let commit_req = bridge
+            .pop_native_command()
+            .expect("asset drag release commit");
+        assert!(matches!(
+            &commit_req.command,
+            NativeGuiCommand::AssetPropertySet { value, save: true, .. } if value == &json!(5.0)
+        ));
+        let end_req = bridge.pop_native_command().expect("asset drag end");
+        assert_eq!(end_req.command.kind_key(), "undo_end_group");
 
         // Abandoned asset drag must still flush save=true before undo_end_group.
         asset_target.commit_coalesced(
@@ -2796,14 +2755,17 @@ mod tests {
                 stopped: false,
             },
         );
-        while bridge.pop_request().is_some() {}
+        while bridge.pop_native_command().is_some() {}
         finish_live_drag_if_pointer_up(&mut drag_state, false, &bridge);
-        let flush_req = bridge.pop_request().expect("abandoned asset save commit");
-        assert_eq!(flush_req.tool, "asset_property_set");
-        assert_eq!(flush_req.arguments["value"], json!(7.5));
-        assert_eq!(flush_req.arguments["save"], json!(true));
-        let abandon_end = bridge.pop_request().expect("abandoned asset end");
-        assert_eq!(abandon_end.tool, "undo_end_group");
+        let flush_req = bridge
+            .pop_native_command()
+            .expect("abandoned asset save commit");
+        assert!(matches!(
+            &flush_req.command,
+            NativeGuiCommand::AssetPropertySet { value, save: true, .. } if value == &json!(7.5)
+        ));
+        let abandon_end = bridge.pop_native_command().expect("abandoned asset end");
+        assert_eq!(abandon_end.command.kind_key(), "undo_end_group");
     }
 
     #[test]

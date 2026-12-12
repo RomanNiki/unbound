@@ -1,6 +1,9 @@
 //! Scene viewport 3D Orientation Gizmo and HUD overlays.
 
-use crate::{bridge::EditorBridge, state::EditorState};
+use crate::{
+    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
+    state::EditorState,
+};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 
@@ -279,16 +282,15 @@ fn paint_orientation_gizmo(
         ];
         state.scene_cam_pos = new_pos;
         state.scene_cam_euler = h.snap_euler;
-        bridge.mutate(
-            "editor_camera_set",
-            json!({
-                "position": new_pos,
-                "eulerAngles": h.snap_euler,
-            }),
+        bridge.send_command(
+            NativeGuiCommand::EditorCameraSet {
+                patch: json!({
+                    "position": new_pos,
+                    "eulerAngles": h.snap_euler,
+                }),
+            },
             format!("Snap Camera {}", h.label),
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
     }
 
@@ -335,13 +337,12 @@ fn paint_orientation_gizmo(
         if !state.scene_orthographic {
             state.scene_2d_mode = false;
         }
-        bridge.mutate(
-            "editor_camera_set",
-            json!({ "orthographic": state.scene_orthographic }),
+        bridge.send_command(
+            NativeGuiCommand::EditorCameraSet {
+                patch: json!({ "orthographic": state.scene_orthographic }),
+            },
             "Toggle Projection",
-            false,
-            false,
-            false,
+            RefreshFlags::NONE,
         );
     }
     proj_resp.on_hover_text("Click to toggle Perspective / Isometric projection");

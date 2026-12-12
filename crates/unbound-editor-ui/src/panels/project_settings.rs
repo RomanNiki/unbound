@@ -3,7 +3,7 @@
 //! Script Execution Order, Editor) and Theme Preferences (`Noir`, `Slate`, `Classic`, `Light`).
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
     state::{EditorState, ProjectSettingsSection},
     theme::{Theme, ThemePreset, ThemeSpec},
     widgets::{self, IconKind},
@@ -426,10 +426,12 @@ fn show_tags_and_layers(
                     ui.label(RichText::new(tag).size(11.5).color(theme.text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Remove").clicked() {
-                            bridge.mutate_tagged(
-                                "tags_layers_set",
-                                json!({ "tags": { "remove": [tag] } }),
-                                RequestTag::TagsLayers,
+                            bridge.send_command(
+                                NativeGuiCommand::TagsLayersSet {
+                                    patch: json!({ "tags": { "remove": [tag] } }),
+                                },
+                                "Remove Tag",
+                                RefreshFlags::NONE,
                             );
                         }
                     });
@@ -448,10 +450,12 @@ fn show_tags_and_layers(
             if submit {
                 let trimmed = state.new_tag_input.trim().to_string();
                 if !trimmed.is_empty() {
-                    bridge.mutate_tagged(
-                        "tags_layers_set",
-                        json!({ "tags": { "add": [trimmed] } }),
-                        RequestTag::TagsLayers,
+                    bridge.send_command(
+                        NativeGuiCommand::TagsLayersSet {
+                            patch: json!({ "tags": { "add": [trimmed] } }),
+                        },
+                        "Add Tag",
+                        RefreshFlags::NONE,
                     );
                     state.new_tag_input.clear();
                 }
@@ -512,10 +516,12 @@ fn show_tags_and_layers(
                     );
                     let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (resp.lost_focus() || enter) && buf != *server_name {
-                        bridge.mutate_tagged(
-                            "tags_layers_set",
-                            json!({ "layers": { "set": [{ "index": idx, "name": buf.trim() }] } }),
-                            RequestTag::TagsLayers,
+                        bridge.send_command(
+                            NativeGuiCommand::TagsLayersSet {
+                                patch: json!({ "layers": { "set": [{ "index": idx, "name": buf.trim() }] } }),
+                            },
+                            "Set Layer Name",
+                            RefreshFlags::NONE,
                         );
                         ui.data_mut(|d| d.remove::<String>(edit_id));
                     } else if resp.has_focus() {
@@ -567,10 +573,12 @@ fn show_tags_and_layers(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !*is_builtin && ui.small_button("×").clicked() {
-                        bridge.mutate_tagged(
-                            "tags_layers_set",
-                            json!({ "sortingLayers": { "remove": [name] } }),
-                            RequestTag::TagsLayers,
+                        bridge.send_command(
+                            NativeGuiCommand::TagsLayersSet {
+                                patch: json!({ "sortingLayers": { "remove": [name] } }),
+                            },
+                            "Remove Sorting Layer",
+                            RefreshFlags::NONE,
                         );
                     }
                     if ui
@@ -580,10 +588,12 @@ fn show_tags_and_layers(
                         let mut order: Vec<String> =
                             sorting_layers.iter().map(|s| s.0.clone()).collect();
                         order.swap(i, i + 1);
-                        bridge.mutate_tagged(
-                            "tags_layers_set",
-                            json!({ "sortingLayers": { "reorder": order } }),
-                            RequestTag::TagsLayers,
+                        bridge.send_command(
+                            NativeGuiCommand::TagsLayersSet {
+                                patch: json!({ "sortingLayers": { "reorder": order } }),
+                            },
+                            "Reorder Sorting Layers",
+                            RefreshFlags::NONE,
                         );
                     }
                     if ui
@@ -593,10 +603,12 @@ fn show_tags_and_layers(
                         let mut order: Vec<String> =
                             sorting_layers.iter().map(|s| s.0.clone()).collect();
                         order.swap(i, i - 1);
-                        bridge.mutate_tagged(
-                            "tags_layers_set",
-                            json!({ "sortingLayers": { "reorder": order } }),
-                            RequestTag::TagsLayers,
+                        bridge.send_command(
+                            NativeGuiCommand::TagsLayersSet {
+                                patch: json!({ "sortingLayers": { "reorder": order } }),
+                            },
+                            "Reorder Sorting Layers",
+                            RefreshFlags::NONE,
                         );
                     }
                 });
@@ -612,10 +624,12 @@ fn show_tags_and_layers(
                     .desired_width(180.0),
             );
             if ui.button("+ Add").clicked() && !sl_buf.trim().is_empty() {
-                bridge.mutate_tagged(
-                    "tags_layers_set",
-                    json!({ "sortingLayers": { "add": [sl_buf.trim()] } }),
-                    RequestTag::TagsLayers,
+                bridge.send_command(
+                    NativeGuiCommand::TagsLayersSet {
+                        patch: json!({ "sortingLayers": { "add": [sl_buf.trim()] } }),
+                    },
+                    "Add Sorting Layer",
+                    RefreshFlags::NONE,
                 );
                 sl_buf.clear();
             }
@@ -915,18 +929,12 @@ fn apply_physics_patch(state: &mut EditorState, bridge: &EditorBridge, key: &str
             }
         }
     }
-    bridge.mutate(
-        "physics_settings_set",
-        json!({ key: patch }),
+    bridge.send_command(
+        NativeGuiCommand::PhysicsSettingsSet {
+            patch: json!({ key: patch }),
+        },
         "Update Physics Settings",
-        false,
-        false,
-        false,
-    );
-    bridge.request(
-        "physics_settings_get",
-        json!({}),
-        RequestTag::PhysicsSettings,
+        RefreshFlags::NONE,
     );
 }
 
@@ -1113,10 +1121,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 .clicked()
                     && !active
                 {
-                    bridge.mutate_tagged(
-                        "quality_settings_set",
-                        json!({ "currentLevel": i }),
-                        RequestTag::QualitySettings,
+                    bridge.send_command(
+                        NativeGuiCommand::QualitySettingsSet {
+                            patch: json!({ "currentLevel": i }),
+                        },
+                        "Set Quality Level",
+                        RefreshFlags::NONE,
                     );
                 }
             }
@@ -1178,10 +1188,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 .add(egui::DragValue::new(&mut pixel_lights).range(0..=32))
                 .changed()
             {
-                bridge.mutate_tagged(
-                    "quality_settings_set",
-                    json!({ "pixelLightCount": pixel_lights }),
-                    RequestTag::QualitySettings,
+                bridge.send_command(
+                    NativeGuiCommand::QualitySettingsSet {
+                        patch: json!({ "pixelLightCount": pixel_lights }),
+                    },
+                    "Set Pixel Light Count",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -1193,10 +1205,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 .show_ui(ui, |ui| {
                     for opt in ["Disable", "HardOnly", "All"] {
                         if ui.selectable_label(shadows_str == opt, opt).clicked() {
-                            bridge.mutate_tagged(
-                                "quality_settings_set",
-                                json!({ "shadows": opt }),
-                                RequestTag::QualitySettings,
+                            bridge.send_command(
+                                NativeGuiCommand::QualitySettingsSet {
+                                    patch: json!({ "shadows": opt }),
+                                },
+                                "Set Shadows",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1210,10 +1224,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 .show_ui(ui, |ui| {
                     for opt in ["Low", "Medium", "High", "VeryHigh"] {
                         if ui.selectable_label(shadow_res_str == opt, opt).clicked() {
-                            bridge.mutate_tagged(
-                                "quality_settings_set",
-                                json!({ "shadowResolution": opt }),
-                                RequestTag::QualitySettings,
+                            bridge.send_command(
+                                NativeGuiCommand::QualitySettingsSet {
+                                    patch: json!({ "shadowResolution": opt }),
+                                },
+                                "Set Shadow Resolution",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1229,10 +1245,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 )
                 .changed()
             {
-                bridge.mutate_tagged(
-                    "quality_settings_set",
-                    json!({ "shadowDistance": shadow_dist }),
-                    RequestTag::QualitySettings,
+                bridge.send_command(
+                    NativeGuiCommand::QualitySettingsSet {
+                        patch: json!({ "shadowDistance": shadow_dist }),
+                    },
+                    "Set Shadow Distance",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -1247,10 +1265,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                             .selectable_label(shadow_cascades == opt, format!("{opt} Cascade(s)"))
                             .clicked()
                         {
-                            bridge.mutate_tagged(
-                                "quality_settings_set",
-                                json!({ "shadowCascades": opt }),
-                                RequestTag::QualitySettings,
+                            bridge.send_command(
+                                NativeGuiCommand::QualitySettingsSet {
+                                    patch: json!({ "shadowCascades": opt }),
+                                },
+                                "Set Shadow Cascades",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1274,10 +1294,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                         (2, "Every Second V Blank"),
                     ] {
                         if ui.selectable_label(vsync == val, text).clicked() {
-                            bridge.mutate_tagged(
-                                "quality_settings_set",
-                                json!({ "vSyncCount": val }),
-                                RequestTag::QualitySettings,
+                            bridge.send_command(
+                                NativeGuiCommand::QualitySettingsSet {
+                                    patch: json!({ "vSyncCount": val }),
+                                },
+                                "Set VSync Count",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1303,10 +1325,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                         (8, "8x Multi Sampling"),
                     ] {
                         if ui.selectable_label(aa == val, text).clicked() {
-                            bridge.mutate_tagged(
-                                "quality_settings_set",
-                                json!({ "antiAliasing": val }),
-                                RequestTag::QualitySettings,
+                            bridge.send_command(
+                                NativeGuiCommand::QualitySettingsSet {
+                                    patch: json!({ "antiAliasing": val }),
+                                },
+                                "Set Anti Aliasing",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1320,10 +1344,12 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 .show_ui(ui, |ui| {
                     for opt in ["Disable", "Enable", "ForceEnable"] {
                         if ui.selectable_label(aniso_str == opt, opt).clicked() {
-                            bridge.mutate_tagged(
-                                "quality_settings_set",
-                                json!({ "anisotropicFiltering": opt }),
-                                RequestTag::QualitySettings,
+                            bridge.send_command(
+                                NativeGuiCommand::QualitySettingsSet {
+                                    patch: json!({ "anisotropicFiltering": opt }),
+                                },
+                                "Set Anisotropic Filtering",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1339,30 +1365,36 @@ fn show_quality(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, the
                 )
                 .changed()
             {
-                bridge.mutate_tagged(
-                    "quality_settings_set",
-                    json!({ "lodBias": lod_bias }),
-                    RequestTag::QualitySettings,
+                bridge.send_command(
+                    NativeGuiCommand::QualitySettingsSet {
+                        patch: json!({ "lodBias": lod_bias }),
+                    },
+                    "Set LOD Bias",
+                    RefreshFlags::NONE,
                 );
             }
         });
 
         widgets::property_row(ui, theme, "Soft Particles", false, |ui| {
             if ui.checkbox(&mut soft_particles, "").changed() {
-                bridge.mutate_tagged(
-                    "quality_settings_set",
-                    json!({ "softParticles": soft_particles }),
-                    RequestTag::QualitySettings,
+                bridge.send_command(
+                    NativeGuiCommand::QualitySettingsSet {
+                        patch: json!({ "softParticles": soft_particles }),
+                    },
+                    "Set Soft Particles",
+                    RefreshFlags::NONE,
                 );
             }
         });
 
         widgets::property_row(ui, theme, "Realtime Reflection Probes", false, |ui| {
             if ui.checkbox(&mut realtime_probes, "").changed() {
-                bridge.mutate_tagged(
-                    "quality_settings_set",
-                    json!({ "realtimeReflectionProbes": realtime_probes }),
-                    RequestTag::QualitySettings,
+                bridge.send_command(
+                    NativeGuiCommand::QualitySettingsSet {
+                        patch: json!({ "realtimeReflectionProbes": realtime_probes }),
+                    },
+                    "Set Realtime Reflection Probes",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -1384,10 +1416,12 @@ pub(super) fn platform_defines(ui: &mut Ui, t: &Theme, s: &EditorState, b: &Edit
             ui.label(group);
         });
         if let Some(val) = commit_text_row(ui, t, "defines", "Scripting Defines", defines) {
-            b.mutate_tagged(
-                "player_settings_set",
-                json!({"scriptingDefineSymbols":val,"buildTarget":group}),
-                RequestTag::PlayerSettings,
+            b.send_command(
+                NativeGuiCommand::PlayerSettingsSet {
+                    patch: json!({"scriptingDefineSymbols":val,"buildTarget":group}),
+                },
+                "Update Scripting Defines",
+                RefreshFlags::NONE,
             );
         }
     });
@@ -1400,10 +1434,12 @@ fn show_player(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
         return;
     }
     let set = |key: &str, val: Value| {
-        b.mutate_tagged(
-            "player_settings_set",
-            json!({(key):val}),
-            RequestTag::PlayerSettings,
+        b.send_command(
+            NativeGuiCommand::PlayerSettingsSet {
+                patch: json!({(key):val}),
+            },
+            "Update Player Settings",
+            RefreshFlags::NONE,
         )
     };
     settings_card(ui, t, "Product Information", |ui| {
@@ -1553,10 +1589,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                 ui.label(RichText::new(&skybox_name).size(11.0).color(theme.text))
                     .on_hover_text(&skybox_path);
                 if !skybox_path.is_empty() && ui.small_button("Clear").clicked() {
-                    bridge.mutate_tagged(
-                        "render_settings_set",
-                        json!({ "skybox": Value::Null }),
-                        RequestTag::RenderSettings,
+                    bridge.send_command(
+                        NativeGuiCommand::RenderSettingsSet {
+                            patch: json!({ "skybox": Value::Null }),
+                        },
+                        "Clear Skybox",
+                        RefreshFlags::NONE,
                     );
                 }
             });
@@ -1571,10 +1609,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                 .show_ui(ui, |ui| {
                     for opt in ["Skybox", "Trilight", "Flat"] {
                         if ui.selectable_label(ambient_mode == opt, opt).clicked() {
-                            bridge.mutate_tagged(
-                                "render_settings_set",
-                                json!({ "ambientMode": opt }),
-                                RequestTag::RenderSettings,
+                            bridge.send_command(
+                                NativeGuiCommand::RenderSettingsSet {
+                                    patch: json!({ "ambientMode": opt }),
+                                },
+                                "Set Ambient Mode",
+                                RefreshFlags::NONE,
                             );
                         }
                     }
@@ -1585,10 +1625,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                 .color_edit_button_rgba_unmultiplied(&mut ambient_color)
                 .changed()
             {
-                bridge.mutate_tagged(
-                    "render_settings_set",
-                    json!({ "ambientSkyColor": ambient_color }),
-                    RequestTag::RenderSettings,
+                bridge.send_command(
+                    NativeGuiCommand::RenderSettingsSet {
+                        patch: json!({ "ambientSkyColor": ambient_color }),
+                    },
+                    "Set Ambient Color",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -1597,10 +1639,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                 .add(egui::Slider::new(&mut ambient_intensity, 0.0..=8.0))
                 .changed()
             {
-                bridge.mutate_tagged(
-                    "render_settings_set",
-                    json!({ "ambientIntensity": ambient_intensity }),
-                    RequestTag::RenderSettings,
+                bridge.send_command(
+                    NativeGuiCommand::RenderSettingsSet {
+                        patch: json!({ "ambientIntensity": ambient_intensity }),
+                    },
+                    "Set Ambient Intensity",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -1609,10 +1653,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
     settings_card(ui, theme, "Fog", |ui| {
         widgets::property_row(ui, theme, "Fog Enabled", false, |ui| {
             if ui.checkbox(&mut fog, "").changed() {
-                bridge.mutate_tagged(
-                    "render_settings_set",
-                    json!({ "fog": fog }),
-                    RequestTag::RenderSettings,
+                bridge.send_command(
+                    NativeGuiCommand::RenderSettingsSet {
+                        patch: json!({ "fog": fog }),
+                    },
+                    "Toggle Fog",
+                    RefreshFlags::NONE,
                 );
             }
         });
@@ -1624,10 +1670,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                     .show_ui(ui, |ui| {
                         for opt in ["Linear", "Exponential", "ExponentialSquared"] {
                             if ui.selectable_label(fog_mode == opt, opt).clicked() {
-                                bridge.mutate_tagged(
-                                    "render_settings_set",
-                                    json!({ "fogMode": opt }),
-                                    RequestTag::RenderSettings,
+                                bridge.send_command(
+                                    NativeGuiCommand::RenderSettingsSet {
+                                        patch: json!({ "fogMode": opt }),
+                                    },
+                                    "Set Fog Mode",
+                                    RefreshFlags::NONE,
                                 );
                             }
                         }
@@ -1638,10 +1686,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                     .color_edit_button_rgba_unmultiplied(&mut fog_color)
                     .changed()
                 {
-                    bridge.mutate_tagged(
-                        "render_settings_set",
-                        json!({ "fogColor": fog_color }),
-                        RequestTag::RenderSettings,
+                    bridge.send_command(
+                        NativeGuiCommand::RenderSettingsSet {
+                            patch: json!({ "fogColor": fog_color }),
+                        },
+                        "Set Fog Color",
+                        RefreshFlags::NONE,
                     );
                 }
             });
@@ -1651,10 +1701,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                         .add(egui::DragValue::new(&mut fog_start).speed(1.0))
                         .changed()
                     {
-                        bridge.mutate_tagged(
-                            "render_settings_set",
-                            json!({ "fogStartDistance": fog_start }),
-                            RequestTag::RenderSettings,
+                        bridge.send_command(
+                            NativeGuiCommand::RenderSettingsSet {
+                                patch: json!({ "fogStartDistance": fog_start }),
+                            },
+                            "Set Fog Start",
+                            RefreshFlags::NONE,
                         );
                     }
                 });
@@ -1663,10 +1715,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                         .add(egui::DragValue::new(&mut fog_end).speed(1.0))
                         .changed()
                     {
-                        bridge.mutate_tagged(
-                            "render_settings_set",
-                            json!({ "fogEndDistance": fog_end }),
-                            RequestTag::RenderSettings,
+                        bridge.send_command(
+                            NativeGuiCommand::RenderSettingsSet {
+                                patch: json!({ "fogEndDistance": fog_end }),
+                            },
+                            "Set Fog End",
+                            RefreshFlags::NONE,
                         );
                     }
                 });
@@ -1681,10 +1735,12 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                         )
                         .changed()
                     {
-                        bridge.mutate_tagged(
-                            "render_settings_set",
-                            json!({ "fogDensity": fog_density }),
-                            RequestTag::RenderSettings,
+                        bridge.send_command(
+                            NativeGuiCommand::RenderSettingsSet {
+                                patch: json!({ "fogDensity": fog_density }),
+                            },
+                            "Set Fog Density",
+                            RefreshFlags::NONE,
                         );
                     }
                 });

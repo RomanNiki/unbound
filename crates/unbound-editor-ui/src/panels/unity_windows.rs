@@ -9,7 +9,7 @@
 //! - Profiler (240-frame multi-series timeline + live memory/rendering breakdown)
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     state::{EditorState, GameObjectNode, ProfilerSample},
     theme::Theme,
     widgets::{self, IconKind},
@@ -35,13 +35,13 @@ pub fn show_lighting(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
             .data_mut(|d| d.get_temp::<bool>(fetched_id).unwrap_or(false));
         if !already {
             ui.ctx().data_mut(|d| d.insert_temp(fetched_id, true));
-            bridge.request("render_settings_get", json!({}), RequestTag::RenderSettings);
+            bridge.request_native(NativeGuiRequest::RenderSettings);
         }
     }
 
     panel_header(ui, &theme, "Lighting", |ui| {
         if ui.small_button("Refresh").clicked() {
-            bridge.request("render_settings_get", json!({}), RequestTag::RenderSettings);
+            bridge.request_native(NativeGuiRequest::RenderSettings);
         }
     });
 
@@ -421,7 +421,11 @@ fn apply_render_settings(state: &mut EditorState, bridge: &EditorBridge, payload
             }
         }
     }
-    bridge.mutate_tagged("render_settings_set", payload, RequestTag::RenderSettings);
+    bridge.send_command(
+        NativeGuiCommand::RenderSettingsSet { patch: payload },
+        "Update Render Settings",
+        RefreshFlags::NONE,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════════
@@ -554,13 +558,13 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                             for row in filtered {
                                 let mut enabled = row.enabled;
                                 if ui.checkbox(&mut enabled, "").changed() {
-                                    bridge.mutate(
-                                        "component_set_enabled",
-                                        json!({ "id": row.comp_id, "enabled": enabled }),
+                                    bridge.send_command(
+                                        NativeGuiCommand::ComponentSetEnabled {
+                                            id: row.comp_id.clone(),
+                                            enabled,
+                                        },
                                         format!("Toggle {}", row.go_name),
-                                        true,
-                                        true,
-                                        false,
+                                        RefreshFlags::HIERARCHY_AND_INSPECTOR,
                                     );
                                 }
 
@@ -584,13 +588,14 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                     {
                                         state.active_selection_id = Some(row.go_id.clone());
                                         state.selected_ids = vec![row.go_id.clone()];
-                                        bridge.mutate(
-                                            "editor_selection_set",
-                                            json!({ "id": row.go_id }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::EditorSelectionSet {
+                                                clear: false,
+                                                ids: vec![row.go_id.clone()],
+                                                active_id: Some(row.go_id.clone()),
+                                            },
                                             format!("Select {}", row.go_name),
-                                            false,
-                                            true,
-                                            false,
+                                            RefreshFlags::INSPECTOR,
                                         );
                                     }
                                 });
@@ -609,13 +614,12 @@ pub fn show_light_explorer(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
 
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Focus").clicked() {
-                                        bridge.mutate(
-                                            "editor_camera_focus",
-                                            json!({ "targetId": row.go_id }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::EditorCameraFocus {
+                                                target_id: Some(row.go_id.clone()),
+                                            },
                                             format!("Focus {}", row.go_name),
-                                            false,
-                                            false,
-                                            false,
+                                            RefreshFlags::NONE,
                                         );
                                     }
                                 });
@@ -848,23 +852,23 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Select Camera").clicked() {
-                                        bridge.mutate(
-                                            "editor_selection_set",
-                                            json!({ "id": go_id }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::EditorSelectionSet {
+                                                clear: false,
+                                                ids: vec![go_id.clone()],
+                                                active_id: Some(go_id.clone()),
+                                            },
                                             "Select Camera",
-                                            false,
-                                            true,
-                                            false,
+                                            RefreshFlags::INSPECTOR,
                                         );
                                     }
                                     if ui.small_button("Focus").clicked() {
-                                        bridge.mutate(
-                                            "editor_camera_focus",
-                                            json!({ "targetId": go_id }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::EditorCameraFocus {
+                                                target_id: Some(go_id.clone()),
+                                            },
                                             "Focus Camera",
-                                            false,
-                                            false,
-                                            false,
+                                            RefreshFlags::NONE,
                                         );
                                     }
                                 });
@@ -904,11 +908,7 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
         let path = state.animation_clip_path.clone();
         ui.ctx()
             .data_mut(|d| d.insert_temp(last_req_id, path.clone()));
-        bridge.request(
-            "animation_clip_get",
-            json!({ "path": path }),
-            RequestTag::AnimationClip { path },
-        );
+        bridge.request_native(NativeGuiRequest::AnimationClipGet { path });
     }
 
     let clip_raw = state.animation_clip_raw.clone();
@@ -938,22 +938,15 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                         state.animation_clip_path = p.clone();
                         state.animation_selected_curve = 0;
                         ui.ctx().data_mut(|d| d.insert_temp(last_req_id, p.clone()));
-                        bridge.request(
-                            "animation_clip_get",
-                            json!({ "path": p }),
-                            RequestTag::AnimationClip { path: p.clone() },
-                        );
+                        bridge
+                            .request_native(NativeGuiRequest::AnimationClipGet { path: p.clone() });
                     }
                 }
             });
 
         if !state.animation_clip_path.is_empty() && ui.small_button("Reload").clicked() {
             let p = state.animation_clip_path.clone();
-            bridge.request(
-                "animation_clip_get",
-                json!({ "path": p }),
-                RequestTag::AnimationClip { path: p },
-            );
+            bridge.request_native(NativeGuiRequest::AnimationClipGet { path: p });
         }
 
         // Loop Time toggle & metadata
@@ -964,10 +957,13 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                 .unwrap_or(false);
             if ui.checkbox(&mut loop_time, "Loop").changed() {
                 let p = state.animation_clip_path.clone();
-                bridge.mutate_tagged(
-                    "animation_clip_set_curve",
-                    json!({ "path": p, "loopTime": loop_time }),
-                    RequestTag::AnimationClip { path: p },
+                bridge.send_command(
+                    NativeGuiCommand::AnimationClipSetCurve {
+                        path: p.clone(),
+                        patch: json!({ "path": p, "loopTime": loop_time }),
+                    },
+                    "Set Clip Loop",
+                    RefreshFlags::NONE,
                 );
             }
             let length = clip_raw
@@ -1001,20 +997,23 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                 if ui.button("+ Create Sample AnimationClip").clicked() {
                     let path = "Assets/NewAnimation.anim".to_string();
                     state.animation_clip_path = path.clone();
-                    bridge.mutate_tagged(
-                        "animation_clip_set_curve",
-                        json!({
-                            "path": path,
-                            "createIfMissing": true,
-                            "componentType": "Transform",
-                            "propertyName": "m_LocalPosition.y",
-                            "keys": [
-                                { "time": 0.0, "value": 0.0 },
-                                { "time": 0.5, "value": 1.0 },
-                                { "time": 1.0, "value": 0.0 }
-                            ]
-                        }),
-                        RequestTag::AnimationClip { path },
+                    bridge.send_command(
+                        NativeGuiCommand::AnimationClipSetCurve {
+                            path: path.clone(),
+                            patch: json!({
+                                "path": path,
+                                "createIfMissing": true,
+                                "componentType": "Transform",
+                                "propertyName": "m_LocalPosition.y",
+                                "keys": [
+                                    { "time": 0.0, "value": 0.0 },
+                                    { "time": 0.5, "value": 1.0 },
+                                    { "time": 1.0, "value": 0.0 }
+                                ]
+                            }),
+                        },
+                        "Create AnimationClip",
+                        RefreshFlags::ASSETS,
                     );
                     state.assets_dirty = true;
                 }
@@ -1151,19 +1150,22 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                             );
                             if ui.small_button("+ Add").clicked() && !new_prop.trim().is_empty() {
                                 let p = state.animation_clip_path.clone();
-                                bridge.mutate_tagged(
-                                    "animation_clip_set_curve",
-                                    json!({
-                                        "path": p,
-                                        "relativePath": "",
-                                        "componentType": "Transform",
-                                        "propertyName": new_prop.trim(),
-                                        "keys": [
-                                            { "time": 0.0, "value": 0.0 },
-                                            { "time": 1.0, "value": 1.0 }
-                                        ]
-                                    }),
-                                    RequestTag::AnimationClip { path: p },
+                                bridge.send_command(
+                                    NativeGuiCommand::AnimationClipSetCurve {
+                                        path: p.clone(),
+                                        patch: json!({
+                                            "path": p,
+                                            "relativePath": "",
+                                            "componentType": "Transform",
+                                            "propertyName": new_prop.trim(),
+                                            "keys": [
+                                                { "time": 0.0, "value": 0.0 },
+                                                { "time": 1.0, "value": 1.0 }
+                                            ]
+                                        }),
+                                    },
+                                    "Add Animation Curve",
+                                    RefreshFlags::NONE,
                                 );
                             }
                         });
@@ -1279,16 +1281,19 @@ pub fn show_animation(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridg
                                 .map(|(t, v)| json!({ "time": t, "value": v }))
                                 .collect();
                             let p = state.animation_clip_path.clone();
-                            bridge.mutate_tagged(
-                                "animation_clip_set_curve",
-                                json!({
-                                    "path": p,
-                                    "relativePath": curve.relative_path,
-                                    "componentType": curve.component_type,
-                                    "propertyName": curve.property_name,
-                                    "keys": keys_json,
-                                }),
-                                RequestTag::AnimationClip { path: p },
+                            bridge.send_command(
+                                NativeGuiCommand::AnimationClipSetCurve {
+                                    path: p.clone(),
+                                    patch: json!({
+                                        "path": p,
+                                        "relativePath": curve.relative_path,
+                                        "componentType": curve.component_type,
+                                        "propertyName": curve.property_name,
+                                        "keys": keys_json,
+                                    }),
+                                },
+                                "Edit Animation Keyframes",
+                                RefreshFlags::NONE,
                             );
                         }
                     });
@@ -1497,13 +1502,13 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                 for row in &audio_sources {
                                     let mut en = row.enabled;
                                     if ui.checkbox(&mut en, "").changed() {
-                                        bridge.mutate(
-                                            "component_set_enabled",
-                                            json!({ "id": row.comp_id, "enabled": en }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::ComponentSetEnabled {
+                                                id: row.comp_id.clone(),
+                                                enabled: en,
+                                            },
                                             format!("Toggle AudioSource {}", row.go_name),
-                                            true,
-                                            true,
-                                            false,
+                                            RefreshFlags::HIERARCHY_AND_INSPECTOR,
                                         );
                                     }
                                     let is_sel =
@@ -1511,13 +1516,14 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                     if ui.selectable_label(is_sel, &row.go_name).clicked() {
                                         state.active_selection_id = Some(row.go_id.clone());
                                         state.selected_ids = vec![row.go_id.clone()];
-                                        bridge.mutate(
-                                            "editor_selection_set",
-                                            json!({ "id": row.go_id }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::EditorSelectionSet {
+                                                clear: false,
+                                                ids: vec![row.go_id.clone()],
+                                                active_id: Some(row.go_id.clone()),
+                                            },
                                             format!("Select {}", row.go_name),
-                                            false,
-                                            true,
-                                            false,
+                                            RefreshFlags::INSPECTOR,
                                         );
                                     }
                                     ui.label(
@@ -1529,13 +1535,12 @@ pub fn show_audio_mixer(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBri
                                             .color(theme.text_2),
                                     );
                                     if ui.small_button("Focus").clicked() {
-                                        bridge.mutate(
-                                            "editor_camera_focus",
-                                            json!({ "targetId": row.go_id }),
+                                        bridge.send_command(
+                                            NativeGuiCommand::EditorCameraFocus {
+                                                target_id: Some(row.go_id.clone()),
+                                            },
                                             format!("Focus {}", row.go_name),
-                                            false,
-                                            false,
-                                            false,
+                                            RefreshFlags::NONE,
                                         );
                                     }
                                     ui.end_row();

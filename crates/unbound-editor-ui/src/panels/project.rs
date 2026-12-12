@@ -5,7 +5,7 @@
 //! inline search scope chips (`In All`, `In Assets`, `In Packages`, `In Current Folder`).
 
 use crate::{
-    bridge::{EditorBridge, RequestTag},
+    bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     layout::EditorTab,
     state::{AssetEntry, EditorState, ProjectBrowserLayout, ProjectSearchScope},
     theme::Theme,
@@ -15,7 +15,6 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, Response, Sense, Stroke, Ui,
     pos2, vec2,
 };
-use serde_json::json;
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -1873,13 +1872,16 @@ fn submit_asset_create(
     match kind {
         "folder" => {
             let path = format!("{folder}/{name}");
-            bridge.mutate(
-                "asset_create",
-                json!({ "kind": "folder", "path": path }),
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: "folder".into(),
+                    path,
+                    shader: None,
+                    contents: None,
+                    type_name: None,
+                },
                 "Create Folder",
-                false,
-                false,
-                true,
+                RefreshFlags::new(false, false, true),
             );
             if state.project_expanded_folders.insert(folder.to_string()) {
                 state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
@@ -1892,13 +1894,16 @@ fn submit_asset_create(
                 format!("{name}.cs")
             };
             let path = format!("{folder}/{file_name}");
-            bridge.mutate(
-                "asset_create",
-                json!({ "kind": "script", "path": path }),
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: "script".into(),
+                    path,
+                    shader: None,
+                    contents: None,
+                    type_name: None,
+                },
                 "Create C# Script",
-                false,
-                false,
-                true,
+                RefreshFlags::new(false, false, true),
             );
         }
         "material" => {
@@ -1908,13 +1913,16 @@ fn submit_asset_create(
                 format!("{name}.mat")
             };
             let path = format!("{folder}/{file_name}");
-            bridge.mutate(
-                "asset_create",
-                json!({ "kind": "material", "path": path, "shader": "Standard" }),
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: "material".into(),
+                    path,
+                    shader: Some("Standard".into()),
+                    contents: None,
+                    type_name: None,
+                },
                 "Create Material",
-                false,
-                false,
-                true,
+                RefreshFlags::new(false, false, true),
             );
         }
         "scene" => {
@@ -1925,13 +1933,16 @@ fn submit_asset_create(
             };
             let path = format!("{folder}/{file_name}");
             let scene_yaml = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!29 &1\nOcclusionCullingSettings:\n  m_ObjectHideFlags: 0\n";
-            bridge.mutate(
-                "asset_create",
-                json!({ "kind": "text", "path": path, "contents": scene_yaml }),
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: "text".into(),
+                    path,
+                    shader: None,
+                    contents: Some(scene_yaml.into()),
+                    type_name: None,
+                },
                 "Create Scene",
-                false,
-                false,
-                true,
+                RefreshFlags::new(false, false, true),
             );
         }
         _ => {}
@@ -2710,38 +2721,31 @@ fn apply_project_action(
                 select_asset_for_inspector(&asset.path, state, bridge);
                 let lower = asset.path.to_ascii_lowercase();
                 if lower.ends_with(".unity") {
-                    bridge.mutate(
-                        "scene_open",
-                        json!({ "path": asset.path, "mode": "Single" }),
+                    bridge.send_command(
+                        NativeGuiCommand::SceneOpen {
+                            path: asset.path,
+                            mode: "Single".into(),
+                        },
                         "Open Scene",
-                        true,
-                        true,
-                        false,
+                        RefreshFlags::new(true, true, false),
                     );
                 } else if lower.ends_with(".prefab") {
-                    bridge.mutate(
-                        "prefab_edit_open",
-                        json!({ "assetPath": asset.path }),
+                    bridge.send_command(
+                        NativeGuiCommand::PrefabEditOpen {
+                            asset_path: asset.path,
+                        },
                         "Open Prefab",
-                        true,
-                        true,
-                        false,
+                        RefreshFlags::new(true, true, false),
                     );
                 } else if lower.ends_with(".anim") {
                     state.animation_clip_path = asset.path.clone();
-                    bridge.request(
-                        "animation_clip_get",
-                        json!({ "path": asset.path }),
-                        RequestTag::AnimationClip { path: asset.path },
-                    );
+                    bridge.request_native(NativeGuiRequest::AnimationClipGet { path: asset.path });
                     state.open_tab(EditorTab::Animation);
                 } else if lower.ends_with(".controller") {
                     state.animator_controller_path = asset.path.clone();
-                    bridge.request(
-                        "animator_controller_inspect",
-                        json!({ "path": asset.path }),
-                        RequestTag::AnimatorController { path: asset.path },
-                    );
+                    bridge.request_native(NativeGuiRequest::AnimatorControllerInspect {
+                        path: asset.path,
+                    });
                     state.open_tab(EditorTab::Animator);
                 } else if lower.ends_with(".cs")
                     || lower.ends_with(".shader")
@@ -2809,13 +2813,13 @@ fn apply_project_action(
             if state.project_current_folder == source_path {
                 state.project_current_folder = dest_path.clone();
             }
-            bridge.mutate(
-                "asset_move",
-                json!({ "sourcePath": source_path, "destPath": dest_path }),
+            bridge.send_command(
+                NativeGuiCommand::AssetMove {
+                    source_path,
+                    dest_path,
+                },
                 "Rename Asset",
-                false,
-                true,
-                true,
+                RefreshFlags::new(false, true, true),
             );
             state.toast(format!("Renaming to {trimmed}..."));
         }
@@ -2829,7 +2833,11 @@ fn apply_project_action(
             if !can_move_asset_into(&source_path, &target_folder) {
                 return;
             }
-            let leaf = source_path.rsplit('/').next().unwrap_or(&source_path);
+            let leaf = source_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&source_path)
+                .to_string();
             let dest_path = format!("{target_folder}/{leaf}");
             if state.selected_asset_path.as_deref() == Some(source_path.as_str()) {
                 state.selected_asset_path = Some(dest_path.clone());
@@ -2837,13 +2845,13 @@ fn apply_project_action(
             if state.project_expanded_folders.insert(target_folder) {
                 state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
             }
-            bridge.mutate(
-                "asset_move",
-                json!({ "sourcePath": source_path, "destPath": dest_path }),
+            bridge.send_command(
+                NativeGuiCommand::AssetMove {
+                    source_path,
+                    dest_path,
+                },
                 "Move Asset",
-                false,
-                true,
-                true,
+                RefreshFlags::new(false, true, true),
             );
             state.toast(format!("Moving {leaf}..."));
         }
@@ -2861,13 +2869,10 @@ fn apply_project_action(
             }
         }
         ProjectAction::RefreshAssets => {
-            bridge.mutate(
-                "asset_refresh",
-                json!({}),
+            bridge.send_command(
+                NativeGuiCommand::AssetRefresh,
                 "Refresh Assets",
-                false,
-                false,
-                true,
+                RefreshFlags::new(false, false, true),
             );
             state.toast("Refreshing AssetDatabase...");
         }
@@ -2876,25 +2881,22 @@ fn apply_project_action(
             state.open_tab(EditorTab::Inspector);
         }
         ProjectAction::Reimport(path) => {
-            bridge.mutate(
-                "asset_reimport",
-                json!({ "path": path }),
+            bridge.send_command(
+                NativeGuiCommand::AssetReimport { path },
                 "Reimport Asset",
-                false,
-                true,
-                true,
+                RefreshFlags::new(false, true, true),
             );
             state.toast("Reimporting asset...");
         }
         ProjectAction::Duplicate(path) => {
             let dest = make_copy_path(&path, &state.assets);
-            bridge.mutate(
-                "asset_copy",
-                json!({ "sourcePath": path, "destPath": dest }),
+            bridge.send_command(
+                NativeGuiCommand::AssetCopy {
+                    source_path: path,
+                    dest_path: dest,
+                },
                 "Duplicate Asset",
-                false,
-                false,
-                true,
+                RefreshFlags::new(false, false, true),
             );
         }
         ProjectAction::Delete(path) => {
@@ -2904,13 +2906,10 @@ fn apply_project_action(
             if state.selected_asset_path.as_deref() == Some(path.as_str()) {
                 state.selected_asset_path = None;
             }
-            bridge.mutate(
-                "asset_delete",
-                json!({ "path": path }),
+            bridge.send_command(
+                NativeGuiCommand::AssetDelete { path },
                 "Delete Asset",
-                false,
-                true,
-                true,
+                RefreshFlags::new(false, true, true),
             );
         }
     }
@@ -2923,13 +2922,14 @@ fn select_asset_for_inspector(path: &str, state: &mut EditorState, bridge: &Edit
     state.active_selection_id = None;
     state.inspector_dirty = true;
     if had_go_selection {
-        bridge.mutate(
-            "editor_selection_set",
-            json!({ "clear": true }),
+        bridge.send_command(
+            NativeGuiCommand::EditorSelectionSet {
+                clear: true,
+                ids: Vec::new(),
+                active_id: None,
+            },
             "Select Asset",
-            false,
-            true,
-            false,
+            RefreshFlags::new(false, true, false),
         );
     }
 }

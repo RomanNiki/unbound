@@ -10,26 +10,27 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, SyncSender, TryRecvError},
-    },
+    sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 use unbound_editor_ui::{
-    CustomWindowMeta, EditorBridge, GuiToolResponse, NativeGuiRequest, NativeGuiResponse,
-    RequestTag,
+    CustomWindowMeta, EditorBridge, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse,
+    QueuedGuiCommand, RefreshFlags,
+    app::{parse_assets, parse_dynamic_menus, parse_prefab_overrides, parse_serialized_props},
     imgui_stream::{GuiCmd, GuiStreamSnapshot},
     state::{
-        AssetEntry, ComponentSummary, GameObjectNode, RuntimeStatsData, SceneTree, SerializedProp,
-        TransformData,
+        AssetEntry, ComponentSummary, GameObjectNode, PrefabOverridesData, RuntimeStatsData,
+        SceneTree, SerializedProp, TransformData,
     },
 };
 use unbound_mcp::{
     CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
     parse_nunit_xml,
 };
-use unbound_runtime::{FrameInput, Game};
+use unbound_runtime::{
+    FrameInput, Game,
+    editor_gui_ffi::{BinOpWriter, GuiOpCode, NativeOpResponse},
+};
 
 enum PendingOp {
     WaitFrames {
@@ -45,6 +46,11 @@ enum PendingOp {
     PlayStep {
         remaining: u32,
         reply: SyncSender<ToolOutput>,
+    },
+    NativePlayStep {
+        remaining: u32,
+        label: String,
+        refresh: RefreshFlags,
     },
     WaitFor {
         kind: String,
@@ -72,7 +78,6 @@ pub struct EditSession {
     last_edit_mouse_buttons: u32,
     last_edit_interaction_sync: Instant,
     gui_bridge: Option<Arc<EditorBridge>>,
-    in_flight_gui: Vec<(String, RequestTag, Receiver<ToolOutput>)>,
     _headless_renderer: Option<unbound_app::HeadlessRenderer>,
 }
 
@@ -105,7 +110,6 @@ impl EditSession {
             last_edit_mouse_buttons: 0,
             last_edit_interaction_sync: Instant::now() - Duration::from_secs(1),
             gui_bridge,
-            in_flight_gui: Vec::new(),
             _headless_renderer: headless_renderer,
         };
         session.sync_status_from_managed();
@@ -166,15 +170,18 @@ impl EditSession {
                 PendingOp::WaitFrames { reply, .. }
                 | PendingOp::InputFrames { reply, .. }
                 | PendingOp::PlayStep { reply, .. }
-                | PendingOp::WaitFor { reply, .. } => reply,
+                | PendingOp::WaitFor { reply, .. } => Some(reply),
+                PendingOp::NativePlayStep { .. } => None,
             };
-            let _ = reply.send(ToolOutput::Error {
-                code: "shutting_down".into(),
-                message: "Edit session shut down before the operation completed.".into(),
-                stack_trace: None,
-                phase: SessionPhase::ShuttingDown.as_str().into(),
-                details: None,
-            });
+            if let Some(reply) = reply {
+                let _ = reply.send(ToolOutput::Error {
+                    code: "shutting_down".into(),
+                    message: "Edit session shut down before the operation completed.".into(),
+                    stack_trace: None,
+                    phase: SessionPhase::ShuttingDown.as_str().into(),
+                    details: None,
+                });
+            }
         }
         unbound_runtime::set_log_sink(None);
         self.game.shutdown();
@@ -182,7 +189,6 @@ impl EditSession {
     }
 
     fn drain_commands(&mut self) {
-        self.flush_in_flight_gui();
         while self.pending.is_none() && !self.should_quit {
             if let Some(cmd) = self.mcp.try_recv() {
                 if let Some(bridge) = self.gui_bridge.as_ref() {
@@ -191,38 +197,229 @@ impl EditSession {
                 self.handle_command(cmd);
                 continue;
             }
-            let Some(gui_req) = self.gui_bridge.as_ref().and_then(|b| b.pop_request()) else {
+            let Some(gui_cmd) = self
+                .gui_bridge
+                .as_ref()
+                .and_then(|b| b.pop_native_command())
+            else {
                 break;
             };
-            let (tx, rx) = mpsc::sync_channel(1);
-            let tool = gui_req.tool.clone();
-            if matches!(
-                tool.as_str(),
-                "undo" | "redo" | "undo_redo" | "batch_execute"
-            ) && let Some(bridge) = self.gui_bridge.as_ref()
-            {
-                bridge.invalidate_editors(&tool);
-            }
-            let tag = gui_req.tag;
-            self.handle_command(McpCommand {
-                tool: gui_req.tool,
-                arguments: gui_req.arguments,
-                reply: tx,
-            });
-            match rx.try_recv() {
-                Ok(output) => {
-                    if let Some(bridge) = self.gui_bridge.as_ref() {
-                        bridge.push_response(GuiToolResponse { tool, tag, output });
-                    }
-                }
-                Err(TryRecvError::Empty) => {
-                    self.in_flight_gui.push((tool, tag, rx));
-                }
-                Err(TryRecvError::Disconnected) => {}
-            }
+            self.exec_native_gui_command(gui_cmd);
         }
         self.drain_native_gui_reads();
-        self.flush_in_flight_gui();
+    }
+
+    /// Executes one strongly typed Editor GUI authoring command directly over CoreCLR binary FFI
+    /// (`EditorGuiNativeBridge.ExecuteGuiOp`) — zero JSON serialization and zero `McpCommand`
+    /// dispatch, sharing the single Undo/Redo stack and dirty tracking with external MCP.
+    fn exec_native_gui_command(&mut self, queued: QueuedGuiCommand) {
+        let QueuedGuiCommand {
+            command,
+            label,
+            refresh,
+            ..
+        } = queued;
+
+        // Special commands handled on the Rust session layer (compile/reload & multi-frame play step).
+        match command {
+            NativeGuiCommand::ScriptsCompile { reload, force } => {
+                let error = match self.run_compile_and_reload(reload, force) {
+                    ToolOutput::Error { message, .. } => Some(message),
+                    _ => None,
+                };
+                if let Some(bridge) = self.gui_bridge.as_ref() {
+                    bridge.push_native_response(NativeGuiResponse::CommandApplied {
+                        label,
+                        refresh,
+                        error,
+                    });
+                }
+                return;
+            }
+            NativeGuiCommand::PlayStep { frames } => {
+                let frames = frames.clamp(1, 1000);
+                let result = self
+                    .game
+                    .editor_gui_ffi()
+                    .and_then(|ffi| ffi.execute_op(GuiOpCode::PlayStep, &[]));
+                match result {
+                    Ok(NativeOpResponse::Ok(_)) => {
+                        self.pending = Some(PendingOp::NativePlayStep {
+                            remaining: frames,
+                            label,
+                            refresh,
+                        });
+                    }
+                    Ok(NativeOpResponse::Err { message, .. }) => {
+                        if let Some(bridge) = self.gui_bridge.as_ref() {
+                            bridge.push_native_response(NativeGuiResponse::CommandApplied {
+                                label,
+                                refresh,
+                                error: Some(message),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(bridge) = self.gui_bridge.as_ref() {
+                            bridge.push_native_response(NativeGuiResponse::CommandApplied {
+                                label,
+                                refresh,
+                                error: Some(format!("{err:#}")),
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if matches!(command, NativeGuiCommand::PlayEnter) {
+            self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
+        } else if matches!(command, NativeGuiCommand::PlayStop) {
+            self.mcp.shared().set_phase(SessionPhase::ExitingPlay);
+        }
+
+        if matches!(
+            command,
+            NativeGuiCommand::Undo { .. } | NativeGuiCommand::Redo { .. }
+        ) && let Some(bridge) = self.gui_bridge.as_ref()
+        {
+            bridge.invalidate_editors(command.kind_key());
+        }
+
+        let is_inspector_only = matches!(
+            command,
+            NativeGuiCommand::TransformSet { .. }
+                | NativeGuiCommand::PropertySet { .. }
+                | NativeGuiCommand::AssetPropertySet { .. }
+        );
+        let is_structural = matches!(
+            command,
+            NativeGuiCommand::PlayEnter
+                | NativeGuiCommand::PlayStop
+                | NativeGuiCommand::PlayPause
+                | NativeGuiCommand::PlayResume
+                | NativeGuiCommand::SceneNew { .. }
+                | NativeGuiCommand::SceneOpen { .. }
+                | NativeGuiCommand::SceneClose { .. }
+                | NativeGuiCommand::SceneSetActive { .. }
+                | NativeGuiCommand::SceneSave { .. }
+                | NativeGuiCommand::SceneSaveAll
+                | NativeGuiCommand::EditorSelectionSet { .. }
+                | NativeGuiCommand::Undo { .. }
+                | NativeGuiCommand::Redo { .. }
+                | NativeGuiCommand::GameObjectCreate { .. }
+                | NativeGuiCommand::GameObjectDuplicate { .. }
+                | NativeGuiCommand::GameObjectDelete { .. }
+                | NativeGuiCommand::GameObjectModify { .. }
+                | NativeGuiCommand::ComponentAdd { .. }
+                | NativeGuiCommand::ComponentRemove { .. }
+                | NativeGuiCommand::ComponentSetEnabled { .. }
+                | NativeGuiCommand::ComponentReorder { .. }
+                | NativeGuiCommand::UiCreate { .. }
+                | NativeGuiCommand::PrefabInstantiate { .. }
+                | NativeGuiCommand::PrefabCreate { .. }
+                | NativeGuiCommand::PrefabUnpack { .. }
+                | NativeGuiCommand::PrefabOverrideApply { .. }
+                | NativeGuiCommand::PrefabOverrideRevert { .. }
+                | NativeGuiCommand::PrefabEditOpen { .. }
+                | NativeGuiCommand::TagsLayersSet { .. }
+                | NativeGuiCommand::RenderSettingsSet { .. }
+                | NativeGuiCommand::PhysicsSettingsSet { .. }
+                | NativeGuiCommand::BuildSettingsSet { .. }
+                | NativeGuiCommand::QualitySettingsSet { .. }
+                | NativeGuiCommand::PlayerSettingsSet { .. }
+                | NativeGuiCommand::ProjectSettingsSet { .. }
+                | NativeGuiCommand::MenuExecute { .. }
+                | NativeGuiCommand::CustomWindowClose { .. }
+        );
+        let is_asset_mut = matches!(
+            command,
+            NativeGuiCommand::AssetCreate { .. }
+                | NativeGuiCommand::AssetCopy { .. }
+                | NativeGuiCommand::AssetMove { .. }
+                | NativeGuiCommand::AssetDelete { .. }
+                | NativeGuiCommand::AssetRefresh
+                | NativeGuiCommand::AssetReimport { .. }
+                | NativeGuiCommand::PrefabCreate { .. }
+        );
+        let is_status_sync_only = matches!(
+            command,
+            NativeGuiCommand::EditorCameraSet { .. }
+                | NativeGuiCommand::EditorCameraFocus { .. }
+                | NativeGuiCommand::EditorToolSet { .. }
+                | NativeGuiCommand::UndoBeginGroup { .. }
+                | NativeGuiCommand::UndoEndGroup { .. }
+        );
+
+        let (op, payload) = encode_native_gui_command(&command);
+        let exec_result = self
+            .game
+            .editor_gui_ffi()
+            .and_then(|ffi| ffi.execute_op(op, &payload));
+
+        if is_structural || is_inspector_only || is_status_sync_only {
+            self.sync_status_from_managed();
+        }
+        if let Some(bridge) = self.gui_bridge.as_ref() {
+            if is_structural {
+                bridge.bump_mutation_revision();
+            } else if is_inspector_only {
+                bridge.bump_inspector_revision();
+            }
+            if is_asset_mut {
+                bridge.bump_asset_revision();
+            }
+
+            let resp = match exec_result {
+                Ok(NativeOpResponse::Ok(data)) => match command {
+                    NativeGuiCommand::TagsLayersSet { .. } => {
+                        NativeGuiResponse::TagsLayers { data }
+                    }
+                    NativeGuiCommand::RenderSettingsSet { .. } => {
+                        NativeGuiResponse::RenderSettings { data }
+                    }
+                    NativeGuiCommand::PhysicsSettingsSet { .. } => {
+                        NativeGuiResponse::PhysicsSettings { data }
+                    }
+                    NativeGuiCommand::BuildSettingsSet { .. } => {
+                        NativeGuiResponse::BuildSettings { data }
+                    }
+                    NativeGuiCommand::QualitySettingsSet { .. } => {
+                        NativeGuiResponse::QualitySettings { data }
+                    }
+                    NativeGuiCommand::PlayerSettingsSet { .. } => {
+                        NativeGuiResponse::PlayerSettings { data }
+                    }
+                    NativeGuiCommand::ProjectSettingsSet { key, .. } => {
+                        NativeGuiResponse::ProjectSettingsWritten { key, data }
+                    }
+                    NativeGuiCommand::AnimationClipSetCurve { path, .. } => {
+                        NativeGuiResponse::AnimationClip { path, data }
+                    }
+                    NativeGuiCommand::AnimatorControllerEdit { path, .. } => {
+                        NativeGuiResponse::AnimatorController { path, data }
+                    }
+                    _ => NativeGuiResponse::CommandApplied {
+                        label,
+                        refresh,
+                        error: None,
+                    },
+                },
+                Ok(NativeOpResponse::Err { message, .. }) => NativeGuiResponse::CommandApplied {
+                    label,
+                    refresh,
+                    error: Some(message),
+                },
+                Err(err) => NativeGuiResponse::CommandApplied {
+                    label,
+                    refresh,
+                    error: Some(format!("{err:#}")),
+                },
+            };
+            bridge.push_native_response(resp);
+        }
     }
 
     /// Serves all queued Editor GUI panel reads directly over CoreCLR binary/native FFI
@@ -447,23 +644,110 @@ impl EditSession {
                 };
                 NativeGuiResponse::RuntimeStats { stats }
             }
-        }
-    }
-
-    fn flush_in_flight_gui(&mut self) {
-        let Some(bridge) = self.gui_bridge.clone() else {
-            self.in_flight_gui.clear();
-            return;
-        };
-        let mut remaining = Vec::with_capacity(self.in_flight_gui.len());
-        for (tool, tag, rx) in self.in_flight_gui.drain(..) {
-            match rx.try_recv() {
-                Ok(output) => bridge.push_response(GuiToolResponse { tool, tag, output }),
-                Err(TryRecvError::Empty) => remaining.push((tool, tag, rx)),
-                Err(TryRecvError::Disconnected) => {}
+            NativeGuiRequest::TagsLayers => {
+                let data = exec_op_value(&ffi, GuiOpCode::TagsLayersGet, &[]);
+                NativeGuiResponse::TagsLayers { data }
+            }
+            NativeGuiRequest::RenderSettings => {
+                let data = exec_op_value(&ffi, GuiOpCode::RenderSettingsGet, &[]);
+                NativeGuiResponse::RenderSettings { data }
+            }
+            NativeGuiRequest::PhysicsSettings => {
+                let data = exec_op_value(&ffi, GuiOpCode::PhysicsSettingsGet, &[]);
+                NativeGuiResponse::PhysicsSettings { data }
+            }
+            NativeGuiRequest::BuildSettings => {
+                let data = exec_op_value(&ffi, GuiOpCode::BuildSettingsGet, &[]);
+                NativeGuiResponse::BuildSettings { data }
+            }
+            NativeGuiRequest::QualitySettings => {
+                let data = exec_op_value(&ffi, GuiOpCode::QualitySettingsGet, &[]);
+                NativeGuiResponse::QualitySettings { data }
+            }
+            NativeGuiRequest::PlayerSettings => {
+                let data = exec_op_value(&ffi, GuiOpCode::PlayerSettingsGet, &[]);
+                NativeGuiResponse::PlayerSettings { data }
+            }
+            NativeGuiRequest::ProjectSettings {
+                key,
+                section,
+                asset_name,
+            } => {
+                let payload = encode_project_settings_get(&section, asset_name.as_deref());
+                let result = match ffi.execute_op(GuiOpCode::ProjectSettingsGet, &payload) {
+                    Ok(NativeOpResponse::Ok(v)) => Ok(v),
+                    Ok(NativeOpResponse::Err { message, .. }) => Err(message),
+                    Err(err) => Err(format!("{err:#}")),
+                };
+                NativeGuiResponse::ProjectSettingsPage { key, result }
+            }
+            NativeGuiRequest::PackagesList => {
+                let data = exec_op_value(&ffi, GuiOpCode::PackagesList, &[]);
+                NativeGuiResponse::PackagesList { data }
+            }
+            NativeGuiRequest::MenuList { include_disabled } => {
+                let mut w = BinOpWriter::new();
+                w.write_bool(include_disabled);
+                let data = exec_op_value(&ffi, GuiOpCode::MenuList, &w.finish());
+                NativeGuiResponse::DynamicMenus {
+                    items: parse_dynamic_menus(&data),
+                }
+            }
+            NativeGuiRequest::PrefabOverrides { go_id } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&go_id);
+                let data = exec_op_value(&ffi, GuiOpCode::PrefabOverridesGet, &w.finish());
+                let overrides = parse_prefab_overrides(go_id.clone(), &data);
+                NativeGuiResponse::PrefabOverrides { go_id, overrides }
+            }
+            NativeGuiRequest::AssetInfo { path } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path);
+                let info = exec_op_value(&ffi, GuiOpCode::AssetInfo, &w.finish());
+                NativeGuiResponse::AssetInfo { path, info }
+            }
+            NativeGuiRequest::AssetProperties { path } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path);
+                let data = exec_op_value(&ffi, GuiOpCode::AssetPropertyGet, &w.finish());
+                NativeGuiResponse::AssetProperties {
+                    path,
+                    props: parse_serialized_props(&data),
+                }
+            }
+            NativeGuiRequest::AssetFind {
+                query_id,
+                query,
+                asset_type,
+                limit,
+            } => {
+                let mut w = BinOpWriter::new();
+                w.write_opt_str(query.as_deref())
+                    .write_opt_str(asset_type.as_deref())
+                    .write_i32(limit.min(i32::MAX as usize) as i32);
+                let data = exec_op_value(&ffi, GuiOpCode::AssetFind, &w.finish());
+                NativeGuiResponse::AssetFind {
+                    query_id,
+                    results: parse_assets(&data),
+                }
+            }
+            NativeGuiRequest::AnimationClipGet { path } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path);
+                let data = exec_op_value(&ffi, GuiOpCode::AnimationClipGet, &w.finish());
+                NativeGuiResponse::AnimationClip { path, data }
+            }
+            NativeGuiRequest::AnimatorControllerInspect { path } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path);
+                let data = exec_op_value(&ffi, GuiOpCode::AnimatorControllerInspect, &w.finish());
+                NativeGuiResponse::AnimatorController { path, data }
+            }
+            NativeGuiRequest::SceneValidate => {
+                let report = exec_op_value(&ffi, GuiOpCode::SceneValidate, &[]);
+                NativeGuiResponse::SceneValidate { report }
             }
         }
-        self.in_flight_gui = remaining;
     }
 
     fn poll_watch_and_compile(&mut self) {
@@ -487,7 +771,9 @@ impl EditSession {
         let content_changed = watched.as_ref().is_some_and(|c| !c.content.is_empty());
 
         if content_changed && !is_playing {
-            let _ = self.exec_managed_raw("asset_refresh", json!({}));
+            if let Ok(ffi) = self.game.editor_gui_ffi() {
+                let _ = ffi.execute_op(GuiOpCode::AssetRefresh, &[]);
+            }
             if let Some(bridge) = self.gui_bridge.as_ref() {
                 bridge.bump_asset_revision();
             }
@@ -557,6 +843,32 @@ impl EditSession {
                     // Request one more step on the managed side before the next frame.
                     let _ = self.exec_managed_raw("play_step", json!({}));
                     self.pending = Some(PendingOp::PlayStep { remaining, reply });
+                }
+            }
+            PendingOp::NativePlayStep {
+                mut remaining,
+                label,
+                refresh,
+            } => {
+                remaining = remaining.saturating_sub(1);
+                if remaining == 0 {
+                    self.sync_status_from_managed();
+                    if let Some(bridge) = self.gui_bridge.as_ref() {
+                        bridge.push_native_response(NativeGuiResponse::CommandApplied {
+                            label,
+                            refresh,
+                            error: None,
+                        });
+                    }
+                } else {
+                    if let Ok(ffi) = self.game.editor_gui_ffi() {
+                        let _ = ffi.execute_op(GuiOpCode::PlayStep, &[]);
+                    }
+                    self.pending = Some(PendingOp::NativePlayStep {
+                        remaining,
+                        label,
+                        refresh,
+                    });
                 }
             }
             PendingOp::WaitFor {
@@ -1704,61 +2016,16 @@ impl EditSession {
     }
 
     fn sync_status_from_managed(&mut self) {
-        let Ok(raw) = self.game.call_managed_raw("mcp-status", b"{}") else {
+        let Ok(ffi) = self.game.editor_gui_ffi() else {
             return;
         };
-        let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        let Ok(status) = ffi.read_status() else {
             return;
         };
-        let is_playing = val
-            .get("isPlaying")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let is_paused = val
-            .get("isPaused")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let generation = val
-            .get("sessionGeneration")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1);
-        let open_scenes = val
-            .get("openScenes")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let undo = val.get("undo").cloned().unwrap_or_else(|| json!({}));
-        let editor_camera = val
-            .get("editorCamera")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let selected_ids: Vec<String> = val
-            .get("selectedIds")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let active_selection_id = val
-            .get("activeSelectionId")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let editor_tool = val
-            .get("editorTool")
-            .and_then(|v| v.as_str())
-            .unwrap_or("move")
-            .to_string();
-        let pivot_space = val
-            .get("pivotSpace")
-            .and_then(|v| v.as_str())
-            .unwrap_or("local")
-            .to_string();
-
         let synced_flags = play_state_flags_from_managed_status(
-            is_playing,
-            is_paused,
-            val.get("phase").and_then(|v| v.as_str()),
+            status.is_playing,
+            status.is_paused,
+            Some(status.phase.as_str()),
         );
         self.last_play_state_flags = synced_flags;
         let next_phase = phase_from_play_state_flags(synced_flags, self.should_quit);
@@ -1767,16 +2034,16 @@ impl EditSession {
         self.mcp.shared().update_snapshot(|snap| {
             snap.phase = next_phase;
             snap.mode = next_phase.as_str().to_string();
-            snap.is_playing = is_playing;
-            snap.is_paused = is_paused;
-            snap.session_generation = generation;
-            snap.open_scenes = open_scenes;
-            snap.undo = undo;
-            snap.editor_camera = editor_camera;
-            snap.selected_ids = selected_ids;
-            snap.active_selection_id = active_selection_id;
-            snap.editor_tool = editor_tool;
-            snap.pivot_space = pivot_space;
+            snap.is_playing = status.is_playing;
+            snap.is_paused = status.is_paused;
+            snap.session_generation = status.session_generation;
+            snap.open_scenes = status.open_scenes;
+            snap.undo = status.undo;
+            snap.editor_camera = status.editor_camera;
+            snap.selected_ids = status.selected_ids;
+            snap.active_selection_id = status.active_selection_id;
+            snap.editor_tool = status.editor_tool;
+            snap.pivot_space = status.pivot_space;
         });
     }
 
@@ -2074,6 +2341,473 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
         NativeGuiRequest::RuntimeStats => NativeGuiResponse::RuntimeStats {
             stats: RuntimeStatsData::default(),
         },
+        NativeGuiRequest::TagsLayers => NativeGuiResponse::TagsLayers { data: Value::Null },
+        NativeGuiRequest::RenderSettings => NativeGuiResponse::RenderSettings { data: Value::Null },
+        NativeGuiRequest::PhysicsSettings => {
+            NativeGuiResponse::PhysicsSettings { data: Value::Null }
+        }
+        NativeGuiRequest::BuildSettings => NativeGuiResponse::BuildSettings { data: Value::Null },
+        NativeGuiRequest::QualitySettings => {
+            NativeGuiResponse::QualitySettings { data: Value::Null }
+        }
+        NativeGuiRequest::PlayerSettings => NativeGuiResponse::PlayerSettings { data: Value::Null },
+        NativeGuiRequest::ProjectSettings { key, .. } => NativeGuiResponse::ProjectSettingsPage {
+            key,
+            result: Err("Editor bridge unavailable".into()),
+        },
+        NativeGuiRequest::PackagesList => NativeGuiResponse::PackagesList { data: Value::Null },
+        NativeGuiRequest::MenuList { .. } => NativeGuiResponse::DynamicMenus { items: Vec::new() },
+        NativeGuiRequest::PrefabOverrides { go_id } => NativeGuiResponse::PrefabOverrides {
+            go_id,
+            overrides: PrefabOverridesData::default(),
+        },
+        NativeGuiRequest::AssetInfo { path } => NativeGuiResponse::AssetInfo {
+            path,
+            info: Value::Null,
+        },
+        NativeGuiRequest::AssetProperties { path } => NativeGuiResponse::AssetProperties {
+            path,
+            props: Vec::new(),
+        },
+        NativeGuiRequest::AssetFind { query_id, .. } => NativeGuiResponse::AssetFind {
+            query_id,
+            results: Vec::new(),
+        },
+        NativeGuiRequest::AnimationClipGet { path } => NativeGuiResponse::AnimationClip {
+            path,
+            data: Value::Null,
+        },
+        NativeGuiRequest::AnimatorControllerInspect { path } => {
+            NativeGuiResponse::AnimatorController {
+                path,
+                data: Value::Null,
+            }
+        }
+        NativeGuiRequest::SceneValidate => NativeGuiResponse::SceneValidate {
+            report: Value::Null,
+        },
+    }
+}
+
+fn exec_op_value(
+    ffi: &unbound_runtime::editor_gui_ffi::EditorGuiFfi,
+    op: GuiOpCode,
+    payload: &[u8],
+) -> Value {
+    match ffi.execute_op(op, payload) {
+        Ok(NativeOpResponse::Ok(v)) => v,
+        Ok(NativeOpResponse::Err { code, message }) => {
+            tracing::warn!("native GUI op {op:?} returned error [{code}]: {message}");
+            Value::Null
+        }
+        Err(err) => {
+            tracing::warn!("native GUI op {op:?} FFI call failed: {err:#}");
+            Value::Null
+        }
+    }
+}
+
+fn encode_project_settings_get(section: &str, asset_name: Option<&str>) -> Vec<u8> {
+    let mut w = BinOpWriter::new();
+    w.write_str(section).write_opt_str(asset_name);
+    w.finish()
+}
+
+fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
+    match cmd {
+        NativeGuiCommand::PlayEnter => (GuiOpCode::PlayEnter, Vec::new()),
+        NativeGuiCommand::PlayStop => (GuiOpCode::PlayStop, Vec::new()),
+        NativeGuiCommand::PlayPause => (GuiOpCode::PlayPause, Vec::new()),
+        NativeGuiCommand::PlayResume => (GuiOpCode::PlayResume, Vec::new()),
+        NativeGuiCommand::PlayStep { .. } => (GuiOpCode::PlayStep, Vec::new()),
+        NativeGuiCommand::Undo { steps } => {
+            let mut w = BinOpWriter::new();
+            w.write_i32(*steps);
+            (GuiOpCode::Undo, w.finish())
+        }
+        NativeGuiCommand::Redo { steps } => {
+            let mut w = BinOpWriter::new();
+            w.write_i32(*steps);
+            (GuiOpCode::Redo, w.finish())
+        }
+        NativeGuiCommand::UndoBeginGroup { name } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(name);
+            (GuiOpCode::UndoBeginGroup, w.finish())
+        }
+        NativeGuiCommand::UndoEndGroup { collapse } => {
+            let mut w = BinOpWriter::new();
+            w.write_bool(*collapse);
+            (GuiOpCode::UndoEndGroup, w.finish())
+        }
+        NativeGuiCommand::EditorSelectionSet {
+            clear,
+            ids,
+            active_id,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_bool(*clear)
+                .write_str_slice(ids)
+                .write_opt_str(active_id.as_deref());
+            (GuiOpCode::EditorSelectionSet, w.finish())
+        }
+        NativeGuiCommand::EditorToolSet { tool, pivot_space } => {
+            let mut w = BinOpWriter::new();
+            w.write_opt_str(tool.as_deref())
+                .write_opt_str(pivot_space.as_deref());
+            (GuiOpCode::EditorToolSet, w.finish())
+        }
+        NativeGuiCommand::EditorCameraSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::EditorCameraSet, w.finish())
+        }
+        NativeGuiCommand::EditorCameraFocus { target_id } => {
+            let mut w = BinOpWriter::new();
+            w.write_opt_str(target_id.as_deref());
+            (GuiOpCode::EditorCameraFocus, w.finish())
+        }
+        NativeGuiCommand::SceneNew { setup, mode } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(setup).write_str(mode);
+            (GuiOpCode::SceneNew, w.finish())
+        }
+        NativeGuiCommand::SceneOpen { path, mode } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(path).write_str(mode);
+            (GuiOpCode::SceneOpen, w.finish())
+        }
+        NativeGuiCommand::SceneClose { scene, remove } => {
+            let mut w = BinOpWriter::new();
+            w.write_opt_str(scene.as_deref()).write_bool(*remove);
+            (GuiOpCode::SceneClose, w.finish())
+        }
+        NativeGuiCommand::SceneSetActive { scene } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(scene);
+            (GuiOpCode::SceneSetActive, w.finish())
+        }
+        NativeGuiCommand::SceneSave { scene, path } => {
+            let mut w = BinOpWriter::new();
+            w.write_opt_str(scene.as_deref())
+                .write_opt_str(path.as_deref());
+            (GuiOpCode::SceneSave, w.finish())
+        }
+        NativeGuiCommand::SceneSaveAll => (GuiOpCode::SceneSaveAll, Vec::new()),
+        NativeGuiCommand::GameObjectCreate {
+            name,
+            primitive,
+            parent_id,
+            scene,
+            position,
+            local_euler,
+            components,
+            light_type,
+            select,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(name)
+                .write_opt_str(primitive.as_deref())
+                .write_opt_str(parent_id.as_deref())
+                .write_opt_str(scene.as_deref())
+                .write_opt_vec3(*position)
+                .write_opt_vec3(*local_euler)
+                .write_str_slice(components)
+                .write_opt_i32(*light_type)
+                .write_bool(*select)
+                .write_opt_str(undo_group_name.as_deref());
+            (GuiOpCode::GameObjectCreate, w.finish())
+        }
+        NativeGuiCommand::GameObjectDuplicate { id } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id);
+            (GuiOpCode::GameObjectDuplicate, w.finish())
+        }
+        NativeGuiCommand::GameObjectDelete { id } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id);
+            (GuiOpCode::GameObjectDelete, w.finish())
+        }
+        NativeGuiCommand::GameObjectModify {
+            id,
+            name,
+            active,
+            tag,
+            layer,
+            is_static,
+            parent_id,
+            world_position_stays,
+            sibling_index,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id)
+                .write_opt_str(name.as_deref())
+                .write_opt_bool(*active)
+                .write_opt_str(tag.as_deref())
+                .write_opt_i32(*layer)
+                .write_opt_bool(*is_static);
+            match parent_id {
+                None => {
+                    w.write_u8(0);
+                }
+                Some(None) => {
+                    w.write_u8(1);
+                }
+                Some(Some(pid)) => {
+                    w.write_u8(2).write_str(pid);
+                }
+            }
+            w.write_opt_bool(*world_position_stays)
+                .write_opt_i32(*sibling_index)
+                .write_opt_str(undo_group_name.as_deref());
+            (GuiOpCode::GameObjectModify, w.finish())
+        }
+        NativeGuiCommand::TransformSet {
+            id,
+            space,
+            position,
+            local_position,
+            euler_angles,
+            local_euler_angles,
+            local_scale,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id)
+                .write_str(space)
+                .write_opt_vec3(*position)
+                .write_opt_vec3(*local_position)
+                .write_opt_vec3(*euler_angles)
+                .write_opt_vec3(*local_euler_angles)
+                .write_opt_vec3(*local_scale)
+                .write_opt_str(undo_group_name.as_deref());
+            (GuiOpCode::TransformSet, w.finish())
+        }
+        NativeGuiCommand::ComponentAdd {
+            game_object_id,
+            type_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(game_object_id).write_str(type_name);
+            (GuiOpCode::ComponentAdd, w.finish())
+        }
+        NativeGuiCommand::ComponentRemove { id } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id);
+            (GuiOpCode::ComponentRemove, w.finish())
+        }
+        NativeGuiCommand::ComponentSetEnabled { id, enabled } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id).write_bool(*enabled);
+            (GuiOpCode::ComponentSetEnabled, w.finish())
+        }
+        NativeGuiCommand::ComponentReorder { id, direction } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id).write_str(direction);
+            (GuiOpCode::ComponentReorder, w.finish())
+        }
+        NativeGuiCommand::PropertySet {
+            target_id,
+            property_path,
+            value,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(target_id)
+                .write_str(property_path)
+                .write_value(value)
+                .write_opt_str(undo_group_name.as_deref());
+            (GuiOpCode::PropertySet, w.finish())
+        }
+        NativeGuiCommand::UiCreate {
+            kind,
+            parent_id,
+            scene,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(kind)
+                .write_opt_str(parent_id.as_deref())
+                .write_opt_str(scene.as_deref());
+            (GuiOpCode::UiCreate, w.finish())
+        }
+        NativeGuiCommand::PrefabInstantiate {
+            asset_path,
+            parent_id,
+            scene,
+            position,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(asset_path)
+                .write_opt_str(parent_id.as_deref())
+                .write_opt_str(scene.as_deref())
+                .write_opt_vec3(*position);
+            (GuiOpCode::PrefabInstantiate, w.finish())
+        }
+        NativeGuiCommand::PrefabCreate {
+            game_object_id,
+            asset_path,
+            connect,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(game_object_id)
+                .write_str(asset_path)
+                .write_bool(*connect);
+            (GuiOpCode::PrefabCreate, w.finish())
+        }
+        NativeGuiCommand::PrefabUnpack { id, mode } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id).write_str(mode);
+            (GuiOpCode::PrefabUnpack, w.finish())
+        }
+        NativeGuiCommand::PrefabOverrideApply {
+            id,
+            target_id,
+            property_path,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id)
+                .write_opt_str(target_id.as_deref())
+                .write_opt_str(property_path.as_deref());
+            (GuiOpCode::PrefabOverrideApply, w.finish())
+        }
+        NativeGuiCommand::PrefabOverrideRevert {
+            id,
+            target_id,
+            property_path,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(id)
+                .write_opt_str(target_id.as_deref())
+                .write_opt_str(property_path.as_deref());
+            (GuiOpCode::PrefabOverrideRevert, w.finish())
+        }
+        NativeGuiCommand::PrefabEditOpen { asset_path } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(asset_path);
+            (GuiOpCode::PrefabEditOpen, w.finish())
+        }
+        NativeGuiCommand::AssetPropertySet {
+            path,
+            property_path,
+            value,
+            save,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(path)
+                .write_str(property_path)
+                .write_value(value)
+                .write_bool(*save);
+            (GuiOpCode::AssetPropertySet, w.finish())
+        }
+        NativeGuiCommand::AssetCreate {
+            kind,
+            path,
+            shader,
+            contents,
+            type_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(kind)
+                .write_str(path)
+                .write_opt_str(shader.as_deref())
+                .write_opt_str(contents.as_deref())
+                .write_opt_str(type_name.as_deref());
+            (GuiOpCode::AssetCreate, w.finish())
+        }
+        NativeGuiCommand::AssetCopy {
+            source_path,
+            dest_path,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(source_path).write_str(dest_path);
+            (GuiOpCode::AssetCopy, w.finish())
+        }
+        NativeGuiCommand::AssetMove {
+            source_path,
+            dest_path,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(source_path).write_str(dest_path);
+            (GuiOpCode::AssetMove, w.finish())
+        }
+        NativeGuiCommand::AssetDelete { path } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(path);
+            (GuiOpCode::AssetDelete, w.finish())
+        }
+        NativeGuiCommand::AssetRefresh => (GuiOpCode::AssetRefresh, Vec::new()),
+        NativeGuiCommand::AssetReimport { path } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(path);
+            (GuiOpCode::AssetReimport, w.finish())
+        }
+        NativeGuiCommand::MenuExecute { path } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(path);
+            (GuiOpCode::MenuExecute, w.finish())
+        }
+        NativeGuiCommand::CustomWindowClose { instance_id, .. } => {
+            let mut w = BinOpWriter::new();
+            w.write_i32(*instance_id);
+            (GuiOpCode::CustomWindowClose, w.finish())
+        }
+        NativeGuiCommand::ScriptsCompile { .. } => (GuiOpCode::AssetRefresh, Vec::new()),
+        NativeGuiCommand::TagsLayersSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::TagsLayersSet, w.finish())
+        }
+        NativeGuiCommand::RenderSettingsSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::RenderSettingsSet, w.finish())
+        }
+        NativeGuiCommand::PhysicsSettingsSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::PhysicsSettingsSet, w.finish())
+        }
+        NativeGuiCommand::BuildSettingsSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::BuildSettingsSet, w.finish())
+        }
+        NativeGuiCommand::QualitySettingsSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::QualitySettingsSet, w.finish())
+        }
+        NativeGuiCommand::PlayerSettingsSet { patch } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::PlayerSettingsSet, w.finish())
+        }
+        NativeGuiCommand::ProjectSettingsSet {
+            section,
+            asset_name,
+            property_path,
+            values,
+            ..
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(section)
+                .write_opt_str(asset_name.as_deref())
+                .write_opt_str(property_path.as_deref())
+                .write_value(values);
+            (GuiOpCode::ProjectSettingsSet, w.finish())
+        }
+        NativeGuiCommand::AnimationClipSetCurve { patch, .. } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::AnimationClipSetCurve, w.finish())
+        }
+        NativeGuiCommand::AnimatorControllerEdit { patch, .. } => {
+            let mut w = BinOpWriter::new();
+            w.write_value(patch);
+            (GuiOpCode::AnimatorControllerEdit, w.finish())
+        }
     }
 }
 
@@ -2460,5 +3194,46 @@ mod tests {
             phase_from_play_state_flags(FRAME_STATUS_PLAYING, true),
             SessionPhase::ShuttingDown
         );
+    }
+
+    #[test]
+    fn encode_native_gui_commands_matches_binary_op_layout() {
+        let (op, bytes) = encode_native_gui_command(&NativeGuiCommand::GameObjectCreate {
+            name: "Sun".into(),
+            primitive: None,
+            parent_id: Some("obj:1:10".into()),
+            scene: None,
+            position: Some([0.0, 3.0, 0.0]),
+            local_euler: Some([50.0, -30.0, 0.0]),
+            components: vec!["Light".into()],
+            light_type: Some(1),
+            select: true,
+            undo_group_name: Some("Create Light".into()),
+        });
+        assert_eq!(op, GuiOpCode::GameObjectCreate);
+        assert_eq!(&bytes[0..4], &0x3151_4255u32.to_le_bytes()); // "UBQ1"
+        assert!(bytes.len() > 20);
+
+        let (op_mod, mod_bytes) = encode_native_gui_command(&NativeGuiCommand::GameObjectModify {
+            id: "obj:1:42".into(),
+            name: Some("Renamed".into()),
+            active: Some(false),
+            tag: None,
+            layer: Some(5),
+            is_static: Some(true),
+            parent_id: Some(None), // clear to root => parentMode = 1
+            world_position_stays: Some(true),
+            sibling_index: Some(0),
+            undo_group_name: None,
+        });
+        assert_eq!(op_mod, GuiOpCode::GameObjectModify);
+        assert_eq!(&mod_bytes[0..4], &0x3151_4255u32.to_le_bytes());
+
+        let (op_play, play_bytes) = encode_native_gui_command(&NativeGuiCommand::PlayEnter);
+        assert_eq!(op_play, GuiOpCode::PlayEnter);
+        assert!(play_bytes.is_empty());
+
+        let ps_bytes = encode_project_settings_get("asset", Some("AudioManager"));
+        assert_eq!(&ps_bytes[0..4], &0x3151_4255u32.to_le_bytes());
     }
 }

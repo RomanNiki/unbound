@@ -199,16 +199,19 @@ fn workspace_controls_route_clicks_at_both_densities() {
         };
         let field = pos2(label("0.45").left(), label("Is Trigger").center().y);
         let bridge = app.bridge.clone();
-        let mutation =
-            || std::iter::from_fn(|| bridge.pop_request()).find(|request| request.is_mutation);
+        let mutation = || bridge.pop_native_command();
         click(&mut app, field + vec2(80., 0.));
         assert!(mutation().is_none());
         click(&mut app, field);
-        let request = mutation().expect("checkbox click");
-        assert_eq!(request.tool, "property_set");
+        let queued = mutation().expect("checkbox click");
         assert_eq!(
-            request.arguments,
-            json!({"targetId":"CapsuleCollider","propertyPath":"m_IsTrigger","value":true})
+            queued.command,
+            NativeGuiCommand::PropertySet {
+                target_id: "CapsuleCollider".into(),
+                property_path: "m_IsTrigger".into(),
+                value: json!(true),
+                undo_group_name: None,
+            }
         );
         click(&mut app, label("Assets").center());
         assert_eq!(app.state.project_current_folder, "Assets");
@@ -439,10 +442,9 @@ fn custom_inspector_shares_native_field_geometry_and_event_target() {
             }
             let native_ev = std::iter::from_fn(|| app.bridge.pop_native_read())
                 .find(|q| matches!(q, NativeGuiRequest::InspectorCustomGuiEvents { .. }));
-            let json_mut = std::iter::from_fn(|| app.bridge.pop_request()).find(|q| q.is_mutation);
             assert!(
-                json_mut.is_none(),
-                "custom inspector interactions must not route through JSON _editor_gui_inspector"
+                app.bridge.pop_native_command().is_none(),
+                "custom inspector interactions must not queue unrelated native mutations"
             );
             if row == 3 {
                 assert!(native_ev.is_none());
@@ -615,10 +617,12 @@ fn build_scene_and_target_edits_are_scoped_to_the_clicked_row() {
     let out = stable_frame(&mut app);
     let scene = label_rect(&out, "Scenes/Main.unity");
     interact_at(&mut app, pos2(scene.left() - 30., scene.center().y));
-    let req = app.bridge.pop_request().expect("toggle scene");
+    let cmd = app.bridge.pop_native_command().expect("toggle scene");
     assert_eq!(
-        req.arguments,
-        json!({"setEnabled":[{"path":"Assets/Scenes/Main.unity","enabled":false}]})
+        cmd.command,
+        NativeGuiCommand::BuildSettingsSet {
+            patch: json!({"setEnabled":[{"path":"Assets/Scenes/Main.unity","enabled":false}]}),
+        }
     );
     interact_at(&mut app, label_rect(&out, "iOS").center());
     let out = stable_frame(&mut app);
@@ -627,12 +631,17 @@ fn build_scene_and_target_edits_are_scoped_to_the_clicked_row() {
         label_rect(&out, "TOUCH").right_center() + vec2(5., 0.),
     );
     type_and_commit(&mut app, ";DEBUG");
-    let req = app.bridge.pop_request().expect("change target setting");
+    let cmd = app
+        .bridge
+        .pop_native_command()
+        .expect("change target setting");
     assert_eq!(
-        req.arguments,
-        json!({"buildTarget":"iOS","scriptingDefineSymbols":"TOUCH;DEBUG"})
+        cmd.command,
+        NativeGuiCommand::PlayerSettingsSet {
+            patch: json!({"buildTarget":"iOS","scriptingDefineSymbols":"TOUCH;DEBUG"}),
+        }
     );
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_command().is_none());
 }
 
 #[test]
@@ -645,22 +654,25 @@ fn serialized_settings_load_once_and_reject_stale_responses() {
         app.state.settings_active_section,
         ProjectSettingsSection::Audio
     );
-    let req = app.bridge.pop_request().unwrap();
+    let req = app.bridge.pop_native_read().unwrap();
     assert_eq!(
-        req.arguments,
-        json!({"section":"asset","assetName":"AudioManager"})
+        req,
+        NativeGuiRequest::ProjectSettings {
+            key: "AudioManager",
+            section: "asset".into(),
+            asset_name: Some("AudioManager".into()),
+        }
     );
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_read().is_none());
     for key in ["AudioManager", "TimeManager"] {
         let data = if key == "AudioManager" {
             json!({"properties":[{"propertyPath":"m_Volume","propertyType":"Float","value":1}]})
         } else {
             json!({})
         };
-        app.apply_response(GuiToolResponse {
-            tool: req.tool.clone(),
-            tag: RequestTag::SettingsPage(key),
-            output: ToolOutput::Json(data),
+        app.apply_native_response(NativeGuiResponse::ProjectSettingsPage {
+            key,
+            result: Ok(data),
         });
     }
     let out = stable_frame(&mut app);
@@ -676,13 +688,18 @@ fn serialized_settings_load_once_and_reject_stale_responses() {
     });
     app.ui_frame(raw).textures_delta.clear();
     type_and_commit(&mut app, "0.5");
-    let req = app.bridge.pop_request().expect("volume edit");
-    assert_eq!(req.tool, "project_settings_set");
+    let cmd = app.bridge.pop_native_command().expect("volume edit");
     assert_eq!(
-        req.arguments,
-        json!({"section":"asset","assetName":"AudioManager","propertyPath":"m_Volume","value":0.5})
+        cmd.command,
+        NativeGuiCommand::ProjectSettingsSet {
+            key: "AudioManager",
+            section: "asset".into(),
+            asset_name: Some("AudioManager".into()),
+            property_path: Some("m_Volume".into()),
+            values: json!(0.5),
+        }
     );
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_command().is_none());
 }
 
 #[test]
@@ -717,7 +734,7 @@ fn settings_search_retains_focus_and_escape_cancels_value_edits() {
     app.ui_frame(raw).textures_delta.clear();
     let out = stable_frame(&mut app);
     label_rect(&out, "MOBILE");
-    assert!(!std::iter::from_fn(|| app.bridge.pop_request()).any(|q| q.is_mutation));
+    assert!(app.bridge.pop_native_command().is_none());
 }
 
 #[test]
@@ -751,20 +768,24 @@ fn external_edits_are_coalesced_and_only_refresh_affected_windows() {
     app.bridge.invalidate_editors("animator_controller_edit");
     app.refresh_changed_editors();
     assert!(!app.state.settings_dirty);
-    let read = app.bridge.pop_request().unwrap();
-    assert_eq!(read.tool, "animator_controller_inspect");
-    assert_eq!(read.arguments["path"], "Assets/Movement.controller");
+    let read = app.bridge.pop_native_read().unwrap();
+    assert_eq!(
+        read,
+        NativeGuiRequest::AnimatorControllerInspect {
+            path: "Assets/Movement.controller".into(),
+        }
+    );
     app.bridge.invalidate_editors("project_settings_set");
     app.refresh_changed_editors();
     assert!(app.state.settings_dirty);
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_read().is_none());
     app.state.settings_dirty = false;
     app.bridge.invalidate_editors("undo");
     app.refresh_changed_editors();
     assert!(app.state.settings_dirty);
     assert!(matches!(
-        app.bridge.pop_request().unwrap().tag,
-        RequestTag::AnimatorController { .. }
+        app.bridge.pop_native_read().unwrap(),
+        NativeGuiRequest::AnimatorControllerInspect { .. }
     ));
 }
 
@@ -774,17 +795,23 @@ fn script_order_reads_late_entries_and_commits_the_selected_path() {
     let mut app = profile_fixture(EditorTab::ProjectSettings);
     app.state.settings_active_section = ProjectSettingsSection::ScriptExecutionOrder;
     stable_frame(&mut app);
-    let req = app.bridge.pop_request().unwrap();
-    assert_eq!(req.arguments, json!({"section":"scriptOrder"}));
-    assert!(app.bridge.pop_request().is_none());
+    let req = app.bridge.pop_native_read().unwrap();
+    assert_eq!(
+        req,
+        NativeGuiRequest::ProjectSettings {
+            key: "scriptOrder",
+            section: "scriptOrder".into(),
+            asset_name: None,
+        }
+    );
+    assert!(app.bridge.pop_native_read().is_none());
     let mut rows: Vec<_> = (0..120)
         .map(|i| json!({"path":format!("Assets/Script{i}.cs"),"order":0}))
         .collect();
     rows.push(json!({"path":"Assets/Gameplay/Script0.cs","order":-45}));
-    app.apply_response(GuiToolResponse {
-        tool: req.tool,
-        tag: req.tag,
-        output: ToolOutput::Json(json!({"scriptOrder":rows})),
+    app.apply_native_response(NativeGuiResponse::ProjectSettingsPage {
+        key: "scriptOrder",
+        result: Ok(json!({"scriptOrder":rows})),
     });
     let out = stable_frame(&mut app);
     let rect = label_rect(&out, "-45");
@@ -799,13 +826,18 @@ fn script_order_reads_late_entries_and_commits_the_selected_path() {
     });
     app.ui_frame(raw).textures_delta.clear();
     type_and_commit(&mut app, "-176");
-    let edit = app.bridge.pop_request().unwrap();
-    assert_eq!(edit.tool, "project_settings_set");
+    let edit = app.bridge.pop_native_command().unwrap();
     assert_eq!(
-        edit.arguments,
-        json!({"section":"scriptOrder","values":{"path":"Assets/Gameplay/Script0.cs","order":-176}})
+        edit.command,
+        NativeGuiCommand::ProjectSettingsSet {
+            key: "scriptOrder",
+            section: "scriptOrder".into(),
+            asset_name: None,
+            property_path: None,
+            values: json!({"path":"Assets/Gameplay/Script0.cs","order":-176}),
+        }
     );
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_command().is_none());
 }
 
 #[test]
@@ -870,10 +902,6 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
     app.sync_from_shared_and_bridge(false);
     assert_eq!(app.state.active_scene_label(), "DemoScene*");
 
-    let mut initial_tools = Vec::new();
-    while let Some(req) = bridge.pop_request() {
-        initial_tools.push(req.tool);
-    }
     let mut initial_native = Vec::new();
     while let Some(req) = bridge.pop_native_read() {
         initial_native.push(req);
@@ -884,20 +912,10 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
             .iter()
             .any(|r| matches!(r, NativeGuiRequest::AssetList { .. }))
     );
-    for forbidden in [
-        "scene_hierarchy",
-        "asset_list",
-        "transform_get",
-        "property_get",
-        "_editor_gui_inspector",
-        "_editor_gui_windows",
-        "runtime_stats",
-    ] {
-        assert!(
-            !initial_tools.iter().any(|t| t == forbidden),
-            "GUI panel read `{forbidden}` must not route through JSON-RPC"
-        );
-    }
+    assert!(initial_native.contains(&NativeGuiRequest::TagsLayers));
+    assert!(initial_native.contains(&NativeGuiRequest::MenuList {
+        include_disabled: true,
+    }));
 
     // Complete initial Hierarchy load so subsequent inspector revisions do not re-fetch Hierarchy.
     bridge.push_native_response(NativeGuiResponse::Hierarchy {
@@ -929,7 +947,7 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
         snap.selected_ids = vec!["obj:1:42".into()];
     });
     app.sync_from_shared_and_bridge(false);
-    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_command().is_some() {}
     while bridge.pop_native_read().is_some() {}
     // Complete in-flight inspector read before bumping inspector revision.
     bridge.push_native_response(NativeGuiResponse::InspectorTransform {
@@ -939,15 +957,11 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
     app.sync_shared_and_responses(false);
 
     // Inspector-only revision (e.g. transform_set / property_set) refreshes Inspector over direct
-    // binary FFI without triggering any Hierarchy refresh or JSON-RPC calls.
+    // binary FFI without triggering any Hierarchy refresh.
     app.state.hierarchy_dirty = false;
     app.state.inspector_dirty = false;
     bridge.bump_inspector_revision();
     app.sync_from_shared_and_bridge(false);
-    let mut after_insp_json = Vec::new();
-    while let Some(req) = bridge.pop_request() {
-        after_insp_json.push(req.tool);
-    }
     let mut after_insp_native = Vec::new();
     while let Some(req) = bridge.pop_native_read() {
         after_insp_native.push(req);
@@ -974,7 +988,7 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
         }
     )));
     assert!(!after_insp_native.contains(&NativeGuiRequest::Hierarchy));
-    assert!(after_insp_json.is_empty());
+    assert!(bridge.pop_native_command().is_none());
 }
 
 #[test]
@@ -995,7 +1009,7 @@ fn play_mode_no_hierarchy_polling_storm_when_revision_unchanged() {
         snap.session_generation = 2;
     });
     app.sync_from_shared_and_bridge(false);
-    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_command().is_some() {}
     while bridge.pop_native_read().is_some() {}
     bridge.push_native_response(NativeGuiResponse::Hierarchy {
         scenes: vec![SceneTree {
@@ -1008,11 +1022,11 @@ fn play_mode_no_hierarchy_polling_storm_when_revision_unchanged() {
         elapsed: Duration::from_millis(2),
     });
     app.sync_from_shared_and_bridge(false);
-    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_command().is_some() {}
     while bridge.pop_native_read().is_some() {}
 
     // Simulate 10 slow frames (each > 250 ms — the old death-spiral threshold) with ZERO
-    // structural hierarchy changes: ZERO Hierarchy or scene_hierarchy requests may fire!
+    // structural hierarchy changes: ZERO Hierarchy requests may fire!
     for _ in 0..10 {
         app.state.last_play_refresh = Instant::now() - Duration::from_secs(2);
         app.last_hierarchy_completed = Instant::now() - Duration::from_secs(2);
@@ -1023,11 +1037,6 @@ fn play_mode_no_hierarchy_polling_storm_when_revision_unchanged() {
                 NativeGuiRequest::Hierarchy,
                 "Steady Play Mode must never poll Hierarchy when hierarchy_revision is unchanged"
             );
-        }
-        while let Some(req) = bridge.pop_request() {
-            assert_ne!(req.tool, "scene_hierarchy");
-            assert_ne!(req.tool, "_editor_gui_windows");
-            assert_ne!(req.tool, "runtime_stats");
         }
     }
 }
@@ -1144,7 +1153,7 @@ fn no_double_sync_dispatch_within_single_frame() {
 
     // Complete initial setup cleanly.
     app.sync_from_shared_and_bridge(false);
-    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_command().is_some() {}
     while bridge.pop_native_read().is_some() {}
     bridge.push_native_response(NativeGuiResponse::Hierarchy {
         scenes: vec![SceneTree {
@@ -1203,7 +1212,7 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     // previous frame.
     app.state.scene_viewport_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)));
     app.sync_from_shared_and_bridge(false);
-    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_command().is_some() {}
 
     // Enter Play Mode (PlayFocused switches the shared Scene/Game leaf to Game immediately).
     // Even though scene_viewport_rect still holds last Edit frame's rect before ui_frame runs,
@@ -1215,10 +1224,10 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     app.sync_from_shared_and_bridge(false);
     assert!(!app.layout.is_tab_visible(&EditorTab::Scene));
     assert!(app.state.scene_viewport_rect.is_none());
-    while let Some(req) = bridge.pop_request() {
-        if req.tool == "editor_camera_set" {
+    while let Some(cmd) = bridge.pop_native_command() {
+        if let NativeGuiCommand::EditorCameraSet { patch } = cmd.command {
             assert_eq!(
-                req.arguments["renderSceneInPlayMode"],
+                patch["renderSceneInPlayMode"],
                 json!(false),
                 "Hidden Scene tab must NEVER enable renderSceneInPlayMode"
             );
@@ -1230,8 +1239,9 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     assert!(app.layout.is_tab_visible(&EditorTab::Scene));
     app.sync_from_shared_and_bridge(false);
     let mut saw_scene_on = false;
-    while let Some(req) = bridge.pop_request() {
-        if req.tool == "editor_camera_set" && req.arguments["renderSceneInPlayMode"] == json!(true)
+    while let Some(cmd) = bridge.pop_native_command() {
+        if let NativeGuiCommand::EditorCameraSet { patch } = cmd.command
+            && patch["renderSceneInPlayMode"] == json!(true)
         {
             saw_scene_on = true;
         }
@@ -1243,8 +1253,9 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     assert!(!app.layout.is_tab_visible(&EditorTab::Scene));
     app.sync_from_shared_and_bridge(false);
     let mut saw_scene_off = false;
-    while let Some(req) = bridge.pop_request() {
-        if req.tool == "editor_camera_set" && req.arguments["renderSceneInPlayMode"] == json!(false)
+    while let Some(cmd) = bridge.pop_native_command() {
+        if let NativeGuiCommand::EditorCameraSet { patch } = cmd.command
+            && patch["renderSceneInPlayMode"] == json!(false)
         {
             saw_scene_off = true;
         }
@@ -1271,10 +1282,6 @@ fn zero_custom_window_and_hidden_stats_polling() {
         assert_ne!(req, NativeGuiRequest::CustomWindowsList);
         assert_ne!(req, NativeGuiRequest::RuntimeStats);
     }
-    while let Some(req) = bridge.pop_request() {
-        assert_ne!(req.tool, "_editor_gui_windows");
-        assert_ne!(req.tool, "runtime_stats");
-    }
 
     // Opening Profiler tab + custom window flag triggers strictly native binary reads (zero JSON).
     app.layout.focus_or_open(EditorTab::Profiler);
@@ -1288,10 +1295,6 @@ fn zero_custom_window_and_hidden_stats_polling() {
     }
     assert!(native.contains(&NativeGuiRequest::CustomWindowsList));
     assert!(native.contains(&NativeGuiRequest::RuntimeStats));
-    while let Some(req) = bridge.pop_request() {
-        assert_ne!(req.tool, "_editor_gui_windows");
-        assert_ne!(req.tool, "runtime_stats");
-    }
 }
 
 #[test]
@@ -1313,14 +1316,14 @@ fn console_error_pause_triggers_even_after_clear_and_error_in_same_tick() {
         snap.is_paused = false;
     });
     app.sync_from_shared_and_bridge(false);
-    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_command().is_some() {}
     while bridge.pop_native_read().is_some() {}
 
     // A Warning must NOT trigger Error Pause.
     shared.push_log_level(unbound_mcp::ConsoleLevel::Warning, "Harmless warning");
     app.sync_from_shared_and_bridge(false);
-    while let Some(req) = bridge.pop_request() {
-        assert_ne!(req.tool, "play_pause");
+    while let Some(cmd) = bridge.pop_native_command() {
+        assert_ne!(cmd.command, NativeGuiCommand::PlayPause);
     }
     while bridge.pop_native_read().is_some() {}
 
@@ -1333,8 +1336,8 @@ fn console_error_pause_triggers_even_after_clear_and_error_in_same_tick() {
     app.sync_from_shared_and_bridge(false);
 
     let mut paused = false;
-    while let Some(req) = bridge.pop_request() {
-        if req.tool == "play_pause" {
+    while let Some(cmd) = bridge.pop_native_command() {
+        if cmd.command == NativeGuiCommand::PlayPause {
             paused = true;
         }
     }
@@ -1440,17 +1443,22 @@ fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
     );
     let req = app
         .bridge
-        .pop_request()
+        .pop_native_read()
         .expect("project_settings_get for editor");
-    assert_eq!(req.tool, "project_settings_get");
-    assert_eq!(req.arguments, json!({ "section": "editor" }));
-    assert!(app.bridge.pop_request().is_none());
+    assert_eq!(
+        req,
+        NativeGuiRequest::ProjectSettings {
+            key: "editor",
+            section: "editor".into(),
+            asset_name: None,
+        }
+    );
+    assert!(app.bridge.pop_native_read().is_none());
 
     // Omitted playModeRamCache must default to OFF (false) and remain clickable when Override Reloads is OFF.
-    app.apply_response(GuiToolResponse {
-        tool: req.tool,
-        tag: req.tag,
-        output: ToolOutput::Json(json!({
+    app.apply_native_response(NativeGuiResponse::ProjectSettingsPage {
+        key: "editor",
+        result: Ok(json!({
             "editor": {
                 "enterPlayModeOptionsEnabled": false,
                 "enterPlayModeOptions": "None",
@@ -1462,32 +1470,38 @@ fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
     let toggle_rect = label_rect(&out, "Play Mode RAM Cache (Optional)");
     interact_at(&mut app, toggle_rect.center());
 
-    let set_on = app.bridge.pop_request().expect("toggle RAM cache ON");
-    assert_eq!(set_on.tool, "project_settings_set");
-    assert!(set_on.is_mutation);
+    let set_on = app
+        .bridge
+        .pop_native_command()
+        .expect("toggle RAM cache ON");
     assert_eq!(
-        set_on.arguments,
-        json!({ "section": "editor", "values": { "playModeRamCache": true } })
+        set_on.command,
+        NativeGuiCommand::ProjectSettingsSet {
+            key: "editor",
+            section: "editor".into(),
+            asset_name: None,
+            property_path: None,
+            values: json!({ "playModeRamCache": true }),
+        }
     );
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_command().is_none());
 
-    // SettingsWritten("editor") updates live state immediately without re-fetching.
-    app.apply_response(GuiToolResponse {
-        tool: set_on.tool,
-        tag: set_on.tag,
-        output: ToolOutput::Json(json!({
+    // ProjectSettingsWritten("editor") updates live state immediately without re-fetching.
+    app.apply_native_response(NativeGuiResponse::ProjectSettingsWritten {
+        key: "editor",
+        data: json!({
             "editor": {
                 "enterPlayModeOptionsEnabled": false,
                 "enterPlayModeOptions": "None",
                 "enterPlayModeOptionsValue": 0,
                 "playModeRamCache": true
             }
-        })),
+        }),
     });
     let out = stable_frame(&mut app);
     assert!(
-        app.bridge.pop_request().is_none(),
-        "SettingsWritten(editor) should update live page data without refetching"
+        app.bridge.pop_native_read().is_none(),
+        "ProjectSettingsWritten(editor) should update live page data without refetching"
     );
     assert_eq!(
         app.state
@@ -1503,27 +1517,34 @@ fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
     // Toggle OFF and verify mutation payload + immediate live state reflection.
     let toggle_rect = label_rect(&out, "Play Mode RAM Cache (Optional)");
     interact_at(&mut app, toggle_rect.center());
-    let set_off = app.bridge.pop_request().expect("toggle RAM cache OFF");
-    assert_eq!(set_off.tool, "project_settings_set");
-    assert!(set_off.is_mutation);
+    let set_off = app
+        .bridge
+        .pop_native_command()
+        .expect("toggle RAM cache OFF");
     assert_eq!(
-        set_off.arguments,
-        json!({ "section": "editor", "values": { "playModeRamCache": false } })
+        set_off.command,
+        NativeGuiCommand::ProjectSettingsSet {
+            key: "editor",
+            section: "editor".into(),
+            asset_name: None,
+            property_path: None,
+            values: json!({ "playModeRamCache": false }),
+        }
     );
-    app.apply_response(GuiToolResponse {
-        tool: set_off.tool,
-        tag: set_off.tag,
-        output: ToolOutput::Json(json!({
+    app.apply_native_response(NativeGuiResponse::ProjectSettingsWritten {
+        key: "editor",
+        data: json!({
             "editor": {
                 "enterPlayModeOptionsEnabled": false,
                 "enterPlayModeOptions": "None",
                 "enterPlayModeOptionsValue": 0,
                 "playModeRamCache": false
             }
-        })),
+        }),
     });
     stable_frame(&mut app);
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_read().is_none());
+    assert!(app.bridge.pop_native_command().is_none());
     assert_eq!(
         app.state
             .settings_page
@@ -1540,5 +1561,5 @@ fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
     let out = stable_frame(&mut app);
     let toggle_rect = label_rect(&out, "Play Mode RAM Cache (Optional)");
     interact_at(&mut app, toggle_rect.center());
-    assert!(app.bridge.pop_request().is_none());
+    assert!(app.bridge.pop_native_command().is_none());
 }

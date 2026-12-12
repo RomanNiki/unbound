@@ -492,16 +492,13 @@ pub struct AudioMixerGroup {
 #[derive(Clone, Debug)]
 pub struct LiveDragUndoState {
     pub key: String,
-    pub tool: String,
     pub label: String,
     pub undo_group_open: bool,
     pub last_preview_sent: Instant,
-    /// Latest un-flushed (or unsaved asset) arguments to commit if the drag ends via
+    /// Latest un-flushed (or unsaved asset) typed command to commit if the drag ends via
     /// pointer-up outside the widget rather than `DragChange::stopped`.
-    pub pending_abandon_args: Option<Value>,
-    pub refresh_hierarchy: bool,
-    pub refresh_inspector: bool,
-    pub refresh_assets: bool,
+    pub pending_abandon_cmd: Option<crate::bridge::NativeGuiCommand>,
+    pub refresh: crate::bridge::RefreshFlags,
 }
 
 /// Complete persistent state of the native Unbound Editor GUI.
