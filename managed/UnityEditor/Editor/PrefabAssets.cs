@@ -126,7 +126,7 @@ namespace Unbound.Runtime
             AssetDatabaseRuntime.RefreshObjects(file, removed);
             if (remappedIds.Count > 0 && !string.IsNullOrEmpty(file.Guid))
                 RemapLiveInstanceSourceIds(file.Guid, remappedIds);
-            EditorSession.InvalidatePlayModeRamCache();
+            Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
             if (Native.IsReady)
             {
                 try { Native.Call("prefab-written", System.Text.Json.JsonSerializer.Serialize(new { guid = file.Guid })); }

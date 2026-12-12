@@ -617,7 +617,7 @@ namespace Unbound.Runtime
                         // Clear any dirtiness recorded by [ExecuteAlways] Awake/OnEnable during
                         // initial Edit-mode scene open so unmodified scenes start clean (matching
                         // EditorSession.RestoreOpenScenesSnapshot).
-                        UnityEditor.Undo.FlushDirtiness();
+                        EditorHooks.Current.FlushUndoDirtiness();
                         foreach (var scene in SceneRegistry.Loaded)
                         {
                             if (scene != null && !SceneRegistry.IsDontDestroyOnLoad(scene))

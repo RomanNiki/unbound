@@ -58,6 +58,10 @@ namespace Unbound.Runtime
         void MarkHierarchyDirty(GameObject go);
         void EnsureUniqueNameForSibling(GameObject go);
         void RegisterCreatedObjectUndo(Object obj, string name);
+        void FlushUndoDirtiness();
+        void ClearEditorDomainCaches();
+        bool PlayModeRamCacheEnabled { get; set; }
+        void SeedPlayModeRamCache(string scenePathOrFile, List<YDocument> documents);
 
         // --- EditorApplication / state / logging / install ---
         bool IsPaused { get; set; }
@@ -329,6 +333,10 @@ namespace Unbound.Runtime
         public void MarkHierarchyDirty(GameObject go) { }
         public void EnsureUniqueNameForSibling(GameObject go) { }
         public void RegisterCreatedObjectUndo(Object obj, string name) { }
+        public void FlushUndoDirtiness() { }
+        public void ClearEditorDomainCaches() { }
+        public bool PlayModeRamCacheEnabled { get; set; }
+        public void SeedPlayModeRamCache(string scenePathOrFile, List<YDocument> documents) { }
 
         public bool IsPaused { get; set; }
         public bool TakeStep() => false;
@@ -552,6 +560,30 @@ namespace Unbound.Runtime
         internal static bool IsPlaying = true;
         internal static bool InteractiveEditMode;
         internal static bool StartedInEditMode;
+
+        internal static readonly bool PlayPerfEnabled =
+            string.Equals(Environment.GetEnvironmentVariable("UNBOUND_PLAY_MODE_PROFILE"), "1", StringComparison.Ordinal);
+
+        internal static long PlayPerfNow() => PlayPerfEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+
+        internal static double PlayPerfMs(long startTicks) =>
+            PlayPerfEnabled && startTicks != 0
+                ? (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency
+                : 0.0;
+
+        internal static void PlayPerfLog(string message)
+        {
+            if (PlayPerfEnabled)
+                Console.Error.WriteLine($"[PlayPerf] {message}");
+        }
+
+        internal static bool PlayModeRamCacheEnabled
+        {
+            get => EditorHooks.Current.PlayModeRamCacheEnabled;
+            set => EditorHooks.Current.PlayModeRamCacheEnabled = value;
+        }
+        internal static void SeedPlayModeRamCache(string scenePathOrFile, List<YDocument> documents) =>
+            EditorHooks.Current.SeedPlayModeRamCache(scenePathOrFile, documents);
 
         internal static bool IsEnteringPlayMode => EditorHooks.Current.IsEnteringPlayMode;
         internal static bool PlaysStartSceneAsOpened => EditorHooks.Current.PlaysStartSceneAsOpened;

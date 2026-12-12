@@ -102,6 +102,19 @@ namespace UnityEditor
         public void MarkHierarchyDirty(GameObject go) => EditorApplication.MarkHierarchyDirty(go);
         public void EnsureUniqueNameForSibling(GameObject go) => GameObjectUtility.EnsureUniqueNameForSibling(go);
         public void RegisterCreatedObjectUndo(Object obj, string name) => Undo.RegisterCreatedObjectUndo(obj, name);
+        public void FlushUndoDirtiness() => Undo.FlushDirtiness();
+        public void ClearEditorDomainCaches()
+        {
+            EditorInitialization.ClearDomainCaches();
+            AssetPostprocessing.ClearDomainCaches();
+        }
+        public bool PlayModeRamCacheEnabled
+        {
+            get => Unbound.Editor.EditorSession.PlayModeRamCacheEnabled;
+            set => Unbound.Editor.EditorSession.PlayModeRamCacheEnabled = value;
+        }
+        public void SeedPlayModeRamCache(string scenePathOrFile, List<YDocument> documents) =>
+            Unbound.Editor.EditorSession.SeedPlayModeRamCache(scenePathOrFile, documents);
 
         // --- EditorApplication / state / logging / install ---
         public bool IsPaused

@@ -155,11 +155,11 @@ namespace Unbound.Runtime
 
         internal static void ClearNativeImportSettings(string assetPath)
         {
-            EditorSession.InvalidatePlayModeRamCache();
+            Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
             if (!Compat.ImporterReimportMeasured || !Native.IsReady || string.IsNullOrEmpty(assetPath)) return;
             var guid = AssetDatabase.AssetPathToGUID(assetPath);
             if (string.IsNullOrEmpty(guid)) return;
-            EditorSession.InvalidatePlayModeRamCache();
+            Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
             try
             {
                 Native.Call("clear-import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + "}");
@@ -284,10 +284,10 @@ namespace Unbound.Runtime
                 AssetPostprocessing.ForgetPreprocessed(path);
                 return;
             }
-            EditorSession.InvalidatePlayModeRamCache();
+            Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
             if (Native.IsReady)
             {
-                EditorSession.InvalidatePlayModeRamCache();
+                Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
                 try
                 {
                     Native.Call("import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + ",\"importer\":"

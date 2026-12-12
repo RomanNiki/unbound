@@ -72,21 +72,10 @@ namespace Unbound.Editor
             internal List<EditSceneSnapshotEntry> Entries = new List<EditSceneSnapshotEntry>();
         }
 
-        internal static readonly bool PlayPerfEnabled =
-            string.Equals(Environment.GetEnvironmentVariable("UNBOUND_PLAY_MODE_PROFILE"), "1", StringComparison.Ordinal);
-
-        internal static long PlayPerfNow() => PlayPerfEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-
-        internal static double PlayPerfMs(long startTicks) =>
-            PlayPerfEnabled && startTicks != 0
-                ? (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency
-                : 0.0;
-
-        internal static void PlayPerfLog(string message)
-        {
-            if (PlayPerfEnabled)
-                Console.Error.WriteLine($"[PlayPerf] {message}");
-        }
+        internal static bool PlayPerfEnabled => Unbound.Runtime.EditorSession.PlayPerfEnabled;
+        internal static long PlayPerfNow() => Unbound.Runtime.EditorSession.PlayPerfNow();
+        internal static double PlayPerfMs(long startTicks) => Unbound.Runtime.EditorSession.PlayPerfMs(startTicks);
+        internal static void PlayPerfLog(string message) => Unbound.Runtime.EditorSession.PlayPerfLog(message);
 
         static bool s_PlayModeRamCacheEnabled;
 

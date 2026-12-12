@@ -740,17 +740,17 @@ namespace UnityEngine.Tests
             };
             mixer.m_MasterGroup = master;
 
-            var lowpass = new UnityEditor.Audio.AudioMixerEffectController("Lowpass") { m_EffectId = "lp-1" };
-            var reverb = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.SfxReverb) { m_EffectId = "rev-1" };
-            var comp = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Compressor) { m_EffectId = "cmp-1" };
-            var eq = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.ParamEq) { m_EffectId = "eq-1" };
-            var flange = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Flange) { m_EffectId = "flg-1" };
-            var chorus = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Chorus) { m_EffectId = "chr-1" };
-            var dist = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Distortion) { m_EffectId = "dst-1" };
-            var duck = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.DuckVolume) { m_EffectId = "dck-1" };
-            var pitch = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.PitchShifter) { m_EffectId = "pch-1" };
-            var norm = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Normalize) { m_EffectId = "nrm-1" };
-            var atten = new UnityEditor.Audio.AudioMixerEffectController("Attenuation") { m_EffectId = "att-1" };
+            var lowpass = new AudioMixerEffectData { m_EffectName = "Lowpass", m_EffectId = "lp-1" };
+            var reverb = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.SfxReverb, m_EffectId = "rev-1" };
+            var comp = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.Compressor, m_EffectId = "cmp-1" };
+            var eq = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.ParamEq, m_EffectId = "eq-1" };
+            var flange = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.Flange, m_EffectId = "flg-1" };
+            var chorus = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.Chorus, m_EffectId = "chr-1" };
+            var dist = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.Distortion, m_EffectId = "dst-1" };
+            var duck = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.DuckVolume, m_EffectId = "dck-1" };
+            var pitch = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.PitchShifter, m_EffectId = "pch-1" };
+            var norm = new AudioMixerEffectData { m_EffectName = AudioMixerEffectData.Normalize, m_EffectId = "nrm-1" };
+            var atten = new AudioMixerEffectData { m_EffectName = "Attenuation", m_EffectId = "att-1" };
             master.m_Effects.AddRange(new[] { lowpass, reverb, comp, eq, flange, chorus, dist, duck, pitch, norm, atten });
 
             string json = master.DspConfigurationJson();
