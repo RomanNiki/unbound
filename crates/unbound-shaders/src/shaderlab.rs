@@ -215,6 +215,156 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
     (out, blocks)
 }
 
+/// Keeps only uncommented `#pragma` lines from a program block so stripped ShaderLab files
+/// preserve `#pragma surface`, `#pragma only_renderers`, `#pragma exclude_renderers`, and
+/// stage pragmas without carrying full HLSL bodies on mobile.
+fn pragma_lines_only(code: &str) -> String {
+    let mut kept = String::new();
+    let mut in_block_comment = false;
+    for line in code.lines() {
+        let mut s = line;
+        if in_block_comment {
+            if let Some(end) = s.find("*/") {
+                in_block_comment = false;
+                s = &s[end + 2..];
+            } else {
+                continue;
+            }
+        }
+        if let Some(start) = s.find("/*") {
+            if let Some(end) = s[start + 2..].find("*/") {
+                let before = s[..start].trim();
+                let after = s[start + 2 + end + 2..].trim();
+                if before.starts_with('#') || after.starts_with('#') {
+                    let combined = format!("{before} {after}");
+                    if let Some(rest) = combined.trim_start().strip_prefix('#')
+                        && rest.trim_start().starts_with("pragma")
+                    {
+                        kept.push_str(combined.trim());
+                        kept.push('\n');
+                    }
+                }
+                continue;
+            } else {
+                in_block_comment = true;
+                s = &s[..start];
+            }
+        }
+        let code_part = s.split("//").next().unwrap_or("");
+        let trimmed = code_part.trim();
+        if let Some(rest) = trimmed.strip_prefix('#')
+            && rest.trim_start().starts_with("pragma")
+        {
+            kept.push_str(trimmed);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// Strips HLSL/CG program bodies from `source`, preserving all ShaderLab structure, render states,
+/// tags, properties, and `#pragma` directives, and injecting `// __UNBOUND_PRECOMPILED__:<key>`
+/// matching [`crate::bundle::program_key`] of each pass's full combined code.
+pub(crate) fn strip_shaderlab_for_bundle(source: &str) -> String {
+    let (stripped, blocks) = strip_blocks(source);
+    if blocks.is_empty() {
+        return stripped;
+    }
+    let mut out = String::with_capacity(stripped.len());
+    let mut active_includes: Vec<(u32, usize)> = Vec::new();
+    let mut depth = 0u32;
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        if in_string {
+            let b = bytes[i];
+            out.push(b as char);
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth = depth.saturating_add(1);
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            active_includes.retain(|(d, _)| *d < depth);
+            depth = depth.saturating_sub(1);
+            out.push('}');
+            i += 1;
+            continue;
+        }
+        if stripped[i..].starts_with(BLOCK_WORD) {
+            let num_start = i + BLOCK_WORD.len();
+            let mut num_end = num_start;
+            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
+                num_end += 1;
+            }
+            if let Ok(idx) = stripped[num_start..num_end].parse::<usize>()
+                && let Some(block) = blocks.get(idx)
+            {
+                if block.glsl {
+                    out.push_str("\nGLSLPROGRAM\nENDGLSL\n");
+                } else if block.include {
+                    active_includes.push((depth, idx));
+                    let (open, close) = if block.cg {
+                        ("CGINCLUDE", "ENDCG")
+                    } else {
+                        ("HLSLINCLUDE", "ENDHLSL")
+                    };
+                    out.push('\n');
+                    out.push_str(open);
+                    out.push('\n');
+                    out.push_str(&pragma_lines_only(&block.code));
+                    out.push_str(close);
+                    out.push('\n');
+                } else {
+                    let mut combined = String::new();
+                    for &(_, inc_idx) in &active_includes {
+                        if blocks[inc_idx].cg == block.cg {
+                            combined.push_str(&blocks[inc_idx].code);
+                        }
+                    }
+                    combined.push_str(&block.code);
+                    let key = crate::bundle::program_key(block.cg, &combined);
+                    let (open, close) = if block.cg {
+                        ("CGPROGRAM", "ENDCG")
+                    } else {
+                        ("HLSLPROGRAM", "ENDHLSL")
+                    };
+                    out.push('\n');
+                    out.push_str(open);
+                    out.push('\n');
+                    out.push_str(&pragma_lines_only(&block.code));
+                    out.push_str(crate::bundle::PRECOMPILED_MARKER);
+                    out.push_str(&key);
+                    out.push('\n');
+                    out.push_str(close);
+                    out.push('\n');
+                }
+                i = num_end;
+                continue;
+            }
+        }
+        let ch = stripped[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn tokenize_text(text: &str) -> Vec<Token> {
     let mut tokens = Vec::with_capacity((text.len() / 6).max(8));
     let bytes = text.as_bytes();
@@ -2802,6 +2952,8 @@ pub struct ShaderIndex {
     /// Recognizes a project's per-project Unbound directory (`unbound_project::is_unbound_dir`)
     /// so its [`GENERATED_SHADERS`] child is scanned and refreshed as a live generated root.
     is_unbound_dir: Option<fn(&Path) -> bool>,
+    /// In-memory stripped ShaderLab texts loaded from a precompiled mobile shader bundle.
+    in_memory: HashMap<PathBuf, String>,
 }
 
 /// The substitution warnings given so far: each once per process (a shader is loaded again for
@@ -2874,6 +3026,27 @@ impl ShaderIndex {
             }
         }
         tracing::debug!("indexed {} project shaders", index.files.len());
+        index
+    }
+
+    /// Builds an in-memory shader index from `(shader_name, virtual_path, stripped_shaderlab)`
+    /// entries (e.g. from a precompiled `shaders.ushader` bundle on mobile).
+    pub fn from_in_memory(
+        entries: Vec<(String, PathBuf, String)>,
+        rules: Option<SelectionRules>,
+    ) -> ShaderIndex {
+        let mut index = ShaderIndex {
+            rules,
+            ..Default::default()
+        };
+        for (name, path, source) in entries {
+            index.files.entry(name).or_insert_with(|| path.clone());
+            index.in_memory.insert(path, source);
+        }
+        tracing::debug!(
+            "indexed {} in-memory precompiled shaders",
+            index.files.len()
+        );
         index
     }
 
@@ -2974,6 +3147,7 @@ impl ShaderIndex {
             live: self.live.clone(),
             rules: self.rules,
             is_unbound_dir: self.is_unbound_dir,
+            in_memory: self.in_memory.clone(),
         };
         // Refresh live GeneratedShaders roots before scanning lower-priority extra roots so a
         // newly generated shader takes precedence over a same-named shader in extra_roots.
@@ -3109,10 +3283,14 @@ impl ShaderIndex {
             return hit.clone();
         }
         // Read as the scan reads it: bytes that are not UTF-8 (in comments) do not hide it.
-        let parsed = std::fs::read(path).ok().and_then(|bytes| {
-            let text = String::from_utf8_lossy(&bytes);
-            ShaderLab::parse_file_for_rules(&text, path, renderer, self.rules)
-        });
+        let parsed = if let Some(text) = self.in_memory.get(path) {
+            ShaderLab::parse_file_for_rules(text, path, renderer, self.rules)
+        } else {
+            std::fs::read(path).ok().and_then(|bytes| {
+                let text = String::from_utf8_lossy(&bytes);
+                ShaderLab::parse_file_for_rules(&text, path, renderer, self.rules)
+            })
+        };
         self.raw_parsed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

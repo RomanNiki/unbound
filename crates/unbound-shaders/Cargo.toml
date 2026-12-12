@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Compiles Unity shader programs (CG/HLSL) to WGSL: preprocessing, glslang, naga"
 
+[features]
+default = ["compile"]
+compile = ["dep:naga", "dep:shaderc"]
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+lz4_flex = "0.14"
 rayon.workspace = true
 rustc-hash = "2"
 serde.workspace = true
@@ -15,8 +20,8 @@ serde_json.workspace = true
 tracing.workspace = true
 unbound-graphics.workspace = true
 unbound-source-identity.workspace = true
-naga = { version = "30", features = ["spv-in", "wgsl-out", "wgsl-in"] }
-shaderc = "0.10"
+naga = { version = "30", features = ["spv-in", "wgsl-out", "wgsl-in"], optional = true }
+shaderc = { version = "0.10", optional = true }
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

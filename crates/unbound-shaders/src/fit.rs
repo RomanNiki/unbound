@@ -2550,6 +2550,11 @@ pub(crate) fn fit(
     );
     let (vertex_wgsl, vertex_entry) = v_out?;
     let (fragment_wgsl, fragment_entry) = f_out?;
+    let fragment_without_depth = if fragment_wgsl.contains("frag_depth") {
+        without_depth_output(&fragment_wgsl).ok().flatten()
+    } else {
+        None
+    };
     Ok(Compiled {
         vertex: vertex_wgsl,
         fragment: fragment_wgsl,
@@ -2586,6 +2591,7 @@ pub(crate) fn fit(
         native_stages: None,
         native_fragment_outputs: 0,
         native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth,
     })
 }
 

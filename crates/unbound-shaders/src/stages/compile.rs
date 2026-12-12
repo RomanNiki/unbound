@@ -8,12 +8,12 @@
 //! and storage buffers to Unbound's exact pipeline layout, strip `SPV_GOOGLE_hlsl_functionality1`,
 //! and attach the resulting SPIR-V blobs on [`crate::Compiled::native_stages`].
 
+use super::{GeometryInput, NativeSpirv, NativeStages};
 use crate::{
     BlockRange, BufferSlot, Compiled, InlineSampler, SampleKind, Scalar, StorageTextureSlot,
     TextureDim, TextureSlot, UNIFORM_BINDING_ALIGN, UNIFORM_BINDING_BYTES, Uniform, UniformBinding,
 };
 use anyhow::{Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAIN_TEXTURE: &str = "_MainTex";
@@ -137,14 +137,6 @@ const EXEC_MODE_QUADS: u32 = 24;
 const EXEC_MODE_ISOLINES: u32 = 25;
 const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 
-/// Input primitive topology class declared by a geometry shader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GeometryInput {
-    Points,
-    Lines,
-    Triangles,
-}
-
 fn is_tess_eval_exec_mode(mode: u32) -> bool {
     matches!(
         mode,
@@ -158,38 +150,6 @@ fn is_tess_eval_exec_mode(mode: u32) -> bool {
             | EXEC_MODE_QUADS
             | EXEC_MODE_ISOLINES
     )
-}
-
-/// One compiled SPIR-V graphics stage.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NativeSpirv {
-    pub words: Vec<u32>,
-    pub entry_point: String,
-    /// OpenGL-only (`GL_ARB_gl_spirv`): `(word_index, group, binding)` of every `OpDecorate <id>
-    /// Binding <n>` operand word in `words` to remap onto the OpenGL layout's flat resource slot.
-    #[serde(default)]
-    pub gl_binding_remaps: Vec<(usize, u32, u32)>,
-}
-
-/// Complete multi-stage SPIR-V payload stored inside [`Compiled::native_stages`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NativeStages {
-    pub vertex: NativeSpirv,
-    pub hull: Option<NativeSpirv>,
-    pub domain: Option<NativeSpirv>,
-    pub geometry: Option<NativeSpirv>,
-    pub fragment: NativeSpirv,
-    /// Input patch control point count when tessellation stages (`hull` + `domain`) are active;
-    /// 0 for non-tessellated pipelines.
-    pub patch_control_points: u32,
-    /// Input primitive class declared by the geometry stage (when present), used to constrain
-    /// `ShaderVariantCollection.WarmUp` to compatible input-assembly topologies.
-    #[serde(default)]
-    pub geometry_input: Option<GeometryInput>,
-    /// OpenGL-only: `(tex_group, tex_binding, samp_group, samp_binding)` pairs used to populate
-    /// `sampler_map[tex_slot] = Some(samp_slot)`.
-    #[serde(default)]
-    pub gl_sampler_pairs: Vec<(u32, u32, u32, u32)>,
 }
 
 /// Stage kind in pipeline order.
@@ -2607,6 +2567,7 @@ pub(crate) fn fit_stages(
         native_stages: Some(native_stages),
         native_fragment_outputs,
         native_fragment_output_kinds,
+        fragment_without_depth: None,
     })
 }
 
