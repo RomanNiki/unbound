@@ -1670,31 +1670,135 @@ fn build_and_radix_sort_key128<F: FnMut(u32) -> (u64, u64)>(
     radix_sort_key128(scratch, n, h_lo, h_hi)
 }
 
-/// Populates `scratch.idx_a[..n]` sorted ascending by `sequence` (using `Key64Idx` radix sort).
-/// Caller only invokes this when `keys` is not already non-decreasing in `sequence`.
-fn presort_indices_by_sequence(keys: &[NativeSortKey], scratch: &mut SortScratch) {
-    let n = keys.len();
+/// Fills `scratch.key32_a` directly from `0..n`, builds fused 11-11-10 histograms in one pass,
+/// and radix-sorts. Returns `true` if the sorted result resides in `scratch.key32_b`, else `key32_a`.
+#[inline]
+fn build_and_radix_sort_key32_direct<F: FnMut(usize) -> u32>(
+    n: usize,
+    scratch: &mut SortScratch,
+    mut key_fn: F,
+) -> bool {
+    scratch.key32_a.clear();
+    scratch.key32_a.reserve(n);
+    let mut h0 = [0u32; 2048];
+    let mut h1 = [0u32; 2048];
+    let mut h2 = [0u32; 1024];
+    for i in 0..n {
+        let k = key_fn(i);
+        h0[(k & 0x7FF) as usize] += 1;
+        h1[((k >> 11) & 0x7FF) as usize] += 1;
+        h2[(k >> 22) as usize] += 1;
+        scratch.key32_a.push(Key32Idx {
+            key: k,
+            idx: i as u32,
+        });
+    }
+    radix_sort_key32(scratch, n, h0, h1, h2)
+}
+
+/// Fills `scratch.key64_a` directly from `0..n`, builds fused 11-11-10 + 4x8-bit histograms in
+/// one pass, and radix-sorts. Returns `true` if sorted output resides in `scratch.key64_b`, else `key64_a`.
+#[inline]
+fn build_and_radix_sort_key64_direct<F: FnMut(usize) -> u64>(
+    n: usize,
+    scratch: &mut SortScratch,
+    mut key_fn: F,
+) -> bool {
     scratch.key64_a.clear();
     scratch.key64_a.reserve(n);
     let mut h0 = [0u32; 2048];
     let mut h1 = [0u32; 2048];
     let mut h2 = [0u32; 1024];
     let mut hi = [[0u32; 256]; 4];
-    for (i, k) in keys.iter().enumerate() {
-        let s = i64_to_u64_asc(k.sequence);
-        h0[(s & 0x7FF) as usize] += 1;
-        h1[((s >> 11) & 0x7FF) as usize] += 1;
-        h2[((s >> 22) & 0x3FF) as usize] += 1;
-        hi[0][((s >> 32) & 0xFF) as usize] += 1;
-        hi[1][((s >> 40) & 0xFF) as usize] += 1;
-        hi[2][((s >> 48) & 0xFF) as usize] += 1;
-        hi[3][((s >> 56) & 0xFF) as usize] += 1;
+    for i in 0..n {
+        let k = key_fn(i);
+        h0[(k & 0x7FF) as usize] += 1;
+        h1[((k >> 11) & 0x7FF) as usize] += 1;
+        h2[((k >> 22) & 0x3FF) as usize] += 1;
+        hi[0][((k >> 32) & 0xFF) as usize] += 1;
+        hi[1][((k >> 40) & 0xFF) as usize] += 1;
+        hi[2][((k >> 48) & 0xFF) as usize] += 1;
+        hi[3][((k >> 56) & 0xFF) as usize] += 1;
         scratch.key64_a.push(Key64Idx {
-            key: s,
+            key: k,
             idx: i as u32,
         });
     }
-    let in_b = radix_sort_key64(scratch, n, h0, h1, h2, hi);
+    radix_sort_key64(scratch, n, h0, h1, h2, hi)
+}
+
+/// Fills `scratch.key128_a` directly from `0..n`, builds fused 16x8-bit histograms in one pass,
+/// and radix-sorts. Returns `true` if sorted output resides in `scratch.key128_b`, else `key128_a`.
+#[inline]
+fn build_and_radix_sort_key128_direct<F: FnMut(usize) -> (u64, u64)>(
+    n: usize,
+    scratch: &mut SortScratch,
+    mut key_fn: F,
+) -> bool {
+    scratch.key128_a.clear();
+    scratch.key128_a.reserve(n);
+    let mut h_lo = [[0u32; 256]; 8];
+    let mut h_hi = [[0u32; 256]; 8];
+    for i in 0..n {
+        let (lo, hi) = key_fn(i);
+        for b in 0..8usize {
+            let s = b * 8;
+            h_lo[b][((lo >> s) & 0xFF) as usize] += 1;
+            h_hi[b][((hi >> s) & 0xFF) as usize] += 1;
+        }
+        scratch.key128_a.push(Key128Idx {
+            lo,
+            hi,
+            idx: i as u32,
+        });
+    }
+    radix_sort_key128(scratch, n, h_lo, h_hi)
+}
+
+#[inline]
+fn append_key32_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch, n: usize, in_b: bool) {
+    let res = if in_b {
+        &scratch.key32_b[..n]
+    } else {
+        &scratch.key32_a[..n]
+    };
+    scratch.keys_out.reserve(n);
+    for item in res {
+        scratch.keys_out.push(keys[item.idx as usize]);
+    }
+}
+
+#[inline]
+fn append_key64_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch, n: usize, in_b: bool) {
+    let res = if in_b {
+        &scratch.key64_b[..n]
+    } else {
+        &scratch.key64_a[..n]
+    };
+    scratch.keys_out.reserve(n);
+    for item in res {
+        scratch.keys_out.push(keys[item.idx as usize]);
+    }
+}
+
+#[inline]
+fn append_key128_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch, n: usize, in_b: bool) {
+    let res = if in_b {
+        &scratch.key128_b[..n]
+    } else {
+        &scratch.key128_a[..n]
+    };
+    scratch.keys_out.reserve(n);
+    for item in res {
+        scratch.keys_out.push(keys[item.idx as usize]);
+    }
+}
+
+/// Populates `scratch.idx_a[..n]` sorted ascending by `sequence` (using `Key64Idx` radix sort).
+/// Caller only invokes this when `keys` is not already non-decreasing in `sequence`.
+fn presort_indices_by_sequence(keys: &[NativeSortKey], scratch: &mut SortScratch) {
+    let n = keys.len();
+    let in_b = build_and_radix_sort_key64_direct(n, scratch, |i| i64_to_u64_asc(keys[i].sequence));
     let sorted = if in_b {
         &scratch.key64_b[..n]
     } else {
@@ -1728,6 +1832,12 @@ fn presort_subset_by_sequence(
         prev = s;
     }
     if sorted {
+        return;
+    }
+    if n <= RADIX_SMALL_THRESHOLD {
+        introsort_by(subset, &|&a, &b| {
+            keys[a as usize].sequence.cmp(&keys[b as usize].sequence)
+        });
         return;
     }
     let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
@@ -2060,9 +2170,9 @@ fn run_msd_indices(
             // Push largest bucket first so smaller sub-buckets finish first, bounding stack depth.
             let mut largest_b = 256usize;
             let mut largest_c = 1u32;
-            for b in 0..256usize {
-                if counts[b] > largest_c {
-                    largest_c = counts[b];
+            for (b, &c) in counts.iter().enumerate() {
+                if c > largest_c {
+                    largest_c = c;
                     largest_b = b;
                 }
             }
@@ -2195,8 +2305,7 @@ impl VariantRankTable {
     fn finalize_ranks(&mut self) {
         self.distinct[..self.len].sort_unstable();
         self.slots.fill(0);
-        for rank in 0..self.len {
-            let v = self.distinct[rank];
+        for (rank, &v) in self.distinct[..self.len].iter().enumerate() {
             let mut h = Self::hash(v);
             while self.slots[h] != 0 {
                 h = (h + 1) & (VARIANT_RANK_TABLE_SIZE - 1);
@@ -2223,9 +2332,10 @@ impl VariantRankTable {
 ///
 /// Computes exact per-subfield value ranges (and order-preserving ranks for up to 256 distinct
 /// 64-bit `variant_key` hashes) in a single sequential scan, then bit-packs active subfields into:
-/// - `Key32Idx` (`<= 32` bits): 8-byte fused 11-11-10 LSD radix sort,
+/// - `Key32Idx` (`<= 31` bits): 8-byte fused 11-11-10 LSD radix sort,
 /// - `Key64Idx` (`<= 64` bits, the common URP opaque case): 16-byte fused LSD radix sort,
 /// - `Key128Idx` (`<= 128` bits): 24-byte fused 8-bit LSD radix sort,
+///
 /// falling back to index-based iterative MSD when total active width exceeds 128 bits.
 ///
 /// Returns `true` if `scratch.keys_out` contains the sorted result, `false` if `keys` was already sorted.
@@ -2368,49 +2478,17 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             acc = (acc << b_sub) | (k.submesh_or_index_start - min_sub);
             acc
         };
+        scratch.keys_out.clear();
         if !seq_sorted {
             presort_indices_by_sequence(keys, scratch);
             let indices = std::mem::take(&mut scratch.idx_a);
             let in_b =
                 build_and_radix_sort_key32(&indices, scratch, |idx| pack32(&keys[idx as usize]));
-            let res = if in_b {
-                &scratch.key32_b[..n]
-            } else {
-                &scratch.key32_a[..n]
-            };
-            scratch.keys_out.clear();
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
+            append_key32_to_out(keys, scratch, n, in_b);
             scratch.idx_a = indices;
         } else {
-            scratch.key32_a.clear();
-            scratch.key32_a.reserve(n);
-            let mut h0 = [0u32; 2048];
-            let mut h1 = [0u32; 2048];
-            let mut h2 = [0u32; 1024];
-            for (i, k) in keys.iter().enumerate() {
-                let v = pack32(k);
-                h0[(v & 0x7FF) as usize] += 1;
-                h1[((v >> 11) & 0x7FF) as usize] += 1;
-                h2[(v >> 22) as usize] += 1;
-                scratch.key32_a.push(Key32Idx {
-                    key: v,
-                    idx: i as u32,
-                });
-            }
-            let in_b = radix_sort_key32(scratch, n, h0, h1, h2);
-            let res = if in_b {
-                &scratch.key32_b[..n]
-            } else {
-                &scratch.key32_a[..n]
-            };
-            scratch.keys_out.clear();
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
+            let in_b = build_and_radix_sort_key32_direct(n, scratch, |i| pack32(&keys[i]));
+            append_key32_to_out(keys, scratch, n, in_b);
         }
         return true;
     }
@@ -2447,54 +2525,17 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u64);
             acc
         };
+        scratch.keys_out.clear();
         if !seq_sorted {
             presort_indices_by_sequence(keys, scratch);
             let indices = std::mem::take(&mut scratch.idx_a);
             let in_b =
                 build_and_radix_sort_key64(&indices, scratch, |idx| pack64(&keys[idx as usize]));
-            let res = if in_b {
-                &scratch.key64_b[..n]
-            } else {
-                &scratch.key64_a[..n]
-            };
-            scratch.keys_out.clear();
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
+            append_key64_to_out(keys, scratch, n, in_b);
             scratch.idx_a = indices;
         } else {
-            scratch.key64_a.clear();
-            scratch.key64_a.reserve(n);
-            let mut h0 = [0u32; 2048];
-            let mut h1 = [0u32; 2048];
-            let mut h2 = [0u32; 1024];
-            let mut hi = [[0u32; 256]; 4];
-            for (i, k) in keys.iter().enumerate() {
-                let v = pack64(k);
-                h0[(v & 0x7FF) as usize] += 1;
-                h1[((v >> 11) & 0x7FF) as usize] += 1;
-                h2[((v >> 22) & 0x3FF) as usize] += 1;
-                hi[0][((v >> 32) & 0xFF) as usize] += 1;
-                hi[1][((v >> 40) & 0xFF) as usize] += 1;
-                hi[2][((v >> 48) & 0xFF) as usize] += 1;
-                hi[3][((v >> 56) & 0xFF) as usize] += 1;
-                scratch.key64_a.push(Key64Idx {
-                    key: v,
-                    idx: i as u32,
-                });
-            }
-            let in_b = radix_sort_key64(scratch, n, h0, h1, h2, hi);
-            let res = if in_b {
-                &scratch.key64_b[..n]
-            } else {
-                &scratch.key64_a[..n]
-            };
-            scratch.keys_out.clear();
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
+            let in_b = build_and_radix_sort_key64_direct(n, scratch, |i| pack64(&keys[i]));
+            append_key64_to_out(keys, scratch, n, in_b);
         }
         return true;
     }
@@ -2531,51 +2572,17 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u128);
             (acc as u64, (acc >> 64) as u64)
         };
+        scratch.keys_out.clear();
         if !seq_sorted {
             presort_indices_by_sequence(keys, scratch);
             let indices = std::mem::take(&mut scratch.idx_a);
             let in_b =
                 build_and_radix_sort_key128(&indices, scratch, |idx| pack128(&keys[idx as usize]));
-            let res = if in_b {
-                &scratch.key128_b[..n]
-            } else {
-                &scratch.key128_a[..n]
-            };
-            scratch.keys_out.clear();
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
+            append_key128_to_out(keys, scratch, n, in_b);
             scratch.idx_a = indices;
         } else {
-            scratch.key128_a.clear();
-            scratch.key128_a.reserve(n);
-            let mut h_lo = [[0u32; 256]; 8];
-            let mut h_hi = [[0u32; 256]; 8];
-            for (i, k) in keys.iter().enumerate() {
-                let (lo, hi) = pack128(k);
-                for b in 0..8usize {
-                    let s = b * 8;
-                    h_lo[b][((lo >> s) & 0xFF) as usize] += 1;
-                    h_hi[b][((hi >> s) & 0xFF) as usize] += 1;
-                }
-                scratch.key128_a.push(Key128Idx {
-                    lo,
-                    hi,
-                    idx: i as u32,
-                });
-            }
-            let in_b = radix_sort_key128(scratch, n, h_lo, h_hi);
-            let res = if in_b {
-                &scratch.key128_b[..n]
-            } else {
-                &scratch.key128_a[..n]
-            };
-            scratch.keys_out.clear();
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
+            let in_b = build_and_radix_sort_key128_direct(n, scratch, |i| pack128(&keys[i]));
+            append_key128_to_out(keys, scratch, n, in_b);
         }
         return true;
     }
@@ -2667,12 +2674,16 @@ fn sort_optimize_state_list_to_out(
     let mut prev_seq = f.sequence;
     let mut diffs = [0u64; 9];
     let mut firsts = [0u64; 9];
-    for i in 0..fc {
-        firsts[i] = msd_field_value(f, active_fields[i]);
+    for (dst, &field) in firsts[..fc].iter_mut().zip(active_fields.iter()) {
+        *dst = msd_field_value(f, field);
     }
     for k in &keys[1..] {
-        for i in 0..fc {
-            diffs[i] |= msd_field_value(k, active_fields[i]) ^ firsts[i];
+        for ((diff, &first), &field) in diffs[..fc]
+            .iter_mut()
+            .zip(firsts[..fc].iter())
+            .zip(active_fields.iter())
+        {
+            *diff |= msd_field_value(k, field) ^ first;
         }
         if k.sequence < prev_seq {
             seq_sorted = false;
@@ -2680,8 +2691,8 @@ fn sort_optimize_state_list_to_out(
         prev_seq = k.sequence;
     }
     let mut mask = 0u32;
-    for i in 0..fc {
-        if diffs[i] != 0 {
+    for (i, &d) in diffs[..fc].iter().enumerate() {
+        if d != 0 {
             mask |= 1u32 << i;
         }
     }
@@ -2702,23 +2713,31 @@ fn sort_optimize_state_list_to_out(
     true
 }
 
-/// Sorts an ungrouped transparent subset `subset` (indices into `keys`) in place by
+/// Sorts an ungrouped transparent subset `subset` (indices into `keys`) by
 /// `(sorting_layer asc, sorting_order asc, queue asc, distance desc, sequence asc)`,
-/// writing the sorted `NativeSortKey`s by appending to `out`.
+/// appending the sorted `NativeSortKey`s to `scratch.keys_out`.
 fn sort_ungrouped_transparent_subset_append(
     keys: &[NativeSortKey],
     subset: &mut [u32],
     scratch: &mut SortScratch,
-    append_to_keys_out: bool,
 ) {
     let n = subset.len();
     if n == 0 {
         return;
     }
     if n == 1 {
-        if append_to_keys_out {
-            scratch.keys_out.push(keys[subset[0] as usize]);
+        scratch.keys_out.push(keys[subset[0] as usize]);
+        return;
+    }
+    if n <= RADIX_SMALL_THRESHOLD {
+        let start = scratch.keys_out.len();
+        scratch.keys_out.reserve(n);
+        for &idx in subset.iter() {
+            scratch.keys_out.push(keys[idx as usize]);
         }
+        introsort_by(&mut scratch.keys_out[start..], &|a, b| {
+            compare_transparent(a, b, &[])
+        });
         return;
     }
     presort_subset_by_sequence(keys, subset, scratch);
@@ -2747,42 +2766,14 @@ fn sort_ungrouped_transparent_subset_append(
         let in_b = build_and_radix_sort_key32(subset, scratch, |idx| {
             f32_to_u32_desc(keys[idx as usize].distance)
         });
-        let res = if in_b {
-            &scratch.key32_b[..n]
-        } else {
-            &scratch.key32_a[..n]
-        };
-        if append_to_keys_out {
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
-        } else {
-            for (dst, item) in subset.iter_mut().zip(res.iter()) {
-                *dst = item.idx;
-            }
-        }
+        append_key32_to_out(keys, scratch, n, in_b);
     } else if !hi_varies {
         // Layer/order constant, queue + distance vary -> 16-byte Key64Idx!
         let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
             let k = &keys[idx as usize];
             ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_desc(k.distance) as u64)
         });
-        let res = if in_b {
-            &scratch.key64_b[..n]
-        } else {
-            &scratch.key64_a[..n]
-        };
-        if append_to_keys_out {
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
-        } else {
-            for (dst, item) in subset.iter_mut().zip(res.iter()) {
-                *dst = item.idx;
-            }
-        }
+        append_key64_to_out(keys, scratch, n, in_b);
     } else {
         // Full 128-bit key: (layer, order) + (queue, dist_desc).
         let in_b = build_and_radix_sort_key128(subset, scratch, |idx| {
@@ -2793,28 +2784,14 @@ fn sort_ungrouped_transparent_subset_append(
                 | (i32_to_u32_asc(k.sorting_order) as u64);
             (lo, hi)
         });
-        let res = if in_b {
-            &scratch.key128_b[..n]
-        } else {
-            &scratch.key128_a[..n]
-        };
-        if append_to_keys_out {
-            scratch.keys_out.reserve(n);
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
-            }
-        } else {
-            for (dst, item) in subset.iter_mut().zip(res.iter()) {
-                *dst = item.idx;
-            }
-        }
+        append_key128_to_out(keys, scratch, n, in_b);
     }
 }
 
-/// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out` (returns `true` if `keys_out`
-/// holds the sorted output, or `false` if sorted in place via introsort).
+/// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out` (always returns `true` when
+/// `scratch.keys_out` holds the sorted output).
 fn sort_builtin_camera_to_out(
-    keys: &mut [NativeSortKey],
+    keys: &[NativeSortKey],
     group_levels: &[NativeSortLevel],
     scratch: &mut SortScratch,
 ) -> bool {
@@ -2844,37 +2821,35 @@ fn sort_builtin_camera_to_out(
         scratch.keys_out.push(keys[scratch.idx_a[0] as usize]);
     } else if opaque_n > 1 {
         let mut opaque_idx = std::mem::take(&mut scratch.idx_a);
-        presort_subset_by_sequence(keys, &mut opaque_idx, scratch);
-
-        let first_q = keys[opaque_idx[0] as usize].queue;
-        let q_varies = opaque_idx[1..]
-            .iter()
-            .any(|&idx| keys[idx as usize].queue != first_q);
-
-        if !q_varies {
-            let in_b = build_and_radix_sort_key32(&opaque_idx, scratch, |idx| {
-                f32_to_u32_asc(keys[idx as usize].distance)
-            });
-            let res = if in_b {
-                &scratch.key32_b[..opaque_n]
-            } else {
-                &scratch.key32_a[..opaque_n]
-            };
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
+        if opaque_n <= RADIX_SMALL_THRESHOLD {
+            for &idx in &opaque_idx {
+                scratch.keys_out.push(keys[idx as usize]);
             }
-        } else {
-            let in_b = build_and_radix_sort_key64(&opaque_idx, scratch, |idx| {
-                let k = &keys[idx as usize];
-                ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_asc(k.distance) as u64)
+            introsort_by(&mut scratch.keys_out[..opaque_n], &|a, b| {
+                a.queue
+                    .cmp(&b.queue)
+                    .then_with(|| cmp_f32_csharp(a.distance, b.distance))
+                    .then_with(|| a.sequence.cmp(&b.sequence))
             });
-            let res = if in_b {
-                &scratch.key64_b[..opaque_n]
+        } else {
+            presort_subset_by_sequence(keys, &mut opaque_idx, scratch);
+
+            let first_q = keys[opaque_idx[0] as usize].queue;
+            let q_varies = opaque_idx[1..]
+                .iter()
+                .any(|&idx| keys[idx as usize].queue != first_q);
+
+            if !q_varies {
+                let in_b = build_and_radix_sort_key32(&opaque_idx, scratch, |idx| {
+                    f32_to_u32_asc(keys[idx as usize].distance)
+                });
+                append_key32_to_out(keys, scratch, opaque_n, in_b);
             } else {
-                &scratch.key64_a[..opaque_n]
-            };
-            for item in res {
-                scratch.keys_out.push(keys[item.idx as usize]);
+                let in_b = build_and_radix_sort_key64(&opaque_idx, scratch, |idx| {
+                    let k = &keys[idx as usize];
+                    ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_asc(k.distance) as u64)
+                });
+                append_key64_to_out(keys, scratch, opaque_n, in_b);
             }
         }
         scratch.idx_a = opaque_idx;
@@ -2885,7 +2860,7 @@ fn sort_builtin_camera_to_out(
         scratch.keys_out.push(keys[scratch.trans_idx[0] as usize]);
     } else if trans_n > 1 {
         let mut trans_idx = std::mem::take(&mut scratch.trans_idx);
-        if trans_any_grouped {
+        if trans_any_grouped || trans_n <= RADIX_SMALL_THRESHOLD {
             let trans_start = scratch.keys_out.len();
             for &idx in &trans_idx {
                 scratch.keys_out.push(keys[idx as usize]);
@@ -2894,7 +2869,7 @@ fn sort_builtin_camera_to_out(
                 compare_transparent(a, b, group_levels)
             });
         } else {
-            sort_ungrouped_transparent_subset_append(keys, &mut trans_idx, scratch, true);
+            sort_ungrouped_transparent_subset_append(keys, &mut trans_idx, scratch);
         }
         scratch.trans_idx = trans_idx;
     }
@@ -3172,7 +3147,7 @@ fn sort_keys_core(
         }
         let mut all_idx = std::mem::take(&mut scratch.idx_a);
         scratch.keys_out.clear();
-        sort_ungrouped_transparent_subset_append(keys, &mut all_idx, scratch, true);
+        sort_ungrouped_transparent_subset_append(keys, &mut all_idx, scratch);
         scratch.idx_a = all_idx;
         return true;
     }
@@ -7109,6 +7084,201 @@ mod tests {
             seq_keys.iter().map(|k| k.index).collect::<Vec<_>>(),
             before_ids
         );
+
+        // 5. Explicit bit-packing & control edge cases:
+        // (a) `total_bits == 0` in `sort_opaque_state_to_out` (both `seq_sorted == true` and `false`).
+        for &shuffled in &[false, true] {
+            let mut zero_bits = vec![NativeSortKey::default(); 64];
+            for (i, k) in zero_bits.iter_mut().enumerate() {
+                k.index = i as i32;
+                k.sequence = if shuffled { (64 - i) as i64 } else { i as i64 };
+                k.queue_dist = ((2000u32 ^ 0x8000_0000) as u64) << 32;
+            }
+            let mut zero_exp = zero_bits.clone();
+            sort_keys_introsort(&mut zero_exp, &[], common_opaque);
+            sort_keys_vec_with_scratch(&mut zero_bits, &[], common_opaque, &mut scratch);
+            assert_eq!(
+                zero_bits.iter().map(|k| k.index).collect::<Vec<_>>(),
+                zero_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "total_bits==0 failed (shuffled={shuffled})"
+            );
+        }
+
+        // (b) Exact bit-packing boundaries: `total_bits == 31`, `b_mesh == 64` (`total_bits == 64`),
+        // and `total_bits == 128` (`b_var == 64 && b_mesh == 64`, > 256 distinct variants so raw 64-bit).
+        let mut bits31 = vec![NativeSortKey::default(); 64];
+        for (i, k) in bits31.iter_mut().enumerate() {
+            k.index = i as i32;
+            k.sequence = (64 - i) as i64;
+            k.submesh_or_index_start = match i {
+                0 => (1u32 << 31) - 1,
+                1 => 0,
+                _ => rng.next_u32() & ((1u32 << 31) - 1),
+            };
+        }
+        let mut bits31_exp = bits31.clone();
+        sort_keys_introsort(&mut bits31_exp, &[], common_opaque);
+        sort_keys_vec_with_scratch(&mut bits31, &[], common_opaque, &mut scratch);
+        assert_eq!(
+            bits31.iter().map(|k| k.index).collect::<Vec<_>>(),
+            bits31_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
+
+        let mut full64_mesh = vec![NativeSortKey::default(); 64];
+        for (i, k) in full64_mesh.iter_mut().enumerate() {
+            k.index = i as i32;
+            k.sequence = (64 - i) as i64;
+            k.mesh = match i {
+                0 => u64::MAX,
+                1 => 0,
+                _ => rng.next_u64(),
+            };
+        }
+        let mut full64_mesh_exp = full64_mesh.clone();
+        sort_keys_introsort(&mut full64_mesh_exp, &[], common_opaque);
+        sort_keys_vec_with_scratch(&mut full64_mesh, &[], common_opaque, &mut scratch);
+        assert_eq!(
+            full64_mesh.iter().map(|k| k.index).collect::<Vec<_>>(),
+            full64_mesh_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
+
+        let mut bits128 = vec![NativeSortKey::default(); 300];
+        for (i, k) in bits128.iter_mut().enumerate() {
+            k.index = i as i32;
+            k.sequence = (300 - i) as i64;
+            k.variant_key = match i {
+                0 => u64::MAX,
+                1 => 0,
+                _ => (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            };
+            k.mesh = match i {
+                0 => 0,
+                1 => u64::MAX,
+                _ => rng.next_u64(),
+            };
+        }
+        let mut bits128_exp = bits128.clone();
+        sort_keys_introsort(&mut bits128_exp, &[], common_opaque);
+        sort_keys_vec_with_scratch(&mut bits128, &[], common_opaque, &mut scratch);
+        assert_eq!(
+            bits128.iter().map(|k| k.index).collect::<Vec<_>>(),
+            bits128_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
+
+        // (c) `SORT_CRITERIA_CANVAS_ORDER` (sequence-only fallback in `sort_general_non_state_to_out`).
+        for &shuffled in &[false, true] {
+            let mut canvas_keys = make_fuzz_keys(&mut rng, 128, false, shuffled, false, false);
+            let mut canvas_exp = canvas_keys.clone();
+            sort_keys_introsort(&mut canvas_exp, &[], SORT_CRITERIA_CANVAS_ORDER);
+            sort_keys_vec_with_scratch(
+                &mut canvas_keys,
+                &[],
+                SORT_CRITERIA_CANVAS_ORDER,
+                &mut scratch,
+            );
+            assert_eq!(
+                canvas_keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+                canvas_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "SORT_CRITERIA_CANVAS_ORDER failed (shuffled={shuffled})"
+            );
+        }
+
+        // (d) Skewed `SORT_MODE_BUILTIN_CAMERA` partitions (large opaque + small transparent, and
+        // small opaque + large transparent, with shuffled sequence).
+        for &(opaque_cnt, trans_cnt) in &[(200usize, 5usize), (5usize, 200usize)] {
+            let mut skewed =
+                make_fuzz_keys(&mut rng, opaque_cnt + trans_cnt, false, true, true, false);
+            for (i, k) in skewed.iter_mut().enumerate() {
+                k.queue = if i < opaque_cnt { 2000 } else { 3000 };
+            }
+            let mut skewed_exp = skewed.clone();
+            sort_keys_introsort(&mut skewed_exp, &[], SORT_MODE_BUILTIN_CAMERA);
+            sort_keys_vec_with_scratch(&mut skewed, &[], SORT_MODE_BUILTIN_CAMERA, &mut scratch);
+            assert_eq!(
+                skewed.iter().map(|k| k.index).collect::<Vec<_>>(),
+                skewed_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "skewed builtin camera failed ({opaque_cnt}/{trans_cnt})"
+            );
+        }
+
+        // (e) `emit_sorted_segments` followed by `SORT_FLAG_SKIP_SORT` re-encode confirms
+        // `dt.sort_keys` preserves exact sorted elements and length across `std::mem::swap`.
+        let mut rw = RenderWorld::default();
+        rw.draw_table_mut(6).reset(1);
+        let mut seq = 1i64;
+        for slot in 0..48u32 {
+            let mut e = make_entry(
+                (slot % 7) as u64 + 1,
+                0,
+                (slot % 5) as u64 + 10,
+                (slot % 5) + 1,
+                (slot % 3) as u64 + 1,
+                0,
+                0,
+                ENTRY_FLAG_HAS_MODEL,
+                1,
+            );
+            e.renderer_slot = slot;
+            e.queue = if slot % 2 == 0 { 2450 } else { 2000 };
+            e.queue_key = i32_to_u32_asc(e.queue);
+            rw.draw_table_mut(6).set_slot(
+                slot,
+                1,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                &[e],
+                None,
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut seq,
+            );
+        }
+        let emit_p = NativeShadowEmitParams {
+            stamp: 1,
+            range_low: 0,
+            range_high: 5000,
+            sorting_criteria: common_opaque,
+            use_queue: 1,
+            optimize_state: 1,
+            can_direct_emit: 1,
+            default_rendering_layer_mask: 1,
+            rendering_layer_str_id: 1,
+            sequence_start: seq,
+            ..Default::default()
+        };
+        let res1 = sort_and_emit_mixed(&mut rw, 6, &emit_p, &[], &[]);
+        let bytes1 = rw.draw_table_mut(6).stream_bytes.clone();
+        let sorted_indices_1: Vec<i32> = rw
+            .draw_table_mut(6)
+            .sort_keys
+            .iter()
+            .map(|k| k.index)
+            .collect();
+        assert_eq!(sorted_indices_1.len(), 48);
+
+        let replay_p = NativeShadowEmitParams {
+            sorting_criteria: common_opaque | SORT_FLAG_SKIP_SORT,
+            ..emit_p
+        };
+        let res2 = sort_and_emit_mixed(&mut rw, 6, &replay_p, &[], &[]);
+        let bytes2 = rw.draw_table_mut(6).stream_bytes.clone();
+        let sorted_indices_2: Vec<i32> = rw
+            .draw_table_mut(6)
+            .sort_keys
+            .iter()
+            .map(|k| k.index)
+            .collect();
+        assert_eq!(res1.stream_bytes_len, res2.stream_bytes_len);
+        assert_eq!(bytes1, bytes2);
+        assert_eq!(sorted_indices_1, sorted_indices_2);
     }
 
     #[test]
