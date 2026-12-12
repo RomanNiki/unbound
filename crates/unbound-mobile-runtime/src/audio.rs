@@ -583,7 +583,12 @@ pub unsafe fn ffi_decode_clip(
                     decoded.frames,
                 );
                 let pcm = unbound_audio::mixer::prepare_clip_pcm(decoded.samples);
-                runtime().engine.add_clip_pcm(handle, clip, pcm);
+                let rt = runtime();
+                rt.lazy_sources
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&handle);
+                rt.engine.add_clip_pcm(handle, clip, pcm);
             }
             unsafe {
                 *out_info = info;
@@ -617,7 +622,12 @@ pub fn ffi_create_clip(handle: u64, frames: i32, channels: i32, frequency: i32, 
     } else {
         unbound_audio::Clip::new(channels, frequency as u32, vec![0.0; frames * channels])
     };
-    runtime().engine.add_clip(handle, clip);
+    let rt = runtime();
+    rt.lazy_sources
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
+    rt.engine.add_clip(handle, clip);
 }
 
 /// # Safety

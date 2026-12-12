@@ -836,7 +836,7 @@ namespace Unbound.Runtime
             {
                 AnimationSystem.EndPlayModeEntry();
                 s_EnteredPlayMode = true;
-                if (!ProjectInfo.IsAndroidPlayer)
+                if (!ProjectInfo.IsStandalonePlayer)
                 {
                     UnityEditor.EditorInitialization.AfterFirstFrame();
                     UnityEditor.EditorApplication.RunEditorCallbacksNow();
@@ -1213,7 +1213,7 @@ namespace Unbound.Runtime
             if (s_QuitDone) return;
             s_QuitDone = true;
             // A session that ends with Play mode ends it as the Editor leaves it, then the Editor quits.
-            bool leavesPlayMode = EditorSession.IsPlaying && !s_EditorExit;
+            bool leavesPlayMode = !ProjectInfo.IsStandalonePlayer && EditorSession.IsPlaying && !s_EditorExit;
             try { RaiseQuitCallbacks(s_EditorExit); }
             finally { FinishQuit(s_EditorExit, PlayerPrefs.SaveOnQuit, NativePlugins.Shutdown, () => ReportedExitSave(() => { using (VisualEffectImports.NoReimport()) AssetFiles.SaveDirty(willSave: true, callWhenNone: false, exit: true); }), leavesPlayMode); }
         }
@@ -1225,9 +1225,17 @@ namespace Unbound.Runtime
         /// Editor's exit, in Edit mode or with Play mode on, raises no Application.quitting and no
         /// Play mode message; no end raises Application.unloading (matches the Unity 6000.0.71f1
         /// Editor, tests/projects/unchangedsaves leaving). Other release families: quitting and
-        /// unloading at every end (unmeasured).</summary>
+        /// unloading at every end (unmeasured). Standalone mobile players are not in the Editor:
+        /// they broadcast OnApplicationQuit and raise Application.quitting without Editor play-mode
+        /// transitions.</summary>
         internal static void RaiseQuitCallbacks(bool editorExit)
         {
+            if (ProjectInfo.IsStandalonePlayer)
+            {
+                Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
+                Application.Internal_Quitting();
+                return;
+            }
             bool leavesPlayMode = EditorSession.IsPlaying && !editorExit;
             if (leavesPlayMode) EditorSession.BeginLeavingPlayMode();
             if (leavesPlayMode && Compat.QuitCallbacksMeasured) UnityEditor.EditorApplication.Internal_PlayModeStateChanged(UnityEditor.PlayModeStateChange.ExitingPlayMode);
@@ -1255,10 +1263,16 @@ namespace Unbound.Runtime
         /// teardown, in Edit mode.</param>
         internal static void FinishQuit(bool editorExit, Action savePreferences, Action shutdownPlugins, Action saveAssets = null, bool leftPlayMode = false)
         {
-            bool saved = false;
+            bool standalone = ProjectInfo.IsStandalonePlayer;
+            bool saved = standalone;
             try
             {
-                if (editorExit)
+                if (standalone)
+                {
+                    EditorSession.DestroyPlayModeObjects(destroyDetached: true);
+                    SceneRegistry.ResetToUntitled();
+                }
+                else if (editorExit)
                 {
                     // The Editor's exit: EditorApplication.quitting while its scenes are open. With
                     // Play mode on it saves before it closes them: the scene objects' OnDisable and
@@ -1296,10 +1310,10 @@ namespace Unbound.Runtime
                 }
                 try
                 {
-                    SettingsAssets.SaveOnQuit();
+                    if (!standalone) SettingsAssets.SaveOnQuit();
                     savePreferences();
                     // What the session wrote is not imported again at the next start.
-                    UnityEditor.ProjectImports.Settle();
+                    if (!standalone) UnityEditor.ProjectImports.Settle();
                 }
                 finally { shutdownPlugins(); }
             }

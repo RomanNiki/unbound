@@ -236,7 +236,7 @@ namespace Unbound.IosHost
             int ok = unbound_ios_decode_image(bytes, length, &w, &h, &j, &raw, &len);
             try
             {
-                if (ok == 0 || raw == null || w <= 0 || h <= 0 || len != w * h * 4)
+                if (ok == 0 || raw == null || w <= 0 || h <= 0 || len != (long)w * h * 4)
                     return 0;
                 *outBuf = unbound_ios_alloc_buffer(raw, len);
                 if (width != null) *width = w;

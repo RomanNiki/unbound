@@ -629,5 +629,166 @@ namespace UnityEngine.Tests
                 try { Directory.Delete(tmpDir, recursive: true); } catch { }
             }
         }
+
+        sealed class QuitSpyBehaviour : MonoBehaviour
+        {
+            public List<string> Events;
+            void OnApplicationQuit() => Events?.Add("OnApplicationQuit");
+        }
+
+        [Fact]
+        public void StandalonePlayerQuitFiresApplicationCallbacksWithoutEditorPlayModeEvents()
+        {
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevEditorPlaying = EditorSession.IsPlaying;
+            var events = new List<string>();
+            Action onAppQuit = () => events.Add("Application.quitting");
+            Action onEditorQuit = () => events.Add("EditorApplication.quitting");
+            Action<UnityEditor.PlayModeStateChange> onPlayMode = s => events.Add("PlayMode:" + s);
+            GameObject go = null;
+            try
+            {
+                ProjectInfo.IsIosPlayer = true;
+                ProjectInfo.IsAndroidPlayer = false;
+                EditorSession.IsPlaying = false;
+
+                go = new GameObject("StandaloneQuitSpy");
+                var spy = go.AddComponent<QuitSpyBehaviour>();
+                spy.Events = events;
+
+                Application.quitting += onAppQuit;
+                UnityEditor.EditorApplication.quitting += onEditorQuit;
+                UnityEditor.EditorApplication.playModeStateChanged += onPlayMode;
+
+                PlayerLoopDriver.RaiseQuitCallbacks(false);
+                PlayerLoopDriver.FinishQuit(
+                    editorExit: false,
+                    savePreferences: () => events.Add("savePreferences"),
+                    shutdownPlugins: () => events.Add("shutdownPlugins"),
+                    saveAssets: () => events.Add("saveAssets"),
+                    leftPlayMode: false);
+
+                Assert.Contains("OnApplicationQuit", events);
+                Assert.Contains("Application.quitting", events);
+                Assert.Contains("savePreferences", events);
+                Assert.Contains("shutdownPlugins", events);
+                Assert.DoesNotContain("EditorApplication.quitting", events);
+                Assert.DoesNotContain("PlayMode:ExitingPlayMode", events);
+                Assert.DoesNotContain("PlayMode:EnteredEditMode", events);
+                Assert.DoesNotContain("saveAssets", events);
+            }
+            finally
+            {
+                Application.quitting -= onAppQuit;
+                UnityEditor.EditorApplication.quitting -= onEditorQuit;
+                UnityEditor.EditorApplication.playModeStateChanged -= onPlayMode;
+                Application.Internal_PlayModeStarting();
+                if (go != null) Object.DestroyImmediate(go);
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                EditorSession.IsPlaying = prevEditorPlaying;
+            }
+        }
+
+        [Fact]
+        public void StandalonePlayerGeneratesInstallationIdWhileEditorSessionIsFalse()
+        {
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevEditorPlaying = EditorSession.IsPlaying;
+            var idField = typeof(UnityEngine.Identifiers.Identifiers).GetField(
+                "s_Id",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            object prevId = idField?.GetValue(null);
+            string prevPref = PlayerPrefs.GetString(UnityEngine.Identifiers.Identifiers.PreferenceKey, "");
+            try
+            {
+                idField?.SetValue(null, null);
+                PlayerPrefs.DeleteKey(UnityEngine.Identifiers.Identifiers.PreferenceKey);
+
+                ProjectInfo.IsIosPlayer = true;
+                ProjectInfo.IsAndroidPlayer = false;
+                EditorSession.IsPlaying = false;
+
+                string id = UnityEngine.Identifiers.Identifiers.installationId;
+                Assert.False(string.IsNullOrEmpty(id));
+                Assert.True(Guid.TryParse(id, out _));
+            }
+            finally
+            {
+                if (string.IsNullOrEmpty(prevPref))
+                    PlayerPrefs.DeleteKey(UnityEngine.Identifiers.Identifiers.PreferenceKey);
+                else
+                    PlayerPrefs.SetString(UnityEngine.Identifiers.Identifiers.PreferenceKey, prevPref);
+                idField?.SetValue(null, prevId);
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                EditorSession.IsPlaying = prevEditorPlaying;
+            }
+        }
+
+        [Fact]
+        public void AudioMixerGroupDspConfigurationJsonSerializesWithoutReflection()
+        {
+            var mixer = new UnityEditor.Audio.AudioMixerController { name = "TestMixer" };
+            var master = new UnityEditor.Audio.AudioMixerGroupController(mixer)
+            {
+                name = "Master",
+                m_Handle = 42UL,
+            };
+            mixer.m_MasterGroup = master;
+
+            var lowpass = new UnityEditor.Audio.AudioMixerEffectController("Lowpass") { m_EffectId = "lp-1" };
+            var reverb = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.SfxReverb) { m_EffectId = "rev-1" };
+            var comp = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Compressor) { m_EffectId = "cmp-1" };
+            var eq = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.ParamEq) { m_EffectId = "eq-1" };
+            var flange = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Flange) { m_EffectId = "flg-1" };
+            var chorus = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Chorus) { m_EffectId = "chr-1" };
+            var dist = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Distortion) { m_EffectId = "dst-1" };
+            var duck = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.DuckVolume) { m_EffectId = "dck-1" };
+            var pitch = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.PitchShifter) { m_EffectId = "pch-1" };
+            var norm = new UnityEditor.Audio.AudioMixerEffectController(UnityEditor.Audio.AudioMixerEffectController.Normalize) { m_EffectId = "nrm-1" };
+            var atten = new UnityEditor.Audio.AudioMixerEffectController("Attenuation") { m_EffectId = "att-1" };
+            master.m_Effects.AddRange(new[] { lowpass, reverb, comp, eq, flange, chorus, dist, duck, pitch, norm, atten });
+
+            string json = master.DspConfigurationJson();
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            Assert.Equal(42UL, root.GetProperty("handle").GetUInt64());
+            Assert.Equal(42UL, root.GetProperty("mixer").GetUInt64());
+            Assert.Equal(0UL, root.GetProperty("parent").GetUInt64());
+            var effects = root.GetProperty("effects");
+            Assert.Equal(11, effects.GetArrayLength());
+            Assert.Equal("lp-1", effects[0].GetProperty("id").GetString());
+            Assert.Equal("Lowpass", effects[0].GetProperty("kind").GetString());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[1].GetProperty("sfx").ValueKind);
+            Assert.Equal(5000f, effects[1].GetProperty("sfx").GetProperty("hfReference").GetSingle());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[2].GetProperty("compressor").ValueKind);
+            Assert.Equal(50f, effects[2].GetProperty("compressor").GetProperty("attack").GetSingle());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[3].GetProperty("eq").ValueKind);
+            Assert.Equal(8000f, effects[3].GetProperty("eq").GetProperty("center").GetSingle());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[4].GetProperty("flange").ValueKind);
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[5].GetProperty("chorus").ValueKind);
+            Assert.Equal(40f, effects[5].GetProperty("chorus").GetProperty("delay").GetSingle());
+            Assert.Equal(0.5f, effects[6].GetProperty("distortion").GetSingle());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[7].GetProperty("duck").ValueKind);
+            Assert.Equal(-10f, effects[7].GetProperty("duck").GetProperty("threshold").GetSingle());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[8].GetProperty("pitchShifter").ValueKind);
+            Assert.Equal(1024, effects[8].GetProperty("pitchShifter").GetProperty("fft_size").GetInt32());
+            Assert.Equal(0, effects[8].GetProperty("pitchShifter").GetProperty("max_channels").GetInt32());
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, effects[9].GetProperty("normalize").ValueKind);
+            Assert.Equal(5000f, effects[9].GetProperty("normalize").GetProperty("fade").GetSingle());
+            Assert.True(effects[10].GetProperty("gainImmediate").GetBoolean());
+        }
+
+        [Fact]
+        public void RegisterStandaloneScriptPopulatesReverseGuidLookup()
+        {
+            const string guid = "fedcba9876543210fedcba9876543210";
+            GameDomain.RegisterStandaloneScript(guid, typeof(QuitSpyBehaviour));
+            Assert.Equal(typeof(QuitSpyBehaviour), GameDomain.ResolveScript(guid, 11500000));
+            Assert.Equal(guid, GameDomain.GuidOfScript(typeof(QuitSpyBehaviour)));
+        }
     }
 }

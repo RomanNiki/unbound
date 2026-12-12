@@ -165,7 +165,7 @@ namespace UnityEngine.Tests
             Assert.True(mixer.GetFloat("Resonance", out float resonance));
             Assert.Equal(1f, resonance);
             mixer.SetFloat("Cutoff", 1700f);
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var dsp = payload.RootElement.GetProperty("effects")[0];
             Assert.Equal("Lowpass", dsp.GetProperty("kind").GetString());
             Assert.Equal(1700f, dsp.GetProperty("cutoff").GetSingle());
@@ -181,7 +181,7 @@ namespace UnityEngine.Tests
             var snapshot = new AudioMixerSnapshot { m_Mixer = mixer };
             snapshot.m_Values["volume"] = -6;
             mixer.m_StartSnapshot = snapshot;
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var root = payload.RootElement;
             Assert.True(root.GetProperty("bypass").GetBoolean());
             Assert.Equal("Attenuation", root.GetProperty("effects")[0].GetProperty("kind").GetString());
@@ -202,7 +202,7 @@ namespace UnityEngine.Tests
             foreach (bool trailing in new[] { false, true })
             {
                 if (trailing) { group.m_Effects.Remove(attenuation); group.m_Effects.Add(attenuation); }
-                using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                 var dsp = payload.RootElement.GetProperty("effects")[trailing ? 1 : 0];
                 Assert.Equal(trailing, dsp.GetProperty("gainImmediate").GetBoolean());
                 Assert.Equal(!trailing, dsp.GetProperty("gainRampMeasured").GetBoolean());
@@ -341,13 +341,13 @@ namespace UnityEngine.Tests
                 Assert.True(mixer.GetFloat(names[i], out value));
                 Assert.Equal(updates[i], value);
             }
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var dsp = payload.RootElement.GetProperty("effects")[0];
             string[] fields = { "delay", "decay", "maxChannels", "dryMix", "wetMix" };
             Assert.Equal("Echo", dsp.GetProperty("kind").GetString());
             for (int i = 0; i < fields.Length; i++) Assert.Equal(updates[i], dsp.GetProperty(fields[i]).GetSingle());
             effect.m_EnableWetMix = true;
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
 
         [Fact]
@@ -361,7 +361,7 @@ namespace UnityEngine.Tests
             Assert.True(mixer.GetFloat("Room", out float room));
             Assert.Equal(-10000f, room);
             Assert.True(mixer.SetFloat("Room", -600f));
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(group.DspConfigurationJson()))
             {
                 var dsp = payload.RootElement.GetProperty("effects")[0];
                 Assert.Equal("SFX Reverb", dsp.GetProperty("kind").GetString());
@@ -375,26 +375,26 @@ namespace UnityEngine.Tests
             effect.m_EnableWetMix = true; effect.m_MixLevelGuid = "wet";
             mixer.m_Exposed["Wet"] = "wet";
             Assert.True(mixer.SetFloat("Wet", -6f));
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(group.DspConfigurationJson()))
             {
                 var dsp = payload.RootElement.GetProperty("effects")[0];
                 Assert.Equal(AudioMixer.DspGain(-6f), dsp.GetProperty("mixLevel").GetSingle());
                 Assert.True(dsp.GetProperty("mixAudible").GetBoolean());
             }
             Assert.True(mixer.SetFloat("Wet", -70f));
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(group.DspConfigurationJson()))
                 Assert.False(payload.RootElement.GetProperty("effects")[0].GetProperty("mixAudible").GetBoolean());
             foreach (float db in new[] { 3f, 6f, 30f })
             {
                 Assert.True(mixer.SetFloat("Wet", db));
-                using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                 Assert.Equal(AudioMixer.DspGain(db, 30f), payload.RootElement.GetProperty("effects")[0].GetProperty("mixLevel").GetSingle());
             }
             Assert.True(mixer.SetFloat("Wet", 31f));
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             Assert.True(mixer.SetFloat("Wet", 3f));
             ProjectInfo.UnityVersion = "6000.1.0f1";
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
 
         [Fact]
@@ -427,11 +427,11 @@ namespace UnityEngine.Tests
             var (receiver, _, target) = Fixture();
             send.m_EffectName = "Send"; send.m_SendTarget = target;
             receiver.outputAudioMixerGroup = group;
-            foreach (Action submit in new Action[] { () => group.DspConfiguration(), () => AudioBackend.Current.UpdateGroup(group) })
+            foreach (Action submit in new Action[] { () => group.DspConfigurationJson(), () => AudioBackend.Current.UpdateGroup(group) })
                 Assert.Contains("outside their mixer", Assert.Throws<NotSupportedException>(submit).Message);
             Assert.Same(target, send.m_SendTarget);
             send.m_SendTarget = null;
-            group.DspConfiguration(); AudioBackend.Current.UpdateGroup(group);
+            group.DspConfigurationJson(); AudioBackend.Current.UpdateGroup(group);
         }
 
         [Theory]
@@ -441,7 +441,7 @@ namespace UnityEngine.Tests
         public void SidechainAcceptanceIsSharedAndReleaseSpecific(string kind)
         {
             var (_, group, effect) = Fixture(); effect.m_EffectName = kind;
-            foreach (Action submit in new Action[] { () => group.DspConfiguration(), () => AudioBackend.Current.UpdateGroup(group) })
+            foreach (Action submit in new Action[] { () => group.DspConfigurationJson(), () => AudioBackend.Current.UpdateGroup(group) })
             {
                 ProjectInfo.UnityVersion = "6000.3.0f1";
                 Assert.Contains("6000.0.71f1", Assert.Throws<NotSupportedException>(submit).Message);
@@ -583,7 +583,7 @@ namespace UnityEngine.Tests
                 Assert.True(mixer.ClearFloat("Change"));
                 mixer.Tick(0f, 100f);
                 Assert.Equal(expected, mixer.Value(parameter));
-                Assert.NotNull(group.DspConfiguration());
+                Assert.NotNull(group.DspConfigurationJson());
                 // No scaled time means no progress, including BrickwallStart at t == 0.
                 mixer.ClearFloat("Change"); start.TransitionTo(0f); mixer.Tick(0f, 0f);
                 target.TransitionTo(2f); mixer.Tick(0f, 100f);
@@ -639,7 +639,7 @@ namespace UnityEngine.Tests
             for (int i = 0; i < 4; i++)
             {
                 mixer.Tick(0.25f, 0.25f);
-                Assert.NotNull(group.DspConfiguration());
+                Assert.NotNull(group.DspConfigurationJson());
             }
             Assert.InRange(mixer.Value(parameter), to - 1e-6f, to + 1e-6f);
             if (parameter == "Ratio" && from == 10f)
@@ -648,16 +648,16 @@ namespace UnityEngine.Tests
             {
                 // Explicit values stay strict, including a clear not yet submitted to audio.
                 Assert.True(mixer.SetFloat(parameter, mixer.Value(parameter)));
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
                 Assert.True(mixer.ClearFloat(parameter));
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
                 mixer.Tick(0f, 0f);
-                Assert.NotNull(group.DspConfiguration());
+                Assert.NotNull(group.DspConfigurationJson());
                 target = new AudioMixerSnapshot { m_Mixer = mixer };
                 target.m_Values[parameter] = 0.1999f;
                 target.TransitionTo(0f);
                 mixer.Tick(0f, 0f);
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             }
         }
 
@@ -696,7 +696,7 @@ namespace UnityEngine.Tests
             Assert.Equal(0.3f, release);
             Assert.True(mixer.GetFloat("Send", out float level));
             Assert.Equal(-80f, level);
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(voice.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(voice.DspConfigurationJson()))
             {
                 var dsp = payload.RootElement.GetProperty("effects")[0];
                 Assert.Equal("duck", dsp.GetProperty("sendTarget").GetString());
@@ -705,10 +705,10 @@ namespace UnityEngine.Tests
             Assert.NotEqual(0UL, master.m_Handle); // the target's group is registered
             Assert.True(mixer.SetFloat("Send", -6f));
             send.m_Bypass = true; voice.m_BypassEffects = true;
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(voice.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(voice.DspConfigurationJson()))
                 Assert.Equal(AudioMixer.DspGain(-6f), payload.RootElement.GetProperty("effects")[0].GetProperty("sendLevel").GetSingle());
             duck.m_Bypass = true;
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(master.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(master.DspConfigurationJson()))
             {
                 var config = payload.RootElement.GetProperty("effects")[0].GetProperty("duck");
                 Assert.Equal(-10f, config.GetProperty("threshold").GetSingle());
@@ -717,12 +717,12 @@ namespace UnityEngine.Tests
             }
             mixer.m_Exposed["Mix"] = "Sidechain Mix";
             Assert.True(mixer.SetFloat("Mix", 1.5f));
-            Assert.Throws<NotSupportedException>(() => master.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => master.DspConfigurationJson());
             Assert.True(mixer.SetFloat("Mix", 0.5f));
             Assert.True(mixer.SetFloat("Send", 3f));
-            Assert.Throws<NotSupportedException>(() => voice.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => voice.DspConfigurationJson());
             duck.m_EnableWetMix = true;
-            Assert.Throws<NotSupportedException>(() => master.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => master.DspConfigurationJson());
         }
 
         [Theory]
@@ -736,14 +736,14 @@ namespace UnityEngine.Tests
             UseEffect(mixer, effect, "Compressor", AudioMixerEffectController.CompressorParameters);
             Assert.True(mixer.SetFloat("Attack", attack));
             Assert.True(mixer.SetFloat("Release", release));
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var config = payload.RootElement.GetProperty("effects")[0].GetProperty("compressor");
             Assert.Equal(expectedAttack, config.GetProperty("attack").GetSingle());
             Assert.True(mixer.GetFloat("Attack", out var rawAttack)); Assert.Equal(attack, rawAttack);
             Assert.Equal(expectedRelease, config.GetProperty("release").GetSingle());
             Assert.True(mixer.GetFloat("Release", out var rawRelease)); Assert.Equal(release, rawRelease);
             ProjectInfo.UnityVersion = "6000.3.0f1";
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
 
         [Theory]
@@ -754,7 +754,7 @@ namespace UnityEngine.Tests
             var (mixer, group, effect) = Fixture();
             UseEffect(mixer, effect, "Compressor", AudioMixerEffectController.CompressorParameters);
             Assert.True(mixer.SetFloat("Attack", value));
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
 
         [Fact]
@@ -777,7 +777,7 @@ namespace UnityEngine.Tests
             Assert.True(mixer.GetFloat("HighCut", out float highCut));
             Assert.Equal(1000f, highCut);
             Assert.True(mixer.SetFloat("Threshold", -20f));
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(group.DspConfigurationJson()))
             {
                 var effects = payload.RootElement.GetProperty("effects");
                 var config = effects[0].GetProperty("compressor");
@@ -794,18 +794,18 @@ namespace UnityEngine.Tests
             }
             // The Compressor clamps its DSP value; the exposed script value stays raw.
             Assert.True(mixer.SetFloat("Threshold", -70f));
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(group.DspConfigurationJson()))
                 Assert.Equal(-60f, payload.RootElement.GetProperty("effects")[0].GetProperty("compressor").GetProperty("threshold").GetSingle());
             compressor.m_Bypass = true;
-            using (var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration())))
+            using (var payload = JsonDocument.Parse(group.DspConfigurationJson()))
                 Assert.Equal(JsonValueKind.Null, payload.RootElement.GetProperty("effects")[0].GetProperty("compressor").ValueKind);
             Assert.True(mixer.SetFloat("HighCut", 23000f));
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             high.m_Bypass = true;
-            group.DspConfiguration();
+            group.DspConfigurationJson();
             compressor.m_EnableWetMix = true; compressor.m_Bypass = false;
             Assert.True(mixer.SetFloat("Threshold", -10f));
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
 
         [Fact]
@@ -819,15 +819,15 @@ namespace UnityEngine.Tests
             {
                 Assert.True(mixer.SetFloat("Level", value));
                 Assert.True(mixer.GetFloat("Level", out float raw)); Assert.Equal(value, raw);
-                using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                 Assert.Equal(Mathf.Clamp01(value), payload.RootElement.GetProperty("effects")[0].GetProperty("distortion").GetSingle());
             }
             effect.m_EnableWetMix = true;
-            group.DspConfiguration();
-            effect.m_Bypass = true; group.DspConfiguration();
+            group.DspConfigurationJson();
+            effect.m_Bypass = true; group.DspConfigurationJson();
             effect.m_EnableWetMix = false; effect.m_Bypass = false;
             mixer.SetFloat("Level", float.NaN);
-            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfiguration()).Message);
+            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson()).Message);
         }
 
         [Fact]
@@ -844,7 +844,7 @@ namespace UnityEngine.Tests
             Assert.True(mixer.SetFloat("Delay", -1f)); Assert.True(mixer.SetFloat("Rate", 200f));
             Assert.True(mixer.SetFloat("Wet mix tap 3", 200f));
             Assert.True(mixer.GetFloat("Delay", out float delay)); Assert.Equal(-1f, delay);
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var chorus = payload.RootElement.GetProperty("effects")[0].GetProperty("chorus");
             Assert.Equal(0f, chorus.GetProperty("delay").GetSingle());
             Assert.Equal(20f, chorus.GetProperty("rate").GetSingle());
@@ -852,11 +852,11 @@ namespace UnityEngine.Tests
             Assert.True(mixer.GetFloat("Wet mix tap 3", out float tap3)); Assert.Equal(200f, tap3);
             Assert.Equal(1f, chorus.GetProperty("wet3").GetSingle());
             effect.m_EnableWetMix = true;
-            group.DspConfiguration();
-            effect.m_Bypass = true; group.DspConfiguration();
+            group.DspConfigurationJson();
+            effect.m_Bypass = true; group.DspConfigurationJson();
             effect.m_Bypass = false; effect.m_EnableWetMix = false;
             mixer.SetFloat("Depth", float.NaN);
-            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfiguration()).Message);
+            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson()).Message);
         }
 
         [Fact]
@@ -876,19 +876,19 @@ namespace UnityEngine.Tests
             Assert.True(mixer.SetFloat("Depth", -1f)); Assert.True(mixer.SetFloat("Rate", 40f));
             Assert.True(mixer.SetFloat("Drymix", 2f)); Assert.True(mixer.SetFloat("Wetmix", -1f));
             Assert.True(mixer.GetFloat("Depth", out float raw)); Assert.Equal(-1f, raw);
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var flange = payload.RootElement.GetProperty("effects")[0].GetProperty("flange");
             Assert.Equal(0.01f, flange.GetProperty("depth").GetSingle());
             Assert.Equal(20f, flange.GetProperty("rate").GetSingle());
             Assert.Equal(1f, flange.GetProperty("dry").GetSingle());
             Assert.Equal(0f, flange.GetProperty("wet").GetSingle());
             effect.m_EnableWetMix = true;
-            group.DspConfiguration();
-            effect.m_Bypass = true; group.DspConfiguration();
+            group.DspConfigurationJson();
+            effect.m_Bypass = true; group.DspConfigurationJson();
             effect.m_Bypass = false; effect.m_EnableWetMix = false;
             mixer.SetFloat("Depth", float.NaN);
-            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfiguration()).Message);
-            group.m_BypassEffects = true; group.DspConfiguration();
+            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson()).Message);
+            group.m_BypassEffects = true; group.DspConfigurationJson();
         }
 
         [Fact]
@@ -907,18 +907,18 @@ namespace UnityEngine.Tests
             Assert.False(mixer.SetFloat("Missing", 1f));
             mixer.SetFloat("Fade in time", -1f); mixer.SetFloat("Lowest volume", 2f); mixer.SetFloat("Maximum amp", 200000f);
             Assert.True(mixer.GetFloat("Maximum amp", out float raw)); Assert.Equal(200000f, raw);
-            using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+            using var payload = JsonDocument.Parse(group.DspConfigurationJson());
             var normalize = payload.RootElement.GetProperty("effects")[0].GetProperty("normalize");
             Assert.Equal(0f, normalize.GetProperty("fade").GetSingle());
             Assert.Equal(1f, normalize.GetProperty("lowest").GetSingle());
             Assert.Equal(100000f, normalize.GetProperty("maximum").GetSingle());
             effect.m_EnableWetMix = true;
-            group.DspConfiguration();
-            effect.m_Bypass = true; group.DspConfiguration();
+            group.DspConfigurationJson();
+            effect.m_Bypass = true; group.DspConfigurationJson();
             effect.m_Bypass = false; effect.m_EnableWetMix = false;
             mixer.SetFloat("Fade in time", float.NaN);
-            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfiguration()).Message);
-            group.m_BypassEffects = true; group.DspConfiguration();
+            Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson()).Message);
+            group.m_BypassEffects = true; group.DspConfigurationJson();
         }
 
         [Fact]
@@ -940,14 +940,14 @@ namespace UnityEngine.Tests
                 {
                     Assert.True(mixer.SetFloat("Pitch", raw));
                     Assert.True(mixer.GetFloat("Pitch", out float value)); Assert.Equal(raw, value);
-                    using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                    using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                     Assert.Equal(Mathf.Clamp(raw, 0.5f, 2f), payload.RootElement.GetProperty("effects")[0].GetProperty("pitchShifter").GetProperty("pitch").GetSingle());
                 }
                 foreach (var pair in new[] { (255f, 256), (256.5f, 512), (512.5f, 1024), (1024.5f, 2048), (2048.5f, 4096), (4097f, 4096) })
                 {
                     mixer.SetFloat("FFT size", pair.Item1);
                     mixer.SetFloat("Overlap", 3.5f);
-                    using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                    using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                     Assert.Equal(pair.Item2, payload.RootElement.GetProperty("effects")[0].GetProperty("pitchShifter").GetProperty("fft_size").GetInt32());
                     Assert.True(mixer.GetFloat("FFT size", out float raw)); Assert.Equal(pair.Item1, raw);
                 }
@@ -956,17 +956,17 @@ namespace UnityEngine.Tests
                 {
                     mixer.SetFloat("Max channels", pair.Item1);
                     Assert.True(mixer.GetFloat("Max channels", out float raw)); Assert.Equal(pair.Item1, raw);
-                    using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                    using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                     Assert.Equal(pair.Item2, payload.RootElement.GetProperty("effects")[0].GetProperty("pitchShifter").GetProperty("max_channels").GetInt32());
                 }
                 mixer.SetFloat("Pitch", float.NaN);
-                Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfiguration()).Message);
+                Assert.Contains("finite", Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson()).Message);
                 mixer.SetFloat("Pitch", 1f); effect.m_EnableWetMix = true;
-                group.DspConfiguration();
+                group.DspConfigurationJson();
                 effect.m_EnableWetMix = false;
                 ProjectInfo.UnityVersion = "6000.3.0f1";
-                Assert.Contains("6000.0.71f1", Assert.Throws<NotSupportedException>(() => group.DspConfiguration()).Message);
-                effect.m_Bypass = true; group.DspConfiguration();
+                Assert.Contains("6000.0.71f1", Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson()).Message);
+                effect.m_Bypass = true; group.DspConfigurationJson();
             }
             finally { ProjectInfo.UnityVersion = release; }
         }
@@ -986,12 +986,12 @@ namespace UnityEngine.Tests
                 : name == "Pitch Shifter" ? AudioMixerEffectController.PitchShifterParameters
                 : new[] { "Level" };
             UseEffect(mixer, effect, name, parameters);
-            group.DspConfiguration();
+            group.DspConfigurationJson();
             ProjectInfo.UnityVersion = "6000.3.0f1";
-            var error = Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            var error = Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             Assert.Contains("AudioMixer " + name + " is measured only for " + Compat.MeasuredFamilies, error.Message);
-            effect.m_Bypass = true; group.DspConfiguration();
-            effect.m_Bypass = false; group.m_BypassEffects = true; group.DspConfiguration();
+            effect.m_Bypass = true; group.DspConfigurationJson();
+            effect.m_Bypass = false; group.m_BypassEffects = true; group.DspConfigurationJson();
         }
 
         [Theory]
@@ -1003,7 +1003,7 @@ namespace UnityEngine.Tests
             UseEffect(mixer, effect, name, name == "Normalize" ? AudioMixerEffectController.NormalizeParameters : AudioMixerEffectController.PitchShifterParameters);
             var measured = AudioSettings.GetConfiguration();
             Assert.Equal(AudioSpeakerMode.Stereo, measured.speakerMode);
-            group.DspConfiguration();
+            group.DspConfigurationJson();
             bool pitch = name == "Pitch Shifter";
             var mono = measured; mono.speakerMode = AudioSpeakerMode.Mono; mono.dspBufferSize = 512;
             var quad = measured; quad.speakerMode = AudioSpeakerMode.Quad;
@@ -1013,32 +1013,32 @@ namespace UnityEngine.Tests
             foreach (var config in pitch ? new[] { prologic, rate, buffer } : new[] { mono, prologic, rate, buffer })
             {
                 Assert.True(AudioSettings.Reset(config));
-                var error = Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                var error = Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
                 Assert.Contains(pitch ? "measured only at 48000/44100 Hz with 256/512/1024/2048-frame mono, stereo, quad, 5.0, 5.1 or 7.1 output" : "measured only at 48000/44100 Hz with 1024-frame stereo output", error.Message);
-                effect.m_Bypass = true; group.DspConfiguration(); effect.m_Bypass = false;
+                effect.m_Bypass = true; group.DspConfigurationJson(); effect.m_Bypass = false;
             }
             if (pitch)
                 foreach (var mode in new[] { AudioSpeakerMode.Mono, AudioSpeakerMode.Quad, AudioSpeakerMode.Surround, AudioSpeakerMode.Mode5point1, AudioSpeakerMode.Mode7point1 })
                 {
                     var layout = measured; layout.speakerMode = mode; layout.dspBufferSize = 512;
                     Assert.True(AudioSettings.Reset(layout));
-                    group.DspConfiguration();
+                    group.DspConfigurationJson();
                 }
             foreach (int frames in name == "Pitch Shifter" ? new[] { 256, 512, 1024, 2048 } : new[] { 1024 })
             {
                 var supported = measured; supported.dspBufferSize = frames;
                 Assert.True(AudioSettings.Reset(supported));
-                group.DspConfiguration();
+                group.DspConfigurationJson();
             }
             var other = measured; other.sampleRate = 44100;
             Assert.True(AudioSettings.Reset(other));
-            group.DspConfiguration();
+            group.DspConfigurationJson();
             // A stereo device runs a quad request in stereo, the measured layout; the
             // configuration keeps the request.
             Assert.True(AudioSettings.Reset(quad));
             Assert.Equal(AudioSpeakerMode.Quad, AudioSettings.GetConfiguration().speakerMode);
             Assert.Equal(AudioSpeakerMode.Stereo, AudioBackend.Current.ActiveSpeakerMode);
-            group.DspConfiguration();
+            group.DspConfigurationJson();
         }
 
         [Fact]
@@ -1106,13 +1106,13 @@ namespace UnityEngine.Tests
                 var config = original; config.speakerMode = AudioSpeakerMode.Mono; config.sampleRate = rate;
                 Assert.True(AudioSettings.Reset(config));
                 Assert.Equal(AudioSpeakerMode.Mono, AudioSettings.GetConfiguration().speakerMode);
-                group.DspConfiguration();
+                group.DspConfigurationJson();
                 ProjectInfo.UnityVersion = "6000.3.0f1";
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
                 ProjectInfo.UnityVersion = "6000.0.71f1";
                 config.dspBufferSize = 512;
                 Assert.True(AudioSettings.Reset(config));
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             }
             Assert.True(AudioSettings.Reset(original));
         }
@@ -1141,13 +1141,13 @@ namespace UnityEngine.Tests
                 var config = original; config.speakerMode = AudioSpeakerMode.Prologic; config.sampleRate = rate;
                 Assert.True(AudioSettings.Reset(config));
                 Assert.Equal(AudioSpeakerMode.Prologic, AudioSettings.GetConfiguration().speakerMode);
-                group.DspConfiguration();
+                group.DspConfigurationJson();
                 ProjectInfo.UnityVersion = "6000.3.0f1";
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
                 ProjectInfo.UnityVersion = "6000.0.71f1";
                 config.dspBufferSize = 512;
                 Assert.True(AudioSettings.Reset(config));
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             }
             Assert.True(AudioSettings.Reset(original));
         }
@@ -1177,20 +1177,20 @@ namespace UnityEngine.Tests
             {
                 var config = original; config.sampleRate = rate; config.dspBufferSize = buffer; config.speakerMode = mode;
                 Assert.True(AudioSettings.Reset(config));
-                if ((rate == 32000 && buffer == 340) || (rate == 48000 && buffer == 256)) Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
-                else { group.DspConfiguration(); AudioBackend.Current.UpdateGroup(group); }
+                if ((rate == 32000 && buffer == 340) || (rate == 48000 && buffer == 256)) Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
+                else { group.DspConfigurationJson(); AudioBackend.Current.UpdateGroup(group); }
             }
             foreach (var setting in new[] { (22050, 512), (88200, 256), (48000, 384) })
             {
                 var config = original; config.sampleRate = setting.Item1; config.dspBufferSize = setting.Item2;
                 Assert.True(AudioSettings.Reset(config));
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             }
             foreach (var mode in new[] { AudioSpeakerMode.Mono, AudioSpeakerMode.Prologic })
             {
                 var config = original; config.sampleRate = 96000; config.dspBufferSize = 2048; config.speakerMode = mode;
                 Assert.True(AudioSettings.Reset(config));
-                Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             }
             Assert.True(AudioSettings.Reset(original));
         }
@@ -1236,12 +1236,12 @@ namespace UnityEngine.Tests
             effect.m_EffectName = kind;
             effect.m_EnableWetMix = true; effect.m_MixLevelGuid = "slotwet";
             mixer.m_Exposed["Wet"] = "slotwet";
-            foreach (Action submit in new Action[] { () => group.DspConfiguration(), () => AudioBackend.Current.UpdateGroup(group) })
+            foreach (Action submit in new Action[] { () => group.DspConfigurationJson(), () => AudioBackend.Current.UpdateGroup(group) })
             {
                 foreach (float db in new[] { -80f, -69.9f, -6f, 0f, 6f, 20f, 30f })
                 {
                     Assert.True(mixer.SetFloat("Wet", db)); submit();
-                    using var payload = JsonDocument.Parse(JsonSerializer.Serialize(group.DspConfiguration()));
+                    using var payload = JsonDocument.Parse(group.DspConfigurationJson());
                     var slot = payload.RootElement.GetProperty("effects")[0];
                     Assert.Equal(AudioMixer.DspGain(db, 30f), slot.GetProperty("mixLevel").GetSingle());
                     Assert.Equal(db > -70f, slot.GetProperty("mixAudible").GetBoolean());
@@ -1266,11 +1266,11 @@ namespace UnityEngine.Tests
         {
             var (_, group, effect) = Fixture();
             effect.m_EffectName = "Unmeasured Effect";
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
             effect.m_Bypass = true;
-            group.DspConfiguration();
+            group.DspConfigurationJson();
             effect.m_Bypass = false; effect.m_EffectName = "Lowpass"; effect.m_EnableWetMix = true;
-            Assert.Throws<NotSupportedException>(() => group.DspConfiguration());
+            Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
     }
 }

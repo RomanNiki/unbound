@@ -3,7 +3,7 @@
 //! `shader-find`, `builtin-resources`) and `NativeApi.LoadDocuments`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
 struct PackedResource {
-    resource_path: String,
+    resource_path_lower: String,
     guid: String,
     asset_path: String,
 }
@@ -46,13 +46,29 @@ struct ResourceIndex {
 }
 
 impl ResourceIndex {
-    fn resolve_unbound_file(&self, rel: &str) -> PathBuf {
-        let clean = rel.trim_start_matches('/');
-        let under_unbound = self.data_dir.join("unbound").join(clean);
-        if under_unbound.is_file() {
-            return under_unbound;
+    fn resolve_unbound_file(&self, rel: &str) -> Result<PathBuf> {
+        let normalized = rel.replace('\\', "/");
+        if normalized.is_empty() {
+            bail!("empty packed relative path");
         }
-        self.data_dir.join(clean)
+        let mut sanitized = PathBuf::new();
+        for comp in Path::new(&normalized).components() {
+            match comp {
+                Component::Normal(part) => sanitized.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    bail!("invalid packed relative path '{rel}'");
+                }
+            }
+        }
+        if sanitized.as_os_str().is_empty() {
+            bail!("empty packed relative path '{rel}'");
+        }
+        let under_unbound = self.data_dir.join("unbound").join(&sanitized);
+        if under_unbound.is_file() {
+            return Ok(under_unbound);
+        }
+        Ok(self.data_dir.join(&sanitized))
     }
 }
 
@@ -95,7 +111,7 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                     .to_string();
                 if !resource_path.is_empty() && !guid.is_empty() {
                     next.resources.push(PackedResource {
-                        resource_path,
+                        resource_path_lower: resource_path.to_ascii_lowercase(),
                         guid,
                         asset_path,
                     });
@@ -253,12 +269,12 @@ fn handle_asset_info(request: &str) -> Result<String> {
         if let Some(entry) = idx.assets_by_guid.get(&g_lower) {
             let file_on_disk = if !entry.raw_path.is_empty() {
                 idx.resolve_unbound_file(&entry.raw_path)
-                    .to_string_lossy()
-                    .into_owned()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             } else if !entry.doc_path.is_empty() {
                 idx.resolve_unbound_file(&entry.doc_path)
-                    .to_string_lossy()
-                    .into_owned()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             } else {
                 String::new()
             };
@@ -314,12 +330,12 @@ fn handle_asset_info(request: &str) -> Result<String> {
         if let Some(entry) = idx.assets_by_path.get(&p_lower) {
             let file_on_disk = if !entry.raw_path.is_empty() {
                 idx.resolve_unbound_file(&entry.raw_path)
-                    .to_string_lossy()
-                    .into_owned()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             } else if !entry.doc_path.is_empty() {
                 idx.resolve_unbound_file(&entry.doc_path)
-                    .to_string_lossy()
-                    .into_owned()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             } else {
                 String::new()
             };
@@ -364,7 +380,7 @@ fn handle_resources_find(request: &str) -> Result<String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut out = Vec::new();
     for r in &idx.resources {
-        let r_lower = r.resource_path.to_ascii_lowercase();
+        let r_lower = r.resource_path_lower.as_str();
         let matched = if !folder {
             r_lower == query
         } else {
@@ -453,7 +469,7 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
         let Some(rel) = rel else {
             bail!("packed document '{path_or_guid}' not found");
         };
-        let full = idx.resolve_unbound_file(&rel);
+        let full = idx.resolve_unbound_file(&rel)?;
         (rel, full)
     };
 

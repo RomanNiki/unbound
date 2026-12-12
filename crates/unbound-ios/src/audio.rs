@@ -178,10 +178,10 @@ mod audio_queue {
 
         fn pause(&mut self) {
             if !self.queue.is_null() && !self.paused {
-                unsafe {
-                    let _ = AudioQueuePause(self.queue);
+                let rc = unsafe { AudioQueuePause(self.queue) };
+                if rc == 0 {
+                    self.paused = true;
                 }
-                self.paused = true;
             }
         }
 

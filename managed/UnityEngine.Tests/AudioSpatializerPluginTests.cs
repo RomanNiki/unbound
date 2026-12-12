@@ -345,7 +345,7 @@ AudioClip:
 
             // DspConfiguration succeeds with native plugin, wet mix, and Send -> IS_SIDECHAIN_TARGET.
             _ = master.Handle;
-            Assert.NotNull(master.DspConfiguration());
+            Assert.NotNull(master.DspConfigurationJson());
 
             // AudioMixerEffectController.GetFloatBuffer mirrors Unity 6000.0.71f1 return semantics.
             Assert.False(gainFx.GetFloatBuffer(mixer, "Peak", out float[] peak, 2));
@@ -393,7 +393,7 @@ AudioClip:
                 mixer.m_MasterGroup = master;
                 mixer.Build();
 
-                Assert.Throws<NotSupportedException>(() => master.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => master.DspConfigurationJson());
                 Assert.Empty(MixerEffectDefinitions.GetAudioEffectNames());
                 Assert.Null(MixerEffectDefinitions.GetAudioEffectParameterDesc("ProbeGainUnmeasured"));
                 Assert.False(MixerEffectDefinitions.EffectCanBeSidechainTarget(fx));
@@ -423,7 +423,7 @@ AudioClip:
                 master.m_Children.Add(scGroup);
                 master.m_Children.Add(sendGroup);
                 mixer.Build();
-                Assert.Throws<NotSupportedException>(() => sendGroup.DspConfiguration());
+                Assert.Throws<NotSupportedException>(() => sendGroup.DspConfigurationJson());
             }
             finally
             {

@@ -996,9 +996,14 @@ namespace UnityEngine
             missing = false;
             try
             {
+                string lightingReq = reference.Guid != null
+                    ? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"{{\"guid\":\"{System.Text.Json.JsonEncodedText.Encode(reference.Guid)}\",\"fileId\":{reference.FileId}}}")
+                    : string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"{{\"guid\":null,\"fileId\":{reference.FileId}}}");
                 var json = s_ReadLightingDataForTests != null
                     ? s_ReadLightingDataForTests(reference)
-                    : Native.Call("lighting-data", System.Text.Json.JsonSerializer.Serialize(new { guid = reference.Guid, fileId = reference.FileId }));
+                    : Native.Call("lighting-data", lightingReq);
                 using var document = System.Text.Json.JsonDocument.Parse(json);
                 var root = document.RootElement;
                 if (root.ValueKind == System.Text.Json.JsonValueKind.Null)

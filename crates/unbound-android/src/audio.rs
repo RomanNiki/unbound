@@ -272,10 +272,10 @@ mod aaudio {
 
         fn pause(&mut self) {
             if !self.stream.is_null() && !self.paused {
-                unsafe {
-                    (self.fns.request_pause)(self.stream);
+                let rc = unsafe { (self.fns.request_pause)(self.stream) };
+                if rc == AAUDIO_OK {
+                    self.paused = true;
                 }
-                self.paused = true;
             }
         }
 

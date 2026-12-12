@@ -1161,6 +1161,12 @@ mod tests {
         assert_eq!(loaded, doc_bytes);
         unsafe { unbound_ios_free_buffer(doc_buf) };
 
+        // Reject path traversal and absolute paths on direct and raw: document keys.
+        assert!(resources::load_documents("../escape.udoc").is_err());
+        assert!(resources::load_documents("raw:../../escape.udoc").is_err());
+        assert!(resources::load_documents("/etc/passwd.udoc").is_err());
+        assert!(resources::load_documents("raw:a\\..\\..\\escape.udoc").is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

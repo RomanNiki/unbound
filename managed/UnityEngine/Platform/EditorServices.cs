@@ -244,7 +244,7 @@ namespace UnityEngine.Identifiers
                 string saved = PlayerPrefs.GetString(PreferenceKey);
                 if (!string.IsNullOrEmpty(saved))
                     return s_Id = saved;
-                if (Compat.OfflineLegacyAnalyticsMeasured && !EditorSession.IsPlaying)
+                if (Compat.OfflineLegacyAnalyticsMeasured && !Application.IsPlayingRuntime)
                     return "";
                 s_Id = Guid.NewGuid().ToString("D");
                 PlayerPrefs.SetString(PreferenceKey, s_Id);

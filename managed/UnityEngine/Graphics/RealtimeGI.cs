@@ -177,11 +177,12 @@ namespace UnityEngine
                 if (settings != null && !settings.realtimeGI) return;
                 try
                 {
-                    var json = Native.Call("realtime-gi-load", JsonSerializer.Serialize(new
-                    {
-                        guid = lightingData.Guid,
-                        fileId = lightingData.FileId,
-                    }));
+                    string giReq = lightingData.Guid != null
+                        ? string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                            $"{{\"guid\":\"{JsonEncodedText.Encode(lightingData.Guid)}\",\"fileId\":{lightingData.FileId}}}")
+                        : string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                            $"{{\"guid\":null,\"fileId\":{lightingData.FileId}}}");
+                    var json = Native.Call("realtime-gi-load", giReq);
                     root = JsonDocument.Parse(json).RootElement;
                 }
                 catch (Exception e)
@@ -351,7 +352,8 @@ namespace UnityEngine
             foreach (var atlas in scene.Atlases) Object.DestroyImmediate(atlas);
             foreach (var directionality in scene.Directionality)
                 if (directionality != null) Object.DestroyImmediate(directionality);
-            if (Native.IsReady) Native.Call("realtime-gi-release", JsonSerializer.Serialize(new { handle = scene.Handle }));
+            if (Native.IsReady)
+                Native.Call("realtime-gi-release", string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{{\"handle\":{scene.Handle}}}"));
         }
 
         /// <summary>Renderer.UpdateGIMaterials: the renderer's system renders its materials again

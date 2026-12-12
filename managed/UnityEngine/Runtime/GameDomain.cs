@@ -929,6 +929,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(guid) || type == null) return;
             RegisterStandaloneAssembly(type.Assembly);
             s_ScriptsByGuid[guid] = type;
+            s_GuidByScript[type] = guid;
         }
 
         /// <summary>Indexes all MonoBehaviour/ScriptableObject types of a statically linked plugin

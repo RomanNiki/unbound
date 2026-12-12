@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Audio;
@@ -287,7 +288,7 @@ namespace UnityEditor.Audio
             }
             return v;
         }
-        internal object NativePluginConfiguration(AudioMixer mixer, NativeAudioParamDef[] defs)
+        internal void WriteNativePluginConfiguration(Utf8JsonWriter w, AudioMixer mixer, NativeAudioParamDef[] defs)
         {
             var values = new float[defs.Length];
             for (int i = 0; i < defs.Length; i++)
@@ -297,12 +298,23 @@ namespace UnityEditor.Audio
                     throw new NotSupportedException("AudioMixer " + m_EffectName + " " + defs[i].Name + " must be finite");
                 values[i] = v;
             }
-            return new { @params = values, measured = Compat.AudioSpatializerPluginsMeasured };
+            w.WriteStartObject();
+            w.WritePropertyName("params");
+            w.WriteStartArray();
+            for (int i = 0; i < values.Length; i++) w.WriteNumberValue(values[i]);
+            w.WriteEndArray();
+            w.WriteBoolean("measured", Compat.AudioSpatializerPluginsMeasured);
+            w.WriteEndObject();
         }
-        internal object CompressorConfiguration(AudioMixer mixer)
+        internal void WriteCompressorConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             var v = Values(mixer);
-            return new { threshold = v[0], attack = v[1], release = v[2], makeupGain = v[3] };
+            w.WriteStartObject();
+            w.WriteNumber("threshold", v[0]);
+            w.WriteNumber("attack", v[1]);
+            w.WriteNumber("release", v[2]);
+            w.WriteNumber("makeupGain", v[3]);
+            w.WriteEndObject();
         }
         /// <summary>Fails for a release whose DSP for this effect is not measured.</summary>
         void RequireMeasured(bool measured)
@@ -359,7 +371,7 @@ namespace UnityEditor.Audio
             return Mathf.Clamp01(value);
         }
         // Unity 6000.0.71f1 captures retain exposed values and clamp only the DSP inputs.
-        internal object PitchShifterConfiguration(AudioMixer mixer)
+        internal void WritePitchShifterConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             RequireMeasured(Compat.MixerPitchShifterMeasured);
             var v = new float[4];
@@ -379,9 +391,13 @@ namespace UnityEditor.Audio
                 && (config.dspBufferSize == 256 || config.dspBufferSize == 512 || config.dspBufferSize == 1024 || config.dspBufferSize == 2048);
             if (!(standard || AdditionalMeasuredOutput(config, mode)))
                 throw new NotSupportedException("AudioMixer Pitch Shifter is measured only at 48000/44100 Hz with 256/512/1024/2048-frame mono, stereo, quad, 5.0, 5.1 or 7.1 output, or the additional measured output settings");
-            return new { pitch = Mathf.Clamp(v[0], 0.5f, 2f), fft_size = fftSize, max_channels = maxChannels };
+            w.WriteStartObject();
+            w.WriteNumber("pitch", Mathf.Clamp(v[0], 0.5f, 2f));
+            w.WriteNumber("fft_size", fftSize);
+            w.WriteNumber("max_channels", maxChannels);
+            w.WriteEndObject();
         }
-        internal object NormalizeConfiguration(AudioMixer mixer)
+        internal void WriteNormalizeConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             RequireMeasured(Compat.MixerNormalizeMeasured);
             var v = new float[3];
@@ -392,9 +408,13 @@ namespace UnityEditor.Audio
                 v[i] = Mathf.Clamp(value, NormalizeMinimums[i], NormalizeMaximums[i]);
             }
             RequireMeasuredOutput();
-            return new { fade = v[0], lowest = v[1], maximum = v[2] };
+            w.WriteStartObject();
+            w.WriteNumber("fade", v[0]);
+            w.WriteNumber("lowest", v[1]);
+            w.WriteNumber("maximum", v[2]);
+            w.WriteEndObject();
         }
-        internal object FlangeConfiguration(AudioMixer mixer)
+        internal void WriteFlangeConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             RequireMeasured(Compat.ModulatedDelayMeasured);
             var v = new float[4];
@@ -404,9 +424,14 @@ namespace UnityEditor.Audio
                 if (!float.IsFinite(value)) throw new NotSupportedException("AudioMixer Flange " + FlangeParameters[i] + " must be finite");
                 v[i] = Mathf.Clamp(value, FlangeMinimums[i], FlangeMaximums[i]);
             }
-            return new { dry = v[0], wet = v[1], depth = v[2], rate = v[3] };
+            w.WriteStartObject();
+            w.WriteNumber("dry", v[0]);
+            w.WriteNumber("wet", v[1]);
+            w.WriteNumber("depth", v[2]);
+            w.WriteNumber("rate", v[3]);
+            w.WriteEndObject();
         }
-        internal object ChorusConfiguration(AudioMixer mixer)
+        internal void WriteChorusConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             RequireMeasured(Compat.ModulatedDelayMeasured);
             var v = new float[7];
@@ -419,12 +444,25 @@ namespace UnityEditor.Audio
             // Feedback is obsolete and has no measured effect, including the mixer's signed range.
             float rawDelay = Parameter("Delay") is string delayGuid ? mixer.Value(delayGuid) : ChorusDefaults[4];
             float? delay = rawDelay <= 100f ? Mathf.Max(0f, rawDelay) : null;
-            return new { dry = v[0], wet1 = v[1], wet2 = v[2], wet3 = v[3], delay, rate = v[5], depth = v[6] };
+            w.WriteStartObject();
+            w.WriteNumber("dry", v[0]);
+            w.WriteNumber("wet1", v[1]);
+            w.WriteNumber("wet2", v[2]);
+            w.WriteNumber("wet3", v[3]);
+            if (delay.HasValue) w.WriteNumber("delay", delay.Value);
+            else w.WriteNull("delay");
+            w.WriteNumber("rate", v[5]);
+            w.WriteNumber("depth", v[6]);
+            w.WriteEndObject();
         }
-        internal object ParamEqConfiguration(AudioMixer mixer)
+        internal void WriteParamEqConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             var v = Values(mixer);
-            return new { center = v[0], octaves = v[1], gain = v[2] };
+            w.WriteStartObject();
+            w.WriteNumber("center", v[0]);
+            w.WriteNumber("octaves", v[1]);
+            w.WriteNumber("gain", v[2]);
+            w.WriteEndObject();
         }
         internal bool IsSidechain => m_EffectName == "Send" || m_EffectName == "Receive" || m_EffectName == DuckVolume;
 
@@ -438,7 +476,7 @@ namespace UnityEditor.Audio
         }
 
         internal AudioMixerEffectController m_SendTarget;
-        internal object DuckConfiguration(AudioMixer mixer)
+        internal void WriteDuckConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             var v = new float[DuckParameters.Length];
             for (int i = 0; i < v.Length; i++)
@@ -457,19 +495,37 @@ namespace UnityEditor.Audio
                 if (!(v[i] >= minimum - rounding && v[i] <= maximum + rounding))
                     throw new NotSupportedException("AudioMixer Duck Volume " + DuckParameters[i] + " " + v[i] + " is outside the Editor's range " + DuckMinimums[i] + " to " + DuckMaximums[i]);
             }
-            return new {
-                threshold = v[0], ratio = v[1], attackTime = v[2], releaseTime = v[3],
-                makeupGain = v[4], knee = v[5], sidechainMix = v[6] };
+            w.WriteStartObject();
+            w.WriteNumber("threshold", v[0]);
+            w.WriteNumber("ratio", v[1]);
+            w.WriteNumber("attackTime", v[2]);
+            w.WriteNumber("releaseTime", v[3]);
+            w.WriteNumber("makeupGain", v[4]);
+            w.WriteNumber("knee", v[5]);
+            w.WriteNumber("sidechainMix", v[6]);
+            w.WriteEndObject();
         }
-        internal object SfxReverbConfiguration(AudioMixer mixer)
+        internal void WriteSfxReverbConfiguration(Utf8JsonWriter w, AudioMixer mixer)
         {
             var v = new float[SfxReverbParameters.Length];
             for (int i = 0; i < v.Length; i++)
                 v[i] = Parameter(SfxReverbParameters[i]) is string guid ? mixer.Value(guid) : SfxReverbDefaults[i];
-            return new {
-                dryLevel = v[0], room = v[1], roomHf = v[2], decayTime = v[3], decayHfRatio = v[4],
-                reflections = v[5], reflectDelay = v[6], reverb = v[7], reverbDelay = v[8], diffusion = v[9],
-                density = v[10], hfReference = v[11], roomLf = v[12], lfReference = v[13] };
+            w.WriteStartObject();
+            w.WriteNumber("dryLevel", v[0]);
+            w.WriteNumber("room", v[1]);
+            w.WriteNumber("roomHf", v[2]);
+            w.WriteNumber("decayTime", v[3]);
+            w.WriteNumber("decayHfRatio", v[4]);
+            w.WriteNumber("reflections", v[5]);
+            w.WriteNumber("reflectDelay", v[6]);
+            w.WriteNumber("reverb", v[7]);
+            w.WriteNumber("reverbDelay", v[8]);
+            w.WriteNumber("diffusion", v[9]);
+            w.WriteNumber("density", v[10]);
+            w.WriteNumber("hfReference", v[11]);
+            w.WriteNumber("roomLf", v[12]);
+            w.WriteNumber("lfReference", v[13]);
+            w.WriteEndObject();
         }
         internal readonly Dictionary<string, string> m_ParameterGuids = new Dictionary<string, string>(StringComparer.Ordinal);
         internal string Parameter(string name) => m_ParameterGuids.TryGetValue(name, out var guid) ? guid : null;

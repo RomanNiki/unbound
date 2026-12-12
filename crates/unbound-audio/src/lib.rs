@@ -1043,9 +1043,13 @@ impl Engine {
                 true,
             );
         }
-        let has_device = device.is_some();
-        *self.device.lock().unwrap() = device;
-        self.has_device_flag.store(has_device, Ordering::Release);
+        let prev = {
+            let mut slot = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_device_flag
+                .store(device.is_some(), Ordering::Release);
+            std::mem::replace(&mut *slot, device)
+        };
+        drop(prev);
         Ok(())
     }
 
@@ -1065,6 +1069,11 @@ impl Engine {
         let requested = *self.configuration.lock().unwrap_or_else(|e| e.into_inner());
         let buffer = self.output_rules.buffer_size(requested.dsp_buffer_size);
         let wanted = (requested.sample_rate > 0).then_some(requested.sample_rate);
+        {
+            // Clear discard_output before opening so the first RT callback does not drop output.
+            let mut mixer = self.mixer();
+            mixer.discard_output = false;
+        }
         let render = self.build_render_fn();
         match opener.open(wanted, buffer, render) {
             Ok(opened) => {
@@ -1098,14 +1107,18 @@ impl Engine {
                 }
                 let prev = {
                     let mut slot = self.device.lock().unwrap_or_else(|e| e.into_inner());
+                    self.has_device_flag.store(true, Ordering::Release);
                     slot.replace(opened)
                 };
-                self.has_device_flag.store(true, Ordering::Release);
                 // Drop any prior device outside all locks so callback joins cannot deadlock.
                 drop(prev);
                 true
             }
             Err(error) => {
+                if !self.has_device() {
+                    let mut mixer = self.mixer();
+                    mixer.discard_output = true;
+                }
                 if !self.warned.swap(true, Ordering::SeqCst) {
                     tracing::warn!(
                         "no audio output device ({error:#}); audio runs on a virtual clock"
@@ -1155,8 +1168,11 @@ impl Engine {
 
     /// Stops and closes the active hardware output device, falling back to virtual output.
     pub fn shutdown_device(&self) {
-        let old = self.device.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.has_device_flag.store(false, Ordering::Release);
+        let old = {
+            let mut slot = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_device_flag.store(false, Ordering::Release);
+            slot.take()
+        };
         drop(old);
         let mut mixer = self.mixer();
         mixer.discard_output = true;

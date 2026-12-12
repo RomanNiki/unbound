@@ -88,7 +88,7 @@ namespace Unbound.Runtime
         internal abstract void UpdateGroup(ulong handle, float gain, float pitch);
         internal virtual void UpdateGroup(UnityEngine.Audio.AudioMixerGroup group)
         {
-            _ = group.DspConfiguration();
+            _ = group.DspConfigurationJson();
             UpdateGroup(group.m_Handle, group.EffectiveGain(0), group.EffectivePitch(0));
         }
         internal abstract AudioStatus Frame(in AudioFramePacket frame);
@@ -143,8 +143,25 @@ namespace Unbound.Runtime
 
     internal sealed unsafe class NativeAudioBackend : AudioBackend
     {
-        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
         ProjectAudioSettings m_Project;
+
+        static string SingleStringArg(string key, string value) => value != null
+            ? "{\"" + key + "\":\"" + JsonEncodedText.Encode(value) + "\"}"
+            : "{\"" + key + "\":null}";
+
+        static string[] ParseStringArray(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return Array.Empty<string>();
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return Array.Empty<string>();
+            int count = doc.RootElement.GetArrayLength();
+            if (count == 0) return Array.Empty<string>();
+            var arr = new string[count];
+            int i = 0;
+            foreach (var el in doc.RootElement.EnumerateArray())
+                arr[i++] = el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+            return arr;
+        }
 
         sealed class SettingsJson
         {
@@ -358,9 +375,9 @@ namespace Unbound.Runtime
                 UpdateGroup(group.m_Handle, group.EffectiveGain(0), group.EffectivePitch(0));
                 return;
             }
-            var configuration = group.DspConfiguration(); // Registers the parent before its child.
+            var configurationJson = group.DspConfigurationJson(); // Registers the parent before its child.
             UpdateGroup(group.m_Handle, group.EffectiveGain(0), group.EffectivePitch(0));
-            Native.Call("audio-mixer-group", JsonSerializer.Serialize(configuration, s_Json));
+            Native.Call("audio-mixer-group", configurationJson);
         }
 
         internal override AudioStatus Frame(in AudioFramePacket frame)
@@ -443,7 +460,7 @@ namespace Unbound.Runtime
         internal override string[] MicrophoneDevices()
         {
             if (!Native.IsReady) return Array.Empty<string>();
-            return JsonSerializer.Deserialize<string[]>(Native.Call("audio-mic-devices", "{}"), s_Json) ?? Array.Empty<string>();
+            return ParseStringArray(Native.Call("audio-mic-devices", "{}"));
         }
 
         internal override void MicrophoneGetDeviceCaps(string deviceName, out int minFreq, out int maxFreq)
@@ -454,7 +471,7 @@ namespace Unbound.Runtime
                 maxFreq = 0;
                 return;
             }
-            var req = JsonSerializer.Serialize(new { deviceName }, s_Json);
+            var req = SingleStringArg("deviceName", deviceName);
             using var doc = JsonDocument.Parse(Native.Call("audio-mic-caps", req));
             minFreq = doc.RootElement.GetProperty("minFreq").GetInt32();
             maxFreq = doc.RootElement.GetProperty("maxFreq").GetInt32();
@@ -469,7 +486,11 @@ namespace Unbound.Runtime
                 error = "Microphone recording is not available on this standalone host";
                 return false;
             }
-            var req = JsonSerializer.Serialize(new { deviceName, loop, lengthSec, frequency, clipHandle }, s_Json);
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            string devJson = deviceName != null ? "\"" + JsonEncodedText.Encode(deviceName) + "\"" : "null";
+            string req = string.Create(
+                inv,
+                $"{{\"deviceName\":{devJson},\"loop\":{(loop ? "true" : "false")},\"lengthSec\":{lengthSec},\"frequency\":{frequency},\"clipHandle\":{clipHandle}}}");
             using var doc = JsonDocument.Parse(Native.Call("audio-mic-start", req));
             var root = doc.RootElement;
             if (root.GetProperty("ok").GetBoolean())
@@ -488,7 +509,7 @@ namespace Unbound.Runtime
         internal override void MicrophoneEnd(string deviceName)
         {
             if (!Native.IsReady) return;
-            Native.Call("audio-mic-end", JsonSerializer.Serialize(new { deviceName }, s_Json));
+            Native.Call("audio-mic-end", SingleStringArg("deviceName", deviceName));
         }
 
         static int CallWithUtf8Device(string deviceName, delegate* unmanaged<byte*, int, int> fn)
@@ -524,19 +545,22 @@ namespace Unbound.Runtime
         internal override string[] SpatializerPluginNames()
         {
             if (!Native.IsReady) return Array.Empty<string>();
-            return JsonSerializer.Deserialize<string[]>(Native.Call("audio-spatializer-names", "{}"), s_Json) ?? Array.Empty<string>();
+            return ParseStringArray(Native.Call("audio-spatializer-names", "{}"));
         }
 
         internal override string SpatializerPluginName()
         {
             if (!Native.IsReady) return "";
-            return JsonSerializer.Deserialize<string>(Native.Call("audio-spatializer-name", "{}"), s_Json) ?? "";
+            var json = Native.Call("audio-spatializer-name", "{}");
+            if (string.IsNullOrEmpty(json)) return "";
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.String ? (doc.RootElement.GetString() ?? "") : "";
         }
 
         internal override bool SetSpatializerPluginName(string name)
         {
             if (!Native.IsReady) return false;
-            using var doc = JsonDocument.Parse(Native.Call("audio-spatializer-set", JsonSerializer.Serialize(new { name }, s_Json)));
+            using var doc = JsonDocument.Parse(Native.Call("audio-spatializer-set", SingleStringArg("name", name)));
             return doc.RootElement.GetProperty("ok").GetBoolean();
         }
 
@@ -597,19 +621,7 @@ namespace Unbound.Runtime
         {
             if (!Native.IsReady) return Array.Empty<string>();
             SyncMixerPluginCache();
-            return m_CachedMixerEffectNames ??= JsonSerializer.Deserialize<string[]>(Native.Call("audio-mixer-effect-names", "{}"), s_Json) ?? Array.Empty<string>();
-        }
-
-        sealed class NativeAudioParamWire
-        {
-            public string Name { get; set; }
-            public string Description { get; set; }
-            public string Units { get; set; }
-            public uint DisplayScaleBits { get; set; }
-            public uint DisplayExponentBits { get; set; }
-            public uint MinRangeBits { get; set; }
-            public uint MaxRangeBits { get; set; }
-            public uint DefaultValueBits { get; set; }
+            return m_CachedMixerEffectNames ??= ParseStringArray(Native.Call("audio-mixer-effect-names", "{}"));
         }
 
         internal override NativeAudioParamDef[] MixerEffectParams(string name)
@@ -617,27 +629,28 @@ namespace Unbound.Runtime
             if (!Native.IsReady || string.IsNullOrEmpty(name)) return null;
             SyncMixerPluginCache();
             if (m_CachedMixerEffectParams.TryGetValue(name, out var cached)) return cached;
-            var json = Native.Call("audio-mixer-effect-params", JsonSerializer.Serialize(new { name }, s_Json));
+            var json = Native.Call("audio-mixer-effect-params", SingleStringArg("name", name));
             NativeAudioParamDef[] defs = null;
-            if (json != "null")
+            if (!string.IsNullOrEmpty(json) && json != "null")
             {
-                var wire = JsonSerializer.Deserialize<NativeAudioParamWire[]>(json, s_Json);
-                if (wire != null)
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
-                    defs = new NativeAudioParamDef[wire.Length];
-                    for (int i = 0; i < wire.Length; i++)
+                    int count = doc.RootElement.GetArrayLength();
+                    defs = new NativeAudioParamDef[count];
+                    int i = 0;
+                    foreach (var w in doc.RootElement.EnumerateArray())
                     {
-                        var w = wire[i];
-                        defs[i] = new NativeAudioParamDef
+                        defs[i++] = new NativeAudioParamDef
                         {
-                            Name = w.Name,
-                            Description = w.Description,
-                            Units = w.Units,
-                            DisplayScale = BitConverter.UInt32BitsToSingle(w.DisplayScaleBits),
-                            DisplayExponent = BitConverter.UInt32BitsToSingle(w.DisplayExponentBits),
-                            MinRange = BitConverter.UInt32BitsToSingle(w.MinRangeBits),
-                            MaxRange = BitConverter.UInt32BitsToSingle(w.MaxRangeBits),
-                            DefaultValue = BitConverter.UInt32BitsToSingle(w.DefaultValueBits),
+                            Name = w.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : "",
+                            Description = w.TryGetProperty("description", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : "",
+                            Units = w.TryGetProperty("units", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString() : "",
+                            DisplayScale = BitConverter.UInt32BitsToSingle(w.TryGetProperty("displayScaleBits", out var ds) ? ds.GetUInt32() : 0u),
+                            DisplayExponent = BitConverter.UInt32BitsToSingle(w.TryGetProperty("displayExponentBits", out var de) ? de.GetUInt32() : 0u),
+                            MinRange = BitConverter.UInt32BitsToSingle(w.TryGetProperty("minRangeBits", out var mn) ? mn.GetUInt32() : 0u),
+                            MaxRange = BitConverter.UInt32BitsToSingle(w.TryGetProperty("maxRangeBits", out var mx) ? mx.GetUInt32() : 0u),
+                            DefaultValue = BitConverter.UInt32BitsToSingle(w.TryGetProperty("defaultValueBits", out var dv) ? dv.GetUInt32() : 0u),
                         };
                     }
                 }
@@ -651,7 +664,7 @@ namespace Unbound.Runtime
             if (!Native.IsReady || string.IsNullOrEmpty(name)) return false;
             SyncMixerPluginCache();
             if (m_CachedMixerEffectSidechain.TryGetValue(name, out var cached)) return cached;
-            using var doc = JsonDocument.Parse(Native.Call("audio-mixer-effect-sidechain", JsonSerializer.Serialize(new { name }, s_Json)));
+            using var doc = JsonDocument.Parse(Native.Call("audio-mixer-effect-sidechain", SingleStringArg("name", name)));
             bool ok = doc.RootElement.GetProperty("ok").GetBoolean();
             m_CachedMixerEffectSidechain[name] = ok;
             return ok;

@@ -408,23 +408,30 @@ namespace UnityEngine
             m_SentMipmapLimitFixed = isFixed;
             if (drop == sent && (isFixed == sentFixed || drop == 0)) return;
             Unbound.Runtime.GfxStream.FlushForTexture(m_NativeHandle);
-            Unbound.Runtime.Native.Call("texture-mipmap-limit", System.Text.Json.JsonSerializer.Serialize(
-                new { handle = m_NativeHandle, maxDrop = drop, @fixed = isFixed }));
+            Unbound.Runtime.Native.Call("texture-mipmap-limit", string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{{\"handle\":{m_NativeHandle},\"maxDrop\":{drop},\"fixed\":{(isFixed ? "true" : "false")}}}"));
         }
 
         internal void EmitSamplerMetadata()
         {
             if (m_NativeHandle == 0 || !Unbound.Runtime.Native.IsReady) return;
             Unbound.Runtime.GfxStream.FlushForTexture(m_NativeHandle);
-            Unbound.Runtime.Native.Call("texture-sampler-state", System.Text.Json.JsonSerializer.Serialize(
-                new { handle = m_NativeHandle, mipBias = m_MipMapBias }));
+            float bias = float.IsFinite(m_MipMapBias) ? m_MipMapBias : 0f;
+            Unbound.Runtime.Native.Call("texture-sampler-state", string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{{\"handle\":{m_NativeHandle},\"mipBias\":{bias:R}}}"));
         }
 
         internal void ReadSamplerMetadata()
         {
             if (!Unbound.Runtime.Native.IsReady) return;
-            m_MipMapBias = System.Text.Json.JsonSerializer.Deserialize<float>(Unbound.Runtime.Native.Call(
-                "texture-sampler-state", System.Text.Json.JsonSerializer.Serialize(new { handle = m_NativeHandle })));
+            var reply = Unbound.Runtime.Native.Call("texture-sampler-state", string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"{{\"handle\":{m_NativeHandle}}}"));
+            using var doc = System.Text.Json.JsonDocument.Parse(reply);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Number && doc.RootElement.TryGetSingle(out var bias))
+                m_MipMapBias = bias;
         }
 
         /// <summary>Sets the sampler without telling the renderer (before the texture exists).</summary>

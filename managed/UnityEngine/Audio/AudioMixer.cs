@@ -1,6 +1,9 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
 using Unbound.Runtime;
 using UnityEditor.Audio;
 
@@ -798,10 +801,14 @@ namespace UnityEngine.Audio
             }
         }
 
-        internal object DspConfiguration()
+        internal string DspConfigurationJson()
         {
             ValidateSidechains();
-            var effects = new List<object>();
+            var buf = new ArrayBufferWriter<byte>(512);
+            using var w = new Utf8JsonWriter(buf);
+            w.WriteStartObject();
+            w.WritePropertyName("effects");
+            w.WriteStartArray();
             for (int effectIndex = 0; effectIndex < m_Effects.Count; effectIndex++)
             {
                 var effect = m_Effects[effectIndex];
@@ -841,49 +848,83 @@ namespace UnityEngine.Audio
                 // tests/projects/mixerduck measures Send levels up to 0 dB.
                 if (targetGroup != null && !(wetDb <= 0f))
                     throw new NotSupportedException("AudioMixer send level " + wetDb + " dB above 0 dB is unmeasured in group '" + Path + "'");
-                effects.Add(new {
-                    id = effect.m_EffectId, kind = effect.m_EffectName, bypass = effect.m_Bypass,
-                    gain = AudioMixer.DspGain(m_Mixer.Value(m_VolumeGuid)),
-                    // A trailing attenuation is submitted directly; an interior one ramps per frame.
-                    gainImmediate = Compat.MixerParameterGainMeasured && effectIndex + 1 == m_Effects.Count,
-                    gainRampMeasured = Compat.MixerParameterGainMeasured && effectIndex + 1 < m_Effects.Count,
-                    cutoff = effect.Parameter("Cutoff freq") is string cutoff ? m_Mixer.Value(cutoff) : AudioMixerEffectController.CutoffDefault(effect.m_EffectName),
-                    resonance = effect.Parameter("Resonance") is string resonance ? m_Mixer.Value(resonance) : 1f,
-                    delay = effect.Parameter("Delay") is string delay ? m_Mixer.Value(delay) : 500f,
-                    decay = effect.Parameter("Decay") is string decay ? m_Mixer.Value(decay) : 0f,
-                    maxChannels = effect.Parameter("Max channels") is string channels ? m_Mixer.Value(channels) : 0f,
-                    dryMix = effect.Parameter("Drymix") is string dry ? m_Mixer.Value(dry) : 1f,
-                    wetMix = effect.Parameter("Wetmix") is string wet ? m_Mixer.Value(wet) : 1f,
-                    sfx = reverb ? effect.SfxReverbConfiguration(m_Mixer) : null,
-                    // Slot Wet uses dB, separately from an effect's own linear wet-tap controls.
-                    mixLevel = !bypass && wetAllowed && effect.m_EnableWetMix ? AudioMixer.DspGain(wetDb, maxWetDb) : (float?)null,
-                    slotWetMeasured = Compat.MixerStaticWetMeasured,
-                    effectTransitionsMeasured = Compat.MixerEffectTransitionsMeasured,
-                    surroundEffectsMeasured = Compat.AudioSurroundEffectsMeasured,
-                    slotWetTransitionsMeasured = Compat.MixerWetTransitionsMeasured,
-                    mixAudible = wetDb > (Compat.MixerStaticWetMeasured ? AudioMixer.MeasuredWetAudibilityDb : AudioMixer.LegacyWetAudibilityDb),
-                    duck = effect.m_EffectName == AudioMixerEffectController.DuckVolume ? effect.DuckConfiguration(m_Mixer) : null,
-                    compressor = effect.m_EffectName == AudioMixerEffectController.Compressor && !bypass ? effect.CompressorConfiguration(m_Mixer) : null,
-                    pitchShifter = effect.m_EffectName == AudioMixerEffectController.PitchShifter && !bypass ? effect.PitchShifterConfiguration(m_Mixer) : null,
-                    normalize = effect.m_EffectName == AudioMixerEffectController.Normalize && !bypass ? effect.NormalizeConfiguration(m_Mixer) : null,
-                    flange = effect.m_EffectName == AudioMixerEffectController.Flange && !bypass ? effect.FlangeConfiguration(m_Mixer) : null,
-                    chorus = effect.m_EffectName == AudioMixerEffectController.Chorus && !bypass ? effect.ChorusConfiguration(m_Mixer) : null,
-                    distortion = effect.m_EffectName == AudioMixerEffectController.Distortion && !bypass ? effect.DistortionConfiguration(m_Mixer) : (float?)null,
-                    eq = effect.m_EffectName == AudioMixerEffectController.ParamEq && !bypass ? effect.ParamEqConfiguration(m_Mixer) : null,
-                    nativePlugin = isNativePlugin ? effect.NativePluginConfiguration(m_Mixer, nativeParams) : null,
-                    sendTarget = targetGroup != null ? target.m_EffectId : null,
-                    sendLevel = targetGroup != null ? AudioMixer.DspGain(wetDb) : 0f,
-                });
+
+                w.WriteStartObject();
+                w.WriteString("id", effect.m_EffectId);
+                w.WriteString("kind", effect.m_EffectName);
+                w.WriteBoolean("bypass", effect.m_Bypass);
+                w.WriteNumber("gain", AudioMixer.DspGain(m_Mixer.Value(m_VolumeGuid)));
+                // A trailing attenuation is submitted directly; an interior one ramps per frame.
+                w.WriteBoolean("gainImmediate", Compat.MixerParameterGainMeasured && effectIndex + 1 == m_Effects.Count);
+                w.WriteBoolean("gainRampMeasured", Compat.MixerParameterGainMeasured && effectIndex + 1 < m_Effects.Count);
+                w.WriteNumber("cutoff", effect.Parameter("Cutoff freq") is string cutoff ? m_Mixer.Value(cutoff) : AudioMixerEffectController.CutoffDefault(effect.m_EffectName));
+                w.WriteNumber("resonance", effect.Parameter("Resonance") is string resonance ? m_Mixer.Value(resonance) : 1f);
+                w.WriteNumber("delay", effect.Parameter("Delay") is string delay ? m_Mixer.Value(delay) : 500f);
+                w.WriteNumber("decay", effect.Parameter("Decay") is string decay ? m_Mixer.Value(decay) : 0f);
+                w.WriteNumber("maxChannels", effect.Parameter("Max channels") is string channels ? m_Mixer.Value(channels) : 0f);
+                w.WriteNumber("dryMix", effect.Parameter("Drymix") is string dry ? m_Mixer.Value(dry) : 1f);
+                w.WriteNumber("wetMix", effect.Parameter("Wetmix") is string wet ? m_Mixer.Value(wet) : 1f);
+                w.WritePropertyName("sfx");
+                if (reverb) effect.WriteSfxReverbConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                // Slot Wet uses dB, separately from an effect's own linear wet-tap controls.
+                if (!bypass && wetAllowed && effect.m_EnableWetMix)
+                    w.WriteNumber("mixLevel", AudioMixer.DspGain(wetDb, maxWetDb));
+                else
+                    w.WriteNull("mixLevel");
+                w.WriteBoolean("slotWetMeasured", Compat.MixerStaticWetMeasured);
+                w.WriteBoolean("effectTransitionsMeasured", Compat.MixerEffectTransitionsMeasured);
+                w.WriteBoolean("surroundEffectsMeasured", Compat.AudioSurroundEffectsMeasured);
+                w.WriteBoolean("slotWetTransitionsMeasured", Compat.MixerWetTransitionsMeasured);
+                w.WriteBoolean("mixAudible", wetDb > (Compat.MixerStaticWetMeasured ? AudioMixer.MeasuredWetAudibilityDb : AudioMixer.LegacyWetAudibilityDb));
+                w.WritePropertyName("duck");
+                if (effect.m_EffectName == AudioMixerEffectController.DuckVolume) effect.WriteDuckConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                w.WritePropertyName("compressor");
+                if (effect.m_EffectName == AudioMixerEffectController.Compressor && !bypass) effect.WriteCompressorConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                w.WritePropertyName("pitchShifter");
+                if (effect.m_EffectName == AudioMixerEffectController.PitchShifter && !bypass) effect.WritePitchShifterConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                w.WritePropertyName("normalize");
+                if (effect.m_EffectName == AudioMixerEffectController.Normalize && !bypass) effect.WriteNormalizeConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                w.WritePropertyName("flange");
+                if (effect.m_EffectName == AudioMixerEffectController.Flange && !bypass) effect.WriteFlangeConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                w.WritePropertyName("chorus");
+                if (effect.m_EffectName == AudioMixerEffectController.Chorus && !bypass) effect.WriteChorusConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                if (effect.m_EffectName == AudioMixerEffectController.Distortion && !bypass)
+                    w.WriteNumber("distortion", effect.DistortionConfiguration(m_Mixer));
+                else
+                    w.WriteNull("distortion");
+                w.WritePropertyName("eq");
+                if (effect.m_EffectName == AudioMixerEffectController.ParamEq && !bypass) effect.WriteParamEqConfiguration(w, m_Mixer);
+                else w.WriteNullValue();
+                w.WritePropertyName("nativePlugin");
+                if (isNativePlugin) effect.WriteNativePluginConfiguration(w, m_Mixer, nativeParams);
+                else w.WriteNullValue();
+                if (targetGroup != null) w.WriteString("sendTarget", target.m_EffectId);
+                else w.WriteNull("sendTarget");
+                w.WriteNumber("sendLevel", targetGroup != null ? AudioMixer.DspGain(wetDb) : 0f);
+                w.WriteEndObject();
             }
+            w.WriteEndArray();
             var parent = m_Parent != null ? m_Parent : (m_Mixer != null && m_Mixer.m_OutputGroup != null ? m_Mixer.m_OutputGroup : null);
             var master = m_Mixer != null && m_Mixer.m_MasterGroup != null ? m_Mixer.m_MasterGroup : null;
-            return new { handle = m_Handle, parent = parent != null ? parent.Handle : 0UL,
-                mixer = master != null ? master.Handle : 0UL,
-                inputFadeFromMixer = Compat.MixerGraphStartupMeasured,
-                enableSuspend = m_Parent == null && m_Mixer != null && m_Mixer.m_EnableSuspend,
-                suspendThreshold = SuspensionGain(m_Mixer?.m_SuspendThreshold ?? -80f),
-                muted = m_Mute || (m_Mixer != null && m_Mixer.AnySolo && !InSoloPath()),
-                bypass = m_BypassEffects, observe = m_ObserveOutput, effects };
+            w.WriteNumber("handle", m_Handle);
+            w.WriteNumber("parent", parent != null ? parent.Handle : 0UL);
+            w.WriteNumber("mixer", master != null ? master.Handle : 0UL);
+            w.WriteBoolean("inputFadeFromMixer", Compat.MixerGraphStartupMeasured);
+            w.WriteBoolean("enableSuspend", m_Parent == null && m_Mixer != null && m_Mixer.m_EnableSuspend);
+            w.WriteNumber("suspendThreshold", SuspensionGain(m_Mixer?.m_SuspendThreshold ?? -80f));
+            w.WriteBoolean("muted", m_Mute || (m_Mixer != null && m_Mixer.AnySolo && !InSoloPath()));
+            w.WriteBoolean("bypass", m_BypassEffects);
+            w.WriteBoolean("observe", m_ObserveOutput);
+            w.WriteEndObject();
+            w.Flush();
+            return Encoding.UTF8.GetString(buf.WrittenSpan);
         }
 
         // The constant-tail boundary in tests/projects/mixersuspend distinguishes this
