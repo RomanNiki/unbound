@@ -712,5 +712,107 @@ namespace UnityEngine.Tests
                 Undo.ClearAll();
             }
         }
+
+        [Fact]
+        public unsafe void ProcessInputWorksWhenLegacyInputManagerIsDisabled()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevDisabled = Input.s_InputManagerDisabled;
+            bool prevOverlayShortcuts = EditModeView.NativeOverlayOwnsShortcuts;
+            Tool prevTool = Tools.current;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            EditModeView.NativeOverlayOwnsShortcuts = false;
+            Input.s_InputManagerDisabled = true;
+            try
+            {
+                // Control: public legacy Input still refuses when Input System package alone is active.
+                Assert.Throws<InvalidOperationException>(() => _ = Input.mousePosition);
+                Assert.Throws<InvalidOperationException>(() => _ = Input.GetMouseButton(0));
+                Assert.Throws<InvalidOperationException>(() => _ = Input.GetKey(KeyCode.W));
+
+                using var sceneNew = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                var cam = EditModeView.EnsureCamera();
+                cam.orthographic = false;
+                cam.fieldOfView = 60f;
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                EditModeView.SyncFromCameraTransform();
+                EditModeView.CancelInteraction();
+
+                byte* keys = stackalloc byte[64];
+                for (int i = 0; i < 64; i++) keys[i] = 0;
+                KeyEvent keyEvent = default;
+
+                // Frame 1: seed pointer position + scroll wheel dolly zoom without throwing.
+                var frame = new FrameInput
+                {
+                    FixedStep = 0.016,
+                    ScreenWidth = 1280,
+                    ScreenHeight = 720,
+                    MouseX = 640f,
+                    MouseY = 360f,
+                    ScrollY = 2f,
+                    Keys = keys,
+                    KeyEvents = &keyEvent,
+                    KeyEventCount = 0,
+                };
+                Screen.BeginFrame(&frame);
+                Input.BeginFrame(&frame);
+                float zBefore = cam.transform.position.z;
+                EditModeView.ProcessInput(&frame);
+                Assert.True(cam.transform.position.z > zBefore);
+
+                // Frame 2: press R hotkey to switch to Scale tool without throwing.
+                Tools.current = Tool.Move;
+                int keyR = (int)KeyCode.R;
+                keys[keyR >> 3] = (byte)(1 << (keyR & 7));
+                keyEvent = new KeyEvent { Key = keyR, Pressed = 1 };
+                frame.ScrollY = 0f;
+                frame.MouseX = 660f;
+                frame.MouseY = 350f;
+                frame.KeyEventCount = 1;
+                Input.BeginFrame(&frame);
+                EditModeView.ProcessInput(&frame);
+                Assert.Equal(Tool.Scale, Tools.current);
+
+                // Frame 3: RMB fly-look processes mouse delta cleanly without throwing.
+                keys[keyR >> 3] = 0;
+                frame.KeyEventCount = 0;
+                frame.MouseButtons = 1u << 1; // RMB down
+                Input.BeginFrame(&frame);
+                EditModeView.ProcessInput(&frame);
+                frame.MouseX = 700f;
+                frame.MouseY = 330f;
+                Input.BeginFrame(&frame);
+                var rotBefore = cam.transform.rotation;
+                EditModeView.ProcessInput(&frame);
+                Assert.True(Quaternion.Angle(rotBefore, cam.transform.rotation) > 1f);
+
+                // Frame 4: gizmo drag reads Ctrl snap without throwing.
+                frame.MouseButtons = 0;
+                Input.BeginFrame(&frame);
+                EditModeView.ProcessInput(&frame);
+                var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                Selection.activeGameObject = cube;
+                Tools.current = Tool.Move;
+                Vector3 originSp = cam.WorldToScreenPoint(cube.transform.position);
+                Assert.True(EditModeView.BeginGizmoDrag(cam, new Vector2(originSp.x, originSp.y), EditModeView.GizmoHandle.AxisX));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(originSp.x + 25f, originSp.y));
+                EditModeView.EndGizmoDrag();
+            }
+            finally
+            {
+                Input.s_InputManagerDisabled = prevDisabled;
+                EditModeView.NativeOverlayOwnsShortcuts = prevOverlayShortcuts;
+                Tools.current = prevTool;
+                EditModeView.CancelInteraction();
+                CleanupOpenScenes();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
     }
 }
