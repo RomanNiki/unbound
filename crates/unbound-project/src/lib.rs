@@ -1074,6 +1074,7 @@ mod tests {
         std::fs::create_dir_all(root.join("Library")).unwrap();
         std::fs::write(root.join("Assets/kept.txt"), "asset").unwrap();
         // The view's links are removed, not what they name.
+        #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("Assets"), former.join("ProjectView/Assets")).unwrap();
         std::fs::write(former.join("Imports/entry.bin"), "cache").unwrap();
         std::fs::write(former.join("TestResults/EditMode.xml"), "<r/>").unwrap();
@@ -1177,11 +1178,7 @@ mod tests {
     #[test]
     fn the_authored_folders_library_and_the_project_itself_are_refused() {
         let root = scratch_project("refused");
-        let elsewhere = scratch_project("refused-elsewhere");
         std::fs::create_dir_all(root.join("Assets")).unwrap();
-        // A link of the project's into an authored folder: what is asked for below it does
-        // not exist yet.
-        std::os::unix::fs::symlink(root.join("Assets"), root.join("Link")).unwrap();
         for asked in [
             "Assets",
             "Assets/Data",
@@ -1195,7 +1192,6 @@ mod tests {
             "Sub/../Assets/Data",
             "..",
             "../..",
-            "Link/Data",
         ] {
             let dir = super::unbound_dir_at(&root, Some(Path::new(asked)));
             assert!(
@@ -1205,23 +1201,41 @@ mod tests {
         }
         let absolute = super::unbound_dir_at(&root, Some(&root.join("Assets/Deep")));
         assert!(super::refused_project_data(&root, &absolute).is_some());
-        // A link that leads into an authored folder is refused by where it lands.
-        std::fs::create_dir_all(root.join("Assets/Real")).unwrap();
-        std::os::unix::fs::symlink(root.join("Assets/Real"), elsewhere.join("link")).unwrap();
-        assert!(super::refused_project_data(&root, &elsewhere.join("link")).is_some());
-        // A link at Library/Unbound pointing into Unity's Library/ is refused.
-        std::fs::create_dir_all(root.join("Library/PackageCache")).unwrap();
-        std::os::unix::fs::symlink(
-            root.join("Library/PackageCache"),
-            root.join("Library/Unbound"),
-        )
-        .unwrap();
-        assert!(super::refused_project_data(&root, &root.join("Library/Unbound")).is_some());
-        std::fs::remove_file(root.join("Library/Unbound")).unwrap();
-        // The project's folder spelled through a link to it, the place not there yet.
-        std::os::unix::fs::symlink(&root, elsewhere.join("project")).unwrap();
-        let aliased = elsewhere.join("project/Assets/New/Data");
-        assert!(super::refused_project_data(&root, &aliased).is_some());
+        #[cfg(unix)]
+        {
+            let elsewhere = scratch_project("refused-elsewhere");
+            // A link of the project's into an authored folder: what is asked for below it does
+            // not exist yet.
+            std::os::unix::fs::symlink(root.join("Assets"), root.join("Link")).unwrap();
+            let linked_dir = super::unbound_dir_at(&root, Some(Path::new("Link/Data")));
+            assert!(super::refused_project_data(&root, &linked_dir).is_some());
+            // A link that leads into an authored folder is refused by where it lands.
+            std::fs::create_dir_all(root.join("Assets/Real")).unwrap();
+            std::os::unix::fs::symlink(root.join("Assets/Real"), elsewhere.join("link")).unwrap();
+            assert!(super::refused_project_data(&root, &elsewhere.join("link")).is_some());
+            // A link at Library/Unbound pointing into Unity's Library/ is refused.
+            std::fs::create_dir_all(root.join("Library/PackageCache")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join("Library/PackageCache"),
+                root.join("Library/Unbound"),
+            )
+            .unwrap();
+            assert!(super::refused_project_data(&root, &root.join("Library/Unbound")).is_some());
+            std::fs::remove_file(root.join("Library/Unbound")).unwrap();
+            // The project's folder spelled through a link to it, the place not there yet.
+            std::os::unix::fs::symlink(&root, elsewhere.join("project")).unwrap();
+            let aliased = elsewhere.join("project/Assets/New/Data");
+            assert!(super::refused_project_data(&root, &aliased).is_some());
+            // In the project by another spelling of its folder: the ignore file is written.
+            let spelled = elsewhere.join("project/Build/Data");
+            assert_eq!(super::refused_project_data(&root, &spelled), None);
+            assert_eq!(super::prepare_unbound_dir(&root, &spelled).unwrap(), None);
+            assert_eq!(
+                std::fs::read_to_string(root.join("Build/Data/.gitignore")).unwrap(),
+                "*\n"
+            );
+            std::fs::remove_dir_all(&elsewhere).unwrap();
+        }
         // The folder's name in another case names the folder where the volume ignores case.
         if root.join("ASSETS").exists() {
             let other_case = super::unbound_dir_at(&root, Some(Path::new("assets/Data")));
@@ -1233,14 +1247,6 @@ mod tests {
             let lower_unbound = super::unbound_dir_at(&root, Some(Path::new("library/unbound")));
             assert_eq!(super::refused_project_data(&root, &lower_unbound), None);
         }
-        // In the project by another spelling of its folder: the ignore file is written.
-        let spelled = elsewhere.join("project/Build/Data");
-        assert_eq!(super::refused_project_data(&root, &spelled), None);
-        assert_eq!(super::prepare_unbound_dir(&root, &spelled).unwrap(), None);
-        assert_eq!(
-            std::fs::read_to_string(root.join("Build/Data/.gitignore")).unwrap(),
-            "*\n"
-        );
         for asked in [
             "Library/Unbound",
             "Library/Unbound/sub",
@@ -1252,7 +1258,6 @@ mod tests {
             assert_eq!(super::refused_project_data(&root, &dir), None, "{asked}");
         }
         std::fs::remove_dir_all(&root).unwrap();
-        std::fs::remove_dir_all(&elsewhere).unwrap();
     }
 
     /// No source spells the former place: every path into Unbound's directory goes through
@@ -1347,6 +1352,7 @@ mod tests {
         std::fs::create_dir_all(root.join("from/TestResults/deep")).unwrap();
         std::fs::write(root.join("from/TestResults/deep/EditMode.xml"), "<r/>").unwrap();
         std::fs::write(root.join("from/Editor.log"), "log").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("Editor.log", root.join("from/TestResults/link")).unwrap();
         super::copy_entry(&root.join("from"), &root.join("to")).unwrap();
         assert_eq!(
@@ -1357,32 +1363,41 @@ mod tests {
             std::fs::read_to_string(root.join("to/TestResults/deep/EditMode.xml")).unwrap(),
             "<r/>"
         );
+        #[cfg(unix)]
         assert_eq!(
             std::fs::read_link(root.join("to/TestResults/link")).unwrap(),
             Path::new("Editor.log")
         );
-        // A copy that fails midway (a file that cannot be read) leaves no entry and nothing
-        // beside it: what is there afterwards is whole or absent.
-        std::fs::create_dir_all(root.join("broken/a")).unwrap();
-        std::fs::write(root.join("broken/a/first.txt"), "1").unwrap();
-        std::fs::write(root.join("broken/unreadable.txt"), "2").unwrap();
-        std::fs::set_permissions(
-            root.join("broken/unreadable.txt"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o000),
-        )
-        .unwrap();
-        // (Root reads any file: there the copy is whole.)
-        if super::copy_into_place(&root.join("broken"), &root.join("moved")).is_err() {
-            assert!(!root.join("moved").exists());
-            let left: Vec<_> = std::fs::read_dir(&root)
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name())
-                .filter(|name| name.to_string_lossy().contains("partial"))
-                .collect();
-            assert!(left.is_empty(), "{left:?}");
-        } else {
-            assert!(root.join("moved/a/first.txt").is_file());
+        #[cfg(unix)]
+        {
+            // A copy that fails midway (a file that cannot be read) leaves no entry and nothing
+            // beside it: what is there afterwards is whole or absent.
+            std::fs::create_dir_all(root.join("broken/a")).unwrap();
+            std::fs::write(root.join("broken/a/first.txt"), "1").unwrap();
+            std::fs::write(root.join("broken/unreadable.txt"), "2").unwrap();
+            std::fs::set_permissions(
+                root.join("broken/unreadable.txt"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o000),
+            )
+            .unwrap();
+            // (Root reads any file: there the copy is whole.)
+            if super::copy_into_place(&root.join("broken"), &root.join("moved")).is_err() {
+                assert!(!root.join("moved").exists());
+                let left: Vec<_> = std::fs::read_dir(&root)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.file_name())
+                    .filter(|name| name.to_string_lossy().contains("partial"))
+                    .collect();
+                assert!(left.is_empty(), "{left:?}");
+            } else {
+                assert!(root.join("moved/a/first.txt").is_file());
+            }
+            std::fs::set_permissions(
+                root.join("broken/unreadable.txt"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o644),
+            )
+            .unwrap();
         }
         super::copy_into_place(&root.join("from"), &root.join("whole")).unwrap();
         assert_eq!(
@@ -1395,11 +1410,6 @@ mod tests {
                 .is_err()
         );
         assert!(!root.join("none").exists());
-        std::fs::set_permissions(
-            root.join("broken/unreadable.txt"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o644),
-        )
-        .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1435,6 +1445,7 @@ mod tests {
         assert!(!super::is_unbound_dir_at(Path::new("/p/data"), absolute));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_in_the_former_place_is_not_followed() {
         let root = scratch_project("retire-link");

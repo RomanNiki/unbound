@@ -490,6 +490,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folders_are_literal_and_links_are_refused() {
         let dir = scratch("literal");

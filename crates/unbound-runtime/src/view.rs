@@ -540,6 +540,7 @@ mod tests {
     use super::*;
     use unbound_project::OpenOptions;
 
+    #[cfg(unix)]
     #[test]
     fn build_for_virtual_project_clone_links_main_packages_and_sibling_system_data() {
         let base =
@@ -664,6 +665,7 @@ mod tests {
         );
         assert!(!fresh.join("LibraryUnbound").exists());
         let view_lib = view.join("Library");
+        #[cfg(unix)]
         assert!(std::fs::symlink_metadata(&view_lib).unwrap().is_symlink());
         assert_eq!(
             view_lib.canonicalize().unwrap(),
@@ -697,9 +699,12 @@ mod tests {
             "m_EditorVersion: 6000.0.71f1\n",
         )
         .unwrap();
-        let leftover = base.join("old-unbound");
-        std::fs::create_dir_all(&leftover).unwrap();
-        std::os::unix::fs::symlink(&leftover, existing.join("LibraryUnbound")).unwrap();
+        #[cfg(unix)]
+        {
+            let leftover = base.join("old-unbound");
+            std::fs::create_dir_all(&leftover).unwrap();
+            std::os::unix::fs::symlink(&leftover, existing.join("LibraryUnbound")).unwrap();
+        }
 
         let project = Project::open(&existing).unwrap();
         let view = build(&project).unwrap();
