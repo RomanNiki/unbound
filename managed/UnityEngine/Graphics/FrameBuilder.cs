@@ -1089,6 +1089,32 @@ namespace Unbound.Runtime
             s_SrpSceneViewRT = null;
         }
 
+        static bool s_LastScreenWasSceneView;
+
+        internal static bool LastScreenWasSceneView
+        {
+            get => s_LastScreenWasSceneView;
+            set => s_LastScreenWasSceneView = value;
+        }
+
+        /// <summary>Clears the screen target when transitioning from a Scene View screen frame to
+        /// a Game View screen frame so the GPU's previous-screen seed never carries Scene View
+        /// grid lines or skybox into Game cameras that keep color (Depth/Nothing clear flags),
+        /// use partial viewport rects, or render only offscreen. Consecutive Game View frames and
+        /// headless runs are completely unaffected.</summary>
+        internal static bool ClearScreenIfLastWasSceneView()
+        {
+            if (!s_LastScreenWasSceneView) return false;
+            s_LastScreenWasSceneView = false;
+            var saved = GfxStream.Current;
+            GfxStream.SetTarget(0);
+            GfxStream.Viewport(new Rect(0f, 0f, Math.Max(1, Screen.width), Math.Max(1, Screen.height)));
+            GfxStream.Scissor(null);
+            GfxStream.Clear((byte)(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil), Color.clear);
+            GfxStream.Restore(saved);
+            return true;
+        }
+
         /// <summary>Renders a single Edit-mode frame to the live screen using the Editor Scene Camera
         /// (plus optional world-space grid and gizmos), without running Play-mode gameplay loops.</summary>
         internal static void RenderEditView(Camera editCamera)
@@ -1101,6 +1127,7 @@ namespace Unbound.Runtime
             s_CameraCount = s_DrawCount = 0;
             Screen.BeginRendering();
             GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace, isSceneView: true);
+            s_LastScreenWasSceneView = true;
             bool prevWireframe = GL.wireframe;
             RenderTexture prevTarget = editCamera.targetTexture;
             RenderTexture srpTarget = null;
@@ -1194,6 +1221,7 @@ namespace Unbound.Runtime
             s_CameraCount = s_DrawCount = 0;
             Screen.BeginRendering();
             GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
+            ClearScreenIfLastWasSceneView();
             try
             {
                 GfxStream.SyncDefaultRenderingLayer();
@@ -1203,11 +1231,14 @@ namespace Unbound.Runtime
 
                 int targetDisplay = EditModeView.GameViewDisplay;
                 var cameras = Camera.CollectActive();
+                bool hasOnScreenCamera = false;
                 for (int i = cameras.Count - 1; i >= 0; i--)
                 {
                     var c = cameras[i];
                     if (c == null || (!c.RendersOffscreen && c.targetDisplay != targetDisplay))
                         cameras.RemoveAt(i);
+                    else if (!c.RendersOffscreen)
+                        hasOnScreenCamera = true;
                 }
                 cameras.Sort(s_CompareGameCameras);
 
@@ -1231,6 +1262,15 @@ namespace Unbound.Runtime
                         s_SingleSampleStacks.Clear();
                     }
                     EndScreenStack();
+                    if (!hasOnScreenCamera)
+                    {
+                        var saved = GfxStream.Current;
+                        GfxStream.SetTarget(0);
+                        GfxStream.Viewport(new Rect(0f, 0f, Math.Max(1, Screen.width), Math.Max(1, Screen.height)));
+                        GfxStream.Scissor(null);
+                        GfxStream.Clear((byte)(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil), new Color(0.14f, 0.16f, 0.20f, 1f));
+                        GfxStream.Restore(saved);
+                    }
                     if (!srp || !SupportedRenderingFeatures.active.rendersUIOverlay || s_CameraCount == 0)
                         DrawOverlayCanvases(null);
                 }
@@ -1346,7 +1386,11 @@ namespace Unbound.Runtime
             // callbacks (measured: tests/projects/coreapis).
             bool screen = UnityEngine.Rendering.OnDemandRendering.RendersThisFrame;
             Screen.BeginRendering();
-            if (screen) GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
+            if (screen)
+            {
+                GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
+                ClearScreenIfLastWasSceneView();
+            }
             else GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
             GfxStream.SyncDefaultRenderingLayer();
             if (GraphicsSettings.currentRenderPipeline == null) EmitLightingGlobals();
