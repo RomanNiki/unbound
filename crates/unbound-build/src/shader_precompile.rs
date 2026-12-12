@@ -1,0 +1,981 @@
+//! Host-side shader precompilation for standalone mobile builds (Android & iOS).
+//!
+//! Compiles built-in engine shaders, render-pipeline shaders, project `.shader` files, generated
+//! ShaderGraph shaders, and material keyword variants on the build host via `unbound-shaders`,
+//! packing the resulting WGSL modules, reflection metadata, and stripped ShaderLab descriptions
+//! into a versioned LZ4-compressed `shaders.ushader` bundle.
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+use unbound_graphics::GraphicsDevice;
+use unbound_project::Project;
+use unbound_shaders::{
+    Program, Settings, ShaderCompiler,
+    bundle::{
+        BUNDLE_FORMAT_VERSION, PackedShaderEntry, PrecompiledShaderBundle, PrecompiledVariant,
+        program_key, strip_shaderlab_for_bundle,
+    },
+    shaderlab::{SelectionRules, ShaderIndex, ShaderLab},
+};
+use walkdir::WalkDir;
+
+/// Target platform options for host shader precompilation.
+#[derive(Debug, Clone)]
+pub struct PrecompileTarget {
+    /// Unity build target name (`"ios"` or `"android"`).
+    pub target_name: &'static str,
+    /// Graphics backend the compiled WGSL targets (`Metal` on iOS, `Vulkan` on Android).
+    pub device: GraphicsDevice,
+    /// Optional explicit list of `.shader` / `.shadergraph` paths discovered for this build.
+    pub extra_shader_files: Vec<PathBuf>,
+}
+
+/// Summary metrics returned by [`precompile_project_shaders`].
+#[derive(Debug, Clone, Default)]
+pub struct PrecompileSummary {
+    pub shader_count: usize,
+    pub variant_count: usize,
+    pub bundle_bytes: usize,
+    pub from_cache: bool,
+}
+
+/// Built-in shaders always included when present in the scanned Unity / package shader roots.
+const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
+    "Hidden/InternalErrorShader",
+    "Hidden/Internal-Colored",
+    "Hidden/BlitCopy",
+    "Hidden/BlitCopyDepth",
+    "Hidden/BlitCopyWithDepth",
+    "Hidden/Internal-ScreenSpaceShadows",
+    "Hidden/Internal-DepthNormalsTexture",
+    "Hidden/Internal-GUITexture",
+    "Hidden/Internal-GUITextureClip",
+    "Hidden/Internal-GUITextureClipText",
+    "Hidden/Internal-GUIRoundedRect",
+    "Hidden/Internal-GUIRoundedRectWithColorPerBorderRadius",
+    "Hidden/CubeBlend",
+    "Hidden/CubeBlur",
+    "Hidden/CubeCopy",
+    "Standard",
+    "Standard (Specular setup)",
+    "Unlit/Texture",
+    "Unlit/Color",
+    "Unlit/Transparent",
+    "Unlit/Transparent Cutout",
+    "Sprites/Default",
+    "Sprites/Diffuse",
+    "Sprites/Mask",
+    "UI/Default",
+    "UI/DefaultETC1",
+    "UI/Default Font",
+    "UI/Lit/Transparent",
+    "Skybox/Procedural",
+    "Skybox/6 Sided",
+    "Skybox/Cubemap",
+    "Skybox/Panoramic",
+    "Particles/Standard Unlit",
+    "Particles/Standard Surface",
+    "Mobile/Particles/Additive",
+    "Mobile/Particles/Alpha Blended",
+    "Legacy Shaders/Particles/Additive",
+    "Legacy Shaders/Particles/Alpha Blended",
+    "Mobile/Diffuse",
+    "Mobile/Bumped Diffuse",
+    "Legacy Shaders/Diffuse",
+    "Legacy Shaders/Specular",
+    "Legacy Shaders/Bumped Diffuse",
+    "Legacy Shaders/VertexLit",
+    "TextMeshPro/Distance Field",
+    "TextMeshPro/Mobile/Distance Field",
+    "TextMeshPro/Bitmap",
+    "TextMeshPro/Mobile/Bitmap",
+    "TextMeshPro/Sprite",
+];
+
+/// URP shaders included automatically whenever `com.unity.render-pipelines.universal` is installed.
+const ESSENTIAL_URP_SHADERS: &[&str] = &[
+    "Universal Render Pipeline/Lit",
+    "Universal Render Pipeline/Simple Lit",
+    "Universal Render Pipeline/Unlit",
+    "Universal Render Pipeline/Particles/Unlit",
+    "Universal Render Pipeline/Particles/Lit",
+    "Universal Render Pipeline/Particles/Simple Lit",
+    "Universal Render Pipeline/2D/Sprite-Lit-Default",
+    "Universal Render Pipeline/2D/Sprite-Unlit-Default",
+    "Universal Render Pipeline/2D/Sprite-Mask-Default",
+    "Hidden/Universal Render Pipeline/Blit",
+    "Hidden/Universal Render Pipeline/CopyColor",
+    "Hidden/Universal Render Pipeline/CopyDepth",
+    "Hidden/Universal Render Pipeline/FinalPost",
+    "Hidden/Universal Render Pipeline/UberPost",
+    "Hidden/Universal Render Pipeline/Bloom",
+    "Hidden/Universal Render Pipeline/LutBuilderLdr",
+    "Hidden/Universal Render Pipeline/FallbackError",
+    "Hidden/Universal Render Pipeline/CoreBlit",
+    "Hidden/Universal/FallbackError",
+    "Hidden/Core/FallbackError",
+    "Hidden/Core/Blit",
+    "Hidden/Universal Render Pipeline/2D/Light2D-Point",
+    "Hidden/Universal Render Pipeline/2D/Light2D-Shape",
+    "Hidden/Universal Render Pipeline/2D/Light2D-Point-Volumetric",
+    "Hidden/Universal Render Pipeline/2D/Light2D-Shape-Volumetric",
+    "Hidden/Universal Render Pipeline/2D/Shadow2D-Projected",
+    "Hidden/Universal Render Pipeline/2D/Shadow2D-Shadow-Sprite",
+    "Hidden/Universal Render Pipeline/2D/Shadow2D-Unshadow-Geometry",
+    "Hidden/Universal Render Pipeline/2D/Shadow2D-Unshadow-Sprite",
+];
+
+/// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
+pub fn precompile_project_shaders(
+    project: &Project,
+    target: &PrecompileTarget,
+    output_path: &Path,
+) -> Result<PrecompileSummary> {
+    let has_urp = project
+        .packages
+        .iter()
+        .any(|p| p.name == "com.unity.render-pipelines.universal");
+    let linear = project_uses_linear_color_space(project);
+    let active_pipeline = detect_active_pipeline(project, has_urp);
+
+    // 1. Locate Unity CGIncludes and built-in + project + package + generated shader roots.
+    let mut roots = vec![project.assets.clone()];
+    roots.extend(project.packages.iter().map(|p| p.root.clone()));
+    let generated = unbound_runtime::shader_declarations::generated_shaders(&project.root);
+    if generated.is_dir() {
+        roots.push(generated);
+    }
+
+    let mut cg_includes = project.install.data.join("CGIncludes");
+    match project.builtin_shaders() {
+        Ok(builtin) => {
+            if !cg_includes.join("UnityCG.cginc").is_file() {
+                cg_includes = builtin.cg_includes();
+            }
+            roots.extend(builtin.shader_roots());
+            if let Ok(ui_dir) = unbound_assets::builtin_shaders::write_generated(
+                &project.install.data,
+                &unbound_project::cache_root(),
+                &project.version.to_string(),
+            ) {
+                roots.push(ui_dir);
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "precompile_project_shaders: Unity built-in shaders unavailable ({err:#}); compiling project/package shaders only"
+            );
+        }
+    }
+
+    let rules = Some(SelectionRules::Unity6000_0);
+    let mut index = ShaderIndex::scan_with(&roots, rules, Some(unbound_project::is_unbound_dir));
+    index.set_pipeline(&active_pipeline);
+
+    // 2. Harvest project `.shader` GUIDs and `.mat` shader + keyword usage.
+    let guid_to_shader_name = collect_shader_guids(&roots);
+    let material_usage = harvest_material_keywords(project, &guid_to_shader_name);
+
+    // 3. Build the closed set of shader names to pack and precompile.
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    for &name in ESSENTIAL_BUILTIN_SHADERS {
+        if index.path_of(name).is_some() {
+            wanted.insert(name.to_string());
+        }
+    }
+    if has_urp {
+        for &name in ESSENTIAL_URP_SHADERS {
+            if index.path_of(name).is_some() {
+                wanted.insert(name.to_string());
+            }
+        }
+    }
+    // Include every `.shader` authored under Assets/ or explicitly discovered.
+    for path in collect_asset_shader_files(&project.assets, &target.extra_shader_files) {
+        if let Ok(bytes) = fs::read(&path) {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
+                wanted.insert(name.to_string());
+            }
+        }
+    }
+    // Include every shader referenced by a project material.
+    for name in material_usage.keys() {
+        if index.path_of(name).is_some() {
+            wanted.insert(name.clone());
+        }
+    }
+    // Expand transitive `Fallback` and `UsePass` dependencies under both Built-in and active RP.
+    let closed_shaders =
+        expand_shader_closure(&mut index, &wanted, &active_pipeline, target.device);
+
+    // 4. Read each selected shader's source & compute a bundle cache key.
+    let mut shader_sources: Vec<(String, PathBuf, Option<String>, String)> = Vec::new();
+    let mut name_to_guid: HashMap<String, String> = HashMap::new();
+    for (g, n) in &guid_to_shader_name {
+        name_to_guid.entry(n.clone()).or_insert_with(|| g.clone());
+    }
+
+    let mut cache_hasher = blake3::Hasher::new();
+    cache_hasher.update(&BUNDLE_FORMAT_VERSION.to_le_bytes());
+    cache_hasher.update(&unbound_shaders::FORMAT_VERSION.to_le_bytes());
+    cache_hasher.update(unbound_shaders::COMPILER.as_bytes());
+    cache_hasher.update(target.target_name.as_bytes());
+    cache_hasher.update(target.device.pragma_renderer().as_bytes());
+    cache_hasher.update(&[u8::from(linear), u8::from(has_urp)]);
+    cache_hasher.update(active_pipeline.as_bytes());
+    cache_hasher.update(project.version.to_string().as_bytes());
+
+    for name in &closed_shaders {
+        let Some(path) = index.path_of(name).cloned() else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        cache_hasher.update(name.as_bytes());
+        cache_hasher.update(b"\0");
+        cache_hasher.update(blake3::hash(&bytes).as_bytes());
+        if let Some(kw_sets) = material_usage.get(name) {
+            for kws in kw_sets {
+                for k in kws {
+                    cache_hasher.update(k.as_bytes());
+                    cache_hasher.update(b",");
+                }
+                cache_hasher.update(b";");
+            }
+        }
+        let guid = name_to_guid.get(name).cloned();
+        shader_sources.push((name.clone(), path, guid, text));
+    }
+
+    let bundle_key = cache_hasher.finalize().to_hex().to_string();
+    let bundle_cache_dir = unbound_project::cache_root().join("mobile-shader-bundles");
+    let cached_bundle_path = bundle_cache_dir.join(format!("{bundle_key}.ushader"));
+    if cached_bundle_path.is_file()
+        && let Ok(bytes) = fs::read(&cached_bundle_path)
+        && let Ok(decoded) = PrecompiledShaderBundle::decode(&bytes)
+    {
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(output_path, &bytes)
+            .with_context(|| format!("writing cached {}", output_path.display()))?;
+        return Ok(PrecompileSummary {
+            shader_count: decoded.shaders.len(),
+            variant_count: decoded.variants.len(),
+            bundle_bytes: bytes.len(),
+            from_cache: true,
+        });
+    }
+
+    // 5. Build compile jobs per pass (deduplicated by `program_key` + candidate keyword sets).
+    let settings = build_mobile_shader_settings(project, target, Some(cg_includes));
+    let (packed_entries, compile_jobs) = build_compile_jobs(
+        &shader_sources,
+        &material_usage,
+        &active_pipeline,
+        target.device,
+        linear,
+        has_urp,
+    );
+
+    // 6. Compile all pass variants in parallel using rayon + thread-local `ShaderCompiler`
+    //    backed by the shared on-disk shader cache.
+    let compiled_variants: Vec<PrecompiledVariant> = compile_jobs
+        .par_iter()
+        .map_init(
+            || ShaderCompiler::new(settings.clone()).ok(),
+            |compiler_opt, job| {
+                let Some(compiler) = compiler_opt.as_mut() else {
+                    return Vec::new();
+                };
+                compile_job_variants(compiler, job)
+            },
+        )
+        .flatten()
+        .collect();
+
+    let bundle = PrecompiledShaderBundle {
+        device: format!("{:?}", target.device),
+        unity_version: project.version.to_string(),
+        shaders: packed_entries,
+        variants: compiled_variants,
+        compute_kernels: Vec::new(),
+    };
+
+    let encoded = bundle.encode()?;
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(output_path, &encoded)
+        .with_context(|| format!("writing {}", output_path.display()))?;
+
+    // Save to host bundle cache atomically via temp file + rename.
+    if fs::create_dir_all(&bundle_cache_dir).is_ok() {
+        let tmp = bundle_cache_dir.join(format!("{bundle_key}.tmp.{}", std::process::id()));
+        if fs::write(&tmp, &encoded).is_ok() {
+            let _ = fs::rename(&tmp, &cached_bundle_path);
+        }
+    }
+
+    Ok(PrecompileSummary {
+        shader_count: bundle.shaders.len(),
+        variant_count: bundle.variants.len(),
+        bundle_bytes: encoded.len(),
+        from_cache: false,
+    })
+}
+
+fn build_mobile_shader_settings(
+    project: &Project,
+    target: &PrecompileTarget,
+    cg_includes: Option<PathBuf>,
+) -> Settings {
+    let v = project.version;
+    Settings {
+        includes: unbound_shaders::Includes {
+            project: project.root.clone(),
+            packages: project
+                .packages
+                .iter()
+                .map(|p| (p.name.clone(), p.root.clone()))
+                .collect(),
+            cg_includes,
+        },
+        unity_version: format!("{}{}{}", v.major, v.minor, v.patch)
+            .parse()
+            .unwrap_or(6000071),
+        cache_dir: Some(unbound_project::cache_root().join("shaders")),
+        platform_defines: project
+            .settings
+            .shader_defines(target.target_name, target.device)
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        device: target.device,
+        opengl_shading_language: false,
+    }
+}
+
+struct PassCompileJob {
+    shader_name: String,
+    program_key: String,
+    program: Program,
+    linear: bool,
+    candidate_keyword_sets: Vec<Vec<String>>,
+}
+
+fn build_compile_jobs(
+    shader_sources: &[(String, PathBuf, Option<String>, String)],
+    material_usage: &BTreeMap<String, BTreeSet<Vec<String>>>,
+    active_pipeline: &str,
+    device: GraphicsDevice,
+    linear: bool,
+    has_urp: bool,
+) -> (Vec<PackedShaderEntry>, Vec<PassCompileJob>) {
+    let mut entries = Vec::with_capacity(shader_sources.len());
+    let mut jobs_by_key: HashMap<(String, bool), PassCompileJob> = HashMap::new();
+    let renderer_name = device.pragma_renderer();
+
+    for (idx, (name, path, guid, source)) in shader_sources.iter().enumerate() {
+        let stripped = strip_shaderlab_for_bundle(source);
+        let safe_stem: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        entries.push(PackedShaderEntry {
+            name: name.clone(),
+            guid: guid.clone(),
+            virtual_path: format!("precompiled/{idx:04}_{safe_stem}.shader"),
+            stripped_shaderlab: stripped,
+        });
+
+        let Some(mut lab) = ShaderLab::parse_file_for_rules(
+            source,
+            path,
+            renderer_name,
+            Some(SelectionRules::Unity6000_0),
+        ) else {
+            continue;
+        };
+
+        // Select passes under the active pipeline (and built-in fallback if URP is active, since
+        // UI/Sprites/Blit/Skybox shaders have untagged SubShaders).
+        let mut pipelines_to_scan = vec![active_pipeline];
+        if !active_pipeline.is_empty() {
+            pipelines_to_scan.push("");
+        }
+
+        let mat_sets: Vec<Vec<String>> = material_usage
+            .get(name)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+
+        for pipe in pipelines_to_scan {
+            lab.select(pipe);
+            for pass in &lab.passes {
+                let Some(pass_prog) = pass.program.as_ref() else {
+                    continue;
+                };
+                let key = program_key(pass_prog.cg, &pass_prog.code);
+                let light_mode = pass.states.tags.get("LightMode").cloned();
+                let candidates =
+                    build_candidate_keyword_sets(name, light_mode.as_deref(), &mat_sets, has_urp);
+                let entry =
+                    jobs_by_key
+                        .entry((key.clone(), linear))
+                        .or_insert_with(|| PassCompileJob {
+                            shader_name: name.clone(),
+                            program_key: key,
+                            program: Program {
+                                file: path.clone(),
+                                source: pass_prog.code.clone(),
+                                cg: pass_prog.cg,
+                                light_mode,
+                            },
+                            linear,
+                            candidate_keyword_sets: Vec::new(),
+                        });
+                for set in candidates {
+                    if !entry.candidate_keyword_sets.contains(&set) {
+                        entry.candidate_keyword_sets.push(set);
+                    }
+                }
+            }
+        }
+    }
+
+    (entries, jobs_by_key.into_values().collect())
+}
+
+fn build_candidate_keyword_sets(
+    shader_name: &str,
+    light_mode: Option<&str>,
+    material_sets: &[Vec<String>],
+    has_urp: bool,
+) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    let mut push = |mut set: Vec<String>| {
+        set.sort();
+        set.dedup();
+        if seen.insert(set.clone()) {
+            out.push(set);
+        }
+    };
+
+    // Always include base variant (`[]`) and every exact material keyword set.
+    push(Vec::new());
+    for m in material_sets {
+        push(m.clone());
+    }
+
+    // Dynamic global keywords toggled by FrameBuilder / Built-in RP / URP / CanvasRenderer.
+    let mode_lower = light_mode.unwrap_or("").to_ascii_lowercase();
+    let is_ui = shader_name.starts_with("UI/")
+        || shader_name.starts_with("TextMeshPro/")
+        || shader_name.starts_with("Sprites/");
+
+    let mut base_sets: Vec<Vec<String>> = vec![Vec::new()];
+    for m in material_sets.iter().take(12) {
+        if !m.is_empty() {
+            base_sets.push(m.clone());
+        }
+    }
+
+    let mut dynamic_extras: Vec<&[&str]> = Vec::new();
+    if is_ui {
+        dynamic_extras.push(&["UNITY_UI_CLIP_RECT"]);
+        dynamic_extras.push(&["UNITY_UI_ALPHACLIP"]);
+        dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP"]);
+    }
+    if mode_lower == "forwardbase" || mode_lower.is_empty() {
+        dynamic_extras.push(&["DIRECTIONAL"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_LINEAR"]);
+        dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN", "FOG_EXP2"]);
+        dynamic_extras.push(&["DIRECTIONAL", "FOG_LINEAR"]);
+        dynamic_extras.push(&["DIRECTIONAL", "FOG_EXP2"]);
+    }
+    if mode_lower == "forwardadd" {
+        dynamic_extras.push(&["POINT"]);
+        dynamic_extras.push(&["SPOT"]);
+        dynamic_extras.push(&["DIRECTIONAL"]);
+        dynamic_extras.push(&["POINT", "SHADOWS_CUBE"]);
+        dynamic_extras.push(&["SPOT", "SHADOWS_DEPTH"]);
+    }
+    if mode_lower == "shadowcaster" {
+        dynamic_extras.push(&["SHADOWS_DEPTH"]);
+        dynamic_extras.push(&["SHADOWS_CUBE"]);
+    }
+    if shader_name == "Hidden/Internal-ScreenSpaceShadows" {
+        dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE"]);
+        dynamic_extras.push(&["SHADOWS_SPLIT_SPHERES"]);
+        dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE", "SHADOWS_SPLIT_SPHERES"]);
+    }
+    if has_urp
+        && (mode_lower == "universalforward"
+            || mode_lower == "universalforwardonly"
+            || mode_lower == "universal2d")
+    {
+        dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS"]);
+        dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE"]);
+        dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
+        dynamic_extras.push(&["_ADDITIONAL_LIGHTS"]);
+        dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
+        dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
+    }
+
+    for base in &base_sets {
+        for extra in &dynamic_extras {
+            let mut combined = base.clone();
+            combined.extend(extra.iter().map(|s| (*s).to_string()));
+            push(combined);
+        }
+    }
+
+    out
+}
+
+fn compile_job_variants(
+    compiler: &mut ShaderCompiler,
+    job: &PassCompileJob,
+) -> Vec<PrecompiledVariant> {
+    let Ok(pragmas) = compiler.pragmas(&job.program, job.linear) else {
+        return Vec::new();
+    };
+    if pragmas.unsupported.is_some() || pragmas.vertex.is_none() || pragmas.fragment.is_none() {
+        return Vec::new();
+    }
+
+    // Deduplicate candidate keyword sets through `pragmas.select` BEFORE calling glslang/naga.
+    let mut unique_selected: Vec<Vec<String>> = Vec::new();
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    for cand in &job.candidate_keyword_sets {
+        let mut selected = pragmas.select(cand);
+        selected.sort();
+        selected.dedup();
+        if seen.insert(selected.clone()) {
+            unique_selected.push(selected);
+        }
+    }
+
+    let mut out = Vec::new();
+    for selected in unique_selected {
+        match compiler.compile(&job.program, &selected, job.linear) {
+            Ok(compiled) => {
+                out.push(PrecompiledVariant {
+                    shader_name: job.shader_name.clone(),
+                    program_key: job.program_key.clone(),
+                    keywords: selected,
+                    linear: job.linear,
+                    uav_formats: Vec::new(),
+                    compiled: (*compiled).clone(),
+                });
+            }
+            Err(err) => {
+                tracing::debug!(
+                    "precompile skip `{}` (keywords={:?}, linear={}): {err:#}",
+                    job.shader_name,
+                    selected,
+                    job.linear
+                );
+            }
+        }
+    }
+    out
+}
+
+fn expand_shader_closure(
+    index: &mut ShaderIndex,
+    seed: &BTreeSet<String>,
+    active_pipeline: &str,
+    device: GraphicsDevice,
+) -> BTreeSet<String> {
+    let mut closed = BTreeSet::new();
+    let mut queue: Vec<String> = seed.iter().cloned().collect();
+    let renderer_name = device.pragma_renderer();
+
+    while let Some(name) = queue.pop() {
+        if !closed.insert(name.clone()) {
+            continue;
+        }
+        let Some(path) = index.path_of(&name).cloned() else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let Some(mut lab) = ShaderLab::parse_file_for_rules(
+            &text,
+            &path,
+            renderer_name,
+            Some(SelectionRules::Unity6000_0),
+        ) else {
+            continue;
+        };
+        if let Some(fb) = &lab.fallback
+            && !fb.eq_ignore_ascii_case("off")
+            && index.path_of(fb).is_some()
+            && !closed.contains(fb)
+        {
+            queue.push(fb.clone());
+        }
+        for pipe in [active_pipeline, ""] {
+            lab.select(pipe);
+            for pass in &lab.passes {
+                if let Some(use_pass) = &pass.use_pass
+                    && let Some((target_shader, _)) = use_pass.rsplit_once('/')
+                    && index.path_of(target_shader).is_some()
+                    && !closed.contains(target_shader)
+                {
+                    queue.push(target_shader.to_string());
+                }
+            }
+        }
+    }
+    closed
+}
+
+fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
+            {
+                continue;
+            }
+            let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+            let Ok(meta_text) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Some(guid) = extract_meta_guid(&meta_text) else {
+                continue;
+            };
+            if let Ok(bytes) = fs::read(path) {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
+                    map.insert(guid.to_ascii_lowercase(), name.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn extract_meta_guid(meta_text: &str) -> Option<String> {
+    for line in meta_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("guid:") {
+            let g = rest.trim();
+            if !g.is_empty() {
+                return Some(g.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn collect_asset_shader_files(assets_dir: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = BTreeSet::new();
+    for p in extra {
+        if p.is_file() {
+            out.insert(p.clone());
+        }
+    }
+    if assets_dir.is_dir() {
+        for entry in WalkDir::new(assets_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
+            {
+                out.insert(path.to_path_buf());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn harvest_material_keywords(
+    project: &Project,
+    guid_to_shader_name: &HashMap<String, String>,
+) -> BTreeMap<String, BTreeSet<Vec<String>>> {
+    let mut out: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+    let mut scan_roots = vec![project.assets.clone()];
+    for pkg in &project.packages {
+        scan_roots.push(pkg.root.clone());
+    }
+
+    for root in scan_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mat"))
+            {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(docs) = unbound_yaml::parse_documents(&text) else {
+                continue;
+            };
+            for doc in docs {
+                if doc.type_name != "Material" {
+                    continue;
+                }
+                let mat = &doc.body;
+                let Some(shader_ref) = mat.get("m_Shader") else {
+                    continue;
+                };
+                let shader_name = resolve_material_shader_name(shader_ref, guid_to_shader_name);
+                let Some(shader_name) = shader_name else {
+                    continue;
+                };
+                let mut kws = Vec::new();
+                if let Some(arr) = mat.get("m_ValidKeywords").and_then(|v| v.as_seq()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str()
+                            && !s.is_empty()
+                        {
+                            kws.push(s.to_string());
+                        }
+                    }
+                }
+                if let Some(legacy) = mat.get("m_ShaderKeywords").and_then(|v| v.as_str()) {
+                    for s in legacy.split_whitespace() {
+                        if !s.is_empty() {
+                            kws.push(s.to_string());
+                        }
+                    }
+                }
+                kws.sort();
+                kws.dedup();
+                out.entry(shader_name).or_default().insert(kws);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_material_shader_name(
+    shader_ref: &unbound_yaml::Value,
+    guid_to_shader_name: &HashMap<String, String>,
+) -> Option<String> {
+    let guid = shader_ref
+        .get("guid")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let file_id = shader_ref
+        .get("fileID")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if !guid.is_empty()
+        && guid != "0000000000000000f000000000000000"
+        && guid != "0000000000000000e000000000000000"
+    {
+        if let Some(name) = guid_to_shader_name.get(&guid) {
+            return Some(name.clone());
+        }
+    }
+    builtin_shader_name_for_file_id(file_id).map(String::from)
+}
+
+fn builtin_shader_name_for_file_id(file_id: i64) -> Option<&'static str> {
+    match file_id {
+        46 => Some("Standard"),
+        45 => Some("Standard (Specular setup)"),
+        103 => Some("Skybox/Cubemap"),
+        104 => Some("Skybox/6 Sided"),
+        105 => Some("Skybox/Panoramic"),
+        106 => Some("Skybox/Procedural"),
+        200 => Some("Particles/Standard Unlit"),
+        201 => Some("Particles/Standard Surface"),
+        10750 => Some("Unlit/Texture"),
+        10751 => Some("Unlit/Transparent"),
+        10752 => Some("Unlit/Transparent Cutout"),
+        10753 => Some("Sprites/Default"),
+        10755 => Some("Sprites/Mask"),
+        10770 => Some("UI/Default"),
+        10771 => Some("UI/DefaultETC1"),
+        10782 => Some("UI/Default Font"),
+        _ => None,
+    }
+}
+
+fn project_uses_linear_color_space(project: &Project) -> bool {
+    let ps = project
+        .root
+        .join("ProjectSettings")
+        .join("ProjectSettings.asset");
+    let Ok(text) = fs::read_to_string(ps) else {
+        return true;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("m_ActiveColorSpace:") {
+            return rest.trim() == "1";
+        }
+    }
+    true
+}
+
+fn detect_active_pipeline(project: &Project, has_urp: bool) -> String {
+    if !has_urp {
+        return String::new();
+    }
+    let gs = project
+        .root
+        .join("ProjectSettings")
+        .join("GraphicsSettings.asset");
+    if let Ok(text) = fs::read_to_string(gs) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("m_CustomRenderPipeline:")
+                && rest.contains("guid:")
+                && !rest.contains("fileID: 0")
+            {
+                return "UniversalPipeline".to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_precompile_compiles_shader_and_round_trips_bundle() {
+        let tmp =
+            std::env::temp_dir().join(format!("unbound_precompile_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let shader_path = tmp.join("SimpleUnlit.shader");
+        let source = r#"Shader "Test/HostPrecompileUnlit" {
+            Properties {
+                _Color ("Color", Color) = (1, 1, 1, 1)
+            }
+            SubShader {
+                Tags { "RenderType"="Opaque" }
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ TINT_HALF
+                    float4 _Color;
+                    struct appdata { float4 vertex : POSITION; };
+                    struct v2f { float4 pos : SV_POSITION; };
+                    v2f vert(appdata v) {
+                        v2f o;
+                        o.pos = v.vertex;
+                        return o;
+                    }
+                    float4 frag(v2f i) : SV_Target {
+                        #ifdef TINT_HALF
+                        return _Color * 0.5;
+                        #else
+                        return _Color;
+                        #endif
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        fs::write(&shader_path, source).unwrap();
+
+        let mut mat_usage = BTreeMap::new();
+        let mut kws = BTreeSet::new();
+        kws.insert(vec!["TINT_HALF".to_string()]);
+        mat_usage.insert("Test/HostPrecompileUnlit".to_string(), kws);
+
+        let sources = vec![(
+            "Test/HostPrecompileUnlit".to_string(),
+            shader_path.clone(),
+            Some("deadbeef".to_string()),
+            source.to_string(),
+        )];
+        let (entries, jobs) =
+            build_compile_jobs(&sources, &mat_usage, "", GraphicsDevice::Metal, true, false);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(jobs.len(), 1);
+
+        let settings = Settings {
+            unity_version: 6000071,
+            device: GraphicsDevice::Metal,
+            ..Default::default()
+        };
+        let mut compiler = ShaderCompiler::new(settings).unwrap();
+        let variants = compile_job_variants(&mut compiler, &jobs[0]);
+        assert_eq!(variants.len(), 2, "expected base and TINT_HALF variants");
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Metal".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: entries,
+            variants,
+            compute_kernels: Vec::new(),
+        };
+        let encoded = bundle.encode().unwrap();
+        let decoded = PrecompiledShaderBundle::decode(&encoded).unwrap();
+        assert_eq!(decoded.shaders.len(), 1);
+        assert_eq!(decoded.variants.len(), 2);
+
+        let mut idx = decoded.build_shader_index(Some(SelectionRules::Unity6000_0));
+        let lab = idx.get("Test/HostPrecompileUnlit").unwrap();
+        let prog = Program {
+            file: PathBuf::from("precompiled/0000_Test_HostPrecompileUnlit.shader"),
+            source: lab.passes[0].program.as_ref().unwrap().code.clone(),
+            cg: lab.passes[0].program.as_ref().unwrap().cg,
+            light_mode: None,
+        };
+        let lookup = unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(decoded);
+        let base = lookup
+            .lookup_graphics("Test/HostPrecompileUnlit", &prog, &[], true, &[])
+            .unwrap();
+        let half = lookup
+            .lookup_graphics(
+                "Test/HostPrecompileUnlit",
+                &prog,
+                &["TINT_HALF".to_string()],
+                true,
+                &[],
+            )
+            .unwrap();
+        assert_ne!(base.fragment, half.fragment);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

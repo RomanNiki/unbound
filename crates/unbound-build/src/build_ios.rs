@@ -1503,6 +1503,28 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         serde_json::to_string_pretty(&manifest)?,
     )?;
 
+    let shader_bundle_path = unbound_data_dir.join("shaders.ushader");
+    let shader_summary = crate::shader_precompile::precompile_project_shaders(
+        &project,
+        &crate::shader_precompile::PrecompileTarget {
+            target_name: "ios",
+            device: unbound_graphics::GraphicsDevice::Metal,
+            extra_shader_files: Vec::new(),
+        },
+        &shader_bundle_path,
+    )?;
+    println!(
+        "Precompiled iOS shaders: shaders={}, variants={}, size={:.1} KiB{}",
+        shader_summary.shader_count,
+        shader_summary.variant_count,
+        shader_summary.bundle_bytes as f64 / 1024.0,
+        if shader_summary.from_cache {
+            " (cached)"
+        } else {
+            ""
+        }
+    );
+
     // 4. Cross-compile `crates/unbound-ios` -> `Libraries/libunbound_ios.a`.
     let staticlib = build_unbound_ios_staticlib(&toolchain, sdk, args.release)?;
     let libs_dir = xcode_dir.join("Libraries");

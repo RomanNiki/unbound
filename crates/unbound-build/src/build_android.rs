@@ -913,6 +913,28 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         serde_json::to_vec_pretty(&manifest)?,
     )?;
 
+    let shader_bundle_path = unbound_assets.join("shaders.ushader");
+    let shader_summary = crate::shader_precompile::precompile_project_shaders(
+        &project,
+        &crate::shader_precompile::PrecompileTarget {
+            target_name: "android",
+            device: unbound_graphics::GraphicsDevice::Vulkan,
+            extra_shader_files: Vec::new(),
+        },
+        &shader_bundle_path,
+    )?;
+    println!(
+        "Precompiled Android shaders: shaders={}, variants={}, size={:.1} KiB{}",
+        shader_summary.shader_count,
+        shader_summary.variant_count,
+        shader_summary.bundle_bytes as f64 / 1024.0,
+        if shader_summary.from_cache {
+            " (cached)"
+        } else {
+            ""
+        }
+    );
+
     // 5. Stage base resources (`strings.xml`) and Java compatibility layer (`com.unity3d.player.*`
     //    + `com.unbound.android.UnboundProxyHandler` + project `.java` sources).
     let screen_orientation =

@@ -7,3 +7,4 @@ pub mod build_android_gradle;
 pub mod build_ios;
 pub mod build_ios_assets;
 pub mod il_passes;
+pub mod shader_precompile;

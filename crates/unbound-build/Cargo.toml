@@ -19,8 +19,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 unbound-assets.workspace = true
 unbound-bundle.workspace = true
 unbound-compat.workspace = true
+unbound-graphics.workspace = true
 unbound-host.workspace = true
 unbound-project.workspace = true
 unbound-runtime.workspace = true
 unbound-scene.workspace = true
+unbound-shaders.workspace = true
 unbound-yaml.workspace = true
