@@ -114,14 +114,44 @@ public sealed class ILPostProcessing
         }
         // Check the on-disk ILPP cache before loading processor assemblies into a collectible
         // AssemblyLoadContext (which otherwise allocates, reflects, and triggers GC on unload).
+        // Memoize per-path existence and hashes once per Run so 290 assemblies x ~150 shared
+        // references do not repeat tens of thousands of symlink-resolving stat/hash lookups.
+        var refHashMemo = new ConcurrentDictionary<string, string?>(StringComparer.Ordinal);
+        string? MemoizedRefHash(string path) => refHashMemo.GetOrAdd(path, p =>
+        {
+            if (!File.Exists(p)) return null;
+            return Path.GetFileName(p) + "=" + FileHash(p, hashCache);
+        });
         var pending = new ConcurrentBag<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)>();
         System.Threading.Tasks.Parallel.ForEach(work, spec =>
         {
             var result = results[spec.Name];
             var dll = result.UnprocessedDll!;
-            var refs = references(spec, request).Select(p => Named(p, named)).ToArray();
-            var key = Hash(FormatVersion + "\n" + configurationKey + "\n" + FileHash(dll, hashCache) + "\n" + string.Join(";", spec.Defines) + "\n" +
-                string.Join("\n", refs.Where(File.Exists).Select(r => Path.GetFileName(r) + "=" + FileHash(r, hashCache))));
+            var rawRefs = references(spec, request);
+            var refs = new string[rawRefs.Count];
+            var keyBuilder = new StringBuilder(512 + rawRefs.Count * 80);
+            keyBuilder.Append(FormatVersion).Append('\n')
+                .Append(configurationKey).Append('\n')
+                .Append(FileHash(dll, hashCache)).Append('\n');
+            for (int i = 0; i < spec.Defines.Count; i++)
+            {
+                if (i > 0) keyBuilder.Append(';');
+                keyBuilder.Append(spec.Defines[i]);
+            }
+            keyBuilder.Append('\n');
+            bool firstRef = true;
+            for (int i = 0; i < rawRefs.Count; i++)
+            {
+                var namedRef = Named(rawRefs[i], named);
+                refs[i] = namedRef;
+                if (MemoizedRefHash(namedRef) is { } entry)
+                {
+                    if (!firstRef) keyBuilder.Append('\n');
+                    firstRef = false;
+                    keyBuilder.Append(entry);
+                }
+            }
+            var key = Hash(keyBuilder.ToString());
             var outputDll = Path.Combine(Path.GetDirectoryName(dll)!, Path.GetFileNameWithoutExtension(dll) + "." + key.Substring(0, 16) + ".pp.dll");
             var outputPdb = Path.ChangeExtension(outputDll, ".pdb");
             var unchangedMarker = Path.ChangeExtension(outputDll, ".unchanged");

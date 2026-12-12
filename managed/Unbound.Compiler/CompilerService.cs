@@ -31,15 +31,25 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-11";
+    const string FormatVersion = "unbound-compiler-12";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
 
     /// <summary>Caps simultaneous in-flight Roslyn compilations during cold builds so large
-    /// multi-assembly projects do not accumulate dozens of concurrent syntax/semantic graphs in RAM
-    /// (each compilation still runs with <c>concurrentBuild: true</c> internally).</summary>
-    static readonly int MaxConcurrentCompiles = Math.Clamp(Environment.ProcessorCount / 4, 2, 6);
+    /// multi-assembly projects saturate multi-core hosts without accumulating dozens of concurrent
+    /// syntax/semantic graphs in RAM.</summary>
+    static readonly int MaxConcurrentCompiles = Math.Clamp(Environment.ProcessorCount * 3 / 4, 2, 12);
+
+    /// <summary>Bounded DAG worker threads (fast cache hits run without taking a Roslyn compile slot).</summary>
+    static readonly int MaxDagWorkers = Math.Clamp(Environment.ProcessorCount, 2, 12);
+
+    /// <summary>Source file threshold above which per-assembly Roslyn <c>concurrentBuild</c> is enabled;
+    /// smaller assemblies run single-threaded inside Roslyn while multiple assemblies compile in parallel.</summary>
+    const int ConcurrentBuildSourceThreshold = 32;
+
+    /// <summary>Source file threshold above which per-assembly source hashing/parsing fans out across the ThreadPool.</summary>
+    const int ParallelSourceFileThreshold = 16;
 
     readonly ConcurrentDictionary<string, AssemblyState> _states = new();
     readonly ILPostProcessing _ilpp = new();
@@ -78,7 +88,10 @@ public sealed partial class CompilerService
                 GeneratorsKey = null;
                 if (releaseInterface) Interface = null;
                 foreach (var source in Sources.Values)
+                {
                     source.Tree = null;
+                    source.PendingBytes = null;
+                }
             }
         }
     }
@@ -89,6 +102,9 @@ public sealed partial class CompilerService
         public required string Hash;
         /// <summary>Parsed only when the assembly is compiled: a cache hit needs the hash alone.</summary>
         public SyntaxTree? Tree;
+        /// <summary>Transient file bytes retained from hashing through parsing and source-store
+        /// persistence within a single compile, avoiding triple disk reads and SHA-256 passes.</summary>
+        public byte[]? PendingBytes;
     }
 
     sealed class FileReference
@@ -97,31 +113,186 @@ public sealed partial class CompilerService
         public required MetadataReference Reference;
     }
 
+    /// <summary>Per-<see cref="Compile"/> batch caches shared across all assemblies in the DAG:
+    /// precomputed reference identity blocks, deduplicated <see cref="MetadataReference"/> instances,
+    /// and cached <see cref="System.Diagnostics.ConditionalAttribute"/> metadata scans.</summary>
+    sealed class CompileBatch
+    {
+        public readonly FileHashCache HashCache;
+        public readonly ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine> CliCache = new();
+        public readonly string BclIdentitiesBlock;
+        public readonly string NetStandardIdentitiesBlock;
+        public readonly string EngineIdentitiesBlock;
+        public readonly string RuntimeEngineIdentitiesBlock;
+        public readonly string RequestOptionsBlock;
+        public readonly string RequestAnalyzersBlock;
+        public readonly bool RequestAnalyzersDefineIndependent;
+
+        readonly ConcurrentDictionary<string, Lazy<MetadataReference>> _sharedRefs = new(StringComparer.Ordinal);
+        readonly ConcurrentDictionary<string, Lazy<ImmutableArray<string>>> _conditionalSymbols = new(StringComparer.Ordinal);
+        readonly Lazy<MetadataReference[]> _bclRefs;
+        readonly Lazy<MetadataReference[]> _netStandardRefs;
+        readonly Lazy<MetadataReference[]> _engineRefs;
+        readonly Lazy<MetadataReference[]> _runtimeEngineRefs;
+        readonly Lazy<ImmutableArray<string>> _bclConditionals;
+        readonly Lazy<ImmutableArray<string>> _netStandardConditionals;
+        readonly Lazy<ImmutableArray<string>> _engineConditionals;
+        readonly Lazy<ImmutableArray<string>> _runtimeEngineConditionals;
+        readonly string _sourcesStoreDir;
+        int _sourcesDirCreated;
+
+        public CompileBatch(CompileRequest request, FileHashCache hashCache)
+        {
+            HashCache = hashCache;
+            _sourcesStoreDir = Path.Combine(request.CacheDir, "sources");
+
+            BclIdentitiesBlock = JoinIdentities(request.BclReferences, hashCache);
+            NetStandardIdentitiesBlock = JoinIdentities(request.NetStandardReferences, hashCache);
+            EngineIdentitiesBlock = JoinIdentities(request.EngineReferences, hashCache);
+            RuntimeEngineIdentitiesBlock = JoinIdentities(request.RuntimeEngineReferences, hashCache);
+
+            var optSb = new StringBuilder();
+            foreach (var option in request.CompilerOptions)
+                optSb.Append(option).Append('\n');
+            RequestOptionsBlock = optSb.ToString();
+
+            var analyzerSb = new StringBuilder();
+            foreach (var analyzer in request.Analyzers)
+                analyzerSb.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
+            RequestAnalyzersBlock = analyzerSb.ToString();
+
+            RequestAnalyzersDefineIndependent = true;
+            foreach (var analyzer in request.Analyzers)
+            {
+                if (!DefineSensitivityCache.IsEligible(new AssemblySpec(), new CompileRequest { Analyzers = { analyzer } }))
+                {
+                    RequestAnalyzersDefineIndependent = false;
+                    break;
+                }
+            }
+
+            _bclRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.BclReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+            _netStandardRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+            _engineRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.EngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+            _runtimeEngineRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.RuntimeEngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+
+            _bclConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.BclReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+            _netStandardConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+            _engineConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.EngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+            _runtimeEngineConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.RuntimeEngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+        }
+
+        static string JoinIdentities(List<string> paths, FileHashCache hashCache)
+        {
+            if (paths.Count == 0) return "";
+            var sb = new StringBuilder(paths.Count * 96);
+            foreach (var path in paths)
+                sb.Append(hashCache.GetFileIdentity(path)).Append('\n');
+            return sb.ToString();
+        }
+
+        MetadataReference[] BuildRefs(List<string> paths)
+        {
+            if (paths.Count == 0) return Array.Empty<MetadataReference>();
+            var arr = new MetadataReference[paths.Count];
+            for (int i = 0; i < paths.Count; i++)
+                arr[i] = GetFileRef(paths[i]);
+            return arr;
+        }
+
+        ImmutableArray<string> UnionConditionals(List<string> paths)
+        {
+            if (paths.Count == 0) return ImmutableArray<string>.Empty;
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var path in paths)
+            {
+                foreach (var sym in GetFileConditionalSymbols(path))
+                    set.Add(sym);
+            }
+            if (set.Count == 0) return ImmutableArray<string>.Empty;
+            var arr = set.ToArray();
+            Array.Sort(arr, StringComparer.Ordinal);
+            return ImmutableArray.Create(arr);
+        }
+
+        public MetadataReference GetFileRef(string path) =>
+            _sharedRefs.GetOrAdd(path, static p => new Lazy<MetadataReference>(
+                () => MetadataReference.CreateFromFile(p),
+                LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+        public MetadataReference[] GetBclRefs(bool netStandard) =>
+            netStandard ? _netStandardRefs.Value : _bclRefs.Value;
+
+        public MetadataReference[] GetEngineRefs(AssemblySpec spec) =>
+            spec.NoEngineReferences ? Array.Empty<MetadataReference>()
+            : spec.EditorOnly ? _engineRefs.Value
+            : _runtimeEngineRefs.Value;
+
+        public ImmutableArray<string> GetFileConditionalSymbols(string path) =>
+            _conditionalSymbols.GetOrAdd(path, static p => new Lazy<ImmutableArray<string>>(
+                () => DefineSensitivityCache.ScanConditionalSymbolsFromFile(p),
+                LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+        public void CollectReferenceConditionalSymbols(
+            AssemblySpec spec,
+            AssemblyResult[] dependencies,
+            Func<string, string?> getDepRefDll,
+            HashSet<string> sink)
+        {
+            foreach (var sym in (spec.NetStandard ? _netStandardConditionals.Value : _bclConditionals.Value))
+                sink.Add(sym);
+            if (!spec.NoEngineReferences)
+            {
+                foreach (var sym in (spec.EditorOnly ? _engineConditionals.Value : _runtimeEngineConditionals.Value))
+                    sink.Add(sym);
+            }
+            foreach (var plugin in spec.Plugins)
+                foreach (var sym in GetFileConditionalSymbols(plugin))
+                    sink.Add(sym);
+            foreach (var aliased in spec.AliasedReferences)
+                foreach (var sym in GetFileConditionalSymbols(aliased.Path))
+                    sink.Add(sym);
+            foreach (var dep in dependencies)
+            {
+                var refDll = getDepRefDll(dep.Name);
+                if (!string.IsNullOrEmpty(refDll))
+                {
+                    foreach (var sym in GetFileConditionalSymbols(refDll))
+                        sink.Add(sym);
+                }
+            }
+        }
+
+        public string EnsureSourcesStoreDir()
+        {
+            if (Volatile.Read(ref _sourcesDirCreated) == 0
+                && Interlocked.CompareExchange(ref _sourcesDirCreated, 1, 0) == 0)
+            {
+                Directory.CreateDirectory(_sourcesStoreDir);
+            }
+            return _sourcesStoreDir;
+        }
+    }
+
     public CompileResponse Compile(CompileRequest request)
     {
         lock (_lock)
         {
             var watch = Stopwatch.StartNew();
             var hashCache = FileHashCache.Load(request.CacheDir);
-            var cliCache = new ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine>();
+            var batch = new CompileBatch(request, hashCache);
             using var compileSlots = new SemaphoreSlim(MaxConcurrentCompiles, MaxConcurrentCompiles);
-            var tasks = new Dictionary<string, Task<AssemblyResult>>();
+            int count = request.Assemblies.Count;
+            var resultsByIndex = new AssemblyResult[count];
             try
             {
-                foreach (var spec in request.Assemblies)
+                if (count > 0)
                 {
-                    var dependencies = spec.References
-                        .Where(tasks.ContainsKey)
-                        .Select(r => (Name: r, Task: tasks[r]))
-                        .ToArray();
-                    tasks[spec.Name] = Task.Run(async () =>
-                    {
-                        await Task.WhenAll(dependencies.Select(d => d.Task)).ConfigureAwait(false);
-                        return await CompileOneAsync(spec, request, dependencies.Select(d => d.Task.Result).ToArray(), compileSlots, hashCache, cliCache).ConfigureAwait(false);
-                    });
+                    RunDagCompiled(request, batch, compileSlots, resultsByIndex);
                 }
-                Task.WaitAll(tasks.Values.ToArray());
-                var results = request.Assemblies.ToDictionary(a => a.Name, a => tasks[a.Name].Result);
+                var results = new Dictionary<string, AssemblyResult>(count, StringComparer.Ordinal);
+                for (int i = 0; i < count; i++)
+                    results[request.Assemblies[i].Name] = resultsByIndex[i];
                 _ilpp.Run(request, results, PostProcessingReferences, hashCache);
             }
             finally
@@ -133,9 +304,9 @@ public sealed partial class CompilerService
                 ReleaseTransientStateLocked();
             }
             var response = new CompileResponse();
-            foreach (var spec in request.Assemblies)
+            for (int i = 0; i < count; i++)
             {
-                var result = tasks[spec.Name].Result;
+                var result = resultsByIndex[i];
                 response.Assemblies.Add(result);
                 switch (result.Status)
                 {
@@ -153,6 +324,155 @@ public sealed partial class CompilerService
             }
             response.Milliseconds = watch.ElapsedMilliseconds;
             return response;
+        }
+    }
+
+    /// <summary>Executes the assembly compilation DAG using a bounded worker pool ordered by
+    /// critical-path priority (longest downstream chain + dependent weight + source file count),
+    /// ensuring root/core assemblies unblock downstream waves immediately.</summary>
+    void RunDagCompiled(
+        CompileRequest request,
+        CompileBatch batch,
+        SemaphoreSlim compileSlots,
+        AssemblyResult[] resultsByIndex)
+    {
+        int count = request.Assemblies.Count;
+        var nameToIndex = new Dictionary<string, int>(count, StringComparer.Ordinal);
+        for (int i = 0; i < count; i++)
+            nameToIndex[request.Assemblies[i].Name] = i;
+
+        var inRequestDeps = new int[count][];
+        var dependents = new List<int>[count];
+        for (int i = 0; i < count; i++) dependents[i] = new List<int>();
+        var remainingDeps = new int[count];
+
+        for (int i = 0; i < count; i++)
+        {
+            var spec = request.Assemblies[i];
+            if (spec.References.Count == 0)
+            {
+                inRequestDeps[i] = Array.Empty<int>();
+                continue;
+            }
+            var deps = new List<int>(spec.References.Count);
+            HashSet<int>? seen = null;
+            foreach (var r in spec.References)
+            {
+                if (!nameToIndex.TryGetValue(r, out int depIdx) || depIdx == i)
+                    continue;
+                if (deps.Count > 0)
+                {
+                    seen ??= new HashSet<int>(deps);
+                    if (!seen.Add(depIdx)) continue;
+                }
+                deps.Add(depIdx);
+                dependents[depIdx].Add(i);
+            }
+            inRequestDeps[i] = deps.Count == 0 ? Array.Empty<int>() : deps.ToArray();
+            remainingDeps[i] = inRequestDeps[i].Length;
+        }
+
+        // Compute critical-path height and immediate+transitive downstream weight for priority scheduling.
+        var height = new int[count];
+        var weight = new int[count];
+        var visitState = new byte[count]; // 0 = unvisited, 1 = visiting, 2 = done
+        void ComputeMetrics(int u)
+        {
+            if (visitState[u] != 0) return;
+            visitState[u] = 1;
+            int maxChildHeight = 0;
+            int childWeight = 0;
+            foreach (var v in dependents[u])
+            {
+                if (visitState[v] == 0) ComputeMetrics(v);
+                if (visitState[v] == 2)
+                {
+                    if (height[v] + 1 > maxChildHeight) maxChildHeight = height[v] + 1;
+                    childWeight += 1 + weight[v];
+                }
+            }
+            height[u] = maxChildHeight;
+            weight[u] = childWeight;
+            visitState[u] = 2;
+        }
+        for (int i = 0; i < count; i++) ComputeMetrics(i);
+
+        var priorities = new long[count];
+        for (int i = 0; i < count; i++)
+        {
+            priorities[i] = ((long)height[i] * 1_000_000L)
+                + ((long)Math.Min(weight[i], 999) * 1_000L)
+                + Math.Min(request.Assemblies[i].Sources.Count, 999);
+        }
+
+        var queueLock = new object();
+        var ready = new PriorityQueue<int, long>(count);
+        for (int i = 0; i < count; i++)
+        {
+            if (remainingDeps[i] == 0)
+                ready.Enqueue(i, -priorities[i]);
+        }
+
+        int completed = 0;
+        int inFlight = 0;
+        int workerCount = Math.Min(count, MaxDagWorkers);
+        var workers = new Task[workerCount];
+        for (int w = 0; w < workerCount; w++)
+        {
+            workers[w] = Task.Run(() =>
+            {
+                while (true)
+                {
+                    int idx;
+                    lock (queueLock)
+                    {
+                        while (ready.Count == 0)
+                        {
+                            if (completed == count || inFlight == 0)
+                                return;
+                            Monitor.Wait(queueLock);
+                        }
+                        idx = ready.Dequeue();
+                        inFlight++;
+                    }
+
+                    var depIndices = inRequestDeps[idx];
+                    var depResults = depIndices.Length == 0
+                        ? Array.Empty<AssemblyResult>()
+                        : new AssemblyResult[depIndices.Length];
+                    for (int d = 0; d < depIndices.Length; d++)
+                        depResults[d] = resultsByIndex[depIndices[d]];
+
+                    var res = CompileOne(request.Assemblies[idx], request, depResults, compileSlots, batch);
+
+                    lock (queueLock)
+                    {
+                        resultsByIndex[idx] = res;
+                        inFlight--;
+                        completed++;
+                        foreach (var dep in dependents[idx])
+                        {
+                            if (--remainingDeps[dep] == 0)
+                                ready.Enqueue(dep, -priorities[dep]);
+                        }
+                        Monitor.PulseAll(queueLock);
+                    }
+                }
+            });
+        }
+        Task.WaitAll(workers);
+
+        // Defensive fallback for malformed cyclic graphs so every assembly still gets a result.
+        for (int i = 0; i < count; i++)
+        {
+            if (resultsByIndex[i] == null)
+            {
+                var deps = inRequestDeps[i]
+                    .Where(d => resultsByIndex[d] != null)
+                    .Select(d => resultsByIndex[d])
+                    .ToArray();
+                resultsByIndex[i] = CompileOne(request.Assemblies[i], request, deps, compileSlots, batch);
+            }
         }
     }
 
@@ -221,17 +541,18 @@ public sealed partial class CompilerService
         _ilpp.ReleaseMemory();
     }
 
-    async Task<AssemblyResult> CompileOneAsync(
+    AssemblyResult CompileOne(
         AssemblySpec spec,
         CompileRequest request,
         AssemblyResult[] dependencies,
         SemaphoreSlim compileSlots,
-        FileHashCache hashCache,
-        ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine> cliCache)
+        CompileBatch batch)
     {
         var watch = Stopwatch.StartNew();
+        var hashCache = batch.HashCache;
         var state = _states.GetOrAdd(spec.Name, _ => new AssemblyState());
         var result = new AssemblyResult { Name = spec.Name };
+        List<(string Path, SourceFile File)>? sources = null;
         try
         {
             var failed = dependencies.FirstOrDefault(d => d.Status is "failed" or "skipped");
@@ -242,7 +563,7 @@ public sealed partial class CompilerService
                 return result;
             }
 
-            var commandLine = CommandLine(spec, request, cliCache);
+            var commandLine = CommandLine(spec, request, batch.CliCache, concurrentBuild: spec.Sources.Count >= ConcurrentBuildSourceThreshold);
             if (commandLine.Errors.Count > 0)
             {
                 result.Errors.AddRange(commandLine.Errors.Select(d => ToInfo(d, request.DisabledModules)));
@@ -257,24 +578,13 @@ public sealed partial class CompilerService
                 state.Generated = null;
                 state.Generators = null;
             }
-            var sources = UpdateSources(state, spec.Sources, parseOptions, hashCache);
+            sources = UpdateSources(state, spec.Sources, parseOptions, hashCache);
 
-            var referenceIdentities = new List<string>();
-            foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences))
-                referenceIdentities.Add(hashCache.GetFileIdentity(path));
-            foreach (var path in EngineReferences(spec, request))
-                referenceIdentities.Add(hashCache.GetFileIdentity(path));
-            foreach (var path in spec.Plugins)
-                referenceIdentities.Add(hashCache.GetFileIdentity(path));
-            foreach (var aliased in spec.AliasedReferences)
-                referenceIdentities.Add($"{hashCache.GetFileIdentity(aliased.Path)}:alias={aliased.Alias}");
-            foreach (var dependency in dependencies)
-                referenceIdentities.Add($"{dependency.Name}:{dependency.InterfaceHash}");
-
-            var key = Key(spec, request, sources, referenceIdentities, commandLine.RuleSet, hashCache);
+            var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.RuleSet, batch);
             if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
                 && (state.Interface != null || (!string.IsNullOrEmpty(state.RefDll) && File.Exists(state.RefDll))))
             {
+                ClearPendingBytes(sources);
                 return Done(state.Result, "unchanged", watch);
             }
 
@@ -288,6 +598,7 @@ public sealed partial class CompilerService
             result.Pdb = pdb;
             if (File.Exists(dll) && File.Exists(pdb) && File.Exists(refDll) && ReadWarnings(warnings) is { } stored)
             {
+                ClearPendingBytes(sources);
                 result.WarningList = stored;
                 result.Warnings = stored.Count;
                 result.InterfaceHash = hashCache.GetHash(refDll);
@@ -301,25 +612,59 @@ public sealed partial class CompilerService
                 return Done(result, "cached", watch);
             }
 
-            await compileSlots.WaitAsync().ConfigureAwait(false);
+            // Two-level target-switch define-sensitivity cache lookup: when all non-define inputs
+            // match and none of the assembly's sensitive #if/#elif or [Conditional] defines changed
+            // truth value, reuse the previously emitted artifacts directly without invoking Roslyn.
+            bool canUseDefineIndex = batch.RequestAnalyzersDefineIndependent && spec.Analyzers.Count == 0;
+            HashSet<string>? activeDefines = null;
+            string? defineIndexPath = null;
+            if (canUseDefineIndex)
+            {
+                defineIndexPath = DefineSensitivityCache.IndexPath(dir, baseKey);
+                activeDefines = new HashSet<string>(parseOptions.PreprocessorSymbolNames, StringComparer.Ordinal);
+                if (DefineSensitivityCache.TryLookup(defineIndexPath, activeDefines) is { } hitKey)
+                {
+                    var hitDll = Path.Combine(dir, hitKey + ".dll");
+                    var hitPdb = Path.Combine(dir, hitKey + ".pdb");
+                    var hitRefDll = Path.Combine(dir, hitKey + ".ref.dll");
+                    var hitWarnings = Path.Combine(dir, hitKey + ".warnings.json");
+                    if (File.Exists(hitDll) && File.Exists(hitPdb) && File.Exists(hitRefDll)
+                        && ReadWarnings(hitWarnings) is { } hitStored)
+                    {
+                        ClearPendingBytes(sources);
+                        result.Dll = hitDll;
+                        result.Pdb = hitPdb;
+                        result.WarningList = hitStored;
+                        result.Warnings = hitStored.Count;
+                        result.InterfaceHash = hashCache.GetHash(hitRefDll);
+                        state.RefDll = hitRefDll;
+                        state.Interface = null;
+                        state.Key = key;
+                        state.Result = result;
+                        state.Compilation = null;
+                        state.Generated = null;
+                        return Done(result, "cached", watch);
+                    }
+                }
+            }
+
+            compileSlots.Wait();
             try
             {
-                var references = new List<MetadataReference>();
-                foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences))
-                    references.Add(FileRef(path).Reference);
-                foreach (var path in EngineReferences(spec, request))
-                    references.Add(FileRef(path).Reference);
+                var bclRefs = batch.GetBclRefs(spec.NetStandard);
+                var engineRefs = batch.GetEngineRefs(spec);
+                var references = new List<MetadataReference>(
+                    bclRefs.Length + engineRefs.Length + spec.Plugins.Count + spec.AliasedReferences.Count + dependencies.Length);
+                references.AddRange(bclRefs);
+                references.AddRange(engineRefs);
                 foreach (var path in spec.Plugins)
-                    references.Add(FileRef(path).Reference);
+                    references.Add(batch.GetFileRef(path));
                 foreach (var aliased in spec.AliasedReferences)
-                {
-                    var (_, reference) = FileRef(aliased.Path);
-                    references.Add(reference.WithAliases(new[] { aliased.Alias }));
-                }
+                    references.Add(batch.GetFileRef(aliased.Path).WithAliases(new[] { aliased.Alias }));
                 foreach (var dependency in dependencies)
                     references.Add(GetInterfaceReference(dependency.Name));
 
-                var compilation = UpdateCompilation(state, spec, request, sources, references);
+                var compilation = UpdateCompilation(state, spec, request, sources, references, commandLine.Compilation);
                 var generatorDiagnostics = new List<Diagnostic>();
                 compilation = WithGenerators(state, spec, request, compilation, generatorDiagnostics);
                 if (request.PinPinvokeCallbacks)
@@ -345,10 +690,14 @@ public sealed partial class CompilerService
                             pdbFilePath: key + ".pdb",
                             includePrivateMembers: false));
                 }
-                var emit = Emit(compilation, out var failedStage);
+                var emittedCompilation = compilation;
+                var emit = Emit(emittedCompilation, out var failedStage);
                 if ((emit == null || !emit.Success) && spec.UpdatesMovedTypes
-                    && MovedTypes.Update(compilation, failedStage ?? emit!.Diagnostics) is { } updated)
-                    emit = Emit(updated, out failedStage);
+                    && MovedTypes.Update(emittedCompilation, failedStage ?? emit!.Diagnostics) is { } updated)
+                {
+                    emittedCompilation = updated;
+                    emit = Emit(emittedCompilation, out failedStage);
+                }
                 foreach (var option in commandLine.Ignored)
                 {
                     result.Warnings++;
@@ -375,7 +724,7 @@ public sealed partial class CompilerService
                     return Done(result, "failed", watch);
                 }
                 Directory.CreateDirectory(dir);
-                StoreSources(request.CacheDir, sources);
+                StoreSources(batch.EnsureSourcesStoreDir(), sources);
                 File.WriteAllText(Path.Combine(dir, key + ".sources"), SourceManifest(sources));
                 WriteAtomically(pdb, pdbStream);
                 WriteAtomically(refDll, refStream);
@@ -390,24 +739,48 @@ public sealed partial class CompilerService
                 if (refExists) hashCache.RecordHash(refResolved, refTicks, refLength, result.InterfaceHash);
                 state.Key = key;
                 state.Result = result;
+
+                if (canUseDefineIndex && defineIndexPath != null && activeDefines != null)
+                {
+                    var sensitive = new HashSet<string>(StringComparer.Ordinal);
+                    DefineSensitivityCache.CollectPreprocessorSymbols(emittedCompilation, sensitive);
+                    foreach (var sym in DefineSensitivityCache.ScanConditionalSymbolsFromStream(peStream))
+                        sensitive.Add(sym);
+                    batch.CollectReferenceConditionalSymbols(spec, dependencies, GetRefDllPath, sensitive);
+                    var sensitiveArray = sensitive.Count == 0 ? Array.Empty<string>() : sensitive.ToArray();
+                    if (sensitiveArray.Length > 1)
+                        Array.Sort(sensitiveArray, StringComparer.Ordinal);
+                    DefineSensitivityCache.Record(defineIndexPath, key, sensitiveArray, activeDefines);
+                }
                 return Done(result, "compiled", watch);
             }
             finally
             {
-                // Drop heavy Roslyn syntax/semantic/generator graphs immediately once this assembly
-                // finishes emitting; dependents only need state.Interface (.ref.dll).
+                // Drop heavy Roslyn syntax/semantic/generator graphs and transient source buffers
+                // immediately once this assembly finishes emitting; dependents only need state.Interface.
+                if (sources != null) ClearPendingBytes(sources);
                 state.ReleaseTransient(releaseInterface: false);
                 compileSlots.Release();
             }
         }
         catch (Exception e)
         {
+            if (sources != null) ClearPendingBytes(sources);
             state.Key = null;
             state.Result = null;
             result.Errors.Add(new DiagnosticInfo { Id = "UNBOUND0002", Message = e.ToString() });
             return Done(result, "failed", watch);
         }
     }
+
+    static void ClearPendingBytes(List<(string Path, SourceFile File)> sources)
+    {
+        for (int i = 0; i < sources.Count; i++)
+            sources[i].File.PendingBytes = null;
+    }
+
+    string? GetRefDllPath(string assemblyName) =>
+        _states.TryGetValue(assemblyName, out var depState) ? depState.RefDll : null;
 
     /// <summary>The engine assemblies <paramref name="spec"/> compiles against: none
     /// (<c>noEngineReferences</c>), every module for an Editor-only assembly, else the modules the
@@ -445,7 +818,7 @@ public sealed partial class CompilerService
         FileHashCache? hashCache = null)
     {
         var updated = new (string Path, SourceFile File)[paths.Count];
-        Parallel.For(0, paths.Count, i =>
+        void ProcessOne(int i)
         {
             var path = paths[i];
             var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
@@ -456,12 +829,24 @@ public sealed partial class CompilerService
                 updated[i] = (path, previous);
                 return;
             }
-            var hash = hashCache != null
-                ? hashCache.GetHashForPlainFile(resolved, ticks, length)
-                : Hash(File.ReadAllBytes(path));
+            byte[]? pendingBytes = null;
+            string hash;
+            if (hashCache != null)
+            {
+                hash = hashCache.GetHashForPlainFile(resolved, ticks, length, out pendingBytes);
+            }
+            else
+            {
+                pendingBytes = File.ReadAllBytes(resolved);
+                hash = Hash(pendingBytes);
+            }
             var tree = previous != null && previous.Hash == hash ? previous.Tree : null;
-            updated[i] = (path, new SourceFile { Stamp = stamp, Hash = hash, Tree = tree });
-        });
+            updated[i] = (path, new SourceFile { Stamp = stamp, Hash = hash, Tree = tree, PendingBytes = tree == null ? pendingBytes : null });
+        }
+        if (paths.Count >= ParallelSourceFileThreshold)
+            Parallel.For(0, paths.Count, ProcessOne);
+        else
+            for (int i = 0; i < paths.Count; i++) ProcessOne(i);
         lock (state)
         {
             state.Sources = updated.ToDictionary(u => u.Path, u => u.File);
@@ -476,17 +861,24 @@ public sealed partial class CompilerService
         AssemblySpec spec,
         CompileRequest request,
         List<(string Path, SourceFile File)> sources,
-        List<MetadataReference> references)
+        List<MetadataReference> references,
+        CSharpCompilationOptions? precomputedOptions = null)
     {
-        Parallel.ForEach(sources, source =>
+        void ParseOne((string Path, SourceFile File) source)
         {
             if (source.File.Tree != null) return;
-            var bytes = File.ReadAllBytes(source.Path);
+            var bytes = source.File.PendingBytes ?? File.ReadAllBytes(source.Path);
+            source.File.PendingBytes = bytes;
             var text = SourceText.From(bytes, bytes.Length, Encoding.UTF8, SourceHashAlgorithm.Sha256, throwIfBinaryDetected: false, canBeEmbedded: true);
             source.File.Tree = FinalizerGuard.Parse(text, state.ParseOptions!, source.Path);
-        });
-        var trees = sources.Select(s => s.File.Tree!).ToList();
-        var options = CommandLine(spec, request).Compilation;
+        }
+        if (sources.Count >= ParallelSourceFileThreshold)
+            Parallel.ForEach(sources, ParseOne);
+        else
+            for (int i = 0; i < sources.Count; i++) ParseOne(sources[i]);
+        var trees = new List<SyntaxTree>(sources.Count);
+        for (int i = 0; i < sources.Count; i++) trees.Add(sources[i].File.Tree!);
+        var options = precomputedOptions ?? CommandLine(spec, request).Compilation;
         var previous = state.Compilation;
         CSharpCompilation compilation;
         if (previous != null && previous.Options.Equals(options))
@@ -531,7 +923,8 @@ public sealed partial class CompilerService
     sealed record ParsedCommandLine(
         LanguageVersion Language,
         ImmutableArray<string> PreprocessorSymbols,
-        CSharpCompilationOptions Compilation,
+        CSharpCompilationOptions CompilationConcurrent,
+        CSharpCompilationOptions CompilationSingleThread,
         List<Diagnostic> Errors,
         List<string> Ignored,
         string? RuleSet);
@@ -546,7 +939,8 @@ public sealed partial class CompilerService
     static Options CommandLine(
         AssemblySpec spec,
         CompileRequest request,
-        ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine>? cliCache = null)
+        ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine>? cliCache = null,
+        bool concurrentBuild = true)
     {
         ParsedCommandLine ParseShared()
         {
@@ -580,7 +974,7 @@ public sealed partial class CompilerService
             var c = parsed.CompilationOptions;
             // Binding redirect notes that the Editor does not show either.
             var diagnostics = c.SpecificDiagnosticOptions.SetItem("CS1701", ReportDiagnostic.Suppress).SetItem("CS1702", ReportDiagnostic.Suppress);
-            var compilation = new CSharpCompilationOptions(
+            var compilationConcurrent = new CSharpCompilationOptions(
                     OutputKind.DynamicallyLinkedLibrary,
                     optimizationLevel: c.OptimizationLevel,
                     checkOverflow: c.CheckOverflow,
@@ -592,7 +986,8 @@ public sealed partial class CompilerService
                     warningLevel: c.WarningLevel,
                     specificDiagnosticOptions: diagnostics,
                     assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default);
-            return new ParsedCommandLine(language, parsed.ParseOptions.PreprocessorSymbolNames.ToImmutableArray(), compilation, errors, ignored, parsed.RuleSetPath);
+            var compilationSingleThread = compilationConcurrent.WithConcurrentBuild(false);
+            return new ParsedCommandLine(language, parsed.ParseOptions.PreprocessorSymbolNames.ToImmutableArray(), compilationConcurrent, compilationSingleThread, errors, ignored, parsed.RuleSetPath);
         }
 
         ParsedCommandLine shared;
@@ -607,7 +1002,7 @@ public sealed partial class CompilerService
         }
         var parse = new CSharpParseOptions(shared.Language, DocumentationMode.None, SourceCodeKind.Regular,
             shared.PreprocessorSymbols.Length == 0 ? spec.Defines : spec.Defines.Concat(shared.PreprocessorSymbols));
-        return new Options(parse, shared.Compilation, shared.Errors, shared.Ignored, shared.RuleSet);
+        return new Options(parse, concurrentBuild ? shared.CompilationConcurrent : shared.CompilationSingleThread, shared.Errors, shared.Ignored, shared.RuleSet);
     }
 
     MetadataReference GetInterfaceReference(string assemblyName)
@@ -642,15 +1037,16 @@ public sealed partial class CompilerService
         return ($"{path}:{stamp.Item1}:{stamp.Item2}", cached.Reference);
     }
 
-    static string Key(
+    static (string BaseKey, string FullKey) Keys(
         AssemblySpec spec,
         CompileRequest request,
         List<(string Path, SourceFile File)> sources,
-        List<string> referenceIdentities,
+        AssemblyResult[] dependencies,
         string? ruleSet,
-        FileHashCache hashCache)
+        CompileBatch batch)
     {
-        var builder = new StringBuilder();
+        var hashCache = batch.HashCache;
+        var builder = new StringBuilder(1024);
         // A rule set file's contents decide diagnostics: an edit of it compiles again (not of a
         // rule set it includes).
         if (ruleSet != null) builder.Append("ruleset ").Append(File.Exists(ruleSet) ? hashCache.GetHash(ruleSet) : "missing").Append('\n');
@@ -659,38 +1055,63 @@ public sealed partial class CompilerService
         builder.Append(request.LanguageVersion).Append('\n');
         builder.Append(spec.AllowUnsafe).Append('\n');
         builder.Append(spec.Optimize ? "optimize" : "debug").Append('\n');
-        foreach (var option in request.CompilerOptions) builder.Append(option).Append('\n');
+        builder.Append(batch.RequestOptionsBlock);
         foreach (var argument in spec.ResponseArguments) builder.Append("rsp ").Append(argument).Append('\n');
         builder.Append(request.LanguageVersionMax).Append('\n');
         if (request.PinPinvokeCallbacks) builder.Append("pin-pinvoke-callbacks=4\n");
-        foreach (var define in spec.Defines) builder.Append(define).Append(';');
-        builder.Append('\n');
         foreach (var (path, file) in sources) builder.Append(path).Append('=').Append(file.Hash).Append('\n');
-        foreach (var identity in referenceIdentities) builder.Append(identity).Append('\n');
-        foreach (var analyzer in AnalyzerPaths(spec, request))
+        builder.Append(spec.NetStandard ? batch.NetStandardIdentitiesBlock : batch.BclIdentitiesBlock);
+        if (!spec.NoEngineReferences)
+            builder.Append(spec.EditorOnly ? batch.EngineIdentitiesBlock : batch.RuntimeEngineIdentitiesBlock);
+        foreach (var path in spec.Plugins)
+            builder.Append(hashCache.GetFileIdentity(path)).Append('\n');
+        foreach (var aliased in spec.AliasedReferences)
+            builder.Append(hashCache.GetFileIdentity(aliased.Path)).Append(":alias=").Append(aliased.Alias).Append('\n');
+        foreach (var dependency in dependencies)
+            builder.Append(dependency.Name).Append(':').Append(dependency.InterfaceHash).Append('\n');
+        builder.Append(batch.RequestAnalyzersBlock);
+        if (spec.Analyzers.Count > 0)
         {
-            builder.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
+            HashSet<string>? seen = request.Analyzers.Count > 0 ? new HashSet<string>(request.Analyzers, StringComparer.Ordinal) : null;
+            foreach (var analyzer in spec.Analyzers)
+            {
+                if (seen == null || seen.Add(analyzer))
+                    builder.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
+            }
         }
         builder.Append(request.ProjectPath).Append('\n');
-        return Hash(Encoding.UTF8.GetBytes(builder.ToString())).Substring(0, 32);
+        var baseKey = Hash(Encoding.UTF8.GetBytes(builder.ToString())).Substring(0, 32);
+
+        var fullBuilder = new StringBuilder(64 + spec.Defines.Count * 24);
+        fullBuilder.Append(baseKey).Append('\n');
+        foreach (var define in spec.Defines) fullBuilder.Append(define).Append(';');
+        fullBuilder.Append('\n');
+        var fullKey = Hash(Encoding.UTF8.GetBytes(fullBuilder.ToString())).Substring(0, 32);
+        return (baseKey, fullKey);
     }
 
     static string Hash(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 
     /// <summary>Every compiled source, by content hash: Edit and Continue rebuilds the compilation
     /// of an assembly the game loaded from the sources it was compiled from.</summary>
-    static void StoreSources(string cacheDir, List<(string Path, SourceFile File)> sources)
+    static void StoreSources(string storeDir, List<(string Path, SourceFile File)> sources)
     {
-        var store = Path.Combine(cacheDir, "sources");
-        Directory.CreateDirectory(store);
-        Parallel.ForEach(sources, source =>
+        void StoreOne((string Path, SourceFile File) source)
         {
-            var target = Path.Combine(store, source.File.Hash);
+            var target = Path.Combine(storeDir, source.File.Hash);
             if (File.Exists(target)) return;
             try
             {
-                var bytes = File.ReadAllBytes(source.Path);
-                if (Hash(bytes) != source.File.Hash) return; // changed since it was read
+                byte[] bytes;
+                if (source.File.PendingBytes != null)
+                {
+                    bytes = source.File.PendingBytes;
+                }
+                else
+                {
+                    bytes = File.ReadAllBytes(source.Path);
+                    if (Hash(bytes) != source.File.Hash) return; // changed since it was read
+                }
                 var temp = target + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
                 File.WriteAllBytes(temp, bytes);
                 File.Move(temp, target, overwrite: true);
@@ -698,7 +1119,11 @@ public sealed partial class CompilerService
             catch (IOException)
             {
             }
-        });
+        }
+        if (sources.Count >= ParallelSourceFileThreshold)
+            Parallel.ForEach(sources, StoreOne);
+        else
+            for (int i = 0; i < sources.Count; i++) StoreOne(sources[i]);
     }
 
     static string SourceManifest(List<(string Path, SourceFile File)> sources)

@@ -122,18 +122,28 @@ internal sealed class FileHashCache
     internal string GetHash(string path)
     {
         var (resolved, ticks, length, _) = StatTarget(path);
-        return GetHashWithStamp(resolved, path, ticks, length);
+        return GetHashWithStamp(resolved, path, ticks, length, out _);
     }
 
     /// <summary>Same as <see cref="GetHash(string)"/> when the caller already has the file's
     /// target stamp (for plain non-symlink files, avoiding a duplicate stat).</summary>
     internal string GetHashForPlainFile(string path, long ticks, long length)
     {
-        return GetHashWithStamp(path, path, ticks, length);
+        return GetHashWithStamp(path, path, ticks, length, out _);
     }
 
-    string GetHashWithStamp(string cacheKey, string readPath, long ticks, long length)
+    /// <summary>Like <see cref="GetHashForPlainFile"/>, returning the raw bytes in
+    /// <paramref name="readBytes"/> when a cache miss required reading the file from disk so cold
+    /// compiles can reuse the buffer for Roslyn parsing and source-store persistence without
+    /// re-reading the file.</summary>
+    internal string GetHashForPlainFile(string path, long ticks, long length, out byte[]? readBytes)
     {
+        return GetHashWithStamp(path, path, ticks, length, out readBytes);
+    }
+
+    string GetHashWithStamp(string cacheKey, string readPath, long ticks, long length, out byte[]? readBytes)
+    {
+        readBytes = null;
         if (ticks != 0)
         {
             if (_sessionHashes.TryGetValue((cacheKey, ticks, length), out var sessionHash))
@@ -147,7 +157,9 @@ internal sealed class FileHashCache
                 return cached.Hash;
             }
         }
-        string hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(readPath)));
+        var bytes = File.ReadAllBytes(readPath);
+        readBytes = bytes;
+        string hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
         if (ticks != 0)
         {
             _sessionHashes[(cacheKey, ticks, length)] = hash;
