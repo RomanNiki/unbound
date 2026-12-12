@@ -642,6 +642,7 @@ namespace Unbound.Runtime
                 scene.Roots.Insert(index, t.m_GameObject);
             }
             UnityEditor.EditorApplication.MarkHierarchyDirty(t.m_GameObject);
+            SceneRegistry.BumpHierarchyRevisionFor(t.m_GameObject);
             t.OnHierarchyChanged();
         }
     }

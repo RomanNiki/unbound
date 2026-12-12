@@ -12,8 +12,8 @@ use serde_json::Value as Json;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -65,15 +65,32 @@ pub const FRAME_STATUS_PAUSED: u8 = 1 << 1;
 /// Bit 2 of [`play_state_flags`]: managed `EditorSession.IsEnteringPlayMode` is true.
 pub const FRAME_STATUS_ENTERING_PLAY: u8 = 1 << 2;
 const FRAME_STATUS_MASK: i32 = 0x07;
+const FRAME_STATUS_HIERARCHY_CHANGED_BIT: i32 = 1 << 4;
+const FRAME_STATUS_HAS_CUSTOM_WINDOWS_BIT: i32 = 1 << 5;
 
 /// Latest zero-alloc Play/Pause/EnteringPlay bitmask returned by managed `Unbound.Host.Game.Frame`.
 static PLAY_STATE_FLAGS: AtomicU8 = AtomicU8::new(0);
+/// Monotonic revision incremented whenever managed `Game.Frame` reports a structural scene/hierarchy
+/// mutation (bit 4), allowing the Editor GUI to skip all hierarchy reads on steady Play frames.
+static HIERARCHY_REVISION: AtomicU64 = AtomicU64::new(1);
+/// Whether at least one custom C# `EditorWindow` is currently open (bit 5 of `Game.Frame`).
+static HAS_CUSTOM_WINDOWS: AtomicBool = AtomicBool::new(false);
 
 /// Returns the latest zero-alloc Play/Pause/EnteringPlay state bitmask reported by
 /// managed `Game.Frame` ([`FRAME_STATUS_PLAYING`], [`FRAME_STATUS_PAUSED`],
 /// [`FRAME_STATUS_ENTERING_PLAY`]).
 pub fn play_state_flags() -> u8 {
     PLAY_STATE_FLAGS.load(Ordering::Acquire)
+}
+
+/// Returns the monotonic structural hierarchy revision observed from managed `Game.Frame`.
+pub fn hierarchy_revision() -> u64 {
+    HIERARCHY_REVISION.load(Ordering::Acquire)
+}
+
+/// Returns whether managed `UnityEditor.EditorWindow.OpenWindows` is currently non-empty.
+pub fn has_custom_editor_windows() -> bool {
+    HAS_CUSTOM_WINDOWS.load(Ordering::Acquire)
 }
 
 /// Decodes the integer returned by managed `Unbound.Host.Game.Frame`:
@@ -84,6 +101,19 @@ pub(crate) fn decode_frame_status(status: i32) -> (bool, i32, u8) {
         (true, status >> 8, 0)
     } else {
         (false, 0, ((status >> 1) & FRAME_STATUS_MASK) as u8)
+    }
+}
+
+/// Decodes the non-quit Editor GUI auxiliary bits (bit 4: structural hierarchy changed,
+/// bit 5: custom EditorWindows open) from managed `Game.Frame`'s return value.
+pub(crate) fn decode_frame_gui_flags(status: i32) -> (bool, bool) {
+    if (status & 1) != 0 {
+        (false, false)
+    } else {
+        (
+            (status & FRAME_STATUS_HIERARCHY_CHANGED_BIT) != 0,
+            (status & FRAME_STATUS_HAS_CUSTOM_WINDOWS_BIT) != 0,
+        )
     }
 }
 
@@ -401,6 +431,7 @@ pub struct Game {
     watcher: Option<ProjectWatcher>,
     frame: FrameFn,
     shutdown: ShutdownFn,
+    editor_gui_ffi: OnceLock<crate::editor_gui_ffi::EditorGuiFfi>,
     /// The API table must stay where the managed side saw it.
     _api: Box<native_api::NativeApi>,
     pub keys: [u8; 64],
@@ -526,6 +557,8 @@ impl Game {
         }
         tracing::info!("game started in {:.2?}", began.elapsed());
         PLAY_STATE_FLAGS.store(0, Ordering::Release);
+        HAS_CUSTOM_WINDOWS.store(false, Ordering::Release);
+        HIERARCHY_REVISION.fetch_add(1, Ordering::AcqRel);
         state::save_import_cache();
         Ok(Self {
             runtime,
@@ -534,6 +567,7 @@ impl Game {
             watcher: None,
             frame,
             shutdown,
+            editor_gui_ffi: OnceLock::new(),
             _api: api,
             keys: [0; 64],
             stopped: false,
@@ -852,8 +886,26 @@ impl Game {
             self.exit_code = Some(exit_code);
             return false;
         }
+        let (hierarchy_changed, has_custom_windows) = decode_frame_gui_flags(status);
+        if hierarchy_changed {
+            HIERARCHY_REVISION.fetch_add(1, Ordering::AcqRel);
+        }
+        HAS_CUSTOM_WINDOWS.store(has_custom_windows, Ordering::Release);
         PLAY_STATE_FLAGS.store(play_flags, Ordering::Release);
         true
+    }
+
+    /// Lazily binds and returns the direct binary/native Editor GUI FFI table (zero JSON).
+    pub fn editor_gui_ffi(&self) -> Result<&crate::editor_gui_ffi::EditorGuiFfi> {
+        if let Some(ffi) = self.editor_gui_ffi.get() {
+            return Ok(ffi);
+        }
+        let bound = crate::editor_gui_ffi::EditorGuiFfi::bind(&self.runtime)?;
+        let _ = self.editor_gui_ffi.set(bound);
+        Ok(self
+            .editor_gui_ffi
+            .get()
+            .expect("editor_gui_ffi initialized"))
     }
 
     /// Number of frames executed so far.
@@ -1238,6 +1290,22 @@ mod tests {
         assert_eq!(decode_frame_status(1), (true, 0, 0));
         assert_eq!(decode_frame_status(1 | (42 << 8)), (true, 42, 0));
         assert_eq!(decode_frame_status(1 | (-1 << 8)), (true, -1, 0));
+
+        // Auxiliary GUI flags (bit 4: hierarchy changed, bit 5: custom windows open) do not
+        // interfere with Play/Pause/EnteringPlay bits, and are masked off on quit.
+        let combined = (i32::from(FRAME_STATUS_PLAYING) << 1)
+            | super::FRAME_STATUS_HIERARCHY_CHANGED_BIT
+            | super::FRAME_STATUS_HAS_CUSTOM_WINDOWS_BIT;
+        assert_eq!(
+            decode_frame_status(combined),
+            (false, 0, FRAME_STATUS_PLAYING)
+        );
+        assert_eq!(super::decode_frame_gui_flags(combined), (true, true));
+        assert_eq!(
+            super::decode_frame_gui_flags(i32::from(FRAME_STATUS_PLAYING) << 1),
+            (false, false)
+        );
+        assert_eq!(super::decode_frame_gui_flags(1 | combined), (false, false));
     }
 
     #[test]

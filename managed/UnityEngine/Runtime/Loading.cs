@@ -1149,6 +1149,7 @@ namespace Unbound.Runtime
             foreach (var doc in documents)
                 if (!doc.Stripped) SceneSettings.Apply(doc, file, scene, firstOverride);
             foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
+            SceneRegistry.BumpHierarchyRevision();
             foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
             return file;

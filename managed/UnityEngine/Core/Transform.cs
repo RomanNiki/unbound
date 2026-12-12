@@ -1373,9 +1373,13 @@ namespace UnityEngine
             if (Hierarchy.RefusesAssetParenting(this, parent)) return;
             var previousParent = m_Parent;
             Hierarchy.SetParent(this, parent, worldPositionStays, -1);
+            SceneRegistry.BumpHierarchyRevisionFor(m_GameObject);
             UnityEditor.EditorApplication.MarkHierarchyDirty(m_GameObject);
             if (previousParent != null)
+            {
+                SceneRegistry.BumpHierarchyRevisionFor(previousParent.m_GameObject);
                 UnityEditor.EditorApplication.MarkHierarchyDirty(previousParent.m_GameObject);
+            }
         }
 
         /// <summary>Re-parents without the checks and messages of SetParent (loaders and clones).</summary>

@@ -84,7 +84,20 @@ namespace Unbound.Runtime
         static int s_NextHandle = 2;
         static SceneData s_Active;
         static ulong s_UsedPreviewMasks;
+        static long s_HierarchyRevision = 1;
         const int PreviewCullingMaskBitCount = 60;
+
+        /// <summary>Monotonic structural revision incremented whenever scene hierarchy membership,
+        /// parenting, sibling order, active state, GameObject name, or components change.</summary>
+        internal static long HierarchyRevision => System.Threading.Volatile.Read(ref s_HierarchyRevision);
+
+        internal static void BumpHierarchyRevision() => System.Threading.Interlocked.Increment(ref s_HierarchyRevision);
+
+        internal static void BumpHierarchyRevisionFor(GameObject go)
+        {
+            if (go != null && !go.m_IsPrefabAsset && !IsDetached(go.m_Scene))
+                System.Threading.Interlocked.Increment(ref s_HierarchyRevision);
+        }
 
         static ulong AllocatePreviewCullingMask()
         {
@@ -109,6 +122,7 @@ namespace Unbound.Runtime
             {
                 if (s_Active == value) return;
                 s_Active = value;
+                BumpHierarchyRevision();
                 RenderSettings.ActiveSceneChanged(value);
             }
         }
@@ -363,6 +377,7 @@ namespace Unbound.Runtime
             LightProbes.SceneForgotten(scene.Handle.Value);
             // Also for scenes closed without an unload (leaving Play mode).
             SceneNavMesh.SceneUnloaded(scene.Handle.Value);
+            BumpHierarchyRevision();
         }
 
         internal static bool IsDontDestroyOnLoad(SceneData scene) => scene != null && scene == s_DontDestroyOnLoad;
@@ -554,6 +569,7 @@ namespace Unbound.Runtime
             if (!scene.Roots.Contains(go))
             {
                 scene.Roots.Add(go);
+                BumpHierarchyRevisionFor(go);
                 UnityEditor.EditorApplication.MarkHierarchyDirty(go);
             }
         }
@@ -562,7 +578,10 @@ namespace Unbound.Runtime
         {
             var scene = Holder(go.m_Scene);
             if (scene?.Roots.Remove(go) == true)
+            {
+                BumpHierarchyRevisionFor(go);
                 UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+            }
         }
 
         internal static void MoveToScene(GameObject go, SceneData scene)
@@ -570,6 +589,7 @@ namespace Unbound.Runtime
             RemoveRoot(go);
             SetSceneRecursive(go.m_Transform, scene.Handle);
             scene.Roots.Add(go);
+            BumpHierarchyRevisionFor(go);
             UnityEditor.EditorApplication.MarkHierarchyDirty(go);
         }
 

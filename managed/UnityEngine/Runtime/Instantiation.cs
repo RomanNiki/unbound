@@ -188,6 +188,7 @@ namespace Unbound.Runtime
                             : data.Roots.Count;
                         data.Roots.Insert(insertAt, cloneGo);
                         UnityEditor.EditorApplication.MarkHierarchyDirty(cloneGo);
+                        SceneRegistry.BumpHierarchyRevisionFor(cloneGo);
                     }
                     cloneRoot.InitializePoseSnapshot();
                     cloneRoot.MarkChanged(deferDirty: false);
@@ -341,6 +342,7 @@ namespace Unbound.Runtime
                             {
                                 targetScene.Roots.Add(clone.RootGo);
                                 UnityEditor.EditorApplication.MarkHierarchyDirty(clone.RootGo);
+                                SceneRegistry.BumpHierarchyRevisionFor(clone.RootGo);
                             }
                         }
                     }
@@ -377,7 +379,10 @@ namespace Unbound.Runtime
             parent.m_Children.Add(root);
             root.RecordHierarchyParentChange(null, parent);
             if (!parent.m_GameObject.m_IsPrefabAsset && !SceneRegistry.IsDetached(parent.m_GameObject.m_Scene))
+            {
                 UnityEditor.EditorApplication.MarkHierarchyDirty(root.m_GameObject);
+                SceneRegistry.BumpHierarchyRevisionFor(root.m_GameObject);
+            }
         }
 
         /// <summary>Wakes a single placed copy without allocating a wrapper array or component list.</summary>
@@ -794,6 +799,7 @@ namespace Unbound.Runtime
                 root.m_Transform.m_Parent = null;
                 root.m_Transform.RecordHierarchyParentChange(parent, null, destroying: true);
                 UnityEditor.EditorApplication.MarkHierarchyDirty(root);
+                SceneRegistry.BumpHierarchyRevisionFor(root);
                 // The notification can still see and move the removed wrappers. Each one has
                 // already lost its packed hierarchy, independently of the links it retains.
                 if (Compat.TransformHierarchyStorageMeasured)

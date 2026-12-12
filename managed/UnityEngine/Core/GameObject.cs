@@ -460,6 +460,7 @@ namespace UnityEngine
             if (m_IsActive == value) return;
             bool wasActive = ActiveInHierarchyNoThrow;
             m_IsActive = value;
+            SceneRegistry.BumpHierarchyRevisionFor(this);
             UnityEditor.EditorUtility.MarkObjectDirty(this);
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {
@@ -742,6 +743,7 @@ namespace UnityEngine
         internal void AddComponentToList(Component component)
         {
             m_Components.Add(component);
+            SceneRegistry.BumpHierarchyRevisionFor(this);
             if (m_ProfilerComponentCapacity != 0 && m_Components.Count > m_ProfilerComponentCapacity)
                 m_ProfilerComponentCapacity = Math.Max(m_Components.Count, m_ProfilerComponentCapacity * 2);
         }

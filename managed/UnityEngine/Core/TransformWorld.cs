@@ -152,6 +152,7 @@ namespace Unbound.Runtime
             Interlocked.Exchange(ref s_HasLeakedHeaders, 0);
             while (s_LeakedHeaders.TryDequeue(out _)) { }
             BumpTopologyVersion();
+            SceneRegistry.BumpHierarchyRevision();
             RenderWorldNative.ResetAll();
             SkinningNative.ResetRetained();
             ParticleMeshNative.ResetBuffers();

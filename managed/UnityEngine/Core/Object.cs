@@ -211,7 +211,11 @@ namespace UnityEngine
                 SetName(value ?? "");
                 if (changed)
                 {
-                    if (this is GameObject go) UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+                    if (this is GameObject go)
+                    {
+                        SceneRegistry.BumpHierarchyRevisionFor(go);
+                        UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+                    }
                     else if (this is Component c) UnityEditor.EditorApplication.MarkHierarchyDirty(c.m_GameObject);
                 }
                 // A renamed asset is dirty (matches the Unity 6000.0.71f1 Editor, tests/projects/tmpatlas
@@ -643,6 +647,8 @@ namespace UnityEngine
                 tr.ReleaseNativeSlotOnDestroy();
             }
             UnityEditor.EditorUtility.ForgetDestroyed(m_InstanceID);
+            if (this is GameObject destroyedGo) SceneRegistry.BumpHierarchyRevisionFor(destroyedGo);
+            else if (this is Component destroyedComp) SceneRegistry.BumpHierarchyRevisionFor(destroyedComp.m_GameObject);
             if (this is Texture) Texture.s_DestroyedEpoch++;
             else if (this is Material) Material.s_AnyVersion++;
             else if (this is Mesh mesh && mesh.m_UsedByMeshFilter) Mesh.s_AnyVersion++;

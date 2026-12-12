@@ -618,8 +618,12 @@ public static unsafe class Game
             UnityEditor.SessionState.RestoreSnapshot(c.SessionState);
     }
 
+    static long s_LastReportedHierarchyRevision;
+
     /// <summary>Runs one frame. Returns bit 0 set (with exit code in bits 8..31) when the game
-    /// asked to quit; otherwise bits 1..3 carry live Play/Pause/EnteringPlay flags.</summary>
+    /// asked to quit; otherwise bits 1..3 carry live Play/Pause/EnteringPlay flags, bit 4 carries
+    /// an edge-triggered structural hierarchy change flag, and bit 5 indicates whether any custom
+    /// <see cref="UnityEditor.EditorWindow"/> is currently open.</summary>
     [UnmanagedCallersOnly]
     public static int Frame(void* input)
     {
@@ -639,10 +643,20 @@ public static unsafe class Game
         if (PlayerLoopDriver.QuitRequested)
             return 1 | (PlayerLoopDriver.ExitCode << 8);
         // Bits 1..3: zero-alloc Play/Pause/EnteringPlay state for EditSession.
+        // Bit 4: structural hierarchy revision changed since previous frame.
+        // Bit 5: at least one custom EditorWindow is currently open.
         int flags = 0;
         if (EditorSession.IsPlaying) flags |= 1 << 1;
         if (UnityEditor.EditorApplication.isPaused) flags |= 1 << 2;
         if (EditorSession.IsEnteringPlayMode) flags |= 1 << 3;
+        long hierRev = SceneRegistry.HierarchyRevision;
+        if (hierRev != s_LastReportedHierarchyRevision)
+        {
+            s_LastReportedHierarchyRevision = hierRev;
+            flags |= 1 << 4;
+        }
+        if (UnityEditor.EditorWindow.OpenWindows.Count > 0)
+            flags |= 1 << 5;
         return flags;
     }
 
