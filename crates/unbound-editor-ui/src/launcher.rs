@@ -1426,11 +1426,12 @@ impl LauncherState {
             .iter()
             .map(|p| (p.path.clone(), p.exists_on_disk()))
             .collect();
-        let default_loc = std::env::var("HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|h| PathBuf::from(h).join("UnityProjects"))
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let home = unbound_project::install::home();
+        let default_loc = if !home.as_os_str().is_empty() && home != Path::new(".") {
+            home.join("UnityProjects")
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
         Self {
             theme: Theme::from_preset(initial_theme),
             theme_dirty: true,
