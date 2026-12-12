@@ -925,13 +925,13 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
             is_loaded: true,
             is_active: true,
             roots: vec![GameObjectNode {
-                id: "obj:1:42".into(),
+                id: "go:1:42".into(),
                 instance_id: 42,
                 name: "Actor".into(),
                 active_self: true,
                 active_in_hierarchy: true,
                 components: vec![ComponentSummary {
-                    id: "obj:1:43".into(),
+                    id: "comp:1:43".into(),
                     type_name: "UnityEngine.Light".into(),
                     short_name: "Light".into(),
                     enabled: Some(true),
@@ -943,15 +943,15 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
         elapsed: Duration::from_millis(1),
     });
     bridge.shared().update_snapshot(|snap| {
-        snap.active_selection_id = Some("obj:1:42".into());
-        snap.selected_ids = vec!["obj:1:42".into()];
+        snap.active_selection_id = Some("go:1:42".into());
+        snap.selected_ids = vec!["go:1:42".into()];
     });
     app.sync_from_shared_and_bridge(false);
     while bridge.pop_native_command().is_some() {}
     while bridge.pop_native_read().is_some() {}
     // Complete in-flight inspector read before bumping inspector revision.
     bridge.push_native_response(NativeGuiResponse::InspectorTransform {
-        go_id: "obj:1:42".into(),
+        go_id: "go:1:42".into(),
         transform: None,
     });
     app.sync_shared_and_responses(false);

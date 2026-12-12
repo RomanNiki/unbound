@@ -761,7 +761,7 @@ fn decode_go_node(
             _ => None,
         };
         components.push(NativeComponentSummary {
-            id: format!("obj:{session_gen}:{cid}"),
+            id: format!("comp:{session_gen}:{cid}"),
             instance_id: cid,
             type_name,
             short_name,
@@ -776,7 +776,7 @@ fn decode_go_node(
     }
 
     Ok(NativeGameObjectNode {
-        id: format!("obj:{session_gen}:{instance_id}"),
+        id: format!("go:{session_gen}:{instance_id}"),
         instance_id: i64::from(instance_id),
         name,
         path,
@@ -1273,18 +1273,20 @@ mod tests {
         assert_eq!(scenes[0].name, "Main");
         assert!(scenes[0].is_active && scenes[0].is_loaded && !scenes[0].is_dirty);
         let hero = &scenes[0].roots[0];
-        assert_eq!(hero.id, "obj:7:-100");
+        assert_eq!(hero.id, "go:7:-100");
         assert_eq!(hero.path, "Hero");
         assert!(hero.is_prefab_instance);
         assert_eq!(
             hero.prefab_asset_path.as_deref(),
             Some("Assets/Hero.prefab")
         );
+        assert_eq!(hero.components[0].id, "comp:7:-102");
         assert_eq!(hero.components[0].short_name, "Transform");
         assert_eq!(hero.components[0].enabled, None);
         let lamp = &hero.children[0];
-        assert_eq!(lamp.id, "obj:7:-104");
+        assert_eq!(lamp.id, "go:7:-104");
         assert_eq!(lamp.path, "Hero/Lamp");
+        assert_eq!(lamp.components[0].id, "comp:7:-106");
         assert_eq!(lamp.components[0].short_name, "Light");
         assert_eq!(lamp.components[0].enabled, Some(false));
     }
@@ -1452,9 +1454,9 @@ mod tests {
         write_bin_value(&mut sbuf, &serde_json::json!({"canUndo": true}), 0);
         write_bin_value(&mut sbuf, &serde_json::json!({"fov": 60.0}), 0);
         sbuf.extend_from_slice(&2u32.to_le_bytes());
-        push_str(&mut sbuf, "obj:9:10");
-        push_str(&mut sbuf, "obj:9:20");
-        push_str(&mut sbuf, "obj:9:10");
+        push_str(&mut sbuf, "go:9:10");
+        push_str(&mut sbuf, "go:9:20");
+        push_str(&mut sbuf, "go:9:10");
         push_str(&mut sbuf, "rotate");
         push_str(&mut sbuf, "global");
         let status = decode_status(&sbuf).expect("decode status");
@@ -1465,8 +1467,8 @@ mod tests {
         assert_eq!(status.open_scenes[0]["name"], "Main");
         assert_eq!(status.undo["canUndo"], true);
         assert_eq!(status.editor_camera["fov"], 60.0);
-        assert_eq!(status.selected_ids, vec!["obj:9:10", "obj:9:20"]);
-        assert_eq!(status.active_selection_id.as_deref(), Some("obj:9:10"));
+        assert_eq!(status.selected_ids, vec!["go:9:10", "go:9:20"]);
+        assert_eq!(status.active_selection_id.as_deref(), Some("go:9:10"));
         assert_eq!(status.editor_tool, "rotate");
         assert_eq!(status.pivot_space, "global");
 

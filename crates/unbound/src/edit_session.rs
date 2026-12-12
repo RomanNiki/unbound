@@ -3247,7 +3247,7 @@ mod tests {
         let (op, bytes) = encode_native_gui_command(&NativeGuiCommand::GameObjectCreate {
             name: "Sun".into(),
             primitive: None,
-            parent_id: Some("obj:1:10".into()),
+            parent_id: Some("go:1:10".into()),
             scene: None,
             position: Some([0.0, 3.0, 0.0]),
             local_euler: Some([50.0, -30.0, 0.0]),
@@ -3261,7 +3261,7 @@ mod tests {
         assert!(bytes.len() > 20);
 
         let (op_mod, mod_bytes) = encode_native_gui_command(&NativeGuiCommand::GameObjectModify {
-            id: "obj:1:42".into(),
+            id: "go:1:42".into(),
             name: Some("Renamed".into()),
             active: Some(false),
             tag: None,
@@ -3281,5 +3281,81 @@ mod tests {
 
         let ps_bytes = encode_project_settings_get("asset", Some("AudioManager"));
         assert_eq!(&ps_bytes[0..4], &0x3151_4255u32.to_le_bytes());
+    }
+
+    #[test]
+    fn read_status_active_selection_matches_decoded_hierarchy_and_resolves_in_editor_state() {
+        use unbound_runtime::editor_gui_ffi::{decode_hierarchy, decode_status};
+
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+
+        // Encode a binary hierarchy ("UBH1") for session generation 3 with GO -500 and Light -501.
+        let mut hbuf = Vec::new();
+        hbuf.extend_from_slice(&0x3148_4255u32.to_le_bytes()); // "UBH1"
+        hbuf.extend_from_slice(&3u64.to_le_bytes()); // session_gen
+        hbuf.extend_from_slice(&2u32.to_le_bytes()); // string table len
+        push_str(&mut hbuf, "Untagged");
+        push_str(&mut hbuf, "UnityEngine.Light");
+        hbuf.extend_from_slice(&1u32.to_le_bytes()); // 1 scene
+        push_str(&mut hbuf, "Main");
+        push_str(&mut hbuf, "Assets/Main.unity");
+        hbuf.push(1 | 4); // loaded | active
+        hbuf.extend_from_slice(&1u32.to_le_bytes()); // 1 root
+        hbuf.extend_from_slice(&(-500i32).to_le_bytes());
+        push_str(&mut hbuf, "Directional Light");
+        hbuf.extend_from_slice(&0u32.to_le_bytes()); // tag
+        hbuf.extend_from_slice(&0i32.to_le_bytes()); // layer
+        hbuf.push(1 | 2); // activeSelf | activeInHierarchy
+        hbuf.extend_from_slice(&u32::MAX.to_le_bytes()); // no prefab path
+        hbuf.extend_from_slice(&1u32.to_le_bytes()); // 1 component
+        hbuf.extend_from_slice(&(-501i32).to_le_bytes());
+        hbuf.extend_from_slice(&1u32.to_le_bytes()); // UnityEngine.Light
+        hbuf.push(2); // enabled = true
+        hbuf.extend_from_slice(&0u32.to_le_bytes()); // 0 children
+
+        let decoded_scenes = decode_hierarchy(&hbuf).expect("decode hierarchy");
+        let scenes: Vec<SceneTree> = decoded_scenes
+            .into_iter()
+            .map(convert_native_scene)
+            .collect();
+        assert_eq!(scenes[0].roots[0].id, "go:3:-500");
+        assert_eq!(scenes[0].roots[0].components[0].id, "comp:3:-501");
+
+        // Encode a binary ReadStatus ("UBS1") carrying MakeObjectHandle("go:3:-500") selection.
+        let mut sbuf = Vec::new();
+        sbuf.extend_from_slice(&0x3153_4255u32.to_le_bytes()); // "UBS1"
+        push_str(&mut sbuf, "Edit");
+        sbuf.push(0); // flags
+        sbuf.extend_from_slice(&3u64.to_le_bytes()); // session_gen
+        sbuf.push(0); // open_scenes = null
+        sbuf.push(0); // undo = null
+        sbuf.push(0); // editor_camera = null
+        sbuf.extend_from_slice(&1u32.to_le_bytes()); // selected_ids len
+        push_str(&mut sbuf, "go:3:-500");
+        push_str(&mut sbuf, "go:3:-500"); // active_selection_id
+        push_str(&mut sbuf, "move");
+        push_str(&mut sbuf, "local");
+
+        let status = decode_status(&sbuf).expect("decode status");
+        let active_id = status
+            .active_selection_id
+            .as_deref()
+            .expect("active selection id");
+        assert_eq!(active_id, scenes[0].roots[0].id);
+
+        let mut state =
+            unbound_editor_ui::state::EditorState::new(unbound_editor_ui::ThemePreset::Noir);
+        state.scenes = scenes;
+        state.active_selection_id = status.active_selection_id.clone();
+        state.selected_ids = status.selected_ids.clone();
+
+        let found = state
+            .find_gameobject(active_id)
+            .expect("ReadStatus active_selection_id must resolve in EditorState::find_gameobject");
+        assert_eq!(found.name, "Directional Light");
+        assert_eq!(found.components[0].id, "comp:3:-501");
     }
 }
