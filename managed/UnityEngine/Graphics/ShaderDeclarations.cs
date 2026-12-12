@@ -262,7 +262,7 @@ namespace Unbound.Runtime
             string json;
             try
             {
-                var request = JsonSerializer.Serialize(new Dictionary<string, string> { [field] = name });
+                var request = $"{{\"{JsonEncodedText.Encode(field)}\":\"{JsonEncodedText.Encode(name)}\"}}";
                 json = s_CallForTests != null ? s_CallForTests(method, request) : Native.Call(method, request);
             }
             catch (Exception e)
@@ -327,7 +327,12 @@ namespace Unbound.Runtime
             try
             {
                 var json = s_CallForTests != null ? s_CallForTests("shader-list", "") : Native.Call("shader-list", "");
-                return JsonSerializer.Deserialize<string[]>(json) ?? Array.Empty<string>();
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array) return Array.Empty<string>();
+                var list = new List<string>(doc.RootElement.GetArrayLength());
+                foreach (var el in doc.RootElement.EnumerateArray())
+                    if (el.ValueKind == JsonValueKind.String) list.Add(el.GetString() ?? "");
+                return list.ToArray();
             }
             catch (Exception e)
             {

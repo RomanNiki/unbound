@@ -150,6 +150,15 @@ namespace Unbound.Runtime
                     var former = field.GetCustomAttributes<FormerlySerializedAsAttribute>(false);
                     var names = new List<string>();
                     foreach (var f in former) names.Add(f.oldName);
+                    // Unity's SRP global settings container stores editor settings under
+                    // `m_SettingsList` and only copies them to `m_RuntimeSettings` during Editor
+                    // player-build serialization; standalone players loading raw project YAML
+                    // read `m_SettingsList` as a fallback when `m_RuntimeSettings` is absent.
+                    if (field.Name == "m_RuntimeSettings"
+                        && t.FullName == "UnityEngine.Rendering.RenderPipelineGraphicsSettingsContainer")
+                    {
+                        names.Add("m_SettingsList");
+                    }
                     member.FormerNames = names.ToArray();
                     member.MetaName = MetaName(field.Name);
                     member.FormerMetaNames = Array.ConvertAll(member.FormerNames, MetaName);

@@ -2206,27 +2206,35 @@ namespace UnityEngine
                 // requested before; otherwise upload straight from the native imported model.
                 if (m_DeferredModel)
                 {
-                    m_Dirty = false;
-                    m_DeformedOnlyDirty = false;
-                    m_FullUploadedVertexCount = -1;
-                    m_SyncVersion++;
-                    int deferredSubs = m_SubMeshes.Count;
-                    if (m_UploadedStarts == null || m_UploadedStarts.Length < deferredSubs + 1)
-                        m_UploadedStarts = new uint[deferredSubs + 1];
-                    m_UploadedStartsCount = deferredSubs + 1;
-                    m_UploadedStarts[0] = 0;
-                    for (int i = 0; i < deferredSubs; i++)
-                        m_UploadedStarts[i + 1] = m_UploadedStarts[i] + UploadedIndexCount(i);
+                    bool uploadedDirectly = false;
                     try
                     {
-                        UploadDeferredModelMesh(m_Handle, m_ModelGuid, m_ModelMeshIndex);
+                        uploadedDirectly = UploadDeferredModelMesh(m_Handle, m_ModelGuid, m_ModelMeshIndex);
                     }
                     catch (Exception e)
                     {
                         Debug.LogWarning($"Unbound: uploading deferred mesh '{m_Name}': {e.Message}");
                     }
-                    SyncGraphicsBinding();
-                    return m_Handle;
+                    if (uploadedDirectly)
+                    {
+                        m_Dirty = false;
+                        m_DeformedOnlyDirty = false;
+                        m_FullUploadedVertexCount = -1;
+                        m_SyncVersion++;
+                        int deferredSubs = m_SubMeshes.Count;
+                        if (m_UploadedStarts == null || m_UploadedStarts.Length < deferredSubs + 1)
+                            m_UploadedStarts = new uint[deferredSubs + 1];
+                        m_UploadedStartsCount = deferredSubs + 1;
+                        m_UploadedStarts[0] = 0;
+                        for (int i = 0; i < deferredSubs; i++)
+                            m_UploadedStarts[i + 1] = m_UploadedStarts[i] + UploadedIndexCount(i);
+                        SyncGraphicsBinding();
+                        return m_Handle;
+                    }
+                    // Mobile standalone hosts without a native `upload-model-mesh` fast path hydrate
+                    // from packed `.umesh` via `model-mesh` / `DeferredMeshHydrator` and upload via
+                    // `Native.UploadMesh` below.
+                    EnsureModelLoaded();
                 }
             }
             bool streaming = m_StreamVertexCount >= 0;

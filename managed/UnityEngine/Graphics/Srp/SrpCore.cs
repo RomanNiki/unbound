@@ -624,6 +624,109 @@ namespace UnityEngine.Rendering
         internal static T LoadRef<T>((string Guid, long FileId)? reference) where T : Object =>
             reference.HasValue ? AssetDatabaseRuntime.Load(reference.Value.Guid, reference.Value.FileId, typeof(T)) as T : null;
 
+        /// <summary>Populates <see cref="Project"/>, light/sort flags, and quality-level pipeline
+        /// references from <c>ProjectSettings/GraphicsSettings.asset</c> and
+        /// <c>ProjectSettings/QualitySettings.asset</c> for standalone mobile hosts.</summary>
+        internal static void LoadProjectRenderPipelinesFromSettings()
+        {
+            if ((!Native.IsReady && Native.DocumentLoaderOverride == null) || string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+                return;
+
+            static string ResolveProjectSettingFile(string fileName)
+            {
+                var direct = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", fileName);
+                if (System.IO.File.Exists(direct))
+                    return direct;
+                var underAssets = System.IO.Path.Combine(ProjectInfo.ProjectPath, "assets", "ProjectSettings", fileName);
+                if (System.IO.File.Exists(underAssets))
+                    return underAssets;
+                return null;
+            }
+
+            static (string Guid, long FileId)? ReadAssetRef(YNode node)
+            {
+                if (node == null) return null;
+                var r = node.AsRef();
+                if (r.IsNull || string.IsNullOrEmpty(r.Guid))
+                    return null;
+                return (r.Guid, r.FileId);
+            }
+
+            var project = new ProjectRenderPipeline();
+            var gfxPath = ResolveProjectSettingFile("GraphicsSettings.asset");
+            try
+            {
+                if (gfxPath != null)
+                {
+                    foreach (var doc in Native.LoadDocuments(gfxPath))
+                    {
+                        if (doc.ClassId != 30) continue;
+                        var body = doc.Body;
+                        project.Default = ReadAssetRef(body.Get("m_CustomRenderPipeline"));
+                        if (body.Get("m_RenderPipelineGlobalSettingsMap") is YNode mapNode && mapNode.Kind == YKind.Map && mapNode.Keys != null)
+                        {
+                            for (int i = 0; i < mapNode.Keys.Length; i++)
+                            {
+                                if (ReadAssetRef(mapNode.Values[i]) is { } gsRef)
+                                    project.GlobalSettings[mapNode.Keys[i]] = gsRef;
+                            }
+                        }
+                        if (body.Get("m_LightsUseLinearIntensity") is YNode lin)
+                            lightsUseLinearIntensity = lin.AsInt() != 0;
+                        if (body.Get("m_LightsUseColorTemperature") is YNode temp)
+                            lightsUseColorTemperature = temp.AsInt() != 0;
+                        if (body.Get("m_TransparencySortMode") is YNode sortMode)
+                            transparencySortMode = (TransparencySortMode)sortMode.AsInt();
+                        if (body.Get("m_LightProbeOutsideHullStrategy") is YNode lp)
+                            lightProbeOutsideHullStrategy = (LightProbeOutsideHullStrategy)lp.AsInt();
+                        break;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reading GraphicsSettings: {e.Message}");
+            }
+
+            var qualityPath = ResolveProjectSettingFile("QualitySettings.asset");
+            try
+            {
+                if (qualityPath != null)
+                {
+                    foreach (var doc in Native.LoadDocuments(qualityPath))
+                    {
+                        if (doc.ClassId != 47) continue;
+                        var body = doc.Body;
+                        if (body.Get("m_QualitySettings") is YNode levels && levels.Kind == YKind.Seq && levels.Items != null && levels.Items.Length > 0)
+                        {
+                            var levelNames = new List<string>(levels.Items.Length);
+                            for (int i = 0; i < levels.Items.Length; i++)
+                            {
+                                var lvl = levels.Items[i];
+                                levelNames.Add(lvl.Get("name")?.AsString() ?? "");
+                                project.QualityLevels.Add(ReadAssetRef(lvl.Get("customRenderPipeline")));
+                            }
+                            QualitySettings.Internal_SetNames(levelNames.ToArray());
+                            int current = body.Get("m_CurrentQuality")?.AsInt() ?? 0;
+                            if (current >= 0 && current < levelNames.Count)
+                                QualitySettings.SetQualityLevel(current, false);
+                        }
+                        break;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: reading QualitySettings: {e.Message}");
+            }
+
+            Project = project;
+            s_DefaultLoaded = false;
+            s_DefaultRenderPipeline = null;
+            s_GlobalSettings.Clear();
+            s_CurrentGlobalSettings = null;
+        }
+
         public static RenderPipelineAsset defaultRenderPipeline
         {
             get

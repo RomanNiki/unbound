@@ -116,7 +116,7 @@ namespace UnityEngine
         static FieldInfo[] Fields(Type type)
         {
             var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Array.Sort(fields, (a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
+            Array.Sort(fields, (a, b) => Unbound.FrameworkCompat.get_MetadataToken(a).CompareTo(Unbound.FrameworkCompat.get_MetadataToken(b)));
             return fields;
         }
 

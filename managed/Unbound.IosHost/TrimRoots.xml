@@ -10,6 +10,8 @@
     <type fullname="UnityEngine.RuntimePlatform" preserve="all" />
   </assembly>
   <assembly fullname="UnityEngine.CoreModule">
+    <type fullname="UnityEngine.Rendering.RenderPipelineGraphicsSettingsCollection" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="Unbound.FrameworkCompat" preserve="all" />
     <type fullname="UnityEngine.Application" preserve="all" />
     <type fullname="UnityEngine.RuntimePlatform" preserve="all" />
     <type fullname="UnityEngine.Object" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
@@ -95,6 +97,16 @@
     <type fullname="UnityEngine.PhysicsMaterial" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.PhysicsMaterial2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Rendering.SortingGroup" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Grid" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.GridLayout" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Tilemaps.Tilemap" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Tilemaps.TilemapRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Tilemaps.Tile" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Tilemaps.TileBase" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Tilemaps.TilemapCollider2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.VFX.VisualEffect" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.VFX.VisualEffectAsset" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.VFX.VFXRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.U2D.SpriteAtlas" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.RenderSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.LightingSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
@@ -105,13 +117,29 @@
     <type fullname="UnityEngine.TextCore.FaceInfo" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.Character" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.TextElement" preserve="fields"><method name=".ctor" /></type>
-    <type fullname="UnityEngine.TextCore.Text.TextSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TextCore.Text.TextSettings" preserve="all" />
+    <type fullname="UnityEngine.TextCore.Text.FontAsset" preserve="all" />
     <type fullname="UnityEngine.Networking.PlayerConnection.PlayerConnection" preserve="all" />
-    <type fullname="UnityEngine.UIElements.UIDocument" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.UIElements.PanelSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.UIElements.VisualTreeAsset" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.UIElements.StyleSheet" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEngine.UIElements.ThemeStyleSheet" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.UIElements.UIDocument" preserve="all" />
+    <type fullname="UnityEngine.UIElements.PanelSettings" preserve="all" />
+    <type fullname="UnityEngine.UIElements.PanelTextSettings" preserve="all" />
+    <type fullname="UnityEngine.UIElements.VisualTreeAsset" preserve="all" />
+    <type fullname="UnityEngine.UIElements.StyleSheet" preserve="all" />
+    <type fullname="UnityEngine.UIElements.ThemeStyleSheet" preserve="all" />
+    <type fullname="UnityEngine.UIElements.VisualElement" preserve="all" />
+    <type fullname="UnityEngine.UIElements.BindableElement" preserve="all" />
+    <type fullname="UnityEngine.UIElements.TemplateContainer" preserve="all" />
+    <type fullname="UnityEngine.UIElements.TextElement" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Label" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Button" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Image" preserve="all" />
+    <type fullname="UnityEngine.UIElements.ScrollView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Toggle" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Slider" preserve="all" />
+    <type fullname="UnityEngine.UIElements.SliderInt" preserve="all" />
+    <type fullname="UnityEngine.UIElements.ProgressBar" preserve="all" />
+    <type fullname="UnityEngine.UIElements.TextField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.ListView" preserve="all" />
     <type fullname="UnityEngine.Events.*" preserve="all" />
     <!-- Preserve all UnityEngine.PlayerLoop phase structs and nested leaf structs
          discovered by reflection in PlayerLoopDriver.DefaultLoop / MeasuredDefaultLoop. -->

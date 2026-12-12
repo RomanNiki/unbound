@@ -26,6 +26,7 @@ unbound-render = { path = "../unbound-render", default-features = false }
 unbound-scene.workspace = true
 unbound-shaders = { path = "../unbound-shaders", default-features = false }
 unbound-world.workspace = true
+unbound-yaml.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 unbound-render = { path = "../unbound-render", default-features = false, features = ["gpu"] }
