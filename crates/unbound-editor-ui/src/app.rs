@@ -802,7 +802,7 @@ impl EditorApp {
                     && page.key == key
                 {
                     if key == "editor"
-                        && let Some(editor) = val.get("editor")
+                        && let Some(editor) = val.get("editor").filter(|v| v.is_object())
                     {
                         page.data = Some(Ok(editor.clone()));
                     } else {

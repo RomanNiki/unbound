@@ -1062,7 +1062,7 @@ fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
             }
         })),
     });
-    let out = stable_frame(&mut app);
+    stable_frame(&mut app);
     assert!(app.bridge.pop_request().is_none());
     assert_eq!(
         app.state
