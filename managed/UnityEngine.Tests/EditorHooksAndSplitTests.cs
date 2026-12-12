@@ -230,6 +230,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void VfxResource_SetValueSheet_RejectsNonObjectSkinnedMeshRendererContainer()
         {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
             var res = new UnityEditor.VFX.VisualEffectResource();
             try
             {
