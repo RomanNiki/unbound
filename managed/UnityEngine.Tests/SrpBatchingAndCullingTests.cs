@@ -953,5 +953,54 @@ namespace UnityEngine.Tests
                 Assert.Equal(-7f, unmeasuredWb.center.x, 3);
             }
         }
+
+        [Fact]
+        public void SyncDynamicRenderersAndWorldBounds_RecoverAfterRenderWorldResetAll()
+        {
+            Assert.True(RenderWorldNative.HasNative);
+            const int layer = 22;
+            uint mask = 1u << layer;
+
+            var mesh = MakeQuadMesh();
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/ResetRecover\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { renderQueue = 2000 });
+
+            // Keep a live renderer in RenderRegistry so ResetAll marks the registry desynced.
+            var existingGo = Track(new GameObject("ExistingBeforeReset") { layer = layer });
+            existingGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var existingMr = existingGo.AddComponent<MeshRenderer>();
+            existingMr.sharedMaterial = mat;
+
+            RenderWorldNative.ResetAll();
+
+            // Newly added dynamic renderer skips immediate native registration while desynced.
+            var lineGo = Track(new GameObject("PostResetLine") { layer = layer });
+            var lr = lineGo.AddComponent<LineRenderer>();
+            lr.sharedMaterial = mat;
+            lr.useWorldSpace = true;
+            lr.positionCount = 2;
+            lr.SetPosition(0, Vector3.zero);
+            lr.SetPosition(1, new Vector3(0f, 0f, 4f));
+            Assert.True(lr.m_NativeRenderSlot < 0);
+
+            // SyncDynamicRenderers must re-sync RenderRegistry before checking s_DynamicRenderers.
+            RenderWorldNative.SyncDynamicRenderers(mask, useCullingBounds: false, prepare: true);
+            Assert.True(lr.m_NativeRenderSlot >= 0);
+            Assert.True(RenderWorldNative.TryGetRendererWorldBounds(lr, out var wb1));
+            Assert.Equal(2f, wb1.center.z, 3);
+
+            // Mutating the line after recovery updates native bounds cleanly.
+            lr.SetPosition(1, new Vector3(0f, 0f, 12f));
+            RenderWorldNative.SyncDynamicRenderers(mask, useCullingBounds: false, prepare: true);
+            Assert.True(RenderWorldNative.TryGetRendererWorldBounds(lr, out var wb2));
+            Assert.Equal(6f, wb2.center.z, 3);
+
+            // Control: TryGetRendererWorldBounds alone also recovers after a subsequent ResetAll.
+            RenderWorldNative.ResetAll();
+            Assert.True(existingMr.m_NativeRenderSlot < 0);
+            Assert.True(RenderWorldNative.TryGetRendererWorldBounds(existingMr, out _));
+            Assert.True(existingMr.m_NativeRenderSlot >= 0);
+        }
     }
 }

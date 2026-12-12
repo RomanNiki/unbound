@@ -1300,9 +1300,15 @@ namespace Unbound.Runtime
         internal static bool TryGetRendererWorldBounds(Renderer renderer, out Bounds world)
         {
             world = default;
-            int slot = renderer.m_NativeRenderSlot;
             var api = s_Api;
-            if (slot < 0 || api == null || api->RendererGetWorldBounds == null) return false;
+            if (api == null || api->RendererGetWorldBounds == null) return false;
+            int slot = renderer.m_NativeRenderSlot;
+            if (slot < 0 && !renderer.m_Destroyed)
+            {
+                RenderRegistry.Renderers.EnsureNativeSynced();
+                slot = renderer.m_NativeRenderSlot;
+            }
+            if (slot < 0) return false;
             Transform.SyncJobs();
             Vector3 c = default, e = default;
             if (api->RendererGetWorldBounds(
@@ -1399,6 +1405,7 @@ namespace Unbound.Runtime
         {
             var api = s_Api;
             if (api == null) return;
+            if (!RenderRegistry.Renderers.EnsureNativeSynced()) return;
             SyncDirtyMeshBoundsIfNeeded();
             if (s_DynamicRenderers.Count == 0 || cullingMask == 0) return;
 
@@ -1473,6 +1480,7 @@ namespace Unbound.Runtime
         /// when zero scripts declare OnWillRenderObject).</summary>
         internal static void PrepareDynamicRenderersForWillRender(int cullingMask)
         {
+            if (HasNative) RenderRegistry.Renderers.EnsureNativeSynced();
             for (int i = 0; i < s_DynamicRenderers.Count; i++)
             {
                 var r = s_DynamicRenderers[i];
