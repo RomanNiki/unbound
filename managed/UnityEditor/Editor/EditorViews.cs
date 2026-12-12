@@ -413,6 +413,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests.wantsMouseMove = value;
+                windowBackend?.EventInterestsChanged();
                 Stubs.Ignored("UnityEditor.GUIView.wantsMouseMove.native", "GUIView has no native view; Internal_SetWantsMouseMove is not called");
             }
         }
@@ -438,6 +439,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests.wantsMouseEnterLeaveWindow = value;
+                windowBackend?.EventInterestsChanged();
                 Stubs.Ignored("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native", "GUIView has no native view; Internal_SetWantsMouseEnterLeaveWindow is not called");
             }
         }
@@ -1180,7 +1182,7 @@ namespace UnityEditor
         {
             m_Root?.RemoveFromHierarchy();
             m_Root = CreateRoot();
-            if (windowBackend?.visualTree is VisualElement visualElement)
+            if (Compat.DefaultConstructorStateMeasured && windowBackend?.visualTree is VisualElement visualElement)
                 visualElement.Add(m_Root);
             var contents = new VisualElement();
             contents.style.flexGrow = 1f;

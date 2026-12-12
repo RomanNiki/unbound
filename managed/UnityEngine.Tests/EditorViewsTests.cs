@@ -186,6 +186,8 @@ namespace UnityEngine.Tests
                 Assert.False(guiView.resetPanelRenderingOnAssetChange);
                 var guiBackend = Assert.IsType<UnityEditor.UIElements.DefaultWindowBackend>(guiView.windowBackend);
                 Assert.True(guiBackend.panel.IMGUIEventInterests.wantsLessLayoutEvents);
+                Assert.True(guiBackend.panel.IMGUIEventInterests.wantsMouseMove);
+                Assert.True(guiBackend.panel.IMGUIEventInterests.wantsMouseEnterLeaveWindow);
                 Assert.False(guiBackend.panel.resetPanelRenderingOnAssetChange);
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.wantsMouseMove.native", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native", StringComparison.Ordinal));
@@ -294,7 +296,7 @@ namespace UnityEngine.Tests
             {
                 mainField.SetValue(null, prevMain);
                 Toolbar.get = existingToolbar;
-                if (openedMain != null) Object.DestroyImmediate(openedMain);
+                if (openedMain != null) Object.DestroyImmediate(openedMain, true);
                 Object.DestroyImmediate(guiView);
                 Object.DestroyImmediate(mainView); // cascades to toolbar, dockView, statusView
                 Debug.unityLogger.logHandler = prevHandler;
@@ -393,7 +395,30 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnEnable", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.CalcHeight", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEngine.EventInterests.WantsEvent", StringComparison.Ordinal));
+
+                // MainView.Open() on an unmeasured release must not emit a spurious GUIView.windowBackend stub warning.
                 Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.windowBackend");
+                var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
+                var prevMain = (MainView)mainField.GetValue(null);
+                var prevToolbar = Toolbar.get;
+                mainField.SetValue(null, null);
+                MainView unmeasuredMain = null;
+                Toolbar unmeasuredToolbar = null;
+                try
+                {
+                    MainView.Open();
+                    unmeasuredMain = (MainView)mainField.GetValue(null);
+                    unmeasuredToolbar = Toolbar.get;
+                    Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.windowBackend", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    mainField.SetValue(null, prevMain);
+                    Toolbar.get = prevToolbar;
+                    if (unmeasuredToolbar != null) Object.DestroyImmediate(unmeasuredToolbar, true);
+                    if (unmeasuredMain != null) Object.DestroyImmediate(unmeasuredMain, true);
+                }
+
                 Assert.Null(guiView.windowBackend);
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.windowBackend", StringComparison.Ordinal));
             }
@@ -473,7 +498,7 @@ namespace UnityEngine.Tests
                 if (hostView != null) Object.DestroyImmediate(hostView);
                 mainField.SetValue(null, prevMain);
                 Toolbar.get = existingToolbar;
-                if (openedMain != null) Object.DestroyImmediate(openedMain);
+                if (openedMain != null) Object.DestroyImmediate(openedMain, true);
                 Debug.unityLogger.logHandler = prevHandler;
             }
         }

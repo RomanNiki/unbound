@@ -714,6 +714,7 @@ namespace UnityEngine.Tests
                 using System.Reflection;
 
                 public sealed class LocalProbeType { }
+                public sealed class LocalGeneric<T> { }
 
                 public static class TypeProbe
                 {
@@ -725,6 +726,9 @@ namespace UnityEngine.Tests
                         var local = Type.GetType("LocalProbeType");
                         var localIgnoreCase = Type.GetType("localprobetype", throwOnError: false, ignoreCase: true);
                         var generic = Type.GetType("System.Collections.Generic.List`1[[UnityEngine.Vector3, UnityEngine.dll]]");
+                        var localArgGeneric = Type.GetType("System.Collections.Generic.List`1[[LocalProbeType]]");
+                        var localOuterGeneric = Type.GetType("LocalGeneric`1[[System.Int32, mscorlib]]");
+                        var leakedEngine = Type.GetType("UnityEngine.GameObject");
                         return mm != null
                             && method != null
                             && engineType != null && engineType.FullName == "UnityEngine.GameObject"
@@ -733,7 +737,31 @@ namespace UnityEngine.Tests
                             && generic != null
                             && generic.IsGenericType
                             && generic.GetGenericTypeDefinition() == typeof(List<>)
-                            && generic.GetGenericArguments()[0].FullName == "UnityEngine.Vector3";
+                            && generic.GetGenericArguments()[0].FullName == "UnityEngine.Vector3"
+                            && localArgGeneric == typeof(List<LocalProbeType>)
+                            && localOuterGeneric == typeof(LocalGeneric<int>)
+                            && leakedEngine == null;
+                    }
+
+                    public static int MissingDllSuffixedAssemblyResolveCount()
+                    {
+                        int calls = 0;
+                        ResolveEventHandler handler = (_, args) =>
+                        {
+                            if (args.Name.StartsWith("MissingDllProbe", StringComparison.Ordinal))
+                                calls++;
+                            return null;
+                        };
+                        AppDomain.CurrentDomain.AssemblyResolve += handler;
+                        try
+                        {
+                            _ = Type.GetType("Ns.Missing, MissingDllProbe.dll");
+                            return calls;
+                        }
+                        finally
+                        {
+                            AppDomain.CurrentDomain.AssemblyResolve -= handler;
+                        }
                     }
 
                     public static bool MissingThrowsWhenRequested()
@@ -769,6 +797,7 @@ namespace UnityEngine.Tests
                 var plugin = context.LoadFromStream(new MemoryStream(redirected));
                 Assert.True((bool)plugin.GetType("TypeProbe").GetMethod("ResolveDllSuffixed").Invoke(null, null));
                 Assert.True((bool)plugin.GetType("TypeProbe").GetMethod("MissingThrowsWhenRequested").Invoke(null, null));
+                Assert.Equal(1, (int)plugin.GetType("TypeProbe").GetMethod("MissingDllSuffixedAssemblyResolveCount").Invoke(null, null));
             });
         }
     }

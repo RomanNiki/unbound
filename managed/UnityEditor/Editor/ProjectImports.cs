@@ -645,7 +645,7 @@ namespace UnityEditor
             return pairs;
         }
 
-        static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
+        internal static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
         {
             var tables = s_Crc32Tables;
             var t0 = tables[0];
@@ -785,7 +785,7 @@ namespace UnityEditor
                 if (!TryReadVarUInt(payload, ref pos, out uint prefixLen) || !TryReadVarUInt(payload, ref pos, out uint suffixLen)) return null;
                 if (prefixLen > (uint)prevPathLen) return null;
                 long totalLong = (long)prefixLen + suffixLen;
-                if (totalLong > MaxPathBytes || pos + (int)suffixLen > payloadLen) return null;
+                if (totalLong > MaxPathBytes || suffixLen > (uint)(payloadLen - pos)) return null;
                 int totalLen = (int)totalLong;
                 if (totalLen > pathBuf.Length)
                 {
@@ -803,12 +803,12 @@ namespace UnityEditor
 
                 if (!TryReadGuid(payload, ref pos, out var guid)) return null;
                 if (!TryReadZigZagLong(payload, ref pos, out long size)) return null;
-                if (pos + 8 > payloadLen) return null;
+                if (payloadLen - pos < 8) return null;
                 long time = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos, 8));
                 pos += 8;
                 if (!TryReadContentHash(payload, ref pos, out var hash)) return null;
                 if (!TryReadZigZagLong(payload, ref pos, out long metaSize)) return null;
-                if (pos + 8 > payloadLen) return null;
+                if (payloadLen - pos < 8) return null;
                 long metaTime = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos, 8));
                 pos += 8;
                 if (!TryReadContentHash(payload, ref pos, out var metaHash)) return null;
@@ -875,7 +875,7 @@ namespace UnityEditor
             value = null;
             if (!TryReadVarUInt(data, ref pos, out uint len) || len > MaxStringBytes) return false;
             int count = (int)len;
-            if (pos + count > data.Length) return false;
+            if (data.Length - pos < count) return false;
             value = count == 0 ? "" : Encoding.UTF8.GetString(data.Slice(pos, count));
             pos += count;
             return true;
@@ -894,7 +894,7 @@ namespace UnityEditor
                     return true;
                 case 1:
                 case 2:
-                    if (pos + 16 > data.Length) return false;
+                    if (data.Length - pos < 16) return false;
                     guid = FormatHex16(data.Slice(pos, 16), lower: kind == 1);
                     pos += 16;
                     return true;
@@ -922,7 +922,7 @@ namespace UnityEditor
                     hash = ContentHash.Unreadable;
                     return true;
                 case ContentHashKind.Sha256:
-                    if (pos + 32 > data.Length) return false;
+                    if (data.Length - pos < 32) return false;
                     hash = ContentHash.FromSha256(data.Slice(pos, 32));
                     pos += 32;
                     return true;

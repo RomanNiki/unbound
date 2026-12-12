@@ -473,13 +473,20 @@ namespace UnityEngine.Tests
             }
         }
 
+        static void RewriteCrc32(byte[] data)
+        {
+            uint crc = ~ProjectImports.UpdateCrc32(0xFFFFFFFFu, data.AsSpan(0, data.Length - 4));
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(data.Length - 4, 4), crc);
+        }
+
         [Fact]
         public void ARecordOfAnotherFormatIsAFirstOpen()
         {
             Scan(Initial());
-            // Wrong format version in a valid binary header -> treated as first open.
+            // Wrong format version with a valid CRC-32 footer exercises the version check itself.
             var bytes = File.ReadAllBytes(Record);
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(8, 4), ProjectImports.FormatVersion + 1);
+            RewriteCrc32(bytes);
             File.WriteAllBytes(Record, bytes);
             var changes = Scan(Initial());
             Assert.True(changes.First);
@@ -541,6 +548,29 @@ namespace UnityEngine.Tests
                     MetaSize = 2,
                     MetaTime = 3,
                     MetaHash = ProjectImports.ContentHash.Folder,
+                },
+                new ProjectImports.Entry
+                {
+                    Path = "Assets/Art/語/a.png",
+                    Guid = "11111111111111111111111111111111",
+                    Size = 10,
+                    Time = 100,
+                    Hash = ProjectImports.ContentHash.FromSha256(shaA),
+                    MetaSize = 20,
+                    MetaTime = 200,
+                    MetaHash = ProjectImports.ContentHash.FromSha256(shaB),
+                },
+                new ProjectImports.Entry
+                {
+                    // '語' (E8 AA 9E) and '読' (E8 AA AD) share two UTF-8 lead bytes, exercising partial-codepoint prefix compression.
+                    Path = "Assets/Art/読/b.png",
+                    Guid = "22222222222222222222222222222222",
+                    Size = 11,
+                    Time = 101,
+                    Hash = ProjectImports.ContentHash.FromSha256(shaB),
+                    MetaSize = 21,
+                    MetaTime = 201,
+                    MetaHash = ProjectImports.ContentHash.FromSha256(shaA),
                 },
                 new ProjectImports.Entry
                 {
@@ -608,10 +638,18 @@ namespace UnityEngine.Tests
             File.WriteAllBytes(Record, withTrailing);
             Assert.Null(ProjectImports.Load(Record));
 
-            // Forged huge entry count is rejected immediately without allocating.
+            // Forged huge entry count with a valid CRC-32 exercises the anti-OOM count guard directly.
             var forgedCount = (byte[])valid.Clone();
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(forgedCount.AsSpan(12, 4), int.MaxValue);
+            RewriteCrc32(forgedCount);
             File.WriteAllBytes(Record, forgedCount);
+            Assert.Null(ProjectImports.Load(Record));
+
+            // Non-zero reserved flags with a valid CRC-32 are also rejected cleanly.
+            var badFlags = (byte[])valid.Clone();
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badFlags.AsSpan(16, 4), 1u);
+            RewriteCrc32(badFlags);
+            File.WriteAllBytes(Record, badFlags);
             Assert.Null(ProjectImports.Load(Record));
 
             // Scanning over a corrupt file rebuilds cleanly as First = true.

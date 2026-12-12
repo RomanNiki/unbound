@@ -1193,8 +1193,9 @@ namespace Unbound.Runtime
             return name;
         }
 
-        /// <summary>Resolves an assembly name for <see cref="ResolveType"/> and <see cref="Unbound.MonoType"/>.</summary>
-        internal static Assembly ResolveAssemblyForType(AssemblyName name)
+        /// <summary>Resolves an assembly name for <see cref="ResolveType"/> and <see cref="Unbound.MonoType"/>
+        /// without triggering duplicate <see cref="AppDomain.AssemblyResolve"/> invocations.</summary>
+        internal static Assembly ResolveAssemblyForType(AssemblyName name, AssemblyLoadContext callerAlc = null)
         {
             if (name == null || string.IsNullOrEmpty(name.Name)) return null;
             var target = StripDllSuffix(name);
@@ -1206,13 +1207,17 @@ namespace Unbound.Runtime
                 catch (Exception) { }
             }
             if (s_FacadeContext?.TryResolveForGame(target) is { } facade) return facade;
-            try { return Assembly.Load(target); }
-            catch (Exception) { }
             if (string.Equals(simple, "UnityEditor", StringComparison.OrdinalIgnoreCase) && EditorHooks.Current.EditorAssembly is { } editorAsm)
                 return editorAsm;
             if (string.Equals(simple, "UnityEngine", StringComparison.OrdinalIgnoreCase))
                 return typeof(UnityEngine.Object).Assembly;
-            return null;
+            if (callerAlc != null && callerAlc != AssemblyLoadContext.Default)
+            {
+                try { return callerAlc.LoadFromAssemblyName(target); }
+                catch (Exception) { return null; }
+            }
+            try { return Assembly.Load(target); }
+            catch (Exception) { return null; }
         }
 
         /// <summary>Resolves a type name (including assembly-qualified names) across the active
@@ -1223,7 +1228,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(qualifiedName)) return null;
             var resolved = Type.GetType(
                 qualifiedName,
-                assemblyResolver: ResolveAssemblyForType,
+                assemblyResolver: name => ResolveAssemblyForType(name),
                 typeResolver: (asm, typeName, ignoreCase) => asm != null ? asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase) : Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase),
                 throwOnError: false);
             return resolved ?? Type.GetType(qualifiedName, throwOnError: false);

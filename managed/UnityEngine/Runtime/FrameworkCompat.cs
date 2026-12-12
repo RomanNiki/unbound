@@ -488,40 +488,15 @@ namespace Unbound
                 return Type.GetType(typeName, throwOnError, ignoreCase);
 
             var callerAlc = caller != null ? System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(caller) : null;
-            if (typeName.IndexOf(',') < 0)
-            {
-                var local = caller?.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
-                if (local != null) return local;
-                using (callerAlc != null ? callerAlc.EnterContextualReflection() : default)
-                    return Type.GetType(typeName, throwOnError, ignoreCase);
-            }
-
-            if (typeName.IndexOf(".dll", StringComparison.OrdinalIgnoreCase) < 0)
-            {
-                using (callerAlc != null ? callerAlc.EnterContextualReflection() : default)
-                    return Type.GetType(typeName, throwOnError, ignoreCase);
-            }
-
             return Type.GetType(
                 typeName,
-                assemblyResolver: name => ResolveAssembly(callerAlc, name),
+                assemblyResolver: name => Unbound.Runtime.GameDomain.ResolveAssemblyForType(name, callerAlc),
                 typeResolver: (asm, name, ic) => asm != null
                     ? asm.GetType(name, throwOnError: false, ignoreCase: ic)
-                    : caller?.GetType(name, throwOnError: false, ignoreCase: ic) ?? Type.GetType(name, throwOnError: false, ignoreCase: ic),
+                    : caller?.GetType(name, throwOnError: false, ignoreCase: ic)
+                        ?? typeof(object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic),
                 throwOnError: throwOnError,
                 ignoreCase: ignoreCase);
-        }
-
-        static Assembly ResolveAssembly(System.Runtime.Loader.AssemblyLoadContext callerAlc, AssemblyName name)
-        {
-            if (name == null || string.IsNullOrEmpty(name.Name)) return null;
-            var target = Unbound.Runtime.GameDomain.StripDllSuffix(name);
-            if (callerAlc != null && callerAlc != System.Runtime.Loader.AssemblyLoadContext.Default)
-            {
-                try { return callerAlc.LoadFromAssemblyName(target); }
-                catch (Exception) { }
-            }
-            return Unbound.Runtime.GameDomain.ResolveAssemblyForType(target);
         }
     }
 
