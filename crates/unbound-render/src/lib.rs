@@ -66,7 +66,7 @@ pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// GPU capabilities discovered when creating [`device::RenderResources`], published to the host
 /// runtime (`unbound-runtime` on desktop, or mobile hosts on Android/iOS).
 #[cfg(feature = "gpu")]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct GpuCapabilities {
     pub bc7: bool,
     pub geometry_shaders: bool,
@@ -74,12 +74,34 @@ pub struct GpuCapabilities {
     pub conservative_raster: bool,
     pub astc: bool,
     pub etc2: bool,
+    /// Effective simultaneous RGBA color render target count bounded by both
+    /// `max_color_attachments` and `max_color_attachment_bytes_per_sample / 8`.
+    pub max_color_targets: u32,
+}
+
+#[cfg(feature = "gpu")]
+impl Default for GpuCapabilities {
+    fn default() -> Self {
+        Self {
+            bc7: false,
+            geometry_shaders: false,
+            tessellation_shaders: false,
+            conservative_raster: false,
+            astc: false,
+            etc2: false,
+            max_color_targets: 8,
+        }
+    }
 }
 
 #[cfg(feature = "gpu")]
 impl GpuCapabilities {
     pub fn from_device(device: &wgpu::Device) -> Self {
         let features = device.features();
+        let limits = device.limits();
+        let max_color_targets = (limits.max_color_attachment_bytes_per_sample / 8)
+            .min(limits.max_color_attachments)
+            .clamp(1, 8);
         Self {
             bc7: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
             geometry_shaders: device.supports_native_geometry_shaders(),
@@ -87,7 +109,29 @@ impl GpuCapabilities {
             conservative_raster: features.contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
             astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
             etc2: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
+            max_color_targets,
         }
+    }
+
+    /// Encodes GPU capability flags for `NativeApi::gpu_shader_caps`:
+    /// - bit 31: capabilities populated by a live renderer
+    /// - bit 0: geometry shaders
+    /// - bit 1: tessellation shaders
+    /// - bit 2: conservative rasterization
+    /// - bits 16..=19: effective simultaneous color render target count (`1..=8`)
+    pub fn encode_shader_caps(self) -> u32 {
+        let mut bits = 1u32 << 31;
+        if self.geometry_shaders {
+            bits |= 1 << 0;
+        }
+        if self.tessellation_shaders {
+            bits |= 1 << 1;
+        }
+        if self.conservative_raster {
+            bits |= 1 << 2;
+        }
+        bits |= (self.max_color_targets.clamp(1, 8) & 0xF) << 16;
+        bits
     }
 }
 
@@ -143,4 +187,38 @@ pub fn install_unity_renderer(
     }
     backend.install(renderer);
     caps
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod gpu_caps_tests {
+    use super::GpuCapabilities;
+
+    #[test]
+    fn gpu_capabilities_encode_shader_caps_packs_flags_and_mrt_limit() {
+        let low_mrt = GpuCapabilities {
+            geometry_shaders: false,
+            tessellation_shaders: true,
+            conservative_raster: false,
+            max_color_targets: 4,
+            ..Default::default()
+        };
+        let encoded = low_mrt.encode_shader_caps();
+        assert_ne!(encoded & (1u32 << 31), 0, "ready bit must be set");
+        assert_eq!(encoded & (1u32 << 0), 0);
+        assert_ne!(encoded & (1u32 << 1), 0);
+        assert_eq!(encoded & (1u32 << 2), 0);
+        assert_eq!((encoded >> 16) & 0xF, 4);
+
+        let clamped_low = GpuCapabilities {
+            max_color_targets: 0,
+            ..Default::default()
+        };
+        assert_eq!((clamped_low.encode_shader_caps() >> 16) & 0xF, 1);
+
+        let clamped_high = GpuCapabilities {
+            max_color_targets: 16,
+            ..Default::default()
+        };
+        assert_eq!((clamped_high.encode_shader_caps() >> 16) & 0xF, 8);
+    }
 }

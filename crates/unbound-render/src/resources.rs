@@ -1030,6 +1030,18 @@ pub struct NormFormatCaps {
     /// The backend supports native sampled texture view channel swizzles (`TextureViewSwizzle`),
     /// allowing `Alpha8` textures to be stored in 1-byte `R8Unorm` GPU memory.
     pub alpha_swizzle: bool,
+    /// The device supports filtering 32-bit float textures (`FLOAT32_FILTERABLE`). When absent
+    /// (e.g. mobile adapters without float32 filtering), float32 render targets downgrade to
+    /// filterable 16-bit float formats so shaders binding them with filtering samplers never fail.
+    pub float32_filterable: bool,
+    /// Whether `wgpu::DownlevelFlags::VIEW_FORMATS` is supported by the adapter. When absent
+    /// (e.g. Android GLES3 or downlevel mobile adapters), textures omit `view_formats` and
+    /// alternate sRGB views to avoid wgpu validation errors.
+    pub view_formats: bool,
+    /// Whether `R16Float` / `Rg16Float` support `TextureUsages::STORAGE_BINDING` on this device.
+    /// WebGPU/GLES3 do not guarantee storage binding on 1- and 2-channel 16-bit float formats.
+    pub r16f_storage: bool,
+    pub rg16f_storage: bool,
 }
 
 /// The formats of the integer codes, in code order ([`texture_format::integer`]).
@@ -1338,6 +1350,10 @@ impl NormFormatCaps {
         integer_storage: 0,
         packed_float_target: false,
         alpha_swizzle: false,
+        float32_filterable: false,
+        view_formats: false,
+        r16f_storage: false,
+        rg16f_storage: false,
     };
 
     /// The device's, from its adapter. The device asks for the adapter's features when it is
@@ -1388,6 +1404,17 @@ impl NormFormatCaps {
                     && f.flags.contains(Flags::FILTERABLE | Flags::BLENDABLE)
             },
             alpha_swizzle,
+            float32_filterable: device_features.contains(wgpu::Features::FLOAT32_FILTERABLE),
+            view_formats: adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::VIEW_FORMATS),
+            r16f_storage: features(wgpu::TextureFormat::R16Float)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING),
+            rg16f_storage: features(wgpu::TextureFormat::Rg16Float)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING),
         }
     }
 }
@@ -1523,10 +1550,21 @@ pub fn texture_storage(t: &owned::Texture, samples: u32, caps: &NormFormatCaps) 
     }
     match t.format {
         2 => stored(wgpu::TextureFormat::Rgba16Float, 8),
+        6 if !t.random_write && !caps.float32_filterable => {
+            stored(wgpu::TextureFormat::R16Float, 2)
+        }
         6 => stored(wgpu::TextureFormat::R32Float, 4),
+        9 if !t.random_write && !caps.float32_filterable => {
+            stored(wgpu::TextureFormat::Rgba16Float, 8)
+        }
         9 => stored(wgpu::TextureFormat::Rgba32Float, 16),
+        10 if !t.random_write && !caps.float32_filterable => {
+            stored(wgpu::TextureFormat::Rg16Float, 4)
+        }
         10 => stored(wgpu::TextureFormat::Rg32Float, 8),
+        11 if t.random_write && !caps.r16f_storage => stored(wgpu::TextureFormat::R32Float, 4),
         11 => stored(wgpu::TextureFormat::R16Float, 2),
+        12 if t.random_write && !caps.rg16f_storage => stored(wgpu::TextureFormat::Rgba16Float, 8),
         12 => stored(wgpu::TextureFormat::Rg16Float, 4),
         4 if caps.packed_float_target && !t.random_write => {
             stored(wgpu::TextureFormat::Rg11b10Ufloat, 4)
@@ -2258,9 +2296,9 @@ pub fn upload_texture_with_packed(
     } else {
         samples
     };
-    let cube = t.dimension == 4 && layers == 6;
+    let cube = t.dimension == 4 && layers == 6 && width == height;
     // A CubemapArray: six faces per cube, sampled as a cube array.
-    let cube_array = t.dimension == 6 && layers >= 6 && layers % 6 == 0;
+    let cube_array = t.dimension == 6 && layers >= 6 && layers % 6 == 0 && width == height;
     // Float textures retain their component count and precision. Packed
     // 11/11/10 float targets (URP's HDR camera and bloom format) keep their own precision,
     // which shows in the rounding of every pass, where the device can draw into them (not
@@ -2347,11 +2385,15 @@ pub fn upload_texture_with_packed(
             if t.random_write && !depth_only {
                 usage |= wgpu::TextureUsages::STORAGE_BINDING;
             }
+            let caps = norm_format_caps();
+            let allow_srgb_view = color && !depth_only && caps.view_formats;
             let srgb_formats = [srgb_format];
-            let view_formats: &[wgpu::TextureFormat] = if color && !depth_only {
-                &srgb_formats
+            let view_formats: &[wgpu::TextureFormat] =
+                if allow_srgb_view { &srgb_formats } else { &[] };
+            let physical_format = if depth_only {
+                wgpu::TextureFormat::Rgba8Unorm
             } else {
-                &[]
+                format
             };
             let color_desc = wgpu::TextureDescriptor {
                 label: Some(if depth_only {
@@ -2371,11 +2413,7 @@ pub fn upload_texture_with_packed(
                 } else {
                     wgpu::TextureDimension::D2
                 },
-                format: if depth_only {
-                    wgpu::TextureFormat::Rgba8Unorm
-                } else {
-                    format
-                },
+                format: physical_format,
                 usage,
                 view_formats,
             };
@@ -2405,7 +2443,7 @@ pub fn upload_texture_with_packed(
                 },
                 !depth_only && t.format == texture_format::ALPHA8,
             );
-            let srgb_view = (color && !depth_only).then(|| {
+            let srgb_view = allow_srgb_view.then(|| {
                 texture.create_view(&wgpu::TextureViewDescriptor {
                     format: Some(srgb_format),
                     dimension: view_dimension,
@@ -2438,7 +2476,7 @@ pub fn upload_texture_with_packed(
                             ..Default::default()
                         };
                         let raw = texture.create_view(&descriptor);
-                        let srgb = color.then(|| {
+                        let srgb = allow_srgb_view.then(|| {
                             texture.create_view(&wgpu::TextureViewDescriptor {
                                 format: Some(srgb_format),
                                 usage: view_usage(&texture, Some(srgb_format)),
@@ -2504,7 +2542,7 @@ pub fn upload_texture_with_packed(
                     device.create_texture(&msaa_desc)
                 };
                 let raw = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let srgb = color.then(|| {
+                let srgb = allow_srgb_view.then(|| {
                     texture.create_view(&wgpu::TextureViewDescriptor {
                         format: Some(texture.format().add_srgb_suffix()),
                         ..Default::default()
@@ -2761,12 +2799,17 @@ pub fn upload_texture_with_packed(
                         &converted
                     }
                     2 | 6 | 9..=12 => {
-                        let channels = match t.format {
-                            6 | 11 => 1,
-                            10 | 12 => 2,
+                        let channels = match format {
+                            wgpu::TextureFormat::R16Float | wgpu::TextureFormat::R32Float => 1,
+                            wgpu::TextureFormat::Rg16Float | wgpu::TextureFormat::Rg32Float => 2,
                             _ => 4,
                         };
-                        let half = matches!(t.format, 2 | 11 | 12);
+                        let half = matches!(
+                            format,
+                            wgpu::TextureFormat::R16Float
+                                | wgpu::TextureFormat::Rg16Float
+                                | wgpu::TextureFormat::Rgba16Float
+                        );
                         let mut data = Vec::with_capacity(
                             src.len() / 16 * channels * if half { 2 } else { 4 },
                         );
@@ -2986,6 +3029,74 @@ mod tests {
         assert!(
             !super::is_depth_only(&t(4, 24), true, 1, 1, false),
             "a color format"
+        );
+    }
+
+    #[test]
+    fn float32_render_targets_downgrade_only_when_unfilterable_and_not_random_write() {
+        let caps_no_f32 = super::NormFormatCaps {
+            float32_filterable: false,
+            view_formats: false,
+            ..super::NormFormatCaps::NONE
+        };
+        let caps_f32 = super::NormFormatCaps {
+            float32_filterable: true,
+            view_formats: true,
+            ..super::NormFormatCaps::NONE
+        };
+        let rt = |format, random_write| crate::protocol::owned::Texture {
+            format,
+            render_target: true,
+            random_write,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            super::texture_storage(&rt(6, false), 1, &caps_no_f32).format,
+            wgpu::TextureFormat::R16Float
+        );
+        assert_eq!(
+            super::texture_storage(&rt(10, false), 1, &caps_no_f32).format,
+            wgpu::TextureFormat::Rg16Float
+        );
+        assert_eq!(
+            super::texture_storage(&rt(9, false), 1, &caps_no_f32).format,
+            wgpu::TextureFormat::Rgba16Float
+        );
+        // random_write storage textures keep their exact 32-bit float layout.
+        assert_eq!(
+            super::texture_storage(&rt(9, true), 1, &caps_no_f32).format,
+            wgpu::TextureFormat::Rgba32Float
+        );
+        // Adapters supporting FLOAT32_FILTERABLE keep 32-bit float render targets.
+        assert_eq!(
+            super::texture_storage(&rt(6, false), 1, &caps_f32).format,
+            wgpu::TextureFormat::R32Float
+        );
+        assert_eq!(
+            super::texture_storage(&rt(9, false), 1, &caps_f32).format,
+            wgpu::TextureFormat::Rgba32Float
+        );
+        // Sampled non-render-target float32 textures (e.g. UI Toolkit shader-info textures) also
+        // downgrade to filterable 16-bit float when FLOAT32_FILTERABLE is unavailable.
+        let sampled_rgba32f = crate::protocol::owned::Texture {
+            format: 9,
+            render_target: false,
+            random_write: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::texture_storage(&sampled_rgba32f, 1, &caps_no_f32).format,
+            wgpu::TextureFormat::Rgba16Float
+        );
+        // R16Float / Rg16Float storage textures upgrade when the device lacks 16-bit float storage.
+        assert_eq!(
+            super::texture_storage(&rt(11, true), 1, &caps_no_f32).format,
+            wgpu::TextureFormat::R32Float
+        );
+        assert_eq!(
+            super::texture_storage(&rt(12, true), 1, &caps_no_f32).format,
+            wgpu::TextureFormat::Rgba16Float
         );
     }
 
@@ -3215,6 +3326,10 @@ mod tests {
             rgba16snorm: full(),
             packed_integer_storage: true,
             alpha_swizzle: true,
+            float32_filterable: true,
+            view_formats: true,
+            r16f_storage: true,
+            rg16f_storage: true,
         }
     }
 

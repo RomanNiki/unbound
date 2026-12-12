@@ -132,6 +132,7 @@ pub fn install_renderer(
         caps.geometry_shaders,
         caps.tessellation_shaders,
         caps.conservative_raster,
+        caps.max_color_targets,
     );
     captures
 }

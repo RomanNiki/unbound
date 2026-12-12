@@ -2,7 +2,10 @@
 //! `SurfacePresenter`) and host-precompiled `shaders.ushader` bundles on Metal.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static GPU_SHADER_CAPS: AtomicU32 = AtomicU32::new(0);
 
 use anyhow::Result;
 use unbound_render::protocol::{ImportedTextureInfo, MaterialPacket, MeshPacket, TexturePacket};
@@ -205,7 +208,7 @@ pub unsafe fn attach_metal_layer(
             .precompiled
             .clone();
         st.backend.enable_direct_mode();
-        let _caps = unbound_render::install_unity_renderer(
+        let caps = unbound_render::install_unity_renderer(
             &resources,
             &st.backend,
             &[],
@@ -215,6 +218,15 @@ pub unsafe fn attach_metal_layer(
             None,
             true,
         );
+        GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
+        crate::ios_log_info(&format!(
+            "installed unified Metal renderer (max_color_targets={}, limits_bytes_per_sample={})",
+            caps.max_color_targets,
+            resources
+                .device
+                .limits()
+                .max_color_attachment_bytes_per_sample,
+        ));
         st.installed = true;
     }
 
@@ -323,10 +335,26 @@ pub fn import_packed_texture(
         #[cfg(not(target_os = "ios"))]
         let proto_fmt = if srgb { 0 } else { 1 };
 
-        let mut all_bytes = Vec::new();
-        for mip in &utex.mips {
-            all_bytes.extend_from_slice(&mip.data);
-        }
+        let single_face_bytes: usize = utex.mips.iter().map(|m| m.data.len()).sum();
+        let is_cube = meta.is_cubemap && width == height;
+        let (layers, dimension, all_bytes) = if is_cube {
+            // Packed `.utex` textures currently store a single 2D mip chain; when flagged as a
+            // square cubemap in `.meta`, replicate each mip across 6 faces so `wgpu`'s Cube view
+            // receives all 6 layers. Non-square panoramic textures stay 2D.
+            let mut buf = Vec::with_capacity(single_face_bytes.saturating_mul(6));
+            for mip in &utex.mips {
+                for _ in 0..6 {
+                    buf.extend_from_slice(&mip.data);
+                }
+            }
+            (6, 4, buf)
+        } else {
+            let mut buf = Vec::with_capacity(single_face_bytes);
+            for mip in &utex.mips {
+                buf.extend_from_slice(&mip.data);
+            }
+            (1, 2, buf)
+        };
 
         #[cfg(target_os = "ios")]
         {
@@ -343,8 +371,8 @@ pub fn import_packed_texture(
                     wrap_w: wrap,
                     aniso_level: 1,
                     mip_count,
-                    layers: if meta.is_cubemap { 6 } else { 1 },
-                    dimension: if meta.is_cubemap { 4 } else { 2 },
+                    layers,
+                    dimension,
                     data: all_bytes,
                     render_target: false,
                     random_write: false,
@@ -363,7 +391,7 @@ pub fn import_packed_texture(
             );
         }
         #[cfg(not(target_os = "ios"))]
-        let _ = (handle, all_bytes);
+        let _ = (handle, layers, all_bytes);
 
         *out_info = ImportedTextureInfo {
             width: width as i32,
@@ -377,7 +405,7 @@ pub fn import_packed_texture(
             readable: 0,
             sprite_count,
             format: proto_fmt,
-            dimension: if meta.is_cubemap { 4 } else { 2 },
+            dimension,
             wrap_w: wrap,
             texture_format: unity_fmt,
             usage_mode: 0,
@@ -599,4 +627,9 @@ pub unsafe extern "C" fn unbound_ios_render_read_buffer(
     #[cfg(not(target_os = "ios"))]
     let _ = (buffer, offset, size);
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_render_gpu_shader_caps() -> u32 {
+    GPU_SHADER_CAPS.load(Ordering::Relaxed)
 }

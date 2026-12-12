@@ -854,6 +854,9 @@ struct ScreenTarget {
     color: wgpu::TextureView,
     /// The bytes as sRGB-encoded colors (Linear color space).
     srgb: wgpu::TextureView,
+    /// Actual format of `srgb` (`format.add_srgb_suffix()` when `VIEW_FORMATS` is supported,
+    /// otherwise `format` so render passes and pipelines agree on downlevel adapters).
+    srgb_format: wgpu::TextureFormat,
     /// The screen's depth: one buffer for every slot of the ring, so it lasts from frame to frame
     /// as the color does.
     depth: wgpu::TextureView,
@@ -865,11 +868,10 @@ struct ScreenTarget {
 
 impl ScreenTarget {
     fn view(&self, color_space: i32) -> (&wgpu::TextureView, wgpu::TextureFormat) {
-        let format = self.texture.format();
         if color_space == 1 {
-            (&self.srgb, format.add_srgb_suffix())
+            (&self.srgb, self.srgb_format)
         } else {
-            (&self.color, format)
+            (&self.color, self.texture.format())
         }
     }
 }
@@ -1914,7 +1916,7 @@ struct FullResolution {
 
 pub struct UnityRenderer {
     /// The adapter the device was opened on (its formats as the backend stores them).
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     adapter: wgpu::Adapter,
     /// Native plugins' shared textures and callbacks (`plugins`).
     plugins: plugins::PluginState,
@@ -1928,6 +1930,11 @@ pub struct UnityRenderer {
     warn_stored_depth_fallback: bool,
     /// True when the active backend is desktop OpenGL/EGL (enables scoped EGL context pinning).
     is_gles: bool,
+    /// True when the adapter supports `wgpu::DownlevelFlags::INDIRECT_EXECUTION` (draw/dispatch
+    /// indirect buffers; false on downlevel adapters such as Apple2 iOS Simulator Metal).
+    pub(super) indirect_execution: bool,
+    /// True when the adapter supports `wgpu::DownlevelFlags::VIEW_FORMATS` (alternate sRGB views).
+    view_formats_supported: bool,
     /// The Vulkan device's plugin interface (None: plugins see OpenGL Core's, `plugins`).
     #[cfg(target_os = "linux")]
     vulkan_plugins: Option<plugins_vulkan::VulkanPlugins>,
@@ -1952,7 +1959,7 @@ pub struct UnityRenderer {
     #[cfg(target_os = "macos")]
     plugin_redirect: plugins_metal::Redirect,
     /// The last frame (counted from 1) whose GPU work is done: plugins' `safeFrameNumber`.
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     frames_completed: Arc<std::sync::atomic::AtomicU64>,
     /// The current target's pass was drawing at a plugin event, or a plugin event ran inside it
     /// (until another command): where a Vulkan plugin event that does not care runs.
@@ -2278,6 +2285,7 @@ pub(super) enum WarnKind {
     DrawNoTarget,
     ArgsMissing,
     ArgsRange,
+    IndirectUnsupported,
     MeshInstanceLayout,
     MeshInstanceCapacity,
     MeshMissing,
@@ -2391,6 +2399,14 @@ impl UnityRenderer {
             stored_depth_reads: resources::stored_depth_reads(&adapter_info),
             warn_stored_depth_fallback: resources::warns_stored_depth_fallback(&adapter_info),
             is_gles: adapter_info.backend == wgpu::Backend::Gl,
+            indirect_execution: adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
+            view_formats_supported: adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::VIEW_FORMATS),
             adapter,
             readback_hub: readback::AsyncReadbackHub::new(device.clone()),
             device,
@@ -3529,6 +3545,7 @@ impl UnityRenderer {
         });
         if !fits {
             let srgb_formats = [srgb_format];
+            let allow_srgb = srgb && self.view_formats_supported;
             let desc = wgpu::TextureDescriptor {
                 label: Some("unbound feedback copy"),
                 size: source.size(),
@@ -3537,7 +3554,7 @@ impl UnityRenderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: source.format(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: if srgb { &srgb_formats } else { &[] },
+                view_formats: if allow_srgb { &srgb_formats } else { &[] },
             };
             let copy = if native_packed != wgpu::MetalPackedFormat::None {
                 self.device
@@ -3569,7 +3586,7 @@ impl UnityRenderer {
         Some(resources::create_sampled_view(
             &copy,
             wgpu::TextureViewDescriptor {
-                format: (srgb && space == 1).then_some(srgb_format),
+                format: (srgb && self.view_formats_supported && space == 1).then_some(srgb_format),
                 ..Default::default()
             },
             alpha_only,
@@ -5020,15 +5037,24 @@ impl UnityRenderer {
             height: 1,
             depth_or_array_layers: 1,
         };
+        let gray_format = if !self.view_formats_supported && key.1 {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let gray = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unbound default array gray"),
             size: one,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: gray_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+            view_formats: if self.view_formats_supported {
+                &[wgpu::TextureFormat::Rgba8UnormSrgb]
+            } else {
+                &[]
+            },
         });
         self.queue.write_texture(
             gray.as_image_copy(),
@@ -5041,7 +5067,8 @@ impl UnityRenderer {
             one,
         );
         let source = gray.create_view(&wgpu::TextureViewDescriptor {
-            format: key.1.then_some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            format: (self.view_formats_supported && key.1)
+                .then_some(wgpu::TextureFormat::Rgba8UnormSrgb),
             ..Default::default()
         });
         let bits = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -5131,6 +5158,11 @@ impl UnityRenderer {
                 format.add_srgb_suffix()
             }
         });
+        let alternate = if self.view_formats_supported {
+            alternate
+        } else {
+            None
+        };
         let desc = wgpu::TextureDescriptor {
             label: Some("unbound channel copy"),
             size,
@@ -5830,6 +5862,7 @@ impl UnityRenderer {
                 depth_or_array_layers: 1,
             };
             let format = self.conventions.screen_format();
+            let srgb_formats = [format.add_srgb_suffix()];
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unbound screen"),
                 size,
@@ -5841,13 +5874,25 @@ impl UnityRenderer {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[format.add_srgb_suffix()],
+                view_formats: if self.view_formats_supported {
+                    &srgb_formats
+                } else {
+                    &[]
+                },
             });
             let color = texture.create_view(&Default::default());
-            let srgb = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(format.add_srgb_suffix()),
-                ..Default::default()
-            });
+            let (srgb, srgb_format) = if self.view_formats_supported {
+                let srgb_fmt = format.add_srgb_suffix();
+                (
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(srgb_fmt),
+                        ..Default::default()
+                    }),
+                    srgb_fmt,
+                )
+            } else {
+                (color.clone(), format)
+            };
             // The other slots' depth when it has this size: the screen keeps its depth.
             let shared = self
                 .screens
@@ -5885,6 +5930,7 @@ impl UnityRenderer {
                 texture,
                 color,
                 srgb,
+                srgb_format,
                 depth,
                 depth_sample,
                 depth_texture,
@@ -6754,8 +6800,22 @@ impl UnityRenderer {
                             .as_ref()
                             .map(|t| (t.width, t.height, t.samples));
                         if let Some((width, height, samples)) = size.filter(|_| !extra.is_empty()) {
+                            let limits = self.device.limits();
+                            let max_attachments = limits.max_color_attachments as usize;
+                            let max_bytes = limits.max_color_attachment_bytes_per_sample;
+                            let mut used_bytes = resolved_target
+                                .as_ref()
+                                .and_then(|t| t.format)
+                                .and_then(|f| f.target_pixel_byte_cost())
+                                .unwrap_or(0);
                             let mut further = Vec::new();
                             for e in extra {
+                                if 1 + further.len() >= max_attachments {
+                                    self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
+                                        format!("render target {e} exceeds device max_color_attachments ({max_attachments}): not bound")
+                                    });
+                                    break;
+                                }
                                 // Each further color as a target of its own, without depth.
                                 let Some(t) =
                                     self.resolve_target(*e, commands::NO_TEXTURE, mip, slice)
@@ -6771,6 +6831,17 @@ impl UnityRenderer {
                                 let (Some(color_view), Some(format)) = (t.color, t.format) else {
                                     continue;
                                 };
+                                let align = format.target_component_alignment().unwrap_or(1).max(1);
+                                let cost = format.target_pixel_byte_cost().unwrap_or(0);
+                                let next_bytes =
+                                    used_bytes.next_multiple_of(align).saturating_add(cost);
+                                if next_bytes > max_bytes {
+                                    self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
+                                        format!("render target {e} ({format:?}) would use {next_bytes} bytes/sample exceeding device limit {max_bytes}: not bound")
+                                    });
+                                    continue;
+                                }
+                                used_bytes = next_bytes;
                                 further.push(ExtraColor {
                                     color: color_view,
                                     depth_slice: t.depth_slice,
@@ -7776,6 +7847,16 @@ impl UnityRenderer {
                                         }
                                         _ => true,
                                     });
+                                if !self.indirect_execution {
+                                    self.warn_once(
+                                        WarnKey::One(WarnKind::IndirectUnsupported, 0),
+                                        || {
+                                            "indirect draw skipped: adapter lacks INDIRECT_EXECUTION support"
+                                                .to_string()
+                                        },
+                                    );
+                                    continue;
+                                }
                                 if !zero_start_instance && !zero_first_vertex {
                                     // End the open pass if an earlier draw wrote buffers, so the
                                     // indirect read gets a pass boundary after any UAV writes.
@@ -10439,6 +10520,7 @@ impl UnityRenderer {
                 same_storage(t.texture.format(), stored) && t.native_packed == native_packed
             });
             let device = self.device.clone();
+            let view_formats_supported = self.view_formats_supported;
             let gpu = resources::upload_texture_with_packed(
                 &self.device,
                 &self.queue,
@@ -10450,9 +10532,14 @@ impl UnityRenderer {
                     if stored == wgpu::TextureFormat::Bgra8Unorm
                         && desc.format == wgpu::TextureFormat::Rgba8Unorm
                     {
+                        let stored_srgb = [stored.add_srgb_suffix()];
                         device.create_texture(&wgpu::TextureDescriptor {
                             format: stored,
-                            view_formats: &[stored.add_srgb_suffix()],
+                            view_formats: if view_formats_supported {
+                                &stored_srgb
+                            } else {
+                                &[]
+                            },
                             ..desc.clone()
                         })
                     } else {

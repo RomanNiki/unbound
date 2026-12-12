@@ -46,6 +46,9 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern int unbound_ios_render_read_buffer(ulong buffer, long offset, long size, NativeBuffer* outBuf);
 
+        [DllImport("__Internal")]
+        static extern uint unbound_ios_render_gpu_shader_caps();
+
         [UnmanagedCallersOnly]
         static void SubmitCommandsTrampoline(byte* bytes, long length) =>
             unbound_ios_render_submit_commands(bytes, length);
@@ -94,6 +97,9 @@ namespace Unbound.IosHost
         static int ReadBufferTrampoline(ulong buffer, long offset, long size, NativeBuffer* outBuf) =>
             unbound_ios_render_read_buffer(buffer, offset, size, outBuf);
 
+        [UnmanagedCallersOnly]
+        static uint GpuShaderCapsTrampoline() => unbound_ios_render_gpu_shader_caps();
+
         internal static void PopulateApi(ref NativeApi api)
         {
             api.SubmitCommands = &SubmitCommandsTrampoline;
@@ -108,6 +114,7 @@ namespace Unbound.IosHost
             api.ReadPixels = &ReadPixelsTrampoline;
             api.ReadTexture = &ReadTextureTrampoline;
             api.ReadBuffer = &ReadBufferTrampoline;
+            api.GpuShaderCaps = &GpuShaderCapsTrampoline;
         }
     }
 }

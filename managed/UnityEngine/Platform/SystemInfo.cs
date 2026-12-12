@@ -390,8 +390,20 @@ namespace UnityEngine
         /// <see cref="SparseTexture"/> keeps its tiles in an ordinary texture.</summary>
         [Unbound.EditorFaithful("the Editor's OpenGLCore, Vulkan and Metal devices answer true (tests/projects/graphicsgaps, urp device-metal); SparseTexture is implemented")]
         public static bool supportsSparseTextures => true;
-        [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
-        public static int supportedRenderTargetCount => 8;
+        [Unbound.EditorFaithful("the Editor's OpenGLCore device answers 8, and adapters with smaller per-sample color attachment budgets report their effective MRT count")]
+        public static int supportedRenderTargetCount
+        {
+            get
+            {
+                uint caps = Unbound.Runtime.Native.GpuShaderCaps();
+                if ((caps & 0x80000000u) != 0)
+                {
+                    int mrt = (int)((caps >> 16) & 0xFu);
+                    if (mrt > 0) return mrt;
+                }
+                return 8;
+            }
+        }
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supportsSeparatedRenderTargetsBlend => true;
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
