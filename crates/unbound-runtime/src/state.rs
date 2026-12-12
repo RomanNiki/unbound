@@ -3509,7 +3509,7 @@ const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
 /// and fresh processes always run first-load postprocessors.
 const YAML_DOCS_SESSION_CACHE_KIND: &str = "yaml-docs-session";
 /// Bump whenever [`CachedYamlMeta`] layout, flattening output, or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 9;
+const YAML_DOCS_FORMAT_VERSION: u32 = 10;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 
@@ -3590,6 +3590,11 @@ fn yaml_docs_session_cache_key(file: &Path) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+fn is_prefab_file(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+}
+
 fn should_cache_yaml_file(file: &Path) -> bool {
     if file
         .extension()
@@ -3598,6 +3603,13 @@ fn should_cache_yaml_file(file: &Path) -> bool {
         return true;
     }
     std::fs::metadata(file).is_ok_and(|m| m.len() >= YAML_DOCS_MIN_CACHE_BYTES)
+}
+
+/// Whether `file` may have an on-disk `yaml-docs` cache entry: scenes, files at or above
+/// [`YAML_DOCS_MIN_CACHE_BYTES`], and `.prefab` files (whose variants can be small on disk yet
+/// expand large base prefabs or models).
+fn may_cache_yaml_file(file: &Path) -> bool {
+    is_prefab_file(file) || should_cache_yaml_file(file)
 }
 
 fn yaml_docs_cache_key(file: &Path, root_hash: &[u8; 32]) -> String {
@@ -3982,7 +3994,7 @@ fn read_valid_cached_yaml_meta(
     file: &Path,
     root_hash: &[u8; 32],
 ) -> Option<(CachedYamlMeta, &'static str, String)> {
-    let cache_key = should_cache_yaml_file(file).then(|| yaml_docs_cache_key(file, root_hash))?;
+    let cache_key = may_cache_yaml_file(file).then(|| yaml_docs_cache_key(file, root_hash))?;
     if let Some(meta) = s
         .imports
         .read_header::<CachedYamlMeta>(YAML_DOCS_CACHE_KIND, &cache_key)
@@ -4159,7 +4171,7 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
     let Ok(root_hash) = s.imports.content_hash_of(file) else {
         return;
     };
-    let cache_key = should_cache_yaml_file(file).then(|| yaml_docs_cache_key(file, &root_hash));
+    let cache_key = may_cache_yaml_file(file).then(|| yaml_docs_cache_key(file, &root_hash));
     if let Some(key) = &cache_key
         && let Some(meta) = s
             .imports
@@ -4350,8 +4362,10 @@ fn prefetch_scene_assets(
 
     let loaded_textures: HashSet<Guid> = s.textures.read_or_recover().keys().copied().collect();
     let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock_or_recover().clone();
+    let loaded_models: HashSet<Guid> = s.models.lock_or_recover().entries.keys().copied().collect();
     let mut texture_assets = Vec::new();
     let mut audio_assets = Vec::new();
+    let mut model_assets = Vec::new();
     let mut large_yaml_files = Vec::new();
     let mut seen_yaml = HashSet::new();
     seen_yaml.insert(scene_file.clone());
@@ -4407,6 +4421,12 @@ fn prefetch_scene_assets(
                     audio_assets.push((asset.file.clone(), meta));
                 }
             }
+            "model" => {
+                if !loaded_models.contains(&guid) && !is_scripted {
+                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    model_assets.push((asset.file.clone(), meta));
+                }
+            }
             "yaml" => {
                 if large_yaml_files.len() < 64
                     && seen_yaml.insert(asset.file.clone())
@@ -4445,6 +4465,7 @@ fn prefetch_scene_assets(
         &large_yaml_files,
         &texture_assets,
         &audio_assets,
+        &model_assets,
         &referenced_atlases,
         &discovered_set,
         pack_atlases,
@@ -4464,8 +4485,10 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
     let db = s.db();
     let loaded_textures: HashSet<Guid> = s.textures.read_or_recover().keys().copied().collect();
     let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock_or_recover().clone();
+    let loaded_models: HashSet<Guid> = s.models.lock_or_recover().entries.keys().copied().collect();
     let mut texture_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut audio_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut model_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen_assets: HashSet<Guid> = HashSet::new();
     let mut yaml_roots: Vec<PathBuf> = Vec::new();
     let mut all_guids: HashSet<Guid> = HashSet::new();
@@ -4491,6 +4514,12 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
                 if !loaded_audio.contains(&guid) && seen_assets.insert(guid) {
                     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
                     audio_assets.push((asset.file.clone(), meta));
+                }
+            }
+            "model" => {
+                if !loaded_models.contains(&guid) && !is_scripted && seen_assets.insert(guid) {
+                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    model_assets.push((asset.file.clone(), meta));
                 }
             }
             _ => {
@@ -4531,7 +4560,7 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
                 .any(|g| !guard.as_ref().is_some_and(|set| set.is_resolved(*g)))
     };
 
-    if texture_assets.len() <= 1 && audio_assets.len() <= 1 && !has_unpacked_atlas {
+    if texture_assets.len() + audio_assets.len() + model_assets.len() <= 1 && !has_unpacked_atlas {
         return Ok(0);
     }
 
@@ -4543,6 +4572,7 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
         &[],
         &texture_assets,
         &audio_assets,
+        &model_assets,
         &referenced_atlases,
         &all_guids,
         true,
@@ -4559,6 +4589,7 @@ fn prefetch_discovered_batch(
     large_yaml_files: &[PathBuf],
     texture_assets: &[(PathBuf, PathBuf)],
     audio_assets: &[(PathBuf, PathBuf)],
+    model_assets: &[(PathBuf, PathBuf)],
     referenced_atlases: &[Guid],
     discovered_set: &HashSet<Guid>,
     pack_atlases: bool,
@@ -4596,6 +4627,24 @@ fn prefetch_discovered_batch(
                 scope.spawn(|_| {
                     audio_assets.par_iter().for_each(|(file, meta)| {
                         prefetch_audio_clip(s, generation, &aud_importer, file, meta);
+                    });
+                });
+            }
+            if !model_assets.is_empty() {
+                scope.spawn(|_| {
+                    model_assets.par_iter().for_each(|(file, meta)| {
+                        if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
+                            return;
+                        }
+                        if let Ok(entry_key) = s.imports.entry_key(&s.model_importer, file, meta)
+                            && s.imports.has_blob(
+                                <unbound_assets::ModelImporter as unbound_assets::Importer>::KIND,
+                                &entry_key,
+                            )
+                        {
+                            return;
+                        }
+                        let _ = s.imports.get_or_import(&s.model_importer, file, meta);
                     });
                 });
             }
@@ -4793,7 +4842,10 @@ fn load_yaml_documents_cached_inner(
     file: &Path,
     off_main: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let root_hash = s.imports.content_hash_of(file).ok();
+    let may_cache = may_cache_yaml_file(file);
+    let root_hash = may_cache
+        .then(|| s.imports.content_hash_of(file).ok())
+        .flatten();
     if let Some(root_hash) = root_hash
         && let Some(prefetched) = s
             .scene_prefetch
@@ -4803,11 +4855,6 @@ fn load_yaml_documents_cached_inner(
     {
         return Ok(Some(prefetched.bytes));
     }
-    let cache_key = if should_cache_yaml_file(file) {
-        root_hash.map(|hash| yaml_docs_cache_key(file, &hash))
-    } else {
-        None
-    };
     if let Some(rh) = root_hash
         && let Some((_, kind, blob_key)) = read_valid_cached_yaml_meta(s, file, &rh)
         && let Ok(encoded) = s.imports.get_blob::<RawBytes>(kind, &blob_key)
@@ -4829,11 +4876,15 @@ fn load_yaml_documents_cached_inner(
         s.loader.load_with_deps(file)?
     };
     let encoded = unbound_scene::encode_documents(&docs);
-    if let Some(key) = &cache_key
+    if may_cache
         && !docs.is_empty()
         && let Some(rh) = root_hash
+        && (should_cache_yaml_file(file)
+            || !deps.is_empty()
+            || encoded.len() as u64 >= YAML_DOCS_MIN_CACHE_BYTES)
     {
-        write_cached_yaml_docs(s, file, key, rh, &deps, &encoded);
+        let key = yaml_docs_cache_key(file, &rh);
+        write_cached_yaml_docs(s, file, &key, rh, &deps, &encoded);
     }
     Ok(Some(encoded))
 }
@@ -9661,6 +9712,188 @@ mod tests {
             super::read_asset_script_guid(&dir.join("missing.asset")),
             None
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_prefab_variant_is_cached_and_models_prefetch_to_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-prefab-model-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let base_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let variant_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let obj_a_guid = "cccccccccccccccccccccccccccccccc";
+        let obj_b_guid = "dddddddddddddddddddddddddddddddd";
+        let root_guid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        let base_file = assets.join("Base.prefab");
+        std::fs::write(
+            &base_file,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: BaseObj\n  m_Component:\n  - component: {fileID: 200}\n--- !u!4 &200\nTransform:\n  m_GameObject: {fileID: 100}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Base.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {base_guid}\n"),
+        )
+        .unwrap();
+
+        let variant_file = assets.join("Variant.prefab");
+        std::fs::write(
+            &variant_file,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &100100000\nPrefabInstance:\n  m_Modification:\n    m_Modifications:\n    - target: {{fileID: 100, guid: {base_guid}, type: 3}}\n      propertyPath: m_Name\n      value: VariantObj\n      objectReference: {{fileID: 0}}\n  m_SourcePrefab: {{fileID: 100100000, guid: {base_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Variant.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {variant_guid}\n"),
+        )
+        .unwrap();
+
+        let small_anim = assets.join("Tiny.anim");
+        std::fs::write(
+            &small_anim,
+            "%YAML 1.1\n--- !u!74 &7400000\nAnimationClip:\n  m_Name: Tiny\n",
+        )
+        .unwrap();
+        assert!(!super::may_cache_yaml_file(&small_anim));
+        assert!(super::may_cache_yaml_file(&variant_file));
+
+        let obj_src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let obj_a = assets.join("MeshA.obj");
+        let obj_b = assets.join("MeshB.obj");
+        std::fs::write(&obj_a, obj_src).unwrap();
+        std::fs::write(&obj_b, obj_src).unwrap();
+        std::fs::write(
+            assets.join("MeshA.obj.meta"),
+            format!("fileFormatVersion: 2\nguid: {obj_a_guid}\nModelImporter:\n  globalScale: 1\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("MeshB.obj.meta"),
+            format!("fileFormatVersion: 2\nguid: {obj_b_guid}\nModelImporter:\n  globalScale: 1\n"),
+        )
+        .unwrap();
+
+        let root_asset = assets.join("Catalog.asset");
+        std::fs::write(
+            &root_asset,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Catalog\n  a: {{fileID: 400000, guid: {obj_a_guid}, type: 3}}\n  b: {{fileID: 400000, guid: {obj_b_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Catalog.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {root_guid}\n"),
+        )
+        .unwrap();
+
+        let db = Arc::new(AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]));
+        let db_for_locator = db.clone();
+        let locator: Locator =
+            Box::new(move |guid| db_for_locator.by_guid(guid).map(|a| a.file.clone()));
+        let state = RuntimeState {
+            project_root: dir.clone(),
+            unity_data: dir.clone(),
+            asset_roots: vec![(assets.clone(), "Assets".into())],
+            scan_roots: vec![assets.clone()],
+            editable_roots: vec![assets.clone()],
+            read_only: false,
+            new_meta_measured: false,
+            guid_only_cubes: Default::default(),
+            scripted_extensions: RwLock::new(None),
+            release: "6000.0.71f1".into(),
+            startup_new_metas: Mutex::new(Vec::new()),
+            font_colr_native_hinting: false,
+            new_meta: unbound_assets::new_meta::MetaContext::default(),
+            db: RwLock::new(db),
+            db_fingerprint: RwLock::new(None),
+            session_nonce: super::next_session_nonce(),
+            session_yaml_epoch: AtomicU64::new(0),
+            loader: DocumentLoader::new(locator),
+            resources: RwLock::new(HashMap::new()),
+            texture_mip_biases: Default::default(),
+            backend: RwLock::new(Arc::new(NullBackend)),
+            imports: AssetCache::new(dir.join("Imports")),
+            texture_importer: RwLock::new(TextureImporter::default()),
+            model_importer: unbound_assets::ModelImporter::default(),
+            textures: RwLock::new(HashMap::new()),
+            texture_sources: RwLock::new(HashMap::new()),
+            meta_summaries: RwLock::new(HashMap::new()),
+            yaml_main_ids: RwLock::new(HashMap::new()),
+            generated: RwLock::new(HashMap::new()),
+            shaders: RwLock::new(None),
+            builtin_shader_roots: Vec::new(),
+            builtin_shaders: RwLock::new(None),
+            audio_importer: RwLock::new(AudioImporter::default()),
+            audio_meta: Mutex::new(AudioMetaCache::load(&dir.join("Imports"))),
+            loaded_audio_guids: Mutex::new(HashSet::new()),
+            scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
+            models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+            models_non_empty: AtomicBool::new(false),
+            audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), false),
+            play_mode_atlases: None,
+            atlas_index: RwLock::new(None),
+            atlas_pack_lock: Mutex::new(()),
+            atlases: RwLock::new(None),
+            traced_texels: Mutex::new(None),
+            shader_declarations: RwLock::new(None),
+            render_pipeline: RwLock::new(String::new()),
+        };
+
+        // Small prefab variant (<16 KiB) with a base prefab dependency must be cached on disk.
+        let bytes = super::load_yaml_documents_cached(&state, &variant_file).unwrap();
+        assert!(bytes.starts_with(unbound_scene::BINARY_MAGIC));
+        let root_hash = state.imports.content_hash_of(&variant_file).unwrap();
+        assert!(
+            super::read_valid_cached_yaml_meta(&state, &variant_file, &root_hash).is_some(),
+            "small prefab variant with dependencies should be cached in yaml-docs"
+        );
+        // Modifying the base prefab must invalidate the cached variant entry.
+        std::fs::write(
+            &base_file,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: UpdatedBase\n  m_Component:\n  - component: {fileID: 200}\n--- !u!4 &200\nTransform:\n  m_GameObject: {fileID: 100}\n",
+        )
+        .unwrap();
+        assert!(
+            super::read_valid_cached_yaml_meta(&state, &variant_file, &root_hash).is_none(),
+            "editing base prefab must invalidate cached variant"
+        );
+
+        // Prefetching a root asset referencing >=2 models warms both models into the disk cache.
+        let key_a = state
+            .imports
+            .entry_key(
+                &state.model_importer,
+                &obj_a,
+                &assets.join("MeshA.obj.meta"),
+            )
+            .unwrap();
+        let key_b = state
+            .imports
+            .entry_key(
+                &state.model_importer,
+                &obj_b,
+                &assets.join("MeshB.obj.meta"),
+            )
+            .unwrap();
+        let model_kind = <unbound_assets::ModelImporter as unbound_assets::Importer>::KIND;
+        assert!(!state.imports.has_blob(model_kind, &key_a));
+        assert!(!state.imports.has_blob(model_kind, &key_b));
+        let generation = super::prefetch_assets_by_guids(&state, &[root_guid.to_string()]).unwrap();
+        assert!(generation > 0);
+        assert!(state.imports.has_blob(model_kind, &key_a));
+        assert!(state.imports.has_blob(model_kind, &key_b));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
