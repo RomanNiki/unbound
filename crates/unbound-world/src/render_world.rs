@@ -389,6 +389,7 @@ pub struct RenderWorld {
     pub lod_groups: LodGroupTable,
     pub sorting_groups: SortingGroupTable,
     pub draw_tables: Vec<crate::draw_table::DrawTable>,
+    pub(crate) draw_sort_scratch: crate::draw_table::SortScratch,
     pub draw_string_ids: crate::draw_table::NativeDrawStringIds,
     pub per_object_lights: crate::draw_table::PerObjectLightStore,
     pub builtin_lights: crate::draw_table::BuiltinLightStore,
@@ -416,6 +417,7 @@ impl RenderWorld {
         for dt in &mut self.draw_tables {
             dt.clear_all();
         }
+        self.draw_sort_scratch.clear();
     }
 }
 

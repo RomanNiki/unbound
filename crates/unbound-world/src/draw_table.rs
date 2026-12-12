@@ -25,6 +25,7 @@ use crate::render_world::{
     NativeSortLevel, RENDERER_FLAG_ALIVE, RENDERER_FLAG_BOUNDS_DIRTY, RENDERER_FLAG_LIGHTMAPPED,
     RENDERER_FLAG_MOTION_OBJECT, RenderWorld, RendererTable, SHADOW_CASTING_SHADOWS_ONLY,
 };
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
@@ -1225,9 +1226,1965 @@ fn down_heap_by<T: Copy, F: Fn(&T, &T) -> Ordering>(
     slice[i] = d;
 }
 
-/// Sorts `keys` in place under `criteria` (any Unity `SortingCriteria` bitmask or
-/// `SORT_MODE_BUILTIN_CAMERA`) using `group_levels` for `SortingGroup` hierarchies.
-pub fn sort_keys_in_place(
+// ---------------------------------------------------------------------------
+// Zero-allocation radix + MSD draw-key sorter
+// ---------------------------------------------------------------------------
+
+/// Small-slice cutoff below which direct insertion/introsort avoids radix histogram setup.
+const RADIX_SMALL_THRESHOLD: usize = 32;
+
+/// MSD sub-bucket cutoff below which stable insertion sort on remaining fields finishes in L1.
+const MSD_INSERTION_CUTOFF: usize = 32;
+
+/// Open-addressed hash table capacity for order-preserving `variant_key` rank compression
+/// (load factor <= 0.5 for up to `VARIANT_RANK_MAX_DISTINCT` unique shader variants per pass).
+const VARIANT_RANK_TABLE_SIZE: usize = 512;
+const VARIANT_RANK_MAX_DISTINCT: usize = 256;
+
+/// Maps signed `i32` to unsigned `u32` preserving ascending order.
+#[inline(always)]
+fn i32_to_u32_asc(v: i32) -> u32 {
+    (v as u32) ^ 0x8000_0000
+}
+
+/// Maps signed `i64` to unsigned `u64` preserving ascending order.
+#[inline(always)]
+fn i64_to_u64_asc(v: i64) -> u64 {
+    (v as u64) ^ 0x8000_0000_0000_0000
+}
+
+/// Maps `f32` to `u32` whose unsigned ordering matches `cmp_f32_csharp(a, b)` bit-for-bit:
+/// all NaNs map to `0` (`< -inf`), and `-0.0` normalizes to `+0.0` (`0x8000_0000`).
+#[inline(always)]
+fn f32_to_u32_asc(v: f32) -> u32 {
+    if v.is_nan() {
+        return 0;
+    }
+    let mut bits = v.to_bits();
+    if bits == 0x8000_0000 {
+        bits = 0;
+    }
+    let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
+/// Maps `f32` to `u32` whose unsigned ordering matches `cmp_f32_csharp(b, a)` (descending).
+#[inline(always)]
+fn f32_to_u32_desc(v: f32) -> u32 {
+    !f32_to_u32_asc(v)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Key32Idx {
+    key: u32,
+    idx: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Key64Idx {
+    key: u64,
+    idx: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Key128Idx {
+    lo: u64,
+    hi: u64,
+    idx: u32,
+}
+
+#[derive(Clone, Copy)]
+enum MsdField {
+    HighKey,
+    LayerOrder,
+    Priority,
+    QueueDist,
+    QueueOnly,
+    QuantizedDist,
+    ShaderId,
+    VariantKey,
+    StateMat,
+    Mesh,
+    SubmeshOrStart,
+}
+
+#[derive(Clone, Copy)]
+struct MsdTask {
+    start: u32,
+    end: u32,
+    field: u8,
+    max_byte: u8,
+    from_b: bool,
+}
+
+/// Reusable scratch buffers for zero-allocation steady-state draw-key radix sorting.
+#[derive(Default)]
+pub(crate) struct SortScratch {
+    idx_a: Vec<u32>,
+    idx_b: Vec<u32>,
+    trans_idx: Vec<u32>,
+    word_scratch: Vec<u64>,
+    key32_a: Vec<Key32Idx>,
+    key32_b: Vec<Key32Idx>,
+    key64_a: Vec<Key64Idx>,
+    key64_b: Vec<Key64Idx>,
+    key128_a: Vec<Key128Idx>,
+    key128_b: Vec<Key128Idx>,
+    msd_stack: Vec<MsdTask>,
+    keys_out: Vec<NativeSortKey>,
+}
+
+impl SortScratch {
+    pub(crate) fn clear(&mut self) {
+        self.idx_a.clear();
+        self.idx_b.clear();
+        self.trans_idx.clear();
+        self.word_scratch.clear();
+        self.key32_a.clear();
+        self.key32_b.clear();
+        self.key64_a.clear();
+        self.key64_b.clear();
+        self.key128_a.clear();
+        self.key128_b.clear();
+        self.msd_stack.clear();
+        self.keys_out.clear();
+    }
+}
+
+thread_local! {
+    static TLS_SORT_SCRATCH: RefCell<SortScratch> = RefCell::new(SortScratch::default());
+}
+
+#[inline(always)]
+fn prefix_sum_in_place(hist: &mut [u32]) {
+    let mut sum = 0u32;
+    for h in hist.iter_mut() {
+        let c = *h;
+        *h = sum;
+        sum += c;
+    }
+}
+
+/// Fused-histogram 11-11-10 LSD radix sort over `scratch.key32_a[..n]`.
+/// Returns `true` if the sorted result resides in `scratch.key32_b`, else `scratch.key32_a`.
+fn radix_sort_key32(
+    scratch: &mut SortScratch,
+    n: usize,
+    mut h0: [u32; 2048],
+    mut h1: [u32; 2048],
+    mut h2: [u32; 1024],
+) -> bool {
+    let first = scratch.key32_a[0].key;
+    let n32 = n as u32;
+    let do0 = h0[(first & 0x7FF) as usize] != n32;
+    let do1 = h1[((first >> 11) & 0x7FF) as usize] != n32;
+    let do2 = h2[(first >> 22) as usize] != n32;
+    if !(do0 || do1 || do2) {
+        return false;
+    }
+    scratch.key32_b.resize(n, Key32Idx::default());
+    let mut in_b = false;
+
+    if do0 {
+        prefix_sum_in_place(&mut h0);
+        let src = &scratch.key32_a[..n];
+        let dst = &mut scratch.key32_b[..n];
+        for &item in src {
+            let b = (item.key & 0x7FF) as usize;
+            let pos = h0[b] as usize;
+            h0[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = true;
+    }
+    if do1 {
+        prefix_sum_in_place(&mut h1);
+        let (src, dst) = if in_b {
+            (&scratch.key32_b[..n], &mut scratch.key32_a[..n])
+        } else {
+            (&scratch.key32_a[..n], &mut scratch.key32_b[..n])
+        };
+        for &item in src {
+            let b = ((item.key >> 11) & 0x7FF) as usize;
+            let pos = h1[b] as usize;
+            h1[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    if do2 {
+        prefix_sum_in_place(&mut h2);
+        let (src, dst) = if in_b {
+            (&scratch.key32_b[..n], &mut scratch.key32_a[..n])
+        } else {
+            (&scratch.key32_a[..n], &mut scratch.key32_b[..n])
+        };
+        for &item in src {
+            let b = (item.key >> 22) as usize;
+            let pos = h2[b] as usize;
+            h2[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    in_b
+}
+
+/// Fused-histogram 64-bit LSD radix sort over `scratch.key64_a[..n]`:
+/// 11-11-10 passes on the low 32 bits (ideal for 32-bit float distances / sequence offsets)
+/// followed by 4x 8-bit passes on the high 32 bits, skipping every constant digit.
+/// Returns `true` if the sorted result resides in `scratch.key64_b`, else `scratch.key64_a`.
+fn radix_sort_key64(
+    scratch: &mut SortScratch,
+    n: usize,
+    mut h0: [u32; 2048],
+    mut h1: [u32; 2048],
+    mut h2: [u32; 1024],
+    mut hi: [[u32; 256]; 4],
+) -> bool {
+    let first = scratch.key64_a[0].key;
+    let n32 = n as u32;
+    let do0 = h0[(first & 0x7FF) as usize] != n32;
+    let do1 = h1[((first >> 11) & 0x7FF) as usize] != n32;
+    let do2 = h2[((first >> 22) & 0x3FF) as usize] != n32;
+    let do_hi = [
+        hi[0][((first >> 32) & 0xFF) as usize] != n32,
+        hi[1][((first >> 40) & 0xFF) as usize] != n32,
+        hi[2][((first >> 48) & 0xFF) as usize] != n32,
+        hi[3][((first >> 56) & 0xFF) as usize] != n32,
+    ];
+    if !(do0 || do1 || do2 || do_hi[0] || do_hi[1] || do_hi[2] || do_hi[3]) {
+        return false;
+    }
+    scratch.key64_b.resize(n, Key64Idx::default());
+    let mut in_b = false;
+
+    if do0 {
+        prefix_sum_in_place(&mut h0);
+        let src = &scratch.key64_a[..n];
+        let dst = &mut scratch.key64_b[..n];
+        for &item in src {
+            let b = (item.key & 0x7FF) as usize;
+            let pos = h0[b] as usize;
+            h0[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = true;
+    }
+    if do1 {
+        prefix_sum_in_place(&mut h1);
+        let (src, dst) = if in_b {
+            (&scratch.key64_b[..n], &mut scratch.key64_a[..n])
+        } else {
+            (&scratch.key64_a[..n], &mut scratch.key64_b[..n])
+        };
+        for &item in src {
+            let b = ((item.key >> 11) & 0x7FF) as usize;
+            let pos = h1[b] as usize;
+            h1[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    if do2 {
+        prefix_sum_in_place(&mut h2);
+        let (src, dst) = if in_b {
+            (&scratch.key64_b[..n], &mut scratch.key64_a[..n])
+        } else {
+            (&scratch.key64_a[..n], &mut scratch.key64_b[..n])
+        };
+        for &item in src {
+            let b = ((item.key >> 22) & 0x3FF) as usize;
+            let pos = h2[b] as usize;
+            h2[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    for byte in 0..4usize {
+        if !do_hi[byte] {
+            continue;
+        }
+        let shift = 32 + (byte * 8);
+        let hist = &mut hi[byte];
+        prefix_sum_in_place(hist);
+        let (src, dst) = if in_b {
+            (&scratch.key64_b[..n], &mut scratch.key64_a[..n])
+        } else {
+            (&scratch.key64_a[..n], &mut scratch.key64_b[..n])
+        };
+        for &item in src {
+            let b = ((item.key >> shift) & 0xFF) as usize;
+            let pos = hist[b] as usize;
+            hist[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    in_b
+}
+
+/// Fused-histogram 128-bit 8-bit LSD radix sort over `scratch.key128_a[..n]`, skipping constant bytes.
+/// Returns `true` if the sorted result resides in `scratch.key128_b`, else `scratch.key128_a`.
+fn radix_sort_key128(
+    scratch: &mut SortScratch,
+    n: usize,
+    mut h_lo: [[u32; 256]; 8],
+    mut h_hi: [[u32; 256]; 8],
+) -> bool {
+    let first = scratch.key128_a[0];
+    let n32 = n as u32;
+    let mut any = false;
+    let mut do_lo = [false; 8];
+    let mut do_hi = [false; 8];
+    for b in 0..8usize {
+        let s = b * 8;
+        do_lo[b] = h_lo[b][((first.lo >> s) & 0xFF) as usize] != n32;
+        do_hi[b] = h_hi[b][((first.hi >> s) & 0xFF) as usize] != n32;
+        any |= do_lo[b] || do_hi[b];
+    }
+    if !any {
+        return false;
+    }
+    scratch.key128_b.resize(n, Key128Idx::default());
+    let mut in_b = false;
+
+    for byte in 0..8usize {
+        if !do_lo[byte] {
+            continue;
+        }
+        let shift = byte * 8;
+        let hist = &mut h_lo[byte];
+        prefix_sum_in_place(hist);
+        let (src, dst) = if in_b {
+            (&scratch.key128_b[..n], &mut scratch.key128_a[..n])
+        } else {
+            (&scratch.key128_a[..n], &mut scratch.key128_b[..n])
+        };
+        for &item in src {
+            let b = ((item.lo >> shift) & 0xFF) as usize;
+            let pos = hist[b] as usize;
+            hist[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    for byte in 0..8usize {
+        if !do_hi[byte] {
+            continue;
+        }
+        let shift = byte * 8;
+        let hist = &mut h_hi[byte];
+        prefix_sum_in_place(hist);
+        let (src, dst) = if in_b {
+            (&scratch.key128_b[..n], &mut scratch.key128_a[..n])
+        } else {
+            (&scratch.key128_a[..n], &mut scratch.key128_b[..n])
+        };
+        for &item in src {
+            let b = ((item.hi >> shift) & 0xFF) as usize;
+            let pos = hist[b] as usize;
+            hist[b] = (pos + 1) as u32;
+            dst[pos] = item;
+        }
+        in_b = !in_b;
+    }
+    in_b
+}
+
+/// Fills `scratch.key32_a` via `key_fn`, builds fused 11-11-10 histograms in one pass, and
+/// radix-sorts. Returns `true` if the sorted result resides in `scratch.key32_b`, else `key32_a`.
+#[inline]
+fn build_and_radix_sort_key32<F: FnMut(u32) -> u32>(
+    indices: &[u32],
+    scratch: &mut SortScratch,
+    mut key_fn: F,
+) -> bool {
+    let n = indices.len();
+    scratch.key32_a.clear();
+    scratch.key32_a.reserve(n);
+    let mut h0 = [0u32; 2048];
+    let mut h1 = [0u32; 2048];
+    let mut h2 = [0u32; 1024];
+    for &idx in indices {
+        let k = key_fn(idx);
+        h0[(k & 0x7FF) as usize] += 1;
+        h1[((k >> 11) & 0x7FF) as usize] += 1;
+        h2[(k >> 22) as usize] += 1;
+        scratch.key32_a.push(Key32Idx { key: k, idx });
+    }
+    radix_sort_key32(scratch, n, h0, h1, h2)
+}
+
+/// Fills `scratch.key64_a` via `key_fn`, builds fused 11-11-10 + 4x8-bit histograms in one pass,
+/// and radix-sorts. Returns `true` if sorted output resides in `scratch.key64_b`, else `key64_a`.
+#[inline]
+fn build_and_radix_sort_key64<F: FnMut(u32) -> u64>(
+    indices: &[u32],
+    scratch: &mut SortScratch,
+    mut key_fn: F,
+) -> bool {
+    let n = indices.len();
+    scratch.key64_a.clear();
+    scratch.key64_a.reserve(n);
+    let mut h0 = [0u32; 2048];
+    let mut h1 = [0u32; 2048];
+    let mut h2 = [0u32; 1024];
+    let mut hi = [[0u32; 256]; 4];
+    for &idx in indices {
+        let k = key_fn(idx);
+        h0[(k & 0x7FF) as usize] += 1;
+        h1[((k >> 11) & 0x7FF) as usize] += 1;
+        h2[((k >> 22) & 0x3FF) as usize] += 1;
+        hi[0][((k >> 32) & 0xFF) as usize] += 1;
+        hi[1][((k >> 40) & 0xFF) as usize] += 1;
+        hi[2][((k >> 48) & 0xFF) as usize] += 1;
+        hi[3][((k >> 56) & 0xFF) as usize] += 1;
+        scratch.key64_a.push(Key64Idx { key: k, idx });
+    }
+    radix_sort_key64(scratch, n, h0, h1, h2, hi)
+}
+
+/// Fills `scratch.key128_a` via `key_fn`, builds fused 16x8-bit histograms in one pass, and
+/// radix-sorts. Returns `true` if sorted output resides in `scratch.key128_b`, else `key128_a`.
+#[inline]
+fn build_and_radix_sort_key128<F: FnMut(u32) -> (u64, u64)>(
+    indices: &[u32],
+    scratch: &mut SortScratch,
+    mut key_fn: F,
+) -> bool {
+    let n = indices.len();
+    scratch.key128_a.clear();
+    scratch.key128_a.reserve(n);
+    let mut h_lo = [[0u32; 256]; 8];
+    let mut h_hi = [[0u32; 256]; 8];
+    for &idx in indices {
+        let (lo, hi) = key_fn(idx);
+        for b in 0..8usize {
+            let s = b * 8;
+            h_lo[b][((lo >> s) & 0xFF) as usize] += 1;
+            h_hi[b][((hi >> s) & 0xFF) as usize] += 1;
+        }
+        scratch.key128_a.push(Key128Idx { lo, hi, idx });
+    }
+    radix_sort_key128(scratch, n, h_lo, h_hi)
+}
+
+/// Populates `scratch.idx_a[..n]` sorted ascending by `sequence` (using `Key64Idx` radix sort).
+/// Caller only invokes this when `keys` is not already non-decreasing in `sequence`.
+fn presort_indices_by_sequence(keys: &[NativeSortKey], scratch: &mut SortScratch) {
+    let n = keys.len();
+    scratch.key64_a.clear();
+    scratch.key64_a.reserve(n);
+    let mut h0 = [0u32; 2048];
+    let mut h1 = [0u32; 2048];
+    let mut h2 = [0u32; 1024];
+    let mut hi = [[0u32; 256]; 4];
+    for (i, k) in keys.iter().enumerate() {
+        let s = i64_to_u64_asc(k.sequence);
+        h0[(s & 0x7FF) as usize] += 1;
+        h1[((s >> 11) & 0x7FF) as usize] += 1;
+        h2[((s >> 22) & 0x3FF) as usize] += 1;
+        hi[0][((s >> 32) & 0xFF) as usize] += 1;
+        hi[1][((s >> 40) & 0xFF) as usize] += 1;
+        hi[2][((s >> 48) & 0xFF) as usize] += 1;
+        hi[3][((s >> 56) & 0xFF) as usize] += 1;
+        scratch.key64_a.push(Key64Idx {
+            key: s,
+            idx: i as u32,
+        });
+    }
+    let in_b = radix_sort_key64(scratch, n, h0, h1, h2, hi);
+    let sorted = if in_b {
+        &scratch.key64_b[..n]
+    } else {
+        &scratch.key64_a[..n]
+    };
+    scratch.idx_a.clear();
+    scratch.idx_a.reserve(n);
+    for item in sorted {
+        scratch.idx_a.push(item.idx);
+    }
+}
+
+/// Sorts `subset` of indices ascending by `keys[idx].sequence` in place.
+fn presort_subset_by_sequence(
+    keys: &[NativeSortKey],
+    subset: &mut [u32],
+    scratch: &mut SortScratch,
+) {
+    let n = subset.len();
+    if n <= 1 {
+        return;
+    }
+    let mut sorted = true;
+    let mut prev = keys[subset[0] as usize].sequence;
+    for &idx in &subset[1..] {
+        let s = keys[idx as usize].sequence;
+        if s < prev {
+            sorted = false;
+            break;
+        }
+        prev = s;
+    }
+    if sorted {
+        return;
+    }
+    let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
+        i64_to_u64_asc(keys[idx as usize].sequence)
+    });
+    let res = if in_b {
+        &scratch.key64_b[..n]
+    } else {
+        &scratch.key64_a[..n]
+    };
+    for (dst, item) in subset.iter_mut().zip(res.iter()) {
+        *dst = item.idx;
+    }
+}
+
+#[inline(always)]
+fn msd_field_value(k: &NativeSortKey, field: MsdField) -> u64 {
+    match field {
+        MsdField::HighKey => k.high_key,
+        MsdField::LayerOrder => {
+            ((i32_to_u32_asc(k.sorting_layer) as u64) << 32)
+                | (i32_to_u32_asc(k.sorting_order) as u64)
+        }
+        MsdField::Priority => i32_to_u32_asc(k.renderer_priority) as u64,
+        MsdField::QueueDist => k.queue_dist,
+        MsdField::QueueOnly => i32_to_u32_asc(k.queue) as u64,
+        MsdField::QuantizedDist => (k.queue_dist as u32) as u64,
+        MsdField::ShaderId => k.shader_id as u64,
+        MsdField::VariantKey => k.variant_key,
+        MsdField::StateMat => k.state_mat,
+        MsdField::Mesh => k.mesh,
+        MsdField::SubmeshOrStart => k.submesh_or_index_start as u64,
+    }
+}
+
+#[inline]
+fn extract_msd_field(
+    keys: &[NativeSortKey],
+    indices: &[u32],
+    field: MsdField,
+    out: &mut [u64],
+) -> u64 {
+    let mut diff = 0u64;
+    match field {
+        MsdField::HighKey => {
+            let first = keys[indices[0] as usize].high_key;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].high_key;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::LayerOrder => {
+            let k0 = &keys[indices[0] as usize];
+            let first = ((i32_to_u32_asc(k0.sorting_layer) as u64) << 32)
+                | (i32_to_u32_asc(k0.sorting_order) as u64);
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let k = &keys[idx as usize];
+                let v = ((i32_to_u32_asc(k.sorting_layer) as u64) << 32)
+                    | (i32_to_u32_asc(k.sorting_order) as u64);
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::Priority => {
+            let first = i32_to_u32_asc(keys[indices[0] as usize].renderer_priority) as u64;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = i32_to_u32_asc(keys[idx as usize].renderer_priority) as u64;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::QueueDist => {
+            let first = keys[indices[0] as usize].queue_dist;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].queue_dist;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::QueueOnly => {
+            let first = i32_to_u32_asc(keys[indices[0] as usize].queue) as u64;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = i32_to_u32_asc(keys[idx as usize].queue) as u64;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::QuantizedDist => {
+            let first = (keys[indices[0] as usize].queue_dist as u32) as u64;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = (keys[idx as usize].queue_dist as u32) as u64;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::ShaderId => {
+            let first = keys[indices[0] as usize].shader_id as u64;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].shader_id as u64;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::VariantKey => {
+            let first = keys[indices[0] as usize].variant_key;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].variant_key;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::StateMat => {
+            let first = keys[indices[0] as usize].state_mat;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].state_mat;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::Mesh => {
+            let first = keys[indices[0] as usize].mesh;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].mesh;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+        MsdField::SubmeshOrStart => {
+            let first = keys[indices[0] as usize].submesh_or_index_start as u64;
+            for (dst, &idx) in out.iter_mut().zip(indices.iter()) {
+                let v = keys[idx as usize].submesh_or_index_start as u64;
+                diff |= v ^ first;
+                *dst = v;
+            }
+        }
+    }
+    diff
+}
+
+#[inline(always)]
+fn cmp_msd_fields_after(
+    a: &NativeSortKey,
+    b: &NativeSortKey,
+    fields: &[MsdField],
+    start_field: usize,
+    field_mask: u32,
+) -> Ordering {
+    let mut mask = field_mask >> start_field;
+    let mut f_idx = start_field;
+    while mask != 0 {
+        let tz = mask.trailing_zeros() as usize;
+        f_idx += tz;
+        mask = (mask >> tz) >> 1;
+        let f = fields[f_idx];
+        let va = msd_field_value(a, f);
+        let vb = msd_field_value(b, f);
+        if va != vb {
+            return va.cmp(&vb);
+        }
+        f_idx += 1;
+    }
+    Ordering::Equal
+}
+
+#[inline]
+fn insertion_sort_indices_msd(
+    keys: &[NativeSortKey],
+    indices: &mut [u32],
+    fields: &[MsdField],
+    start_field: usize,
+    field_mask: u32,
+) {
+    if (field_mask >> start_field) == 0 {
+        return;
+    }
+    for i in 1..indices.len() {
+        let idx_t = indices[i];
+        let kt = &keys[idx_t as usize];
+        let mut j = i;
+        while j > 0
+            && cmp_msd_fields_after(
+                kt,
+                &keys[indices[j - 1] as usize],
+                fields,
+                start_field,
+                field_mask,
+            ) == Ordering::Less
+        {
+            indices[j] = indices[j - 1];
+            j -= 1;
+        }
+        indices[j] = idx_t;
+    }
+}
+
+/// Iterative zero-allocation MSD radix sort on `u32` indices for wide multi-field state-optimized
+/// keys (`cmp_opaque_state` and `compare_for_list` with `OptimizeStateChanges`).
+///
+/// Precondition: `scratch.idx_a[..n]` is already initialized in ascending `sequence` order, and
+/// `global_field_mask` has bit `i` set only for fields that vary across `keys`.
+/// Postcondition: `scratch.idx_a[..n]` holds the exact sorted permutation (preserving ascending
+/// `sequence` on all ties via stable counting scatter and stable insertion sort).
+fn run_msd_indices(
+    keys: &[NativeSortKey],
+    fields: &[MsdField],
+    global_field_mask: u32,
+    scratch: &mut SortScratch,
+) {
+    let n = keys.len();
+    if global_field_mask == 0 || n <= 1 {
+        return;
+    }
+    let first_field = global_field_mask.trailing_zeros() as u8;
+    if (first_field as usize) >= fields.len() {
+        return;
+    }
+    scratch.idx_b.resize(n, 0);
+    scratch.word_scratch.resize(n, 0);
+    scratch.msd_stack.clear();
+    scratch.msd_stack.push(MsdTask {
+        start: 0,
+        end: n as u32,
+        field: first_field,
+        max_byte: 8,
+        from_b: false,
+    });
+
+    while let Some(task) = scratch.msd_stack.pop() {
+        let start = task.start as usize;
+        let end = task.end as usize;
+        let len = end - start;
+        let mut field = task.field as usize;
+        let mut max_byte = task.max_byte;
+        let from_b = task.from_b;
+
+        if len <= 1 {
+            if from_b && len == 1 {
+                scratch.idx_a[start] = scratch.idx_b[start];
+            }
+            continue;
+        }
+
+        if len <= MSD_INSERTION_CUTOFF {
+            if from_b {
+                scratch.idx_a[start..end].copy_from_slice(&scratch.idx_b[start..end]);
+            }
+            insertion_sort_indices_msd(
+                keys,
+                &mut scratch.idx_a[start..end],
+                fields,
+                field,
+                global_field_mask,
+            );
+            continue;
+        }
+
+        let mut split_done = false;
+        while field < fields.len() {
+            if (global_field_mask & (1u32 << field)) == 0 {
+                field += 1;
+                max_byte = 8;
+                continue;
+            }
+            let src = if from_b {
+                &scratch.idx_b[start..end]
+            } else {
+                &scratch.idx_a[start..end]
+            };
+            let words = &mut scratch.word_scratch[..len];
+            let raw_diff = extract_msd_field(keys, src, fields[field], words);
+            let byte_mask = if max_byte >= 7 {
+                u64::MAX
+            } else {
+                (1u64 << ((max_byte as u32 + 1) * 8)) - 1
+            };
+            let diff = raw_diff & byte_mask;
+            if diff == 0 {
+                field += 1;
+                max_byte = 8;
+                continue;
+            }
+
+            let byte_idx = (63 - diff.leading_zeros()) as u8 / 8;
+            let shift = (byte_idx as u32) * 8;
+            let mut counts = [0u32; 256];
+            for &w in words.iter() {
+                counts[((w >> shift) & 0xFF) as usize] += 1;
+            }
+
+            let mut offsets = [0u32; 256];
+            let mut cursor = task.start;
+            for b in 0..256usize {
+                offsets[b] = cursor;
+                cursor += counts[b];
+            }
+
+            if from_b {
+                let src = &scratch.idx_b[start..end];
+                let dst = &mut scratch.idx_a;
+                for (&w, &idx) in words.iter().zip(src.iter()) {
+                    let b = ((w >> shift) & 0xFF) as usize;
+                    let pos = offsets[b] as usize;
+                    offsets[b] = (pos + 1) as u32;
+                    dst[pos] = idx;
+                }
+            } else {
+                let src = &scratch.idx_a[start..end];
+                let dst = &mut scratch.idx_b;
+                for (&w, &idx) in words.iter().zip(src.iter()) {
+                    let b = ((w >> shift) & 0xFF) as usize;
+                    let pos = offsets[b] as usize;
+                    offsets[b] = (pos + 1) as u32;
+                    dst[pos] = idx;
+                }
+            }
+
+            let lower_mask = if shift == 0 {
+                0u64
+            } else {
+                (1u64 << shift) - 1
+            };
+            let (next_field, next_max_byte) = if (diff & lower_mask) == 0 {
+                ((field + 1) as u8, 8u8)
+            } else {
+                (field as u8, byte_idx - 1)
+            };
+            let next_from_b = !from_b;
+
+            // Push largest bucket first so smaller sub-buckets finish first, bounding stack depth.
+            let mut largest_b = 256usize;
+            let mut largest_c = 1u32;
+            for b in 0..256usize {
+                if counts[b] > largest_c {
+                    largest_c = counts[b];
+                    largest_b = b;
+                }
+            }
+            if largest_b < 256 {
+                let b_end = offsets[largest_b];
+                let b_start = b_end - counts[largest_b];
+                scratch.msd_stack.push(MsdTask {
+                    start: b_start,
+                    end: b_end,
+                    field: next_field,
+                    max_byte: next_max_byte,
+                    from_b: next_from_b,
+                });
+            }
+            for b in 0..256usize {
+                let c = counts[b];
+                if c == 0 || b == largest_b {
+                    continue;
+                }
+                let b_end = offsets[b];
+                let b_start = b_end - c;
+                if c == 1 {
+                    if next_from_b {
+                        scratch.idx_a[b_start as usize] = scratch.idx_b[b_start as usize];
+                    }
+                } else {
+                    scratch.msd_stack.push(MsdTask {
+                        start: b_start,
+                        end: b_end,
+                        field: next_field,
+                        max_byte: next_max_byte,
+                        from_b: next_from_b,
+                    });
+                }
+            }
+
+            split_done = true;
+            break;
+        }
+
+        if !split_done && from_b {
+            scratch.idx_a[start..end].copy_from_slice(&scratch.idx_b[start..end]);
+        }
+    }
+}
+
+/// Gathers `keys` in `indices` order into `scratch.keys_out`.
+#[inline]
+fn gather_keys_by_indices(keys: &[NativeSortKey], indices: &[u32], out: &mut Vec<NativeSortKey>) {
+    out.clear();
+    out.reserve(indices.len());
+    for &idx in indices {
+        out.push(keys[idx as usize]);
+    }
+}
+
+#[inline(always)]
+fn bits_for_u32_span(span: u32) -> u32 {
+    if span == 0 {
+        0
+    } else {
+        32 - span.leading_zeros()
+    }
+}
+
+#[inline(always)]
+fn bits_for_u64_span(span: u64) -> u32 {
+    if span == 0 {
+        0
+    } else {
+        64 - span.leading_zeros()
+    }
+}
+
+/// Stack-allocated open-addressed table mapping up to `VARIANT_RANK_MAX_DISTINCT` 64-bit
+/// `variant_key` hashes to compact order-preserving ranks (`0..distinct_len`, <= 8 bits).
+struct VariantRankTable {
+    slots: [u16; VARIANT_RANK_TABLE_SIZE],
+    distinct: [u64; VARIANT_RANK_MAX_DISTINCT],
+    len: usize,
+    overflowed: bool,
+}
+
+impl VariantRankTable {
+    #[inline(always)]
+    fn new(first: u64) -> Self {
+        let mut t = Self {
+            slots: [0u16; VARIANT_RANK_TABLE_SIZE],
+            distinct: [0u64; VARIANT_RANK_MAX_DISTINCT],
+            len: 1,
+            overflowed: false,
+        };
+        t.distinct[0] = first;
+        t.slots[Self::hash(first)] = 1;
+        t
+    }
+
+    #[inline(always)]
+    fn hash(v: u64) -> usize {
+        ((v.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 55) as usize
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, v: u64) {
+        if self.overflowed {
+            return;
+        }
+        let mut h = Self::hash(v);
+        loop {
+            let entry = self.slots[h];
+            if entry == 0 {
+                if self.len >= VARIANT_RANK_MAX_DISTINCT {
+                    self.overflowed = true;
+                    return;
+                }
+                self.distinct[self.len] = v;
+                self.len += 1;
+                self.slots[h] = self.len as u16;
+                return;
+            }
+            if self.distinct[(entry - 1) as usize] == v {
+                return;
+            }
+            h = (h + 1) & (VARIANT_RANK_TABLE_SIZE - 1);
+        }
+    }
+
+    /// Finalizes order-preserving ranks so `lookup(a) < lookup(b)` iff `a < b`.
+    #[inline]
+    fn finalize_ranks(&mut self) {
+        self.distinct[..self.len].sort_unstable();
+        self.slots.fill(0);
+        for rank in 0..self.len {
+            let v = self.distinct[rank];
+            let mut h = Self::hash(v);
+            while self.slots[h] != 0 {
+                h = (h + 1) & (VARIANT_RANK_TABLE_SIZE - 1);
+            }
+            self.slots[h] = (rank + 1) as u16;
+        }
+    }
+
+    #[inline(always)]
+    fn lookup(&self, v: u64) -> u64 {
+        let mut h = Self::hash(v);
+        loop {
+            let entry = self.slots[h];
+            let idx = (entry - 1) as usize;
+            if self.distinct[idx] == v {
+                return idx as u64;
+            }
+            h = (h + 1) & (VARIANT_RANK_TABLE_SIZE - 1);
+        }
+    }
+}
+
+/// Sorts `keys` by `cmp_opaque_state` into `scratch.keys_out`.
+///
+/// Computes exact per-subfield value ranges (and order-preserving ranks for up to 256 distinct
+/// 64-bit `variant_key` hashes) in a single sequential scan, then bit-packs active subfields into:
+/// - `Key32Idx` (`<= 32` bits): 8-byte fused 11-11-10 LSD radix sort,
+/// - `Key64Idx` (`<= 64` bits, the common URP opaque case): 16-byte fused LSD radix sort,
+/// - `Key128Idx` (`<= 128` bits): 24-byte fused 8-bit LSD radix sort,
+/// falling back to index-based iterative MSD when total active width exceeds 128 bits.
+///
+/// Returns `true` if `scratch.keys_out` contains the sorted result, `false` if `keys` was already sorted.
+fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -> bool {
+    const OPAQUE_FIELDS: [MsdField; 7] = [
+        MsdField::HighKey,
+        MsdField::QueueDist,
+        MsdField::ShaderId,
+        MsdField::VariantKey,
+        MsdField::StateMat,
+        MsdField::Mesh,
+        MsdField::SubmeshOrStart,
+    ];
+    let n = keys.len();
+    let f = &keys[0];
+    let mut min_hhi = (f.high_key >> 32) as u32;
+    let mut max_hhi = min_hhi;
+    let mut min_hlo = f.high_key as u32;
+    let mut max_hlo = min_hlo;
+    let mut min_qk = (f.queue_dist >> 32) as u32;
+    let mut max_qk = min_qk;
+    let mut min_dk = f.queue_dist as u32;
+    let mut max_dk = min_dk;
+    let mut min_sh = f.shader_id;
+    let mut max_sh = min_sh;
+    let mut min_var = f.variant_key;
+    let mut max_var = min_var;
+    let mut min_st = (f.state_mat >> 32) as u32;
+    let mut max_st = min_st;
+    let mut min_mat = f.state_mat as u32;
+    let mut max_mat = min_mat;
+    let mut min_mesh = f.mesh;
+    let mut max_mesh = min_mesh;
+    let mut min_sub = f.submesh_or_index_start;
+    let mut max_sub = min_sub;
+
+    let mut var_table = VariantRankTable::new(f.variant_key);
+    let mut last_var = f.variant_key;
+
+    let mut seq_sorted = true;
+    let mut prev_seq = f.sequence;
+    for k in &keys[1..] {
+        let hhi = (k.high_key >> 32) as u32;
+        let hlo = k.high_key as u32;
+        let qk = (k.queue_dist >> 32) as u32;
+        let dk = k.queue_dist as u32;
+        let st = (k.state_mat >> 32) as u32;
+        let mat = k.state_mat as u32;
+
+        min_hhi = min_hhi.min(hhi);
+        max_hhi = max_hhi.max(hhi);
+        min_hlo = min_hlo.min(hlo);
+        max_hlo = max_hlo.max(hlo);
+        min_qk = min_qk.min(qk);
+        max_qk = max_qk.max(qk);
+        min_dk = min_dk.min(dk);
+        max_dk = max_dk.max(dk);
+        min_sh = min_sh.min(k.shader_id);
+        max_sh = max_sh.max(k.shader_id);
+        min_var = min_var.min(k.variant_key);
+        max_var = max_var.max(k.variant_key);
+        if k.variant_key != last_var {
+            last_var = k.variant_key;
+            var_table.insert(last_var);
+        }
+        min_st = min_st.min(st);
+        max_st = max_st.max(st);
+        min_mat = min_mat.min(mat);
+        max_mat = max_mat.max(mat);
+        min_mesh = min_mesh.min(k.mesh);
+        max_mesh = max_mesh.max(k.mesh);
+        min_sub = min_sub.min(k.submesh_or_index_start);
+        max_sub = max_sub.max(k.submesh_or_index_start);
+
+        if k.sequence < prev_seq {
+            seq_sorted = false;
+        }
+        prev_seq = k.sequence;
+    }
+
+    let b_hhi = bits_for_u32_span(max_hhi - min_hhi);
+    let b_hlo = bits_for_u32_span(max_hlo - min_hlo);
+    let b_qk = bits_for_u32_span(max_qk - min_qk);
+    let b_dk = bits_for_u32_span(max_dk - min_dk);
+    let b_sh = bits_for_u32_span(max_sh - min_sh);
+    let b_st = bits_for_u32_span(max_st - min_st);
+    let b_mat = bits_for_u32_span(max_mat - min_mat);
+    let b_mesh = bits_for_u64_span(max_mesh - min_mesh);
+    let b_sub = bits_for_u32_span(max_sub - min_sub);
+
+    let raw_b_var = bits_for_u64_span(max_var - min_var);
+    let use_var_rank = !var_table.overflowed && var_table.len > 1 && raw_b_var > 8;
+    let b_var = if use_var_rank {
+        var_table.finalize_ranks();
+        bits_for_u32_span((var_table.len - 1) as u32)
+    } else {
+        raw_b_var
+    };
+
+    let total_bits = b_hhi + b_hlo + b_qk + b_dk + b_sh + b_var + b_st + b_mat + b_mesh + b_sub;
+    if total_bits == 0 {
+        if seq_sorted {
+            return false;
+        }
+        presort_indices_by_sequence(keys, scratch);
+        gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
+        return true;
+    }
+
+    // Fast Path A: active subfields fit in <= 31 bits -> 8-byte `Key32Idx` fused 11-11-10 LSD!
+    // (`<= 31` guarantees every `u32` shift amount is strictly `< 32`.)
+    if total_bits <= 31 {
+        let mut cache_v = f.variant_key;
+        let mut cache_r = if use_var_rank {
+            var_table.lookup(cache_v) as u32
+        } else {
+            0
+        };
+        let mut pack32 = |k: &NativeSortKey| -> u32 {
+            let var_part = if b_var == 0 {
+                0u32
+            } else if use_var_rank {
+                if k.variant_key != cache_v {
+                    cache_v = k.variant_key;
+                    cache_r = var_table.lookup(cache_v) as u32;
+                }
+                cache_r
+            } else {
+                (k.variant_key - min_var) as u32
+            };
+            let mut acc = (k.high_key >> 32) as u32 - min_hhi;
+            acc = (acc << b_hlo) | (k.high_key as u32 - min_hlo);
+            acc = (acc << b_qk) | ((k.queue_dist >> 32) as u32 - min_qk);
+            acc = (acc << b_dk) | (k.queue_dist as u32 - min_dk);
+            acc = (acc << b_sh) | (k.shader_id - min_sh);
+            acc = (acc << b_var) | var_part;
+            acc = (acc << b_st) | ((k.state_mat >> 32) as u32 - min_st);
+            acc = (acc << b_mat) | (k.state_mat as u32 - min_mat);
+            acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u32);
+            acc = (acc << b_sub) | (k.submesh_or_index_start - min_sub);
+            acc
+        };
+        if !seq_sorted {
+            presort_indices_by_sequence(keys, scratch);
+            let indices = std::mem::take(&mut scratch.idx_a);
+            let in_b =
+                build_and_radix_sort_key32(&indices, scratch, |idx| pack32(&keys[idx as usize]));
+            let res = if in_b {
+                &scratch.key32_b[..n]
+            } else {
+                &scratch.key32_a[..n]
+            };
+            scratch.keys_out.clear();
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+            scratch.idx_a = indices;
+        } else {
+            scratch.key32_a.clear();
+            scratch.key32_a.reserve(n);
+            let mut h0 = [0u32; 2048];
+            let mut h1 = [0u32; 2048];
+            let mut h2 = [0u32; 1024];
+            for (i, k) in keys.iter().enumerate() {
+                let v = pack32(k);
+                h0[(v & 0x7FF) as usize] += 1;
+                h1[((v >> 11) & 0x7FF) as usize] += 1;
+                h2[(v >> 22) as usize] += 1;
+                scratch.key32_a.push(Key32Idx {
+                    key: v,
+                    idx: i as u32,
+                });
+            }
+            let in_b = radix_sort_key32(scratch, n, h0, h1, h2);
+            let res = if in_b {
+                &scratch.key32_b[..n]
+            } else {
+                &scratch.key32_a[..n]
+            };
+            scratch.keys_out.clear();
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        }
+        return true;
+    }
+
+    // Fast Path B: active subfields fit in <= 64 bits -> 16-byte `Key64Idx` fused LSD radix sort!
+    if total_bits <= 64 {
+        let mut cache_v = f.variant_key;
+        let mut cache_r = if use_var_rank {
+            var_table.lookup(cache_v)
+        } else {
+            0
+        };
+        let mut pack64 = |k: &NativeSortKey| -> u64 {
+            let var_part = if b_var == 0 {
+                0u64
+            } else if use_var_rank {
+                if k.variant_key != cache_v {
+                    cache_v = k.variant_key;
+                    cache_r = var_table.lookup(cache_v);
+                }
+                cache_r
+            } else {
+                k.variant_key - min_var
+            };
+            let mut acc = ((k.high_key >> 32) as u32 - min_hhi) as u64;
+            acc = (acc << b_hlo) | ((k.high_key as u32 - min_hlo) as u64);
+            acc = (acc << b_qk) | (((k.queue_dist >> 32) as u32 - min_qk) as u64);
+            acc = (acc << b_dk) | ((k.queue_dist as u32 - min_dk) as u64);
+            acc = (acc << b_sh) | ((k.shader_id - min_sh) as u64);
+            acc = acc.checked_shl(b_var).unwrap_or(0) | var_part;
+            acc = (acc << b_st) | (((k.state_mat >> 32) as u32 - min_st) as u64);
+            acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u64);
+            acc = acc.checked_shl(b_mesh).unwrap_or(0) | (k.mesh - min_mesh);
+            acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u64);
+            acc
+        };
+        if !seq_sorted {
+            presort_indices_by_sequence(keys, scratch);
+            let indices = std::mem::take(&mut scratch.idx_a);
+            let in_b =
+                build_and_radix_sort_key64(&indices, scratch, |idx| pack64(&keys[idx as usize]));
+            let res = if in_b {
+                &scratch.key64_b[..n]
+            } else {
+                &scratch.key64_a[..n]
+            };
+            scratch.keys_out.clear();
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+            scratch.idx_a = indices;
+        } else {
+            scratch.key64_a.clear();
+            scratch.key64_a.reserve(n);
+            let mut h0 = [0u32; 2048];
+            let mut h1 = [0u32; 2048];
+            let mut h2 = [0u32; 1024];
+            let mut hi = [[0u32; 256]; 4];
+            for (i, k) in keys.iter().enumerate() {
+                let v = pack64(k);
+                h0[(v & 0x7FF) as usize] += 1;
+                h1[((v >> 11) & 0x7FF) as usize] += 1;
+                h2[((v >> 22) & 0x3FF) as usize] += 1;
+                hi[0][((v >> 32) & 0xFF) as usize] += 1;
+                hi[1][((v >> 40) & 0xFF) as usize] += 1;
+                hi[2][((v >> 48) & 0xFF) as usize] += 1;
+                hi[3][((v >> 56) & 0xFF) as usize] += 1;
+                scratch.key64_a.push(Key64Idx {
+                    key: v,
+                    idx: i as u32,
+                });
+            }
+            let in_b = radix_sort_key64(scratch, n, h0, h1, h2, hi);
+            let res = if in_b {
+                &scratch.key64_b[..n]
+            } else {
+                &scratch.key64_a[..n]
+            };
+            scratch.keys_out.clear();
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        }
+        return true;
+    }
+
+    // Fast Path C: active subfields fit in <= 128 bits -> 24-byte `Key128Idx` fused LSD radix sort!
+    if total_bits <= 128 {
+        let mut cache_v = f.variant_key;
+        let mut cache_r = if use_var_rank {
+            var_table.lookup(cache_v)
+        } else {
+            0
+        };
+        let mut pack128 = |k: &NativeSortKey| -> (u64, u64) {
+            let var_part = if b_var == 0 {
+                0u128
+            } else if use_var_rank {
+                if k.variant_key != cache_v {
+                    cache_v = k.variant_key;
+                    cache_r = var_table.lookup(cache_v);
+                }
+                cache_r as u128
+            } else {
+                (k.variant_key - min_var) as u128
+            };
+            let mut acc = ((k.high_key >> 32) as u32 - min_hhi) as u128;
+            acc = (acc << b_hlo) | ((k.high_key as u32 - min_hlo) as u128);
+            acc = (acc << b_qk) | (((k.queue_dist >> 32) as u32 - min_qk) as u128);
+            acc = (acc << b_dk) | ((k.queue_dist as u32 - min_dk) as u128);
+            acc = (acc << b_sh) | ((k.shader_id - min_sh) as u128);
+            acc = (acc << b_var) | var_part;
+            acc = (acc << b_st) | (((k.state_mat >> 32) as u32 - min_st) as u128);
+            acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u128);
+            acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u128);
+            acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u128);
+            (acc as u64, (acc >> 64) as u64)
+        };
+        if !seq_sorted {
+            presort_indices_by_sequence(keys, scratch);
+            let indices = std::mem::take(&mut scratch.idx_a);
+            let in_b =
+                build_and_radix_sort_key128(&indices, scratch, |idx| pack128(&keys[idx as usize]));
+            let res = if in_b {
+                &scratch.key128_b[..n]
+            } else {
+                &scratch.key128_a[..n]
+            };
+            scratch.keys_out.clear();
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+            scratch.idx_a = indices;
+        } else {
+            scratch.key128_a.clear();
+            scratch.key128_a.reserve(n);
+            let mut h_lo = [[0u32; 256]; 8];
+            let mut h_hi = [[0u32; 256]; 8];
+            for (i, k) in keys.iter().enumerate() {
+                let (lo, hi) = pack128(k);
+                for b in 0..8usize {
+                    let s = b * 8;
+                    h_lo[b][((lo >> s) & 0xFF) as usize] += 1;
+                    h_hi[b][((hi >> s) & 0xFF) as usize] += 1;
+                }
+                scratch.key128_a.push(Key128Idx {
+                    lo,
+                    hi,
+                    idx: i as u32,
+                });
+            }
+            let in_b = radix_sort_key128(scratch, n, h_lo, h_hi);
+            let res = if in_b {
+                &scratch.key128_b[..n]
+            } else {
+                &scratch.key128_a[..n]
+            };
+            scratch.keys_out.clear();
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        }
+        return true;
+    }
+
+    // Fallback Path D (> 128 active bits): iterative MSD on u32 indices.
+    let mut mask = 0u32;
+    if (b_hhi | b_hlo) != 0 {
+        mask |= 1 << 0;
+    }
+    if (b_qk | b_dk) != 0 {
+        mask |= 1 << 1;
+    }
+    if b_sh != 0 {
+        mask |= 1 << 2;
+    }
+    if b_var != 0 {
+        mask |= 1 << 3;
+    }
+    if (b_st | b_mat) != 0 {
+        mask |= 1 << 4;
+    }
+    if b_mesh != 0 {
+        mask |= 1 << 5;
+    }
+    if b_sub != 0 {
+        mask |= 1 << 6;
+    }
+
+    if !seq_sorted {
+        presort_indices_by_sequence(keys, scratch);
+    } else {
+        scratch.idx_a.clear();
+        scratch.idx_a.reserve(n);
+        for i in 0..n {
+            scratch.idx_a.push(i as u32);
+        }
+    }
+
+    run_msd_indices(keys, &OPAQUE_FIELDS, mask, scratch);
+    gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
+    true
+}
+
+/// Sorts `keys` by `compare_for_list` when `OptimizeStateChanges` is enabled (including `RendererPriority`).
+/// Returns `true` if `scratch.keys_out` contains the sorted result, `false` if `keys` was already sorted.
+fn sort_optimize_state_list_to_out(
+    keys: &[NativeSortKey],
+    criteria: u32,
+    scratch: &mut SortScratch,
+) -> bool {
+    let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
+    let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
+    let priority = (criteria & SORT_CRITERIA_RENDERER_PRIORITY) != 0;
+    let quantized_ftb = (criteria & SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK) != 0;
+
+    let mut fields = [MsdField::ShaderId; 9];
+    let mut fc = 0usize;
+    if layer {
+        fields[fc] = MsdField::LayerOrder;
+        fc += 1;
+    }
+    if priority {
+        fields[fc] = MsdField::Priority;
+        fc += 1;
+    }
+    if queue {
+        fields[fc] = MsdField::QueueOnly;
+        fc += 1;
+    }
+    if quantized_ftb {
+        fields[fc] = MsdField::QuantizedDist;
+        fc += 1;
+    }
+    fields[fc] = MsdField::ShaderId;
+    fc += 1;
+    fields[fc] = MsdField::VariantKey;
+    fc += 1;
+    fields[fc] = MsdField::StateMat;
+    fc += 1;
+    fields[fc] = MsdField::Mesh;
+    fc += 1;
+    fields[fc] = MsdField::SubmeshOrStart;
+    fc += 1;
+
+    let active_fields = &fields[..fc];
+    let n = keys.len();
+    let f = &keys[0];
+    let mut seq_sorted = true;
+    let mut prev_seq = f.sequence;
+    let mut diffs = [0u64; 9];
+    let mut firsts = [0u64; 9];
+    for i in 0..fc {
+        firsts[i] = msd_field_value(f, active_fields[i]);
+    }
+    for k in &keys[1..] {
+        for i in 0..fc {
+            diffs[i] |= msd_field_value(k, active_fields[i]) ^ firsts[i];
+        }
+        if k.sequence < prev_seq {
+            seq_sorted = false;
+        }
+        prev_seq = k.sequence;
+    }
+    let mut mask = 0u32;
+    for i in 0..fc {
+        if diffs[i] != 0 {
+            mask |= 1u32 << i;
+        }
+    }
+    if mask == 0 && seq_sorted {
+        return false;
+    }
+    if !seq_sorted {
+        presort_indices_by_sequence(keys, scratch);
+    } else {
+        scratch.idx_a.clear();
+        scratch.idx_a.reserve(n);
+        for i in 0..n {
+            scratch.idx_a.push(i as u32);
+        }
+    }
+    run_msd_indices(keys, active_fields, mask, scratch);
+    gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
+    true
+}
+
+/// Sorts an ungrouped transparent subset `subset` (indices into `keys`) in place by
+/// `(sorting_layer asc, sorting_order asc, queue asc, distance desc, sequence asc)`,
+/// writing the sorted `NativeSortKey`s by appending to `out`.
+fn sort_ungrouped_transparent_subset_append(
+    keys: &[NativeSortKey],
+    subset: &mut [u32],
+    scratch: &mut SortScratch,
+    append_to_keys_out: bool,
+) {
+    let n = subset.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        if append_to_keys_out {
+            scratch.keys_out.push(keys[subset[0] as usize]);
+        }
+        return;
+    }
+    presort_subset_by_sequence(keys, subset, scratch);
+
+    let k0 = &keys[subset[0] as usize];
+    let first_hi = ((i32_to_u32_asc(k0.sorting_layer) as u64) << 32)
+        | (i32_to_u32_asc(k0.sorting_order) as u64);
+    let first_q = k0.queue;
+    let mut hi_varies = false;
+    let mut q_varies = false;
+    for &idx in &subset[1..] {
+        let k = &keys[idx as usize];
+        let hi = ((i32_to_u32_asc(k.sorting_layer) as u64) << 32)
+            | (i32_to_u32_asc(k.sorting_order) as u64);
+        if hi != first_hi {
+            hi_varies = true;
+            break;
+        }
+        if k.queue != first_q {
+            q_varies = true;
+        }
+    }
+
+    if !hi_varies && !q_varies {
+        // Common 3D case: all transparent items share (layer, order, queue) -> 8-byte Key32Idx!
+        let in_b = build_and_radix_sort_key32(subset, scratch, |idx| {
+            f32_to_u32_desc(keys[idx as usize].distance)
+        });
+        let res = if in_b {
+            &scratch.key32_b[..n]
+        } else {
+            &scratch.key32_a[..n]
+        };
+        if append_to_keys_out {
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        } else {
+            for (dst, item) in subset.iter_mut().zip(res.iter()) {
+                *dst = item.idx;
+            }
+        }
+    } else if !hi_varies {
+        // Layer/order constant, queue + distance vary -> 16-byte Key64Idx!
+        let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
+            let k = &keys[idx as usize];
+            ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_desc(k.distance) as u64)
+        });
+        let res = if in_b {
+            &scratch.key64_b[..n]
+        } else {
+            &scratch.key64_a[..n]
+        };
+        if append_to_keys_out {
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        } else {
+            for (dst, item) in subset.iter_mut().zip(res.iter()) {
+                *dst = item.idx;
+            }
+        }
+    } else {
+        // Full 128-bit key: (layer, order) + (queue, dist_desc).
+        let in_b = build_and_radix_sort_key128(subset, scratch, |idx| {
+            let k = &keys[idx as usize];
+            let lo =
+                ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_desc(k.distance) as u64);
+            let hi = ((i32_to_u32_asc(k.sorting_layer) as u64) << 32)
+                | (i32_to_u32_asc(k.sorting_order) as u64);
+            (lo, hi)
+        });
+        let res = if in_b {
+            &scratch.key128_b[..n]
+        } else {
+            &scratch.key128_a[..n]
+        };
+        if append_to_keys_out {
+            scratch.keys_out.reserve(n);
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        } else {
+            for (dst, item) in subset.iter_mut().zip(res.iter()) {
+                *dst = item.idx;
+            }
+        }
+    }
+}
+
+/// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out` (returns `true` if `keys_out`
+/// holds the sorted output, or `false` if sorted in place via introsort).
+fn sort_builtin_camera_to_out(
+    keys: &mut [NativeSortKey],
+    group_levels: &[NativeSortLevel],
+    scratch: &mut SortScratch,
+) -> bool {
+    let n = keys.len();
+    let gl_len = group_levels.len();
+    scratch.idx_a.clear();
+    scratch.trans_idx.clear();
+    let mut trans_any_grouped = false;
+    for (i, k) in keys.iter().enumerate() {
+        if k.queue <= 2500 {
+            scratch.idx_a.push(i as u32);
+        } else {
+            if k.group_level_count > 0 && (k.group_level_start as usize) < gl_len {
+                trans_any_grouped = true;
+            }
+            scratch.trans_idx.push(i as u32);
+        }
+    }
+
+    let opaque_n = scratch.idx_a.len();
+    let trans_n = scratch.trans_idx.len();
+    scratch.keys_out.clear();
+    scratch.keys_out.reserve(n);
+
+    // 1. Opaque partition: queue asc -> distance asc -> sequence asc.
+    if opaque_n == 1 {
+        scratch.keys_out.push(keys[scratch.idx_a[0] as usize]);
+    } else if opaque_n > 1 {
+        let mut opaque_idx = std::mem::take(&mut scratch.idx_a);
+        presort_subset_by_sequence(keys, &mut opaque_idx, scratch);
+
+        let first_q = keys[opaque_idx[0] as usize].queue;
+        let q_varies = opaque_idx[1..]
+            .iter()
+            .any(|&idx| keys[idx as usize].queue != first_q);
+
+        if !q_varies {
+            let in_b = build_and_radix_sort_key32(&opaque_idx, scratch, |idx| {
+                f32_to_u32_asc(keys[idx as usize].distance)
+            });
+            let res = if in_b {
+                &scratch.key32_b[..opaque_n]
+            } else {
+                &scratch.key32_a[..opaque_n]
+            };
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        } else {
+            let in_b = build_and_radix_sort_key64(&opaque_idx, scratch, |idx| {
+                let k = &keys[idx as usize];
+                ((i32_to_u32_asc(k.queue) as u64) << 32) | (f32_to_u32_asc(k.distance) as u64)
+            });
+            let res = if in_b {
+                &scratch.key64_b[..opaque_n]
+            } else {
+                &scratch.key64_a[..opaque_n]
+            };
+            for item in res {
+                scratch.keys_out.push(keys[item.idx as usize]);
+            }
+        }
+        scratch.idx_a = opaque_idx;
+    }
+
+    // 2. Transparent partition: `compare_transparent`.
+    if trans_n == 1 {
+        scratch.keys_out.push(keys[scratch.trans_idx[0] as usize]);
+    } else if trans_n > 1 {
+        let mut trans_idx = std::mem::take(&mut scratch.trans_idx);
+        if trans_any_grouped {
+            let trans_start = scratch.keys_out.len();
+            for &idx in &trans_idx {
+                scratch.keys_out.push(keys[idx as usize]);
+            }
+            introsort_by(&mut scratch.keys_out[trans_start..], &|a, b| {
+                compare_transparent(a, b, group_levels)
+            });
+        } else {
+            sort_ungrouped_transparent_subset_append(keys, &mut trans_idx, scratch, true);
+        }
+        scratch.trans_idx = trans_idx;
+    }
+    true
+}
+
+/// Sorts `keys` by `compare_for_list` when `OptimizeStateChanges` is NOT set.
+/// Returns `true` if `scratch.keys_out` contains the sorted output, `false` if already sorted.
+fn sort_general_non_state_to_out(
+    keys: &[NativeSortKey],
+    criteria: u32,
+    scratch: &mut SortScratch,
+) -> bool {
+    let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
+    let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
+    let back_to_front = (criteria & SORT_CRITERIA_BACK_TO_FRONT) != 0;
+    let priority = (criteria & SORT_CRITERIA_RENDERER_PRIORITY) != 0;
+    let quantized_ftb = !back_to_front && (criteria & SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK) != 0;
+    let has_dist = back_to_front || quantized_ftb;
+    let n = keys.len();
+
+    let mut seq_sorted = true;
+    let mut prev_seq = keys[0].sequence;
+    let k0 = &keys[0];
+    let first_lo = if layer {
+        ((i32_to_u32_asc(k0.sorting_layer) as u64) << 32)
+            | (i32_to_u32_asc(k0.sorting_order) as u64)
+    } else {
+        0
+    };
+    let first_prio = if priority { k0.renderer_priority } else { 0 };
+    let first_q = if queue { k0.queue } else { 0 };
+    let first_d = if back_to_front {
+        f32_to_u32_desc(k0.distance)
+    } else if quantized_ftb {
+        f32_to_u32_asc(k0.distance)
+    } else {
+        0
+    };
+
+    let mut d_layer = 0u64;
+    let mut d_prio = 0u32;
+    let mut d_q = 0u32;
+    let mut d_dist = 0u32;
+    for k in &keys[1..] {
+        if layer {
+            let lo = ((i32_to_u32_asc(k.sorting_layer) as u64) << 32)
+                | (i32_to_u32_asc(k.sorting_order) as u64);
+            d_layer |= lo ^ first_lo;
+        }
+        if priority {
+            d_prio |= (k.renderer_priority ^ first_prio) as u32;
+        }
+        if queue {
+            d_q |= (k.queue ^ first_q) as u32;
+        }
+        if has_dist {
+            let d = if back_to_front {
+                f32_to_u32_desc(k.distance)
+            } else {
+                f32_to_u32_asc(k.distance)
+            };
+            d_dist |= d ^ first_d;
+        }
+        if k.sequence < prev_seq {
+            seq_sorted = false;
+        }
+        prev_seq = k.sequence;
+    }
+
+    if d_layer == 0 && d_prio == 0 && d_q == 0 && d_dist == 0 && seq_sorted {
+        return false;
+    }
+
+    if !seq_sorted {
+        presort_indices_by_sequence(keys, scratch);
+    } else {
+        scratch.idx_a.clear();
+        scratch.idx_a.reserve(n);
+        for i in 0..n {
+            scratch.idx_a.push(i as u32);
+        }
+    }
+
+    let mut indices = std::mem::take(&mut scratch.idx_a);
+
+    // Stage 1: if all three groups (layer, prio+queue, dist) vary, sort by dist (32-bit) first.
+    let need_dist_pass = d_dist != 0;
+    let need_pq_pass = d_prio != 0 || d_q != 0;
+    let need_layer_pass = d_layer != 0;
+
+    if !need_layer_pass && d_prio == 0 && d_q == 0 && need_dist_pass {
+        // Pure 32-bit distance sort (`Key32Idx`).
+        let in_b = build_and_radix_sort_key32(&indices, scratch, |idx| {
+            if back_to_front {
+                f32_to_u32_desc(keys[idx as usize].distance)
+            } else {
+                f32_to_u32_asc(keys[idx as usize].distance)
+            }
+        });
+        let res = if in_b {
+            &scratch.key32_b[..n]
+        } else {
+            &scratch.key32_a[..n]
+        };
+        scratch.keys_out.clear();
+        scratch.keys_out.reserve(n);
+        for item in res {
+            scratch.keys_out.push(keys[item.idx as usize]);
+        }
+        scratch.idx_a = indices;
+        return true;
+    }
+
+    if !need_layer_pass && d_prio == 0 && (d_q != 0 || need_dist_pass) {
+        // `(queue << 32) | dist` fits in a single `Key64Idx`.
+        let in_b = build_and_radix_sort_key64(&indices, scratch, |idx| {
+            let k = &keys[idx as usize];
+            let q = if queue {
+                i32_to_u32_asc(k.queue) as u64
+            } else {
+                0
+            };
+            let d = if back_to_front {
+                f32_to_u32_desc(k.distance) as u64
+            } else if quantized_ftb {
+                f32_to_u32_asc(k.distance) as u64
+            } else {
+                0
+            };
+            (q << 32) | d
+        });
+        let res = if in_b {
+            &scratch.key64_b[..n]
+        } else {
+            &scratch.key64_a[..n]
+        };
+        scratch.keys_out.clear();
+        scratch.keys_out.reserve(n);
+        for item in res {
+            scratch.keys_out.push(keys[item.idx as usize]);
+        }
+        scratch.idx_a = indices;
+        return true;
+    }
+
+    // General path (handles any combination of layer, priority, queue, distance):
+    // Sort by dist first if needed, then by `(layer_order, priority_queue)` via `Key128Idx`.
+    if need_dist_pass {
+        let in_b = build_and_radix_sort_key32(&indices, scratch, |idx| {
+            if back_to_front {
+                f32_to_u32_desc(keys[idx as usize].distance)
+            } else {
+                f32_to_u32_asc(keys[idx as usize].distance)
+            }
+        });
+        let res = if in_b {
+            &scratch.key32_b[..n]
+        } else {
+            &scratch.key32_a[..n]
+        };
+        for (dst, item) in indices.iter_mut().zip(res.iter()) {
+            *dst = item.idx;
+        }
+    }
+
+    if need_layer_pass || need_pq_pass {
+        let in_b = build_and_radix_sort_key128(&indices, scratch, |idx| {
+            let k = &keys[idx as usize];
+            let lo = (if priority {
+                (i32_to_u32_asc(k.renderer_priority) as u64) << 32
+            } else {
+                0
+            }) | (if queue {
+                i32_to_u32_asc(k.queue) as u64
+            } else {
+                0
+            });
+            let hi = if layer {
+                ((i32_to_u32_asc(k.sorting_layer) as u64) << 32)
+                    | (i32_to_u32_asc(k.sorting_order) as u64)
+            } else {
+                0
+            };
+            (lo, hi)
+        });
+        let res = if in_b {
+            &scratch.key128_b[..n]
+        } else {
+            &scratch.key128_a[..n]
+        };
+        scratch.keys_out.clear();
+        scratch.keys_out.reserve(n);
+        for item in res {
+            scratch.keys_out.push(keys[item.idx as usize]);
+        }
+    } else {
+        gather_keys_by_indices(keys, &indices, &mut scratch.keys_out);
+    }
+
+    scratch.idx_a = indices;
+    true
+}
+
+/// Sorts `keys` by ascending `sequence` (used for `SORT_CRITERIA_NONE` in `emit_sorted_segments`),
+/// swapping `keys` with `scratch.keys_out` to avoid a copy-back.
+fn sort_by_sequence_vec(keys: &mut Vec<NativeSortKey>, scratch: &mut SortScratch) {
+    let n = keys.len();
+    if n <= 1 {
+        return;
+    }
+    let mut sorted = true;
+    let mut prev = keys[0].sequence;
+    for k in &keys[1..] {
+        if k.sequence < prev {
+            sorted = false;
+            break;
+        }
+        prev = k.sequence;
+    }
+    if sorted {
+        return;
+    }
+    if n <= RADIX_SMALL_THRESHOLD || n > u32::MAX as usize {
+        keys.sort_unstable_by_key(|k| k.sequence);
+        return;
+    }
+    presort_indices_by_sequence(keys, scratch);
+    gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
+    std::mem::swap(keys, &mut scratch.keys_out);
+}
+
+/// Core sorter dispatching into zero-alloc radix/MSD paths (returning `true` when sorted output
+/// was written into `scratch.keys_out`, or `false` when `keys` was already sorted or sorted in place).
+fn sort_keys_core(
+    keys: &mut [NativeSortKey],
+    group_levels: &[NativeSortLevel],
+    criteria: u32,
+    scratch: &mut SortScratch,
+) -> bool {
+    let n = keys.len();
+    if n <= 1 || criteria == SORT_CRITERIA_NONE {
+        return false;
+    }
+    if n <= RADIX_SMALL_THRESHOLD || n > u32::MAX as usize {
+        sort_keys_introsort(keys, group_levels, criteria);
+        return false;
+    }
+    if (criteria & SORT_MODE_BUILTIN_CAMERA) != 0 {
+        return sort_builtin_camera_to_out(keys, group_levels, scratch);
+    }
+    let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
+    let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
+    let back_to_front = (criteria & SORT_CRITERIA_BACK_TO_FRONT) != 0;
+    let priority = (criteria & SORT_CRITERIA_RENDERER_PRIORITY) != 0;
+    let optimize_state = !back_to_front && (criteria & SORT_CRITERIA_OPTIMIZE_STATE_CHANGES) != 0;
+
+    if optimize_state && !priority {
+        return sort_opaque_state_to_out(keys, scratch);
+    }
+    if back_to_front && layer && queue && !priority {
+        let gl_len = group_levels.len();
+        let any_grouped = gl_len > 0
+            && keys
+                .iter()
+                .any(|k| k.group_level_count > 0 && (k.group_level_start as usize) < gl_len);
+        if any_grouped {
+            introsort_by(keys, &|a, b| compare_transparent(a, b, group_levels));
+            return false;
+        }
+        scratch.idx_a.clear();
+        scratch.idx_a.reserve(n);
+        for i in 0..n {
+            scratch.idx_a.push(i as u32);
+        }
+        let mut all_idx = std::mem::take(&mut scratch.idx_a);
+        scratch.keys_out.clear();
+        sort_ungrouped_transparent_subset_append(keys, &mut all_idx, scratch, true);
+        scratch.idx_a = all_idx;
+        return true;
+    }
+    if optimize_state {
+        return sort_optimize_state_list_to_out(keys, criteria, scratch);
+    }
+    sort_general_non_state_to_out(keys, criteria, scratch)
+}
+
+/// Reference introsort dispatch (used for small slices `<= RADIX_SMALL_THRESHOLD`, grouped
+/// transparent hierarchies, and unit-test equivalence verification).
+fn sort_keys_introsort(
     keys: &mut [NativeSortKey],
     group_levels: &[NativeSortLevel],
     criteria: u32,
@@ -1254,6 +3211,36 @@ pub fn sort_keys_in_place(
         return;
     }
     introsort_by(keys, &|a, b| compare_for_list(a, b, criteria, group_levels));
+}
+
+/// Sorts a `Vec<NativeSortKey>` using `scratch` with zero copy-back via `std::mem::swap`.
+fn sort_keys_vec_with_scratch(
+    keys: &mut Vec<NativeSortKey>,
+    group_levels: &[NativeSortLevel],
+    criteria: u32,
+    scratch: &mut SortScratch,
+) {
+    if sort_keys_core(keys.as_mut_slice(), group_levels, criteria, scratch) {
+        std::mem::swap(keys, &mut scratch.keys_out);
+    }
+}
+
+/// Sorts `keys` in place under `criteria` (any Unity `SortingCriteria` bitmask or
+/// `SORT_MODE_BUILTIN_CAMERA`) using `group_levels` for `SortingGroup` hierarchies.
+pub fn sort_keys_in_place(
+    keys: &mut [NativeSortKey],
+    group_levels: &[NativeSortLevel],
+    criteria: u32,
+) {
+    if keys.len() <= 1 || criteria == SORT_CRITERIA_NONE {
+        return;
+    }
+    TLS_SORT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if sort_keys_core(keys, group_levels, criteria, &mut scratch) {
+            keys.copy_from_slice(&scratch.keys_out[..keys.len()]);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,14 +3593,19 @@ fn emit_sorted_segments(
     if !skip_sort && key_count > 1 {
         if criteria == SORT_CRITERIA_NONE {
             // Preserve original collection order when native and fallback draws were collected separately.
-            dt.sort_keys.sort_unstable_by_key(|k| k.sequence);
+            sort_by_sequence_vec(&mut dt.sort_keys, &mut rw.draw_sort_scratch);
         } else {
             let levels = if !dt.fallback_group_levels.is_empty() {
                 dt.fallback_group_levels.as_slice()
             } else {
                 rw.sorting_groups.levels.as_slice()
             };
-            sort_keys_in_place(&mut dt.sort_keys, levels, criteria);
+            sort_keys_vec_with_scratch(
+                &mut dt.sort_keys,
+                levels,
+                criteria,
+                &mut rw.draw_sort_scratch,
+            );
         }
     }
 
@@ -4709,5 +6701,584 @@ mod tests {
         assert_eq!(sgt.level_range(0), (0, 1));
         sgt.sync(&[g]);
         assert_eq!(sgt.level_range(0), (0, 0));
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+    }
+
+    fn make_fuzz_keys(
+        rng: &mut Lcg,
+        n: usize,
+        realistic_urp: bool,
+        shuffled_seq: bool,
+        with_edge_floats: bool,
+        allow_dup_seq: bool,
+    ) -> Vec<NativeSortKey> {
+        const EDGE_FLOATS: [f32; 16] = [
+            f32::NEG_INFINITY,
+            -f32::MAX,
+            -1000.5,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1),
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            1000.5,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+            f32::from_bits(0xFFC0_0007),
+        ];
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let (layer, order, queue, prio, shader, variant, state_mat, mesh, submesh, dist) =
+                if realistic_urp {
+                    let q = if (rng.next_u32() % 20) == 0 {
+                        2450
+                    } else {
+                        2000
+                    };
+                    let d = ((rng.next_u32() % 10000) as f32) * 0.01;
+                    let sh = (rng.next_u32() % 5) + 1;
+                    let var_idx = (rng.next_u32() % 15) as u64;
+                    let var = var_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+                    let mat_id = (rng.next_u32() % 60) + 1;
+                    let lm_bits = ((rng.next_u32() % 4) as u64) << 34;
+                    let sm = lm_bits | ((mat_id ^ 0x8000_0000) as u64);
+                    let m = ((rng.next_u32() % 300) + 1) as u64;
+                    let sub = rng.next_u32() % 3;
+                    (0i32, 0i32, q, 0i32, sh ^ 0x8000_0000, var, sm, m, sub, d)
+                } else {
+                    let layer = match rng.next_u32() % 6 {
+                        0 => i32::MIN,
+                        1 => -5,
+                        2 | 3 => 0,
+                        4 => 3,
+                        _ => i32::MAX,
+                    };
+                    let order = match rng.next_u32() % 5 {
+                        0 => i32::MIN,
+                        1 => -10,
+                        2 => 0,
+                        3 => 10,
+                        _ => i32::MAX,
+                    };
+                    let queue = match rng.next_u32() % 6 {
+                        0 => 1000,
+                        1 => 2000,
+                        2 => 2450,
+                        3 => 2500,
+                        4 => 3000,
+                        _ => 4000,
+                    };
+                    let prio = (rng.next_u32() % 7) as i32 - 3;
+                    let sh = rng.next_u32();
+                    let var = if (rng.next_u32() % 3) == 0 {
+                        (rng.next_u32() % 8) as u64
+                    } else {
+                        rng.next_u64()
+                    };
+                    let sm = rng.next_u64();
+                    let m = if (rng.next_u32() % 2) == 0 {
+                        (rng.next_u32() % 16) as u64
+                    } else {
+                        rng.next_u64()
+                    };
+                    let sub = rng.next_u32();
+                    let d = if with_edge_floats && (rng.next_u32() % 4) == 0 {
+                        EDGE_FLOATS[(rng.next_u32() as usize) % EDGE_FLOATS.len()]
+                    } else {
+                        ((rng.next_u32() as i32) % 2000) as f32 * 0.125
+                    };
+                    (layer, order, queue, prio, sh, var, sm, m, sub, d)
+                };
+            let seq = if allow_dup_seq {
+                (rng.next_u32() % 8) as i64 - 4
+            } else if shuffled_seq {
+                match rng.next_u32() % 16 {
+                    0 => i64::MIN + (i as i64),
+                    1 => i64::MAX - (i as i64),
+                    _ => (rng.next_u64() as i64) & !0xFFFF | (i as i64 & 0xFFFF),
+                }
+            } else {
+                i as i64
+            };
+            let high_key = ((i32_to_u32_asc(layer) as u64) << 32) | (i32_to_u32_asc(order) as u64);
+            let qk = i32_to_u32_asc(queue);
+            let dk = (quantize_opaque_distance(dist) as u32) ^ 0x8000_0000;
+            out.push(NativeSortKey {
+                high_key,
+                queue_dist: ((qk as u64) << 32) | (dk as u64),
+                variant_key: variant,
+                state_mat,
+                mesh,
+                sequence: seq,
+                shader_id: shader,
+                submesh_or_index_start: submesh,
+                index: i as i32,
+                renderer_priority: prio,
+                distance: dist,
+                group_level_start: 0,
+                queue,
+                sorting_layer: layer,
+                sorting_order: order,
+                group_level_count: 0,
+                _pad0: 0,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn f32_sortable_key_matches_cmp_f32_csharp_exhaustively() {
+        let vals = [
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7FC0_0001),
+            f32::from_bits(0x7F80_0001),
+            f32::from_bits(0xFFC0_0005),
+            f32::from_bits(0xFF80_0001),
+            f32::from_bits(0xFFFF_FFFF),
+            f32::NEG_INFINITY,
+            -f32::MAX,
+            -1e10,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(0x007F_FFFF),
+            -f32::from_bits(1),
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            f32::from_bits(0x007F_FFFF),
+            f32::MIN_POSITIVE,
+            1.0,
+            1e10,
+            f32::MAX,
+            f32::INFINITY,
+        ];
+        for &a in &vals {
+            for &b in &vals {
+                assert_eq!(
+                    f32_to_u32_asc(a).cmp(&f32_to_u32_asc(b)),
+                    cmp_f32_csharp(a, b),
+                    "asc mismatch for a={a:?} ({:#010x}) b={b:?} ({:#010x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+                assert_eq!(
+                    f32_to_u32_desc(a).cmp(&f32_to_u32_desc(b)),
+                    cmp_f32_csharp(b, a),
+                    "desc mismatch for a={a:?} ({:#010x}) b={b:?} ({:#010x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radix_sort_matches_introsort_across_all_criteria_and_edge_cases() {
+        let common_opaque = SORT_CRITERIA_SORTING_LAYER
+            | SORT_CRITERIA_RENDER_QUEUE
+            | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK
+            | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+        let common_transparent = SORT_CRITERIA_SORTING_LAYER
+            | SORT_CRITERIA_RENDER_QUEUE
+            | SORT_CRITERIA_BACK_TO_FRONT
+            | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+        let criteria_list = [
+            SORT_CRITERIA_NONE,
+            common_opaque,
+            common_transparent,
+            SORT_CRITERIA_BACK_TO_FRONT,
+            SORT_CRITERIA_SORTING_LAYER,
+            SORT_CRITERIA_RENDER_QUEUE,
+            SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK,
+            SORT_CRITERIA_OPTIMIZE_STATE_CHANGES,
+            SORT_CRITERIA_RENDER_QUEUE | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES,
+            SORT_CRITERIA_RENDER_QUEUE | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK,
+            SORT_CRITERIA_RENDER_QUEUE | SORT_CRITERIA_BACK_TO_FRONT,
+            SORT_CRITERIA_RENDERER_PRIORITY,
+            SORT_CRITERIA_SORTING_LAYER
+                | SORT_CRITERIA_RENDER_QUEUE
+                | SORT_CRITERIA_RENDERER_PRIORITY
+                | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES
+                | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK,
+            SORT_CRITERIA_SORTING_LAYER
+                | SORT_CRITERIA_RENDER_QUEUE
+                | SORT_CRITERIA_RENDERER_PRIORITY
+                | SORT_CRITERIA_BACK_TO_FRONT,
+            SORT_CRITERIA_SORTING_LAYER
+                | SORT_CRITERIA_RENDER_QUEUE
+                | SORT_CRITERIA_RENDERER_PRIORITY
+                | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK,
+            SORT_CRITERIA_SORTING_LAYER
+                | SORT_CRITERIA_RENDER_QUEUE
+                | SORT_CRITERIA_RENDERER_PRIORITY,
+            SORT_MODE_BUILTIN_CAMERA,
+        ];
+
+        let mut rng = Lcg(0xDEAD_BEEF_CAFE_BABE);
+        let mut scratch = SortScratch::default();
+
+        // 1. Unique-sequence exact identity check across sizes and distributions.
+        for &n in &[0usize, 1, 2, 15, 16, 17, 32, 33, 64, 257, 700] {
+            for &(realistic, shuffled_seq, edge_floats) in &[
+                (true, false, false),
+                (false, false, true),
+                (false, true, true),
+            ] {
+                let base = make_fuzz_keys(&mut rng, n, realistic, shuffled_seq, edge_floats, false);
+                for &crit in &criteria_list {
+                    let mut expected = base.clone();
+                    sort_keys_introsort(&mut expected, &[], crit);
+
+                    let mut actual_slice = base.clone();
+                    sort_keys_in_place(&mut actual_slice, &[], crit);
+
+                    let mut actual_vec = base.clone();
+                    sort_keys_vec_with_scratch(&mut actual_vec, &[], crit, &mut scratch);
+
+                    let exp_ids: Vec<i32> = expected.iter().map(|k| k.index).collect();
+                    let act_slice_ids: Vec<i32> = actual_slice.iter().map(|k| k.index).collect();
+                    let act_vec_ids: Vec<i32> = actual_vec.iter().map(|k| k.index).collect();
+                    assert_eq!(
+                        act_slice_ids, exp_ids,
+                        "sort_keys_in_place mismatch (n={n}, crit={crit:#x}, realistic={realistic}, shuffled={shuffled_seq})"
+                    );
+                    assert_eq!(
+                        act_vec_ids, exp_ids,
+                        "sort_keys_vec_with_scratch mismatch (n={n}, crit={crit:#x}, realistic={realistic}, shuffled={shuffled_seq})"
+                    );
+                }
+            }
+        }
+
+        // 2. Duplicate-sequence stability & comparator monotonicity check.
+        let dup_base = make_fuzz_keys(&mut rng, 400, false, false, true, true);
+        for &crit in &criteria_list {
+            if crit == SORT_CRITERIA_NONE {
+                continue;
+            }
+            let mut actual = dup_base.clone();
+            sort_keys_in_place(&mut actual, &[], crit);
+            let mut idxs: Vec<i32> = actual.iter().map(|k| k.index).collect();
+            idxs.sort_unstable();
+            assert_eq!(idxs, (0..400).collect::<Vec<i32>>());
+            for w in actual.windows(2) {
+                let ord = if (crit & SORT_MODE_BUILTIN_CAMERA) != 0 {
+                    compare_builtin_camera(&w[0], &w[1], &[])
+                } else if (crit & SORT_CRITERIA_BACK_TO_FRONT) == 0
+                    && (crit & SORT_CRITERIA_OPTIMIZE_STATE_CHANGES) != 0
+                    && (crit & SORT_CRITERIA_RENDERER_PRIORITY) == 0
+                {
+                    w[0].cmp_opaque_state(&w[1])
+                } else {
+                    compare_for_list(&w[0], &w[1], crit, &[])
+                };
+                assert_ne!(
+                    ord,
+                    Ordering::Greater,
+                    "monotonicity violated for crit={crit:#x}"
+                );
+            }
+        }
+
+        // 3. Built-in camera mixed opaque + grouped transparent parity check.
+        let group_levels = [
+            NativeSortLevel {
+                id: 10,
+                sorting_layer: 0,
+                sorting_order: 2,
+                distance: 15.0,
+            },
+            NativeSortLevel {
+                id: 20,
+                sorting_layer: 1,
+                sorting_order: -1,
+                distance: 5.0,
+            },
+        ];
+        let mut grouped = make_fuzz_keys(&mut rng, 200, false, true, true, false);
+        for (i, k) in grouped.iter_mut().enumerate() {
+            if k.queue > 2500 && i % 3 == 0 {
+                k.group_level_start = (i % 2) as u32;
+                k.group_level_count = 1;
+            }
+        }
+        for &crit in &[common_transparent, SORT_MODE_BUILTIN_CAMERA] {
+            let mut exp = grouped.clone();
+            sort_keys_introsort(&mut exp, &group_levels, crit);
+            let mut act = grouped.clone();
+            sort_keys_in_place(&mut act, &group_levels, crit);
+            let exp_ids: Vec<i32> = exp.iter().map(|k| k.index).collect();
+            let act_ids: Vec<i32> = act.iter().map(|k| k.index).collect();
+            assert_eq!(act_ids, exp_ids, "grouped mismatch for crit={crit:#x}");
+        }
+
+        // 4. Single-field 64-bit full-span (`b_var == 64`), VariantRankTable exact boundary (256 vs
+        // 257 distinct hashes including 0), full-span u32 (`b_sub == 32`), and `sort_by_sequence_vec`.
+        let mut full64_var = vec![NativeSortKey::default(); 80];
+        for (i, k) in full64_var.iter_mut().enumerate() {
+            k.index = i as i32;
+            k.sequence = i as i64;
+            k.variant_key = match i {
+                0 => u64::MAX,
+                1 => 0,
+                _ => rng.next_u64(),
+            };
+        }
+        let mut full64_exp = full64_var.clone();
+        sort_keys_introsort(&mut full64_exp, &[], common_opaque);
+        sort_keys_vec_with_scratch(&mut full64_var, &[], common_opaque, &mut scratch);
+        assert_eq!(
+            full64_var.iter().map(|k| k.index).collect::<Vec<_>>(),
+            full64_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
+
+        for &distinct_vars in &[256usize, 257usize] {
+            let mut vkeys = vec![NativeSortKey::default(); 600];
+            for (i, k) in vkeys.iter_mut().enumerate() {
+                let slot = (i * 73) % distinct_vars;
+                k.index = i as i32;
+                k.sequence = i as i64;
+                k.queue_dist = ((2000u32 ^ 0x8000_0000) as u64) << 32 | ((i % 8) as u64);
+                k.variant_key = if slot == 0 {
+                    0
+                } else if slot == 1 {
+                    u64::MAX
+                } else {
+                    (slot as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                };
+                k.mesh = (i % 100) as u64;
+            }
+            let mut vexp = vkeys.clone();
+            sort_keys_introsort(&mut vexp, &[], common_opaque);
+            sort_keys_vec_with_scratch(&mut vkeys, &[], common_opaque, &mut scratch);
+            assert_eq!(
+                vkeys.iter().map(|k| k.index).collect::<Vec<_>>(),
+                vexp.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "VariantRankTable boundary failed for distinct_vars={distinct_vars}"
+            );
+        }
+
+        let mut full32_sub = vec![NativeSortKey::default(); 64];
+        for (i, k) in full32_sub.iter_mut().enumerate() {
+            k.index = i as i32;
+            k.sequence = i as i64;
+            k.submesh_or_index_start = match i {
+                0 => u32::MAX,
+                1 => 0,
+                _ => rng.next_u32(),
+            };
+        }
+        let mut full32_exp = full32_sub.clone();
+        sort_keys_introsort(&mut full32_exp, &[], common_opaque);
+        sort_keys_vec_with_scratch(&mut full32_sub, &[], common_opaque, &mut scratch);
+        assert_eq!(
+            full32_sub.iter().map(|k| k.index).collect::<Vec<_>>(),
+            full32_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
+
+        let mut seq_keys = make_fuzz_keys(&mut rng, 200, true, true, false, false);
+        let mut seq_exp = seq_keys.clone();
+        seq_exp.sort_unstable_by_key(|k| k.sequence);
+        sort_by_sequence_vec(&mut seq_keys, &mut scratch);
+        assert_eq!(
+            seq_keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+            seq_exp.iter().map(|k| k.index).collect::<Vec<_>>()
+        );
+        // Second call hits the already-sorted O(N) fast path.
+        let before_ids: Vec<i32> = seq_keys.iter().map(|k| k.index).collect();
+        sort_by_sequence_vec(&mut seq_keys, &mut scratch);
+        assert_eq!(
+            seq_keys.iter().map(|k| k.index).collect::<Vec<_>>(),
+            before_ids
+        );
+    }
+
+    #[test]
+    fn radix_sort_has_zero_steady_state_allocations() {
+        let mut rng = Lcg(0x1234_5678_9ABC_DEF0);
+        let mut scratch = SortScratch::default();
+        let common_opaque = SORT_CRITERIA_SORTING_LAYER
+            | SORT_CRITERIA_RENDER_QUEUE
+            | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK
+            | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+        let common_transparent = SORT_CRITERIA_SORTING_LAYER
+            | SORT_CRITERIA_RENDER_QUEUE
+            | SORT_CRITERIA_BACK_TO_FRONT
+            | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+        let modes = [
+            common_opaque,
+            common_transparent,
+            SORT_CRITERIA_BACK_TO_FRONT,
+            SORT_CRITERIA_SORTING_LAYER
+                | SORT_CRITERIA_RENDER_QUEUE
+                | SORT_CRITERIA_RENDERER_PRIORITY
+                | SORT_CRITERIA_BACK_TO_FRONT,
+            SORT_MODE_BUILTIN_CAMERA,
+        ];
+        let base_keys = make_fuzz_keys(&mut rng, 512, false, true, true, false);
+        // Warm all scratch buffers.
+        let mut buf = base_keys.clone();
+        for &mode in &modes {
+            buf.clear();
+            buf.extend_from_slice(&base_keys);
+            sort_keys_vec_with_scratch(&mut buf, &[], mode, &mut scratch);
+        }
+        buf.clear();
+        buf.extend_from_slice(&base_keys);
+        sort_by_sequence_vec(&mut buf, &mut scratch);
+
+        let caps_before = (
+            scratch.idx_a.capacity(),
+            scratch.idx_b.capacity(),
+            scratch.trans_idx.capacity(),
+            scratch.word_scratch.capacity(),
+            scratch.key32_a.capacity(),
+            scratch.key32_b.capacity(),
+            scratch.key64_a.capacity(),
+            scratch.key64_b.capacity(),
+            scratch.key128_a.capacity(),
+            scratch.key128_b.capacity(),
+            scratch.msd_stack.capacity(),
+            scratch.keys_out.capacity(),
+        );
+        for _ in 0..8 {
+            for &mode in &modes {
+                buf.clear();
+                buf.extend_from_slice(&base_keys);
+                sort_keys_vec_with_scratch(&mut buf, &[], mode, &mut scratch);
+            }
+            buf.clear();
+            buf.extend_from_slice(&base_keys);
+            sort_by_sequence_vec(&mut buf, &mut scratch);
+        }
+        let caps_after = (
+            scratch.idx_a.capacity(),
+            scratch.idx_b.capacity(),
+            scratch.trans_idx.capacity(),
+            scratch.word_scratch.capacity(),
+            scratch.key32_a.capacity(),
+            scratch.key32_b.capacity(),
+            scratch.key64_a.capacity(),
+            scratch.key64_b.capacity(),
+            scratch.key128_a.capacity(),
+            scratch.key128_b.capacity(),
+            scratch.msd_stack.capacity(),
+            scratch.keys_out.capacity(),
+        );
+        assert_eq!(
+            caps_before, caps_after,
+            "SortScratch must not reallocate in steady state"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_draw_table_sort_before_vs_after() {
+        use std::time::Instant;
+        let common_opaque = SORT_CRITERIA_SORTING_LAYER
+            | SORT_CRITERIA_RENDER_QUEUE
+            | SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK
+            | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+        let common_transparent = SORT_CRITERIA_SORTING_LAYER
+            | SORT_CRITERIA_RENDER_QUEUE
+            | SORT_CRITERIA_BACK_TO_FRONT
+            | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES;
+        let cases: &[(&str, u32, bool, bool)] = &[
+            ("CommonOpaque (URP realistic)", common_opaque, true, false),
+            ("CommonOpaque (high entropy)", common_opaque, false, false),
+            (
+                "CommonTransparent (ungrouped)",
+                common_transparent,
+                true,
+                false,
+            ),
+            (
+                "CommonTransparent (multi-layer)",
+                common_transparent,
+                false,
+                false,
+            ),
+            ("BackToFront", SORT_CRITERIA_BACK_TO_FRONT, true, false),
+            (
+                "QuantizedFrontToBack",
+                SORT_CRITERIA_QUANTIZED_FRONT_TO_BACK,
+                true,
+                false,
+            ),
+            (
+                "BuiltinCamera (opaque+trans)",
+                SORT_MODE_BUILTIN_CAMERA,
+                true,
+                false,
+            ),
+            ("CommonOpaque (shuffled seq)", common_opaque, true, true),
+        ];
+        let mut scratch = SortScratch::default();
+        for &n in &[1_000usize, 10_000, 20_000] {
+            let iters = if n <= 1_000 {
+                200
+            } else if n <= 10_000 {
+                40
+            } else {
+                20
+            };
+            println!("=== N = {n} (iters = {iters}) ===");
+            for &(name, crit, realistic, shuffled) in cases {
+                let mut rng = Lcg(0x517C_C1B7_2722_0A95 ^ (n as u64));
+                let template = make_fuzz_keys(&mut rng, n, realistic, shuffled, false, false);
+                let mut work = template.clone();
+
+                // Warm both paths.
+                sort_keys_introsort(&mut work, &[], crit);
+                work.clear();
+                work.extend_from_slice(&template);
+                sort_keys_vec_with_scratch(&mut work, &[], crit, &mut scratch);
+
+                let mut total_before = std::time::Duration::ZERO;
+                for _ in 0..iters {
+                    work.clear();
+                    work.extend_from_slice(&template);
+                    let t0 = Instant::now();
+                    sort_keys_introsort(&mut work, &[], crit);
+                    total_before += t0.elapsed();
+                }
+
+                let mut total_after = std::time::Duration::ZERO;
+                for _ in 0..iters {
+                    work.clear();
+                    work.extend_from_slice(&template);
+                    let t0 = Instant::now();
+                    sort_keys_vec_with_scratch(&mut work, &[], crit, &mut scratch);
+                    total_after += t0.elapsed();
+                }
+
+                let before_us = total_before.as_secs_f64() * 1e6 / (iters as f64);
+                let after_us = total_after.as_secs_f64() * 1e6 / (iters as f64);
+                let speedup = before_us / after_us.max(1e-9);
+                println!(
+                    "  {name:<34} before={before_us:8.1} us ({:5.1} ns/item)  after={after_us:8.1} us ({:5.1} ns/item)  speedup={speedup:5.2}x",
+                    before_us * 1000.0 / (n as f64),
+                    after_us * 1000.0 / (n as f64),
+                );
+            }
+        }
     }
 }
