@@ -1019,6 +1019,7 @@ unsafe fn apply_blend_terms_range(
 // Portable / NEON Column-Vector Skinning Kernels
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn col_add_scaled(acc: [f32; 4], col: &[f32; 4], w: f32) -> [f32; 4] {
     [
@@ -1029,6 +1030,7 @@ fn col_add_scaled(acc: [f32; 4], col: &[f32; 4], w: f32) -> [f32; 4] {
     ]
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn col_scale(col: &[f32; 4], w: f32) -> [f32; 4] {
     [col[0] * w, col[1] * w, col[2] * w, col[3] * w]
@@ -1126,6 +1128,7 @@ fn expand_bounds_scalar(first: bool, p: [f32; 3], min: &mut [f32; 3], max: &mut 
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn skin_fixed1_portable<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
     job: &NativeSkinJob,
     in_pos: *const [f32; 3],
@@ -1179,6 +1182,7 @@ unsafe fn skin_fixed1_portable<const HAS_N: bool, const HAS_T: bool, const SAME_
     NativeSkinBounds { min, max }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn skin_fixed2_portable<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
     job: &NativeSkinJob,
     in_pos: *const [f32; 3],
@@ -1306,6 +1310,7 @@ unsafe fn skin_fixed2_portable<const HAS_N: bool, const HAS_T: bool, const SAME_
     NativeSkinBounds { min, max }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn skin_fixed4_portable<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
     job: &NativeSkinJob,
     in_pos: *const [f32; 3],
@@ -1444,6 +1449,7 @@ unsafe fn skin_fixed4_portable<const HAS_N: bool, const HAS_T: bool, const SAME_
     NativeSkinBounds { min, max }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn skin_variable_portable<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
     job: &NativeSkinJob,
     in_pos: *const [f32; 3],
@@ -2280,6 +2286,702 @@ mod avx2 {
 }
 
 // ---------------------------------------------------------------------------
+// AArch64 NEON 128-bit FMA Matrix-Blending & Transform Kernels
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn store_vec3(dst: *mut [f32; 3], v: float32x4_t) {
+        let ptr = dst as *mut f32;
+        // Write exact 12 bytes (lanes 0..2 + lane 2) so the final vertex never overwrites past dst.
+        unsafe {
+            vst1_f32(ptr, vget_low_f32(v));
+            *ptr.add(2) = vgetq_lane_f32::<2>(v);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_tan(dst: *mut [f32; 4], v: float32x4_t, w: f32) {
+        unsafe {
+            let out = vsetq_lane_f32::<3>(w, v);
+            vst1q_f32(dst as *mut f32, out);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn extract_bounds(min_v: float32x4_t, max_v: float32x4_t) -> NativeSkinBounds {
+        let mut lo = [0.0f32; 4];
+        let mut hi = [0.0f32; 4];
+        unsafe {
+            vst1q_f32(lo.as_mut_ptr(), min_v);
+            vst1q_f32(hi.as_mut_ptr(), max_v);
+        }
+        NativeSkinBounds {
+            min: [lo[0], lo[1], lo[2]],
+            max: [hi[0], hi[1], hi[2]],
+        }
+    }
+
+    #[inline(always)]
+    fn expand_bounds(
+        first: bool,
+        p: float32x4_t,
+        min_v: &mut float32x4_t,
+        max_v: &mut float32x4_t,
+    ) {
+        if first {
+            *min_v = p;
+            *max_v = p;
+        } else {
+            // Exact `(a < b) ? a : b` and `(a > b) ? a : b` matching C# Mathf / SSE MINPS/MAXPS
+            // NaN order (`vminq_f32` and `vminnmq_f32` differ on asymmetric NaN operands).
+            unsafe {
+                *min_v = vbslq_f32(vcltq_f32(*min_v, p), *min_v, p);
+                *max_v = vbslq_f32(vcgtq_f32(*max_v, p), *max_v, p);
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn accum_bone<const HAS_N: bool, const SAME_NM: bool>(
+        mats: *const [f32; 16],
+        nmats: *const [f32; 16],
+        idx: usize,
+        weight: f32,
+        c0: &mut float32x4_t,
+        c1: &mut float32x4_t,
+        c2: &mut float32x4_t,
+        c3: &mut float32x4_t,
+        nc0: &mut float32x4_t,
+        nc1: &mut float32x4_t,
+        nc2: &mut float32x4_t,
+    ) {
+        let mp = unsafe { mats.add(idx) as *const f32 };
+        unsafe {
+            *c0 = vfmaq_n_f32(*c0, vld1q_f32(mp), weight);
+            *c1 = vfmaq_n_f32(*c1, vld1q_f32(mp.add(4)), weight);
+            *c2 = vfmaq_n_f32(*c2, vld1q_f32(mp.add(8)), weight);
+            *c3 = vfmaq_n_f32(*c3, vld1q_f32(mp.add(12)), weight);
+            if HAS_N && !SAME_NM {
+                let np = nmats.add(idx) as *const f32;
+                *nc0 = vfmaq_n_f32(*nc0, vld1q_f32(np), weight);
+                *nc1 = vfmaq_n_f32(*nc1, vld1q_f32(np.add(4)), weight);
+                *nc2 = vfmaq_n_f32(*nc2, vld1q_f32(np.add(8)), weight);
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn transform_cols<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
+        c0: float32x4_t,
+        c1: float32x4_t,
+        c2: float32x4_t,
+        c3: float32x4_t,
+        nc0: float32x4_t,
+        nc1: float32x4_t,
+        nc2: float32x4_t,
+        v: [f32; 3],
+        in_norm: *const [f32; 3],
+        dst_norm: *mut [f32; 3],
+        in_tan: *const [f32; 4],
+        dst_tan: *mut [f32; 4],
+        i: usize,
+        div_total: Option<float32x4_t>,
+    ) -> float32x4_t {
+        let mut p = unsafe {
+            let p = vfmaq_n_f32(c3, c0, v[0]);
+            let p = vfmaq_n_f32(p, c1, v[1]);
+            vfmaq_n_f32(p, c2, v[2])
+        };
+        if let Some(vt) = div_total {
+            p = unsafe { vdivq_f32(p, vt) };
+        }
+        if HAS_N {
+            let sn = unsafe { *in_norm.add(i) };
+            let mut n = unsafe {
+                if SAME_NM {
+                    let n = vmulq_n_f32(c0, sn[0]);
+                    let n = vfmaq_n_f32(n, c1, sn[1]);
+                    vfmaq_n_f32(n, c2, sn[2])
+                } else {
+                    let n = vmulq_n_f32(nc0, sn[0]);
+                    let n = vfmaq_n_f32(n, nc1, sn[1]);
+                    vfmaq_n_f32(n, nc2, sn[2])
+                }
+            };
+            if let Some(vt) = div_total {
+                n = unsafe { vdivq_f32(n, vt) };
+            }
+            unsafe { store_vec3(dst_norm.add(i), n) };
+        }
+        if HAS_T {
+            let st = unsafe { *in_tan.add(i) };
+            let mut t = unsafe {
+                let t = vmulq_n_f32(c0, st[0]);
+                let t = vfmaq_n_f32(t, c1, st[1]);
+                vfmaq_n_f32(t, c2, st[2])
+            };
+            if let Some(vt) = div_total {
+                t = unsafe { vdivq_f32(t, vt) };
+            }
+            unsafe { store_tan(dst_tan.add(i), t, st[3]) };
+        }
+        p
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn transform_single_mat<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
+        m: *const [f32; 16],
+        nm: *const [f32; 16],
+        v: [f32; 3],
+        in_norm: *const [f32; 3],
+        dst_norm: *mut [f32; 3],
+        in_tan: *const [f32; 4],
+        dst_tan: *mut [f32; 4],
+        i: usize,
+    ) -> float32x4_t {
+        let mp = m as *const f32;
+        let (c0, c1, c2, c3) = unsafe {
+            (
+                vld1q_f32(mp),
+                vld1q_f32(mp.add(4)),
+                vld1q_f32(mp.add(8)),
+                vld1q_f32(mp.add(12)),
+            )
+        };
+        let (nc0, nc1, nc2) = if HAS_N && !SAME_NM {
+            let np = nm as *const f32;
+            unsafe { (vld1q_f32(np), vld1q_f32(np.add(4)), vld1q_f32(np.add(8))) }
+        } else {
+            (c0, c1, c2)
+        };
+        unsafe {
+            transform_cols::<HAS_N, HAS_T, SAME_NM>(
+                c0, c1, c2, c3, nc0, nc1, nc2, v, in_norm, dst_norm, in_tan, dst_tan, i, None,
+            )
+        }
+    }
+
+    pub unsafe fn skin_fixed1<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
+        job: &NativeSkinJob,
+        in_pos: *const [f32; 3],
+        in_norm: *const [f32; 3],
+        in_tan: *const [f32; 4],
+        start: usize,
+        end: usize,
+    ) -> NativeSkinBounds {
+        let bone_count = job.bone_count;
+        let weights = job.fixed_weights;
+        let mats = job.matrices;
+        let nmats = if SAME_NM {
+            job.matrices
+        } else {
+            job.normal_matrices
+        };
+        let fb = &job.fallback as *const [f32; 16];
+        let nfb = if SAME_NM {
+            fb
+        } else {
+            &job.normal_fallback as *const [f32; 16]
+        };
+        let dst_pos = job.dst_positions;
+        let dst_norm = job.dst_normals;
+        let dst_tan = job.dst_tangents;
+
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut min_v = zero;
+        let mut max_v = zero;
+
+        for i in start..end {
+            let v = unsafe { *in_pos.add(i) };
+            let w = unsafe { *weights.add(i) };
+            let i0 = w.bone_index0 as u32;
+            let p = if w.weight0 > 0.0 && i0 < bone_count {
+                unsafe {
+                    transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                        mats.add(i0 as usize),
+                        nmats.add(i0 as usize),
+                        v,
+                        in_norm,
+                        dst_norm,
+                        in_tan,
+                        dst_tan,
+                        i,
+                    )
+                }
+            } else {
+                unsafe {
+                    transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                        fb, nfb, v, in_norm, dst_norm, in_tan, dst_tan, i,
+                    )
+                }
+            };
+            unsafe { store_vec3(dst_pos.add(i), p) };
+            expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        }
+        unsafe { extract_bounds(min_v, max_v) }
+    }
+
+    pub unsafe fn skin_fixed2<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
+        job: &NativeSkinJob,
+        in_pos: *const [f32; 3],
+        in_norm: *const [f32; 3],
+        in_tan: *const [f32; 4],
+        start: usize,
+        end: usize,
+    ) -> NativeSkinBounds {
+        let bone_count = job.bone_count;
+        let weights = job.fixed_weights;
+        let mats = job.matrices;
+        let nmats = if SAME_NM {
+            job.matrices
+        } else {
+            job.normal_matrices
+        };
+        let fb = &job.fallback as *const [f32; 16];
+        let nfb = if SAME_NM {
+            fb
+        } else {
+            &job.normal_fallback as *const [f32; 16]
+        };
+        let dst_pos = job.dst_positions;
+        let dst_norm = job.dst_normals;
+        let dst_tan = job.dst_tangents;
+
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut min_v = zero;
+        let mut max_v = zero;
+
+        for i in start..end {
+            let v = unsafe { *in_pos.add(i) };
+            let w = unsafe { *weights.add(i) };
+            let w0 = w.weight0;
+            let w1 = w.weight1;
+            let i0 = w.bone_index0 as u32;
+            let i1 = w.bone_index1 as u32;
+            let p = if w0 == 1.0 && i0 < bone_count && w1 <= 0.0 {
+                unsafe {
+                    transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                        mats.add(i0 as usize),
+                        nmats.add(i0 as usize),
+                        v,
+                        in_norm,
+                        dst_norm,
+                        in_tan,
+                        dst_tan,
+                        i,
+                    )
+                }
+            } else {
+                let mut c0 = zero;
+                let mut c1 = zero;
+                let mut c2 = zero;
+                let mut c3 = zero;
+                let mut nc0 = zero;
+                let mut nc1 = zero;
+                let mut nc2 = zero;
+                let mut total = 0.0f32;
+
+                if w0 > 0.0 && i0 < bone_count {
+                    let mp = unsafe { mats.add(i0 as usize) as *const f32 };
+                    unsafe {
+                        c0 = vmulq_n_f32(vld1q_f32(mp), w0);
+                        c1 = vmulq_n_f32(vld1q_f32(mp.add(4)), w0);
+                        c2 = vmulq_n_f32(vld1q_f32(mp.add(8)), w0);
+                        c3 = vmulq_n_f32(vld1q_f32(mp.add(12)), w0);
+                        if HAS_N && !SAME_NM {
+                            let np = nmats.add(i0 as usize) as *const f32;
+                            nc0 = vmulq_n_f32(vld1q_f32(np), w0);
+                            nc1 = vmulq_n_f32(vld1q_f32(np.add(4)), w0);
+                            nc2 = vmulq_n_f32(vld1q_f32(np.add(8)), w0);
+                        }
+                    }
+                    total += w0;
+                }
+                if w1 > 0.0 && i1 < bone_count {
+                    unsafe {
+                        accum_bone::<HAS_N, SAME_NM>(
+                            mats,
+                            nmats,
+                            i1 as usize,
+                            w1,
+                            &mut c0,
+                            &mut c1,
+                            &mut c2,
+                            &mut c3,
+                            &mut nc0,
+                            &mut nc1,
+                            &mut nc2,
+                        );
+                    }
+                    total += w1;
+                }
+
+                if total <= 0.0 {
+                    unsafe {
+                        transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                            fb, nfb, v, in_norm, dst_norm, in_tan, dst_tan, i,
+                        )
+                    }
+                } else {
+                    let div_total = if total < 0.999 {
+                        Some(unsafe { vdupq_n_f32(total) })
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        transform_cols::<HAS_N, HAS_T, SAME_NM>(
+                            c0, c1, c2, c3, nc0, nc1, nc2, v, in_norm, dst_norm, in_tan, dst_tan,
+                            i, div_total,
+                        )
+                    }
+                }
+            };
+            unsafe { store_vec3(dst_pos.add(i), p) };
+            expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        }
+        unsafe { extract_bounds(min_v, max_v) }
+    }
+
+    pub unsafe fn skin_fixed4<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
+        job: &NativeSkinJob,
+        in_pos: *const [f32; 3],
+        in_norm: *const [f32; 3],
+        in_tan: *const [f32; 4],
+        start: usize,
+        end: usize,
+    ) -> NativeSkinBounds {
+        let bone_count = job.bone_count;
+        let weights = job.fixed_weights;
+        let mats = job.matrices;
+        let nmats = if SAME_NM {
+            job.matrices
+        } else {
+            job.normal_matrices
+        };
+        let fb = &job.fallback as *const [f32; 16];
+        let nfb = if SAME_NM {
+            fb
+        } else {
+            &job.normal_fallback as *const [f32; 16]
+        };
+        let dst_pos = job.dst_positions;
+        let dst_norm = job.dst_normals;
+        let dst_tan = job.dst_tangents;
+
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut min_v = zero;
+        let mut max_v = zero;
+
+        for i in start..end {
+            let v = unsafe { *in_pos.add(i) };
+            let w = unsafe { *weights.add(i) };
+            let w0 = w.weight0;
+            let w1 = w.weight1;
+            let w2 = w.weight2;
+            let w3 = w.weight3;
+            let i0 = w.bone_index0 as u32;
+            let p = if w0 == 1.0 && i0 < bone_count && w1 <= 0.0 && w2 <= 0.0 && w3 <= 0.0 {
+                unsafe {
+                    transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                        mats.add(i0 as usize),
+                        nmats.add(i0 as usize),
+                        v,
+                        in_norm,
+                        dst_norm,
+                        in_tan,
+                        dst_tan,
+                        i,
+                    )
+                }
+            } else {
+                let mut c0 = zero;
+                let mut c1 = zero;
+                let mut c2 = zero;
+                let mut c3 = zero;
+                let mut nc0 = zero;
+                let mut nc1 = zero;
+                let mut nc2 = zero;
+                let mut total = 0.0f32;
+
+                if w0 > 0.0 && i0 < bone_count {
+                    let mp = unsafe { mats.add(i0 as usize) as *const f32 };
+                    unsafe {
+                        c0 = vmulq_n_f32(vld1q_f32(mp), w0);
+                        c1 = vmulq_n_f32(vld1q_f32(mp.add(4)), w0);
+                        c2 = vmulq_n_f32(vld1q_f32(mp.add(8)), w0);
+                        c3 = vmulq_n_f32(vld1q_f32(mp.add(12)), w0);
+                        if HAS_N && !SAME_NM {
+                            let np = nmats.add(i0 as usize) as *const f32;
+                            nc0 = vmulq_n_f32(vld1q_f32(np), w0);
+                            nc1 = vmulq_n_f32(vld1q_f32(np.add(4)), w0);
+                            nc2 = vmulq_n_f32(vld1q_f32(np.add(8)), w0);
+                        }
+                    }
+                    total += w0;
+                }
+                if w1 > 0.0 {
+                    let i1 = w.bone_index1 as u32;
+                    if i1 < bone_count {
+                        unsafe {
+                            accum_bone::<HAS_N, SAME_NM>(
+                                mats,
+                                nmats,
+                                i1 as usize,
+                                w1,
+                                &mut c0,
+                                &mut c1,
+                                &mut c2,
+                                &mut c3,
+                                &mut nc0,
+                                &mut nc1,
+                                &mut nc2,
+                            );
+                        }
+                        total += w1;
+                    }
+                }
+                if w2 > 0.0 {
+                    let i2 = w.bone_index2 as u32;
+                    if i2 < bone_count {
+                        unsafe {
+                            accum_bone::<HAS_N, SAME_NM>(
+                                mats,
+                                nmats,
+                                i2 as usize,
+                                w2,
+                                &mut c0,
+                                &mut c1,
+                                &mut c2,
+                                &mut c3,
+                                &mut nc0,
+                                &mut nc1,
+                                &mut nc2,
+                            );
+                        }
+                        total += w2;
+                    }
+                }
+                if w3 > 0.0 {
+                    let i3 = w.bone_index3 as u32;
+                    if i3 < bone_count {
+                        unsafe {
+                            accum_bone::<HAS_N, SAME_NM>(
+                                mats,
+                                nmats,
+                                i3 as usize,
+                                w3,
+                                &mut c0,
+                                &mut c1,
+                                &mut c2,
+                                &mut c3,
+                                &mut nc0,
+                                &mut nc1,
+                                &mut nc2,
+                            );
+                        }
+                        total += w3;
+                    }
+                }
+
+                if total <= 0.0 {
+                    unsafe {
+                        transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                            fb, nfb, v, in_norm, dst_norm, in_tan, dst_tan, i,
+                        )
+                    }
+                } else {
+                    let div_total = if total < 0.999 {
+                        Some(unsafe { vdupq_n_f32(total) })
+                    } else {
+                        None
+                    };
+                    unsafe {
+                        transform_cols::<HAS_N, HAS_T, SAME_NM>(
+                            c0, c1, c2, c3, nc0, nc1, nc2, v, in_norm, dst_norm, in_tan, dst_tan,
+                            i, div_total,
+                        )
+                    }
+                }
+            };
+            unsafe { store_vec3(dst_pos.add(i), p) };
+            expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        }
+        unsafe { extract_bounds(min_v, max_v) }
+    }
+
+    pub unsafe fn skin_variable<const HAS_N: bool, const HAS_T: bool, const SAME_NM: bool>(
+        job: &NativeSkinJob,
+        in_pos: *const [f32; 3],
+        in_norm: *const [f32; 3],
+        in_tan: *const [f32; 4],
+        start: usize,
+        end: usize,
+    ) -> NativeSkinBounds {
+        let bone_count = job.bone_count;
+        let max_bones = job.max_bones as usize;
+        let counts = job.var_counts;
+        let counts_len = job.var_counts_len as usize;
+        let offsets = job.var_offsets;
+        let influences = job.var_influences;
+        let influences_len = if influences.is_null() {
+            0
+        } else {
+            job.var_influences_len as usize
+        };
+        let mats = job.matrices;
+        let nmats = if SAME_NM {
+            job.matrices
+        } else {
+            job.normal_matrices
+        };
+        let fb = &job.fallback as *const [f32; 16];
+        let nfb = if SAME_NM {
+            fb
+        } else {
+            &job.normal_fallback as *const [f32; 16]
+        };
+        let dst_pos = job.dst_positions;
+        let dst_norm = job.dst_normals;
+        let dst_tan = job.dst_tangents;
+
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut min_v = zero;
+        let mut max_v = zero;
+
+        for i in start..end {
+            let v = unsafe { *in_pos.add(i) };
+            let inf_count = if i < counts_len && !counts.is_null() {
+                unsafe { *counts.add(i) as usize }
+            } else {
+                0
+            };
+            let mut limit = max_bones.min(inf_count);
+            let row_offset = if limit > 0 && !offsets.is_null() {
+                let off = unsafe { *offsets.add(i) };
+                if off >= 0 && (off as usize) < influences_len {
+                    let uoff = off as usize;
+                    limit = limit.min(influences_len - uoff);
+                    uoff
+                } else {
+                    limit = 0;
+                    0
+                }
+            } else {
+                limit = 0;
+                0
+            };
+
+            let mut c0 = zero;
+            let mut c1 = zero;
+            let mut c2 = zero;
+            let mut c3 = zero;
+            let mut nc0 = zero;
+            let mut nc1 = zero;
+            let mut nc2 = zero;
+            let mut total = 0.0f32;
+
+            for k in 0..limit {
+                let bw = unsafe { *influences.add(row_offset + k) };
+                let mut weight = bw.weight;
+                let idx = bw.bone_index as u32;
+                if weight <= 0.0 || idx >= bone_count {
+                    continue;
+                }
+                if max_bones == 1 {
+                    weight = 1.0;
+                }
+                unsafe {
+                    accum_bone::<HAS_N, SAME_NM>(
+                        mats,
+                        nmats,
+                        idx as usize,
+                        weight,
+                        &mut c0,
+                        &mut c1,
+                        &mut c2,
+                        &mut c3,
+                        &mut nc0,
+                        &mut nc1,
+                        &mut nc2,
+                    );
+                }
+                total += weight;
+            }
+
+            let p = if total <= 0.0 {
+                unsafe {
+                    transform_single_mat::<HAS_N, HAS_T, SAME_NM>(
+                        fb, nfb, v, in_norm, dst_norm, in_tan, dst_tan, i,
+                    )
+                }
+            } else {
+                let div_total = if total < 0.999 {
+                    Some(unsafe { vdupq_n_f32(total) })
+                } else {
+                    None
+                };
+                unsafe {
+                    transform_cols::<HAS_N, HAS_T, SAME_NM>(
+                        c0, c1, c2, c3, nc0, nc1, nc2, v, in_norm, dst_norm, in_tan, dst_tan, i,
+                        div_total,
+                    )
+                }
+            };
+            unsafe { store_vec3(dst_pos.add(i), p) };
+            expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        }
+        unsafe { extract_bounds(min_v, max_v) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn transform_range<const HAS_N: bool, const HAS_T: bool>(
+        matrix: *const [f32; 16],
+        src_pos: *const [f32; 3],
+        dst_pos: *mut [f32; 3],
+        src_norm: *const [f32; 3],
+        dst_norm: *mut [f32; 3],
+        src_tan: *const [f32; 4],
+        dst_tan: *mut [f32; 4],
+        start: usize,
+        end: usize,
+    ) -> NativeSkinBounds {
+        let mp = matrix as *const f32;
+        let (c0, c1, c2, c3) = unsafe {
+            (
+                vld1q_f32(mp),
+                vld1q_f32(mp.add(4)),
+                vld1q_f32(mp.add(8)),
+                vld1q_f32(mp.add(12)),
+            )
+        };
+
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut min_v = zero;
+        let mut max_v = zero;
+
+        for i in start..end {
+            let v = unsafe { *src_pos.add(i) };
+            let p = unsafe {
+                transform_cols::<HAS_N, HAS_T, true>(
+                    c0, c1, c2, c3, c0, c1, c2, v, src_norm, dst_norm, src_tan, dst_tan, i, None,
+                )
+            };
+            unsafe { store_vec3(dst_pos.add(i), p) };
+            expand_bounds(i == start, p, &mut min_v, &mut max_v);
+        }
+        unsafe { extract_bounds(min_v, max_v) }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch Helpers
 // ---------------------------------------------------------------------------
 
@@ -2296,48 +2998,78 @@ fn cpu_has_avx2() -> bool {
 }
 
 macro_rules! dispatch_skin_kernel {
-    ($($fn_avx2:ident)::+, $fn_port:ident, $use_avx2:expr, $has_n:expr, $has_t:expr, $same_nm:expr, $($arg:expr),+) => {
+    ($($fn_avx2:ident)::+, $($fn_neon:ident)::+, $fn_port:ident, $use_avx2:expr, $has_n:expr, $has_t:expr, $same_nm:expr, $($arg:expr),+) => {
         match ($has_n, $has_t, $same_nm) {
             (true, true, true) => {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if $use_avx2 { unsafe { $($fn_avx2)::+::<true, true, true>($($arg),+) } }
                 else { unsafe { $fn_port::<true, true, true>($($arg),+) } }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = $use_avx2;
+                    unsafe { $($fn_neon)::+::<true, true, true>($($arg),+) }
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
                 unsafe { $fn_port::<true, true, true>($($arg),+) }
             }
             (true, true, false) => {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if $use_avx2 { unsafe { $($fn_avx2)::+::<true, true, false>($($arg),+) } }
                 else { unsafe { $fn_port::<true, true, false>($($arg),+) } }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = $use_avx2;
+                    unsafe { $($fn_neon)::+::<true, true, false>($($arg),+) }
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
                 unsafe { $fn_port::<true, true, false>($($arg),+) }
             }
             (true, false, true) => {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if $use_avx2 { unsafe { $($fn_avx2)::+::<true, false, true>($($arg),+) } }
                 else { unsafe { $fn_port::<true, false, true>($($arg),+) } }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = $use_avx2;
+                    unsafe { $($fn_neon)::+::<true, false, true>($($arg),+) }
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
                 unsafe { $fn_port::<true, false, true>($($arg),+) }
             }
             (true, false, false) => {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if $use_avx2 { unsafe { $($fn_avx2)::+::<true, false, false>($($arg),+) } }
                 else { unsafe { $fn_port::<true, false, false>($($arg),+) } }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = $use_avx2;
+                    unsafe { $($fn_neon)::+::<true, false, false>($($arg),+) }
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
                 unsafe { $fn_port::<true, false, false>($($arg),+) }
             }
             (false, true, _) => {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if $use_avx2 { unsafe { $($fn_avx2)::+::<false, true, true>($($arg),+) } }
                 else { unsafe { $fn_port::<false, true, true>($($arg),+) } }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = $use_avx2;
+                    unsafe { $($fn_neon)::+::<false, true, true>($($arg),+) }
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
                 unsafe { $fn_port::<false, true, true>($($arg),+) }
             }
             (false, false, _) => {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if $use_avx2 { unsafe { $($fn_avx2)::+::<false, false, true>($($arg),+) } }
                 else { unsafe { $fn_port::<false, false, true>($($arg),+) } }
-                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let _ = $use_avx2;
+                    unsafe { $($fn_neon)::+::<false, false, true>($($arg),+) }
+                }
+                #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
                 unsafe { $fn_port::<false, false, true>($($arg),+) }
             }
         }
@@ -2460,6 +3192,7 @@ unsafe fn execute_chunk(
     if variable {
         dispatch_skin_kernel!(
             avx2::skin_variable,
+            neon::skin_variable,
             skin_variable_portable,
             use_avx2,
             has_n,
@@ -2565,6 +3298,7 @@ unsafe fn execute_chunk(
     } else if sanitized.max_bones <= 1 {
         dispatch_skin_kernel!(
             avx2::skin_fixed1,
+            neon::skin_fixed1,
             skin_fixed1_portable,
             use_avx2,
             has_n,
@@ -2580,6 +3314,7 @@ unsafe fn execute_chunk(
     } else if sanitized.max_bones == 2 {
         dispatch_skin_kernel!(
             avx2::skin_fixed2,
+            neon::skin_fixed2,
             skin_fixed2_portable,
             use_avx2,
             has_n,
@@ -2595,6 +3330,7 @@ unsafe fn execute_chunk(
     } else {
         dispatch_skin_kernel!(
             avx2::skin_fixed4,
+            neon::skin_fixed4,
             skin_fixed4_portable,
             use_avx2,
             has_n,
@@ -2724,6 +3460,7 @@ pub unsafe fn skin_batch(jobs: &[NativeSkinJob]) {
 }
 
 /// Standalone affine vertex transform (`BakeMesh` fast path).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 unsafe fn transform_range_portable<const HAS_N: bool, const HAS_T: bool>(
     matrix: &[f32; 16],
     src_pos: *const [f32; 3],
@@ -2822,6 +3559,13 @@ pub unsafe fn transform_vertices(
                         )
                     };
                 }
+                #[cfg(target_arch = "aarch64")]
+                return unsafe {
+                    neon::transform_range::<true, true>(
+                        &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
                 unsafe {
                     transform_range_portable::<true, true>(
                         &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
@@ -2837,6 +3581,13 @@ pub unsafe fn transform_vertices(
                         )
                     };
                 }
+                #[cfg(target_arch = "aarch64")]
+                return unsafe {
+                    neon::transform_range::<true, false>(
+                        &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
                 unsafe {
                     transform_range_portable::<true, false>(
                         &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
@@ -2852,6 +3603,13 @@ pub unsafe fn transform_vertices(
                         )
                     };
                 }
+                #[cfg(target_arch = "aarch64")]
+                return unsafe {
+                    neon::transform_range::<false, true>(
+                        &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
                 unsafe {
                     transform_range_portable::<false, true>(
                         &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
@@ -2867,6 +3625,13 @@ pub unsafe fn transform_vertices(
                         )
                     };
                 }
+                #[cfg(target_arch = "aarch64")]
+                return unsafe {
+                    neon::transform_range::<false, false>(
+                        &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
+                    )
+                };
+                #[cfg(not(target_arch = "aarch64"))]
                 unsafe {
                     transform_range_portable::<false, false>(
                         &mat, p.sp, p.dp, p.sn, p.dn, p.st, p.dt, start, end,
@@ -4034,5 +4799,708 @@ mod retained_safety_tests {
         ffi_output_destroy(out_id);
         ffi_source_destroy(src_small);
         ffi_source_destroy(src_large);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_skin_fixed4_matches_portable_across_counts_and_edge_cases() {
+        fn make_mat(seed: usize, scale: f32) -> [f32; 16] {
+            let a = (seed as f32) * 0.37 + 0.2;
+            let (s, c) = a.sin_cos();
+            let tx = ((seed % 7) as f32 - 3.0) * 1.25;
+            let ty = (((seed * 3) % 5) as f32 - 2.0) * 0.75;
+            let tz = (((seed * 5) % 9) as f32 - 4.0) * 0.5;
+            [
+                c * scale,
+                s * scale,
+                0.0,
+                0.0,
+                -s * scale,
+                c * scale,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                scale,
+                0.0,
+                tx,
+                ty,
+                tz,
+                1.0,
+            ]
+        }
+
+        fn assert_close(a: f32, b: f32, label: &str) {
+            if a.is_nan() && b.is_nan() {
+                return;
+            }
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "{label}: neon={a} vs portable={b} (diff={})",
+                (a - b).abs()
+            );
+        }
+
+        let mats: Vec<[f32; 16]> = (0..16)
+            .map(|i| make_mat(i, 1.0 + 0.05 * i as f32))
+            .collect();
+        let nmats: Vec<[f32; 16]> = (0..16)
+            .map(|i| make_mat(i + 100, 1.0 / (1.0 + 0.05 * i as f32)))
+            .collect();
+        let fallback = make_mat(77, 1.0);
+        let normal_fallback = make_mat(88, 0.9);
+
+        for count in [0usize, 1, 3, 4, 7, 16, 1025] {
+            let mut src_pos = Vec::with_capacity(count);
+            let mut src_norm = Vec::with_capacity(count);
+            let mut src_tan = Vec::with_capacity(count);
+            let mut weights = Vec::with_capacity(count);
+
+            for i in 0..count {
+                let fi = i as f32;
+                let pos = if count > 1 && i == count / 2 {
+                    // Exercise NaN position bounds semantics as well as finite positions.
+                    [f32::NAN, -fi * 0.1, fi * 0.05]
+                } else {
+                    [
+                        (fi * 0.13).sin() * 3.0,
+                        (fi * 0.29).cos() * 2.0,
+                        fi * 0.01 - 1.5,
+                    ]
+                };
+                src_pos.push(pos);
+                src_norm.push([(fi * 0.17).cos(), (fi * 0.17).sin(), 0.25]);
+                src_tan.push([
+                    (fi * 0.23).sin(),
+                    0.0,
+                    (fi * 0.23).cos(),
+                    if i % 2 == 0 { 1.0 } else { -1.0 },
+                ]);
+
+                let w = match i % 8 {
+                    // Single-bone fast path (w0 == 1.0, others <= 0.0).
+                    0 => NativeBoneWeight {
+                        weight0: 1.0,
+                        weight1: 0.0,
+                        weight2: -0.1,
+                        weight3: 0.0,
+                        bone_index0: (i % 16) as i32,
+                        bone_index1: 0,
+                        bone_index2: 0,
+                        bone_index3: 0,
+                    },
+                    // 4-bone normalized blend.
+                    1 => NativeBoneWeight {
+                        weight0: 0.4,
+                        weight1: 0.3,
+                        weight2: 0.2,
+                        weight3: 0.1,
+                        bone_index0: (i % 16) as i32,
+                        bone_index1: ((i + 3) % 16) as i32,
+                        bone_index2: ((i + 7) % 16) as i32,
+                        bone_index3: ((i + 11) % 16) as i32,
+                    },
+                    // Sub-unit total (< 0.999) exercising division normalization.
+                    2 => NativeBoneWeight {
+                        weight0: 0.25,
+                        weight1: 0.35,
+                        weight2: 0.0,
+                        weight3: 0.0,
+                        bone_index0: ((i + 1) % 16) as i32,
+                        bone_index1: ((i + 5) % 16) as i32,
+                        bone_index2: 0,
+                        bone_index3: 0,
+                    },
+                    // Zero / negative / NaN weights -> fallback matrix.
+                    3 => NativeBoneWeight {
+                        weight0: 0.0,
+                        weight1: -0.5,
+                        weight2: f32::NAN,
+                        weight3: 0.0,
+                        bone_index0: 0,
+                        bone_index1: 1,
+                        bone_index2: 2,
+                        bone_index3: 3,
+                    },
+                    // Out-of-bounds / negative bone indices mixed with valid bone.
+                    4 => NativeBoneWeight {
+                        weight0: 0.5,
+                        weight1: 0.3,
+                        weight2: 0.2,
+                        weight3: 0.1,
+                        bone_index0: 99,
+                        bone_index1: -1,
+                        bone_index2: ((i + 2) % 16) as i32,
+                        bone_index3: ((i + 4) % 16) as i32,
+                    },
+                    // w0 == NaN with valid w1/w3.
+                    5 => NativeBoneWeight {
+                        weight0: f32::NAN,
+                        weight1: 0.6,
+                        weight2: 0.0,
+                        weight3: 0.4,
+                        bone_index0: 0,
+                        bone_index1: ((i + 6) % 16) as i32,
+                        bone_index2: 0,
+                        bone_index3: ((i + 9) % 16) as i32,
+                    },
+                    // 2-bone blend.
+                    6 => NativeBoneWeight {
+                        weight0: 0.75,
+                        weight1: 0.25,
+                        weight2: 0.0,
+                        weight3: 0.0,
+                        bone_index0: ((i + 2) % 16) as i32,
+                        bone_index1: ((i + 13) % 16) as i32,
+                        bone_index2: 0,
+                        bone_index3: 0,
+                    },
+                    // 3-bone blend with zero w0.
+                    _ => NativeBoneWeight {
+                        weight0: 0.0,
+                        weight1: 0.5,
+                        weight2: 0.3,
+                        weight3: 0.2,
+                        bone_index0: 0,
+                        bone_index1: ((i + 1) % 16) as i32,
+                        bone_index2: ((i + 4) % 16) as i32,
+                        bone_index3: ((i + 8) % 16) as i32,
+                    },
+                };
+                weights.push(w);
+            }
+
+            for same_nm in [true, false] {
+                let mut port_pos = vec![[0.0f32; 3]; count];
+                let mut port_norm = vec![[0.0f32; 3]; count];
+                let mut port_tan = vec![[0.0f32; 4]; count];
+                let mut neon_pos = vec![[0.0f32; 3]; count];
+                let mut neon_norm = vec![[0.0f32; 3]; count];
+                let mut neon_tan = vec![[0.0f32; 4]; count];
+
+                let make_job =
+                    |dp: *mut [f32; 3], dn: *mut [f32; 3], dt: *mut [f32; 4]| NativeSkinJob {
+                        vertex_count: count as u32,
+                        flags: SKIN_FLAG_IS_SKINNED
+                            | SKIN_FLAG_COMPUTE_BOUNDS
+                            | if same_nm {
+                                SKIN_FLAG_SAME_NORMAL_MAT
+                            } else {
+                                0
+                            },
+                        max_bones: 4,
+                        bone_count: mats.len() as u32,
+                        src_positions: src_pos.as_ptr(),
+                        dst_positions: dp,
+                        src_normals: src_norm.as_ptr(),
+                        dst_normals: dn,
+                        src_tangents: src_tan.as_ptr(),
+                        dst_tangents: dt,
+                        fixed_weights: weights.as_ptr(),
+                        var_counts: std::ptr::null(),
+                        var_counts_len: 0,
+                        var_influences_len: 0,
+                        var_offsets: std::ptr::null(),
+                        var_influences: std::ptr::null(),
+                        matrices: mats.as_ptr(),
+                        normal_matrices: nmats.as_ptr(),
+                        fallback,
+                        normal_fallback,
+                        blend_terms: std::ptr::null(),
+                        blend_term_count: 0,
+                        _pad: 0,
+                        out_bounds: std::ptr::null_mut(),
+                    };
+
+                let port_job = make_job(
+                    port_pos.as_mut_ptr(),
+                    port_norm.as_mut_ptr(),
+                    port_tan.as_mut_ptr(),
+                );
+                let neon_job = make_job(
+                    neon_pos.as_mut_ptr(),
+                    neon_norm.as_mut_ptr(),
+                    neon_tan.as_mut_ptr(),
+                );
+
+                let (port_bounds, neon_bounds) = if same_nm {
+                    unsafe {
+                        (
+                            skin_fixed4_portable::<true, true, true>(
+                                &port_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::skin_fixed4::<true, true, true>(
+                                &neon_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        (
+                            skin_fixed4_portable::<true, true, false>(
+                                &port_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::skin_fixed4::<true, true, false>(
+                                &neon_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    }
+                };
+
+                for c in 0..3 {
+                    assert_close(neon_bounds.min[c], port_bounds.min[c], "bounds.min");
+                    assert_close(neon_bounds.max[c], port_bounds.max[c], "bounds.max");
+                }
+                for i in 0..count {
+                    for c in 0..3 {
+                        assert_close(neon_pos[i][c], port_pos[i][c], "pos");
+                        assert_close(neon_norm[i][c], port_norm[i][c], "norm");
+                    }
+                    for c in 0..4 {
+                        assert_close(neon_tan[i][c], port_tan[i][c], "tan");
+                    }
+                }
+
+                // Also verify skin_fixed1, skin_fixed2, skin_variable, and transform_range.
+                let (p1, n1) = if same_nm {
+                    unsafe {
+                        (
+                            skin_fixed1_portable::<true, true, true>(
+                                &port_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::skin_fixed1::<true, true, true>(
+                                &neon_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        (
+                            skin_fixed1_portable::<true, true, false>(
+                                &port_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::skin_fixed1::<true, true, false>(
+                                &neon_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    }
+                };
+                for c in 0..3 {
+                    assert_close(n1.min[c], p1.min[c], "fixed1.min");
+                    assert_close(n1.max[c], p1.max[c], "fixed1.max");
+                }
+                for i in 0..count {
+                    for c in 0..3 {
+                        assert_close(neon_pos[i][c], port_pos[i][c], "fixed1.pos");
+                        assert_close(neon_norm[i][c], port_norm[i][c], "fixed1.norm");
+                    }
+                    for c in 0..4 {
+                        assert_close(neon_tan[i][c], port_tan[i][c], "fixed1.tan");
+                    }
+                }
+
+                let (p2, n2) = if same_nm {
+                    unsafe {
+                        (
+                            skin_fixed2_portable::<true, true, true>(
+                                &port_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::skin_fixed2::<true, true, true>(
+                                &neon_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        (
+                            skin_fixed2_portable::<true, true, false>(
+                                &port_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::skin_fixed2::<true, true, false>(
+                                &neon_job,
+                                src_pos.as_ptr(),
+                                src_norm.as_ptr(),
+                                src_tan.as_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    }
+                };
+                for c in 0..3 {
+                    assert_close(n2.min[c], p2.min[c], "fixed2.min");
+                    assert_close(n2.max[c], p2.max[c], "fixed2.max");
+                }
+                for i in 0..count {
+                    for c in 0..3 {
+                        assert_close(neon_pos[i][c], port_pos[i][c], "fixed2.pos");
+                        assert_close(neon_norm[i][c], port_norm[i][c], "fixed2.norm");
+                    }
+                    for c in 0..4 {
+                        assert_close(neon_tan[i][c], port_tan[i][c], "fixed2.tan");
+                    }
+                }
+
+                if same_nm {
+                    let (pt, nt) = unsafe {
+                        (
+                            transform_range_portable::<true, true>(
+                                &mats[0],
+                                src_pos.as_ptr(),
+                                port_pos.as_mut_ptr(),
+                                src_norm.as_ptr(),
+                                port_norm.as_mut_ptr(),
+                                src_tan.as_ptr(),
+                                port_tan.as_mut_ptr(),
+                                0,
+                                count,
+                            ),
+                            neon::transform_range::<true, true>(
+                                &mats[0],
+                                src_pos.as_ptr(),
+                                neon_pos.as_mut_ptr(),
+                                src_norm.as_ptr(),
+                                neon_norm.as_mut_ptr(),
+                                src_tan.as_ptr(),
+                                neon_tan.as_mut_ptr(),
+                                0,
+                                count,
+                            ),
+                        )
+                    };
+                    for c in 0..3 {
+                        assert_close(nt.min[c], pt.min[c], "transform.min");
+                        assert_close(nt.max[c], pt.max[c], "transform.max");
+                    }
+                    for i in 0..count {
+                        for c in 0..3 {
+                            assert_close(neon_pos[i][c], port_pos[i][c], "transform.pos");
+                            assert_close(neon_norm[i][c], port_norm[i][c], "transform.norm");
+                        }
+                        for c in 0..4 {
+                            assert_close(neon_tan[i][c], port_tan[i][c], "transform.tan");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify skin_variable across 0..5 influences, max_bones=1 override, negative offsets, and NaN weights.
+        let count = 33usize;
+        let src_pos: Vec<[f32; 3]> = (0..count)
+            .map(|i| {
+                [
+                    (i as f32 * 0.19).sin(),
+                    (i as f32 * 0.31).cos(),
+                    i as f32 * 0.05,
+                ]
+            })
+            .collect();
+        let src_norm: Vec<[f32; 3]> = vec![[0.0, 1.0, 0.0]; count];
+        let src_tan: Vec<[f32; 4]> = vec![[1.0, 0.0, 0.0, -1.0]; count];
+        let mut var_counts = Vec::with_capacity(count);
+        let mut var_offsets = Vec::with_capacity(count);
+        let mut var_influences = Vec::new();
+        for i in 0..count {
+            let k = (i % 6) as u8;
+            var_counts.push(k);
+            var_offsets.push(if i == 7 {
+                -1
+            } else {
+                var_influences.len() as i32
+            });
+            for j in 0..k as usize {
+                var_influences.push(NativeBoneWeight1 {
+                    weight: if i == 11 && j == 0 { f32::NAN } else { 0.25 },
+                    bone_index: ((i + j * 3) % 18) as i32,
+                });
+            }
+        }
+        for max_bones in [1u32, 4] {
+            let mut port_pos = vec![[0.0f32; 3]; count];
+            let mut port_norm = vec![[0.0f32; 3]; count];
+            let mut port_tan = vec![[0.0f32; 4]; count];
+            let mut neon_pos = vec![[0.0f32; 3]; count];
+            let mut neon_norm = vec![[0.0f32; 3]; count];
+            let mut neon_tan = vec![[0.0f32; 4]; count];
+            let make_vjob =
+                |dp: *mut [f32; 3], dn: *mut [f32; 3], dt: *mut [f32; 4]| NativeSkinJob {
+                    vertex_count: count as u32,
+                    flags: SKIN_FLAG_IS_SKINNED
+                        | SKIN_FLAG_VARIABLE_WEIGHTS
+                        | SKIN_FLAG_COMPUTE_BOUNDS,
+                    max_bones,
+                    bone_count: mats.len() as u32,
+                    src_positions: src_pos.as_ptr(),
+                    dst_positions: dp,
+                    src_normals: src_norm.as_ptr(),
+                    dst_normals: dn,
+                    src_tangents: src_tan.as_ptr(),
+                    dst_tangents: dt,
+                    fixed_weights: std::ptr::null(),
+                    var_counts: var_counts.as_ptr(),
+                    var_counts_len: var_counts.len() as u32,
+                    var_influences_len: var_influences.len() as u32,
+                    var_offsets: var_offsets.as_ptr(),
+                    var_influences: var_influences.as_ptr(),
+                    matrices: mats.as_ptr(),
+                    normal_matrices: nmats.as_ptr(),
+                    fallback,
+                    normal_fallback,
+                    blend_terms: std::ptr::null(),
+                    blend_term_count: 0,
+                    _pad: 0,
+                    out_bounds: std::ptr::null_mut(),
+                };
+            let pjob = make_vjob(
+                port_pos.as_mut_ptr(),
+                port_norm.as_mut_ptr(),
+                port_tan.as_mut_ptr(),
+            );
+            let njob = make_vjob(
+                neon_pos.as_mut_ptr(),
+                neon_norm.as_mut_ptr(),
+                neon_tan.as_mut_ptr(),
+            );
+            let (pv, nv) = unsafe {
+                (
+                    skin_variable_portable::<true, true, false>(
+                        &pjob,
+                        src_pos.as_ptr(),
+                        src_norm.as_ptr(),
+                        src_tan.as_ptr(),
+                        0,
+                        count,
+                    ),
+                    neon::skin_variable::<true, true, false>(
+                        &njob,
+                        src_pos.as_ptr(),
+                        src_norm.as_ptr(),
+                        src_tan.as_ptr(),
+                        0,
+                        count,
+                    ),
+                )
+            };
+            for c in 0..3 {
+                assert_close(nv.min[c], pv.min[c], "var.min");
+                assert_close(nv.max[c], pv.max[c], "var.max");
+            }
+            for i in 0..count {
+                for c in 0..3 {
+                    assert_close(neon_pos[i][c], port_pos[i][c], "var.pos");
+                    assert_close(neon_norm[i][c], port_norm[i][c], "var.norm");
+                }
+                for c in 0..4 {
+                    assert_close(neon_tan[i][c], port_tan[i][c], "var.tan");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore]
+    fn bench_neon_vs_portable_skin_fixed4() {
+        const VERTS: usize = 32_768;
+        const ITERS: usize = 400;
+
+        let mats: Vec<[f32; 16]> = (0..64)
+            .map(|i| {
+                let a = i as f32 * 0.21;
+                let (s, c) = a.sin_cos();
+                [
+                    c,
+                    s,
+                    0.0,
+                    0.0,
+                    -s,
+                    c,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    (i % 8) as f32 * 0.5,
+                    (i / 8) as f32 * 0.25,
+                    -0.5,
+                    1.0,
+                ]
+            })
+            .collect();
+        let src_pos: Vec<[f32; 3]> = (0..VERTS)
+            .map(|i| {
+                [
+                    (i as f32 * 0.01).sin(),
+                    (i as f32 * 0.02).cos(),
+                    (i % 100) as f32 * 0.01,
+                ]
+            })
+            .collect();
+        let src_norm: Vec<[f32; 3]> = vec![[0.0, 1.0, 0.0]; VERTS];
+        let src_tan: Vec<[f32; 4]> = vec![[1.0, 0.0, 0.0, 1.0]; VERTS];
+        let weights: Vec<NativeBoneWeight> = (0..VERTS)
+            .map(|i| NativeBoneWeight {
+                weight0: 0.45,
+                weight1: 0.30,
+                weight2: 0.15,
+                weight3: 0.10,
+                bone_index0: (i % 64) as i32,
+                bone_index1: ((i + 7) % 64) as i32,
+                bone_index2: ((i + 19) % 64) as i32,
+                bone_index3: ((i + 37) % 64) as i32,
+            })
+            .collect();
+        let mut dst_pos = vec![[0.0f32; 3]; VERTS];
+        let mut dst_norm = vec![[0.0f32; 3]; VERTS];
+        let mut dst_tan = vec![[0.0f32; 4]; VERTS];
+        let fallback = identity_mat();
+
+        let job = NativeSkinJob {
+            vertex_count: VERTS as u32,
+            flags: SKIN_FLAG_IS_SKINNED | SKIN_FLAG_COMPUTE_BOUNDS | SKIN_FLAG_SAME_NORMAL_MAT,
+            max_bones: 4,
+            bone_count: mats.len() as u32,
+            src_positions: src_pos.as_ptr(),
+            dst_positions: dst_pos.as_mut_ptr(),
+            src_normals: src_norm.as_ptr(),
+            dst_normals: dst_norm.as_mut_ptr(),
+            src_tangents: src_tan.as_ptr(),
+            dst_tangents: dst_tan.as_mut_ptr(),
+            fixed_weights: weights.as_ptr(),
+            var_counts: std::ptr::null(),
+            var_counts_len: 0,
+            var_influences_len: 0,
+            var_offsets: std::ptr::null(),
+            var_influences: std::ptr::null(),
+            matrices: mats.as_ptr(),
+            normal_matrices: mats.as_ptr(),
+            fallback,
+            normal_fallback: fallback,
+            blend_terms: std::ptr::null(),
+            blend_term_count: 0,
+            _pad: 0,
+            out_bounds: std::ptr::null_mut(),
+        };
+
+        // Warmup
+        for _ in 0..10 {
+            std::hint::black_box(unsafe {
+                skin_fixed4_portable::<true, true, true>(
+                    &job,
+                    src_pos.as_ptr(),
+                    src_norm.as_ptr(),
+                    src_tan.as_ptr(),
+                    0,
+                    VERTS,
+                )
+            });
+            std::hint::black_box(unsafe {
+                neon::skin_fixed4::<true, true, true>(
+                    &job,
+                    src_pos.as_ptr(),
+                    src_norm.as_ptr(),
+                    src_tan.as_ptr(),
+                    0,
+                    VERTS,
+                )
+            });
+        }
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(unsafe {
+                skin_fixed4_portable::<true, true, true>(
+                    &job,
+                    src_pos.as_ptr(),
+                    src_norm.as_ptr(),
+                    src_tan.as_ptr(),
+                    0,
+                    VERTS,
+                )
+            });
+        }
+        let portable_s = t0.elapsed().as_secs_f64();
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(unsafe {
+                neon::skin_fixed4::<true, true, true>(
+                    &job,
+                    src_pos.as_ptr(),
+                    src_norm.as_ptr(),
+                    src_tan.as_ptr(),
+                    0,
+                    VERTS,
+                )
+            });
+        }
+        let neon_s = t1.elapsed().as_secs_f64();
+
+        let total_verts = (VERTS * ITERS) as f64;
+        eprintln!(
+            "skin_fixed4 (pos+norm+tan, 4 bones): portable={:.2}ms ({:.1} Mv/s), neon={:.2}ms ({:.1} Mv/s), speedup={:.2}x",
+            portable_s * 1e3,
+            total_verts / portable_s / 1e6,
+            neon_s * 1e3,
+            total_verts / neon_s / 1e6,
+            portable_s / neon_s,
+        );
     }
 }
