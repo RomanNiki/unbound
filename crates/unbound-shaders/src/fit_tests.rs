@@ -473,3 +473,54 @@ fn promote_readonly_const_locals_keeps_mutated_and_conditionally_initialized_arr
     );
     to_wgsl_checked(&module).expect("module with non-promoted arrays must validate cleanly");
 }
+
+#[test]
+fn promote_readonly_const_locals_assigns_deterministic_names_for_multiple_arrays() {
+    let hlsl = "
+        static const uint kFirst[4] = { 11u, 22u, 33u, 44u };
+        static const uint kSecond[4] = { 55u, 66u, 77u, 88u };
+        static const uint kThird[4] = { 101u, 102u, 103u, 104u };
+        uint _Idx;
+        float4 frag() : SV_Target {
+            uint a = kFirst[_Idx & 3u];
+            uint b = kSecond[(_Idx + 1u) & 3u];
+            uint c = kThird[(_Idx + 2u) & 3u];
+            return float4(float(a), float(b), float(c), 1.0);
+        }
+    ";
+    let spv = fragment_spirv(hlsl);
+
+    let mut first_wgsl: Option<String> = None;
+    for _ in 0..8 {
+        let mut module = parse(&spv, ClipSpace::Renderer).unwrap();
+        promote_readonly_const_locals(&mut module);
+        let (wgsl, _) =
+            to_wgsl_checked(&module).expect("promoted multi-array WGSL must validate cleanly");
+        assert!(
+            wgsl.contains(
+                "const unbound_const_0_: array<u32, 4> = array<u32, 4>(11u, 22u, 33u, 44u);"
+            ),
+            "first constant should deterministically receive unbound_const_0_:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains(
+                "const unbound_const_1_: array<u32, 4> = array<u32, 4>(55u, 66u, 77u, 88u);"
+            ),
+            "second constant should deterministically receive unbound_const_1_:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains(
+                "const unbound_const_2_: array<u32, 4> = array<u32, 4>(101u, 102u, 103u, 104u);"
+            ),
+            "third constant should deterministically receive unbound_const_2_:\n{wgsl}"
+        );
+        if let Some(prev) = &first_wgsl {
+            assert_eq!(
+                prev, &wgsl,
+                "emitted WGSL must be byte-identical across runs"
+            );
+        } else {
+            first_wgsl = Some(wgsl);
+        }
+    }
+}

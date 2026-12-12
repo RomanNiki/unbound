@@ -4627,11 +4627,12 @@ pub(crate) fn promote_readonly_const_locals(module: &mut Module) {
             &mut scan,
         );
 
-        // Step 4: Verify dominance and assign deduplicated named module constants.
+        // Step 4: Verify dominance and assign deduplicated named module constants in
+        // deterministic local-variable arena order.
         let mut promoted: HashMap<Handle<naga::LocalVariable>, Handle<naga::Constant>> =
             HashMap::new();
-        for &lv in &eligible {
-            if scan.disqualified.contains(&lv) {
+        for (lv, _) in function.local_variables.iter() {
+            if !eligible.contains(&lv) || scan.disqualified.contains(&lv) {
                 continue;
             }
             let const_handle = if let Some(&c) = init_consts.get(&lv) {
