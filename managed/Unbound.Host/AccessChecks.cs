@@ -26,24 +26,48 @@ static class AccessChecks
     const string AttributeNamespace = "System.Runtime.CompilerServices";
     const string AttributeName = "IgnoresAccessChecksToAttribute";
 
-    internal static DefaultAssemblyResolver Resolver => s_Resolver;
+    internal static DefaultAssemblyResolver Resolver => s_Resolvers.Value!;
 
-    static DefaultAssemblyResolver s_Resolver = new GameAssemblyResolver(new Dictionary<string, string>());
+    static string[] s_Directories = Array.Empty<string>();
+    static IReadOnlyDictionary<string, string> s_GameAssemblies = new Dictionary<string, string>();
+    static System.Threading.ThreadLocal<DefaultAssemblyResolver> s_Resolvers =
+        new System.Threading.ThreadLocal<DefaultAssemblyResolver>(CreateResolver, trackAllValues: true);
+
+    static DefaultAssemblyResolver CreateResolver()
+    {
+        var resolver = new GameAssemblyResolver(s_GameAssemblies);
+        foreach (var d in resolver.GetSearchDirectories()) resolver.RemoveSearchDirectory(d);
+        foreach (var d in s_Directories) resolver.AddSearchDirectory(d);
+        return resolver;
+    }
+
+    static void DisposeResolvers()
+    {
+        var previous = s_Resolvers;
+        foreach (var r in previous.Values) r.Dispose();
+        previous.Dispose();
+    }
 
     /// <summary>Where the rewrite finds referenced assemblies (writing attributes and parameter
     /// defaults may need their types): the game's own by name (their files are named by content),
     /// others in these directories.</summary>
     internal static void SetSearchDirectories(IEnumerable<string> directories, IReadOnlyDictionary<string, string> gameAssemblies)
     {
-        s_Resolver.Dispose();
-        s_Resolver = new GameAssemblyResolver(gameAssemblies);
-        foreach (var d in s_Resolver.GetSearchDirectories()) s_Resolver.RemoveSearchDirectory(d);
+        var validDirs = new List<string>();
         foreach (var d in directories)
-            if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) s_Resolver.AddSearchDirectory(d);
+            if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) validDirs.Add(d);
+        DisposeResolvers();
+        s_Directories = validDirs.ToArray();
+        s_GameAssemblies = new Dictionary<string, string>(gameAssemblies, StringComparer.Ordinal);
+        s_Resolvers = new System.Threading.ThreadLocal<DefaultAssemblyResolver>(CreateResolver, trackAllValues: true);
     }
 
     /// <summary>Drops the assemblies the resolver has read (it reads them again when asked).</summary>
-    internal static void ReleaseResolved() => s_Resolver.Dispose();
+    internal static void ReleaseResolved()
+    {
+        DisposeResolvers();
+        s_Resolvers = new System.Threading.ThreadLocal<DefaultAssemblyResolver>(CreateResolver, trackAllValues: true);
+    }
 
     /// <summary>The portable PDB of the image the filters are rewriting (null: none). They read the
     /// image with it and write both back, so an adapted assembly keeps its source lines in stack
@@ -59,7 +83,7 @@ static class AccessChecks
             {
                 return AssemblyDefinition.ReadAssembly(input, new ReaderParameters
                 {
-                    AssemblyResolver = s_Resolver,
+                    AssemblyResolver = Resolver,
                     ReadSymbols = true,
                     SymbolStream = new MemoryStream(Symbols),
                     SymbolReaderProvider = new Mono.Cecil.Cil.PortablePdbReaderProvider(),
@@ -71,7 +95,7 @@ static class AccessChecks
                 input.Position = 0;
             }
         }
-        return AssemblyDefinition.ReadAssembly(input, new ReaderParameters { AssemblyResolver = s_Resolver });
+        return AssemblyDefinition.ReadAssembly(input, new ReaderParameters { AssemblyResolver = Resolver });
     }
 
     /// <summary>Writes a rewritten image to <paramref name="output"/>, and its symbols to

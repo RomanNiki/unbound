@@ -333,6 +333,200 @@ namespace Unbound.Runtime
             internal bool IsReference;
             internal bool PdbResolved;
             internal string ResolvedPdbPath;
+            internal List<(string FullPath, long Length, long LastWriteTicks)> DependencyStamps;
+        }
+
+        const int AdaptedManifestVersion = 1;
+        const long AdaptedManifestRacyMarginTicks = TimeSpan.TicksPerSecond * 2;
+        const string AdaptedManifestFileName = "manifest-v1.bin";
+
+        internal sealed class AdaptedManifestEntry
+        {
+            internal long Length;
+            internal long LastWriteTicks;
+            internal string IdentityName;
+            internal string IdentityVersion;
+            internal bool IsReference;
+            internal bool HasAdaptedInfo;
+            internal bool IsPlugin;
+            internal string ContentHash;
+            internal string AdaptedPath;
+            internal bool PdbResolved;
+            internal string ResolvedPdbPath;
+            internal long ResolvedPdbLength;
+            internal long ResolvedPdbTicks;
+            internal string ExplicitPdbPath;
+            internal long ExplicitPdbLength;
+            internal long ExplicitPdbTicks;
+            internal List<(string FullPath, long Length, long LastWriteTicks)> DependencyStamps;
+        }
+
+        internal sealed class AdaptedManifest
+        {
+            internal long RecordedAtTicks;
+            internal string FilterKey = "";
+            internal string PeVersion = "";
+            internal string FrameworkDir = "";
+            internal string FacadeDir = "";
+            internal string LayoutHash = "";
+            internal readonly Dictionary<string, AdaptedManifestEntry> Entries = new Dictionary<string, AdaptedManifestEntry>(StringComparer.Ordinal);
+            internal bool Dirty;
+
+            internal bool IsStampSafe(long fileTicks) =>
+                RecordedAtTicks > fileTicks && (RecordedAtTicks - fileTicks) >= AdaptedManifestRacyMarginTicks;
+
+            internal static string EffectiveFilterKey()
+            {
+                if (ImageFilter == null) return "none";
+                var method = ImageFilter.Method;
+                return (ImageFilterVersion ?? "") + "|" + (method?.DeclaringType?.FullName ?? "") + "." + (method?.Name ?? "");
+            }
+
+            internal static AdaptedManifest Load(string adaptedDir, string filterKey, string peVersion, string frameworkDir, string facadeDir)
+            {
+                var empty = new AdaptedManifest
+                {
+                    FilterKey = filterKey,
+                    PeVersion = peVersion,
+                    FrameworkDir = frameworkDir ?? "",
+                    FacadeDir = facadeDir ?? "",
+                };
+                if (string.IsNullOrEmpty(adaptedDir)) return empty;
+                var path = Path.Combine(adaptedDir, AdaptedManifestFileName);
+                if (!File.Exists(path)) return empty;
+                try
+                {
+                    using var stream = File.OpenRead(path);
+                    using var reader = new BinaryReader(stream, Encoding.UTF8);
+                    if (reader.ReadByte() != (byte)'U' || reader.ReadByte() != (byte)'A'
+                        || reader.ReadByte() != (byte)'M' || reader.ReadByte() != (byte)'1')
+                        return empty;
+                    if (reader.ReadInt32() != AdaptedManifestVersion) return empty;
+                    var recordedAt = reader.ReadInt64();
+                    var savedFilter = reader.ReadString();
+                    var savedPe = reader.ReadString();
+                    var savedFramework = reader.ReadString();
+                    var savedFacade = reader.ReadString();
+                    var savedLayout = reader.ReadString();
+                    if (!string.Equals(savedFilter, filterKey, StringComparison.Ordinal)
+                        || !string.Equals(savedPe, peVersion, StringComparison.Ordinal)
+                        || !string.Equals(savedFramework, frameworkDir ?? "", StringComparison.Ordinal)
+                        || !string.Equals(savedFacade, facadeDir ?? "", StringComparison.Ordinal))
+                        return empty;
+                    int count = reader.ReadInt32();
+                    if (count < 0 || count > 100_000) return empty;
+                    var manifest = new AdaptedManifest
+                    {
+                        RecordedAtTicks = recordedAt,
+                        FilterKey = savedFilter,
+                        PeVersion = savedPe,
+                        FrameworkDir = savedFramework,
+                        FacadeDir = savedFacade,
+                        LayoutHash = savedLayout,
+                    };
+                    for (int i = 0; i < count; i++)
+                    {
+                        var key = reader.ReadString();
+                        var entry = new AdaptedManifestEntry
+                        {
+                            Length = reader.ReadInt64(),
+                            LastWriteTicks = reader.ReadInt64(),
+                            IdentityName = reader.ReadString(),
+                            IdentityVersion = reader.ReadString(),
+                            IsReference = reader.ReadBoolean(),
+                            HasAdaptedInfo = reader.ReadBoolean(),
+                            IsPlugin = reader.ReadBoolean(),
+                            ContentHash = reader.ReadString(),
+                            AdaptedPath = reader.ReadString(),
+                            PdbResolved = reader.ReadBoolean(),
+                            ResolvedPdbPath = reader.ReadString(),
+                            ResolvedPdbLength = reader.ReadInt64(),
+                            ResolvedPdbTicks = reader.ReadInt64(),
+                            ExplicitPdbPath = reader.ReadString(),
+                            ExplicitPdbLength = reader.ReadInt64(),
+                            ExplicitPdbTicks = reader.ReadInt64(),
+                        };
+                        int depCount = reader.ReadInt32();
+                        if (depCount < 0 || depCount > 10_000) return empty;
+                        if (depCount > 0)
+                        {
+                            entry.DependencyStamps = new List<(string, long, long)>(depCount);
+                            for (int d = 0; d < depCount; d++)
+                                entry.DependencyStamps.Add((reader.ReadString(), reader.ReadInt64(), reader.ReadInt64()));
+                        }
+                        manifest.Entries[key] = entry;
+                    }
+                    if (stream.Position != stream.Length) return empty;
+                    return manifest;
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is EndOfStreamException || e is FormatException)
+                {
+                    return empty;
+                }
+            }
+
+            internal void Save(string adaptedDir)
+            {
+                if (!Dirty || string.IsNullOrEmpty(adaptedDir)) return;
+                try
+                {
+                    var recordedAt = DateTime.UtcNow.Ticks;
+                    using var ms = new MemoryStream(Math.Max(256, Entries.Count * 160));
+                    using (var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+                    {
+                        writer.Write((byte)'U');
+                        writer.Write((byte)'A');
+                        writer.Write((byte)'M');
+                        writer.Write((byte)'1');
+                        writer.Write(AdaptedManifestVersion);
+                        writer.Write(recordedAt);
+                        writer.Write(FilterKey ?? "");
+                        writer.Write(PeVersion ?? "");
+                        writer.Write(FrameworkDir ?? "");
+                        writer.Write(FacadeDir ?? "");
+                        writer.Write(LayoutHash ?? "");
+                        writer.Write(Entries.Count);
+                        foreach (var pair in Entries)
+                        {
+                            var e = pair.Value;
+                            writer.Write(pair.Key);
+                            writer.Write(e.Length);
+                            writer.Write(e.LastWriteTicks);
+                            writer.Write(e.IdentityName ?? "");
+                            writer.Write(e.IdentityVersion ?? "");
+                            writer.Write(e.IsReference);
+                            writer.Write(e.HasAdaptedInfo);
+                            writer.Write(e.IsPlugin);
+                            writer.Write(e.ContentHash ?? "");
+                            writer.Write(e.AdaptedPath ?? "");
+                            writer.Write(e.PdbResolved);
+                            writer.Write(e.ResolvedPdbPath ?? "");
+                            writer.Write(e.ResolvedPdbLength);
+                            writer.Write(e.ResolvedPdbTicks);
+                            writer.Write(e.ExplicitPdbPath ?? "");
+                            writer.Write(e.ExplicitPdbLength);
+                            writer.Write(e.ExplicitPdbTicks);
+                            var deps = e.DependencyStamps;
+                            writer.Write(deps?.Count ?? 0);
+                            if (deps != null)
+                            {
+                                foreach (var dep in deps)
+                                {
+                                    writer.Write(dep.FullPath ?? "");
+                                    writer.Write(dep.Length);
+                                    writer.Write(dep.LastWriteTicks);
+                                }
+                            }
+                        }
+                    }
+                    GameLoadContext.WriteAtomically(Path.Combine(adaptedDir, AdaptedManifestFileName), ms.ToArray());
+                    RecordedAtTicks = recordedAt;
+                    Dirty = false;
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                }
+            }
         }
 
         /// <summary>Combined SHA-256 content hash of all loaded game assemblies, the active image
@@ -458,11 +652,13 @@ namespace Unbound.Runtime
 
         internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir, bool collectible = false)
         {
+            var adaptedDir = ProjectInfo.UnboundPath("AdaptedAssemblies");
+            var effectiveFilterKey = AdaptedManifest.EffectiveFilterKey();
             bool canReuseResolved = ReferenceEquals(assemblies, s_LastAssemblies)
                 && s_LastLoadResolved != null
                 && string.Equals(facadeDir, s_LastFacadeDir, StringComparison.Ordinal)
-                && string.Equals(s_LastLoadFilterVersion, ImageFilterVersion, StringComparison.Ordinal)
-                && string.Equals(s_LastLoadUnboundDir, ProjectInfo.UnboundPath("AdaptedAssemblies"), StringComparison.Ordinal);
+                && string.Equals(s_LastLoadFilterVersion, effectiveFilterKey, StringComparison.Ordinal)
+                && string.Equals(s_LastLoadUnboundDir, adaptedDir, StringComparison.Ordinal);
             var previousResolved = canReuseResolved ? s_LastLoadResolved : null;
             var currentResolved = new Dictionary<GameAssembly, ResolvedAssemblyCache>(assemblies.Count, ReferenceEqualityComparer.Instance);
             // Verify every file's (Length, LastWriteTimeUtc) still matches before reusing any
@@ -493,6 +689,13 @@ namespace Unbound.Runtime
                 s_FacadeContext.SetFacadeDir(facadeDir);
             }
             s_Context = null;
+
+            bool useManifest = !ProjectInfo.IsAndroidPlayer && !string.IsNullOrEmpty(adaptedDir);
+            var manifest = useManifest
+                ? AdaptedManifest.Load(adaptedDir, effectiveFilterKey, PeImage.Version, FrameworkDir, facadeDir)
+                : null;
+            var manifestCandidates = new Dictionary<GameAssembly, AdaptedManifestEntry>(assemblies.Count, ReferenceEqualityComparer.Instance);
+
             var identityByAssembly = new Dictionary<GameAssembly, AssemblyName>(assemblies.Count, ReferenceEqualityComparer.Instance);
             var skippedReferences = new HashSet<GameAssembly>();
             var loadable = new List<GameAssembly>(assemblies.Count);
@@ -500,16 +703,53 @@ namespace Unbound.Runtime
             {
                 ResolvedAssemblyCache cached = null;
                 previousResolved?.TryGetValue(a, out cached);
-                var identity = cached != null ? cached.Identity : GameLoadContext.ReadIdentity(a);
+                AdaptedManifestEntry diskEntry = null;
+                string fullPath = null;
+                long length = 0;
+                long ticks = 0;
+                bool hasStat = false;
+                if (cached == null)
+                {
+                    hasStat = TryStatFile(a.Dll, out fullPath, out length, out ticks);
+                    if (hasStat && manifest != null
+                        && manifest.Entries.TryGetValue(fullPath, out var candidate)
+                        && candidate.Length == length && candidate.LastWriteTicks == ticks
+                        && manifest.IsStampSafe(ticks))
+                    {
+                        diskEntry = candidate;
+                    }
+                }
+
+                AssemblyName identity;
+                bool isReference;
+                if (cached != null)
+                {
+                    identity = cached.Identity;
+                    isReference = cached.IsReference;
+                }
+                else if (diskEntry != null)
+                {
+                    identity = ParseManifestIdentity(diskEntry);
+                    isReference = diskEntry.IsReference;
+                }
+                else
+                {
+                    identity = GameLoadContext.ReadIdentity(a);
+                    isReference = IsRuntimeProvidedReferenceAssembly(a, s_FacadeContext, identity);
+                    if (manifest != null && hasStat) manifest.Dirty = true;
+                }
+
                 identityByAssembly[a] = identity;
-                bool isReference = cached != null ? cached.IsReference : IsRuntimeProvidedReferenceAssembly(a, s_FacadeContext, identity);
                 if (isReference)
                     skippedReferences.Add(a);
                 else
                     loadable.Add(a);
+
                 if (cached != null)
+                {
                     currentResolved[a] = cached;
-                else if (TryStatFile(a.Dll, out var fullPath, out var length, out var ticks))
+                }
+                else if (hasStat)
                 {
                     currentResolved[a] = new ResolvedAssemblyCache
                     {
@@ -519,9 +759,32 @@ namespace Unbound.Runtime
                         Identity = identity,
                         IsReference = isReference,
                     };
+                    if (diskEntry != null) manifestCandidates[a] = diskEntry;
                 }
             }
+
+            string layoutHash = manifest != null ? ComputeLayoutHash(loadable, identityByAssembly, currentResolved) : "";
+            if (manifest != null && !string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal))
+            {
+                manifest.Dirty = true;
+            }
+            if (manifest != null)
+            {
+                bool layoutMatches = string.Equals(manifest.LayoutHash, layoutHash, StringComparison.Ordinal);
+                foreach (var a in loadable)
+                {
+                    if (!manifestCandidates.TryGetValue(a, out var entry) || !entry.HasAdaptedInfo) continue;
+                    if (!currentResolved.TryGetValue(a, out var res)) continue;
+                    if (TryApplyManifestAdaptedEntry(a, entry, manifest, layoutMatches, res)) continue;
+                    manifest.Dirty = true;
+                }
+            }
+
             s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", s_FacadeContext, loadable, collectible, identityByAssembly, currentResolved);
+            if (!ProjectInfo.IsAndroidPlayer)
+            {
+                s_Context.PrewarmAdaptedAssemblies(loadable);
+            }
             if (!s_DefaultResolvingHooked)
             {
                 s_DefaultResolvingHooked = true;
@@ -576,10 +839,168 @@ namespace Unbound.Runtime
                 IndexScripts(assembly, a);
             }
             s_LastLoadResolved = currentResolved;
-            s_LastLoadFilterVersion = ImageFilterVersion;
-            s_LastLoadUnboundDir = ProjectInfo.UnboundPath("AdaptedAssemblies");
+            s_LastLoadFilterVersion = effectiveFilterKey;
+            s_LastLoadUnboundDir = adaptedDir;
             s_AllAssembliesContentHash = ComputeAllAssembliesHash(contentEntries);
+            if (manifest != null)
+            {
+                UpdateAndSaveManifest(manifest, adaptedDir, layoutHash, assemblies, currentResolved);
+            }
             ApplyExecutionOrders();
+        }
+
+        static AssemblyName ParseManifestIdentity(AdaptedManifestEntry entry)
+        {
+            if (string.IsNullOrEmpty(entry.IdentityName)) return null;
+            var name = new AssemblyName(entry.IdentityName);
+            if (!string.IsNullOrEmpty(entry.IdentityVersion) && Version.TryParse(entry.IdentityVersion, out var v))
+                name.Version = v;
+            return name;
+        }
+
+        static string ComputeLayoutHash(List<GameAssembly> loadable,
+            Dictionary<GameAssembly, AssemblyName> identities,
+            Dictionary<GameAssembly, ResolvedAssemblyCache> resolved)
+        {
+            var lines = new List<string>(loadable.Count);
+            foreach (var a in loadable)
+            {
+                var name = identities.TryGetValue(a, out var id) && id?.Name != null ? id.Name : (a.Name ?? "");
+                var path = resolved.TryGetValue(a, out var res) ? res.FullPath : (a.Dll ?? "");
+                lines.Add(name + "|" + path);
+            }
+            lines.Sort(StringComparer.Ordinal);
+            return GameLoadContext.Hash(Encoding.UTF8.GetBytes(string.Join("\n", lines)), "layout");
+        }
+
+        static bool TryApplyManifestAdaptedEntry(GameAssembly game, AdaptedManifestEntry entry,
+            AdaptedManifest manifest, bool layoutMatches, ResolvedAssemblyCache target)
+        {
+            bool isPlugin = game.PluginGuid != null;
+            if (entry.IsPlugin != isPlugin) return false;
+            if (string.IsNullOrEmpty(entry.ContentHash)) return false;
+            if (entry.AdaptedPath.Length > 0 && !File.Exists(entry.AdaptedPath)) return false;
+            if (isPlugin)
+            {
+                if (!layoutMatches) return false;
+                if (entry.DependencyStamps != null)
+                {
+                    foreach (var dep in entry.DependencyStamps)
+                    {
+                        if (!manifest.IsStampSafe(dep.LastWriteTicks)
+                            || !FileStampMatches(dep.FullPath, dep.Length, dep.LastWriteTicks))
+                            return false;
+                    }
+                }
+            }
+            bool pdbValid = false;
+            if (entry.PdbResolved)
+            {
+                if (entry.AdaptedPath.Length > 0)
+                {
+                    // Content-addressed adapted outputs are written atomically beside their PDB.
+                    pdbValid = entry.ResolvedPdbPath.Length == 0 || File.Exists(entry.ResolvedPdbPath);
+                }
+                else
+                {
+                    var explicitPdb = game.Pdb ?? "";
+                    bool explicitOk = string.Equals(entry.ExplicitPdbPath, explicitPdb, StringComparison.Ordinal)
+                        && (explicitPdb.Length == 0
+                            || (manifest.IsStampSafe(entry.ExplicitPdbTicks)
+                                && FileStampMatches(explicitPdb, entry.ExplicitPdbLength, entry.ExplicitPdbTicks)));
+                    if (explicitOk)
+                    {
+                        if (entry.ResolvedPdbPath.Length > 0)
+                        {
+                            pdbValid = manifest.IsStampSafe(entry.ResolvedPdbTicks)
+                                && FileStampMatches(entry.ResolvedPdbPath, entry.ResolvedPdbLength, entry.ResolvedPdbTicks);
+                        }
+                        else
+                        {
+                            var sibling = Path.ChangeExtension(target.FullPath, ".pdb");
+                            pdbValid = !File.Exists(sibling);
+                        }
+                    }
+                }
+            }
+            target.AdaptedPath = entry.AdaptedPath;
+            target.ContentHash = entry.ContentHash;
+            target.DependencyStamps = entry.DependencyStamps;
+            if (pdbValid)
+            {
+                target.PdbResolved = true;
+                target.ResolvedPdbPath = entry.ResolvedPdbPath.Length > 0 ? entry.ResolvedPdbPath : null;
+            }
+            return pdbValid;
+        }
+
+        static void UpdateAndSaveManifest(AdaptedManifest manifest, string adaptedDir, string layoutHash,
+            IReadOnlyList<GameAssembly> assemblies, Dictionary<GameAssembly, ResolvedAssemblyCache> currentResolved)
+        {
+            manifest.LayoutHash = layoutHash;
+            foreach (var a in assemblies)
+            {
+                if (!currentResolved.TryGetValue(a, out var res) || string.IsNullOrEmpty(res.FullPath)) continue;
+                bool hasAdapted = !res.IsReference && res.AdaptedPath != null && !string.IsNullOrEmpty(res.ContentHash);
+                long resolvedPdbLen = 0, resolvedPdbTicks = 0;
+                if (res.PdbResolved && !string.IsNullOrEmpty(res.ResolvedPdbPath))
+                    TryStatFile(res.ResolvedPdbPath, out _, out resolvedPdbLen, out resolvedPdbTicks);
+                var explicitPdb = a.Pdb ?? "";
+                long explicitPdbLen = 0, explicitPdbTicks = 0;
+                if (explicitPdb.Length > 0)
+                    TryStatFile(explicitPdb, out _, out explicitPdbLen, out explicitPdbTicks);
+
+                var next = new AdaptedManifestEntry
+                {
+                    Length = res.Length,
+                    LastWriteTicks = res.LastWriteTicks,
+                    IdentityName = res.Identity?.Name ?? "",
+                    IdentityVersion = res.Identity?.Version?.ToString() ?? "",
+                    IsReference = res.IsReference,
+                    HasAdaptedInfo = hasAdapted,
+                    IsPlugin = a.PluginGuid != null,
+                    ContentHash = res.ContentHash ?? "",
+                    AdaptedPath = res.AdaptedPath ?? "",
+                    PdbResolved = res.PdbResolved,
+                    ResolvedPdbPath = res.ResolvedPdbPath ?? "",
+                    ResolvedPdbLength = resolvedPdbLen,
+                    ResolvedPdbTicks = resolvedPdbTicks,
+                    ExplicitPdbPath = explicitPdb,
+                    ExplicitPdbLength = explicitPdbLen,
+                    ExplicitPdbTicks = explicitPdbTicks,
+                    DependencyStamps = res.DependencyStamps,
+                };
+                if (!manifest.Entries.TryGetValue(res.FullPath, out var existing) || !ManifestEntryEquals(existing, next))
+                {
+                    manifest.Entries[res.FullPath] = next;
+                    manifest.Dirty = true;
+                }
+            }
+            manifest.Save(adaptedDir);
+        }
+
+        static bool ManifestEntryEquals(AdaptedManifestEntry a, AdaptedManifestEntry b)
+        {
+            if (a.Length != b.Length || a.LastWriteTicks != b.LastWriteTicks
+                || a.IsReference != b.IsReference || a.HasAdaptedInfo != b.HasAdaptedInfo
+                || a.IsPlugin != b.IsPlugin || a.PdbResolved != b.PdbResolved
+                || a.ResolvedPdbLength != b.ResolvedPdbLength || a.ResolvedPdbTicks != b.ResolvedPdbTicks
+                || a.ExplicitPdbLength != b.ExplicitPdbLength || a.ExplicitPdbTicks != b.ExplicitPdbTicks
+                || !string.Equals(a.IdentityName, b.IdentityName, StringComparison.Ordinal)
+                || !string.Equals(a.IdentityVersion, b.IdentityVersion, StringComparison.Ordinal)
+                || !string.Equals(a.ContentHash, b.ContentHash, StringComparison.Ordinal)
+                || !string.Equals(a.AdaptedPath, b.AdaptedPath, StringComparison.Ordinal)
+                || !string.Equals(a.ResolvedPdbPath, b.ResolvedPdbPath, StringComparison.Ordinal)
+                || !string.Equals(a.ExplicitPdbPath, b.ExplicitPdbPath, StringComparison.Ordinal))
+                return false;
+            var da = a.DependencyStamps;
+            var db = b.DependencyStamps;
+            int countA = da?.Count ?? 0;
+            int countB = db?.Count ?? 0;
+            if (countA != countB) return false;
+            for (int i = 0; i < countA; i++)
+                if (da[i] != db[i]) return false;
+            return true;
         }
 
         static string ComputeAllAssembliesHash(SortedDictionary<string, string> entries)
@@ -1118,7 +1539,7 @@ namespace Unbound.Runtime
                 if (m_FacadeDir != null)
                 {
                     var facade = Path.Combine(m_FacadeDir, name + ".dll");
-                    if (File.Exists(facade)) return LoadFromFile(this, facade);
+                    if (File.Exists(facade)) return LoadFromFile(this, facade, pdbPath: null, pdbPreResolved: true, out _);
                 }
                 if (s_MonoOnly.Contains(name) && !string.IsNullOrEmpty(FrameworkDir))
                 {
@@ -1245,6 +1666,88 @@ namespace Unbound.Runtime
                 lock (m_LoadLock) return LoadGameAssemblyLocked(game);
             }
 
+            internal void PrewarmAdaptedAssemblies(IReadOnlyList<GameAssembly> loadable)
+            {
+                var pending = new List<GameAssembly>();
+                foreach (var a in loadable)
+                {
+                    if (!Binds(a)) continue;
+                    if (string.IsNullOrEmpty(a.Dll) || !File.Exists(a.Dll)) continue;
+                    if (m_Resolved != null && m_Resolved.TryGetValue(a, out var res)
+                        && res.AdaptedPath != null
+                        && (res.AdaptedPath.Length == 0 || File.Exists(res.AdaptedPath)))
+                        continue;
+                    pending.Add(a);
+                }
+                if (pending.Count < 2) return;
+                var options = new System.Threading.Tasks.ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount),
+                };
+                System.Threading.Tasks.Parallel.ForEach(pending, options, game =>
+                {
+                    try { EnsureAdapted(game); }
+                    catch (Exception)
+                    {
+                        // Deferred to the normal sequential LoadGameAssemblyLocked path so any
+                        // load error is reported identically per assembly.
+                    }
+                });
+            }
+
+            string EnsureAdapted(GameAssembly game)
+            {
+                ResolvedAssemblyCache resolved = null;
+                m_Resolved?.TryGetValue(game, out resolved);
+                if (resolved != null && resolved.AdaptedPath != null
+                    && (resolved.AdaptedPath.Length == 0 || File.Exists(resolved.AdaptedPath)))
+                {
+                    return resolved.AdaptedPath;
+                }
+                var original = File.ReadAllBytes(game.Dll);
+                var contentHash = Hash(original, "");
+                // Adapting is slow (most assemblies are read and rewritten): the outcome is cached
+                // under the input's hash plus the filters' version.
+                var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
+                List<(string FullPath, long Length, long LastWriteTicks)> depStamps = null;
+                string depSalt = "";
+                if (game.PluginGuid != null)
+                {
+                    depSalt = "|" + Dependencies(original, out depStamps);
+                }
+                var key = Hash(original, Path.GetFileName(game.Dll) + "|" + ImageFilterVersion + "|" + PeImage.Version + depSalt);
+                var record = Path.Combine(adapted, "inputs", key);
+                var path = File.Exists(record) ? File.ReadAllText(record) : null;
+                if (path == null || (path.Length > 0 && !File.Exists(path)))
+                {
+                    var image = PeImage.MakePortable(original);
+                    var pdbBytes = game.Pdb != null && File.Exists(game.Pdb) ? File.ReadAllBytes(game.Pdb) : null;
+                    using var adapting = new PluginScope(game.PluginGuid != null);
+                    if (ImageFilter != null) (image, pdbBytes) = ImageFilter(image, pdbBytes);
+                    // Script assemblies load from a file named as Unity names it (the Test Framework
+                    // matches Assembly.Location's file name with the compiled assemblies').
+                    var fileName = game.PluginGuid == null ? game.Name + ".dll" : Path.GetFileName(game.Dll);
+                    path = ReferenceEquals(image, original) && fileName == Path.GetFileName(game.Dll)
+                        ? "" : Path.Combine(adapted, Hash(image, ""), fileName);
+                    if (path.Length > 0 && !File.Exists(path))
+                    {
+                        // The PDB goes under the name the image's debug directory gives, where
+                        // the runtime looks for it: stack traces then show the game's lines.
+                        var pdbName = pdbBytes == null ? null : PeImage.PdbName(image);
+                        if (pdbName != null) WriteAtomically(Path.Combine(Path.GetDirectoryName(path), pdbName), pdbBytes);
+                        WriteAtomically(path, image);
+                    }
+                    WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
+                }
+                if (resolved != null)
+                {
+                    resolved.AdaptedPath = path;
+                    resolved.ContentHash = contentHash;
+                    resolved.DependencyStamps = depStamps;
+                }
+                return path;
+            }
+
             Assembly LoadGameAssemblyLocked(GameAssembly game)
             {
                 if (ProjectInfo.IsAndroidPlayer && ImageFilter == null)
@@ -1255,50 +1758,7 @@ namespace Unbound.Runtime
                 }
                 ResolvedAssemblyCache resolved = null;
                 m_Resolved?.TryGetValue(game, out resolved);
-                string path = null;
-                if (resolved != null && resolved.AdaptedPath != null
-                    && (resolved.AdaptedPath.Length == 0 || File.Exists(resolved.AdaptedPath)))
-                {
-                    path = resolved.AdaptedPath;
-                }
-                else
-                {
-                    var original = File.ReadAllBytes(game.Dll);
-                    var contentHash = Hash(original, "");
-                    // Adapting is slow (most assemblies are read and rewritten): the outcome is cached
-                    // under the input's hash plus the filters' version.
-                    var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
-                    var key = Hash(original, Path.GetFileName(game.Dll) + "|" + ImageFilterVersion + "|" + PeImage.Version
-                        + (game.PluginGuid != null ? "|" + Dependencies(original) : ""));
-                    var record = Path.Combine(adapted, "inputs", key);
-                    path = File.Exists(record) ? File.ReadAllText(record) : null;
-                    if (path == null || (path.Length > 0 && !File.Exists(path)))
-                    {
-                        var image = PeImage.MakePortable(original);
-                        var pdbBytes = game.Pdb != null && File.Exists(game.Pdb) ? File.ReadAllBytes(game.Pdb) : null;
-                        using var adapting = new PluginScope(game.PluginGuid != null);
-                        if (ImageFilter != null) (image, pdbBytes) = ImageFilter(image, pdbBytes);
-                        // Script assemblies load from a file named as Unity names it (the Test Framework
-                        // matches Assembly.Location's file name with the compiled assemblies').
-                        var fileName = game.PluginGuid == null ? game.Name + ".dll" : Path.GetFileName(game.Dll);
-                        path = ReferenceEquals(image, original) && fileName == Path.GetFileName(game.Dll)
-                            ? "" : Path.Combine(adapted, Hash(image, ""), fileName);
-                        if (path.Length > 0 && !File.Exists(path))
-                        {
-                            // The PDB goes under the name the image's debug directory gives, where
-                            // the runtime looks for it: stack traces then show the game's lines.
-                            var pdbName = pdbBytes == null ? null : PeImage.PdbName(image);
-                            if (pdbName != null) WriteAtomically(Path.Combine(Path.GetDirectoryName(path), pdbName), pdbBytes);
-                            WriteAtomically(path, image);
-                        }
-                        WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
-                    }
-                    if (resolved != null)
-                    {
-                        resolved.AdaptedPath = path;
-                        resolved.ContentHash = contentHash;
-                    }
-                }
+                var path = EnsureAdapted(game);
                 var file = path.Length == 0 ? game.Dll : path;
                 Assembly loaded;
                 if (resolved != null && resolved.PdbResolved)
@@ -1321,12 +1781,12 @@ namespace Unbound.Runtime
                 return loaded;
             }
 
-            readonly Dictionary<string, string> m_DependencyHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            readonly Dictionary<string, List<string>> m_DependencyNames = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            readonly System.Collections.Concurrent.ConcurrentDictionary<string, (List<string> Referenced, string Hash, string FullPath, long Length, long LastWriteTicks)> m_DependencyInfo =
+                new System.Collections.Concurrent.ConcurrentDictionary<string, (List<string>, string, string, long, long)>(StringComparer.OrdinalIgnoreCase);
 
             /// <summary>The game assemblies an image references, directly or not, with their contents'
             /// hashes: what a plugin's adapted image also depends on.</summary>
-            string Dependencies(byte[] image)
+            string Dependencies(byte[] image, out List<(string FullPath, long Length, long LastWriteTicks)> stamps)
             {
                 var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
                 var pending = new Stack<IEnumerable<string>>();
@@ -1335,21 +1795,22 @@ namespace Unbound.Runtime
                     foreach (var name in pending.Pop())
                         if (m_ByName.TryGetValue(name, out var dependency) && dependency.Dll != null && File.Exists(dependency.Dll) && names.Add(name))
                         {
-                            // Each dependency's references are read once per load.
-                            if (!m_DependencyNames.TryGetValue(name, out var referenced))
+                            // Each dependency's references and content hash are read once per load.
+                            var info = m_DependencyInfo.GetOrAdd(name, _ =>
                             {
+                                TryStatFile(dependency.Dll, out var depFullPath, out var depLen, out var depTicks);
                                 var bytes = File.ReadAllBytes(dependency.Dll);
-                                m_DependencyNames[name] = referenced = ReferencedNames(bytes).ToList();
-                                m_DependencyHashes[name] = Hash(bytes, "");
-                            }
-                            pending.Push(referenced);
+                                return (ReferencedNames(bytes).ToList(), Hash(bytes, ""), depFullPath ?? dependency.Dll, depLen, depTicks);
+                            });
+                            pending.Push(info.Referenced);
                         }
                 var text = new StringBuilder();
+                stamps = names.Count > 0 ? new List<(string, long, long)>(names.Count) : null;
                 foreach (var name in names)
                 {
-                    if (!m_DependencyHashes.TryGetValue(name, out var hash))
-                        m_DependencyHashes[name] = hash = Hash(File.ReadAllBytes(m_ByName[name].Dll), "");
-                    text.Append(name).Append('=').Append(hash).Append(';');
+                    var info = m_DependencyInfo[name];
+                    text.Append(name).Append('=').Append(info.Hash).Append(';');
+                    stamps.Add((info.FullPath, info.Length, info.LastWriteTicks));
                 }
                 return text.ToString();
             }

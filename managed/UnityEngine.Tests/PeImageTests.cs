@@ -305,5 +305,105 @@ namespace Unbound.Tests
                 try { Directory.Delete(tempDir, true); } catch { }
             }
         }
+
+        [Fact]
+        public void AdaptedAssemblyManifestPersistsAcrossLoadsInvalidatesOnEditAndRecoversFromCorruption()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-adapted-manifest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevVersion = GameDomain.ImageFilterVersion;
+            WeakReference unloaded = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                var dllA = Path.Combine(tempDir, "ManifestProbeA.dll");
+                var dllB = Path.Combine(tempDir, "ManifestProbeB.dll");
+                CompileToFile("ManifestProbeA", "public static class ProbeA { public static int Value() => 11; }", dllA);
+                CompileToFile("ManifestProbeB", "public static class ProbeB { public static int Value() => 22; }", dllB);
+                // Backdate both DLLs past the 2-second racy-mtime guard so a subsequent warm load
+                // hits the persistent manifest directly.
+                var aged = DateTime.UtcNow.AddSeconds(-30);
+                File.SetLastWriteTimeUtc(dllA, aged);
+                File.SetLastWriteTimeUtc(dllB, aged);
+
+                int filterCalls = 0;
+                GameDomain.ImageFilterVersion = "manifest-test-v1";
+                GameDomain.ImageFilter = (image, pdb) =>
+                {
+                    System.Threading.Interlocked.Increment(ref filterCalls);
+                    return (image, pdb);
+                };
+
+                unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 11, expectedB: 22);
+                UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                unloaded = null;
+                Assert.Equal(2, filterCalls);
+
+                var manifestPath = Path.Combine(ProjectInfo.UnboundPath("AdaptedAssemblies"), "manifest-v1.bin");
+                Assert.True(File.Exists(manifestPath));
+
+                // Second cold-list load (different List instance, so in-memory s_LastLoadResolved
+                // cannot be reused) must hit manifest-v1.bin with 0 filter invocations.
+                unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 11, expectedB: 22);
+                UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                unloaded = null;
+                Assert.Equal(2, filterCalls);
+
+                // Editing dllA invalidates its manifest entry and loads the new value.
+                CompileToFile("ManifestProbeA", "public static class ProbeA { public static int Value() => 33; }", dllA);
+                File.SetLastWriteTimeUtc(dllA, DateTime.UtcNow.AddSeconds(-15));
+                unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 33, expectedB: 22);
+                UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                unloaded = null;
+                Assert.Equal(3, filterCalls);
+
+                // Changing ImageFilterVersion invalidates the manifest header.
+                GameDomain.ImageFilterVersion = "manifest-test-v2";
+                unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 33, expectedB: 22);
+                UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                unloaded = null;
+                Assert.Equal(5, filterCalls);
+
+                // Corrupted manifest recovers cleanly without throwing.
+                File.WriteAllBytes(manifestPath, new byte[] { (byte)'U', (byte)'A', (byte)'M', (byte)'1', 1, 0, 0 });
+                unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 33, expectedB: 22);
+                UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                unloaded = null;
+                // Disk `inputs/<hash>` still catches unchanged images after manifest corruption!
+                Assert.Equal(5, filterCalls);
+            }
+            finally
+            {
+                unloaded ??= GameDomain.UnloadCurrent();
+                if (unloaded != null) UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                GameDomain.ImageFilter = prevFilter;
+                GameDomain.ImageFilterVersion = prevVersion;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference RunManifestLoadAndAssert(string dllA, string dllB, int expectedA, int expectedB)
+        {
+            var list = new List<GameAssembly>
+            {
+                new GameAssembly { Name = "ManifestProbeA", Dll = dllA },
+                new GameAssembly { Name = "ManifestProbeB", Dll = dllB },
+            };
+            GameDomain.Load(list, facadeDir: null, collectible: true);
+            var a = GameDomain.Find("ManifestProbeA");
+            var b = GameDomain.Find("ManifestProbeB");
+            Assert.NotNull(a);
+            Assert.NotNull(b);
+            Assert.Equal(expectedA, a.GetType("ProbeA").GetMethod("Value").Invoke(null, null));
+            Assert.Equal(expectedB, b.GetType("ProbeB").GetMethod("Value").Invoke(null, null));
+            return GameDomain.UnloadCurrent();
+        }
     }
 }
