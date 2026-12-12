@@ -313,7 +313,7 @@ namespace Unbound.Runtime
         static LoadedFile ImportTexture(AssetDatabaseRuntime.AssetInfo info)
         {
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
-            if (!ProjectInfo.IsAndroidPlayer)
+            if (!ProjectInfo.IsStandalonePlayer)
                 EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "texture", info.Guid);
             // Imported again in place: under the loaded texture's handle.
             ulong handle = AssetDatabaseRuntime.TextureImportHandle(info.Guid);
@@ -343,7 +343,7 @@ namespace Unbound.Runtime
                 made = cube;
                 var cubeFile = new LoadedFile { MainObject = cube };
                 cubeFile.Objects[CubemapFileId] = cube;
-                if (!ProjectInfo.IsAndroidPlayer)
+                if (!ProjectInfo.IsStandalonePlayer)
                     EditorHooks.Current.PostprocessCubemap(info.Path, cube);
                 return cubeFile;
             }
@@ -375,7 +375,7 @@ namespace Unbound.Runtime
                     using (Unbound.Runtime.Log.PlayModeStep())
                         UnityEngine.U2D.SpriteAtlasPacking.Apply(sprite, info.Guid, fileId);
                 }
-            if (!ProjectInfo.IsAndroidPlayer)
+            if (!ProjectInfo.IsStandalonePlayer)
                 EditorHooks.Current.PostprocessTexture(info.Path, texture, sprites.ToArray());
             return file;
         }
@@ -384,7 +384,10 @@ namespace Unbound.Runtime
         /// texture key), by file id; unnamed ones take <paramref name="name"/>.</summary>
         internal static List<(long FileId, Sprite Sprite)> ImportedSprites(Texture2D texture, string key, string name)
         {
-            var json = Native.Call("texture-sprites", JsonSerializer.Serialize(new { guid = key }));
+            var req = "{\"guid\":\"" + JsonEncodedText.Encode(key ?? "") + "\"}";
+            var json = Native.Call("texture-sprites", req);
+            if (ProjectInfo.IsIosPlayer)
+                return ParseImportedSpritesAot(texture, name, json);
             var sprites = JsonSerializer.Deserialize<SpritesJson>(json, s_Json);
             var result = new List<(long, Sprite)>(sprites.Sprites.Count);
             foreach (var s in sprites.Sprites)
@@ -403,6 +406,52 @@ namespace Unbound.Runtime
                 if (s.SecondaryTextures != null && s.SecondaryTextures.Count > 0)
                     sprite.SetImportedSecondaryTextures(s.SecondaryTextures.ConvertAll(t => (t.Name, t.Guid)).ToArray());
                 result.Add((s.FileId, sprite));
+            }
+            return result;
+        }
+
+        static List<(long FileId, Sprite Sprite)> ParseImportedSpritesAot(Texture2D texture, string fallbackName, string json)
+        {
+            var result = new List<(long, Sprite)>();
+            if (string.IsNullOrEmpty(json)) return result;
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("sprites", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return result;
+            foreach (var s in arr.EnumerateArray())
+            {
+                long fileId = s.TryGetProperty("fileId", out var fid) && fid.TryGetInt64(out var fv) ? fv : 21300000;
+                string sName = s.TryGetProperty("name", out var n) ? n.GetString() : null;
+                float rx = 0, ry = 0, rw = texture.width, rh = texture.height;
+                if (s.TryGetProperty("rect", out var r) && r.ValueKind == JsonValueKind.Array && r.GetArrayLength() >= 4)
+                {
+                    rx = r[0].GetSingle(); ry = r[1].GetSingle(); rw = r[2].GetSingle(); rh = r[3].GetSingle();
+                }
+                float px = 0.5f, py = 0.5f;
+                if (s.TryGetProperty("pivot", out var p) && p.ValueKind == JsonValueKind.Array && p.GetArrayLength() >= 2)
+                {
+                    px = p[0].GetSingle(); py = p[1].GetSingle();
+                }
+                float bx = 0, by = 0, bz = 0, bw = 0;
+                if (s.TryGetProperty("border", out var b) && b.ValueKind == JsonValueKind.Array && b.GetArrayLength() >= 4)
+                {
+                    bx = b[0].GetSingle(); by = b[1].GetSingle(); bz = b[2].GetSingle(); bw = b[3].GetSingle();
+                }
+                float ppu = s.TryGetProperty("pixelsPerUnit", out var pp) && pp.TryGetSingle(out var ppv) ? ppv : 100f;
+                int meshType = s.TryGetProperty("meshType", out var mt) && mt.TryGetInt32(out var mtv) ? mtv : 0;
+                var sprite = Sprite.FromImport(
+                    texture,
+                    string.IsNullOrEmpty(sName) ? fallbackName : sName,
+                    new Rect(rx, ry, rw, rh),
+                    new Vector2(px, py),
+                    new Vector4(bx, by, bz, bw),
+                    ppu,
+                    meshType,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null);
+                result.Add((fileId, sprite));
             }
             return result;
         }

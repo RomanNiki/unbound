@@ -31,6 +31,26 @@ struct PackedScene {
     doc_path: String,
 }
 
+/// Metadata for one packed iOS `.utex` texture loaded from `assets/index.json`.
+#[derive(Debug, Clone)]
+pub struct PackedTextureMeta {
+    pub full_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub srgb: bool,
+    pub is_cubemap: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PackedSpriteMeta {
+    file_id: i64,
+    name: String,
+    rect: [f32; 4],
+    pivot: [f32; 2],
+    pixels_per_unit: f32,
+    border: [f32; 4],
+}
+
 #[derive(Default)]
 struct ResourceIndex {
     data_dir: PathBuf,
@@ -42,7 +62,33 @@ struct ResourceIndex {
     shader_name_by_guid: HashMap<String, String>,
     shader_guid_by_name: HashMap<String, String>,
     packed_texture_guids: HashSet<String>,
+    packed_textures: HashMap<String, PackedTextureMeta>,
+    packed_sprites_by_tex: HashMap<String, Vec<PackedSpriteMeta>>,
     packed_material_guids: HashSet<String>,
+}
+
+static BUNDLE_DATA_DIR: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+pub fn set_bundle_data_dir(path: PathBuf) {
+    let lock = BUNDLE_DATA_DIR.get_or_init(|| Mutex::new(PathBuf::new()));
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+pub fn bundle_data_dir() -> PathBuf {
+    let lock = BUNDLE_DATA_DIR.get_or_init(|| Mutex::new(PathBuf::new()));
+    lock.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn lookup_packed_texture(guid: &str) -> Option<PackedTextureMeta> {
+    let idx = index().lock().unwrap_or_else(|e| e.into_inner());
+    idx.packed_textures.get(&guid.to_ascii_lowercase()).cloned()
+}
+
+pub fn packed_sprite_count_for_texture(guid: &str) -> usize {
+    let idx = index().lock().unwrap_or_else(|e| e.into_inner());
+    idx.packed_sprites_by_tex
+        .get(&guid.to_ascii_lowercase())
+        .map_or(0, Vec::len)
 }
 
 impl ResourceIndex {
@@ -205,8 +251,90 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
         && let Ok(root) = serde_json::from_str::<Value>(&text)
     {
         if let Some(obj) = root.get("textures").and_then(Value::as_object) {
-            for guid in obj.keys() {
-                next.packed_texture_guids.insert(guid.to_ascii_lowercase());
+            for (guid, v) in obj {
+                let g = guid.to_ascii_lowercase();
+                next.packed_texture_guids.insert(g.clone());
+                let rel = v.get("pack_path").and_then(Value::as_str).unwrap_or("");
+                if let Ok(full_path) = next.resolve_unbound_file(rel) {
+                    next.packed_textures.insert(
+                        g,
+                        PackedTextureMeta {
+                            full_path,
+                            width: v.get("width").and_then(Value::as_u64).unwrap_or(1) as u32,
+                            height: v.get("height").and_then(Value::as_u64).unwrap_or(1) as u32,
+                            srgb: v.get("srgb").and_then(Value::as_bool).unwrap_or(true),
+                            is_cubemap: v
+                                .get("is_cubemap")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(obj) = root.get("sprites").and_then(Value::as_object) {
+            let read_f4 = |v: &Value, key: &str, def: [f32; 4]| -> [f32; 4] {
+                let Some(arr) = v.get(key).and_then(Value::as_array) else {
+                    return def;
+                };
+                if arr.len() < 4 {
+                    return def;
+                }
+                [
+                    arr[0].as_f64().unwrap_or(def[0] as f64) as f32,
+                    arr[1].as_f64().unwrap_or(def[1] as f64) as f32,
+                    arr[2].as_f64().unwrap_or(def[2] as f64) as f32,
+                    arr[3].as_f64().unwrap_or(def[3] as f64) as f32,
+                ]
+            };
+            let read_f2 = |v: &Value, key: &str, def: [f32; 2]| -> [f32; 2] {
+                let Some(arr) = v.get(key).and_then(Value::as_array) else {
+                    return def;
+                };
+                if arr.len() < 2 {
+                    return def;
+                }
+                [
+                    arr[0].as_f64().unwrap_or(def[0] as f64) as f32,
+                    arr[1].as_f64().unwrap_or(def[1] as f64) as f32,
+                ]
+            };
+            for (key, v) in obj {
+                let tex_guid = v
+                    .get("texture_guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if tex_guid.is_empty() {
+                    continue;
+                }
+                let file_id = key
+                    .rsplit_once(':')
+                    .and_then(|(_, fid)| fid.parse::<i64>().ok())
+                    .unwrap_or(21300000);
+                let name = v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let rect = read_f4(v, "rect", [0.0, 0.0, 64.0, 64.0]);
+                let pivot = read_f2(v, "pivot", [0.5, 0.5]);
+                let border = read_f4(v, "border", [0.0, 0.0, 0.0, 0.0]);
+                let pixels_per_unit = v
+                    .get("pixels_per_unit")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(100.0) as f32;
+                next.packed_sprites_by_tex
+                    .entry(tex_guid)
+                    .or_default()
+                    .push(PackedSpriteMeta {
+                        file_id,
+                        name,
+                        rect,
+                        pivot,
+                        pixels_per_unit,
+                        border,
+                    });
             }
         }
         if let Some(obj) = root.get("materials").and_then(Value::as_object) {
@@ -225,10 +353,14 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
 /// Handles iOS native resource/asset/shader/builtin JSON RPC calls.
 /// Returns `None` if `method` belongs to another subsystem.
 pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>> {
+    if let Some(res) = crate::unified_render::handle_render_call(method, request) {
+        return Some(res);
+    }
     match method {
         "asset-info" => Some(handle_asset_info(request)),
         "resources-find" => Some(handle_resources_find(request)),
         "shader-find" => Some(handle_shader_find(request)),
+        "texture-sprites" => Some(handle_texture_sprites(request)),
         "builtin-resources" => Some(Ok(handle_builtin_resources())),
         "builtin-shader-source" => Some(Ok("null".to_string())),
         "asset-list"
@@ -238,6 +370,39 @@ pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>>
         "audio-spatializer-name" => Some(Ok("\"\"".to_string())),
         _ => None,
     }
+}
+
+fn handle_texture_sprites(request: &str) -> Result<String> {
+    let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+    let guid = req
+        .get("guid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sprites = idx
+        .packed_sprites_by_tex
+        .get(&guid)
+        .map(|list| {
+            list.iter()
+                .map(|s| {
+                    json!({
+                        "fileId": s.file_id,
+                        "name": s.name,
+                        "rect": s.rect,
+                        "pivot": s.pivot,
+                        "border": s.border,
+                        "pixelsPerUnit": s.pixels_per_unit,
+                        "meshType": 0,
+                        "polygon": false,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "sprites": sprites }).to_string())
 }
 
 fn handle_asset_info(request: &str) -> Result<String> {
@@ -402,11 +567,11 @@ fn handle_shader_find(request: &str) -> Result<String> {
     let idx = index()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let guid = idx
-        .shader_guid_by_name
-        .get(name)
-        .map(String::as_str)
-        .unwrap_or("");
+    if let Some(guid) = idx.shader_guid_by_name.get(name) {
+        return Ok(json!(guid).to_string());
+    }
+    drop(idx);
+    let guid = crate::unified_render::precompiled_shader_guid(name).unwrap_or_default();
     Ok(json!(guid).to_string())
 }
 

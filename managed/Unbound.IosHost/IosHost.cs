@@ -296,7 +296,9 @@ namespace Unbound.IosHost
                     WorldApi = &WorldApiTrampoline,
                 };
                 IosAudioBridge.PopulateApi(ref api);
+                IosRenderBridge.PopulateApi(ref api);
                 Native.Initialize(&api);
+                GraphicsDeviceProfile.Select("Metal", "Direct");
 
                 Handheld.VibrateOverride = () => unbound_ios_vibrate();
                 ProjectInfo.IsIosPlayer = true;
@@ -366,7 +368,6 @@ namespace Unbound.IosHost
                 LoadManifest(s_DataDir, scriptMap, pluginDllMap);
 
                 IosResourceLoader.Initialize(s_DataDir, scriptMap, pluginDllMap);
-                IosRenderBridge.LoadAssetIndex(s_DataDir);
                 if (IosResourceLoader.Scenes.Count > 0)
                 {
                     ProjectInfo.BuildScenes.Clear();
@@ -438,8 +439,6 @@ namespace Unbound.IosHost
 
                 double dt = deltaTime > 0.0 && deltaTime < 1.0 ? deltaTime : (1.0 / 60.0);
                 PlayerLoopDriver.StepStandaloneFrame(dt);
-
-                IosRenderBridge.SubmitFrame();
 
                 return PlayerLoopDriver.QuitRequested ? 1 : 0;
             }

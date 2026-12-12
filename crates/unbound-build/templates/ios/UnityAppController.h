@@ -141,13 +141,18 @@ void unbound_ios_update_display_metrics(int32_t width, int32_t height, float dpi
 void unbound_ios_update_display_metrics_from_insets(int32_t width, int32_t height, float scale, float dpi, float inset_left_pt, float inset_top_pt, float inset_right_pt, float inset_bottom_pt, int32_t orientation, int32_t low_power_mode);
 void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
 void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
-void unbound_ios_gfx_upload_mesh(uint32_t mesh_id, const void* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
-void unbound_ios_gfx_upload_texture_rgba(uint32_t tex_id, uint32_t width, uint32_t height, int32_t srgb, uint32_t wrap_mode, uint32_t filter_mode, const uint8_t* pixels, uint32_t byte_len);
-int32_t unbound_ios_gfx_load_packed_texture(uint32_t tex_id, const char* rel_path_utf8);
-void unbound_ios_gfx_begin_frame(const void* lights, uint32_t light_count, const float* ambient_rgba);
-void unbound_ios_gfx_begin_pass(uint32_t clear_flags, const float* clear_rgba, const float* view_proj_16, const float* camera_pos_4);
-void unbound_ios_gfx_submit_pass_draws(const void* draws, uint32_t draw_count);
-void unbound_ios_gfx_finish_frame(void);
+void unbound_ios_render_submit_commands(const uint8_t* bytes, int64_t length);
+void unbound_ios_render_submit_commands_ex(const uint8_t* bytes, int64_t length, int32_t end_frames, uint32_t flags);
+void unbound_ios_render_upload_mesh(uint64_t handle, const void* mesh);
+void unbound_ios_render_release_mesh(uint64_t handle);
+void unbound_ios_render_upload_texture(uint64_t handle, const void* texture);
+int32_t unbound_ios_render_import_texture(uint64_t handle, const uint8_t* guid, int32_t guid_len, void* out_info);
+void unbound_ios_render_release_texture(uint64_t handle);
+void unbound_ios_render_update_material(uint64_t handle, const void* material);
+void unbound_ios_render_release_material(uint64_t handle);
+int32_t unbound_ios_render_read_pixels(uint64_t texture, int32_t x, int32_t y, int32_t width, int32_t height, int32_t is_float, void* out_buf);
+int32_t unbound_ios_render_read_texture(uint64_t texture, int32_t mip, int32_t layer, int32_t x, int32_t y, int32_t width, int32_t height, int32_t flags, void* out_buf);
+int32_t unbound_ios_render_read_buffer(uint64_t buffer, int64_t offset, int64_t size, void* out_buf);
 int32_t unbound_ios_decode_image(const uint8_t* data, int32_t data_len, int32_t* out_width, int32_t* out_height, int32_t* out_is_jpeg, uint8_t** out_pixels, int32_t* out_pixels_len);
 void unbound_ios_free_bytes(uint8_t* ptr);
 

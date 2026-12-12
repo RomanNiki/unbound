@@ -5651,7 +5651,9 @@ dependencies = [
  "unbound-jobs",
  "unbound-mobile-runtime",
  "unbound-plugin-api",
+ "unbound-render",
  "unbound-scene",
+ "unbound-shaders",
  "unbound-world",
  "wgpu",
 ]

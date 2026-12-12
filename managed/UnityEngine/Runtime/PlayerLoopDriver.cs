@@ -479,6 +479,8 @@ namespace Unbound.Runtime
             _ = GetPhaseNestedTypes(typeof(PL.PreLateUpdate), BindingFlags.Public | BindingFlags.NonPublic);
             _ = GetPhaseNestedTypes(typeof(PL.PostLateUpdate), BindingFlags.Public | BindingFlags.NonPublic);
             CanvasSystem.EnsureRegistered();
+            FrameBuilder.EnsureRegistered();
+            GuiDispatch.EnsureRegistered();
             _ = CurrentLoop;
             s_Booted = true;
         }
@@ -666,10 +668,7 @@ namespace Unbound.Runtime
             LoadNativePlugins();
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
             AssetImporters.EnsureRegistered();
-            if (!ProjectInfo.IsAndroidPlayer)
-            {
-                FrameBuilder.EnsureRegistered();
-            }
+            FrameBuilder.EnsureRegistered();
             CanvasSystem.EnsureRegistered();
             // UnityGUI draws after the overlay canvases.
             GuiDispatch.EnsureRegistered();

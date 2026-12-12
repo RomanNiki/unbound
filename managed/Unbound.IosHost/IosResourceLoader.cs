@@ -56,7 +56,6 @@ namespace Unbound.IosHost
             // Register packed importers before loading resources.json so shader header lookups
             // resolve through ImportPackedShader cleanly.
             AssetImporters.EnsureRegistered();
-            AssetDatabaseRuntime.Importers["texture"] = ImportPackedTexture;
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["font"] = ImportPackedFont;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
@@ -357,32 +356,6 @@ namespace Unbound.IosHost
                     Debug.LogWarning($"Unbound iOS: failed preloading asset {guid}:{fileId}: {e.Message}");
                 }
             }
-        }
-
-        static LoadedFile ImportPackedTexture(AssetDatabaseRuntime.AssetInfo info)
-        {
-            var tex = IosRenderBridge.ResolveTexture(info.Guid);
-            if (tex == null) return null;
-            tex.IsPersistentAsset = true;
-            var file = new LoadedFile { MainObject = tex };
-            file.Objects[2800000] = tex;
-            if (IosRenderBridge.IsPackedCubemap(info.Guid))
-            {
-                var cube = IosRenderBridge.ResolveCubemap(info.Guid);
-                if (cube != null)
-                {
-                    cube.IsPersistentAsset = true;
-                    file.MainObject = cube;
-                    file.Objects[8900000] = cube;
-                }
-            }
-            foreach (var (spriteFileId, sprite) in IosRenderBridge.ResolveAllSpritesForTexture(info.Guid))
-            {
-                if (sprite == null) continue;
-                sprite.IsPersistentAsset = true;
-                file.Objects[spriteFileId] = sprite;
-            }
-            return file;
         }
 
         static LoadedFile ImportPackedText(AssetDatabaseRuntime.AssetInfo info)

@@ -22,11 +22,13 @@ unbound-graphics.workspace = true
 unbound-jobs.workspace = true
 unbound-mobile-runtime.workspace = true
 unbound-plugin-api.workspace = true
+unbound-render = { path = "../unbound-render", default-features = false }
 unbound-scene.workspace = true
+unbound-shaders = { path = "../unbound-shaders", default-features = false }
 unbound-world.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
-unbound-mobile-runtime = { path = "../unbound-mobile-runtime", features = ["wgpu"] }
+unbound-render = { path = "../unbound-render", default-features = false, features = ["gpu"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSRange", "NSString"] }
 objc2-metal = { version = "0.3", default-features = false, features = [
