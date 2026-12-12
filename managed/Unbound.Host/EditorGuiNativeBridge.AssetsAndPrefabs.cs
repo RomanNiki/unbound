@@ -7,6 +7,8 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
+using EditModeView = Unbound.Editor.EditModeView;
+using EditorSession = Unbound.Editor.EditorSession;
 
 namespace Unbound.Host;
 

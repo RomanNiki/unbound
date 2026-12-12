@@ -10,6 +10,8 @@ using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
+using EditModeView = Unbound.Editor.EditModeView;
+using EditorSession = Unbound.Editor.EditorSession;
 
 namespace Unbound.Host;
 

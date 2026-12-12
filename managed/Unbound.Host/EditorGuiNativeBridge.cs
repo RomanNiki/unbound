@@ -12,6 +12,7 @@ using UnityEditor.UIElements;
 using UnityEngine;
 using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
+using EditModeView = Unbound.Editor.EditModeView;
 using EditorSession = Unbound.Editor.EditorSession;
 using EditorGuiStream = Unbound.Editor.EditorGuiStream;
 

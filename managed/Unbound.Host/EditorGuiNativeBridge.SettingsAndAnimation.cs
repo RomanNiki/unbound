@@ -17,6 +17,8 @@ using AnimatorController = UnityEditor.Animations.AnimatorController;
 using AnimatorControllerParameter = UnityEngine.AnimatorControllerParameter;
 using AnimatorControllerParameterType = UnityEngine.AnimatorControllerParameterType;
 using Object = UnityEngine.Object;
+using EditModeView = Unbound.Editor.EditModeView;
+using EditorSession = Unbound.Editor.EditorSession;
 using TagManager = Unbound.Runtime.TagManager;
 
 namespace Unbound.Host;
