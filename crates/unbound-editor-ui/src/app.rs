@@ -798,13 +798,16 @@ impl EditorApp {
                 }
             }
             RequestTag::SettingsWritten(key) => {
-                if self
-                    .state
-                    .settings_page
-                    .as_ref()
-                    .is_some_and(|p| p.key == key)
+                if let Some(page) = self.state.settings_page.as_mut()
+                    && page.key == key
                 {
-                    self.state.settings_page = None;
+                    if key == "editor"
+                        && let Some(editor) = val.get("editor")
+                    {
+                        page.data = Some(Ok(editor.clone()));
+                    } else {
+                        self.state.settings_page = None;
+                    }
                 }
             }
             RequestTag::RenderSettings => self.state.render_settings_raw = val,

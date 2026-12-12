@@ -130,6 +130,54 @@ pub fn show(ui: &mut Ui, s: &mut EditorState, b: &EditorBridge, t: &Theme) {
     });
 }
 
+const PLAY_MODE_RAM_CACHE_LABEL: &str = "Play Mode RAM Cache (Optional)";
+const PLAY_MODE_RAM_CACHE_DESCRIPTION: &str = "Keeps parsed scene documents in a bounded in-RAM LRU cache across Edit/Play cycles for faster full reloads. Disabled by default to minimize RAM usage; toggling OFF immediately clears cached RAM.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EditorPlayModeSettings {
+    pub enter_play_mode_options_enabled: bool,
+    pub enter_play_mode_options_value: i64,
+    pub play_mode_ram_cache: bool,
+}
+
+impl EditorPlayModeSettings {
+    pub(crate) fn from_editor_json(data: &Value) -> Option<Self> {
+        Some(Self {
+            enter_play_mode_options_enabled: data.get("enterPlayModeOptionsEnabled")?.as_bool()?,
+            enter_play_mode_options_value: data.get("enterPlayModeOptionsValue")?.as_i64()?,
+            play_mode_ram_cache: data
+                .get("playModeRamCache")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+}
+
+pub(crate) fn build_editor_settings_patch(
+    enter_options_changed: bool,
+    ram_cache_changed: bool,
+    settings: EditorPlayModeSettings,
+) -> Option<Value> {
+    let mut values = serde_json::Map::new();
+    if enter_options_changed {
+        values.insert(
+            "enterPlayModeOptionsEnabled".into(),
+            json!(settings.enter_play_mode_options_enabled),
+        );
+        values.insert(
+            "enterPlayModeOptions".into(),
+            json!(settings.enter_play_mode_options_value),
+        );
+    }
+    if ram_cache_changed {
+        values.insert(
+            "playModeRamCache".into(),
+            json!(settings.play_mode_ram_cache),
+        );
+    }
+    (!values.is_empty()).then(|| json!({ "section": "editor", "values": values }))
+}
+
 struct Fields<'a> {
     key: &'static str,
     data: &'a Value,
@@ -273,30 +321,56 @@ impl Fields<'_> {
         });
     }
     fn editor(&self, ui: &mut Ui) {
-        let Some(mut enabled) = self.data["enterPlayModeOptionsEnabled"].as_bool() else {
+        let Some(mut settings) = EditorPlayModeSettings::from_editor_json(self.data) else {
             return;
         };
-        let Some(mut flags) = self.data["enterPlayModeOptionsValue"].as_i64() else {
-            return;
-        };
-        settings_card(ui, self.t, "Enter Play Mode", |ui| {
-            let mut changed = false;
+        settings_card(ui, self.t, "Enter Play Mode Settings", |ui| {
+            let mut enter_options_changed = false;
+            let mut ram_cache_changed = false;
             widgets::property_row(ui, self.t, "Override Reloads", false, |ui| {
-                changed |= ui.checkbox(&mut enabled, "").changed();
+                enter_options_changed |= ui
+                    .checkbox(&mut settings.enter_play_mode_options_enabled, "")
+                    .changed();
             });
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(settings.enter_play_mode_options_enabled, |ui| {
                 for (bit, name) in [(1, "Reload Domain"), (2, "Reload Scene")] {
-                    let mut on = flags & bit == 0;
+                    let mut on = settings.enter_play_mode_options_value & bit == 0;
                     widgets::property_row(ui, self.t, name, false, |ui| {
                         if ui.checkbox(&mut on, "").changed() {
-                            flags ^= bit;
-                            changed = true;
+                            settings.enter_play_mode_options_value ^= bit;
+                            enter_options_changed = true;
                         }
                     });
                 }
             });
-            if changed {
-                self.b.mutate_tagged("project_settings_set",json!({"section":"editor","values":{"enterPlayModeOptionsEnabled":enabled,"enterPlayModeOptions":flags}}),RequestTag::SettingsWritten(self.key));
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            if ui
+                .checkbox(
+                    &mut settings.play_mode_ram_cache,
+                    egui::RichText::new(PLAY_MODE_RAM_CACHE_LABEL)
+                        .size(12.0)
+                        .color(self.t.text),
+                )
+                .on_hover_text(PLAY_MODE_RAM_CACHE_DESCRIPTION)
+                .changed()
+            {
+                ram_cache_changed = true;
+            }
+            ui.label(
+                egui::RichText::new(PLAY_MODE_RAM_CACHE_DESCRIPTION)
+                    .size(10.5)
+                    .color(self.t.text_3),
+            );
+            if let Some(payload) =
+                build_editor_settings_patch(enter_options_changed, ram_cache_changed, settings)
+            {
+                self.b.mutate_tagged(
+                    "project_settings_set",
+                    payload,
+                    RequestTag::SettingsWritten(self.key),
+                );
             }
         });
     }
@@ -432,5 +506,132 @@ impl Fields<'_> {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_mode_ram_cache_defaults_strictly_off() {
+        let default_settings = EditorPlayModeSettings::default();
+        assert!(!default_settings.play_mode_ram_cache);
+        assert!(!default_settings.enter_play_mode_options_enabled);
+        assert_eq!(default_settings.enter_play_mode_options_value, 0);
+
+        let omitted = json!({
+            "enterPlayModeOptionsEnabled": false,
+            "enterPlayModeOptionsValue": 0
+        });
+        assert_eq!(
+            EditorPlayModeSettings::from_editor_json(&omitted),
+            Some(EditorPlayModeSettings {
+                enter_play_mode_options_enabled: false,
+                enter_play_mode_options_value: 0,
+                play_mode_ram_cache: false,
+            })
+        );
+
+        let null_field = json!({
+            "enterPlayModeOptionsEnabled": true,
+            "enterPlayModeOptionsValue": 3,
+            "playModeRamCache": null
+        });
+        assert_eq!(
+            EditorPlayModeSettings::from_editor_json(&null_field),
+            Some(EditorPlayModeSettings {
+                enter_play_mode_options_enabled: true,
+                enter_play_mode_options_value: 3,
+                play_mode_ram_cache: false,
+            })
+        );
+    }
+
+    #[test]
+    fn play_mode_ram_cache_deserializes_from_project_settings_get() {
+        let enabled = json!({
+            "enterPlayModeOptionsEnabled": false,
+            "enterPlayModeOptions": "None",
+            "enterPlayModeOptionsValue": 0,
+            "playModeRamCache": true
+        });
+        assert_eq!(
+            EditorPlayModeSettings::from_editor_json(&enabled),
+            Some(EditorPlayModeSettings {
+                enter_play_mode_options_enabled: false,
+                enter_play_mode_options_value: 0,
+                play_mode_ram_cache: true,
+            })
+        );
+
+        let disabled = json!({
+            "enterPlayModeOptionsEnabled": true,
+            "enterPlayModeOptions": "DisableDomainReload",
+            "enterPlayModeOptionsValue": 1,
+            "playModeRamCache": false
+        });
+        assert_eq!(
+            EditorPlayModeSettings::from_editor_json(&disabled),
+            Some(EditorPlayModeSettings {
+                enter_play_mode_options_enabled: true,
+                enter_play_mode_options_value: 1,
+                play_mode_ram_cache: false,
+            })
+        );
+    }
+
+    #[test]
+    fn editor_settings_patch_builds_exact_ram_cache_toggle_payloads() {
+        let base = EditorPlayModeSettings {
+            enter_play_mode_options_enabled: false,
+            enter_play_mode_options_value: 0,
+            play_mode_ram_cache: false,
+        };
+        assert_eq!(build_editor_settings_patch(false, false, base), None);
+
+        let toggled_on = EditorPlayModeSettings {
+            play_mode_ram_cache: true,
+            ..base
+        };
+        assert_eq!(
+            build_editor_settings_patch(false, true, toggled_on),
+            Some(json!({
+                "section": "editor",
+                "values": {
+                    "playModeRamCache": true
+                }
+            }))
+        );
+
+        let toggled_off = EditorPlayModeSettings {
+            play_mode_ram_cache: false,
+            ..toggled_on
+        };
+        assert_eq!(
+            build_editor_settings_patch(false, true, toggled_off),
+            Some(json!({
+                "section": "editor",
+                "values": {
+                    "playModeRamCache": false
+                }
+            }))
+        );
+
+        let reload_only = EditorPlayModeSettings {
+            enter_play_mode_options_enabled: true,
+            enter_play_mode_options_value: 2,
+            play_mode_ram_cache: true,
+        };
+        assert_eq!(
+            build_editor_settings_patch(true, false, reload_only),
+            Some(json!({
+                "section": "editor",
+                "values": {
+                    "enterPlayModeOptionsEnabled": true,
+                    "enterPlayModeOptions": 2
+                }
+            }))
+        );
     }
 }

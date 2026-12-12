@@ -961,3 +961,124 @@ fn virtualized_large_hierarchy_and_project_render_without_rebuilding_each_frame(
         r501.center().y - r500.center().y
     );
 }
+
+#[test]
+fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
+    use crate::state::ProjectSettingsSection;
+
+    let mut app = profile_fixture(EditorTab::ProjectSettings);
+    let out = stable_frame(&mut app);
+    interact_at(&mut app, label_rect(&out, "Find settings").center());
+    let mut raw = input(2);
+    raw.events.push(egui::Event::Text("ram cache".into()));
+    app.ui_frame(raw).textures_delta.clear();
+    stable_frame(&mut app);
+
+    assert_eq!(
+        app.state.settings_active_section,
+        ProjectSettingsSection::Editor
+    );
+    let req = app
+        .bridge
+        .pop_request()
+        .expect("project_settings_get for editor");
+    assert_eq!(req.tool, "project_settings_get");
+    assert_eq!(req.arguments, json!({ "section": "editor" }));
+    assert!(app.bridge.pop_request().is_none());
+
+    // Omitted playModeRamCache must default to OFF (false) and remain clickable when Override Reloads is OFF.
+    app.apply_response(GuiToolResponse {
+        tool: req.tool,
+        tag: req.tag,
+        output: ToolOutput::Json(json!({
+            "editor": {
+                "enterPlayModeOptionsEnabled": false,
+                "enterPlayModeOptions": "None",
+                "enterPlayModeOptionsValue": 0
+            }
+        })),
+    });
+    let out = stable_frame(&mut app);
+    let toggle_rect = label_rect(&out, "Play Mode RAM Cache (Optional)");
+    interact_at(&mut app, toggle_rect.center());
+
+    let set_on = app.bridge.pop_request().expect("toggle RAM cache ON");
+    assert_eq!(set_on.tool, "project_settings_set");
+    assert!(set_on.is_mutation);
+    assert_eq!(
+        set_on.arguments,
+        json!({ "section": "editor", "values": { "playModeRamCache": true } })
+    );
+    assert!(app.bridge.pop_request().is_none());
+
+    // SettingsWritten("editor") updates live state immediately without re-fetching.
+    app.apply_response(GuiToolResponse {
+        tool: set_on.tool,
+        tag: set_on.tag,
+        output: ToolOutput::Json(json!({
+            "editor": {
+                "enterPlayModeOptionsEnabled": false,
+                "enterPlayModeOptions": "None",
+                "enterPlayModeOptionsValue": 0,
+                "playModeRamCache": true
+            }
+        })),
+    });
+    let out = stable_frame(&mut app);
+    assert!(
+        app.bridge.pop_request().is_none(),
+        "SettingsWritten(editor) should update live page data without refetching"
+    );
+    assert_eq!(
+        app.state
+            .settings_page
+            .as_ref()
+            .and_then(|p| p.data.as_ref())
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|v| v.get("playModeRamCache"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // Toggle OFF and verify mutation payload + immediate live state reflection.
+    let toggle_rect = label_rect(&out, "Play Mode RAM Cache (Optional)");
+    interact_at(&mut app, toggle_rect.center());
+    let set_off = app.bridge.pop_request().expect("toggle RAM cache OFF");
+    assert_eq!(set_off.tool, "project_settings_set");
+    assert!(set_off.is_mutation);
+    assert_eq!(
+        set_off.arguments,
+        json!({ "section": "editor", "values": { "playModeRamCache": false } })
+    );
+    app.apply_response(GuiToolResponse {
+        tool: set_off.tool,
+        tag: set_off.tag,
+        output: ToolOutput::Json(json!({
+            "editor": {
+                "enterPlayModeOptionsEnabled": false,
+                "enterPlayModeOptions": "None",
+                "enterPlayModeOptionsValue": 0,
+                "playModeRamCache": false
+            }
+        })),
+    });
+    let out = stable_frame(&mut app);
+    assert!(app.bridge.pop_request().is_none());
+    assert_eq!(
+        app.state
+            .settings_page
+            .as_ref()
+            .and_then(|p| p.data.as_ref())
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|v| v.get("playModeRamCache"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    // Control: while playing, Project Settings -> Editor is disabled and emits no mutation.
+    app.state.status.is_playing = true;
+    let out = stable_frame(&mut app);
+    let toggle_rect = label_rect(&out, "Play Mode RAM Cache (Optional)");
+    interact_at(&mut app, toggle_rect.center());
+    assert!(app.bridge.pop_request().is_none());
+}

@@ -40,7 +40,7 @@ fn matches_section(section: ProjectSettingsSection, query: &str) -> bool {
     }
     match section {
         Player=>"android ios macos linux webgl server windows scripting defines version company resolution color space fullscreen",
-        Editor=>"enter play mode reload domain scene",
+        Editor => "enter play mode reload domain scene ram cache",
         Audio=>"volume voices sound speaker doppler",
         Time=>"fixed timestep scale particle",
         Graphics=>"ambient fog lighting",
