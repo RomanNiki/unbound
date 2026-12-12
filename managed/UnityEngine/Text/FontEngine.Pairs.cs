@@ -24,8 +24,23 @@ namespace UnityEngine.TextCore.LowLevel
         static GlyphPairAdjustmentRecord[] PairRecords(IEnumerable<uint> glyphs, int? lookup, bool exact, uint? second = null)
         {
             if (s_Face == null) return exact ? Array.Empty<GlyphPairAdjustmentRecord>() : null;
-            return FeatureRecords<PairJson, GlyphPairAdjustmentRecord>("font-pair-adjustments",
-                new { handle = s_Face.Handle, glyphs, lookup, second }, exact, ref s_PairAdjustmentRecords, PairAdjustment);
+            string req = WriteFeatureRequest(w =>
+            {
+                w.WriteNumber("handle", s_Face.Handle);
+                WriteGlyphList(w, "glyphs", glyphs);
+                if (lookup.HasValue) w.WriteNumber("lookup", lookup.Value);
+                else w.WriteNull("lookup");
+                if (second.HasValue) w.WriteNumber("second", second.Value);
+                else w.WriteNull("second");
+            });
+            return FeatureRecords("font-pair-adjustments", req, exact, ref s_PairAdjustmentRecords, static el =>
+            {
+                uint first = el.TryGetProperty("first", out var f) && f.ValueKind == JsonValueKind.Number ? f.GetUInt32() : 0u;
+                uint sec = el.TryGetProperty("second", out var s) && s.ValueKind == JsonValueKind.Number ? s.GetUInt32() : 0u;
+                int[] fv = el.TryGetProperty("firstValues", out var fp) && fp.ValueKind == JsonValueKind.Array ? ReadIntArray(fp) : new int[4];
+                int[] sv = el.TryGetProperty("secondValues", out var sp) && sp.ValueKind == JsonValueKind.Array ? ReadIntArray(sp) : new int[4];
+                return new GlyphPairAdjustmentRecord(PairAdjustment(first, fv), PairAdjustment(sec, sv));
+            });
         }
 
         static GlyphPairAdjustmentRecord[] UnindexedPairRecords(List<uint> glyphs)
@@ -133,12 +148,27 @@ namespace UnityEngine.TextCore.LowLevel
 
         static IEnumerable<GlyphPairAdjustmentRecord> ReadLegacyPairs(bool unscaled)
         {
-            var source = JsonSerializer.Deserialize<float[][]>(Native.Call("font-legacy-kerning",
-                JsonSerializer.Serialize(new { handle = s_Face.Handle, pixels = FaceSize, unscaled })));
-            foreach (var pair in source)
-                yield return new GlyphPairAdjustmentRecord(
-                    new GlyphAdjustmentRecord((uint)pair[0], new GlyphValueRecord(0, 0, pair[2], 0)),
-                    new GlyphAdjustmentRecord((uint)pair[1], default));
+            string req = $"{{\"handle\":{s_Face.Handle},\"pixels\":{FaceSize},\"unscaled\":{(unscaled ? "true" : "false")}}}";
+            string reply = Native.Call("font-legacy-kerning", req);
+            var list = new List<GlyphPairAdjustmentRecord>();
+            using (var doc = JsonDocument.Parse(reply))
+            {
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var pair in doc.RootElement.EnumerateArray())
+                    {
+                        if (pair.ValueKind != JsonValueKind.Array || pair.GetArrayLength() < 3) continue;
+                        var it = pair.EnumerateArray();
+                        it.MoveNext(); float p0 = it.Current.GetSingle();
+                        it.MoveNext(); float p1 = it.Current.GetSingle();
+                        it.MoveNext(); float p2 = it.Current.GetSingle();
+                        list.Add(new GlyphPairAdjustmentRecord(
+                            new GlyphAdjustmentRecord((uint)p0, new GlyphValueRecord(0, 0, p2, 0)),
+                            new GlyphAdjustmentRecord((uint)p1, default)));
+                    }
+                }
+            }
+            return list;
         }
 
         static GlyphPairAdjustmentRecord LegacyPairRecord(uint first, uint second) =>

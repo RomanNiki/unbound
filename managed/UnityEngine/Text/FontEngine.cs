@@ -118,7 +118,6 @@ namespace UnityEngine.TextCore.LowLevel
             internal FaceJson Info;
         }
 
-        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
         static readonly Dictionary<ulong, FaceJson> s_Descriptions = new Dictionary<ulong, FaceJson>();
         static LoadedFace s_Face;
         /// <summary>The face size in whole pixels per em, as FreeType sizes it.</summary>
@@ -164,7 +163,7 @@ namespace UnityEngine.TextCore.LowLevel
         public static FontEngineError LoadFontFace(string filePath, float pointSize, int faceIndex)
         {
             if (string.IsNullOrEmpty(filePath) || !System.IO.File.Exists(filePath)) return FontEngineError.Invalid_File_Path;
-            var source = NativeGlyphSource.Open(new { file = filePath, faceIndex }, quiet: true);
+            var source = NativeGlyphSource.OpenFile(filePath, faceIndex, quiet: true);
             if (source == null) return FontEngineError.Invalid_File_Format;
             return Load(new LoadedFace { Handle = source.Handle, FilePath = filePath, FaceIndex = faceIndex }, pointSize);
         }
@@ -176,7 +175,7 @@ namespace UnityEngine.TextCore.LowLevel
         public static FontEngineError LoadFontFace(byte[] sourceFontFile, float pointSize, int faceIndex)
         {
             if (sourceFontFile == null || sourceFontFile.Length == 0) return FontEngineError.Invalid_File;
-            var source = NativeGlyphSource.Open(new { data = Convert.ToBase64String(sourceFontFile), faceIndex }, quiet: true);
+            var source = NativeGlyphSource.OpenData(Convert.ToBase64String(sourceFontFile), faceIndex, quiet: true);
             if (source == null) return FontEngineError.Invalid_File_Format;
             return Load(new LoadedFace { Handle = source.Handle, Data = sourceFontFile, FaceIndex = faceIndex }, pointSize);
         }
@@ -218,7 +217,26 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Descriptions.TryGetValue(handle, out var info)) return info;
             try
             {
-                info = JsonSerializer.Deserialize<FaceJson>(Native.Call("font-face", JsonSerializer.Serialize(new { handle })), s_Json);
+                string reply = Native.Call("font-face", $"{{\"handle\":{handle}}}");
+                using var doc = JsonDocument.Parse(reply);
+                var r = doc.RootElement;
+                info = new FaceJson();
+                if (r.TryGetProperty("unitsPerEm", out var p) && p.ValueKind == JsonValueKind.Number) info.UnitsPerEm = p.GetInt32();
+                if (r.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) info.Ascender = p.GetInt32();
+                if (r.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) info.Descender = p.GetInt32();
+                if (r.TryGetProperty("lineGap", out p) && p.ValueKind == JsonValueKind.Number) info.LineGap = p.GetInt32();
+                if (r.TryGetProperty("family", out p) && p.ValueKind == JsonValueKind.String) info.Family = p.GetString();
+                if (r.TryGetProperty("style", out p) && p.ValueKind == JsonValueKind.String) info.Style = p.GetString();
+                if (r.TryGetProperty("underline", out p) && p.ValueKind == JsonValueKind.Array)
+                {
+                    var arr = new int[p.GetArrayLength()];
+                    int idx = 0;
+                    foreach (var el in p.EnumerateArray()) arr[idx++] = el.GetInt32();
+                    info.Underline = arr;
+                }
+                if (r.TryGetProperty("glyphCount", out p) && p.ValueKind == JsonValueKind.Number) info.GlyphCount = p.GetInt32();
+                if (r.TryGetProperty("faceCount", out p) && p.ValueKind == JsonValueKind.Number) info.FaceCount = p.GetInt32();
+                if (r.TryGetProperty("color", out p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)) info.Color = p.GetBoolean();
             }
             catch (Exception)
             {
@@ -256,7 +274,21 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Strikes.TryGetValue((handle, pixels), out var strike)) return strike;
             try
             {
-                strike = JsonSerializer.Deserialize<StrikeJson>(Native.Call("font-strike", JsonSerializer.Serialize(new { handle, pixels })), s_Json);
+                string reply = Native.Call("font-strike", $"{{\"handle\":{handle},\"pixels\":{pixels}}}");
+                using var doc = JsonDocument.Parse(reply);
+                var r = doc.RootElement;
+                if (r.ValueKind == JsonValueKind.Object)
+                {
+                    strike = new StrikeJson();
+                    if (r.TryGetProperty("pointSize", out var p) && p.ValueKind == JsonValueKind.Number) strike.PointSize = p.GetInt32();
+                    if (r.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) strike.Ascender = p.GetSingle();
+                    if (r.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) strike.Descender = p.GetSingle();
+                    if (r.TryGetProperty("lineHeight", out p) && p.ValueKind == JsonValueKind.Number) strike.LineHeight = p.GetSingle();
+                }
+                else
+                {
+                    strike = null;
+                }
             }
             catch (Exception)
             {
@@ -278,10 +310,9 @@ namespace UnityEngine.TextCore.LowLevel
                 var info = s_Face.Info;
                 if (i != s_Face.FaceIndex)
                 {
-                    object request = s_Face.FilePath != null
-                        ? new { file = s_Face.FilePath, faceIndex = i }
-                        : new { data = Convert.ToBase64String(s_Face.Data), faceIndex = i };
-                    var source = NativeGlyphSource.Open(request, quiet: true);
+                    var source = s_Face.FilePath != null
+                        ? NativeGlyphSource.OpenFile(s_Face.FilePath, i, quiet: true)
+                        : NativeGlyphSource.OpenData(Convert.ToBase64String(s_Face.Data), i, quiet: true);
                     info = source != null ? Describe(source.Handle) : null;
                 }
                 if (info != null) names.Add(info.Family + " - " + info.Style);
@@ -658,8 +689,35 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Face == null) return new List<int[]>();
             try
             {
-                var request = JsonSerializer.Serialize(new { handle = s_Face.Handle, firsts, seconds });
-                return JsonSerializer.Deserialize<List<int[]>>(Native.Call("font-kerning", request)) ?? new List<int[]>();
+                using var ms = new System.IO.MemoryStream(128);
+                using (var w = new Utf8JsonWriter(ms))
+                {
+                    w.WriteStartObject();
+                    w.WriteNumber("handle", s_Face.Handle);
+                    w.WriteStartArray("firsts");
+                    foreach (var v in firsts) w.WriteNumberValue(v);
+                    w.WriteEndArray();
+                    w.WriteStartArray("seconds");
+                    foreach (var v in seconds) w.WriteNumberValue(v);
+                    w.WriteEndArray();
+                    w.WriteEndObject();
+                }
+                var request = System.Text.Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                var reply = Native.Call("font-kerning", request);
+                var list = new List<int[]>();
+                using var doc = JsonDocument.Parse(reply);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in doc.RootElement.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.Array) continue;
+                        var pair = new int[item.GetArrayLength()];
+                        int idx = 0;
+                        foreach (var n in item.EnumerateArray()) pair[idx++] = n.GetInt32();
+                        list.Add(pair);
+                    }
+                }
+                return list;
             }
             catch (Exception)
             {

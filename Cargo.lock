@@ -5409,7 +5409,6 @@ dependencies = [
 name = "unbound-android"
 version = "6.0.1"
 dependencies = [
- "ab_glyph",
  "android-activity",
  "anyhow",
  "ash",
@@ -5657,6 +5656,7 @@ dependencies = [
  "unbound-scene",
  "unbound-shaders",
  "unbound-world",
+ "unbound-yaml",
  "wgpu",
 ]
 
@@ -5688,6 +5688,7 @@ dependencies = [
 name = "unbound-mobile-runtime"
 version = "6.0.1"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "libc",
  "serde",

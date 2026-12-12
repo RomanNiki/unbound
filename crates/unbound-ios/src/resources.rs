@@ -350,11 +350,64 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
     *slot = next;
 }
 
-/// Handles iOS native resource/asset/shader/builtin JSON RPC calls.
+/// Resolves a packed iOS font file by asset GUID (`Data/unbound/fonts/<guid>.{ttf,otf,ttc}` or
+/// `resources.json` `raw_path`).
+pub fn resolve_font_guid(guid: &str) -> Option<PathBuf> {
+    let g_lower = guid.to_ascii_lowercase();
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = idx.assets_by_guid.get(&g_lower)
+        && !entry.raw_path.is_empty()
+        && let Ok(p) = idx.resolve_unbound_file(&entry.raw_path)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let fonts_dir = idx.data_dir.join("unbound").join("fonts");
+    for ext in ["ttf", "otf", "ttc"] {
+        let candidate = fonts_dir.join(format!("{g_lower}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves a packed iOS font file by Unity asset path or relative bundle path.
+pub fn resolve_font_path(path: &str) -> Option<PathBuf> {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = idx.assets_by_path.get(&norm)
+        && !entry.raw_path.is_empty()
+        && let Ok(p) = idx.resolve_unbound_file(&entry.raw_path)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    if let Ok(p) = idx.resolve_unbound_file(path)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    None
+}
+
+/// Handles iOS native resource/asset/shader/builtin/font JSON RPC calls.
 /// Returns `None` if `method` belongs to another subsystem.
 pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>> {
     if let Some(res) = crate::unified_render::handle_render_call(method, request) {
         return Some(res);
+    }
+    if let Some(res) = unbound_mobile_runtime::fonts::handle_font_call(
+        method,
+        request,
+        resolve_font_guid,
+        resolve_font_path,
+    ) {
+        return Some(res.map_err(|e| anyhow::anyhow!(e)));
     }
     match method {
         "asset-info" => Some(handle_asset_info(request)),
@@ -602,10 +655,13 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
     if path_or_guid.starts_with("bundle:") || path_or_guid.starts_with("umesh:") {
         return crate::bundles::load_documents(path_or_guid);
     }
+    if path_or_guid.starts_with("meta:") {
+        return Ok(unbound_scene::encode_documents(&[]));
+    }
     let key = path_or_guid.strip_prefix("raw:").unwrap_or(path_or_guid);
     let normalized = key.replace('\\', "/").to_ascii_lowercase();
 
-    let (doc_rel, full_path) = {
+    let resolved: Option<(String, PathBuf)> = {
         let idx = index()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -631,12 +687,44 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
                     .ends_with(".udoc")
                     .then(|| key.to_string())
             });
-        let Some(rel) = rel else {
-            bail!("packed document '{path_or_guid}' not found");
-        };
-        let full = idx.resolve_unbound_file(&rel)?;
-        (rel, full)
+        if let Some(rel) = rel {
+            let full = idx.resolve_unbound_file(&rel)?;
+            Some((rel, full))
+        } else if !idx.data_dir.as_os_str().is_empty() {
+            // Fall back to YAML files under `Data/unbound/` (such as `ProjectSettings/*.asset`
+            // read by `GraphicsSettings`, `QualitySettings`, `Physics2DSettings`, `DynamicsManager`).
+            let unbound_dir = idx.data_dir.join("unbound");
+            let candidate = PathBuf::from(key);
+            let direct = if candidate.is_absolute() {
+                candidate
+            } else {
+                unbound_dir.join(key)
+            };
+            if direct.is_file()
+                && let (Ok(canon_root), Ok(canon_file)) =
+                    (unbound_dir.canonicalize(), direct.canonicalize())
+                && canon_file.starts_with(&canon_root)
+            {
+                Some((String::new(), canon_file))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
+
+    let Some((doc_rel, full_path)) = resolved else {
+        bail!("packed document '{path_or_guid}' not found");
+    };
+
+    if doc_rel.is_empty() {
+        let text = std::fs::read_to_string(&full_path)
+            .with_context(|| format!("reading YAML document {}", full_path.display()))?;
+        let docs = unbound_yaml::parse_documents(&text)
+            .with_context(|| format!("parsing YAML document {}", full_path.display()))?;
+        return Ok(unbound_scene::encode_documents(&docs));
+    }
 
     if doc_rel.to_ascii_lowercase().ends_with(".umesh") {
         return crate::bundles::load_documents(&format!("umesh:{doc_rel}"));

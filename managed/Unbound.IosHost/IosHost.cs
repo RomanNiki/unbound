@@ -189,6 +189,15 @@ namespace Unbound.IosHost
         static extern void* unbound_ios_world_api();
 
         [DllImport("__Internal")]
+        static extern int unbound_ios_font_glyph(ulong font, uint codepoint, float size, int style, GlyphInfo* outInfo, NativeBuffer* outBuf);
+
+        [DllImport("__Internal")]
+        static extern uint unbound_ios_font_glyph_index(ulong font, uint codepoint);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_font_render_glyph(ulong font, uint glyph, int pixelSize, int loadFlags, int renderMode, int padding, TextCoreGlyphInfo* outInfo, NativeBuffer* outBuf);
+
+        [DllImport("__Internal")]
         static extern int unbound_ios_decode_image(
             byte* data,
             int dataLen,
@@ -256,6 +265,18 @@ namespace Unbound.IosHost
         [UnmanagedCallersOnly]
         static void* WorldApiTrampoline() => unbound_ios_world_api();
 
+        [UnmanagedCallersOnly]
+        static int FontGlyphTrampoline(ulong font, uint codepoint, float size, int style, GlyphInfo* outInfo, NativeBuffer* outBuf) =>
+            unbound_ios_font_glyph(font, codepoint, size, style, outInfo, outBuf);
+
+        [UnmanagedCallersOnly]
+        static uint FontGlyphIndexTrampoline(ulong font, uint codepoint) =>
+            unbound_ios_font_glyph_index(font, codepoint);
+
+        [UnmanagedCallersOnly]
+        static int FontRenderGlyphTrampoline(ulong font, uint glyph, int pixelSize, int loadFlags, int renderMode, int padding, TextCoreGlyphInfo* outInfo, NativeBuffer* outBuf) =>
+            unbound_ios_font_render_glyph(font, glyph, pixelSize, loadFlags, renderMode, padding, outInfo, outBuf);
+
         static string ReadUtf8(byte* ptr)
         {
             if (ptr == null) return "";
@@ -292,6 +313,9 @@ namespace Unbound.IosHost
                     FreeBuffer = &FreeBufferTrampoline,
                     LoadDocuments = &LoadDocumentsTrampoline,
                     ImageDecode = &ImageDecodeTrampoline,
+                    FontGlyph = &FontGlyphTrampoline,
+                    FontGlyphIndex = &FontGlyphIndexTrampoline,
+                    FontRenderGlyph = &FontRenderGlyphTrampoline,
                     JobsApi = &JobsApiTrampoline,
                     WorldApi = &WorldApiTrampoline,
                 };
@@ -380,6 +404,7 @@ namespace Unbound.IosHost
 
                 Time.ResetForPlayMode();
                 PlayerLoopDriver.EnsureInitializedForStandalone();
+                UnityEngine.Rendering.GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
                 IosResourceLoader.PreloadPlayerAssets();
 
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.SubsystemRegistration);

@@ -10,7 +10,7 @@
 pub mod asset_pack;
 pub mod audio;
 pub mod bundles;
-pub mod fonts;
+pub use unbound_mobile_runtime::fonts;
 pub mod jni_bridge;
 pub mod managed_host;
 pub mod plugins;
@@ -48,6 +48,66 @@ mod logcat {
 
     pub fn error(msg: &str) {
         write(ANDROID_LOG_ERROR, msg);
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_tracing {
+    use std::fmt;
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
+
+    struct MsgVisitor(String);
+    impl Visit for MsgVisitor {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            } else {
+                let _ = fmt::write(&mut self.0, format_args!(" {}={value}", field.name()));
+            }
+        }
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                let _ = fmt::write(&mut self.0, format_args!("{value:?}"));
+            } else {
+                let _ = fmt::write(&mut self.0, format_args!(" {}={value:?}", field.name()));
+            }
+        }
+    }
+
+    struct AndroidTracingSubscriber;
+    impl Subscriber for AndroidTracingSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let meta = event.metadata();
+            if *meta.level() > Level::WARN {
+                return;
+            }
+            let mut v = MsgVisitor(String::new());
+            event.record(&mut v);
+            let msg = format!("[{}][{}] {}", meta.level(), meta.target(), v.0);
+            if *meta.level() == Level::ERROR {
+                crate::android_log_error(&msg);
+            } else {
+                crate::android_log_warn(&msg);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    pub(crate) fn install() {
+        let _ = tracing::subscriber::set_global_default(AndroidTracingSubscriber);
     }
 }
 
@@ -406,6 +466,7 @@ mod app_loop {
     /// Native entry point invoked by `android.app.NativeActivity` / `UnityPlayerActivity`.
     #[unsafe(no_mangle)]
     pub fn android_main(app: AndroidApp) {
+        crate::android_tracing::install();
         std::panic::set_hook(Box::new(|info| {
             let bt = format_android_backtrace();
             crate::android_log_error(&format!("Unbound panic: {info}\n{bt}"));

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Shared platform-neutral mobile engine runtime (software audio mixer, bundles/assets, input & lifecycle) for Android and iOS"
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow.workspace = true
 libc = "0.2"
 serde.workspace = true

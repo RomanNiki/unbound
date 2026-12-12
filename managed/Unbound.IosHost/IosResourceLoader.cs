@@ -57,7 +57,6 @@ namespace Unbound.IosHost
             // resolve through ImportPackedShader cleanly.
             AssetImporters.EnsureRegistered();
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
-            AssetDatabaseRuntime.Importers["font"] = ImportPackedFont;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
             AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
 
@@ -376,21 +375,6 @@ namespace Unbound.IosHost
             }
             var file = new LoadedFile { MainObject = asset };
             file.Objects[4900000] = asset;
-            return file;
-        }
-
-        static LoadedFile ImportPackedFont(AssetDatabaseRuntime.AssetInfo info)
-        {
-            string name = Path.GetFileNameWithoutExtension(info.Path);
-            if (string.IsNullOrEmpty(name)) name = info.Guid;
-            Font font;
-            using (ObjectRegistry.AsAssets())
-            {
-                font = new Font(name);
-                font.IsPersistentAsset = true;
-            }
-            var file = new LoadedFile { MainObject = font };
-            file.Objects[12800000] = font;
             return file;
         }
 

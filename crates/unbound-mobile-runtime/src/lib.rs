@@ -7,5 +7,6 @@
 pub mod assets;
 pub mod audio;
 pub mod bundles;
+pub mod fonts;
 pub mod input;
 pub mod lifecycle;

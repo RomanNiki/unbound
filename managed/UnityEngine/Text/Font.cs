@@ -92,7 +92,7 @@ namespace UnityEngine
             if (string.IsNullOrEmpty(System.IO.Path.GetDirectoryName(name ?? "")))
                 m_LineSpacing = NewFontLineSpacing;
             else
-                InitFromSource(NativeGlyphSource.Open(new { file = name }), 16, System.IO.Path.GetFileNameWithoutExtension(name));
+                InitFromSource(NativeGlyphSource.OpenFile(name), 16, System.IO.Path.GetFileNameWithoutExtension(name));
         }
 
         /// <summary>The line spacing of a font made by <c>new Font(name)</c>, in pixels (measured:
@@ -185,7 +185,7 @@ namespace UnityEngine
         public static Font CreateDynamicFontFromOSFont(string[] fontnames, int size)
         {
             var names = fontnames ?? Array.Empty<string>();
-            var font = new Font(NativeGlyphSource.Open(new { names }), size, names.Length > 0 ? names[0] : "");
+            var font = new Font(NativeGlyphSource.OpenNames(names), size, names.Length > 0 ? names[0] : "");
             font.m_FontNames = (string[])names.Clone();
             return font;
         }
@@ -243,8 +243,40 @@ namespace UnityEngine
             if (s_OsFonts != null) return s_OsFonts;
             try
             {
-                s_OsFonts = JsonSerializer.Deserialize<OsFontList>(Native.Call("font-os-fonts", "{}"),
-                    new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                string reply = Native.Call("font-os-fonts", "{}");
+                using var doc = JsonDocument.Parse(reply);
+                var r = doc.RootElement;
+                var list = new OsFontList();
+                if (r.TryGetProperty("names", out var p) && p.ValueKind == JsonValueKind.Array)
+                {
+                    var arr = new string[p.GetArrayLength()];
+                    int i = 0;
+                    foreach (var el in p.EnumerateArray()) arr[i++] = el.ValueKind == JsonValueKind.String ? (el.GetString() ?? "") : "";
+                    list.Names = arr;
+                }
+                if (r.TryGetProperty("paths", out p) && p.ValueKind == JsonValueKind.Array)
+                {
+                    var arr = new string[p.GetArrayLength()];
+                    int i = 0;
+                    foreach (var el in p.EnumerateArray()) arr[i++] = el.ValueKind == JsonValueKind.String ? (el.GetString() ?? "") : "";
+                    list.Paths = arr;
+                }
+                if (r.TryGetProperty("faces", out p) && p.ValueKind == JsonValueKind.Array)
+                {
+                    var arr = new OsFace[p.GetArrayLength()];
+                    int i = 0;
+                    foreach (var el in p.EnumerateArray())
+                    {
+                        var f = new OsFace();
+                        if (el.TryGetProperty("family", out var fp) && fp.ValueKind == JsonValueKind.String) f.Family = fp.GetString();
+                        if (el.TryGetProperty("style", out fp) && fp.ValueKind == JsonValueKind.String) f.Style = fp.GetString();
+                        if (el.TryGetProperty("path", out fp) && fp.ValueKind == JsonValueKind.String) f.Path = fp.GetString();
+                        if (el.TryGetProperty("index", out fp) && fp.ValueKind == JsonValueKind.Number) f.Index = fp.GetInt32();
+                        arr[i++] = f;
+                    }
+                    list.Faces = arr;
+                }
+                s_OsFonts = list;
             }
             catch (Exception)
             {
