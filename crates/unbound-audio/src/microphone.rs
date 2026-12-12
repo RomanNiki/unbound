@@ -14,9 +14,11 @@
 use crate::mixer::ClipStore;
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::Mutex;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
 

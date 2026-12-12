@@ -365,8 +365,8 @@ namespace Unbound.IosHost
                 var pluginDllMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 LoadManifest(s_DataDir, scriptMap, pluginDllMap);
 
-                IosRenderBridge.LoadAssetIndex(s_DataDir);
                 IosResourceLoader.Initialize(s_DataDir, scriptMap, pluginDllMap);
+                IosRenderBridge.LoadAssetIndex(s_DataDir);
                 if (IosResourceLoader.Scenes.Count > 0)
                 {
                     ProjectInfo.BuildScenes.Clear();
