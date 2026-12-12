@@ -585,6 +585,11 @@ namespace UnityEngine
             return new Quaternion(rotation.x * y * z, rotation.y * x * z, rotation.z * x * y, rotation.w);
         }
 
+        /// <summary>Set on the hierarchy root when a RectTransform layout field was written directly
+        /// (e.g., deserialization/CopyFrom on an attached node) without syncing descendant `LocalPos`
+        /// slots in the native hierarchy slab.</summary>
+        internal bool m_RectHeaderPosDirty;
+
         internal void EnsureWorld()
         {
             SyncJobs();
@@ -592,7 +597,21 @@ namespace UnityEngine
             if (h == null) return;
             if ((h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) == 0) return;
             if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
-                root.SyncRectLocalPositionsSubtree();
+            {
+                var r = root;
+                if (r.m_RectHeaderPosDirty)
+                {
+                    r.m_RectHeaderPosDirty = false;
+                    r.SyncRectLocalPositionsSubtree();
+                }
+                else
+                {
+                    // Runtime RectTransform layout edits already sync affected subtrees on write
+                    // (MarkChanged / MarkParentChangedRectSubtree / hierarchy rebuild), so an
+                    // upward ancestor sync suffices instead of walking the entire Canvas subtree.
+                    SyncRectLocalPositionsUpward();
+                }
+            }
             TransformWorldNative.EnsureWorld(h, (uint)m_Slot, Compat.TransformLocalPoseMatrixMeasured);
         }
 
@@ -836,9 +855,12 @@ namespace UnityEngine
             if (poseChanged && deferDirty && sameParent)
                 QueuePendingDirty();
             var h = m_Header;
+            bool rectLayoutChanged = layoutChanged;
             if (h != null)
             {
                 bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+                if (hasRect && !rectLayoutChanged && root.m_RectHeaderPosDirty)
+                    rectLayoutChanged = true;
                 if (this is RectTransform) SyncRectLocalPositionToHeader();
                 if (m_Children.Count == 0)
                 {
@@ -851,7 +873,7 @@ namespace UnityEngine
                     if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
                     if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
                 }
-                else if (hasRect)
+                else if (hasRect && rectLayoutChanged)
                 {
                     // RectTransform dimension listeners expect depth-first dirtying so a child's
                     // callback sees its own descendants updated while later siblings are not yet traversed.
@@ -869,6 +891,7 @@ namespace UnityEngine
                 else
                 {
                     TransformWorldNative.MarkSubtreeDirty(h, (uint)m_Slot, poseChanged);
+                    if (hasRect) RenderWorldNative.BumpTransformEpoch();
                     if (ObjectDispatch.HasTransformTracking)
                         NotifyObjectDispatchSubtree();
                     if (FrameBuilder.IsMotionSeeded)
@@ -885,7 +908,7 @@ namespace UnityEngine
                 for (int i = 0; i < m_Children.Count; i++)
                     m_Children[i].MarkParentChangedDetached(poseChanged);
             }
-            OnLocalChanged();
+            OnLocalChanged(rectLayoutChanged);
         }
 
         internal void MarkParentChanged(bool poseChanged)
@@ -1030,6 +1053,8 @@ namespace UnityEngine
         internal virtual void OnParentChanged() { }
 
         internal virtual void OnLocalChanged() { }
+
+        internal virtual void OnLocalChanged(bool layoutChanged) => OnLocalChanged();
 
         /// <summary>Children or the parent changed (layout and canvas bookkeeping listen).</summary>
         internal virtual void OnHierarchyChanged() { }

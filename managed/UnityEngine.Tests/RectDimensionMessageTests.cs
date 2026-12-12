@@ -111,5 +111,88 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(oldParent.gameObject); Object.DestroyImmediate(newParent.gameObject); }
         }
+
+        [Fact]
+        public void PureRotationAndScaleSkipDimensionCallbacksWhileParentSizeDeltaStillPropagates()
+        {
+            var events = new List<string>();
+            var canvas = Rect("canvas", null, events);
+            canvas.sizeDelta = new Vector2(400, 300);
+            var spinner = Rect("spinner", canvas, events);
+            spinner.anchorMin = spinner.anchorMax = new Vector2(0.5f, 0.5f);
+            spinner.sizeDelta = new Vector2(100, 60);
+            spinner.anchoredPosition = new Vector2(20, 10);
+            var stretched = Rect("stretched", spinner, events, stretch: true);
+            var corner = Rect("corner", stretched, events);
+            corner.anchorMin = corner.anchorMax = Vector2.one;
+            corner.sizeDelta = new Vector2(10, 10);
+            try
+            {
+                Assert.Equal(new Vector3(70, 40, 0), corner.position);
+                events.Clear();
+
+                // Fast path: Rotate and localScale update world transforms without firing dimension callbacks.
+                spinner.Rotate(0f, 0f, 90f, Space.Self);
+                Assert.Empty(events);
+                var rotatedPos = corner.position;
+                Assert.True(Mathf.Abs(rotatedPos.x - (20f - 30f)) < 1e-3f, $"expected x=-10, got {rotatedPos}");
+                Assert.True(Mathf.Abs(rotatedPos.y - (10f + 50f)) < 1e-3f, $"expected y=60, got {rotatedPos}");
+
+                spinner.localScale = new Vector3(2f, 2f, 1f);
+                Assert.Empty(events);
+                var scaledPos = corner.position;
+                Assert.True(Mathf.Abs(scaledPos.x - (20f - 60f)) < 1e-3f, $"expected x=-40, got {scaledPos}");
+                Assert.True(Mathf.Abs(scaledPos.y - (10f + 100f)) < 1e-3f, $"expected y=110, got {scaledPos}");
+
+                // Control: changing parent sizeDelta still propagates through stretched descendants and fires callbacks.
+                spinner.localRotation = Quaternion.identity;
+                spinner.localScale = Vector3.one;
+                events.Clear();
+                spinner.sizeDelta = new Vector2(200, 120);
+                Assert.Contains("spinner.rect", events);
+                Assert.Contains("stretched.rect", events);
+                Assert.Equal(new Vector3(120, 70, 0), corner.position);
+            }
+            finally { Object.DestroyImmediate(canvas.gameObject); }
+        }
+
+        [Fact]
+        public void AttachedReadSerializedAndTransformToRectTransformSyncChildWorldPositions()
+        {
+            var events = new List<string>();
+            var rootGo = new GameObject("plainRoot");
+            var child = Rect("child", rootGo.transform, events);
+            child.anchorMin = child.anchorMax = Vector2.one;
+            try
+            {
+                // Promoting a plain Transform parent to RectTransform updates child world positions.
+                var promoted = rootGo.AddComponent<RectTransform>();
+                promoted.sizeDelta = new Vector2(100, 80);
+                Assert.Equal(new Vector3(50, 40, 0), child.position);
+
+                // Direct ReadSerialized on an attached RectTransform marks the header dirty so EnsureWorld syncs children.
+                static Unbound.Runtime.YNode S(string v) => new Unbound.Runtime.YNode { Kind = Unbound.Runtime.YKind.Scalar, Scalar = v };
+                static Unbound.Runtime.YNode M(params (string k, Unbound.Runtime.YNode v)[] entries)
+                {
+                    var ks = new string[entries.Length];
+                    var vs = new Unbound.Runtime.YNode[entries.Length];
+                    for (int i = 0; i < entries.Length; i++) { ks[i] = entries[i].k; vs[i] = entries[i].v; }
+                    return new Unbound.Runtime.YNode { Kind = Unbound.Runtime.YKind.Map, Keys = ks, Values = vs };
+                }
+                var body = M(
+                    ("m_LocalRotation", M(("x", S("0")), ("y", S("0")), ("z", S("0")), ("w", S("1")))),
+                    ("m_LocalPosition", M(("x", S("0")), ("y", S("0")), ("z", S("0")))),
+                    ("m_LocalScale", M(("x", S("1")), ("y", S("1")), ("z", S("1")))),
+                    ("m_AnchorMin", M(("x", S("0.5")), ("y", S("0.5")))),
+                    ("m_AnchorMax", M(("x", S("0.5")), ("y", S("0.5")))),
+                    ("m_AnchoredPosition", M(("x", S("0")), ("y", S("0")))),
+                    ("m_SizeDelta", M(("x", S("200")), ("y", S("100")))),
+                    ("m_Pivot", M(("x", S("0.5")), ("y", S("0.5")))));
+                promoted.ReadSerialized(body, null);
+                promoted.MarkChanged();
+                Assert.Equal(new Vector3(100, 50, 0), child.position);
+            }
+            finally { Object.DestroyImmediate(rootGo); }
+        }
     }
 }

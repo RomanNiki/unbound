@@ -33,8 +33,12 @@ namespace UnityEngine
         public Rect rect
         {
             get
-            { MainThreadCheck.Check("get_rect");
-                var size = ParentSize() * (m_AnchorMax - m_AnchorMin) + m_SizeDelta;
+            {
+                MainThreadCheck.Check("get_rect");
+                var anchorSpan = m_AnchorMax - m_AnchorMin;
+                var size = (anchorSpan.x == 0f && anchorSpan.y == 0f)
+                    ? m_SizeDelta
+                    : ParentSize() * anchorSpan + m_SizeDelta;
                 return new Rect(-m_Pivot.x * size.x, -m_Pivot.y * size.y, size.x, size.y);
             }
         }
@@ -267,6 +271,11 @@ namespace UnityEngine
 
         internal override void OnLocalChanged() => NotifyIfRectChanged();
 
+        internal override void OnLocalChanged(bool layoutChanged)
+        {
+            if (layoutChanged || !m_HasLastRect) NotifyIfRectChanged();
+        }
+
         internal override void OnParentChanged() => NotifyIfRectChanged();
 
         internal override void OnHierarchyChanged() => NotifyIfRectChanged();
@@ -300,6 +309,7 @@ namespace UnityEngine
             m_SizeDelta = s.m_SizeDelta;
             m_Pivot = s.m_Pivot;
             m_LocalPosition = s.m_LocalPosition;
+            MarkAttachedRectHeaderDirty();
         }
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
@@ -311,6 +321,16 @@ namespace UnityEngine
             m_SizeDelta = body.Vector2("m_SizeDelta");
             m_Pivot = body.Get("m_Pivot") != null ? body.Vector2("m_Pivot") : new Vector2(0.5f, 0.5f);
             InitializePoseSnapshot();
+            MarkAttachedRectHeaderDirty();
+        }
+
+        unsafe void MarkAttachedRectHeaderDirty()
+        {
+            if (m_Header != null)
+            {
+                SyncRectLocalPositionToHeader();
+                root.m_RectHeaderPosDirty = true;
+            }
         }
 
         /// <summary>The Transform's fields, then those <see cref="ReadSerialized"/> reads, as a

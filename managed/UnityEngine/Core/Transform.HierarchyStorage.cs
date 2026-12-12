@@ -275,7 +275,10 @@ namespace UnityEngine
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].AppendDetachedSubtreeTo(rootHeader, rootSlot);
             if ((rootHeader->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+            {
+                m_RectHeaderPosDirty = false;
                 SyncRectLocalPositionsSubtree();
+            }
         }
 
         void SnapshotAndCollectForeignHeaders(
@@ -575,6 +578,7 @@ namespace UnityEngine
                     gainedRect = (prevHeader->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) == 0;
                     prevHeader->NodeFlags[prevSlot] |= TransformHierarchyHeader.NodeFlagIsRect;
                     prevHeader->Flags |= TransformHierarchyHeader.HierarchyFlagHasRect;
+                    root.m_RectHeaderPosDirty = true;
                 }
                 if (gainedRect) root.SyncRenderWorldLinkSubtree();
                 else SyncRenderWorldLink();
