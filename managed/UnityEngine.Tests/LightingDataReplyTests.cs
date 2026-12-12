@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine;
@@ -8,6 +9,7 @@ namespace Unbound.Tests
 {
     /// <summary>The lighting data reply's floats and renderer entries (the values
     /// tests/projects/lightingdatanan records in the Editor).</summary>
+    [Collection("Frames")]
     public class LightingDataReplyTests
     {
         static JsonElement Json(string text) => JsonDocument.Parse(text).RootElement;
@@ -28,13 +30,17 @@ namespace Unbound.Tests
         [Fact]
         public void RendererEntriesKeepProbeLitIndexAndNonFiniteScaleOffset()
         {
+            int renderersBefore = RenderRegistry.Renderers.Count;
+            var owned = new List<GameObject>();
             LightmapSettings.Reset();
             try
             {
                 var file = new LoadedFile();
                 MeshRenderer Renderer(long id)
                 {
-                    var renderer = new GameObject("r" + id).AddComponent<MeshRenderer>();
+                    var go = new GameObject("r" + id);
+                    owned.Add(go);
+                    var renderer = go.AddComponent<MeshRenderer>();
                     file.Objects[id] = renderer;
                     return renderer;
                 }
@@ -62,8 +68,11 @@ namespace Unbound.Tests
             }
             finally
             {
+                for (int i = owned.Count - 1; i >= 0; i--)
+                    if (owned[i] != null) UnityEngine.Object.DestroyImmediate(owned[i]);
                 LightmapSettings.Reset();
             }
+            Assert.Equal(renderersBefore, RenderRegistry.Renderers.Count);
         }
     }
 }

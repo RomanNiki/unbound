@@ -318,7 +318,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(camGo);
                 Object.DestroyImmediate(terrainGo);
                 Object.DestroyImmediate(data);
-                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(prefab, true);
                 if (bbAsset) Object.DestroyImmediate(bbAsset);
                 Object.DestroyImmediate(lateMat);
                 Object.DestroyImmediate(shader);
@@ -396,7 +396,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(sphereGo);
                 Object.DestroyImmediate(terrainGo);
                 Object.DestroyImmediate(data);
-                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(prefab, true);
                 Object.DestroyImmediate(mesh);
                 Object.DestroyImmediate(asset);
                 Object.DestroyImmediate(mat);
@@ -469,7 +469,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(camGo);
                 Object.DestroyImmediate(terrainGo);
                 Object.DestroyImmediate(data);
-                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(prefab, true);
                 Object.DestroyImmediate(mesh);
                 Object.DestroyImmediate(asset);
                 Object.DestroyImmediate(matWind);

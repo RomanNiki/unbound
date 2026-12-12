@@ -28,29 +28,47 @@ namespace Unbound.Tests
         public void AnAddedRendererTakesThePipelinesDefault2DMaterial()
         {
             var before = new GameObject("Before").AddComponent<SpriteRenderer>();
-            var beforeMaterials = before.sharedMaterials;
-            var pipeline = ScriptableObject.CreateInstance<Pipeline>();
-            pipeline.Material = Named("PipelineDefault2D");
-            GraphicsSettings.defaultRenderPipeline = pipeline;
-            var added = new GameObject("Added").AddComponent<SpriteRenderer>();
-            Assert.Same(pipeline.Material, added.sharedMaterial);
-            // A copy of a renderer made before keeps that renderer's materials.
-            var copy = Object.Instantiate(before.gameObject).GetComponent<SpriteRenderer>();
-            Assert.Equal(beforeMaterials, copy.sharedMaterials);
-            Assert.DoesNotContain(pipeline.Material, copy.sharedMaterials);
-            Object.DestroyImmediate(before.gameObject);
-            Object.DestroyImmediate(added.gameObject);
-            Object.DestroyImmediate(copy.gameObject);
+            SpriteRenderer added = null;
+            SpriteRenderer copy = null;
+            try
+            {
+                var beforeMaterials = before.sharedMaterials;
+                var pipeline = ScriptableObject.CreateInstance<Pipeline>();
+                pipeline.Material = Named("PipelineDefault2D");
+                GraphicsSettings.defaultRenderPipeline = pipeline;
+                added = new GameObject("Added").AddComponent<SpriteRenderer>();
+                Assert.Same(pipeline.Material, added.sharedMaterial);
+                // A copy of a renderer made before keeps that renderer's materials.
+                copy = Object.Instantiate(before.gameObject).GetComponent<SpriteRenderer>();
+                Assert.Equal(beforeMaterials, copy.sharedMaterials);
+                Assert.DoesNotContain(pipeline.Material, copy.sharedMaterials);
+            }
+            finally
+            {
+                if (before != null) Object.DestroyImmediate(before.gameObject);
+                if (added != null) Object.DestroyImmediate(added.gameObject);
+                if (copy != null) Object.DestroyImmediate(copy.gameObject);
+            }
         }
 
         [Fact]
         public void APipelineWithoutA2DMaterialLeavesTheBuiltInDefault()
         {
-            var plain = new GameObject("Plain").AddComponent<SpriteRenderer>().sharedMaterials;
-            GraphicsSettings.defaultRenderPipeline = ScriptableObject.CreateInstance<Pipeline>();
-            var added = new GameObject("Added").AddComponent<SpriteRenderer>();
-            Assert.Equal(plain, added.sharedMaterials);
-            Object.DestroyImmediate(added.gameObject);
+            var plainGo = new GameObject("Plain");
+            GameObject addedGo = null;
+            try
+            {
+                var plain = plainGo.AddComponent<SpriteRenderer>().sharedMaterials;
+                GraphicsSettings.defaultRenderPipeline = ScriptableObject.CreateInstance<Pipeline>();
+                addedGo = new GameObject("Added");
+                var added = addedGo.AddComponent<SpriteRenderer>();
+                Assert.Equal(plain, added.sharedMaterials);
+            }
+            finally
+            {
+                Object.DestroyImmediate(plainGo);
+                if (addedGo != null) Object.DestroyImmediate(addedGo);
+            }
         }
 
         [Fact]

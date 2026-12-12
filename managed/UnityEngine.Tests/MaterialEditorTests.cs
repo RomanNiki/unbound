@@ -879,6 +879,7 @@ Material:
             var capture = new LogCapture();
             var prevHandler = Debug.unityLogger.logHandler;
             Debug.unityLogger.logHandler = capture;
+            GameObject animGo = null;
             try
             {
                 // 1. SetBoldDefaultFont(true) logs ignored font-switch notice.
@@ -891,8 +892,8 @@ Material:
                 MaterialEditor.ApplyMaterialPropertyDrawers(mat);
 
                 // 3. BeginAnimatedCheck with non-null m_RenderersForAnimationMode.
-                var go = new GameObject("AnimGo");
-                var rend = go.AddComponent<MeshRenderer>();
+                animGo = new GameObject("AnimGo");
+                var rend = animGo.AddComponent<MeshRenderer>();
                 typeof(MaterialEditor).GetField("m_RenderersForAnimationMode", BindingFlags.Instance | BindingFlags.NonPublic)
                     .SetValue(me, new Renderer[] { rend });
                 me.BeginAnimatedCheck(new Rect(0, 0, 100, 18), prop);
@@ -923,6 +924,7 @@ Material:
             finally
             {
                 Debug.unityLogger.logHandler = prevHandler;
+                if (animGo != null) Object.DestroyImmediate(animGo);
                 Object.DestroyImmediate(me);
             }
         }

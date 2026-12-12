@@ -9,6 +9,7 @@ namespace UnityEngine.Tests
 {
     /// <summary>The numbers legacy trees and their billboards are drawn with
     /// (tests/projects/treebillboards), plus native terrain tree SoA instancing tests.</summary>
+    [Collection("Frames")]
     public class TerrainTreeBillboardTests
     {
         [Fact]
@@ -201,8 +202,8 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(camGo);
                 Object.DestroyImmediate(terrainGo);
                 Object.DestroyImmediate(data);
-                Object.DestroyImmediate(prefabA);
-                Object.DestroyImmediate(prefabB);
+                Object.DestroyImmediate(prefabA, true);
+                Object.DestroyImmediate(prefabB, true);
                 Object.DestroyImmediate(meshA);
                 Object.DestroyImmediate(meshB);
                 Object.DestroyImmediate(matA);
@@ -332,7 +333,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(camGo);
                 Object.DestroyImmediate(dataA);
                 Object.DestroyImmediate(dataB);
-                Object.DestroyImmediate(prefab);
+                Object.DestroyImmediate(prefab, true);
                 Object.DestroyImmediate(mesh);
                 Object.DestroyImmediate(mat);
                 Object.DestroyImmediate(shader);
