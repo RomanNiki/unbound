@@ -476,10 +476,12 @@ impl Presenter {
         main_thread_ms: f32,
         cursor_locked: bool,
     ) {
+        let mut reconfigured = false;
         if !minimized && self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
             self.surface_dirty = false;
             self.last_presented_frame = None;
+            reconfigured = true;
         }
         self.capture_window();
         let frame = self.captures.latest.lock().unwrap().clone();
@@ -592,51 +594,67 @@ impl Presenter {
         }
 
         if !minimized {
-            let surface_texture = self.acquire_surface_texture();
-            self.last_present_attempt = Some(Instant::now());
-            if let Some(surface_texture) = surface_texture {
-                let overlay_format = self.overlay_format;
-                let view = surface_texture
-                    .texture
-                    .create_view(&wgpu::TextureViewDescriptor {
-                        format: Some(overlay_format),
-                        ..Default::default()
-                    });
-                let size = surface_texture.texture.size();
-                let ctx = crate::overlay::OverlayRenderContext {
-                    window,
-                    device: &device,
-                    queue: &queue,
-                    target_view: &view,
-                    target_size: (size.width, size.height),
-                    target_format: overlay_format,
-                    has_engine_frame: frame.is_some(),
-                    engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
-                    engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
-                    engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
-                    has_scene_frame: scene_frame.is_some(),
-                    scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
-                    scene_frame_id: scene_frame.as_ref().map_or(0, |f| f.frame),
-                    has_game_frame: game_frame.is_some(),
-                    game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
-                    game_frame_id: game_frame.as_ref().map_or(0, |f| f.frame),
-                    render_stats,
-                    game_render_stats,
-                    cursor_locked,
-                };
-                {
-                    let mut blitter = PresenterViewportBlitter {
-                        presenter: self,
-                        frame: frame.as_ref(),
-                        scene_frame: scene_frame.as_ref(),
-                        game_frame: game_frame.as_ref(),
+            let unpresented = if self.present_mode == PresentMode::AutoNoVsync {
+                self.unpresented_drawables()
+            } else {
+                0
+            };
+            let since_last_present = self.last_present_attempt.map(|t| t.elapsed());
+            if should_present_overlay(
+                self.present_mode,
+                self.needs_initial_present,
+                reconfigured,
+                unpresented,
+                since_last_present,
+            ) {
+                let surface_texture = self.acquire_surface_texture();
+                // Stamp completion time after acquire returns so a blocking `Timeout`
+                // still gets the full `UNPRESENTED_WATCHDOG` backoff before retrying.
+                self.last_present_attempt = Some(Instant::now());
+                if let Some(surface_texture) = surface_texture {
+                    let overlay_format = self.overlay_format;
+                    let view = surface_texture
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor {
+                            format: Some(overlay_format),
+                            ..Default::default()
+                        });
+                    let size = surface_texture.texture.size();
+                    let ctx = crate::overlay::OverlayRenderContext {
+                        window,
+                        device: &device,
+                        queue: &queue,
+                        target_view: &view,
+                        target_size: (size.width, size.height),
+                        target_format: overlay_format,
+                        has_engine_frame: frame.is_some(),
+                        engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
+                        engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
+                        engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
+                        has_scene_frame: scene_frame.is_some(),
+                        scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
+                        scene_frame_id: scene_frame.as_ref().map_or(0, |f| f.frame),
+                        has_game_frame: game_frame.is_some(),
+                        game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
+                        game_frame_id: game_frame.as_ref().map_or(0, |f| f.frame),
+                        render_stats,
+                        game_render_stats,
+                        cursor_locked,
                     };
-                    overlay.render(&ctx, &mut blitter);
+                    {
+                        let mut blitter = PresenterViewportBlitter {
+                            presenter: self,
+                            frame: frame.as_ref(),
+                            scene_frame: scene_frame.as_ref(),
+                            game_frame: game_frame.as_ref(),
+                        };
+                        overlay.render(&ctx, &mut blitter);
+                    }
+                    window.pre_present_notify();
+                    self.queue.present(surface_texture);
+                    self.last_presented_frame = frame.map(|f| f.frame);
+                    self.needs_initial_present = false;
                 }
-                window.pre_present_notify();
-                self.queue.present(surface_texture);
-                self.last_presented_frame = frame.map(|f| f.frame);
-                self.needs_initial_present = false;
             }
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -923,6 +941,42 @@ fn resolve_present_mode(
         .unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+/// Shared non-blocking drawable-pool pacing guard for [`PresentMode::AutoNoVsync`].
+///
+/// While a previously presented drawable is still awaiting compositor presentation
+/// (`unpresented_drawables > 0`) within [`UNPRESENTED_WATCHDOG`], skipping swapchain acquisition
+/// keeps at least one drawable free in `CAMetalLayer`'s pool so `nextDrawable` never stalls the
+/// main thread when WindowServer or ProMotion recycles drawables at 60–120 Hz.
+fn metal_drawable_busy(
+    present_mode: PresentMode,
+    unpresented_drawables: u32,
+    since_last_present: Option<Duration>,
+) -> bool {
+    present_mode == PresentMode::AutoNoVsync
+        && unpresented_drawables > 0
+        && since_last_present.is_some_and(|elapsed| elapsed < UNPRESENTED_WATCHDOG)
+}
+
+/// Decides whether `Presenter::present_with_overlay` should acquire a swapchain texture and submit
+/// an Editor UI + viewport present on this loop iteration.
+///
+/// Unlike [`should_present_surface`], Editor overlay presentation must still run when no new engine
+/// frame was produced (e.g. Edit Mode UI hover/typing or paused Play Mode) whenever a swapchain
+/// drawable is ready, while sharing [`metal_drawable_busy`] so uncapped Play Mode never stalls the
+/// main thread inside `CAMetalLayer nextDrawable`.
+fn should_present_overlay(
+    present_mode: PresentMode,
+    needs_initial_present: bool,
+    reconfigured: bool,
+    unpresented_drawables: u32,
+    since_last_present: Option<Duration>,
+) -> bool {
+    if needs_initial_present || reconfigured {
+        return true;
+    }
+    !metal_drawable_busy(present_mode, unpresented_drawables, since_last_present)
+}
+
 /// Decides whether `Presenter::present` should acquire a swapchain texture and submit a present
 /// on this loop iteration.
 ///
@@ -931,10 +985,8 @@ fn resolve_present_mode(
 /// - [`PresentMode::AutoVsync`] always presents every frame when a frame is available so vertical
 ///   sync continues pacing the frame loop.
 /// - [`PresentMode::AutoNoVsync`] skips presenting when no newer frame has been produced since the
-///   last present, or while a previously presented drawable is still awaiting compositor
-///   presentation (`unpresented_drawables > 0`) within [`UNPRESENTED_WATCHDOG`]. On macOS Metal,
-///   this keeps at least one drawable free in `CAMetalLayer`'s pool so `nextDrawable` never stalls
-///   the main thread when WindowServer or ProMotion recycles drawables at 60–120 Hz.
+///   last present, or while [`metal_drawable_busy`] reports an in-flight drawable awaiting
+///   compositor presentation.
 fn should_present_surface(
     present_mode: PresentMode,
     needs_initial_present: bool,
@@ -956,12 +1008,7 @@ fn should_present_surface(
     if last_presented_frame == Some(frame_id) {
         return false;
     }
-    if unpresented_drawables > 0
-        && since_last_present.is_some_and(|elapsed| elapsed < UNPRESENTED_WATCHDOG)
-    {
-        return false;
-    }
-    true
+    !metal_drawable_busy(present_mode, unpresented_drawables, since_last_present)
 }
 
 /// The present blit's parameters buffer.
@@ -1419,6 +1466,70 @@ mod tests {
             Some(5),
             1,
             Some(Duration::from_millis(1)),
+        ));
+    }
+
+    #[test]
+    fn should_present_overlay_paces_no_vsync_while_keeping_ui_interactive() {
+        // Startup initial present and reconfigure always present immediately.
+        assert!(should_present_overlay(
+            PresentMode::AutoNoVsync,
+            true,
+            false,
+            1,
+            Some(Duration::from_millis(1)),
+        ));
+        assert!(should_present_overlay(
+            PresentMode::AutoNoVsync,
+            false,
+            true,
+            1,
+            Some(Duration::from_millis(1)),
+        ));
+
+        // AutoVsync always presents so display sync continues pacing the Editor loop.
+        assert!(should_present_overlay(
+            PresentMode::AutoVsync,
+            false,
+            false,
+            2,
+            Some(Duration::from_millis(2)),
+        ));
+
+        // AutoNoVsync presents whenever no drawable is awaiting presentation (including Edit Mode
+        // or paused Play Mode when no new engine frame arrived).
+        assert!(should_present_overlay(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            0,
+            Some(Duration::from_millis(2)),
+        ));
+
+        // AutoNoVsync skips while a previously presented drawable is still awaiting compositor
+        // presentation within UNPRESENTED_WATCHDOG, preventing CAMetalLayer nextDrawable stalls.
+        assert!(!should_present_overlay(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            1,
+            Some(Duration::from_millis(4)),
+        ));
+
+        // Watchdog expiry or un-occlusion reset (`since_last_present == None`) resumes presenting.
+        assert!(should_present_overlay(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            1,
+            Some(UNPRESENTED_WATCHDOG),
+        ));
+        assert!(should_present_overlay(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            1,
+            None,
         ));
     }
 
