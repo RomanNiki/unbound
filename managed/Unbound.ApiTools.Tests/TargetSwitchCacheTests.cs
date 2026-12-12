@@ -353,4 +353,138 @@ public class TargetSwitchCacheTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void CustomAnalyzersOptOutOfDefineSensitivityCache()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var src = Path.Combine(root, "Plain.cs");
+            var fakeAnalyzer = Path.Combine(root, "Custom.Generator.dll");
+            File.WriteAllText(src, "public static class Plain { public static int V() => 7; }");
+            // Create a valid empty DLL so analyzer loading does not fail with IOException;
+            // we only need a non-allowlisted filename (not in s_KnownDefineIndependentAnalyzers).
+            var emptyAsmReq = new CompileRequest
+            {
+                CacheDir = Path.Combine(root, "bootstrap"),
+                LanguageVersion = "latest",
+                BclReferences = BclRefs(),
+                Assemblies = { new AssemblySpec { Name = "Custom.Generator", Sources = { src } } },
+            };
+            var built = new CompilerService().Compile(emptyAsmReq);
+            Assert.Equal(0, built.Failed);
+            File.Copy(built.Assemblies[0].Dll!, fakeAnalyzer);
+
+            // 1. Non-allowlisted spec.Analyzers must opt out of define-sensitivity index.
+            CompileRequest MakeSpecReq(params string[] defines) => new()
+            {
+                CacheDir = cacheDir,
+                LanguageVersion = "latest",
+                BclReferences = BclRefs(),
+                Assemblies =
+                {
+                    new AssemblySpec
+                    {
+                        Name = "WithSpecAnalyzer",
+                        Sources = { src },
+                        Defines = defines.ToList(),
+                        Analyzers = { fakeAnalyzer },
+                    },
+                },
+            };
+            var s1 = new CompilerService().Compile(MakeSpecReq("UNITY_STANDALONE"));
+            Assert.Equal(1, s1.Compiled);
+            Assert.Equal(0, s1.Failed);
+            var s2 = new CompilerService().Compile(MakeSpecReq("UNITY_ANDROID"));
+            Assert.Equal(1, s2.Compiled);
+            Assert.Equal(0, s2.Cached);
+            Assert.Empty(Directory.GetFiles(Path.Combine(cacheDir, "WithSpecAnalyzer"), "*.define-index.json"));
+
+            // 2. Non-allowlisted request.Analyzers must also opt out of define-sensitivity index.
+            CompileRequest MakeReqAnalyzer(params string[] defines) => new()
+            {
+                CacheDir = cacheDir,
+                LanguageVersion = "latest",
+                BclReferences = BclRefs(),
+                Analyzers = { fakeAnalyzer },
+                Assemblies =
+                {
+                    new AssemblySpec
+                    {
+                        Name = "WithReqAnalyzer",
+                        Sources = { src },
+                        Defines = defines.ToList(),
+                    },
+                },
+            };
+            var q1 = new CompilerService().Compile(MakeReqAnalyzer("UNITY_STANDALONE"));
+            Assert.Equal(1, q1.Compiled);
+            Assert.Equal(0, q1.Failed);
+            var q2 = new CompilerService().Compile(MakeReqAnalyzer("UNITY_ANDROID"));
+            Assert.Equal(1, q2.Compiled);
+            Assert.Equal(0, q2.Cached);
+            Assert.Empty(Directory.GetFiles(Path.Combine(cacheDir, "WithReqAnalyzer"), "*.define-index.json"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DagSchedulerHandlesDuplicateReferencesAndCyclicFallbackWithoutDeadlock()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var aSrc = Path.Combine(root, "A.cs");
+            var bSrc = Path.Combine(root, "B.cs");
+            var cSrc = Path.Combine(root, "C.cs");
+            File.WriteAllText(aSrc, "public static class A { public static int V() => 1; }");
+            File.WriteAllText(bSrc, "public static class B { public static int V() => A.V() + 2; }");
+            File.WriteAllText(cSrc, "public static class C { public static int V() => 3; }");
+
+            // Duplicate references and self-reference must compile cleanly.
+            var dupReq = new CompileRequest
+            {
+                CacheDir = cacheDir,
+                LanguageVersion = "latest",
+                BclReferences = BclRefs(),
+                Assemblies =
+                {
+                    new AssemblySpec { Name = "A", Sources = { aSrc }, References = { "A" } },
+                    new AssemblySpec { Name = "B", Sources = { bSrc }, References = { "A", "A", "A" } },
+                },
+            };
+            var dupRes = new CompilerService().Compile(dupReq);
+            Assert.Equal(0, dupRes.Failed);
+            Assert.Equal(2, dupRes.Compiled);
+            Assert.Equal(3, InvokeStaticInt(dupRes.Assemblies[1].Dll!, "B", "V", dupRes.Assemblies[0].Dll!));
+
+            // Malformed cyclic graph (C <-> D) must terminate cleanly via fallback without hanging.
+            var dSrc = Path.Combine(root, "D.cs");
+            File.WriteAllText(dSrc, "public static class D { public static int V() => 4; }");
+            var cycleReq = new CompileRequest
+            {
+                CacheDir = cacheDir,
+                LanguageVersion = "latest",
+                BclReferences = BclRefs(),
+                Assemblies =
+                {
+                    new AssemblySpec { Name = "C", Sources = { cSrc }, References = { "D" } },
+                    new AssemblySpec { Name = "D", Sources = { dSrc }, References = { "C" } },
+                },
+            };
+            var cycleRes = new CompilerService().Compile(cycleReq);
+            Assert.Equal(2, cycleRes.Assemblies.Count);
+            Assert.All(cycleRes.Assemblies, a => Assert.NotNull(a.Status));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

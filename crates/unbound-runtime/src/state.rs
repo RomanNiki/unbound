@@ -7138,7 +7138,13 @@ fn upload_imported(
     }
     let texture_format = texture.reported_format().unwrap_or(0);
     let format = match texture.format {
-        unbound_assets::texture::TextureFormat::Rgba8 => i32::from(!texture.srgb),
+        unbound_assets::texture::TextureFormat::Rgba8 => {
+            let linear = !texture.srgb
+                || texture
+                    .deferred_block_format
+                    .is_some_and(unbound_assets::texture::BlockFormat::is_eac);
+            i32::from(linear)
+        }
         unbound_assets::texture::TextureFormat::Rgba32F => {
             // The importer retains float32 working pixels for both HDR storage formats.
             // Honour the target's explicit RGBAFloat override instead of narrowing it to Half.

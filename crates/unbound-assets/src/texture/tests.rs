@@ -3560,7 +3560,8 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     assert!(bypassed_astc.is_readable);
     assert!(bypassed_astc.has_alpha);
 
-    // 2. Android ETC2_RGB opaque override: bypass clears alpha to 255 and keeps format 45.
+    // 2. Android ETC2_RGB opaque override: bypass sets mip alpha to 255, keeps format 45,
+    //    and preserves source has_alpha parity with exact import (DoesSourceTextureHaveAlpha).
     let meta_etc2_rgb = unbound_yaml::parse_value(
         "TextureImporter:\n\
          \x20 serializedVersion: 13\n\
@@ -3574,6 +3575,13 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
          \x20   textureCompression: 1\n",
     )
     .unwrap();
+    let exact_etc2 = make_importer(
+        "Android",
+        COMPRESSION_ETC2,
+        Some(MobileCompressionBypass::NONE),
+    )
+    .import(Path::new("Assets/opaque.png"), &rgba, &meta_etc2_rgb)
+    .unwrap();
     let bypassed_etc2 = make_importer(
         "Android",
         COMPRESSION_ETC2,
@@ -3584,7 +3592,11 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     assert!(bypassed_etc2.blocks.is_none());
     assert!(bypassed_etc2.bc7.is_none());
     assert_eq!(bypassed_etc2.reported_format(), Some(45));
-    assert!(!bypassed_etc2.has_alpha);
+    assert_eq!(bypassed_etc2.has_alpha, exact_etc2.has_alpha);
+    assert_eq!(
+        TextureSourceHeader::from_texture(&bypassed_etc2).has_alpha,
+        TextureSourceHeader::from_texture(&exact_etc2).has_alpha
+    );
     assert!(
         bypassed_etc2.mips[0]
             .data
@@ -3592,7 +3604,35 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
             .all(|p| p[3] == 255)
     );
 
-    // 3. Android SingleChannel Red under ASTC vs EAC_R: swizzles and gpu_channel match.
+    // 2b. Android ETC2_RGBA1 punchthrough alpha: alpha < 128 -> [0,0,0,0], >= 128 -> a=255.
+    let meta_etc2_rgba1 = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: Android\n\
+         \x20   overridden: 1\n\
+         \x20   textureFormat: 46\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let bypassed_rgba1 = make_importer(
+        "Android",
+        COMPRESSION_ETC2,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/punch.png"), &rgba, &meta_etc2_rgba1)
+    .unwrap();
+    assert_eq!(bypassed_rgba1.reported_format(), Some(46));
+    assert_eq!(bypassed_rgba1.gpu_channel(), None);
+    let punch_px = &bypassed_rgba1.mips[0].data;
+    assert_eq!(&punch_px[0..4], &[0, 0, 0, 0]);
+    assert_eq!(punch_px[16 * 4 + 3], 255);
+
+    // 3. Android SingleChannel Red & Alpha under ASTC vs EAC_R: swizzles, has_alpha, and
+    //    gpu_channel match exact imports.
     let meta_single_red = unbound_yaml::parse_value(
         "TextureImporter:\n\
          \x20 serializedVersion: 13\n\
@@ -3622,6 +3662,49 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
             .chunks_exact(4)
             .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
     );
+    let meta_single_alpha = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureType: 10\n\
+         \x20 singleChannelComponent: 0\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20   sRGBTexture: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: DefaultTexturePlatform\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let astc_alpha = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(
+        Path::new("Assets/alpha_mask.png"),
+        &rgba,
+        &meta_single_alpha,
+    )
+    .unwrap();
+    assert_eq!(astc_alpha.reported_format(), Some(50));
+    assert_eq!(astc_alpha.gpu_channel(), None);
+    assert!(
+        astc_alpha.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+    );
+    assert_eq!(astc_alpha.mips[0].data[3], 96);
+    assert_eq!(astc_alpha.mips[0].data[16 * 4 + 3], 255);
+
+    let exact_eac_sc = make_importer(
+        "Android",
+        COMPRESSION_ETC2,
+        Some(MobileCompressionBypass::NONE),
+    )
+    .import(Path::new("Assets/mask.png"), &rgba, &meta_single_red)
+    .unwrap();
     let eac_sc = make_importer(
         "Android",
         COMPRESSION_ETC2,
@@ -3630,7 +3713,13 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     .import(Path::new("Assets/mask.png"), &rgba, &meta_single_red)
     .unwrap();
     assert_eq!(eac_sc.reported_format(), Some(41)); // EAC_R
-    assert_eq!(eac_sc.gpu_channel(), Some(GpuChannel::Red));
+    assert_eq!(eac_sc.gpu_channel(), exact_eac_sc.gpu_channel());
+    assert_eq!(eac_sc.gpu_channel(), None);
+    assert_eq!(eac_sc.has_alpha, exact_eac_sc.has_alpha);
+    assert_eq!(
+        TextureSourceHeader::from_texture(&eac_sc).has_alpha,
+        TextureSourceHeader::from_texture(&exact_eac_sc).has_alpha
+    );
     assert!(
         eac_sc.mips[0]
             .data
@@ -3802,6 +3891,55 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     );
     assert_eq!(materialized_crunch.deferred_crunch_format, None);
     assert_eq!(materialized_crunch.deferred_block_format, None);
+
+    // 8. Android ASTC HDR (Rgba32F): bypass skips ASTC HDR encode while keeping float32 mips,
+    //    and materialize_deferred_blocks produces real ASTC HDR blocks on demand.
+    let mut exr = Vec::new();
+    let hdr_image = image::Rgba32FImage::from_fn(16, 16, |x, y| {
+        image::Rgba([(x as f32) * 0.25, (y as f32) * 0.25, 1.5, 1.0])
+    });
+    image::DynamicImage::ImageRgba32F(hdr_image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut exr),
+            image::ImageFormat::OpenExr,
+        )
+        .unwrap();
+    let meta_astc_hdr = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20   sRGBTexture: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: Android\n\
+         \x20   overridden: 1\n\
+         \x20   textureFormat: 68\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let bypassed_hdr = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/sky.exr"), &exr, &meta_astc_hdr)
+    .unwrap();
+    assert_eq!(bypassed_hdr.format, TextureFormat::Rgba32F);
+    assert!(bypassed_hdr.blocks.is_none());
+    assert_eq!(
+        bypassed_hdr.deferred_block_format,
+        Some(BlockFormat::AstcHdr6x6)
+    );
+    assert_eq!(bypassed_hdr.reported_format(), Some(68));
+    let mut materialized_hdr = bypassed_hdr.clone();
+    materialized_hdr
+        .materialize_deferred_blocks(&project_cfg)
+        .unwrap();
+    assert_eq!(
+        materialized_hdr.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::AstcHdr6x6)
+    );
+    assert_eq!(materialized_hdr.deferred_block_format, None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

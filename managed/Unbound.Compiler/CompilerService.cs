@@ -138,13 +138,17 @@ public sealed partial class CompilerService
         readonly Lazy<ImmutableArray<string>> _netStandardConditionals;
         readonly Lazy<ImmutableArray<string>> _engineConditionals;
         readonly Lazy<ImmutableArray<string>> _runtimeEngineConditionals;
-        readonly string _sourcesStoreDir;
-        int _sourcesDirCreated;
+        readonly Lazy<string> _sourcesStoreDir;
 
         public CompileBatch(CompileRequest request, FileHashCache hashCache)
         {
             HashCache = hashCache;
-            _sourcesStoreDir = Path.Combine(request.CacheDir, "sources");
+            var sourcesDir = Path.Combine(request.CacheDir, "sources");
+            _sourcesStoreDir = new Lazy<string>(() =>
+            {
+                Directory.CreateDirectory(sourcesDir);
+                return sourcesDir;
+            }, LazyThreadSafetyMode.ExecutionAndPublication);
 
             BclIdentitiesBlock = JoinIdentities(request.BclReferences, hashCache);
             NetStandardIdentitiesBlock = JoinIdentities(request.NetStandardReferences, hashCache);
@@ -161,15 +165,7 @@ public sealed partial class CompilerService
                 analyzerSb.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
             RequestAnalyzersBlock = analyzerSb.ToString();
 
-            RequestAnalyzersDefineIndependent = true;
-            foreach (var analyzer in request.Analyzers)
-            {
-                if (!DefineSensitivityCache.IsEligible(new AssemblySpec(), new CompileRequest { Analyzers = { analyzer } }))
-                {
-                    RequestAnalyzersDefineIndependent = false;
-                    break;
-                }
-            }
+            RequestAnalyzersDefineIndependent = DefineSensitivityCache.AreRequestAnalyzersEligible(request.Analyzers);
 
             _bclRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.BclReferences), LazyThreadSafetyMode.ExecutionAndPublication);
             _netStandardRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
@@ -263,15 +259,7 @@ public sealed partial class CompilerService
             }
         }
 
-        public string EnsureSourcesStoreDir()
-        {
-            if (Volatile.Read(ref _sourcesDirCreated) == 0
-                && Interlocked.CompareExchange(ref _sourcesDirCreated, 1, 0) == 0)
-            {
-                Directory.CreateDirectory(_sourcesStoreDir);
-            }
-            return _sourcesStoreDir;
-        }
+        public string EnsureSourcesStoreDir() => _sourcesStoreDir.Value;
     }
 
     public CompileResponse Compile(CompileRequest request)
@@ -388,7 +376,7 @@ public sealed partial class CompilerService
                 if (visitState[v] == 2)
                 {
                     if (height[v] + 1 > maxChildHeight) maxChildHeight = height[v] + 1;
-                    childWeight += 1 + weight[v];
+                    childWeight = Math.Min(999, childWeight + 1 + weight[v]);
                 }
             }
             height[u] = maxChildHeight;
@@ -415,6 +403,7 @@ public sealed partial class CompilerService
 
         int completed = 0;
         int inFlight = 0;
+        bool faulted = false;
         int workerCount = Math.Min(count, MaxDagWorkers);
         var workers = new Task[workerCount];
         for (int w = 0; w < workerCount; w++)
@@ -428,22 +417,38 @@ public sealed partial class CompilerService
                     {
                         while (ready.Count == 0)
                         {
-                            if (completed == count || inFlight == 0)
+                            if (faulted || completed == count || inFlight == 0)
                                 return;
                             Monitor.Wait(queueLock);
                         }
+                        if (faulted)
+                            return;
                         idx = ready.Dequeue();
                         inFlight++;
                     }
 
-                    var depIndices = inRequestDeps[idx];
-                    var depResults = depIndices.Length == 0
-                        ? Array.Empty<AssemblyResult>()
-                        : new AssemblyResult[depIndices.Length];
-                    for (int d = 0; d < depIndices.Length; d++)
-                        depResults[d] = resultsByIndex[depIndices[d]];
+                    AssemblyResult res;
+                    try
+                    {
+                        var depIndices = inRequestDeps[idx];
+                        var depResults = depIndices.Length == 0
+                            ? Array.Empty<AssemblyResult>()
+                            : new AssemblyResult[depIndices.Length];
+                        for (int d = 0; d < depIndices.Length; d++)
+                            depResults[d] = resultsByIndex[depIndices[d]];
 
-                    var res = CompileOne(request.Assemblies[idx], request, depResults, compileSlots, batch);
+                        res = CompileOne(request.Assemblies[idx], request, depResults, compileSlots, batch);
+                    }
+                    catch
+                    {
+                        lock (queueLock)
+                        {
+                            faulted = true;
+                            inFlight--;
+                            Monitor.PulseAll(queueLock);
+                        }
+                        throw;
+                    }
 
                     lock (queueLock)
                     {
@@ -867,8 +872,13 @@ public sealed partial class CompilerService
         void ParseOne((string Path, SourceFile File) source)
         {
             if (source.File.Tree != null) return;
-            var bytes = source.File.PendingBytes ?? File.ReadAllBytes(source.Path);
-            source.File.PendingBytes = bytes;
+            var bytes = source.File.PendingBytes;
+            if (bytes == null)
+            {
+                bytes = File.ReadAllBytes(source.Path);
+                if (Hash(bytes) == source.File.Hash)
+                    source.File.PendingBytes = bytes;
+            }
             var text = SourceText.From(bytes, bytes.Length, Encoding.UTF8, SourceHashAlgorithm.Sha256, throwIfBinaryDetected: false, canBeEmbedded: true);
             source.File.Tree = FinalizerGuard.Parse(text, state.ParseOptions!, source.Path);
         }
@@ -1213,8 +1223,15 @@ public sealed partial class CompilerService
             var ordered = state.Sources.Count > 0 || spec.Sources.Count == 0
                 ? spec.Sources.Where(state.Sources.ContainsKey).Select(p => (p, state.Sources[p])).ToList()
                 : UpdateSources(state, spec.Sources, state.ParseOptions);
-            var compilation = state.Compilation ?? UpdateCompilation(state, spec, request, ordered, references);
-            return (WithGenerators(state, spec, request, compilation, new List<Diagnostic>()), references);
+            try
+            {
+                var compilation = state.Compilation ?? UpdateCompilation(state, spec, request, ordered, references);
+                return (WithGenerators(state, spec, request, compilation, new List<Diagnostic>()), references);
+            }
+            finally
+            {
+                ClearPendingBytes(ordered);
+            }
         }
     }
 

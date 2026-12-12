@@ -1579,7 +1579,7 @@ impl ImportedTexture {
         if self.blocks.is_some() {
             return Ok(());
         }
-        if let Some(format) = self.deferred_crunch_format.take() {
+        if let Some(format) = self.deferred_crunch_format {
             let (archive, transcoded) = encode_crunch(self, format)?;
             self.blocks_top_down = false;
             self.blocks = Some(transcoded.blocks);
@@ -1587,11 +1587,13 @@ impl ImportedTexture {
                 format,
                 data: serde_bytes::ByteBuf::from(archive),
             });
+            self.deferred_crunch_format = None;
             self.deferred_block_format = None;
             return Ok(());
         }
-        if let Some(format) = self.deferred_block_format.take() {
+        if let Some(format) = self.deferred_block_format {
             compress_blocks(self, format, project, false);
+            self.deferred_block_format = None;
         }
         Ok(())
     }
@@ -1607,16 +1609,9 @@ impl ImportedTexture {
             .blocks
             .as_ref()
             .is_some_and(|b| b.format.is_astc() || b.format.is_eac())
+            || self.deferred_block_format.is_some()
         {
             return None;
-        }
-        if let Some(deferred) = self.deferred_block_format {
-            return match deferred {
-                BlockFormat::EacR => Some(GpuChannel::Red),
-                BlockFormat::EacRg => Some(GpuChannel::RedGreen),
-                f if f.is_astc() || f.is_etc() => None,
-                _ => None,
-            };
         }
         match self.explicit_byte_format() {
             Some(unity_format::ALPHA8) => return Some(GpuChannel::Alpha),
@@ -1950,9 +1945,6 @@ fn normalize_bypassed_mips(texture: &mut ImportedTexture, format: BlockFormat) {
                     }
                 }
             }
-            if red {
-                texture.has_alpha = false;
-            }
         } else if !texture.has_alpha {
             for mip in &mut texture.mips {
                 for texel in mip.data.chunks_exact_mut(4) {
@@ -1969,7 +1961,6 @@ fn normalize_bypassed_mips(texture: &mut ImportedTexture, format: BlockFormat) {
                     texel[3] = 255;
                 }
             }
-            texture.has_alpha = false;
         }
         BlockFormat::Etc2Rgba1 => {
             for mip in &mut texture.mips {
@@ -1990,7 +1981,6 @@ fn normalize_bypassed_mips(texture: &mut ImportedTexture, format: BlockFormat) {
                     texel[3] = 255;
                 }
             }
-            texture.has_alpha = false;
         }
         BlockFormat::EacRg => {
             for mip in &mut texture.mips {
@@ -1999,7 +1989,6 @@ fn normalize_bypassed_mips(texture: &mut ImportedTexture, format: BlockFormat) {
                     texel[3] = 255;
                 }
             }
-            texture.has_alpha = false;
         }
         _ => {}
     }

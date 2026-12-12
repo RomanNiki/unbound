@@ -52,13 +52,14 @@ internal static class DefineSensitivityCache
     /// lookup/recording. Assemblies with custom/unknown Roslyn source generators fall back to exact
     /// full-define keys so a generator that inspects <c>ParseOptions.PreprocessorSymbolNames</c>
     /// can never receive a stale hit.</summary>
-    internal static bool IsEligible(AssemblySpec spec, CompileRequest request)
+    internal static bool IsEligible(AssemblySpec spec, CompileRequest request) =>
+        spec.Analyzers.Count == 0 && AreRequestAnalyzersEligible(request.Analyzers);
+
+    internal static bool AreRequestAnalyzersEligible(IReadOnlyList<string> analyzers)
     {
-        if (spec.Analyzers.Count > 0)
-            return false;
-        foreach (var analyzer in request.Analyzers)
+        for (int i = 0; i < analyzers.Count; i++)
         {
-            var fileName = Path.GetFileName(analyzer);
+            var fileName = Path.GetFileName(analyzers[i]);
             if (!s_KnownDefineIndependentAnalyzers.Contains(fileName))
                 return false;
         }
