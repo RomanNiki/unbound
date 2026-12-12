@@ -9,6 +9,8 @@ pub struct IosPackManifest {
     pub bundle_identifier: String,
     pub version_name: String,
     pub build_number: String,
+    #[serde(default)]
+    pub unity_version: String,
     pub deployment_target: String,
     #[serde(default = "default_clear_color")]
     pub clear_color: [f32; 4],
@@ -34,6 +36,7 @@ impl Default for IosPackManifest {
             bundle_identifier: "com.unbound.app".to_string(),
             version_name: "1.0.0".to_string(),
             build_number: "1".to_string(),
+            unity_version: String::new(),
             deployment_target: "15.0".to_string(),
             clear_color: default_clear_color(),
             orientation: "AutoRotation".to_string(),
@@ -71,6 +74,7 @@ mod tests {
             bundle_identifier: "com.example.sampleios".into(),
             version_name: "2.1.0".into(),
             build_number: "42".into(),
+            unity_version: "6000.0.71f1".into(),
             deployment_target: "15.0".into(),
             clear_color: [0.1, 0.2, 0.3, 1.0],
             orientation: "Portrait".into(),
@@ -83,6 +87,7 @@ mod tests {
         assert_eq!(parsed.product_name, "SampleIosGame");
         assert_eq!(parsed.bundle_identifier, "com.example.sampleios");
         assert_eq!(parsed.build_number, "42");
+        assert_eq!(parsed.unity_version, "6000.0.71f1");
         assert_eq!(parsed.scenes, vec!["scenes/0.unity"]);
 
         let missing = load_from_data_dir(Path::new("/nonexistent/unbound/ios/data"));

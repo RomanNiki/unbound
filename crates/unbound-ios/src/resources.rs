@@ -1,0 +1,465 @@
+//! Native iOS packed resource/asset/shader/scene index (`Data/unbound/resources.json` and
+//! `Data/unbound/assets/index.json`) powering `NativeApi.Call` (`asset-info`, `resources-find`,
+//! `shader-find`, `builtin-resources`) and `NativeApi.LoadDocuments`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+struct PackedResource {
+    resource_path: String,
+    guid: String,
+    asset_path: String,
+}
+
+#[derive(Debug, Clone)]
+struct PackedAsset {
+    guid: String,
+    path: String,
+    kind: String,
+    main_file_id: i64,
+    doc_path: String,
+    raw_path: String,
+}
+
+#[derive(Debug, Clone)]
+struct PackedScene {
+    doc_path: String,
+}
+
+#[derive(Default)]
+struct ResourceIndex {
+    data_dir: PathBuf,
+    unity_version: String,
+    resources: Vec<PackedResource>,
+    assets_by_guid: HashMap<String, PackedAsset>,
+    assets_by_path: HashMap<String, PackedAsset>,
+    scenes_by_key: HashMap<String, PackedScene>,
+    shader_name_by_guid: HashMap<String, String>,
+    shader_guid_by_name: HashMap<String, String>,
+    packed_texture_guids: HashSet<String>,
+    packed_material_guids: HashSet<String>,
+}
+
+impl ResourceIndex {
+    fn resolve_unbound_file(&self, rel: &str) -> PathBuf {
+        let clean = rel.trim_start_matches('/');
+        let under_unbound = self.data_dir.join("unbound").join(clean);
+        if under_unbound.is_file() {
+            return under_unbound;
+        }
+        self.data_dir.join(clean)
+    }
+}
+
+static INDEX: OnceLock<Mutex<ResourceIndex>> = OnceLock::new();
+
+fn index() -> &'static Mutex<ResourceIndex> {
+    INDEX.get_or_init(|| Mutex::new(ResourceIndex::default()))
+}
+
+/// Loads `Data/unbound/resources.json` and `Data/unbound/assets/index.json` for native queries.
+pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
+    let mut next = ResourceIndex {
+        data_dir: data_dir.to_path_buf(),
+        unity_version: unity_version.to_string(),
+        ..Default::default()
+    };
+
+    let res_path = data_dir.join("unbound").join("resources.json");
+    if let Ok(text) = std::fs::read_to_string(&res_path)
+        && let Ok(root) = serde_json::from_str::<Value>(&text)
+    {
+        if let Some(arr) = root.get("resources").and_then(Value::as_array) {
+            for el in arr {
+                let resource_path = el
+                    .get("resource_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace('\\', "/")
+                    .trim_matches('/')
+                    .to_string();
+                let guid = el
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let asset_path = el
+                    .get("asset_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !resource_path.is_empty() && !guid.is_empty() {
+                    next.resources.push(PackedResource {
+                        resource_path,
+                        guid,
+                        asset_path,
+                    });
+                }
+            }
+        }
+
+        if let Some(obj) = root.get("assets").and_then(Value::as_object) {
+            for (guid, v) in obj {
+                let entry = PackedAsset {
+                    guid: guid.clone(),
+                    path: v
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    kind: v
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    main_file_id: v.get("main_file_id").and_then(Value::as_i64).unwrap_or(0),
+                    doc_path: v
+                        .get("doc_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    raw_path: v
+                        .get("raw_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                };
+                if !entry.path.is_empty() {
+                    next.assets_by_path.insert(
+                        entry.path.replace('\\', "/").to_ascii_lowercase(),
+                        entry.clone(),
+                    );
+                }
+                next.assets_by_guid.insert(guid.to_ascii_lowercase(), entry);
+            }
+        }
+
+        if let Some(arr) = root.get("scenes").and_then(Value::as_array) {
+            for el in arr {
+                let path = el
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace('\\', "/");
+                let guid = el
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let doc_path = el
+                    .get("doc_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !doc_path.is_empty() {
+                    let sc = PackedScene { doc_path };
+                    if !path.is_empty() {
+                        next.scenes_by_key
+                            .insert(path.to_ascii_lowercase(), sc.clone());
+                    }
+                    if !guid.is_empty() {
+                        next.scenes_by_key.insert(guid.to_ascii_lowercase(), sc);
+                    }
+                }
+            }
+        }
+
+        if let Some(obj) = root.get("shader_guids").and_then(Value::as_object) {
+            for (guid, val) in obj {
+                if let Some(name) = val.as_str()
+                    && !name.is_empty()
+                {
+                    next.shader_name_by_guid
+                        .insert(guid.to_ascii_lowercase(), name.to_string());
+                    next.shader_guid_by_name
+                        .entry(name.to_string())
+                        .or_insert_with(|| guid.clone());
+                }
+            }
+        }
+    }
+
+    let asset_index_path = data_dir.join("unbound").join("assets").join("index.json");
+    if let Ok(text) = std::fs::read_to_string(&asset_index_path)
+        && let Ok(root) = serde_json::from_str::<Value>(&text)
+    {
+        if let Some(obj) = root.get("textures").and_then(Value::as_object) {
+            for guid in obj.keys() {
+                next.packed_texture_guids.insert(guid.to_ascii_lowercase());
+            }
+        }
+        if let Some(obj) = root.get("materials").and_then(Value::as_object) {
+            for guid in obj.keys() {
+                next.packed_material_guids.insert(guid.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut slot = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = next;
+}
+
+/// Handles iOS native resource/asset/shader/builtin JSON RPC calls.
+/// Returns `None` if `method` belongs to another subsystem.
+pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>> {
+    match method {
+        "asset-info" => Some(handle_asset_info(request)),
+        "resources-find" => Some(handle_resources_find(request)),
+        "shader-find" => Some(handle_shader_find(request)),
+        "builtin-resources" => Some(Ok(handle_builtin_resources())),
+        "builtin-shader-source" => Some(Ok("null".to_string())),
+        "asset-list"
+        | "audio-mic-devices"
+        | "audio-spatializer-names"
+        | "audio-mixer-effect-names" => Some(Ok("[]".to_string())),
+        "audio-spatializer-name" => Some(Ok("\"\"".to_string())),
+        _ => None,
+    }
+}
+
+fn handle_asset_info(request: &str) -> Result<String> {
+    let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+    let guid_raw = req.get("guid").and_then(Value::as_str);
+    let path_raw = req.get("path").and_then(Value::as_str);
+
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(g) = guid_raw {
+        let g_lower = g.to_ascii_lowercase();
+        if let Some(shader_name) = idx.shader_name_by_guid.get(&g_lower) {
+            return Ok(json!({
+                "guid": g,
+                "path": shader_name,
+                "file": "",
+                "kind": "shader",
+                "mainFileId": 4800000,
+                "importer": Value::Null,
+                "importerFileId": 0,
+                "listedKind": "shader",
+                "importerOverride": false,
+                "managed": false,
+            })
+            .to_string());
+        }
+        if let Some(entry) = idx.assets_by_guid.get(&g_lower) {
+            let file_on_disk = if !entry.raw_path.is_empty() {
+                idx.resolve_unbound_file(&entry.raw_path)
+                    .to_string_lossy()
+                    .into_owned()
+            } else if !entry.doc_path.is_empty() {
+                idx.resolve_unbound_file(&entry.doc_path)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            return Ok(json!({
+                "guid": entry.guid,
+                "path": entry.path,
+                "file": file_on_disk,
+                "kind": entry.kind,
+                "mainFileId": entry.main_file_id,
+                "importer": Value::Null,
+                "importerFileId": 0,
+                "listedKind": entry.kind,
+                "importerOverride": false,
+                "managed": false,
+            })
+            .to_string());
+        }
+        if idx.packed_texture_guids.contains(&g_lower) {
+            return Ok(json!({
+                "guid": g,
+                "path": g,
+                "file": "",
+                "kind": "texture",
+                "mainFileId": 0,
+                "importer": Value::Null,
+                "importerFileId": 0,
+                "listedKind": "texture",
+                "importerOverride": false,
+                "managed": false,
+            })
+            .to_string());
+        }
+        if idx.packed_material_guids.contains(&g_lower) {
+            return Ok(json!({
+                "guid": g,
+                "path": g,
+                "file": "",
+                "kind": "material",
+                "mainFileId": 0,
+                "importer": Value::Null,
+                "importerFileId": 0,
+                "listedKind": "material",
+                "importerOverride": false,
+                "managed": false,
+            })
+            .to_string());
+        }
+        bail!("packed asset '{g}' not found");
+    }
+
+    if let Some(p) = path_raw {
+        let p_lower = p.replace('\\', "/").to_ascii_lowercase();
+        if let Some(entry) = idx.assets_by_path.get(&p_lower) {
+            let file_on_disk = if !entry.raw_path.is_empty() {
+                idx.resolve_unbound_file(&entry.raw_path)
+                    .to_string_lossy()
+                    .into_owned()
+            } else if !entry.doc_path.is_empty() {
+                idx.resolve_unbound_file(&entry.doc_path)
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            return Ok(json!({
+                "guid": entry.guid,
+                "path": entry.path,
+                "file": file_on_disk,
+                "kind": entry.kind,
+                "mainFileId": entry.main_file_id,
+                "importer": Value::Null,
+                "importerFileId": 0,
+                "listedKind": entry.kind,
+                "importerOverride": false,
+                "managed": false,
+            })
+            .to_string());
+        }
+        bail!("packed asset path '{p}' not found");
+    }
+
+    bail!("asset-info missing guid and path");
+}
+
+fn handle_resources_find(request: &str) -> Result<String> {
+    let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+    let query = req
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase();
+    let folder = req.get("folder").and_then(Value::as_bool).unwrap_or(false);
+    let prefix = if query.is_empty() {
+        String::new()
+    } else {
+        format!("{query}/")
+    };
+
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut out = Vec::new();
+    for r in &idx.resources {
+        let r_lower = r.resource_path.to_ascii_lowercase();
+        let matched = if !folder {
+            r_lower == query
+        } else {
+            query.is_empty() || r_lower == query || r_lower.starts_with(&prefix)
+        };
+        if matched {
+            out.push(json!({
+                "guid": r.guid,
+                "path": r.asset_path,
+            }));
+        }
+    }
+    Ok(Value::Array(out).to_string())
+}
+
+fn handle_shader_find(request: &str) -> Result<String> {
+    let req: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+    let name = req.get("name").and_then(Value::as_str).unwrap_or("");
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guid = idx
+        .shader_guid_by_name
+        .get(name)
+        .map(String::as_str)
+        .unwrap_or("");
+    Ok(json!(guid).to_string())
+}
+
+fn handle_builtin_resources() -> String {
+    let unity_ver = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unity_version
+        .clone();
+    let version = unity_ver
+        .parse::<unbound_compat::UnityVersion>()
+        .unwrap_or_else(|_| unbound_compat::UnityVersion::new(6000, 0, 71));
+    let profile = unbound_compat::Profile::for_version(version).or_else(|_| {
+        unbound_compat::Profile::for_version(unbound_compat::UnityVersion::new(6000, 0, 71))
+    });
+    match profile {
+        Ok(p) => p.builtin_resources().to_string(),
+        Err(_) => "{}".to_string(),
+    }
+}
+
+/// Loads `YBinary` documents for `bundle:*`, `umesh:*`, `raw:*`, packed asset GUIDs, scene paths,
+/// or direct `.udoc` relative paths.
+pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
+    if path_or_guid.is_empty() {
+        bail!("empty document key");
+    }
+    if path_or_guid.starts_with("bundle:") || path_or_guid.starts_with("umesh:") {
+        return crate::bundles::load_documents(path_or_guid);
+    }
+    let key = path_or_guid.strip_prefix("raw:").unwrap_or(path_or_guid);
+    let normalized = key.replace('\\', "/").to_ascii_lowercase();
+
+    let (doc_rel, full_path) = {
+        let idx = index()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rel = idx
+            .assets_by_guid
+            .get(&normalized)
+            .filter(|a| !a.doc_path.is_empty())
+            .map(|a| a.doc_path.clone())
+            .or_else(|| {
+                idx.assets_by_path
+                    .get(&normalized)
+                    .filter(|a| !a.doc_path.is_empty())
+                    .map(|a| a.doc_path.clone())
+            })
+            .or_else(|| {
+                idx.scenes_by_key
+                    .get(&normalized)
+                    .filter(|s| !s.doc_path.is_empty())
+                    .map(|s| s.doc_path.clone())
+            })
+            .or_else(|| {
+                key.to_ascii_lowercase()
+                    .ends_with(".udoc")
+                    .then(|| key.to_string())
+            });
+        let Some(rel) = rel else {
+            bail!("packed document '{path_or_guid}' not found");
+        };
+        let full = idx.resolve_unbound_file(&rel);
+        (rel, full)
+    };
+
+    if doc_rel.to_ascii_lowercase().ends_with(".umesh") {
+        return crate::bundles::load_documents(&format!("umesh:{doc_rel}"));
+    }
+    std::fs::read(&full_path)
+        .with_context(|| format!("reading packed document {}", full_path.display()))
+}

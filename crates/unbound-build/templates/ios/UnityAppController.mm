@@ -25,6 +25,16 @@ double unbound_ios_audio_dsp_time(void);
 void unbound_ios_audio_advance(double real_delta);
 int32_t unbound_ios_audio_output_data(uint64_t handle, int32_t channel, float* data, int32_t len, int32_t window);
 void unbound_ios_audio_set_callback(void* cb);
+typedef struct UnboundIosNativeBuffer {
+    uint8_t* data;
+    int64_t length;
+} UnboundIosNativeBuffer;
+void unbound_ios_free_buffer(UnboundIosNativeBuffer buf);
+UnboundIosNativeBuffer unbound_ios_alloc_buffer(const uint8_t* src, int32_t len);
+int32_t unbound_ios_call(const uint8_t* method, int32_t method_len, const uint8_t* req, int32_t req_len, UnboundIosNativeBuffer* out_buf);
+int32_t unbound_ios_load_documents(const uint8_t* key, int32_t key_len, UnboundIosNativeBuffer* out_buf);
+const void* unbound_ios_jobs_api(void);
+const void* unbound_ios_world_api(void);
 }
 
 #if defined(UNBOUND_IOS_HAS_MANAGED) && UNBOUND_IOS_HAS_MANAGED
@@ -323,6 +333,12 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_audio_advance,
     (const void*)&unbound_ios_audio_output_data,
     (const void*)&unbound_ios_audio_set_callback,
+    (const void*)&unbound_ios_free_buffer,
+    (const void*)&unbound_ios_alloc_buffer,
+    (const void*)&unbound_ios_call,
+    (const void*)&unbound_ios_load_documents,
+    (const void*)&unbound_ios_jobs_api,
+    (const void*)&unbound_ios_world_api,
     (const void*)&unbound_ios_vibrate,
 };
 

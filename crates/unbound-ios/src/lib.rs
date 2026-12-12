@@ -16,6 +16,7 @@ pub mod metal_plugin;
 pub mod plugins;
 #[cfg(target_os = "ios")]
 pub mod renderer;
+pub mod resources;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
@@ -87,7 +88,9 @@ pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32
         let dir_str = unsafe { CStr::from_ptr(bundle_data_dir) }.to_string_lossy();
         let data_path = Path::new(dir_str.as_ref());
         gfx::set_bundle_data_dir(data_path.to_path_buf());
-        manifest::load_from_data_dir(data_path)
+        let manifest = manifest::load_from_data_dir(data_path);
+        resources::load_from_data_dir(data_path, &manifest.unity_version);
+        manifest
     };
 
     plugins::init_graphics_interface();
@@ -830,58 +833,86 @@ pub unsafe extern "C" fn unbound_ios_build_and_set_pass_lighting(
     gfx::set_pass_lighting(lighting);
 }
 
-fn write_rust_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut i32) {
-    if out_ptr.is_null() || out_len.is_null() {
-        return;
-    }
-    let len = bytes.len();
-    if len == 0 {
-        unsafe {
-            *out_ptr = std::ptr::null_mut();
-            *out_len = 0;
+/// Byte buffer owned by Rust and released via `unbound_ios_free_buffer`, matching
+/// `managed/UnityEngine/Runtime/Native.cs` `NativeBuffer`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeBuffer {
+    pub data: *mut u8,
+    pub length: i64,
+}
+
+impl NativeBuffer {
+    fn empty() -> Self {
+        Self {
+            data: std::ptr::null_mut(),
+            length: 0,
         }
-        return;
     }
-    let boxed = bytes.into_boxed_slice();
-    let ptr = Box::into_raw(boxed) as *mut u8;
-    unsafe {
-        *out_ptr = ptr;
-        *out_len = len as i32;
+
+    fn from_vec(mut vec: Vec<u8>) -> Self {
+        if vec.is_empty() {
+            return Self::empty();
+        }
+        vec.shrink_to_fit();
+        let boxed = vec.into_boxed_slice();
+        let len = boxed.len() as i64;
+        let ptr = Box::into_raw(boxed) as *mut u8;
+        Self {
+            data: ptr,
+            length: len,
+        }
     }
 }
 
-/// Frees a byte buffer previously returned by `unbound_ios_native_call` or
-/// `unbound_ios_bundle_load_documents`.
+/// Frees a [`NativeBuffer`] previously allocated by `unbound_ios_call`, `unbound_ios_load_documents`,
+/// or `unbound_ios_alloc_buffer`.
 ///
 /// # Safety
-/// `(ptr, len)` must come from a prior iOS Rust buffer allocation and be freed at most once.
+/// `buf` must have been returned by this library and freed at most once.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_ios_free_rust_buffer(ptr: *mut u8, len: i32) {
-    if ptr.is_null() || len <= 0 {
+pub unsafe extern "C" fn unbound_ios_free_buffer(buf: NativeBuffer) {
+    if buf.data.is_null() || buf.length <= 0 {
         return;
     }
-    let slice = std::ptr::slice_from_raw_parts_mut(ptr, len as usize);
+    let slice = std::ptr::slice_from_raw_parts_mut(buf.data, buf.length as usize);
     let _ = unsafe { Box::from_raw(slice) };
 }
 
-/// Dispatches an iOS native control call (`bundle-open`, `bundle-close`, `bundle-cache-form`).
-/// Returns `0` on success with UTF-8 JSON written to `(out_ptr, out_len)`, or `-1` with the UTF-8
-/// error message written to `(out_ptr, out_len)`.
+/// Copies `len` bytes from `src` into a Rust-owned [`NativeBuffer`] (used to adapt CoreGraphics
+/// image decode output to the uniform `NativeApi.ImageDecode` / `FreeBuffer` contract).
 ///
 /// # Safety
-/// Input pointers must be readable for their lengths; output pointers must be valid writable slots.
+/// When `len > 0`, `src` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_ios_native_call(
+pub unsafe extern "C" fn unbound_ios_alloc_buffer(src: *const u8, len: i32) -> NativeBuffer {
+    if src.is_null() || len <= 0 {
+        return NativeBuffer::empty();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(src, len as usize) };
+    NativeBuffer::from_vec(bytes.to_vec())
+}
+
+/// Dispatches an iOS `NativeApi.Call` (`asset-info`, `resources-find`, `shader-find`,
+/// `builtin-resources`, `bundle-*`, `model-*`, and `audio-*`).
+/// Returns `0` on success with UTF-8 JSON written to `out_buf`, or `1` with UTF-8 error text.
+///
+/// # Safety
+/// Input pointers must be readable for their lengths; `out_buf` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_call(
     method_utf8: *const u8,
     method_len: i32,
     request_utf8: *const u8,
     request_len: i32,
-    out_ptr: *mut *mut u8,
-    out_len: *mut i32,
+    out_buf: *mut NativeBuffer,
 ) -> i32 {
+    if out_buf.is_null() {
+        return 1;
+    }
     if method_utf8.is_null() || method_len <= 0 {
-        write_rust_buffer(b"empty native method".to_vec(), out_ptr, out_len);
-        return -1;
+        unsafe { *out_buf = NativeBuffer::from_vec(b"empty native method".to_vec()) };
+        return 1;
     }
     let method_bytes = unsafe { std::slice::from_raw_parts(method_utf8, method_len as usize) };
     let method = String::from_utf8_lossy(method_bytes);
@@ -891,48 +922,70 @@ pub unsafe extern "C" fn unbound_ios_native_call(
         unsafe { std::slice::from_raw_parts(request_utf8, request_len as usize) }
     };
     let request = String::from_utf8_lossy(req_bytes);
-    match bundles::handle_native_call(method.as_ref(), request.as_ref()) {
+
+    let result = if let Some(res) = resources::handle_native_call(method.as_ref(), request.as_ref())
+    {
+        res
+    } else {
+        bundles::handle_native_call(method.as_ref(), request.as_ref())
+    };
+    match result {
         Ok(resp) => {
-            write_rust_buffer(resp.into_bytes(), out_ptr, out_len);
+            unsafe { *out_buf = NativeBuffer::from_vec(resp.into_bytes()) };
             0
         }
         Err(err) => {
             let msg = format!("{err:#}");
-            write_rust_buffer(msg.into_bytes(), out_ptr, out_len);
-            -1
+            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+            1
         }
     }
 }
 
-/// Decodes a serialized file inside a loaded iOS AssetBundle (`bundle:<id>/<file>`) into `YBinary`
-/// encoded documents. Returns `0` on success, or `-1` with UTF-8 error text.
+/// Loads `YBinary` encoded documents for `NativeApi.LoadDocuments` (`bundle:*`, `umesh:*`,
+/// `raw:*`, asset GUIDs, scene paths, or `.udoc` files).
+/// Returns `0` on success, or `1` with UTF-8 error text in `out_buf`.
 ///
 /// # Safety
-/// Input key pointer must be readable for `key_len` bytes; output pointers must be valid writable slots.
+/// Input key pointer must be readable for `key_len` bytes; `out_buf` must be a valid writable slot.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_ios_bundle_load_documents(
+pub unsafe extern "C" fn unbound_ios_load_documents(
     key_utf8: *const u8,
     key_len: i32,
-    out_ptr: *mut *mut u8,
-    out_len: *mut i32,
+    out_buf: *mut NativeBuffer,
 ) -> i32 {
+    if out_buf.is_null() {
+        return 1;
+    }
     if key_utf8.is_null() || key_len <= 0 {
-        write_rust_buffer(b"empty bundle document key".to_vec(), out_ptr, out_len);
-        return -1;
+        unsafe { *out_buf = NativeBuffer::from_vec(b"empty document key".to_vec()) };
+        return 1;
     }
     let key_bytes = unsafe { std::slice::from_raw_parts(key_utf8, key_len as usize) };
     let key = String::from_utf8_lossy(key_bytes);
-    match bundles::load_documents(key.as_ref()) {
+    match resources::load_documents(key.as_ref()) {
         Ok(bytes) => {
-            write_rust_buffer(bytes, out_ptr, out_len);
+            unsafe { *out_buf = NativeBuffer::from_vec(bytes) };
             0
         }
         Err(err) => {
             let msg = format!("{err:#}");
-            write_rust_buffer(msg.into_bytes(), out_ptr, out_len);
-            -1
+            unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+            1
         }
     }
+}
+
+/// Returns the native `unbound-jobs` C function table (`JobsApi`) for `Native.Initialize`.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_jobs_api() -> *const c_void {
+    std::ptr::from_ref(unbound_jobs::ffi::api()).cast()
+}
+
+/// Returns the native `unbound-world` SIMD C function table (`WorldApi`) for `Native.Initialize`.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_world_api() -> *const c_void {
+    std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 
 #[cfg(test)]
@@ -992,5 +1045,122 @@ mod tests {
         assert!(messages::drain_lifecycle_events().is_empty());
 
         managed::shutdown_managed();
+    }
+
+    #[test]
+    fn ios_exposes_valid_world_and_jobs_native_apis() {
+        let jobs_ptr = unbound_ios_jobs_api();
+        assert!(
+            !jobs_ptr.is_null(),
+            "unbound_ios_jobs_api must return non-null"
+        );
+        let jobs_api = unsafe { &*(jobs_ptr as *const unbound_jobs::ffi::JobsApi) };
+        assert_eq!(jobs_api.version, unbound_jobs::ffi::JOBS_API_VERSION);
+
+        let world_ptr = unbound_ios_world_api();
+        assert!(
+            !world_ptr.is_null(),
+            "unbound_ios_world_api must return non-null"
+        );
+        let world_api = unsafe { &*(world_ptr as *const unbound_world::ffi::WorldApi) };
+        assert_eq!(world_api.version, unbound_world::ffi::WORLD_API_VERSION);
+        let rw_ptr = (world_api.render_world_api)();
+        assert!(
+            !rw_ptr.is_null(),
+            "WorldApi.render_world_api must return non-null"
+        );
+        assert_eq!(
+            unsafe { (*rw_ptr).version },
+            unbound_world::ffi::RENDER_WORLD_API_VERSION
+        );
+    }
+
+    #[test]
+    fn ios_native_call_serves_asset_info_resources_shaders_and_documents() {
+        let tmp = std::env::temp_dir().join(format!("unbound_ios_res_test_{}", std::process::id()));
+        let unbound_dir = tmp.join("unbound");
+        std::fs::create_dir_all(&unbound_dir).unwrap();
+        let doc_bytes = b"YDOC_TEST_PAYLOAD";
+        std::fs::write(unbound_dir.join("scene0.udoc"), doc_bytes).unwrap();
+        let res_json = serde_json::json!({
+            "resources": [
+                { "resource_path": "UI/HUD", "guid": "aaaa1111bbbb2222cccc3333dddd4444", "asset_path": "Assets/Resources/UI/HUD.prefab", "kind": "prefab" }
+            ],
+            "assets": {
+                "aaaa1111bbbb2222cccc3333dddd4444": {
+                    "path": "Assets/Resources/UI/HUD.prefab",
+                    "kind": "prefab",
+                    "main_file_id": 100100000,
+                    "doc_path": "scene0.udoc",
+                    "raw_path": ""
+                }
+            },
+            "scenes": [
+                { "name": "Main", "path": "Assets/Scenes/Main.unity", "guid": "99998888777766665555444433332222", "build_index": 0, "doc_path": "scene0.udoc" }
+            ],
+            "shader_guids": {
+                "12341234123412341234123412341234": "Custom/TestShader"
+            }
+        });
+        std::fs::write(unbound_dir.join("resources.json"), res_json.to_string()).unwrap();
+
+        resources::load_from_data_dir(&tmp, "6000.0.71f1");
+
+        let call = |method: &str, req: &str| -> String {
+            let mut buf = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_ios_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut buf,
+                )
+            };
+            assert_eq!(rc, 0, "unbound_ios_call('{method}') failed");
+            let text = unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(buf.data, buf.length as usize))
+                    .unwrap()
+                    .to_string()
+            };
+            unsafe { unbound_ios_free_buffer(buf) };
+            text
+        };
+
+        let info: serde_json::Value = serde_json::from_str(&call(
+            "asset-info",
+            r#"{"guid":"aaaa1111bbbb2222cccc3333dddd4444"}"#,
+        ))
+        .unwrap();
+        assert_eq!(info["kind"], "prefab");
+        assert_eq!(info["mainFileId"], 100100000);
+
+        let found: serde_json::Value = serde_json::from_str(&call(
+            "resources-find",
+            r#"{"path":"UI/HUD","folder":false}"#,
+        ))
+        .unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["guid"], "aaaa1111bbbb2222cccc3333dddd4444");
+
+        let sh_guid: String =
+            serde_json::from_str(&call("shader-find", r#"{"name":"Custom/TestShader"}"#)).unwrap();
+        assert_eq!(sh_guid, "12341234123412341234123412341234");
+
+        let builtins: serde_json::Value =
+            serde_json::from_str(&call("builtin-resources", "{}")).unwrap();
+        assert!(builtins["extra"].is_object());
+        assert!(builtins["default"].is_object());
+
+        let mut doc_buf = NativeBuffer::empty();
+        let key = "Assets/Scenes/Main.unity";
+        let rc =
+            unsafe { unbound_ios_load_documents(key.as_ptr(), key.len() as i32, &mut doc_buf) };
+        assert_eq!(rc, 0);
+        let loaded = unsafe { std::slice::from_raw_parts(doc_buf.data, doc_buf.length as usize) };
+        assert_eq!(loaded, doc_bytes);
+        unsafe { unbound_ios_free_buffer(doc_buf) };
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

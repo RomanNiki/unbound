@@ -19,9 +19,11 @@ unbound-audio.workspace = true
 unbound-bundle.workspace = true
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
+unbound-jobs.workspace = true
 unbound-mobile-runtime.workspace = true
 unbound-plugin-api.workspace = true
 unbound-scene.workspace = true
+unbound-world.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 unbound-mobile-runtime = { path = "../unbound-mobile-runtime", features = ["wgpu"] }
