@@ -113,6 +113,7 @@ namespace UnityEngine.UIElements
 
         Action m_OnGUIHandler;
         ContextType m_ContextType;
+        internal bool useOwnerObjectGUIState;
 
         public IMGUIContainer() { InitializeContainer(); }
         public IMGUIContainer(Action onGUIHandler)

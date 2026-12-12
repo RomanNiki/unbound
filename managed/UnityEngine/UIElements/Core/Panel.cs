@@ -204,6 +204,9 @@ namespace UnityEngine.UIElements
 
         public float referenceSpritePixelsPerUnit { get; set; } = 100f;
 
+        public virtual EventInterests IMGUIEventInterests { get; set; }
+        public virtual IMGUIContainer rootIMGUIContainer { get; set; }
+
         public abstract VisualElement Pick(Vector2 point);
         public abstract VisualElement PickAll(Vector2 point, List<VisualElement> picked);
 
@@ -595,6 +598,9 @@ namespace UnityEngine.UIElements
         public override void UpdateAnimations() => UaUpdateAnimations();
         public override void ValidateLayout() => UaValidateLayout();
         public sealed override FocusController focusController { get => m_FocusController; set => m_FocusController = value; }
+        public override EventInterests IMGUIEventInterests { get; set; }
+        public override IMGUIContainer rootIMGUIContainer { get; set; }
+        public bool resetPanelRenderingOnAssetChange { get; set; } = true;
 
         static TimeMsFunction s_TimeSinceStartup = Application.isEditor ? EditorTimeSinceStartupMs : null;
 

@@ -294,13 +294,16 @@ namespace UnityEditor
             !float.IsNaN(v.x) && !float.IsNaN(v.y) && !float.IsInfinity(v.x) && !float.IsInfinity(v.y);
     }
 
-    internal partial class GUIView : View
+    internal partial class GUIView : View, IWindowModel
     {
         protected EventInterests m_EventInterests;
         int m_DepthBufferBits;
         int m_AntiAliasing;
         bool m_ResetPanelRenderingOnAssetChange;
         bool m_AutoRepaintOnSceneChange;
+        IWindowBackend m_WindowBackend;
+
+        internal static event Action<GUIView> positionChanged;
 
         public GUIView()
         {
@@ -312,6 +315,57 @@ namespace UnityEditor
         }
 
         internal void SetEventInterestsInternal(EventInterests value) => m_EventInterests = value;
+
+        Vector2 IWindowModel.size => position.size;
+        Action IWindowModel.onGUIHandler => OldOnGUI;
+
+        protected VisualElement visualTree
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.visualTree");
+                    return default;
+                }
+                return windowBackend?.visualTree as VisualElement;
+            }
+        }
+
+        internal IWindowBackend windowBackend
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.windowBackend");
+                    return default;
+                }
+                return m_WindowBackend;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.windowBackend");
+                    return;
+                }
+                if (m_WindowBackend != null)
+                    m_WindowBackend.OnDestroy(this);
+                m_WindowBackend = value;
+                m_WindowBackend?.OnCreate(this);
+                windowBackend?.SizeChanged();
+            }
+        }
+
+        IWindowBackend IWindowModel.windowBackend
+        {
+            get => windowBackend;
+            set => windowBackend = value;
+        }
 
         public EventInterests eventInterests
         {
@@ -334,7 +388,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests = value;
-                Stubs.Ignored("UnityEditor.GUIView.eventInterests.backend", "GUIView has no windowBackend; EventInterestsChanged is not notified");
+                windowBackend?.EventInterestsChanged();
             }
         }
 
@@ -506,15 +560,66 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.GUIView.resetPanelRenderingOnAssetChange");
                     return;
                 }
-                m_ResetPanelRenderingOnAssetChange = value;
-                Stubs.Ignored("UnityEditor.GUIView.resetPanelRenderingOnAssetChange.backend", "GUIView has no windowBackend; ResetPanelRenderingOnAssetChangeChanged is not notified");
+                if (m_ResetPanelRenderingOnAssetChange != value)
+                {
+                    m_ResetPanelRenderingOnAssetChange = value;
+                    windowBackend?.ResetPanelRenderingOnAssetChangeChanged();
+                }
             }
         }
 
-        [global::Unbound.Stub]
-        protected virtual void OnEnable() => Stubs.NotImplemented("UnityEditor.GUIView.OnEnable");
-        [global::Unbound.Stub]
-        protected virtual void OnDisable() => Stubs.NotImplemented("UnityEditor.GUIView.OnDisable");
+        [Unbound.ImplementedIn("6000.0")]
+        protected virtual void OnEnable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GUIView.OnEnable");
+                return;
+            }
+            windowBackend = EditorWindowBackendManager.GetBackend(this);
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected virtual void OnDisable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GUIView.OnDisable");
+                return;
+            }
+            windowBackend = null;
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        internal void ValidateWindowBackendForCurrentView()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GUIView.ValidateWindowBackendForCurrentView");
+                return;
+            }
+            if (!EditorWindowBackendManager.IsBackendCompatible(windowBackend, this))
+                windowBackend = EditorWindowBackendManager.GetBackend(this);
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        [Unbound.EditorFaithful("Unity 6000.0 GUIView.OldOnGUI is a virtual no-op overridden by subclasses")]
+        protected virtual void OldOnGUI() { }
+
+        [Unbound.ImplementedIn("6000.0")]
+        [Unbound.EditorFaithful("Unity 6000.0 GUIView.OnGUI is a virtual no-op overridden by subclasses")]
+        protected virtual void OnGUI() { }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected virtual void OnBackingScaleFactorChanged()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GUIView.OnBackingScaleFactorChanged");
+                return;
+            }
+            windowBackend?.OnBackingScaleFactorChanged();
+        }
 
         [Unbound.ImplementedIn("6000.0")]
         protected override void SetPosition(Rect newPos)
@@ -527,7 +632,11 @@ namespace UnityEditor
             var oldWin = windowPosition;
             base.SetPosition(newPos);
             if (windowPosition != oldWin)
-                Stubs.Ignored("UnityEditor.GUIView.SetPosition.backend", "GUIView.SetPosition does not notify windowBackend, Repaint, or GUIView.positionChanged");
+            {
+                windowBackend?.SizeChanged();
+                positionChanged?.Invoke(this);
+                Stubs.Ignored("UnityEditor.GUIView.SetPosition.native", "GUIView.SetPosition does not call native Internal_SetPosition or Repaint");
+            }
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -543,7 +652,83 @@ namespace UnityEditor
         }
     }
 
-    internal partial interface IWindowModel { }
+    internal static partial class EditorWindowBackendManager
+    {
+        static readonly List<IEditorWindowBackendSystem> s_RegisteredSystems = new List<IEditorWindowBackendSystem>();
+        static GetDefaultWindowBackendFunction s_DefaultWindowBackend = CreateDefaultWindowBackend;
+
+        static IWindowBackend CreateDefaultWindowBackend(IWindowModel model)
+        {
+            if (model is IEditorWindowModel)
+                return new UnityEditor.UIElements.DefaultEditorWindowBackend();
+            return new UnityEditor.UIElements.DefaultWindowBackend();
+        }
+
+        internal static GetDefaultWindowBackendFunction defaultWindowBackend
+        {
+            get => s_DefaultWindowBackend;
+            set => s_DefaultWindowBackend = value;
+        }
+
+        internal static void RegisterWindowSystem(IEditorWindowBackendSystem system) => s_RegisteredSystems.Add(system);
+
+        internal static void UnregisterWindowSystem(IEditorWindowBackendSystem system) => s_RegisteredSystems.Remove(system);
+
+        internal static bool IsBackendCompatible(IWindowBackend backend, IWindowModel model)
+        {
+            if (backend == null)
+                return false;
+            bool isCompatible = false;
+            for (int i = s_RegisteredSystems.Count - 1; i >= 0; i--)
+            {
+                if (s_RegisteredSystems[i].ValidateBackendCompatibility(backend, model, ref isCompatible))
+                    return isCompatible;
+            }
+            return true;
+        }
+
+        internal static IWindowBackend GetBackend(IWindowModel model)
+        {
+            for (int i = s_RegisteredSystems.Count - 1; i >= 0; i--)
+            {
+                var backend = s_RegisteredSystems[i].GetBackendForWindow(model);
+                if (backend != null)
+                    return backend;
+            }
+            return defaultWindowBackend?.Invoke(model);
+        }
+    }
+
+    internal delegate IWindowBackend GetDefaultWindowBackendFunction(IWindowModel model);
+
+    internal partial interface IWindowBackend
+    {
+        void OnCreate(IWindowModel model);
+        void OnDestroy(IWindowModel model);
+        bool GetTooltip(Vector2 windowMouseCoordinates, out string tooltip, out Rect screenRectPosition);
+        void SizeChanged();
+        void OnBackingScaleFactorChanged();
+        void EventInterestsChanged();
+        void ResetPanelRenderingOnAssetChangeChanged();
+        object visualTree { get; }
+    }
+
+    internal partial interface IEditorWindowBackend : IWindowBackend { }
+
+    internal partial interface IEditorWindowBackendSystem
+    {
+        IWindowBackend GetBackendForWindow(IWindowModel model);
+        bool ValidateBackendCompatibility(IWindowBackend backend, IWindowModel model, ref bool isCompatible);
+    }
+
+    internal partial interface IWindowModel
+    {
+        Vector2 size { get; }
+        EventInterests eventInterests { get; }
+        Action onGUIHandler { get; }
+        IWindowBackend windowBackend { get; set; }
+        bool resetPanelRenderingOnAssetChange { get; }
+    }
 
     internal partial interface IEditorWindowModel : IWindowModel { }
 
@@ -605,6 +790,52 @@ namespace UnityEditor
         }
 
         internal void SetActualViewForLayout(EditorWindow view) => m_ActualView = view;
+
+        public IEditorWindowBackend editorWindowBackend
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.HostView.editorWindowBackend");
+                    return default;
+                }
+                return windowBackend as IEditorWindowBackend;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.HostView.editorWindowBackend");
+                    return;
+                }
+                windowBackend = value;
+            }
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void OnEnable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.HostView.OnEnable");
+                return;
+            }
+            base.OnEnable();
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void OnDisable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.HostView.OnDisable");
+                return;
+            }
+            base.OnDisable();
+        }
     }
 
     internal partial class MainView : View
@@ -845,6 +1076,8 @@ namespace UnityEditor
                 toolbar.SetPositionInternal(new Rect(0f, 0f, Screen.width, kToolbarHeight));
                 s_Main.AttachChildInternal(toolbar, 0);
                 Toolbar.get = toolbar;
+                if (Compat.DefaultConstructorStateMeasured)
+                    toolbar.windowBackend = EditorWindowBackendManager.GetBackend(toolbar);
             }
             Toolbar.get.CreateContents();
         }
@@ -853,10 +1086,10 @@ namespace UnityEditor
     /// <summary>
     /// The main toolbar. Its contents are the elements the Editor builds from its toolbar document
     /// (`UXML/Toolbars/MainToolbar.uxml` of the Editor's resources) under a root container
-    /// (`m_Root`), which toolbar extensions reflect over to add their own elements to the toolbar's
-    /// zones. Matches the Unity 6000.0.71f1 Editor (tests/projects/editorapi toolbar.root.*). Unbound
-    /// draws no toolbar: the root has no panel, the Editor's own buttons are not created in the
-    /// zones, and what extensions add there is kept but never drawn.
+    /// (`m_Root`), attached to the toolbar's <see cref="GUIView.windowBackend"/> visual tree after
+    /// the root <see cref="IMGUIContainer"/> so toolbar extensions reflecting over either
+    /// <c>m_Root</c> or <c>windowBackend.visualTree</c> find the expected structure. Matches the
+    /// Unity 6000.0.71f1 Editor (tests/projects/editorapi toolbar.root.*).
     /// </summary>
     internal partial class Toolbar : GUIView
     {
@@ -877,10 +1110,11 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Toolbar.OnEnable");
                 return;
             }
+            base.OnEnable();
             get = this;
             m_EventInterests.wantsLessLayoutEvents = true;
             CreateContents();
-            Stubs.Ignored("UnityEditor.Toolbar.OnEnable.backend", "Toolbar.OnEnable does not attach a windowBackend or subscribe to EditorApplication.modifierKeysChanged");
+            Stubs.Ignored("UnityEditor.Toolbar.OnEnable.modifierKeys", "Toolbar.OnEnable does not subscribe to EditorApplication.modifierKeysChanged");
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -892,7 +1126,8 @@ namespace UnityEditor
                 return;
             }
             m_Root?.RemoveFromHierarchy();
-            Stubs.Ignored("UnityEditor.Toolbar.OnDisable.backend", "Toolbar.OnDisable does not detach a windowBackend or unsubscribe from EditorApplication.modifierKeysChanged");
+            base.OnDisable();
+            Stubs.Ignored("UnityEditor.Toolbar.OnDisable.modifierKeys", "Toolbar.OnDisable does not unsubscribe from EditorApplication.modifierKeysChanged");
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -945,6 +1180,8 @@ namespace UnityEditor
         {
             m_Root?.RemoveFromHierarchy();
             m_Root = CreateRoot();
+            if (windowBackend?.visualTree is VisualElement visualElement)
+                visualElement.Add(m_Root);
             var contents = new VisualElement();
             contents.style.flexGrow = 1f;
             if (document != null) document.CloneTree(contents);
@@ -972,5 +1209,121 @@ namespace UnityEditor
         {
             if (UiResources.EditorLoad(path) is StyleSheet sheet) target.styleSheets.Add(sheet);
         }
+    }
+}
+
+namespace UnityEditor.UIElements
+{
+    /// <summary>
+    /// Default <see cref="UnityEditor.IWindowBackend"/> for <see cref="UnityEditor.GUIView"/>
+    /// windows (matches Unity 6000.0): owns an editor <see cref="Panel"/> whose root
+    /// <see cref="VisualElement"/> holds the view's <see cref="IMGUIContainer"/> at index 0.
+    /// </summary>
+    internal partial class DefaultWindowBackend : IWindowBackend
+    {
+        protected Panel m_Panel;
+        protected IWindowModel m_Model;
+        protected IMGUIContainer imguiContainer;
+
+        public DefaultWindowBackend() { }
+
+        public object visualTree => m_Panel?.visualTree;
+
+        internal Panel panel => m_Panel;
+
+        public virtual void OnCreate(IWindowModel model)
+        {
+            m_Model = model;
+            m_Panel = Panel.CreateEditorPanel(model as ScriptableObject);
+            if (m_Model != null)
+            {
+                m_Panel.visualTree.SetSize(m_Model.size);
+                m_Panel.IMGUIEventInterests = m_Model.eventInterests;
+            }
+            imguiContainer = new IMGUIContainer(m_Model?.onGUIHandler)
+            {
+                useOwnerObjectGUIState = true,
+            };
+            imguiContainer.StretchToParentSize();
+            imguiContainer.viewDataKey = "Dockarea";
+            imguiContainer.name = VisualElementUtils.GetUniqueName("Dockarea");
+            imguiContainer.tabIndex = -1;
+            imguiContainer.focusOnlyIfHasFocusableControls = false;
+            m_Panel.visualTree.Insert(0, imguiContainer);
+            m_Panel.rootIMGUIContainer = imguiContainer;
+        }
+
+        public virtual void SizeChanged()
+        {
+            if (m_Panel == null || m_Model == null) return;
+            OnBackingScaleFactorChanged();
+            float scale = m_Panel.scale > 0f ? m_Panel.scale : 1f;
+            m_Panel.visualTree.SetSize(m_Model.size / scale);
+        }
+
+        void IWindowBackend.EventInterestsChanged()
+        {
+            if (m_Panel != null && m_Model != null)
+                m_Panel.IMGUIEventInterests = m_Model.eventInterests;
+        }
+
+        void IWindowBackend.ResetPanelRenderingOnAssetChangeChanged()
+        {
+            if (m_Panel != null && m_Model != null)
+                m_Panel.resetPanelRenderingOnAssetChange = m_Model.resetPanelRenderingOnAssetChange;
+        }
+
+        public virtual void OnDestroy(IWindowModel model)
+        {
+            if (imguiContainer != null)
+            {
+                if (imguiContainer.HasMouseCapture())
+                    imguiContainer.ReleaseMouse();
+                imguiContainer.RemoveFromHierarchy();
+                if (m_Panel != null && ReferenceEquals(m_Panel.rootIMGUIContainer, imguiContainer))
+                    m_Panel.rootIMGUIContainer = null;
+                imguiContainer = null;
+            }
+            m_Model = null;
+            m_Panel?.Dispose();
+            m_Panel = null;
+        }
+
+        public bool GetTooltip(Vector2 windowMouseCoordinates, out string tooltip, out Rect screenRectPosition)
+        {
+            tooltip = string.Empty;
+            screenRectPosition = Rect.zero;
+            if (m_Panel == null) return false;
+            var element = m_Panel.Pick(windowMouseCoordinates);
+            if (element != null)
+            {
+                using var evt = TooltipEvent.GetPooled();
+                evt.elementTarget = element;
+                evt.tooltip = null;
+                evt.rect = Rect.zero;
+                element.SendEvent(evt);
+                if (!string.IsNullOrEmpty(evt.tooltip))
+                {
+                    tooltip = evt.tooltip;
+                    screenRectPosition = evt.rect;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        [Unbound.EditorFaithful("EditorPanel native backing scale factor defaults to 1 in Unbound")]
+        public virtual void OnBackingScaleFactorChanged() { }
+    }
+
+    internal partial class DefaultEditorWindowBackend : DefaultWindowBackend, IEditorWindowBackend, IWindowBackend
+    {
+        public DefaultEditorWindowBackend() { }
+
+        protected IEditorWindowModel editorWindowModel => m_Model as IEditorWindowModel;
+
+        public override void OnCreate(IWindowModel model) => base.OnCreate(model);
+
+        public override void OnDestroy(IWindowModel model) => base.OnDestroy(model);
     }
 }

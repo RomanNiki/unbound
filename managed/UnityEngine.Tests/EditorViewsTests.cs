@@ -129,17 +129,15 @@ namespace UnityEngine.Tests
             var prevHandler = Debug.unityLogger.logHandler;
             var capture = new CapturingLogHandler();
             Debug.unityLogger.logHandler = capture;
-            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.eventInterests.backend");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.wantsMouseMove.native");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.autoRepaintOnSceneChange.native");
-            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.resetPanelRenderingOnAssetChange.backend");
-            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.SetPosition.backend");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.SetPosition.native");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.OnDestroy.close");
             Unbound.Runtime.Stubs.Forget("UnityEditor.MainView.Awake.wantsToQuit");
             Unbound.Runtime.Stubs.Forget("UnityEditor.MainView.OnDestroy.wantsToQuit");
-            Unbound.Runtime.Stubs.Forget("UnityEditor.Toolbar.OnEnable.backend");
-            Unbound.Runtime.Stubs.Forget("UnityEditor.Toolbar.OnDisable.backend");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.Toolbar.OnEnable.modifierKeys");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.Toolbar.OnDisable.modifierKeys");
 
             var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
             var prevMain = (MainView)mainField.GetValue(null);
@@ -149,12 +147,12 @@ namespace UnityEngine.Tests
             var openedMain = (MainView)mainField.GetValue(null);
             var openedToolbar = Toolbar.get;
             Assert.NotNull(openedToolbar);
+            Assert.NotNull(openedToolbar.windowBackend);
             Assert.Equal(new Vector2(875f, 300f), openedToolbar.parent.minSize);
             Assert.Equal(new Vector2(10000f, 10000f), openedToolbar.parent.maxSize);
             Assert.True(openedToolbar.eventInterests.wantsLessLayoutEvents);
             // MainView.Open() uses internal helpers so startup emits no GUIView setter or MainView.Awake warnings.
-            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.eventInterests.backend", StringComparison.Ordinal));
-            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.backend", StringComparison.Ordinal));
+            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.native", StringComparison.Ordinal));
             Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.MainView.Awake.wantsToQuit", StringComparison.Ordinal));
 
             var guiView = ScriptableObject.CreateInstance<GUIView>();
@@ -186,16 +184,28 @@ namespace UnityEngine.Tests
                 Assert.True(guiView.autoRepaintOnSceneChange);
                 guiView.resetPanelRenderingOnAssetChange = false;
                 Assert.False(guiView.resetPanelRenderingOnAssetChange);
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.eventInterests.backend", StringComparison.Ordinal));
+                var guiBackend = Assert.IsType<UnityEditor.UIElements.DefaultWindowBackend>(guiView.windowBackend);
+                Assert.True(guiBackend.panel.IMGUIEventInterests.wantsLessLayoutEvents);
+                Assert.False(guiBackend.panel.resetPanelRenderingOnAssetChange);
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.wantsMouseMove.native", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.autoRepaintOnSceneChange.native", StringComparison.Ordinal));
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.resetPanelRenderingOnAssetChange.backend", StringComparison.Ordinal));
 
-                // GUIView.SetPosition updates position and emits loud backend/positionChanged notice when windowPosition changes.
-                guiView.position = new Rect(0f, 0f, 300f, 200f);
+                // GUIView.SetPosition updates position, notifies windowBackend & positionChanged, and notes native repaint gap.
+                GUIView movedView = null;
+                Action<GUIView> onPosChanged = v => movedView = v;
+                GUIView.positionChanged += onPosChanged;
+                try
+                {
+                    guiView.position = new Rect(0f, 0f, 300f, 200f);
+                }
+                finally
+                {
+                    GUIView.positionChanged -= onPosChanged;
+                }
                 Assert.Equal(new Rect(0f, 0f, 300f, 200f), guiView.position);
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.backend", StringComparison.Ordinal));
+                Assert.Same(guiView, movedView);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.native", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.MainView.Awake.wantsToQuit", StringComparison.Ordinal));
 
                 Assert.Equal(HideFlags.DontSave, mainView.hideFlags);
@@ -222,13 +232,13 @@ namespace UnityEngine.Tests
 
                 var rootField = typeof(Toolbar).GetField("m_Root", BindingFlags.Instance | BindingFlags.NonPublic);
                 var toolbarRoot = Assert.IsType<VisualElement>(rootField.GetValue(toolbar));
-                var hostTree = new VisualElement();
-                hostTree.Add(toolbarRoot);
-                Assert.Same(hostTree, toolbarRoot.parent);
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnEnable.backend", StringComparison.Ordinal));
+                Assert.NotNull(toolbar.windowBackend);
+                Assert.Same(toolbar.windowBackend.visualTree, toolbarRoot.parent);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnEnable.modifierKeys", StringComparison.Ordinal));
                 typeof(Toolbar).GetMethod("OnDisable", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(toolbar, null);
                 Assert.Null(toolbarRoot.parent);
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnDisable.backend", StringComparison.Ordinal));
+                Assert.Null(toolbar.windowBackend);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnDisable.modifierKeys", StringComparison.Ordinal));
 
                 // MainView 1-child and 2-child SetPosition & ChildrenMinMaxChanged branches match Unity 6000.0 MainView.cs.
                 var layoutMain = ScriptableObject.CreateInstance<MainView>();
@@ -383,6 +393,9 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnEnable", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.CalcHeight", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEngine.EventInterests.WantsEvent", StringComparison.Ordinal));
+                Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.windowBackend");
+                Assert.Null(guiView.windowBackend);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.windowBackend", StringComparison.Ordinal));
             }
             finally
             {
@@ -391,6 +404,77 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(mainView);
                 Object.DestroyImmediate(guiView);
                 Object.DestroyImmediate(view);
+            }
+        }
+
+        [Fact]
+        public void GUIViewWindowBackendExposesVisualTreeAndImguiContainerForToolbarExtensions()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.windowBackend");
+
+            var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
+            var prevMain = (MainView)mainField.GetValue(null);
+            var existingToolbar = Toolbar.get;
+            mainField.SetValue(null, null);
+            MainView openedMain = null;
+            HostView hostView = null;
+            try
+            {
+                MainView.Open();
+                openedMain = (MainView)mainField.GetValue(null);
+
+                // Mirror the reflection sequence toolbar extensions use to hook into the main toolbar's IMGUIContainer.
+                var editorAsm = typeof(UnityEditor.Editor).Assembly;
+                var toolbarType = editorAsm.GetType("UnityEditor.Toolbar");
+                var guiViewType = editorAsm.GetType("UnityEditor.GUIView");
+                var iWindowBackendType = editorAsm.GetType("UnityEditor.IWindowBackend");
+                var windowBackendProp = guiViewType.GetProperty("windowBackend", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var visualTreeProp = iWindowBackendType.GetProperty("visualTree", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var onGuiHandlerField = typeof(IMGUIContainer).GetField("m_OnGUIHandler", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+                Assert.NotNull(toolbarType);
+                Assert.NotNull(guiViewType);
+                Assert.NotNull(iWindowBackendType);
+                Assert.NotNull(windowBackendProp);
+                Assert.NotNull(visualTreeProp);
+                Assert.NotNull(onGuiHandlerField);
+
+                var toolbars = Resources.FindObjectsOfTypeAll(toolbarType);
+                Assert.NotEmpty(toolbars);
+                var currentToolbar = (ScriptableObject)toolbars[0];
+                var backend = windowBackendProp.GetValue(currentToolbar);
+                Assert.NotNull(backend);
+                var tree = Assert.IsAssignableFrom<VisualElement>(visualTreeProp.GetValue(backend, null));
+                Assert.True(tree.childCount >= 2);
+                var container = Assert.IsType<IMGUIContainer>(tree[0]);
+
+                int invoked = 0;
+                Action customGui = () => invoked++;
+                var handler = (Action)onGuiHandlerField.GetValue(container);
+                handler -= customGui;
+                handler += customGui;
+                onGuiHandlerField.SetValue(container, handler);
+
+                var updated = Assert.IsType<Action>(onGuiHandlerField.GetValue(container));
+                updated();
+                Assert.Equal(1, invoked);
+                Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.windowBackend", StringComparison.Ordinal));
+
+                // HostView implements IEditorWindowModel and receives DefaultEditorWindowBackend.
+                hostView = ScriptableObject.CreateInstance<HostView>();
+                Assert.IsType<UnityEditor.UIElements.DefaultEditorWindowBackend>(hostView.windowBackend);
+            }
+            finally
+            {
+                if (hostView != null) Object.DestroyImmediate(hostView);
+                mainField.SetValue(null, prevMain);
+                Toolbar.get = existingToolbar;
+                if (openedMain != null) Object.DestroyImmediate(openedMain);
+                Debug.unityLogger.logHandler = prevHandler;
             }
         }
     }
