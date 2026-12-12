@@ -1452,3 +1452,228 @@ fn deterministic_offline_rendering_remains_bit_exact_through_command_queue() {
     );
     assert!(a1.iter().any(|&v| v != 0.0));
 }
+
+#[test]
+fn publish_after_mixer_update_skips_unchanged_idle_sources_and_tracks_transitions() {
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    // 2048-frame clip at 48 kHz so two 1024-frame buffers finish a non-looping voice.
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 2048]));
+    engine.add_clip(2, Clip::new(1, 48000, vec![0.5; 2048]));
+
+    // Register 200 idle sources and 2 active sources (one one-shot/finite, one looping).
+    for h in 100..300u64 {
+        engine.update_source(
+            h,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                pitch: 1.0,
+                ..Default::default()
+            },
+        );
+    }
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            ..Default::default()
+        },
+    );
+    engine.update_source(
+        2,
+        SourceParams {
+            clip: 2,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::LOOP,
+            ..Default::default()
+        },
+    );
+
+    // Every idle source reports stopped with is_virtual = 1 (clip assigned) and cmd_queue empty.
+    assert!(!engine.cmd_queue.has_pending());
+    for h in 100..300u64 {
+        let st = engine.source_state(h);
+        assert_eq!(st.main, voice_state::NONE);
+        assert_eq!(st.is_virtual, 1);
+    }
+
+    // With all 202 sources already published and idle, changed-state snapshot emits 0 entries.
+    {
+        let mut mixer = engine.mixer();
+        let mut out = Vec::new();
+        mixer.snapshot_source_states_changed(&mut out);
+        assert!(
+            out.is_empty(),
+            "unchanged idle sources must not emit snapshots: got {}",
+            out.len()
+        );
+    }
+
+    // Play both active sources and check play -> advance -> pause -> unpause -> loop -> completion.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(
+        engine.source_command(
+            2,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(engine.source_state(1).main, voice_state::PLAYING);
+    assert_eq!(engine.source_state(2).main, voice_state::PLAYING);
+
+    // Submit deferred voices via a listener frame, matching engine runtime cadence.
+    let _ = engine.frame(&AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    });
+
+    // Sub-buffer advance (buffers == 0) preserves state without advancing playback.
+    engine.advance(0.001);
+    assert_eq!(engine.source_state(1).position, 0.0);
+
+    // Advance one 1024-frame DSP buffer: both active voices advance to 1024.
+    engine.advance(1024.0 / 48000.0 + 1e-6);
+    assert_eq!(engine.source_state(1).main, voice_state::PLAYING);
+    assert!((engine.source_state(1).position - 1024.0).abs() < 1e-3);
+    assert_eq!(engine.source_state(2).main, voice_state::PLAYING);
+    assert!((engine.source_state(2).position - 1024.0).abs() < 1e-3);
+
+    // Pause source 1, advance two buffers: source 1 stays paused at 1024 while source 2 loops.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PAUSE,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(engine.source_state(1).main, voice_state::PAUSED);
+    engine.advance(2048.0 / 48000.0 + 1e-6);
+    assert_eq!(engine.source_state(1).main, voice_state::PAUSED);
+    assert!((engine.source_state(1).position - 1024.0).abs() < 1e-3);
+    assert_eq!(engine.source_state(2).main, voice_state::PLAYING);
+    assert!((engine.source_state(2).position - 1024.0).abs() < 1e-3);
+
+    // Unpause source 1 and let it finish naturally; stop source 2 explicitly.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::UNPAUSE,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(engine.source_state(1).main, voice_state::PLAYING);
+    engine.advance(2048.0 / 48000.0 + 1e-6);
+    assert_eq!(engine.source_state(1).main, voice_state::NONE);
+    assert_eq!(engine.source_state(2).main, voice_state::PLAYING);
+
+    assert_eq!(
+        engine.source_command(
+            2,
+            AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(engine.source_state(2).main, voice_state::NONE);
+    assert_eq!(engine.source_state(2).position, 0.0);
+
+    // After everything stopped and settled, changed-state snapshot is empty again.
+    {
+        let mut mixer = engine.mixer();
+        let mut out = Vec::new();
+        mixer.snapshot_source_states_changed(&mut out);
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn rt_publish_with_many_idle_sources_tracks_active_transitions_without_allocating() {
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 2048]));
+
+    // Pre-register 200 idle sources and 1 active source on the control thread.
+    for h in 100..300u64 {
+        engine.update_source(
+            h,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                pitch: 1.0,
+                ..Default::default()
+            },
+        );
+    }
+    engine.update_source(
+        7,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            ..Default::default()
+        },
+    );
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 1024 * 2];
+    // Warm up one RT block so all initial commands drain.
+    render(&mut out, 2);
+
+    // Enqueue Play on source 7, render two blocks until natural completion, with zero RT allocs.
+    assert_eq!(
+        engine.source_command(
+            7,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(engine.source_state(7).main, voice_state::PLAYING);
+    let _ = engine.frame(&AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    });
+
+    allocations::start();
+    render(&mut out, 2);
+    let allocs_block1 = allocations::finish();
+    assert_eq!(allocs_block1, 0, "block 1 allocated on RT thread");
+    assert_eq!(engine.source_state(7).main, voice_state::PLAYING);
+    assert!((engine.source_state(7).position - 1024.0).abs() < 1e-3);
+
+    allocations::start();
+    render(&mut out, 2);
+    let allocs_block2 = allocations::finish();
+    assert_eq!(allocs_block2, 0, "block 2 allocated on RT thread");
+    assert_eq!(engine.source_state(7).main, voice_state::NONE);
+    assert_eq!(engine.source_state(150).main, voice_state::NONE);
+    assert_eq!(engine.source_state(150).is_virtual, 1);
+}

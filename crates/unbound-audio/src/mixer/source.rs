@@ -771,6 +771,37 @@ pub struct Source {
     /// Distance attenuation applied before/after spatializer DSP for the current render chunk.
     pub(super) spatializer_pre_attn: f32,
     pub(super) spatializer_post_attn: f32,
+    /// Last snapshot exported to `PublishedState`; unchanged idle sources skip republishing.
+    pub(super) last_published: Option<PublishedSourceSnapshot>,
+    /// Set whenever a control mutation or virtualization transition may alter published state.
+    pub(super) state_may_have_changed: bool,
+}
+
+impl Source {
+    #[inline]
+    pub(crate) fn force_republish(&mut self) {
+        self.last_published = None;
+        self.state_may_have_changed = true;
+    }
+
+    #[inline]
+    pub(super) fn needs_publish_check(&self) -> bool {
+        self.state_may_have_changed
+            || self.main.is_some()
+            || !self.one_shots.is_empty()
+            || self.completed_main.is_some()
+            || !self.completed_shots.is_empty()
+            || self.input_rejected
+            || self.is_virtual
+            || self.last_published.as_ref().is_none_or(|prev| {
+                prev.state.main != voice_state::NONE
+                    || prev.state.one_shots > 0
+                    || prev.state.has_channel != 0
+                    || prev.active_main_clip != 0
+                    || prev.active_multichannel_one_shot
+                    || prev.input_rejected
+            })
+    }
 }
 
 impl Source {
@@ -2753,31 +2784,114 @@ impl Mixer {
         self.sources.get(&handle).and_then(|s| s.output.clone())
     }
 
+    pub(crate) fn source_mut(&mut self, handle: u64) -> Option<&mut Source> {
+        self.sources.get_mut(&handle)
+    }
+
+    pub(crate) fn has_completed_stream_tokens(&self) -> bool {
+        !self.completed_stream_tokens.is_empty()
+    }
+
     pub(crate) fn drain_completed_stream_tokens(&mut self, out: &mut Vec<(u64, i32)>) {
         out.extend(self.completed_stream_tokens.drain(..));
     }
 
-    /// Snapshots every live source's state and active-voice multichannel metadata into `out`
-    /// under `clip_store.read()`, releasing `clip_store` before returning so callers never nest
-    /// `PublishedState` and `ClipStore`.
-    pub(crate) fn snapshot_source_states(&self, out: &mut Vec<PublishedSourceSnapshot>) {
-        out.clear();
-        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
-        for (&handle, source) in &self.sources {
-            let state = self.source_state_with_clips(source, &store.clips);
-            let active_main_clip = source.main.as_ref().map_or(0, |v| v.clip);
-            let active_multichannel_one_shot = source
-                .one_shots
-                .iter()
-                .any(|v| store.clips.get(&v.clip).is_some_and(|c| c.channels > 2));
-            out.push(PublishedSourceSnapshot {
-                handle,
-                state,
-                active_main_clip,
-                active_multichannel_one_shot,
-                input_rejected: source.input_rejected,
-            });
+    #[inline]
+    fn build_source_snapshot(
+        frames: u64,
+        handle: u64,
+        source: &Source,
+        clips: &HashMap<u64, Clip>,
+    ) -> PublishedSourceSnapshot {
+        let state = Self::source_state_from_parts(frames, source, clips);
+        let active_main_clip = source.main.as_ref().map_or(0, |v| v.clip);
+        let active_multichannel_one_shot = source
+            .one_shots
+            .iter()
+            .any(|v| clips.get(&v.clip).is_some_and(|c| c.channels > 2));
+        PublishedSourceSnapshot {
+            handle,
+            state,
+            active_main_clip,
+            active_multichannel_one_shot,
+            input_rejected: source.input_rejected,
         }
+    }
+
+    /// Snapshots only sources whose published state may have changed since the last publish into
+    /// `out` under a lazy `clip_store.read()`, releasing `clip_store` before returning so callers
+    /// never nest `PublishedState` and `ClipStore`.
+    pub(crate) fn snapshot_source_states_changed(
+        &mut self,
+        out: &mut Vec<PublishedSourceSnapshot>,
+    ) {
+        out.clear();
+        let frames = self.frames;
+        let mut store_guard = None;
+        for (&handle, source) in &mut self.sources {
+            if !source.needs_publish_check() {
+                continue;
+            }
+            let store = store_guard
+                .get_or_insert_with(|| self.clip_store.read().unwrap_or_else(|e| e.into_inner()));
+            let snap = Self::build_source_snapshot(frames, handle, source, &store.clips);
+            source.state_may_have_changed = false;
+            if source
+                .last_published
+                .as_ref()
+                .is_none_or(|prev| !prev.same_as(&snap))
+            {
+                source.last_published = Some(snap);
+                out.push(snap);
+            }
+        }
+    }
+
+    /// Snapshots only the listed `handles` into `out` under `clip_store.read()`. When `force_emit`
+    /// is true (e.g. after draining commands whose optimistic state was written on the control
+    /// thread), every live listed handle is emitted even if its state matches `last_published`.
+    pub(crate) fn snapshot_source_states_for_handles(
+        &mut self,
+        handles: &[u64],
+        force_emit: bool,
+        out: &mut Vec<PublishedSourceSnapshot>,
+    ) {
+        out.clear();
+        if handles.is_empty() {
+            return;
+        }
+        let frames = self.frames;
+        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        for &handle in handles {
+            let Some(source) = self.sources.get_mut(&handle) else {
+                continue;
+            };
+            let snap = Self::build_source_snapshot(frames, handle, source, &store.clips);
+            source.state_may_have_changed = false;
+            let changed = source
+                .last_published
+                .as_ref()
+                .is_none_or(|prev| !prev.same_as(&snap));
+            if force_emit || changed {
+                source.last_published = Some(snap);
+                out.push(snap);
+            }
+        }
+    }
+
+    /// Snapshots one live source handle under `clip_store.read()` and updates its cached
+    /// `last_published` state.
+    pub(crate) fn snapshot_single_source(
+        &mut self,
+        handle: u64,
+    ) -> Option<PublishedSourceSnapshot> {
+        let frames = self.frames;
+        let source = self.sources.get_mut(&handle)?;
+        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        let snap = Self::build_source_snapshot(frames, handle, source, &store.clips);
+        source.state_may_have_changed = false;
+        source.last_published = Some(snap);
+        Some(snap)
     }
 
     pub(crate) fn input_mode_rejects_clip(
@@ -2814,6 +2928,7 @@ impl Mixer {
         self.prepare_source(handle);
         let rate = self.config.sample_rate;
         let source = self.sources.entry(handle).or_default();
+        source.state_may_have_changed = true;
         if params.has(source_flags::FILTER) || !params.filters.is_empty() {
             source
                 .bypass_dry
@@ -3043,6 +3158,7 @@ impl Mixer {
             ..
         } = self;
         let source = sources.entry(handle).or_default();
+        source.state_may_have_changed = true;
         let deferred = *defer_voice_submission
             || group_nodes
                 .get(&source.params.group)
@@ -3368,6 +3484,14 @@ impl Mixer {
         source: &Source,
         clips: &HashMap<u64, Clip>,
     ) -> AudioSourceState {
+        Self::source_state_from_parts(self.frames, source, clips)
+    }
+
+    pub(super) fn source_state_from_parts(
+        frames: u64,
+        source: &Source,
+        clips: &HashMap<u64, Clip>,
+    ) -> AudioSourceState {
         let completed_shots = source
             .completed_shots
             .iter()
@@ -3393,7 +3517,7 @@ impl Mixer {
         if let Some(main) = &source.main {
             state.main = if main.paused {
                 voice_state::PAUSED
-            } else if self.frames < main.start_at {
+            } else if frames < main.start_at {
                 voice_state::SCHEDULED
             } else {
                 voice_state::PLAYING

@@ -727,7 +727,10 @@ impl Mixer {
 
         voice_priority.clear();
         for (&handle, source) in sources.iter_mut() {
-            source.is_virtual = false;
+            if source.is_virtual {
+                source.is_virtual = false;
+                source.state_may_have_changed = true;
+            }
             let flags = source.params.flags;
             let filter = flags & source_flags::FILTER != 0;
             let has_voices = source.main.is_some() || !source.one_shots.is_empty();
@@ -789,7 +792,12 @@ impl Mixer {
                 a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0))
             });
             for (index, &(handle, _, _)) in voice_priority.iter().enumerate() {
-                sources.get_mut(&handle).unwrap().is_virtual = index >= config.real_voices;
+                let is_virtual = index >= config.real_voices;
+                let source = sources.get_mut(&handle).unwrap();
+                if source.is_virtual != is_virtual {
+                    source.is_virtual = is_virtual;
+                    source.state_may_have_changed = true;
+                }
             }
         }
 
@@ -1072,7 +1080,10 @@ impl Mixer {
         let playing = &mut self.voice_priority;
         playing.clear();
         for (&handle, source) in &mut self.sources {
-            source.is_virtual = false;
+            if source.is_virtual {
+                source.is_virtual = false;
+                source.state_may_have_changed = true;
+            }
             let p = &source.params;
             let has_voices = source.main.is_some() || !source.one_shots.is_empty();
             let filter = p.has(source_flags::FILTER);
@@ -1135,7 +1146,11 @@ impl Mixer {
                 a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0))
             });
             for &(handle, _, _) in &playing[config.real_voices..] {
-                self.sources.get_mut(&handle).unwrap().is_virtual = true;
+                let source = self.sources.get_mut(&handle).unwrap();
+                if !source.is_virtual {
+                    source.is_virtual = true;
+                    source.state_may_have_changed = true;
+                }
             }
         }
 
