@@ -1769,7 +1769,7 @@ vertex float4 vs_cache_test(uint vid [[vertex_id]]) {
 }
 "#;
 
-        // Cold cache: compiles via newLibraryWithSource, persists .mlib in background, drains on flush.
+        // Cold cache: compiles via offline metal toolchain, persists .mlib atomically, and loads AIR.
         {
             let cache = MetalPipelineCache::new();
             cache

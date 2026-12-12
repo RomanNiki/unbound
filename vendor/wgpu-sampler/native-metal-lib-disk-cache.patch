@@ -838,7 +838,7 @@ index e7d6711569..d7bf2b1208 100644
 +}
 +"#;
 +
-+        // Cold cache: compiles via newLibraryWithSource, persists .mlib in background, drains on flush.
++        // Cold cache: compiles via offline metal toolchain, persists .mlib atomically, and loads AIR.
 +        {
 +            let cache = MetalPipelineCache::new();
 +            cache
