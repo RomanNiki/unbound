@@ -250,6 +250,7 @@ impl Mixer {
             for shot in &mut source.completed_shots {
                 if !shot.stream_released && (shot.rejected || self.frames >= shot.end) {
                     shot.stream_released = true;
+                    source.state_may_have_changed = true;
                     if shot.stream_token != 0 {
                         self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                         self.completed_stream_tokens
@@ -257,9 +258,13 @@ impl Mixer {
                     }
                 }
             }
+            let shots_before = source.completed_shots.len();
             source
                 .completed_shots
                 .retain(|shot| !shot.rejected && self.frames <= shot.end);
+            if source.completed_shots.len() != shots_before {
+                source.state_may_have_changed = true;
+            }
             if let Some(main) = &mut source.completed_main {
                 if main.rejected {
                     if !main.stream_released && main.stream_token != 0 {
@@ -268,6 +273,7 @@ impl Mixer {
                             .push((handle, main.stream_token));
                     }
                     source.completed_main = None;
+                    source.state_may_have_changed = true;
                 } else {
                     if self.frames >= main.end {
                         if !main.stream_released {
@@ -277,6 +283,7 @@ impl Mixer {
                             } else {
                                 0.0
                             };
+                            source.state_may_have_changed = true;
                             if main.stream_token != 0 {
                                 self.tracked_stream_tokens =
                                     self.tracked_stream_tokens.saturating_sub(1);
@@ -284,11 +291,15 @@ impl Mixer {
                                     .push((handle, main.stream_token));
                             }
                         } else if !self.output_rules.stream_completion {
-                            source.pending_position = 0.0;
+                            if source.pending_position.to_bits() != 0.0f64.to_bits() {
+                                source.pending_position = 0.0;
+                                source.state_may_have_changed = true;
+                            }
                         }
                     }
                     if self.frames > main.end {
                         source.completed_main = None;
+                        source.state_may_have_changed = true;
                     }
                 }
             }
