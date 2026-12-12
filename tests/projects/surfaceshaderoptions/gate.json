@@ -10,8 +10,8 @@
     "crates/unbound/src/declarations.rs",
     "crates/unbound-app/src/shaderlab.rs",
     "crates/unbound-app/src/materials.rs",
-    "crates/unbound-app/src/render/resources.rs",
-    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-render/src/resources.rs",
+    "crates/unbound-render/src/executor.rs",
     "tests/projects/uitk/"
   ]
 }

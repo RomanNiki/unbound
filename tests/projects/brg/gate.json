@@ -7,11 +7,11 @@
   "engine_paths": [
     "managed/UnityEngine/Graphics/Srp/BatchRendererGroup.cs",
     "managed/UnityEngine/Graphics/Srp/BatchCulling.cs",
-    "crates/unbound-app/src/render/dots.rs",
+    "crates/unbound-render/src/dots.rs",
     "crates/unbound-shaders/src/scopes.rs",
     "crates/unbound-shaders/src/preprocess.rs",
     "crates/unbound-shaders/src/fit.rs",
-    "crates/unbound-app/src/render/compiled.rs",
+    "crates/unbound-render/src/compiled.rs",
     "tests/projects/shadergraph/",
     "tests/projects/urp/Assets/Scripts/"
   ]

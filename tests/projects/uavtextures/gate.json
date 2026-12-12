@@ -3,10 +3,10 @@
  "summary": "\\d+/\\d+ records match.*",
  "engine_paths": [
   "crates/unbound-shaders/src/fit.rs",
-  "crates/unbound-shaders/src/compute.rs",
+  "crates/unbound-shaders/src/compute/",
   "crates/unbound-shaders/src/lib.rs",
-  "crates/unbound-app/src/render/compiled.rs",
-  "crates/unbound-app/src/render/executor.rs",
+  "crates/unbound-render/src/compiled.rs",
+  "crates/unbound-render/src/executor.rs",
   "managed/UnityEngine/Graphics/RandomWriteTargets.cs",
   "managed/UnityEngine/Graphics/CommandBuffer.cs"
  ]

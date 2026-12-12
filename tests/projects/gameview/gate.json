@@ -8,8 +8,8 @@
   "engine_paths": [
     "managed/UnityEngine/Core/Input.cs",
     "managed/UnityEngine/Graphics/CommandStream.cs",
-    "crates/unbound-app/src/render/mod.rs",
-    "crates/unbound-runtime/src/render_commands.rs",
+    "crates/unbound-render/src/lib.rs",
+    "crates/unbound-render/src/commands.rs",
     "tests/projects/screenread/run.py"
   ]
 }

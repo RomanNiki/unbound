@@ -11,7 +11,7 @@
     "managed/UnityEngine/Graphics/AssetImporters.cs",
     "managed/UnityEngine/Tilemap/TilemapRenderer.cs",
     "managed/UnityEngine/U2D/SpriteShapeRenderer.cs",
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-app/src/render/compiled.rs"
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/compiled.rs"
   ]
 }

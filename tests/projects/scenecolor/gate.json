@@ -8,6 +8,6 @@
     "managed/UnityEngine/Graphics/FrameBuilder.cs",
     "managed/UnityEngine/Graphics/FrameBuilder.CameraTextures.cs",
     "managed/UnityEngine/Terrain/TerrainRenderer.cs",
-    "crates/unbound-app/src/render/executor.rs"
+    "crates/unbound-render/src/executor.rs"
   ]
 }

@@ -12,9 +12,9 @@
     "managed/UnityEngine/Graphics/Texture.cs",
     "managed/UnityEngine/Graphics/TextureArrays.cs",
     "crates/unbound-graphics/src/lib.rs",
-    "crates/unbound-app/src/render/device.rs",
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-app/src/render/resources.rs",
+    "crates/unbound-render/src/device.rs",
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/resources.rs",
     "tests/projects/nativegfx/",
     "tests/projects/uitk/"
   ]

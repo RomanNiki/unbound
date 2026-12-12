@@ -10,7 +10,7 @@
     "managed/UnityEngine/Jobs/JobSystem.cs",
     "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
-    "crates/unbound-app/src/render/executor/metal_timing.rs",
+    "crates/unbound-render/src/executor/metal_timing.rs",
     "tests/projects/lifecycle/",
     "tests/projects/modelroot/compare.py"
   ]

@@ -4,9 +4,9 @@
   ],
   "summary": "renderparams: .*",
   "engine_paths": [
-    "crates/unbound-app/src/render/compiled.rs",
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-runtime/src/render_commands.rs",
+    "crates/unbound-render/src/compiled.rs",
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/commands.rs",
     "managed/UnityEngine/Graphics/GraphicsDraws.cs",
     "managed/UnityEngine/Graphics/Immediate.cs",
     "managed/UnityEngine/Graphics/FrameBuilder.cs",

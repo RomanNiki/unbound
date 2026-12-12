@@ -12,9 +12,9 @@
     "managed/UnityEngine/Graphics/Srp/Keywords.cs",
     "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
     "managed/UnityEngine/Graphics/FrameBuilder.Shadows.cs",
-    "crates/unbound-runtime/src/render_commands.rs",
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-app/src/render/resources.rs",
+    "crates/unbound-render/src/commands.rs",
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/resources.rs",
     "tests/projects/nativegfx/",
     "tests/projects/uitk/"
   ]

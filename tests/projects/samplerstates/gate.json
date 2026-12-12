@@ -8,10 +8,10 @@
     "crates/unbound-shaders/src/samplers.rs",
     "crates/unbound-shaders/src/fit.rs",
     "crates/unbound-shaders/src/lib.rs",
-    "crates/unbound-app/src/render/resources.rs",
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-app/src/render/pipelines.rs",
-    "crates/unbound-app/src/render/executor/warmup.rs",
+    "crates/unbound-render/src/resources.rs",
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/pipelines.rs",
+    "crates/unbound-render/src/executor/warmup.rs",
     "tests/projects/nativegfx/",
     "tests/projects/uitk/"
   ]

@@ -4,7 +4,7 @@
   ],
   "summary": "editorpreviewtexture: .*",
   "engine_paths": [
-    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-render/src/executor.rs",
     "managed/UnityEngine/Editor/",
     "managed/UnityEngine/IMGUI/",
     "tests/projects/editorpreviewtexture/",

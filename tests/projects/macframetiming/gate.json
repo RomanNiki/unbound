@@ -9,11 +9,11 @@
     "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/Native.cs",
     "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
-    "crates/unbound-app/src/render/executor/metal_timing.rs",
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-app/src/backend.rs",
+    "crates/unbound-render/src/executor/metal_timing.rs",
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/backend.rs",
     "crates/unbound-runtime/src/native_api.rs",
-    "crates/unbound-runtime/src/render_protocol.rs",
+    "crates/unbound-render/src/protocol.rs",
     "tests/projects/lifecycle/",
     "tests/projects/modelroot/compare.py"
   ]

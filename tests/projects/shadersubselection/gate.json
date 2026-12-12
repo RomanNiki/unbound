@@ -13,8 +13,8 @@
     "crates/unbound-assets/src/shader_tags.rs",
     "crates/unbound-app/src/shaderlab.rs",
     "crates/unbound-app/src/materials.rs",
-    "crates/unbound-app/src/backend.rs",
-    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-render/src/backend.rs",
+    "crates/unbound-render/src/executor.rs",
     "tests/projects/shadersubselection/"
   ]
 }

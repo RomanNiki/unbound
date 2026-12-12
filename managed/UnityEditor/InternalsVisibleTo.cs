@@ -6,7 +6,6 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Unbound.Mcp")]
 [assembly: InternalsVisibleTo("Unbound.AndroidHost")]
 [assembly: InternalsVisibleTo("Unbound.IosHost")]
-[assembly: InternalsVisibleTo("Unbound.MobileHost")]
 [assembly: InternalsVisibleTo("Unbound.Runtime")]
 [assembly: InternalsVisibleTo("UnityEngine.Tests")]
 // The math structs' sources built a second time (managed/Unbound.ScriptMath), read as data only.

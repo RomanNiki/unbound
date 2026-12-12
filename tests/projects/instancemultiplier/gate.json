@@ -13,8 +13,8 @@
     "managed/UnityEngine/Graphics/Procedural.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
-    "crates/unbound-runtime/src/render_commands.rs",
-    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-render/src/commands.rs",
+    "crates/unbound-render/src/executor.rs",
     "tests/projects/nativegfx/",
     "tests/projects/uitk/"
   ]

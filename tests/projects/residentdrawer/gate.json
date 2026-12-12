@@ -15,7 +15,7 @@
     "managed/UnityEngine/Graphics/Srp/BatchRendererGroup.cs",
     "managed/UnityEngine/Graphics/Srp/BatchCulling.cs",
     "managed/UnityEngine/Jobs/JobLayout.cs",
-    "crates/unbound-app/src/render/dots.rs",
+    "crates/unbound-render/src/dots.rs",
     "crates/unbound-shaders/src/exponents.rs",
     "crates/unbound-shaders/src/matrix_swizzles.rs",
     "managed/UnityEngine/Terrain/SpeedTreeWindManager.cs",

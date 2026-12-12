@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace Unbound.Runtime
 {
-    // The structures of docs/RENDER_PROTOCOL.md, laid out as crates/unbound-runtime/src/render_protocol.rs.
+    // The structures of docs/RENDER_PROTOCOL.md, laid out as crates/unbound-render/src/protocol.rs.
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct ExternalTextureInfo

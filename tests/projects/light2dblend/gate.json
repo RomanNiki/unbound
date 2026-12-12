@@ -4,7 +4,7 @@
   ],
   "summary": "light2dblend: .*",
   "engine_paths": [
-    "crates/unbound-app/src/render/pipelines.rs",
+    "crates/unbound-render/src/pipelines.rs",
     "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset",
     "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset.meta",
     "tests/projects/urp2d/Assets/Settings/",

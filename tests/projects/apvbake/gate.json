@@ -8,7 +8,7 @@
     "crates/unbound-runtime/src/light_transport.rs",
     "crates/unbound-runtime/src/baked_gi.rs",
     "crates/unbound-shaders/",
-    "crates/unbound-app/src/render/",
+    "crates/unbound-render/src/",
     "crates/unbound-app/src/shaderlab.rs",
     "crates/unbound-app/src/materials.rs",
     "managed/UnityEngine/LightTransport",

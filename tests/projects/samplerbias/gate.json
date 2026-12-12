@@ -1,8 +1,8 @@
 {
   "engine_paths": [
-    "crates/unbound-app/src/render/executor.rs",
-    "crates/unbound-app/src/render/resources.rs",
-    "crates/unbound-app/src/render/mod.rs",
+    "crates/unbound-render/src/executor.rs",
+    "crates/unbound-render/src/resources.rs",
+    "crates/unbound-render/src/lib.rs",
     "vendor/wgpu-sampler/",
     "tests/projects/uitk/"
   ]

@@ -7,7 +7,7 @@
     "managed/UnityEngine/VFX/",
     "managed/UnityEngine/Graphics/FrameBuilder.cs",
     "managed/UnityEngine/Graphics/IndirectDraws.cs",
-    "crates/unbound-shaders/src/compute.rs",
+    "crates/unbound-shaders/src/compute/",
     "crates/unbound-shaders/src/fit.rs"
   ]
 }

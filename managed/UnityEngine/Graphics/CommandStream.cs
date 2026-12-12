@@ -7,7 +7,7 @@ using UnityEngine;
 namespace Unbound.Runtime
 {
     /// <summary>
-    /// The rendering command stream (crates/unbound-runtime/src/render_commands.rs): everything that
+    /// The rendering command stream (crates/unbound-render/src/commands.rs): everything that
     /// renders — cameras, command buffers, blits, global shader state — appends commands here in
     /// the order Unity runs them, and the renderer executes them in that order. Recorded commands
     /// are handed over at the end of a frame and before anything that must see their results

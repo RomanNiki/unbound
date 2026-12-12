@@ -4,7 +4,7 @@
   ],
   "summary": "terraininstanced: .*",
   "engine_paths": [
-    "crates/unbound-app/src/render/resources.rs",
+    "crates/unbound-render/src/resources.rs",
     "managed/UnityEngine/Terrain/TerrainRenderer.cs",
     "managed/UnityEngine/Terrain/TerrainPatches.cs",
     "managed/UnityEngine/Terrain/TerrainNormalmap.cs",
