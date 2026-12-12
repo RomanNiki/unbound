@@ -2133,3 +2133,72 @@ fn inspector_parity_rect_transform_reorderable_list_and_builtins() {
         );
     }
 }
+
+#[test]
+fn play_mode_viewport_routing_supports_scene_nav_without_leaking_to_game() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(bridge, ThemePreset::Noir, Arc::new(AtomicBool::new(false)));
+    app.state.status.is_playing = true;
+
+    let scene_rect = Rect::from_min_size(pos2(10.0, 40.0), vec2(600.0, 500.0));
+    let game_rect = Rect::from_min_size(pos2(620.0, 40.0), vec2(800.0, 450.0));
+
+    // 1. Only Scene tab visible + hovered during Play Mode -> routes pointer & scroll to Scene View.
+    app.state.scene_viewport_rect = Some(scene_rect);
+    app.state.game_viewport_rect = None;
+    app.state.scene_viewport_hovered = true;
+    app.state.game_viewport_hovered = false;
+    app.state.scene_viewport_focused = true;
+    app.state.game_viewport_focused = false;
+    app.state.active_viewport_kind = ActiveViewportKind::Scene;
+    let r = app.compute_viewport_routing(1.0, (1440, 900));
+    assert!(r.scene_view_input);
+    assert!(r.pass_pointer_to_engine);
+    assert!(r.pass_scroll_to_engine);
+    assert!(r.pass_keyboard_to_engine);
+    assert_eq!(r.viewport_rect_px, Some([10.0, 40.0, 600.0, 500.0]));
+    assert_eq!(r.viewport_size_px, (600, 500));
+
+    // 2. Side-by-side Scene + Game tabs during Play Mode:
+    //    Hovering Scene routes pointer rect to Scene View while keeping viewport_size_px anchored
+    //    to the Game viewport so the running game does not resize.
+    app.state.game_viewport_rect = Some(game_rect);
+    let r_side_scene = app.compute_viewport_routing(1.0, (1440, 900));
+    assert!(r_side_scene.scene_view_input);
+    assert!(r_side_scene.pass_pointer_to_engine);
+    assert_eq!(
+        r_side_scene.viewport_rect_px,
+        Some([10.0, 40.0, 600.0, 500.0])
+    );
+    assert_eq!(r_side_scene.viewport_size_px, (800, 450));
+
+    // 3. Moving pointer to Game tab (no active Scene drag) routes back to Game View.
+    app.state.scene_viewport_hovered = false;
+    app.state.game_viewport_hovered = true;
+    app.state.active_viewport_kind = ActiveViewportKind::Game;
+    let r_side_game = app.compute_viewport_routing(1.0, (1440, 900));
+    assert!(!r_side_game.scene_view_input);
+    assert!(r_side_game.pass_pointer_to_engine);
+    assert_eq!(
+        r_side_game.viewport_rect_px,
+        Some([620.0, 40.0, 800.0, 450.0])
+    );
+    assert_eq!(r_side_game.viewport_size_px, (800, 450));
+
+    // 4. Active drag started in Scene View stays owned by Scene View even if pointer leaves rect.
+    app.state.scene_viewport_hovered = false;
+    app.state.game_viewport_hovered = false;
+    app.state.active_viewport_kind = ActiveViewportKind::Scene;
+    app.state.viewport_pointer_dragging = true;
+    let r_drag = app.compute_viewport_routing(1.0, (1440, 900));
+    assert!(r_drag.scene_view_input);
+    assert!(r_drag.pass_pointer_to_engine);
+    assert_eq!(r_drag.viewport_rect_px, Some([10.0, 40.0, 600.0, 500.0]));
+
+    // 5. Control: cursor_locked always yields to Game View.
+    app.state.cursor_locked = true;
+    let r_locked = app.compute_viewport_routing(1.0, (1440, 900));
+    assert!(!r_locked.scene_view_input);
+    assert!(r_locked.pass_pointer_to_engine);
+}
