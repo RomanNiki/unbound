@@ -20,6 +20,7 @@ namespace Unbound.Editor
             Collider = 6,
             Collider2D = 7,
             Bounds = 8,
+            RectTransform = 9,
         }
 
         internal readonly struct PickHit : IComparable<PickHit>
@@ -30,13 +31,14 @@ namespace Unbound.Editor
             internal readonly Vector3 WorldNormal;
             internal readonly bool ExactMeshHit;
             internal readonly PickHitSource Source;
+            internal readonly long UiOrder;
 
             internal PickHit(GameObject gameObject, float distance, Vector3 worldPoint, bool exactMeshHit)
-                : this(gameObject, distance, worldPoint, Vector3.up, exactMeshHit, exactMeshHit ? PickHitSource.Mesh : PickHitSource.Bounds)
+                : this(gameObject, distance, worldPoint, Vector3.up, exactMeshHit, exactMeshHit ? PickHitSource.Mesh : PickHitSource.Bounds, 0)
             {
             }
 
-            internal PickHit(GameObject gameObject, float distance, Vector3 worldPoint, Vector3 worldNormal, bool exactMeshHit, PickHitSource source)
+            internal PickHit(GameObject gameObject, float distance, Vector3 worldPoint, Vector3 worldNormal, bool exactMeshHit, PickHitSource source, long uiOrder = 0)
             {
                 GameObject = gameObject;
                 Distance = distance;
@@ -44,10 +46,18 @@ namespace Unbound.Editor
                 WorldNormal = worldNormal;
                 ExactMeshHit = exactMeshHit;
                 Source = source;
+                UiOrder = uiOrder;
             }
 
             public int CompareTo(PickHit other)
             {
+                if (Source == PickHitSource.RectTransform && other.Source == PickHitSource.RectTransform
+                    && Mathf.Abs(Distance - other.Distance) <= 1e-3f)
+                {
+                    // Coplanar UI elements on the same Canvas pick front-to-back (higher draw order first).
+                    int uiCmp = other.UiOrder.CompareTo(UiOrder);
+                    if (uiCmp != 0) return uiCmp;
+                }
                 int cmp = Distance.CompareTo(other.Distance);
                 if (cmp != 0) return cmp;
                 int a = GameObject != null ? GameObject.GetInstanceID() : 0;
@@ -327,6 +337,7 @@ namespace Unbound.Editor
                 return 0;
 
             var normalizedRay = new Ray(worldRay.origin, worldRay.direction.normalized);
+            int uiOrderCounter = 0;
 
             var scenes = SceneRegistry.Loaded;
             for (int si = 0; si < scenes.Count; si++)
@@ -339,7 +350,8 @@ namespace Unbound.Editor
                     var root = roots[ri];
                     if (root == null || root.m_Destroyed) continue;
                     CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
-                        includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds, results);
+                        includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                        activeCanvas: null, ref uiOrderCounter, results);
                 }
             }
 
@@ -357,6 +369,8 @@ namespace Unbound.Editor
             bool includeInactive,
             bool colliderFallbackOnly,
             HashSet<int> ignoreIds,
+            Canvas activeCanvas,
+            ref int uiOrderCounter,
             List<PickHit> results)
         {
             var go = t.m_GameObject;
@@ -364,13 +378,26 @@ namespace Unbound.Editor
             if (!includeInactive && !go.m_IsActive) return;
             if ((go.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave) return;
 
+            var components = go.m_Components;
+            Canvas canvasHere = activeCanvas;
+            for (int i = 0; i < components.Count; i++)
+            {
+                if (components[i] is Canvas cv && !cv.m_Destroyed)
+                {
+                    if (!includeInactive && !cv.m_Enabled)
+                        canvasHere = null;
+                    else
+                        canvasHere = cv;
+                    break;
+                }
+            }
+
             bool ignored = ignoreIds != null && ignoreIds.Contains(go.GetInstanceID());
             bool layerMatches = ((1 << go.layer) & layerMask) != 0;
 
             if (!ignored && layerMatches)
             {
                 bool hasMeshRenderer = false;
-                var components = go.m_Components;
                 if (includeRenderers)
                 {
                     for (int i = 0; i < components.Count; i++)
@@ -392,6 +419,14 @@ namespace Unbound.Editor
                         {
                             TryPickBounds(go, sr.bounds, worldRay, maxDistance, exact: false, PickHitSource.Sprite, results);
                         }
+                        else if (c is CanvasRenderer cr && canvasHere != null && t is RectTransform rt)
+                        {
+                            if (!cr.m_Cull && cr.m_Mesh != null && cr.m_MaterialCount > 0 && cr.m_Color.a > 0f)
+                            {
+                                long order = ((long)canvasHere.sortingOrder << 32) + (++uiOrderCounter);
+                                TryPickRectTransform(go, rt, worldRay, maxDistance, order, results);
+                            }
+                        }
                     }
                 }
 
@@ -412,7 +447,29 @@ namespace Unbound.Editor
             var children = t.m_Children;
             for (int i = 0; i < children.Count; i++)
                 CollectPickHits(children[i], worldRay, maxDistance, layerMask,
-                    includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds, results);
+                    includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                    canvasHere, ref uiOrderCounter, results);
+        }
+
+        static void TryPickRectTransform(GameObject go, RectTransform rt, Ray worldRay, float maxDistance, long uiOrder, List<PickHit> results)
+        {
+            var l2w = rt.localToWorldMatrix;
+            if (Mathf.Abs(l2w.determinant) <= 1e-12f) return;
+            var w2l = rt.worldToLocalMatrix;
+            Vector3 localOrigin = w2l.MultiplyPoint3x4(worldRay.origin);
+            Vector3 localDir = w2l.MultiplyVector(worldRay.direction);
+            if (Mathf.Abs(localDir.z) <= 1e-8f) return;
+            float localT = -localOrigin.z / localDir.z;
+            if (!float.IsFinite(localT) || localT < 0f) return;
+            float hx = localOrigin.x + localDir.x * localT;
+            float hy = localOrigin.y + localDir.y * localT;
+            var rect = rt.rect;
+            if (hx < rect.xMin || hx > rect.xMax || hy < rect.yMin || hy > rect.yMax) return;
+            Vector3 worldHit = l2w.MultiplyPoint3x4(new Vector3(hx, hy, 0f));
+            float worldDist = Vector3.Dot(worldHit - worldRay.origin, worldRay.direction);
+            if (worldDist < 0f || worldDist > maxDistance || !float.IsFinite(worldDist)) return;
+            Vector3 worldNormal = TransformNormalToWorld(w2l, Vector3.back, worldRay.direction);
+            RecordPickHit(go, worldDist, worldHit, worldNormal, exact: true, PickHitSource.RectTransform, results, uiOrder);
         }
 
         static void TryPickMeshRenderer(GameObject go, MeshRenderer mr, Ray worldRay, float maxDistance, List<PickHit> results)
@@ -563,10 +620,10 @@ namespace Unbound.Editor
             }
         }
 
-        static void RecordPickHit(GameObject go, float dist, Vector3 worldPoint, Vector3 worldNormal, bool exact, PickHitSource source, List<PickHit> results)
+        static void RecordPickHit(GameObject go, float dist, Vector3 worldPoint, Vector3 worldNormal, bool exact, PickHitSource source, List<PickHit> results, long uiOrder = 0)
         {
             int id = go.GetInstanceID();
-            var hit = new PickHit(go, dist, worldPoint, worldNormal, exact, source);
+            var hit = new PickHit(go, dist, worldPoint, worldNormal, exact, source, uiOrder);
             if (s_PickIndexById.TryGetValue(id, out int existingIdx))
             {
                 var existing = results[existingIdx];
