@@ -25,7 +25,7 @@
          UnityEditor's own UnboundNoStubs=true pass, so editor hand-written code can reference
          generated UnityEngine types and Unbound.StubGen can resolve them. -->
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj"
-                      GlobalPropertiesToRemove="UnboundNoStubs;UnboundNoStubsDirName"
+                      GlobalPropertiesToRemove="UnboundNoStubs;UnboundNoStubsDirName;UnboundNoStubsProject"
                       AdditionalProperties="UnboundNoStubs=false" />
     <ProjectReference Include="../Unbound.ReaderFields/Unbound.ReaderFields.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <ProjectReference Include="../Unbound.StubGen/Unbound.StubGen.csproj"
@@ -35,12 +35,12 @@
                       OutputItemType="UnboundStubGen"
                       GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishTrimmed;PublishSingleFile;PublishAot;PublishReadyToRun;TrimMode"
                       SetConfiguration="Configuration=Release"
-                      Condition="'$(UnboundNoStubs)' != 'true'" />
+                      Condition="'$(_UnboundIsNoStubs)' != 'true'" />
   </ItemGroup>
 
   <Target Name="UnboundGenerateStubs"
           DependsOnTargets="ResolveProjectReferences"
-          Condition="'$(UnboundNoStubs)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+          Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
       <_UnboundDotnet Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_UnboundDotnet>
       <_UnboundDotnet Condition="'$(_UnboundDotnet)' == ''">dotnet</_UnboundDotnet>
@@ -59,7 +59,7 @@
   <Target Name="UnboundIncludeGeneratedStubs"
           DependsOnTargets="UnboundGenerateStubs"
           BeforeTargets="_GenerateCompileInputs;BeforeCompile;CoreCompile"
-          Condition="'$(UnboundNoStubs)' != 'true'">
+          Condition="'$(_UnboundIsNoStubs)' != 'true'">
     <ItemGroup>
       <_UnboundGeneratedStubFiles Include="$(UnboundGeneratedStubsDir)/*.g.cs" />
       <Compile Include="@(_UnboundGeneratedStubFiles)" />

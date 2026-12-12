@@ -849,6 +849,7 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
     let managed_build = target.join("managed-build");
     let no_stubs = target.join("managed-nostubs");
     let build_one = |csproj: &Path, dir_name: &str, out_dir: &Path| -> Result<()> {
+        let project_name = csproj.file_stem().unwrap_or_default().to_string_lossy();
         let output = std::process::Command::new(&dotnet)
             .env_remove("Platform")
             .args([
@@ -861,6 +862,7 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
                 "-clp:ErrorsOnly",
             ])
             .arg("-p:UnboundNoStubs=true")
+            .arg(format!("-p:UnboundNoStubsProject={project_name}"))
             .arg(format!("-p:UnboundNoStubsDirName={dir_name}"))
             .arg(format!("-p:UnboundStubFamily={family}"))
             // Its own managed-build target + obj dir so the normal build and Unbound.StubGen stay isolated.

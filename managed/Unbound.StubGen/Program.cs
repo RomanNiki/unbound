@@ -119,6 +119,7 @@ static class Program
         psi.ArgumentList.Add("-clp:ErrorsOnly");
         psi.ArgumentList.Add("-nr:false");
         psi.ArgumentList.Add("-p:UnboundNoStubs=true");
+        psi.ArgumentList.Add($"-p:UnboundNoStubsProject={Path.GetFileNameWithoutExtension(implProject)}");
         if (!string.IsNullOrWhiteSpace(noStubsDirName))
             psi.ArgumentList.Add($"-p:UnboundNoStubsDirName={noStubsDirName}");
         psi.ArgumentList.Add($"-p:UnboundStubFamily={family}");
