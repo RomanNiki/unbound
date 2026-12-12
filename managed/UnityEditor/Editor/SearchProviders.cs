@@ -395,7 +395,10 @@ namespace UnityEditor.Search
 
         public override bool Equals(object other) => other is SearchItem item && Equals(item);
 
-        public override int GetHashCode() => id.GetHashCode();
+        // Game assemblies rewrite string.GetHashCode() to Unbound.MonoString.GetHashCode
+        // (deterministic 32-bit Mono hash), so SearchItem.GetHashCode() uses the same hash to
+        // keep item.GetHashCode() == item.id.GetHashCode() (tests/projects/searchprovider).
+        public override int GetHashCode() => Unbound.MonoString.GetHashCode(id);
 
         public bool Equals(SearchItem other) => string.Equals(id, other.id, StringComparison.Ordinal);
 

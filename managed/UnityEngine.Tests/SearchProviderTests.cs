@@ -186,6 +186,8 @@ namespace UnityEngine.Tests
             Assert.False(a.Equals(p.CreateItem((SearchContext)null, "Same")));
             Assert.False(a.Equals((object)"same"));
             Assert.Equal(a.GetHashCode(), b.GetHashCode());
+            Assert.Equal(Unbound.MonoString.GetHashCode("same"), a.GetHashCode());
+            Assert.Throws<NullReferenceException>(() => new SearchItem(null).GetHashCode());
             var items = new[] { "b", "a", "B", "10", "9", "a b", "_" }.Select(id => p.CreateItem((SearchContext)null, id)).ToList();
             items.Sort();
             Assert.Equal("10,9,B,_,a,a b,b", string.Join(",", items.Select(i => i.id)));
