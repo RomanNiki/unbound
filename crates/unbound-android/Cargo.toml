@@ -10,7 +10,6 @@ name = "unbound"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ab_glyph = "0.2"
 anyhow.workspace = true
 ash = "0.38"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif", "tiff"] }

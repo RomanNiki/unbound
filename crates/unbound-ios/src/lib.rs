@@ -23,6 +23,61 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+#[cfg(target_os = "ios")]
+mod ios_tracing {
+    use std::fmt;
+    use tracing::{
+        Event, Level, Metadata, Subscriber,
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+    };
+
+    struct MsgVisitor(String);
+    impl Visit for MsgVisitor {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            } else {
+                let _ = fmt::write(&mut self.0, format_args!(" {}={value}", field.name()));
+            }
+        }
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "message" {
+                let _ = fmt::write(&mut self.0, format_args!("{value:?}"));
+            } else {
+                let _ = fmt::write(&mut self.0, format_args!(" {}={value:?}", field.name()));
+            }
+        }
+    }
+
+    struct IosTracingSubscriber;
+    impl Subscriber for IosTracingSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let meta = event.metadata();
+            if *meta.level() > Level::WARN {
+                return;
+            }
+            let mut v = MsgVisitor(String::new());
+            event.record(&mut v);
+            crate::ios_log_error(&format!("[{}][{}] {}", meta.level(), meta.target(), v.0));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    pub(crate) fn install() {
+        let _ = tracing::subscriber::set_global_default(IosTracingSubscriber);
+    }
+}
+
 pub(crate) fn ios_log_info(msg: &str) {
     #[cfg(target_os = "ios")]
     {
@@ -78,6 +133,8 @@ fn engine() -> &'static Mutex<IosEngineState> {
 /// `bundle_data_dir`, if non-null, must point to a NUL-terminated UTF-8 path string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32 {
+    #[cfg(target_os = "ios")]
+    ios_tracing::install();
     let manifest = if bundle_data_dir.is_null() {
         manifest::IosPackManifest::default()
     } else {
@@ -656,6 +713,87 @@ pub extern "C" fn unbound_ios_jobs_api() -> *const c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_world_api() -> *const c_void {
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
+}
+
+/// Rasterizes a legacy `UnityEngine.Font` glyph into an 8-bit top-row-first coverage buffer.
+///
+/// # Safety
+/// `out_info` and `out_buf` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_font_glyph(
+    font: u64,
+    codepoint: u32,
+    size: f32,
+    style: i32,
+    out_info: *mut unbound_mobile_runtime::fonts::GlyphInfo,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_info.is_null() || out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_info = unbound_mobile_runtime::fonts::GlyphInfo::default();
+        *out_buf = NativeBuffer::empty();
+    }
+    let Some((info, cov)) =
+        unbound_mobile_runtime::fonts::render_legacy_glyph(font, codepoint, size, style)
+    else {
+        return 0;
+    };
+    unsafe {
+        *out_info = info;
+        if !cov.is_empty() {
+            *out_buf = NativeBuffer::from_vec(cov);
+        }
+    }
+    1
+}
+
+/// Returns the TrueType/OpenType glyph index for `codepoint` in `font` (or `0` if missing).
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_font_glyph_index(font: u64, codepoint: u32) -> u32 {
+    unbound_mobile_runtime::fonts::glyph_index(font, codepoint)
+}
+
+/// Rasterizes a TextCore/TMP glyph by glyph index for dynamic font atlases.
+///
+/// # Safety
+/// `out_info` and `out_buf` must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_font_render_glyph(
+    font: u64,
+    glyph: u32,
+    pixel_size: i32,
+    load_flags: i32,
+    render_mode: i32,
+    padding: i32,
+    out_info: *mut unbound_mobile_runtime::fonts::TextCoreGlyphInfo,
+    out_buf: *mut NativeBuffer,
+) -> i32 {
+    if out_info.is_null() || out_buf.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_info = unbound_mobile_runtime::fonts::TextCoreGlyphInfo::default();
+        *out_buf = NativeBuffer::empty();
+    }
+    let Some((info, pixels)) = unbound_mobile_runtime::fonts::render_textcore_glyph(
+        font,
+        glyph,
+        pixel_size,
+        load_flags,
+        render_mode,
+        padding,
+    ) else {
+        return 0;
+    };
+    unsafe {
+        *out_info = info;
+        if !pixels.is_empty() {
+            *out_buf = NativeBuffer::from_vec(pixels);
+        }
+    }
+    1
 }
 
 #[cfg(test)]

@@ -36,21 +36,77 @@ namespace UnityEngine.TextCore.LowLevel
         }
         static LigatureSubstitutionRecord[] s_LigatureRecords;
 
+        static string WriteFeatureRequest(Action<Utf8JsonWriter> writeFields)
+        {
+            using var ms = new System.IO.MemoryStream(128);
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                writeFields(w);
+                w.WriteEndObject();
+            }
+            return System.Text.Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+
+        static void WriteGlyphList(Utf8JsonWriter w, string name, IEnumerable<uint> glyphs)
+        {
+            if (glyphs == null)
+            {
+                w.WriteNull(name);
+                return;
+            }
+            w.WriteStartArray(name);
+            foreach (uint g in glyphs) w.WriteNumberValue(g);
+            w.WriteEndArray();
+        }
+
+        static int[] ReadIntArray(JsonElement el)
+        {
+            var arr = new int[el.GetArrayLength()];
+            int i = 0;
+            foreach (var v in el.EnumerateArray()) arr[i++] = v.GetInt32();
+            return arr;
+        }
+
+        static uint[] ReadUIntArray(JsonElement el)
+        {
+            var arr = new uint[el.GetArrayLength()];
+            int i = 0;
+            foreach (var v in el.EnumerateArray()) arr[i++] = v.GetUInt32();
+            return arr;
+        }
+
         static LigatureSubstitutionRecord[] Ligatures(IEnumerable<uint> glyphs, int? lookup, bool all)
         {
             if (lookup.HasValue && lookup.Value != -1 && Compat.FontFeatureLookupIndexQueriesMeasured) return null;
             if (s_Face == null) return all ? Array.Empty<LigatureSubstitutionRecord>() : null;
-            var request = new { handle = s_Face.Handle, glyphs, lookup = lookup == -1 ? null : lookup };
-            return FeatureRecords<LigatureJson, LigatureSubstitutionRecord>("font-ligatures", request, all, ref s_LigatureRecords, LigatureRecord);
+            int? effLookup = lookup == -1 ? null : lookup;
+            string req = WriteFeatureRequest(w =>
+            {
+                w.WriteNumber("handle", s_Face.Handle);
+                WriteGlyphList(w, "glyphs", glyphs);
+                if (effLookup.HasValue) w.WriteNumber("lookup", effLookup.Value);
+                else w.WriteNull("lookup");
+            });
+            return FeatureRecords("font-ligatures", req, all, ref s_LigatureRecords, static el => new LigatureSubstitutionRecord
+            {
+                componentGlyphIDs = el.TryGetProperty("components", out var c) && c.ValueKind == JsonValueKind.Array ? ReadUIntArray(c) : Array.Empty<uint>(),
+                ligatureGlyphID = el.TryGetProperty("glyph", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetUInt32() : 0u,
+            });
         }
-        static LigatureSubstitutionRecord LigatureRecord(LigatureJson r) => new LigatureSubstitutionRecord { componentGlyphIDs = r.Components, ligatureGlyphID = r.Glyph };
 
-        static T[] FeatureRecords<TJson, T>(string operation, object request, bool exact, ref T[] cache, Func<TJson, T> convert)
+        static T[] FeatureRecords<T>(string operation, string requestJson, bool exact, ref T[] cache, Func<JsonElement, T> convert)
         {
-            var source = JsonSerializer.Deserialize<TJson[]>(Native.Call(operation, JsonSerializer.Serialize(request)), s_Json);
-            var result = FeatureBuffer(source.Length, ref cache, exact);
+            string reply = Native.Call(operation, requestJson);
+            using var doc = JsonDocument.Parse(reply);
+            var root = doc.RootElement;
+            int count = root.ValueKind == JsonValueKind.Array ? root.GetArrayLength() : 0;
+            var result = FeatureBuffer(count, ref cache, exact);
             if (result == null) return null;
-            for (int i = 0; i < source.Length; i++) result[i] = convert(source[i]);
+            int i = 0;
+            if (root.ValueKind == JsonValueKind.Array)
+                foreach (var el in root.EnumerateArray())
+                    result[i++] = convert(el);
             return result;
         }
 
@@ -71,7 +127,18 @@ namespace UnityEngine.TextCore.LowLevel
         static GlyphAdjustmentRecord[] SingleAdjustments(int lookup, IEnumerable<uint> glyphs)
         {
             if (s_Face == null) return null;
-            return FeatureRecords<AdjustmentJson, GlyphAdjustmentRecord>("font-single-adjustments", new { handle = s_Face.Handle, glyphs, lookup }, false, ref s_SingleAdjustmentRecords, Adjustment);
+            string req = WriteFeatureRequest(w =>
+            {
+                w.WriteNumber("handle", s_Face.Handle);
+                WriteGlyphList(w, "glyphs", glyphs);
+                w.WriteNumber("lookup", lookup);
+            });
+            return FeatureRecords("font-single-adjustments", req, false, ref s_SingleAdjustmentRecords, static el =>
+            {
+                uint glyph = el.TryGetProperty("glyph", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetUInt32() : 0u;
+                int[] v = el.TryGetProperty("values", out var vals) && vals.ValueKind == JsonValueKind.Array ? ReadIntArray(vals) : new int[4];
+                return new GlyphAdjustmentRecord(glyph, new GlyphValueRecord(v[0], v[1], v[2], v[3]));
+            });
         }
         internal static GlyphAdjustmentRecord[] GetSingleAdjustmentRecords(int lookupIndex, uint glyphIndex) => SingleAdjustments(lookupIndex, new[] { glyphIndex });
         internal static GlyphAdjustmentRecord[] GetSingleAdjustmentRecords(int lookupIndex, List<uint> glyphIndexes) => SingleAdjustments(lookupIndex, FeatureGlyphList(glyphIndexes));

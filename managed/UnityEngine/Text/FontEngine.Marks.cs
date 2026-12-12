@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using Unbound.Runtime;
 
 namespace UnityEngine.TextCore.LowLevel
@@ -59,8 +60,27 @@ namespace UnityEngine.TextCore.LowLevel
             bool exact, ref T[] cache, Func<MarkJson, T> convert)
         {
             if (s_Face == null) return exact ? Array.Empty<T>() : null;
-            var request = new { handle = s_Face.Handle, glyphs, lookup, markToMark, zeroTerminated, preserveMissing = Compat.FontMarkNullAnchorMeasured };
-            return FeatureRecords<MarkJson, T>("font-marks", request, exact, ref cache, convert);
+            string req = WriteFeatureRequest(w =>
+            {
+                w.WriteNumber("handle", s_Face.Handle);
+                WriteGlyphList(w, "glyphs", glyphs);
+                if (lookup.HasValue) w.WriteNumber("lookup", lookup.Value);
+                else w.WriteNull("lookup");
+                w.WriteBoolean("markToMark", markToMark);
+                w.WriteBoolean("zeroTerminated", zeroTerminated);
+                w.WriteBoolean("preserveMissing", Compat.FontMarkNullAnchorMeasured);
+            });
+            return FeatureRecords("font-marks", req, exact, ref cache, el =>
+            {
+                var mj = new MarkJson
+                {
+                    Base = el.TryGetProperty("base", out var b) && b.ValueKind == JsonValueKind.Number ? b.GetUInt32() : 0u,
+                    BaseAnchor = el.TryGetProperty("baseAnchor", out var ba) && ba.ValueKind == JsonValueKind.Array ? ReadIntArray(ba) : new int[2],
+                    Mark = el.TryGetProperty("mark", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetUInt32() : 0u,
+                    MarkAnchor = el.TryGetProperty("markAnchor", out var ma) && ma.ValueKind == JsonValueKind.Array ? ReadIntArray(ma) : new int[2],
+                };
+                return convert(mj);
+            });
         }
 
         static MarkToBaseAdjustmentRecord BaseRecord(MarkJson r) => new MarkToBaseAdjustmentRecord {

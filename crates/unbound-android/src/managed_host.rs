@@ -739,7 +739,8 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     let readable = meta.map(|m| m.readable).unwrap_or(false);
     let sprite_count = meta.map(|m| m.sprites.len() as i32).unwrap_or(0);
 
-    let (width, height, mip_count, srgb, proto_fmt, texture_format, all_bytes) =
+    let is_cubemap_meta = meta.map(|m| m.is_cubemap).unwrap_or(false);
+    let (width, height, mip_count, srgb, proto_fmt, texture_format, is_cube, all_bytes) =
         if unbound_bundle::utex::is_utex(&file_bytes) {
             let Ok(utex) = unbound_bundle::utex::decode(&file_bytes) else {
                 return 1;
@@ -747,15 +748,27 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             let srgb = meta.map(|m| m.srgb).unwrap_or(utex.srgb);
             let w = utex.width.max(1);
             let h = utex.height.max(1);
+            let is_cube = is_cubemap_meta && w == h;
             let mips = utex.mips.len().max(1) as i32;
             let fmt = utex.format;
             let unity_fmt = fmt.unity_texture_format();
             let proto_fmt = utex_to_protocol_format(fmt, srgb);
-            let mut bytes = Vec::new();
+            let face_bytes: usize = utex.mips.iter().map(|m| m.data.len()).sum();
+            let mut bytes = Vec::with_capacity(if is_cube {
+                face_bytes.saturating_mul(6)
+            } else {
+                face_bytes
+            });
             for mip in &utex.mips {
-                bytes.extend_from_slice(&mip.data);
+                if is_cube {
+                    for _ in 0..6 {
+                        bytes.extend_from_slice(&mip.data);
+                    }
+                } else {
+                    bytes.extend_from_slice(&mip.data);
+                }
             }
-            (w, h, mips, srgb, proto_fmt, unity_fmt, bytes)
+            (w, h, mips, srgb, proto_fmt, unity_fmt, is_cube, bytes)
         } else {
             let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
                 decode_image_bytes_bottom_up(&file_bytes)
@@ -766,6 +779,16 @@ pub unsafe extern "C" fn unbound_android_import_texture(
                 dilate_transparent_edges_rgba8(&mut rgba_bottom_up, w, h);
             }
             let srgb = meta.map(|m| m.srgb).unwrap_or(true);
+            let is_cube = is_cubemap_meta && w == h;
+            let data = if is_cube {
+                let mut buf = Vec::with_capacity(rgba_bottom_up.len().saturating_mul(6));
+                for _ in 0..6 {
+                    buf.extend_from_slice(&rgba_bottom_up);
+                }
+                buf
+            } else {
+                rgba_bottom_up
+            };
             (
                 w,
                 h,
@@ -773,7 +796,8 @@ pub unsafe extern "C" fn unbound_android_import_texture(
                 srgb,
                 if srgb { 0 } else { 1 },
                 4, // TextureFormat.RGBA32
-                rgba_bottom_up,
+                is_cube,
+                data,
             )
         };
 
@@ -781,7 +805,6 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         table.texture_dimensions.insert(guid_str, (width, height));
     }
 
-    let is_cubemap = meta.map(|m| m.is_cubemap).unwrap_or(false);
     crate::unified_render::upload_imported_texture(
         handle,
         unbound_render::protocol::owned::Texture {
@@ -794,8 +817,8 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             wrap_w,
             aniso_level,
             mip_count,
-            layers: if is_cubemap { 6 } else { 1 },
-            dimension: if is_cubemap { 4 } else { 2 },
+            layers: if is_cube { 6 } else { 1 },
+            dimension: if is_cube { 4 } else { 2 },
             data: all_bytes,
             render_target: false,
             random_write: false,
@@ -826,7 +849,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             readable: i32::from(readable),
             sprite_count,
             format: proto_fmt,
-            dimension: if is_cubemap { 4 } else { 2 },
+            dimension: if is_cube { 4 } else { 2 },
             wrap_w,
             texture_format,
             usage_mode: 0,
@@ -1187,7 +1210,7 @@ pub unsafe extern "C" fn unbound_android_call(
                 1
             }
         }
-        "font-open" => {
+        method if method.starts_with("font-") => {
             let resolve_guid = |guid: &str| {
                 let lower = guid.to_ascii_lowercase();
                 let table = extracted_assets().lock().ok()?;
@@ -1198,85 +1221,21 @@ pub unsafe extern "C" fn unbound_android_call(
                     .then(|| indexed.local_file.clone())
             };
             let resolve_path = |path: &str| resolve_local_document_path(path);
-            match crate::fonts::open(&req_str, resolve_guid, resolve_path) {
-                Ok(val) => {
-                    unsafe { *out_buf = NativeBuffer::from_vec(val.to_string().into_bytes()) };
+            match crate::fonts::handle_font_call(method, &req_str, resolve_guid, resolve_path) {
+                Some(Ok(body)) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(body.into_bytes()) };
                     0
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
                     1
                 }
-            }
-        }
-        "font-face" => {
-            let handle = serde_json::from_str::<serde_json::Value>(&req_str)
-                .ok()
-                .and_then(|v| v.get("handle").and_then(|h| h.as_u64()))
-                .unwrap_or(0);
-            match crate::fonts::describe(handle) {
-                Ok(val) => {
-                    unsafe { *out_buf = NativeBuffer::from_vec(val.to_string().into_bytes()) };
-                    0
-                }
-                Err(err) => {
-                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                None => {
+                    let msg = format!("unsupported font method: {method}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
                     1
                 }
             }
-        }
-        "font-strike" => {
-            let parsed = serde_json::from_str::<serde_json::Value>(&req_str).ok();
-            let handle = parsed
-                .as_ref()
-                .and_then(|v| v.get("handle").and_then(|h| h.as_u64()))
-                .unwrap_or(0);
-            let pixels = parsed
-                .as_ref()
-                .and_then(|v| v.get("pixels").and_then(|p| p.as_i64()))
-                .unwrap_or(16) as i32;
-            match crate::fonts::strike(handle, pixels) {
-                Ok(val) => {
-                    unsafe { *out_buf = NativeBuffer::from_vec(val.to_string().into_bytes()) };
-                    0
-                }
-                Err(err) => {
-                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
-                    1
-                }
-            }
-        }
-        "font-has-character" => {
-            let parsed = serde_json::from_str::<serde_json::Value>(&req_str).ok();
-            let handle = parsed
-                .as_ref()
-                .and_then(|v| v.get("handle").and_then(|h| h.as_u64()))
-                .unwrap_or(0);
-            let cp = parsed
-                .as_ref()
-                .and_then(|v| v.get("codepoint").and_then(|c| c.as_u64()))
-                .unwrap_or(0) as u32;
-            let body = if crate::fonts::has_char(handle, cp) {
-                b"true".to_vec()
-            } else {
-                b"false".to_vec()
-            };
-            unsafe { *out_buf = NativeBuffer::from_vec(body) };
-            0
-        }
-        "font-os-fonts" => {
-            let reply = crate::fonts::os_fonts().to_string();
-            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
-            0
-        }
-        "font-kerning"
-        | "font-legacy-kerning"
-        | "font-single-adjustments"
-        | "font-marks"
-        | "font-ligatures"
-        | "font-pair-adjustments" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"[]".to_vec()) };
-            0
         }
         "model-mesh" => {
             let req_json: serde_json::Value =

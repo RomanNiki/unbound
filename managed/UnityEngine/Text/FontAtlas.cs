@@ -68,8 +68,6 @@ namespace Unbound.Runtime
             public FontSettingsJson Settings { get; set; }
         }
 
-        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-
         readonly ulong m_Handle;
         /// <summary>False for a face that provides metrics only: the Editor's built-in
         /// LegacyRuntime font holds no font data, its glyphs come from OS fonts.</summary>
@@ -83,15 +81,16 @@ namespace Unbound.Runtime
         /// <summary>The native face (`font_glyph`, `font-face`, ...).</summary>
         internal ulong Handle => m_Handle;
 
-        /// <summary>Opens a face (`{guid}`, `{file}`, `{data}`, `{builtin}` or `{names}`, with an
-        /// optional `faceIndex`); null when it fails, logged unless <paramref name="quiet"/>.</summary>
-        internal static NativeGlyphSource Open(object request, bool quiet = false)
+        /// <summary>Opens a face from a pre-serialized JSON request; null when it fails.</summary>
+        static NativeGlyphSource OpenJsonRequest(string requestJson, bool quiet = false)
         {
             if (!Native.IsReady) return null;
             OpenJson info;
             try
             {
-                info = JsonSerializer.Deserialize<OpenJson>(Native.Call("font-open", JsonSerializer.Serialize(request, s_Json)), s_Json);
+                string reply = Native.Call("font-open", requestJson);
+                info = ParseOpenJson(reply);
+                if (info == null) return null;
             }
             catch (Exception e)
             {
@@ -113,10 +112,102 @@ namespace Unbound.Runtime
             };
         }
 
+        static string WriteJsonObject(Action<Utf8JsonWriter> writeFields)
+        {
+            using var ms = new System.IO.MemoryStream(128);
+            using (var w = new Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                writeFields(w);
+                w.WriteEndObject();
+            }
+            return System.Text.Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+
+        static OpenJson ParseOpenJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            var info = new OpenJson();
+            if (root.TryGetProperty("handle", out var p) && p.ValueKind == JsonValueKind.Number) info.Handle = p.GetUInt64();
+            if (root.TryGetProperty("unitsPerEm", out p) && p.ValueKind == JsonValueKind.Number) info.UnitsPerEm = p.GetInt32();
+            if (root.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) info.Ascender = p.GetInt32();
+            if (root.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) info.Descender = p.GetInt32();
+            if (root.TryGetProperty("lineGap", out p) && p.ValueKind == JsonValueKind.Number) info.LineGap = p.GetInt32();
+            if (root.TryGetProperty("yMax", out p) && p.ValueKind == JsonValueKind.Number) info.YMax = p.GetInt32();
+            if (root.TryGetProperty("yMin", out p) && p.ValueKind == JsonValueKind.Number) info.YMin = p.GetInt32();
+            if (root.TryGetProperty("family", out p) && p.ValueKind == JsonValueKind.String) info.Family = p.GetString();
+            if (root.TryGetProperty("style", out p) && p.ValueKind == JsonValueKind.String) info.Style = p.GetString();
+            if (root.TryGetProperty("found", out p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)) info.Found = p.GetBoolean();
+            if (root.TryGetProperty("settings", out p) && p.ValueKind == JsonValueKind.Object)
+            {
+                var s = new FontSettingsJson();
+                if (p.TryGetProperty("fontSize", out var sp) && sp.ValueKind == JsonValueKind.Number) s.FontSize = sp.GetInt32();
+                if (p.TryGetProperty("textureCase", out sp) && sp.ValueKind == JsonValueKind.Number) s.TextureCase = sp.GetInt32();
+                if (p.TryGetProperty("characterSpacing", out sp) && sp.ValueKind == JsonValueKind.Number) s.CharacterSpacing = sp.GetInt32();
+                if (p.TryGetProperty("characterPadding", out sp) && sp.ValueKind == JsonValueKind.Number) s.CharacterPadding = sp.GetInt32();
+                if (p.TryGetProperty("fontNames", out sp) && sp.ValueKind == JsonValueKind.Array) s.FontNames = ReadStringArray(sp);
+                if (p.TryGetProperty("fallbackFonts", out sp) && sp.ValueKind == JsonValueKind.Array) s.FallbackFonts = ReadStringArray(sp);
+                if (p.TryGetProperty("renderingMode", out sp) && sp.ValueKind == JsonValueKind.Number) s.RenderingMode = sp.GetInt32();
+                if (p.TryGetProperty("ascentCalculationMode", out sp) && sp.ValueKind == JsonValueKind.Number) s.AscentCalculationMode = sp.GetInt32();
+                if (p.TryGetProperty("shouldRoundAdvanceValue", out sp) && (sp.ValueKind == JsonValueKind.True || sp.ValueKind == JsonValueKind.False)) s.ShouldRoundAdvanceValue = sp.GetBoolean();
+                info.Settings = s;
+            }
+            return info;
+        }
+
+        static string[] ReadStringArray(JsonElement arr)
+        {
+            int n = arr.GetArrayLength();
+            if (n == 0) return Array.Empty<string>();
+            var res = new string[n];
+            int i = 0;
+            foreach (var el in arr.EnumerateArray())
+                res[i++] = el.ValueKind == JsonValueKind.String ? (el.GetString() ?? "") : "";
+            return res;
+        }
+
+        internal static NativeGlyphSource OpenGuid(string guid, bool quiet = false) =>
+            OpenJsonRequest(WriteJsonObject(w => w.WriteString("guid", guid ?? "")), quiet);
+
+        internal static NativeGlyphSource OpenFile(string file, int faceIndex = 0, bool quiet = false) =>
+            OpenJsonRequest(WriteJsonObject(w =>
+            {
+                w.WriteString("file", file ?? "");
+                if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
+            }), quiet);
+
+        internal static NativeGlyphSource OpenData(string base64Data, int faceIndex = 0, bool quiet = false) =>
+            OpenJsonRequest(WriteJsonObject(w =>
+            {
+                w.WriteString("data", base64Data ?? "");
+                if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
+            }), quiet);
+
+        internal static NativeGlyphSource OpenBuiltin(string builtin, bool quiet = false) =>
+            OpenJsonRequest(WriteJsonObject(w => w.WriteString("builtin", builtin ?? "")), quiet);
+
+        internal static NativeGlyphSource OpenNames(string[] names, bool quiet = false) =>
+            OpenJsonRequest(WriteJsonObject(w =>
+            {
+                w.WriteStartArray("names");
+                if (names != null)
+                {
+                    for (int i = 0; i < names.Length; i++)
+                        w.WriteStringValue(names[i] ?? "");
+                }
+                w.WriteEndArray();
+            }), quiet);
+
+        internal static NativeGlyphSource OpenEditorResource(long pathId, bool quiet = false) =>
+            OpenJsonRequest(WriteJsonObject(w => w.WriteNumber("editorResource", pathId)), quiet);
+
         /// <summary>An OS font by family names, or null when none of them is installed.</summary>
         internal static NativeGlyphSource OpenOsFont(string[] names)
         {
-            var source = Open(new { names });
+            var source = OpenNames(names);
             return source != null && source.Found ? source : null;
         }
 
@@ -241,7 +332,7 @@ namespace Unbound.Runtime
             if (m_Has.TryGetValue(codepoint, out var has)) return has;
             try
             {
-                has = Native.Call("font-has-character", JsonSerializer.Serialize(new { handle = m_Handle, codepoint })) == "true";
+                has = Native.Call("font-has-character", $"{{\"handle\":{m_Handle},\"codepoint\":{codepoint}}}") == "true";
             }
             catch (Exception)
             {
@@ -879,7 +970,7 @@ namespace Unbound.Runtime
             get
             {
                 if (s_LegacyRuntime != null) return s_LegacyRuntime;
-                var source = NativeGlyphSource.Open(new { builtin = "LegacyRuntime" });
+                var source = NativeGlyphSource.OpenBuiltin("LegacyRuntime");
                 if (source == null && !s_Failed)
                 {
                     s_Failed = true;
@@ -933,7 +1024,7 @@ namespace Unbound.Runtime
             if (Compat.AssetPostprocessorParityMeasured)
                 UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "font", info.Guid);
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
-            var source = NativeGlyphSource.Open(new { guid = info.Guid });
+            var source = NativeGlyphSource.OpenGuid(info.Guid);
             if (source == null) throw new InvalidOperationException("the font could not be opened");
             Font font;
             using (ObjectRegistry.AsAssets())
@@ -969,7 +1060,7 @@ namespace Unbound.Runtime
         internal static bool ReloadImported(Font font, string assetName, LoadedFile file)
         {
             if (string.IsNullOrEmpty(font.m_ImportedGuid)) return false;
-            var source = NativeGlyphSource.Open(new { guid = font.m_ImportedGuid });
+            var source = NativeGlyphSource.OpenGuid(font.m_ImportedGuid);
             if (source == null) return false;
             font.m_CharacterRects.Clear();
             Material subMat = file != null && file.Objects.TryGetValue(MaterialFileId, out var matObj) && matObj is Material m && !m.m_Destroyed ? m : null;

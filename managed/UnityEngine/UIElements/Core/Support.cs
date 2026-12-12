@@ -22,7 +22,7 @@ namespace UnityEngine
         /// <summary>A font of the Editor's resources (UI Toolkit's default theme fonts).</summary>
         internal static Font UaFromEditorResource(long pathId, string name, float fontSize)
         {
-            var source = Unbound.Runtime.NativeGlyphSource.Open(new { editorResource = pathId });
+            var source = Unbound.Runtime.NativeGlyphSource.OpenEditorResource(pathId);
             if (source == null) throw new InvalidOperationException($"the font {name} could not be opened");
             using (Unbound.Runtime.ObjectRegistry.AsAssets())
             {

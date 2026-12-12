@@ -1,5 +1,6 @@
-//! Pure-Rust TrueType/OpenType font loading and glyph rasterization for the Android runtime
-//! (`ab_glyph`), backing `UnityEngine.Font`, uGUI `Text`, and dynamic `TextCore`/`TextMeshPro`.
+//! Pure-Rust TrueType/OpenType font loading and glyph rasterization (`ab_glyph`) shared by the
+//! Android and iOS runtimes, backing `UnityEngine.Font`, uGUI `Text`, UI Toolkit, and dynamic
+//! `TextCore`/`TextMeshPro`.
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
 use serde::Deserialize;
@@ -73,29 +74,38 @@ pub struct OpenRequest {
     pub face_index: u32,
 }
 
+const SYSTEM_FONT_DIRS: &[&str] = &[
+    "/system/fonts",
+    "/system/product/fonts",
+    "/System/Library/Fonts/Core",
+    "/System/Library/Fonts/CoreUI",
+    "/System/Library/Fonts/CoreAddition",
+    "/System/Library/Fonts/Supplemental",
+    "/System/Library/Fonts",
+];
+
+fn is_font_file_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("ttf")
+            || e.eq_ignore_ascii_case("otf")
+            || e.eq_ignore_ascii_case("ttc")
+    })
+}
+
 fn find_system_font(preferred: &[String]) -> Option<PathBuf> {
-    let dirs = [
-        "/system/fonts",
-        "/system/product/fonts",
-        "/System/Library/Fonts/Supplemental",
-    ];
     // Try preferred family name substring match first.
     for want in preferred {
         let needle = want.to_ascii_lowercase().replace(' ', "");
         if needle.is_empty() {
             continue;
         }
-        for dir in dirs {
+        for dir in SYSTEM_FONT_DIRS {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase());
-                if !matches!(ext.as_deref(), Some("ttf" | "otf")) {
+                if !is_font_file_ext(&path) {
                     continue;
                 }
                 let stem = path
@@ -110,33 +120,35 @@ fn find_system_font(preferred: &[String]) -> Option<PathBuf> {
             }
         }
     }
-    // Fall back to standard Android sans-serif system fonts.
+    // Fall back to standard Android / iOS / macOS sans-serif system fonts.
     for candidate in [
         "/system/fonts/Roboto-Regular.ttf",
         "/system/fonts/RobotoStatic-Regular.ttf",
         "/system/fonts/DroidSans.ttf",
         "/system/fonts/NotoSans-Regular.ttf",
+        "/System/Library/Fonts/Core/Helvetica.ttc",
+        "/System/Library/Fonts/Core/SFUI.ttf",
+        "/System/Library/Fonts/CoreUI/SFUI.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
     ] {
         let p = Path::new(candidate);
         if p.is_file() {
             return Some(p.to_path_buf());
         }
     }
-    // Last resort: first readable TTF in /system/fonts.
-    if let Ok(entries) = std::fs::read_dir("/system/fonts") {
-        let mut ttf: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ttf"))
-            })
-            .collect();
-        ttf.sort();
-        if let Some(first) = ttf.into_iter().next() {
-            return Some(first);
+    // Last resort: first readable TTF/OTF/TTC in any standard system font directory.
+    for dir in SYSTEM_FONT_DIRS {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut fonts: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| is_font_file_ext(p))
+                .collect();
+            fonts.sort();
+            if let Some(first) = fonts.into_iter().next() {
+                return Some(first);
+            }
         }
     }
     None
@@ -171,12 +183,7 @@ fn parse_and_register(
     face_index: u32,
     family_hint: String,
 ) -> Option<(u64, Arc<LoadedFont>)> {
-    let font = FontVec::try_from_vec_and_index(bytes, face_index)
-        .or_else(|_| {
-            // Invalid index -> retry face 0.
-            Err(())
-        })
-        .ok()?;
+    let font = FontVec::try_from_vec_and_index(bytes, face_index).ok()?;
     let upem = font.units_per_em().unwrap_or(1000.0).round().max(1.0) as i32;
     let ascender = font.ascent_unscaled().round() as i32;
     let descender = font.descent_unscaled().round() as i32;
@@ -257,7 +264,7 @@ pub fn open(
         let hint = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("Roboto")
+            .unwrap_or("System")
             .to_string();
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         (bytes, hint)
@@ -280,6 +287,62 @@ pub fn open(
     }))
 }
 
+/// Shared `NativeApi.Call` dispatcher for all `font-*` RPCs on Android and iOS.
+pub fn handle_font_call(
+    method: &str,
+    request: &str,
+    resolve_guid: impl Fn(&str) -> Option<PathBuf>,
+    resolve_path: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<Result<String, String>> {
+    match method {
+        "font-open" => Some(open(request, resolve_guid, resolve_path).map(|v| v.to_string())),
+        "font-face" => {
+            let handle = serde_json::from_str::<Value>(request)
+                .ok()
+                .and_then(|v| v.get("handle").and_then(Value::as_u64))
+                .unwrap_or(0);
+            Some(describe(handle).map(|v| v.to_string()))
+        }
+        "font-strike" => {
+            let parsed = serde_json::from_str::<Value>(request).ok();
+            let handle = parsed
+                .as_ref()
+                .and_then(|v| v.get("handle").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let pixels = parsed
+                .as_ref()
+                .and_then(|v| v.get("pixels").and_then(Value::as_i64))
+                .unwrap_or(16) as i32;
+            Some(strike(handle, pixels).map(|v| v.to_string()))
+        }
+        "font-has-character" => {
+            let parsed = serde_json::from_str::<Value>(request).ok();
+            let handle = parsed
+                .as_ref()
+                .and_then(|v| v.get("handle").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let cp = parsed
+                .as_ref()
+                .and_then(|v| v.get("codepoint").and_then(Value::as_u64))
+                .unwrap_or(0) as u32;
+            Some(Ok(if has_char(handle, cp) {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string()))
+        }
+        "font-os-fonts" => Some(Ok(os_fonts().to_string())),
+        "font-kerning"
+        | "font-legacy-kerning"
+        | "font-single-adjustments"
+        | "font-marks"
+        | "font-ligatures"
+        | "font-pair-adjustments" => Some(Ok("[]".to_string())),
+        _ => None,
+    }
+}
+
 fn get_face(handle: u64) -> Option<Arc<LoadedFont>> {
     registry().lock().ok()?.faces.get(&handle).cloned()
 }
@@ -300,15 +363,10 @@ pub fn describe(handle: u64) -> Result<Value, String> {
     }))
 }
 
-pub fn strike(handle: u64, pixels: i32) -> Result<Value, String> {
-    let face = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
-    let scale = pixels.max(1) as f32 / face.units_per_em.max(1) as f32;
-    Ok(json!({
-        "pointSize": pixels.max(1),
-        "ascender": face.ascender as f32 * scale,
-        "descender": face.descender as f32 * scale,
-        "lineHeight": (face.ascender - face.descender + face.line_gap) as f32 * scale,
-    }))
+pub fn strike(handle: u64, _pixels: i32) -> Result<Value, String> {
+    let _face = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+    // Scalable TrueType/OpenType faces have no fixed bitmap strike (matching desktop FreeType).
+    Ok(Value::Null)
 }
 
 pub fn has_char(handle: u64, codepoint: u32) -> bool {
@@ -335,15 +393,14 @@ pub fn os_fonts() -> Value {
     let mut names = Vec::new();
     let mut paths = Vec::new();
     let mut faces = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/system/fonts") {
+    for dir in SYSTEM_FONT_DIRS {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"))
-            })
+            .filter(|p| is_font_file_ext(p))
             .collect();
         files.sort();
         for path in files {
@@ -483,8 +540,9 @@ pub fn render_textcore_glyph(
             bitmap[yi * gw + xi] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     });
-    // SDF modes in Unity GlyphRenderMode have bit 0x1000 set (SDFAA=4165, SDF8=8261, etc.).
-    let is_sdf = (render_mode & 0x1000) != 0;
+    // Unity GlyphRenderMode sets bit 0x10 (16) on bitmap/color modes; SDF modes (SDF, SDF8/16/32,
+    // SDFAA, SDFAA_HINTED) leave bit 0x10 clear.
+    let is_sdf = (render_mode & 0x10) == 0;
     if !is_sdf || padding <= 0 {
         return Some((info_base, bitmap));
     }
@@ -503,6 +561,15 @@ pub fn render_textcore_glyph(
                 && (sy as usize) < gh
                 && bitmap[sy as usize * gw + sx as usize] >= 128;
             let mut min_d2 = spread * spread;
+            if inside {
+                // Pixels outside [0, gw) x [0, gh) are exterior, so clamp interior distance
+                // against the nearest bounding-box edge.
+                let edge_dist = (sx + 1)
+                    .min(gw as isize - sx)
+                    .min(sy + 1)
+                    .min(gh as isize - sy) as f32;
+                min_d2 = min_d2.min(edge_dist * edge_dist);
+            }
             let y0 = (sy - pad as isize).max(0) as usize;
             let y1 = ((sy + pad as isize + 1).min(gh as isize)).max(0) as usize;
             let x0 = (sx - pad as isize).max(0) as usize;
@@ -526,10 +593,10 @@ pub fn render_textcore_glyph(
             sdf[oy * out_w + ox] = (norm * 255.0).round() as u8;
         }
     }
+    // `rect_width`/`rect_height` stay the unpadded glyph dimensions; `FontEngine.Place` expands
+    // the tile by `padding * 2` on each axis when blitting `sdf` into the atlas.
     Some((
         TextCoreGlyphInfo {
-            rect_width: out_w as i32,
-            rect_height: out_h as i32,
             padding: pad as i32,
             ..info_base
         },
@@ -558,5 +625,29 @@ mod tests {
         assert!(info.advance > 0.0);
         assert_eq!(cov.len(), (info.width * info.height) as usize);
         assert!(cov.iter().any(|&v| v > 128));
+
+        // TextCore SDF contract: rect_width/rect_height are unpadded; pixel buffer is
+        // (rect_width + 2*padding) * (rect_height + 2*padding).
+        let gid = glyph_index(handle, 'A' as u32);
+        let (tc_info, sdf) =
+            render_textcore_glyph(handle, gid, 64, 0, 4165 /* SDFAA */, 9).expect("render SDF 'A'");
+        assert!(tc_info.rect_width > 0 && tc_info.rect_height > 0);
+        assert_eq!(tc_info.padding, 9);
+        let expected_w = (tc_info.rect_width + tc_info.padding * 2) as usize;
+        let expected_h = (tc_info.rect_height + tc_info.padding * 2) as usize;
+        assert_eq!(sdf.len(), expected_w * expected_h);
+        // SDF values > 128 are strictly inside the glyph; values < 64 are outside.
+        assert!(sdf.iter().any(|&v| v > 128));
+        assert!(sdf.iter().any(|&v| v < 64));
+
+        // Bitmap render mode (bit 0x10 set) stays unpadded with padding == 0.
+        let (bmp_info, bmp) =
+            render_textcore_glyph(handle, gid, 64, 0, 4112 /* RASTER_HINTED */, 9)
+                .expect("render bitmap 'A'");
+        assert_eq!(bmp_info.padding, 0);
+        assert_eq!(
+            bmp.len(),
+            (bmp_info.rect_width * bmp_info.rect_height) as usize
+        );
     }
 }
