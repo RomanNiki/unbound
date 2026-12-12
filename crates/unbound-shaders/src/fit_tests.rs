@@ -350,3 +350,126 @@ fn read_uniform_names_traces_local_variable_init() {
     assert!(reads.contains("via_init"));
     assert!(!reads.contains("dead_b"));
 }
+
+#[test]
+fn promote_readonly_const_locals_deduplicates_static_const_arrays_from_hlsl() {
+    // Models URP's `DebugMipmapStreaming.hlsl` pattern: a large `static const` 2D uint table
+    // dynamically indexed from multiple inlined call sites. Without promotion, unoptimized
+    // HLSL-to-SPIR-V emits a separate stack-local array copy per lookup.
+    let mut rows = String::new();
+    for r in 0..30 {
+        rows.push_str("    {");
+        for c in 0..32 {
+            if c > 0 {
+                rows.push(',');
+            }
+            rows.push_str(&format!("{}u", (r * 32 + c) as u32));
+        }
+        rows.push_str("},\n");
+    }
+    let hlsl = format!(
+        "static const uint kTable[30][32] = {{\n{rows}}};\n\
+         uint _Mode; uint _Row; uint _Col;\n\
+         uint ReadRow(uint row, uint col) {{\n\
+             uint acc = kTable[row][0];\n\
+             for (uint i = 1u; i < 4u; ++i) {{ acc += kTable[row][(col + i) & 31u]; }}\n\
+             return acc;\n\
+         }}\n\
+         float4 frag() : SV_Target {{\n\
+             uint v = 0u;\n\
+             if (_Mode == 1u) v = ReadRow(29u, _Col);\n\
+             else if (_Mode == 2u) v = ReadRow(_Row % 30u, _Col);\n\
+             else if (_Mode == 3u) v = ReadRow(5u, _Col + 1u);\n\
+             return float4(float(v), 0.0, 0.0, 1.0);\n\
+         }}\n"
+    );
+
+    let spv = fragment_spirv(&hlsl);
+    let mut module = parse(&spv, ClipSpace::Renderer).unwrap();
+    // Before promotion, glslang emits multiple local copies of the 30x32 array.
+    let array_locals_before = module
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter().map(|e| &e.function))
+        .flat_map(|f| f.local_variables.iter())
+        .filter(|(_, lv)| matches!(module.types[lv.ty].inner, TypeInner::Array { .. }))
+        .count();
+    assert!(
+        array_locals_before >= 2,
+        "expected glslang to emit multiple local copies of kTable, got {array_locals_before}"
+    );
+
+    promote_readonly_const_locals(&mut module);
+    let array_locals_after = module
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter().map(|e| &e.function))
+        .flat_map(|f| f.local_variables.iter())
+        .filter(|(_, lv)| matches!(module.types[lv.ty].inner, TypeInner::Array { .. }))
+        .count();
+    assert_eq!(
+        array_locals_after, 0,
+        "all read-only constant array locals should be promoted"
+    );
+
+    // Round-trip through WGSL emission, parsing, and validation.
+    let (wgsl, back) = to_wgsl_checked(&module).expect("promoted WGSL must round-trip cleanly");
+    assert_eq!(
+        wgsl.matches(": array<array<u32, 32>, 30> =").count(),
+        1,
+        "all duplicate copies of kTable should share one named module const:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains(": array<array<u32, 32>, 30>;") && !wgsl.contains(": array<u32, 32>;"),
+        "no stack-local array variables should remain in WGSL:\n{wgsl}"
+    );
+
+    // Confirm the parsed-back module still preserves the named constant(s) (which lower to Metal
+    // `constant` address space with zero stack footprint).
+    let named_array_consts = back
+        .constants
+        .iter()
+        .filter(|(_, c)| {
+            c.name.is_some() && matches!(back.types[c.ty].inner, TypeInner::Array { .. })
+        })
+        .count();
+    assert!(named_array_consts >= 1);
+}
+
+#[test]
+fn promote_readonly_const_locals_keeps_mutated_and_conditionally_initialized_arrays() {
+    let hlsl = "
+        uint _Idx; uint _Flag;
+        float4 frag() : SV_Target {
+            uint mutArr[4] = { 1u, 2u, 3u, 4u };
+            mutArr[_Idx & 3u] = 99u;
+            uint condArr[4];
+            condArr[0] = 0u; condArr[1] = 0u; condArr[2] = 0u; condArr[3] = 0u;
+            if (_Flag != 0u) {
+                uint tmp[4] = { 10u, 20u, 30u, 40u };
+                condArr = tmp;
+            }
+            return float4(float(mutArr[(_Idx + 1u) & 3u]), float(condArr[_Idx & 3u]), 0.0, 1.0);
+        }
+    ";
+    let spv = fragment_spirv(hlsl);
+    let mut module = parse(&spv, ClipSpace::Renderer).unwrap();
+    promote_readonly_const_locals(&mut module);
+
+    // Both `mutArr` (element-written) and `condArr` (written in branch) must remain local vars.
+    let remaining_array_locals = module
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter().map(|e| &e.function))
+        .flat_map(|f| f.local_variables.iter())
+        .filter(|(_, lv)| matches!(module.types[lv.ty].inner, TypeInner::Array { .. }))
+        .count();
+    assert!(
+        remaining_array_locals >= 2,
+        "mutated and conditionally-assigned local arrays must not be promoted"
+    );
+    to_wgsl_checked(&module).expect("module with non-promoted arrays must validate cleanly");
+}

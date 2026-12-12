@@ -799,6 +799,8 @@ fn fit_kernel(
     }
     // Image stores through a parameter would need the parameter's type changed too: rare.
     reject_storage_texture_params(&module)?;
+    // Promote read-only constant-array locals into named module constants before WGSL emission.
+    crate::fit::promote_readonly_const_locals(&mut module);
     // A safeguard: the kernel fitting inserts no types after their users today.
     crate::fit::order_types(&mut module);
     let info = naga::valid::Validator::new(
