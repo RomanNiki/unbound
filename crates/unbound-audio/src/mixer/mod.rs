@@ -100,6 +100,20 @@ pub(crate) struct PublishedSourceSnapshot {
     pub input_rejected: bool,
 }
 
+impl PublishedSourceSnapshot {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        self.handle == other.handle
+            && self.state.main == other.state.main
+            && self.state.one_shots == other.state.one_shots
+            && self.state.is_virtual == other.state.is_virtual
+            && self.state.has_channel == other.state.has_channel
+            && self.state.position.to_bits() == other.state.position.to_bits()
+            && self.active_main_clip == other.active_main_clip
+            && self.active_multichannel_one_shot == other.active_multichannel_one_shot
+            && self.input_rejected == other.input_rejected
+    }
+}
+
 /// Leaf-locked recent stereo output ring, shared between the audio thread and `GetOutputData`.
 #[derive(Clone, Debug)]
 pub(crate) struct SharedRing(Arc<Mutex<Ring>>);
@@ -546,6 +560,7 @@ impl Mixer {
         self.tracked_stream_tokens = 0;
         for source in self.sources.values_mut() {
             source.main = None;
+            source.state_may_have_changed = true;
             source.one_shots.clear();
             source.completed_shots.clear();
             source.completed_main = None;

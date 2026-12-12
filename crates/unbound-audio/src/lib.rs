@@ -389,6 +389,7 @@ impl Default for PublishedState {
 struct DrainScratch {
     in_flight: Vec<u64>,
     released: Vec<u64>,
+    dirty_handles: Vec<u64>,
     state_snapshot: Vec<PublishedSourceSnapshot>,
 }
 
@@ -397,9 +398,18 @@ impl DrainScratch {
         Self {
             in_flight: Vec::with_capacity(128),
             released: Vec::with_capacity(16),
-            state_snapshot: Vec::with_capacity(64),
+            dirty_handles: Vec::with_capacity(128),
+            state_snapshot: Vec::with_capacity(256),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishScope {
+    /// Snapshot only sources whose state may have changed since the last publish.
+    Changed,
+    /// Snapshot only the handles recorded in `DrainScratch::dirty_handles`.
+    DirtyHandles,
 }
 
 fn apply_frame_update(
@@ -440,6 +450,7 @@ fn drain_commands_locked(
     queue: &LockFreeQueue<AudioCommand>,
     retire: Option<&LockFreeQueue<RetiredPayload>>,
     published: &RwLock<PublishedState>,
+    has_completed_stream_tokens: &AtomicBool,
     config_snapshot: &ConfigSnapshot,
     clock: &Clock,
     scratch: &mut DrainScratch,
@@ -450,7 +461,9 @@ fn drain_commands_locked(
     }
     scratch.in_flight.clear();
     scratch.released.clear();
+    scratch.dirty_handles.clear();
     let mut drained_any = false;
+    let mut saw_frame = false;
     let mut inconsistent_spins = 0u32;
     loop {
         // SAFETY: Caller holds `Engine::mixer`, guaranteeing single-consumer access to `queue`.
@@ -476,10 +489,12 @@ fn drain_commands_locked(
                             retire.push(RetiredPayload::Params(old_params));
                         }
                         scratch.in_flight.push(handle);
+                        scratch.dirty_handles.push(handle);
                     }
                     AudioCommand::SourceCommand { handle, command } => {
                         let _ = mixer.command(handle, &command);
                         scratch.in_flight.push(handle);
+                        scratch.dirty_handles.push(handle);
                     }
                     AudioCommand::ReleaseSource { handle } => {
                         let removed = mixer.release_source_returning(handle);
@@ -491,6 +506,7 @@ fn drain_commands_locked(
                     }
                     AudioCommand::SourceSetSpatialize { handle, spatialize } => {
                         mixer.source_set_spatialize(handle, spatialize);
+                        scratch.dirty_handles.push(handle);
                     }
                     AudioCommand::AttachOutputRing { handle, ring } => {
                         if let Some(unused) = mixer.attach_source_output_ring(handle, ring, false)
@@ -508,6 +524,7 @@ fn drain_commands_locked(
                     }
                     AudioCommand::Frame(frame) => {
                         apply_frame_update(mixer, frame, retire);
+                        saw_frame = true;
                     }
                     AudioCommand::SetCallback(cb) => {
                         mixer.set_callback(cb);
@@ -529,12 +546,19 @@ fn drain_commands_locked(
         }
     }
     if drained_any {
+        let scope = if saw_frame {
+            PublishScope::Changed
+        } else {
+            PublishScope::DirtyHandles
+        };
         publish_after_mixer_update(
             mixer,
             published,
+            has_completed_stream_tokens,
             config_snapshot,
             clock,
             scratch,
+            scope,
             true,
             retire,
             blocking_on_inconsistent,
@@ -544,17 +568,19 @@ fn drain_commands_locked(
 }
 
 /// Refreshes leaf-locked [`PublishedState`], [`ConfigSnapshot`], and [`Clock`] from `mixer`.
-/// Snapshots source states under `ClipStore::read()` FIRST and drops it before acquiring
-/// `PublishedState::write()`, preserving the strict non-nesting leaf-lock DAG.
+/// Snapshots only changed or dirty source states under `ClipStore::read()` FIRST and drops it
+/// before acquiring `PublishedState::write()`, preserving the strict non-nesting leaf-lock DAG.
 /// When `allow_insert` is `false` (real-time audio thread and reset worker), does zero heap
 /// allocations by only updating pre-registered source entries.
 #[allow(clippy::too_many_arguments)]
 fn publish_after_mixer_update(
     mixer: &mut Mixer,
     published: &RwLock<PublishedState>,
+    has_completed_stream_tokens: &AtomicBool,
     config_snapshot: &ConfigSnapshot,
     clock: &Clock,
     scratch: &mut DrainScratch,
+    scope: PublishScope,
     apply_drained: bool,
     retire: Option<&LockFreeQueue<RetiredPayload>>,
     allow_insert: bool,
@@ -563,7 +589,31 @@ fn publish_after_mixer_update(
     config_snapshot
         .playing_sources
         .store(mixer.playing_sources(), Ordering::Release);
-    mixer.snapshot_source_states(&mut scratch.state_snapshot);
+    match scope {
+        PublishScope::DirtyHandles => {
+            mixer.snapshot_source_states_for_handles(
+                &scratch.dirty_handles,
+                apply_drained,
+                &mut scratch.state_snapshot,
+            );
+        }
+        PublishScope::Changed => {
+            if apply_drained {
+                for &handle in &scratch.dirty_handles {
+                    if let Some(source) = mixer.source_mut(handle) {
+                        source.force_republish();
+                    }
+                }
+            }
+            mixer.snapshot_source_states_changed(&mut scratch.state_snapshot);
+        }
+    }
+    let has_tokens = mixer.has_completed_stream_tokens();
+    let has_drained_bookkeeping =
+        apply_drained && (!scratch.in_flight.is_empty() || !scratch.released.is_empty());
+    if !has_drained_bookkeeping && scratch.state_snapshot.is_empty() && !has_tokens {
+        return;
+    }
     let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
     if apply_drained {
         for &handle in &scratch.in_flight {
@@ -586,7 +636,12 @@ fn publish_after_mixer_update(
             }
         }
     }
-    mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
+    if has_tokens {
+        mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
+        if !pub_state.completed_stream_tokens.is_empty() {
+            has_completed_stream_tokens.store(true, Ordering::Release);
+        }
+    }
     for snap in &scratch.state_snapshot {
         if let Some(entry) = pub_state.sources.get_mut(&snap.handle) {
             if entry.in_flight == 0 && !entry.released {
@@ -612,9 +667,17 @@ fn publish_after_mixer_update(
 
 /// Dispatches any buffered `STREAM_VOICE_COMPLETED` tokens on the main thread outside all locks,
 /// draining without dropping `completed_stream_tokens`'s pre-allocated capacity.
-fn dispatch_completed_stream_tokens(published: &RwLock<PublishedState>, callback: &AtomicCallback) {
+fn dispatch_completed_stream_tokens(
+    published: &RwLock<PublishedState>,
+    has_completed_stream_tokens: &AtomicBool,
+    callback: &AtomicCallback,
+) {
+    if !has_completed_stream_tokens.load(Ordering::Acquire) {
+        return;
+    }
     let tokens: Vec<(u64, i32)> = {
         let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
+        has_completed_stream_tokens.store(false, Ordering::Release);
         if pub_state.completed_stream_tokens.is_empty() {
             return;
         }
@@ -654,6 +717,7 @@ impl ResetWorker {
         mixer: Arc<Mutex<Mixer>>,
         clock: Arc<Clock>,
         published: Arc<RwLock<PublishedState>>,
+        has_completed_stream_tokens: Arc<AtomicBool>,
         config_snapshot: Arc<ConfigSnapshot>,
     ) -> std::io::Result<Self> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<f32>>(0);
@@ -682,9 +746,11 @@ impl ResetWorker {
                         publish_after_mixer_update(
                             &mut mixer,
                             &published,
+                            &has_completed_stream_tokens,
                             &config_snapshot,
                             &clock,
                             &mut scratch,
+                            PublishScope::Changed,
                             false,
                             None,
                             false,
@@ -747,7 +813,9 @@ pub struct Engine {
     cmd_queue: Arc<LockFreeQueue<AudioCommand>>,
     retire_queue: Arc<LockFreeQueue<RetiredPayload>>,
     retire_drain_lock: Mutex<()>,
+    control_scratch: Mutex<DrainScratch>,
     published: Arc<RwLock<PublishedState>>,
+    has_completed_stream_tokens: Arc<AtomicBool>,
     plugin_meta: RwLock<PluginMetadataCache>,
     config_snapshot: Arc<ConfigSnapshot>,
     callback: Arc<AtomicCallback>,
@@ -863,8 +931,10 @@ impl Engine {
         };
         let plugin_meta = RwLock::new(PluginMetadataCache::from_registry(&mixer.plugins));
         let published = Arc::new(RwLock::new(PublishedState::default()));
-        // Eagerly initialize platform RwLock on the control thread so RT publishes allocate nothing.
+        let control_scratch = Mutex::new(DrainScratch::new());
+        // Eagerly initialize platform locks on the control thread so RT/hot paths allocate nothing.
         drop(published.read());
+        drop(control_scratch.lock());
         let engine = Self {
             mixer: Arc::new(Mutex::new(mixer)),
             clip_store,
@@ -873,7 +943,9 @@ impl Engine {
             cmd_queue: Arc::new(LockFreeQueue::new()),
             retire_queue: Arc::new(LockFreeQueue::with_prealloc(32)),
             retire_drain_lock: Mutex::new(()),
+            control_scratch,
             published,
+            has_completed_stream_tokens: Arc::new(AtomicBool::new(false)),
             plugin_meta,
             config_snapshot: Arc::new(ConfigSnapshot::default()),
             callback: Arc::new(AtomicCallback::default()),
@@ -900,12 +972,16 @@ impl Engine {
     pub fn mixer(&self) -> MutexGuard<'_, Mixer> {
         let mut guard = self.mixer.lock().unwrap_or_else(|e| e.into_inner());
         if self.cmd_queue.has_pending() {
-            let mut scratch = DrainScratch::new();
+            let mut scratch = self
+                .control_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             drain_commands_locked(
                 &mut guard,
                 &self.cmd_queue,
                 None,
                 &self.published,
+                &self.has_completed_stream_tokens,
                 &self.config_snapshot,
                 &self.clock,
                 &mut scratch,
@@ -958,6 +1034,7 @@ impl Engine {
         let cmd_queue = self.cmd_queue.clone();
         let retire_queue = self.retire_queue.clone();
         let published = self.published.clone();
+        let has_completed_stream_tokens = self.has_completed_stream_tokens.clone();
         let config_snapshot = self.config_snapshot.clone();
         let clock = self.clock.clone();
         let capturing = self.capturing.clone();
@@ -973,6 +1050,7 @@ impl Engine {
                 &cmd_queue,
                 Some(&retire_queue),
                 &published,
+                &has_completed_stream_tokens,
                 &config_snapshot,
                 &clock,
                 &mut drain_scratch,
@@ -982,9 +1060,11 @@ impl Engine {
             publish_after_mixer_update(
                 &mut mixer,
                 &published,
+                &has_completed_stream_tokens,
                 &config_snapshot,
                 &clock,
                 &mut drain_scratch,
+                PublishScope::Changed,
                 false,
                 Some(&retire_queue),
                 false,
@@ -1031,13 +1111,18 @@ impl Engine {
             mixer.requested_speaker_mode = requested.speaker_mode;
             mixer.discard_output = device.is_none();
             self.config_snapshot.store(&mixer);
-            let mut scratch = DrainScratch::new();
+            let mut scratch = self
+                .control_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             publish_after_mixer_update(
                 &mut mixer,
                 &self.published,
+                &self.has_completed_stream_tokens,
                 &self.config_snapshot,
                 &self.clock,
                 &mut scratch,
+                PublishScope::Changed,
                 false,
                 None,
                 true,
@@ -1093,13 +1178,18 @@ impl Engine {
                     mixer.requested_speaker_mode = requested.speaker_mode;
                     mixer.discard_output = false;
                     self.config_snapshot.store(&mixer);
-                    let mut scratch = DrainScratch::new();
+                    let mut scratch = self
+                        .control_scratch
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     publish_after_mixer_update(
                         &mut mixer,
                         &self.published,
+                        &self.has_completed_stream_tokens,
                         &self.config_snapshot,
                         &self.clock,
                         &mut scratch,
+                        PublishScope::Changed,
                         false,
                         None,
                         true,
@@ -1257,6 +1347,7 @@ impl Engine {
                     self.mixer.clone(),
                     self.clock.clone(),
                     self.published.clone(),
+                    self.has_completed_stream_tokens.clone(),
                     self.config_snapshot.clone(),
                 ) {
                     Ok(created) => *worker = Some(created),
@@ -1399,14 +1490,16 @@ impl Engine {
     // ------------------------------------------------------------------ lock-free source & group ops
 
     pub fn update_source(&self, handle: u64, params: SourceParams) -> i32 {
-        let has_multichannel = self
-            .config_snapshot
-            .has_multichannel_clips
-            .load(Ordering::Acquire);
-        if has_multichannel && !self.has_device() && !in_audio_callback() {
+        if !self.has_device() && !in_audio_callback() {
             let mut mixer = self.mixer();
             let result = mixer.update_source(handle, params);
             let ring = mixer.source_output_ring(handle);
+            let snap = mixer.snapshot_single_source(handle);
+            self.clock.store(&mixer);
+            self.config_snapshot
+                .playing_sources
+                .store(mixer.playing_sources(), Ordering::Release);
+            let has_tokens = mixer.has_completed_stream_tokens();
             {
                 let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
                 let entry = pub_state.sources.entry(handle).or_default();
@@ -1420,25 +1513,38 @@ impl Engine {
                         src.params.spatial_blend_curve.iter().any(|v| !(*v <= 0.0));
                     entry.released = false;
                 }
+                if let Some(snap) = snap
+                    && entry.in_flight == 0
+                    && !entry.released
+                {
+                    entry.state = snap.state;
+                    entry.active_main_clip = snap.active_main_clip;
+                    entry.active_multichannel_one_shot = snap.active_multichannel_one_shot;
+                    entry.input_rejected = snap.input_rejected;
+                }
                 if let Some(ring) = ring {
                     pub_state.source_rings.insert(handle, ring);
                 }
+                if has_tokens {
+                    mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
+                    if !pub_state.completed_stream_tokens.is_empty() {
+                        self.has_completed_stream_tokens
+                            .store(true, Ordering::Release);
+                    }
+                }
             }
-            let mut scratch = DrainScratch::new();
-            publish_after_mixer_update(
-                &mut mixer,
-                &self.published,
-                &self.config_snapshot,
-                &self.clock,
-                &mut scratch,
-                false,
-                None,
-                true,
-            );
             drop(mixer);
-            dispatch_completed_stream_tokens(&self.published, &self.callback);
+            dispatch_completed_stream_tokens(
+                &self.published,
+                &self.has_completed_stream_tokens,
+                &self.callback,
+            );
             return result;
         }
+        let has_multichannel = self
+            .config_snapshot
+            .has_multichannel_clips
+            .load(Ordering::Acquire);
         // Only reject actively playing multichannel voices or a prior render-time rejection,
         // matching `Mixer::update_source` (idle sources with a multichannel clip return 0).
         let mut rejected = false;
@@ -1553,6 +1659,12 @@ impl Engine {
                 return error;
             }
             let admitted = mixer.command(handle, &cmd);
+            let snap = mixer.snapshot_single_source(handle);
+            self.clock.store(&mixer);
+            self.config_snapshot
+                .playing_sources
+                .store(mixer.playing_sources(), Ordering::Release);
+            let has_tokens = mixer.has_completed_stream_tokens();
             {
                 let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
                 let entry = pub_state.sources.entry(handle).or_default();
@@ -1566,18 +1678,23 @@ impl Engine {
                     entry.spatial_blend_curve_has_3d =
                         src.params.spatial_blend_curve.iter().any(|v| !(*v <= 0.0));
                 }
+                if let Some(snap) = snap
+                    && entry.in_flight == 0
+                    && !entry.released
+                {
+                    entry.state = snap.state;
+                    entry.active_main_clip = snap.active_main_clip;
+                    entry.active_multichannel_one_shot = snap.active_multichannel_one_shot;
+                    entry.input_rejected = snap.input_rejected;
+                }
+                if has_tokens {
+                    mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
+                    if !pub_state.completed_stream_tokens.is_empty() {
+                        self.has_completed_stream_tokens
+                            .store(true, Ordering::Release);
+                    }
+                }
             }
-            let mut scratch = DrainScratch::new();
-            publish_after_mixer_update(
-                &mut mixer,
-                &self.published,
-                &self.config_snapshot,
-                &self.clock,
-                &mut scratch,
-                false,
-                None,
-                true,
-            );
             return i32::from(admitted);
         }
         // Lock-free path for real-time audio mode and re-entrant audio callbacks:
@@ -2078,13 +2195,18 @@ impl Engine {
         let mut pending = self.capture_pending.lock().unwrap();
         *pending = (*pending + mixer.config.sample_rate as f64 * delta_time as f64).max(0.0)
             - (length / mixer.config.output_channels()) as f64;
-        let mut scratch = DrainScratch::new();
+        let mut scratch = self
+            .control_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         publish_after_mixer_update(
             &mut mixer,
             &self.published,
+            &self.has_completed_stream_tokens,
             &self.config_snapshot,
             &self.clock,
             &mut scratch,
+            PublishScope::Changed,
             false,
             None,
             true,
@@ -2109,18 +2231,23 @@ impl Engine {
         if buffers > 0 {
             mixer.advance_virtual(buffers * buffer);
             *owed -= (buffers * buffer) as f64 / rate;
+            let mut scratch = self
+                .control_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            publish_after_mixer_update(
+                &mut mixer,
+                &self.published,
+                &self.has_completed_stream_tokens,
+                &self.config_snapshot,
+                &self.clock,
+                &mut scratch,
+                PublishScope::Changed,
+                false,
+                None,
+                true,
+            );
         }
-        let mut scratch = DrainScratch::new();
-        publish_after_mixer_update(
-            &mut mixer,
-            &self.published,
-            &self.config_snapshot,
-            &self.clock,
-            &mut scratch,
-            false,
-            None,
-            true,
-        );
     }
 
     /// Once per frame: the listener (the virtual device's time is [`Engine::advance`]'s).
@@ -2147,13 +2274,18 @@ impl Engine {
             let status = {
                 let mut mixer = self.mixer();
                 apply_frame_update(&mut mixer, update, None);
-                let mut scratch = DrainScratch::new();
+                let mut scratch = self
+                    .control_scratch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 publish_after_mixer_update(
                     &mut mixer,
                     &self.published,
+                    &self.has_completed_stream_tokens,
                     &self.config_snapshot,
                     &self.clock,
                     &mut scratch,
+                    PublishScope::Changed,
                     false,
                     None,
                     true,
@@ -2170,14 +2302,22 @@ impl Engine {
             };
             self.cmd_queue.reclaim_overflow();
             self.reclaim_retired_payloads();
-            dispatch_completed_stream_tokens(&self.published, &self.callback);
+            dispatch_completed_stream_tokens(
+                &self.published,
+                &self.has_completed_stream_tokens,
+                &self.callback,
+            );
             return status;
         }
         self.cmd_queue.push(AudioCommand::Frame(update));
         if !in_audio_callback() {
             self.cmd_queue.reclaim_overflow();
             self.reclaim_retired_payloads();
-            dispatch_completed_stream_tokens(&self.published, &self.callback);
+            dispatch_completed_stream_tokens(
+                &self.published,
+                &self.has_completed_stream_tokens,
+                &self.callback,
+            );
         }
         AudioStatus {
             dsp_time: self.clock.seconds(),
