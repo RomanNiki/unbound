@@ -832,15 +832,9 @@ namespace Unbound.Runtime
             if (EditorSession.InteractiveEditMode)
             {
                 if (IsSceneViewInputOwned(input))
-                {
-                    if (input->ScreenWidth > 0 && input->ScreenHeight > 0)
-                        Screen.Update(input->ScreenWidth, input->ScreenHeight);
                     EditModeView.ProcessPlayModeInput(input);
-                }
                 else
-                {
                     EditModeView.ResetPlayModeInputState();
-                }
             }
             var loop = CurrentLoop;
             if (loop.subSystemList != null)
@@ -894,8 +888,6 @@ namespace Unbound.Runtime
         static unsafe void PausedFrame(FrameInput* input)
         {
             Time.HostFrameOutsidePlay(input->FixedStep);
-            if (input->ScreenWidth > 0 && input->ScreenHeight > 0)
-                Screen.Update(input->ScreenWidth, input->ScreenHeight);
             if (EditorSession.InteractiveEditMode)
             {
                 if (IsSceneViewInputOwned(input))
@@ -909,7 +901,11 @@ namespace Unbound.Runtime
             MainThreadContext.Instance.RunPending();
             EditorHooks.Current.RunEditorCallbacksNow();
             if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
-                EditModeView.RenderSceneViewOnly();
+            {
+                var prevScreen = Screen.PushTemporarySize(input->ScreenWidth, input->ScreenHeight);
+                try { EditModeView.RenderSceneViewOnly(); }
+                finally { Screen.PopTemporarySize(prevScreen); }
+            }
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();

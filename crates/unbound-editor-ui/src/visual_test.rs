@@ -2196,9 +2196,105 @@ fn play_mode_viewport_routing_supports_scene_nav_without_leaking_to_game() {
     assert!(r_drag.pass_pointer_to_engine);
     assert_eq!(r_drag.viewport_rect_px, Some([10.0, 40.0, 600.0, 500.0]));
 
-    // 5. Control: cursor_locked always yields to Game View.
+    // 5. Control: active Game View drag crossing into a side-by-side Scene View MUST NOT be
+    //    hijacked by Scene View mid-drag.
+    app.state.active_viewport_kind = ActiveViewportKind::Game;
+    app.state.viewport_pointer_dragging = true;
+    app.state.scene_viewport_hovered = true;
+    app.state.game_viewport_hovered = false;
+    let r_game_drag_over_scene = app.compute_viewport_routing(1.0, (1440, 900));
+    assert!(!r_game_drag_over_scene.scene_view_input);
+    assert!(r_game_drag_over_scene.pass_pointer_to_engine);
+    assert_eq!(
+        r_game_drag_over_scene.viewport_rect_px,
+        Some([620.0, 40.0, 800.0, 450.0])
+    );
+
+    // 6. Control: cursor_locked always yields to Game View.
+    app.state.active_viewport_kind = ActiveViewportKind::Scene;
     app.state.cursor_locked = true;
     let r_locked = app.compute_viewport_routing(1.0, (1440, 900));
     assert!(!r_locked.scene_view_input);
     assert!(r_locked.pass_pointer_to_engine);
+}
+
+#[test]
+fn play_mode_hovering_scene_view_dispatches_scene_shortcuts_even_when_game_was_focused() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared);
+    let mut app = EditorApp::new(bridge, ThemePreset::Noir, Arc::new(AtomicBool::new(false)));
+    app.layout.apply_preset(LayoutPreset::TwoByThree);
+    app.state.status.is_playing = true;
+    app.state.active_tool = crate::state::EditorTool::Move;
+
+    let run_step = |app: &mut EditorApp, raw: egui::RawInput| {
+        let mut out = app.ui_frame(raw);
+        out.textures_delta.clear();
+    };
+
+    // Run one frame to populate live side-by-side Scene and Game viewport rects.
+    run_step(&mut app, input(1));
+    let scene_rect = app
+        .state
+        .scene_viewport_rect
+        .expect("TwoByThree must show Scene tab");
+    let game_rect = app
+        .state
+        .game_viewport_rect
+        .expect("TwoByThree must show Game tab");
+
+    // Hover Scene View while Game View still has focus (and active_viewport_kind = Game).
+    let mut hover_scene = input(1);
+    hover_scene
+        .events
+        .push(egui::Event::PointerMoved(scene_rect.center()));
+    run_step(&mut app, hover_scene);
+    app.state.game_viewport_focused = true;
+    app.state.scene_viewport_focused = false;
+    app.state.active_viewport_kind = ActiveViewportKind::Game;
+    assert!(app.state.scene_viewport_hovered);
+
+    // Press R (Scale tool) while still hovering Scene View -> must switch Scene tool to Scale!
+    let mut key_r = input(1);
+    key_r
+        .events
+        .push(egui::Event::PointerMoved(scene_rect.center()));
+    key_r.events.push(egui::Event::Key {
+        key: egui::Key::R,
+        physical_key: Some(egui::Key::R),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    run_step(&mut app, key_r);
+    assert_eq!(
+        app.state.active_tool,
+        crate::state::EditorTool::Scale,
+        "Hovering Scene View in Play Mode must allow Scene tool shortcuts (R -> Scale)"
+    );
+
+    // Control: hovering Game View during Play Mode suppresses Scene tool shortcuts (W stays Scale).
+    let mut hover_game = input(1);
+    hover_game
+        .events
+        .push(egui::Event::PointerMoved(game_rect.center()));
+    run_step(&mut app, hover_game);
+    assert!(app.state.game_viewport_hovered);
+    let mut key_w = input(1);
+    key_w
+        .events
+        .push(egui::Event::PointerMoved(game_rect.center()));
+    key_w.events.push(egui::Event::Key {
+        key: egui::Key::W,
+        physical_key: Some(egui::Key::W),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    run_step(&mut app, key_w);
+    assert_eq!(
+        app.state.active_tool,
+        crate::state::EditorTool::Scale,
+        "Hovering Game View in Play Mode must suppress Scene tool shortcuts so keys reach the game"
+    );
 }
