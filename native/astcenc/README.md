@@ -9,4 +9,4 @@ Local changes keep separate encoder contexts independent, safe to use concurrent
 - `astcenc_weight_align.cpp` initializes shared angular tables once.
 - `astcenc_image.cpp` writes opaque white (`0xFF, 0xFF, 0xFF, 0xFF`) instead of magenta for invalid LDR U8 blocks (`tests/projects/texturecompression` `AndroidASTC` `write.*`).
 
-`../unbound_astc.cpp` provides the C interface used by the texture importer and CPU pixel reads. The build uses SSE2 on x86_64 and NEON on aarch64, with fused multiply-add contraction disabled. Encoder settings and matching block counts are recorded in `tests/projects/texturecompression`.
+`../unbound_astc.cpp` provides the C interface used by the texture importer and CPU pixel reads. On x86_64, `../unbound_astc_avx2.cpp` builds an isolated AVX2/SSE4.1/F16C/POPCNT variant selected via runtime CPUID dispatch alongside the baseline SSE2 build (NEON on aarch64), both with fused multiply-add contraction disabled. Encoder settings and matching block counts are recorded in `tests/projects/texturecompression`.

@@ -47,6 +47,33 @@ mod full_build {
             .flag_if_supported("-ffp-contract=off")
             .warnings(false)
             .compile("unbound_astc");
+        if arch == "x86_64" {
+            let avx2_adapter = native.join("unbound_astc_avx2.cpp");
+            println!("cargo:rerun-if-changed={}", avx2_adapter.display());
+            let mut avx2 = cc::Build::new();
+            avx2.cpp(true)
+                .std("c++14")
+                .file(avx2_adapter)
+                .include(&native)
+                .define("ASTCENC_SSE", "41")
+                .define("ASTCENC_NEON", "0")
+                .define("ASTCENC_AVX", "2")
+                .define("ASTCENC_F16C", "1")
+                .define("ASTCENC_POPCNT", "1")
+                .define("NDEBUG", None)
+                .opt_level(2)
+                .warnings(false);
+            if avx2.get_compiler().is_like_msvc() {
+                avx2.flag("/arch:AVX2").flag("/fp:precise");
+            } else {
+                avx2.flag("-mavx2")
+                    .flag("-msse4.1")
+                    .flag("-mpopcnt")
+                    .flag("-mf16c")
+                    .flag_if_supported("-ffp-contract=off");
+            }
+            avx2.compile("unbound_astc_avx2");
+        }
         println!(
             "cargo:rerun-if-changed={}",
             native.join("amd_bc4").display()

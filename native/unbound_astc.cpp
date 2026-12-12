@@ -46,13 +46,22 @@ int unbound_astc_encode(void* context, void* pixels, bool hdr, unsigned width, u
     unbound_astc_compress_reset(context);
     return status;
 }
-int unbound_astc_decode(void* context, const uint8_t* blocks, size_t size,
-                        unsigned width, unsigned height, bool floats, void* output) {
+int unbound_astc_decode_slice(void* context, const uint8_t* blocks, size_t size,
+                              unsigned width, unsigned height, bool floats, void* output,
+                              unsigned thread_index) {
     astcenc_image image { width, height, 1, floats ? ASTCENC_TYPE_F32 : ASTCENC_TYPE_U8, &output };
     const astcenc_swizzle swizzle { ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A };
     auto* ctx = static_cast<astcenc_context*>(context);
-    const auto status = astcenc_decompress_image(ctx, blocks, size, &image, &swizzle, 0);
-    astcenc_decompress_reset(ctx);
+    return astcenc_decompress_image(ctx, blocks, size, &image, &swizzle, thread_index);
+}
+void unbound_astc_decompress_reset(void* context) {
+    astcenc_decompress_reset(static_cast<astcenc_context*>(context));
+}
+int unbound_astc_decode(void* context, const uint8_t* blocks, size_t size,
+                        unsigned width, unsigned height, bool floats, void* output) {
+    const auto status = unbound_astc_decode_slice(
+        context, blocks, size, width, height, floats, output, 0);
+    unbound_astc_decompress_reset(context);
     return status;
 }
 }

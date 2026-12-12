@@ -110,6 +110,263 @@ unsafe extern "C" {
         floats: bool,
         output: *mut std::ffi::c_void,
     ) -> i32;
+    fn unbound_astc_decode_slice(
+        context: *mut std::ffi::c_void,
+        blocks: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+        floats: bool,
+        output: *mut std::ffi::c_void,
+        thread_index: u32,
+    ) -> i32;
+    fn unbound_astc_decompress_reset(context: *mut std::ffi::c_void);
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn unbound_astc_avx2_context(
+        side: u32,
+        hdr: bool,
+        quality: f32,
+        decode: bool,
+        thread_count: u32,
+    ) -> *mut std::ffi::c_void;
+    fn unbound_astc_avx2_free(context: *mut std::ffi::c_void);
+    fn unbound_astc_avx2_encode(
+        context: *mut std::ffi::c_void,
+        pixels: *const std::ffi::c_void,
+        hdr: bool,
+        width: u32,
+        height: u32,
+        channel: u32,
+        opaque: bool,
+        output: *mut u8,
+        size: usize,
+    ) -> i32;
+    fn unbound_astc_avx2_encode_slice(
+        context: *mut std::ffi::c_void,
+        pixels: *const std::ffi::c_void,
+        hdr: bool,
+        width: u32,
+        height: u32,
+        channel: u32,
+        opaque: bool,
+        output: *mut u8,
+        size: usize,
+        thread_index: u32,
+    ) -> i32;
+    fn unbound_astc_avx2_compress_reset(context: *mut std::ffi::c_void);
+    fn unbound_astc_avx2_decode(
+        context: *mut std::ffi::c_void,
+        blocks: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+        floats: bool,
+        output: *mut std::ffi::c_void,
+    ) -> i32;
+    fn unbound_astc_avx2_decode_slice(
+        context: *mut std::ffi::c_void,
+        blocks: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+        floats: bool,
+        output: *mut std::ffi::c_void,
+        thread_index: u32,
+    ) -> i32;
+    fn unbound_astc_avx2_decompress_reset(context: *mut std::ffi::c_void);
+}
+
+#[inline]
+fn use_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_AVX2.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+                && std::arch::is_x86_feature_detected!("popcnt")
+                && std::arch::is_x86_feature_detected!("f16c")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+unsafe fn astc_context(
+    side: u32,
+    hdr: bool,
+    quality: f32,
+    decode: bool,
+    thread_count: u32,
+) -> *mut std::ffi::c_void {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        return unsafe { unbound_astc_avx2_context(side, hdr, quality, decode, thread_count) };
+    }
+    unsafe { unbound_astc_context(side, hdr, quality, decode, thread_count) }
+}
+
+unsafe fn astc_free(context: *mut std::ffi::c_void) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        unsafe { unbound_astc_avx2_free(context) };
+        return;
+    }
+    unsafe { unbound_astc_free(context) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn astc_encode(
+    context: *mut std::ffi::c_void,
+    pixels: *const std::ffi::c_void,
+    hdr: bool,
+    width: u32,
+    height: u32,
+    channel: u32,
+    opaque: bool,
+    output: *mut u8,
+    size: usize,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        return unsafe {
+            unbound_astc_avx2_encode(
+                context, pixels, hdr, width, height, channel, opaque, output, size,
+            )
+        };
+    }
+    unsafe {
+        unbound_astc_encode(
+            context, pixels, hdr, width, height, channel, opaque, output, size,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn astc_encode_slice(
+    context: *mut std::ffi::c_void,
+    pixels: *const std::ffi::c_void,
+    hdr: bool,
+    width: u32,
+    height: u32,
+    channel: u32,
+    opaque: bool,
+    output: *mut u8,
+    size: usize,
+    thread_index: u32,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        return unsafe {
+            unbound_astc_avx2_encode_slice(
+                context,
+                pixels,
+                hdr,
+                width,
+                height,
+                channel,
+                opaque,
+                output,
+                size,
+                thread_index,
+            )
+        };
+    }
+    unsafe {
+        unbound_astc_encode_slice(
+            context,
+            pixels,
+            hdr,
+            width,
+            height,
+            channel,
+            opaque,
+            output,
+            size,
+            thread_index,
+        )
+    }
+}
+
+unsafe fn astc_compress_reset(context: *mut std::ffi::c_void) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        unsafe { unbound_astc_avx2_compress_reset(context) };
+        return;
+    }
+    unsafe { unbound_astc_compress_reset(context) }
+}
+
+unsafe fn astc_decode(
+    context: *mut std::ffi::c_void,
+    blocks: *const u8,
+    size: usize,
+    width: u32,
+    height: u32,
+    floats: bool,
+    output: *mut std::ffi::c_void,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        return unsafe {
+            unbound_astc_avx2_decode(context, blocks, size, width, height, floats, output)
+        };
+    }
+    unsafe { unbound_astc_decode(context, blocks, size, width, height, floats, output) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn astc_decode_slice(
+    context: *mut std::ffi::c_void,
+    blocks: *const u8,
+    size: usize,
+    width: u32,
+    height: u32,
+    floats: bool,
+    output: *mut std::ffi::c_void,
+    thread_index: u32,
+) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        return unsafe {
+            unbound_astc_avx2_decode_slice(
+                context,
+                blocks,
+                size,
+                width,
+                height,
+                floats,
+                output,
+                thread_index,
+            )
+        };
+    }
+    unsafe {
+        unbound_astc_decode_slice(
+            context,
+            blocks,
+            size,
+            width,
+            height,
+            floats,
+            output,
+            thread_index,
+        )
+    }
+}
+
+unsafe fn astc_decompress_reset(context: *mut std::ffi::c_void) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2() {
+        unsafe { unbound_astc_avx2_decompress_reset(context) };
+        return;
+    }
+    unsafe { unbound_astc_decompress_reset(context) }
 }
 
 impl Context {
@@ -117,7 +374,7 @@ impl Context {
         // Only supported square footprints reach this boundary. The codec reports allocation
         // failure by null; malformed block data is handled by the decoder itself.
         let ptr = unsafe {
-            unbound_astc_context(
+            astc_context(
                 format.footprint(),
                 format.is_astc_hdr(),
                 quality,
@@ -130,7 +387,7 @@ impl Context {
 }
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { unbound_astc_free(self.0.as_ptr()) };
+        unsafe { astc_free(self.0.as_ptr()) };
     }
 }
 
@@ -139,8 +396,29 @@ impl Drop for Context {
 const EFFORT_LEVELS: [f32; 3] = [10.0, 60.0, 98.0];
 /// Minimum ASTC block count before dispatching across the multi-threaded encoder pool.
 const MT_BLOCK_THRESHOLD: usize = 64;
+/// Minimum ASTC block count before dispatching across the multi-threaded decoder pool.
+const MT_DECODE_BLOCK_THRESHOLD: usize = 256;
 /// Total cached encoder slots: 6 footprints * 2 (LDR/HDR) * 3 effort levels.
 const ENCODER_SLOTS: usize = 36;
+/// Total cached decoder slots: 6 footprints * 2 (LDR/HDR).
+const DECODER_SLOTS: usize = 12;
+
+/// Tracks concurrent ASTC encodes so parallel texture-import batches (each saturating a core on its
+/// own texture) avoid oversubscribing the CPU by also waking the multi-threaded slice pool.
+static ACTIVE_ASTC_ENCODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ActiveAstcEncodeGuard;
+impl ActiveAstcEncodeGuard {
+    fn enter() -> (Self, usize) {
+        let active = ACTIVE_ASTC_ENCODES.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        (Self, active)
+    }
+}
+impl Drop for ActiveAstcEncodeGuard {
+    fn drop(&mut self) {
+        ACTIVE_ASTC_ENCODES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 fn footprint_index(format: BlockFormat) -> usize {
     match format.footprint() {
@@ -156,6 +434,10 @@ fn footprint_index(format: BlockFormat) -> usize {
 
 fn encoder_slot(format: BlockFormat, effort_idx: usize) -> usize {
     (footprint_index(format) + usize::from(format.is_astc_hdr()) * 6) * 3 + effort_idx
+}
+
+fn decoder_slot(format: BlockFormat) -> usize {
+    footprint_index(format) + usize::from(format.is_astc_hdr()) * 6
 }
 
 thread_local! {
@@ -179,20 +461,31 @@ fn with_single_thread_encoder<R>(
 }
 
 #[derive(Clone, Copy)]
-struct AstcSliceJob {
-    ctx: usize,
-    pixels: usize,
-    hdr: bool,
-    width: u32,
-    height: u32,
-    channel: u32,
-    opaque: bool,
-    output: usize,
-    size: usize,
+enum AstcMtJob {
+    Encode {
+        ctx: usize,
+        pixels: usize,
+        hdr: bool,
+        width: u32,
+        height: u32,
+        channel: u32,
+        opaque: bool,
+        output: usize,
+        size: usize,
+    },
+    Decode {
+        ctx: usize,
+        blocks: usize,
+        size: usize,
+        width: u32,
+        height: u32,
+        floats: bool,
+        output: usize,
+    },
 }
 
 struct AstcDispatch {
-    state: std::sync::Mutex<(u64, Option<AstcSliceJob>)>,
+    state: std::sync::Mutex<(u64, Option<AstcMtJob>)>,
     start_cv: std::sync::Condvar,
     done_cv: std::sync::Condvar,
     worker_count: std::sync::atomic::AtomicUsize,
@@ -203,7 +496,11 @@ struct AstcDispatch {
 struct AstcMtPool {
     threads: usize,
     dispatch: std::sync::Arc<AstcDispatch>,
-    contexts: std::sync::Mutex<[Option<Context>; ENCODER_SLOTS]>,
+    /// Serializes use of the shared worker pool across both encode and decode jobs.
+    contexts: std::sync::Mutex<(
+        [Option<Context>; ENCODER_SLOTS],
+        [Option<Context>; DECODER_SLOTS],
+    )>,
 }
 
 impl AstcMtPool {
@@ -240,19 +537,51 @@ impl AstcMtPool {
                             let Some(job) = job else {
                                 continue;
                             };
-                            let status = unsafe {
-                                unbound_astc_encode_slice(
-                                    job.ctx as *mut std::ffi::c_void,
-                                    job.pixels as *const std::ffi::c_void,
-                                    job.hdr,
-                                    job.width,
-                                    job.height,
-                                    job.channel,
-                                    job.opaque,
-                                    job.output as *mut u8,
-                                    job.size,
-                                    thread_index as u32,
-                                )
+                            let status = match job {
+                                AstcMtJob::Encode {
+                                    ctx,
+                                    pixels,
+                                    hdr,
+                                    width,
+                                    height,
+                                    channel,
+                                    opaque,
+                                    output,
+                                    size,
+                                } => unsafe {
+                                    astc_encode_slice(
+                                        ctx as *mut std::ffi::c_void,
+                                        pixels as *const std::ffi::c_void,
+                                        hdr,
+                                        width,
+                                        height,
+                                        channel,
+                                        opaque,
+                                        output as *mut u8,
+                                        size,
+                                        thread_index as u32,
+                                    )
+                                },
+                                AstcMtJob::Decode {
+                                    ctx,
+                                    blocks,
+                                    size,
+                                    width,
+                                    height,
+                                    floats,
+                                    output,
+                                } => unsafe {
+                                    astc_decode_slice(
+                                        ctx as *mut std::ffi::c_void,
+                                        blocks as *const u8,
+                                        size,
+                                        width,
+                                        height,
+                                        floats,
+                                        output as *mut std::ffi::c_void,
+                                        thread_index as u32,
+                                    )
+                                },
                             };
                             if status != 0 {
                                 d.error.store(status, std::sync::atomic::Ordering::Relaxed);
@@ -281,9 +610,61 @@ impl AstcMtPool {
             AstcMtPool {
                 threads: spawned + 1,
                 dispatch,
-                contexts: std::sync::Mutex::new([const { None }; ENCODER_SLOTS]),
+                contexts: std::sync::Mutex::new((
+                    [const { None }; ENCODER_SLOTS],
+                    [const { None }; DECODER_SLOTS],
+                )),
             }
         })
+    }
+
+    fn run_job(&self, job: AstcMtJob, run_main: impl FnOnce() -> i32) -> i32 {
+        self.dispatch
+            .completed
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.dispatch
+            .error
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut guard = self
+                .dispatch
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.1 = Some(job);
+            guard.0 = guard.0.wrapping_add(1);
+            self.dispatch.start_cv.notify_all();
+        }
+        let main_status = run_main();
+        {
+            let mut guard = self
+                .dispatch
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while self
+                .dispatch
+                .completed
+                .load(std::sync::atomic::Ordering::Acquire)
+                < self.threads - 1
+            {
+                guard = self
+                    .dispatch
+                    .done_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            guard.1 = None;
+        }
+        let worker_status = self
+            .dispatch
+            .error
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if main_status != 0 {
+            main_status
+        } else {
+            worker_status
+        }
     }
 
     /// Tries to encode one mip level using all `self.threads` workers without blocking if another
@@ -309,16 +690,19 @@ impl AstcMtPool {
             return None;
         };
         let slot = encoder_slot(format, effort_idx);
-        let ctx = contexts[slot].get_or_insert_with(|| {
-            Context::new(
-                format,
-                EFFORT_LEVELS[effort_idx],
-                false,
-                self.threads as u32,
-            )
-        });
-        let job = AstcSliceJob {
-            ctx: ctx.0.as_ptr() as usize,
+        let ctx_ptr = contexts.0[slot]
+            .get_or_insert_with(|| {
+                Context::new(
+                    format,
+                    EFFORT_LEVELS[effort_idx],
+                    false,
+                    self.threads as u32,
+                )
+            })
+            .0
+            .as_ptr();
+        let job = AstcMtJob::Encode {
+            ctx: ctx_ptr as usize,
             pixels: source as usize,
             hdr,
             width,
@@ -328,25 +712,9 @@ impl AstcMtPool {
             output: output.as_mut_ptr() as usize,
             size: output.len(),
         };
-        self.dispatch
-            .completed
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        self.dispatch
-            .error
-            .store(0, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut guard = self
-                .dispatch
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.1 = Some(job);
-            guard.0 = guard.0.wrapping_add(1);
-            self.dispatch.start_cv.notify_all();
-        }
-        let main_status = unsafe {
-            unbound_astc_encode_slice(
-                ctx.0.as_ptr(),
+        let status = self.run_job(job, || unsafe {
+            astc_encode_slice(
+                ctx_ptr,
                 source,
                 hdr,
                 width,
@@ -357,37 +725,56 @@ impl AstcMtPool {
                 output.len(),
                 0,
             )
-        };
-        {
-            let mut guard = self
-                .dispatch
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            while self
-                .dispatch
-                .completed
-                .load(std::sync::atomic::Ordering::Acquire)
-                < self.threads - 1
-            {
-                guard = self
-                    .dispatch
-                    .done_cv
-                    .wait(guard)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
-            guard.1 = None;
+        });
+        unsafe { astc_compress_reset(ctx_ptr) };
+        Some(status)
+    }
+
+    /// Tries to decode one mip level using all `self.threads` workers without blocking if the pool
+    /// is busy. Returns `Some(status)` when executed here or `None` for single-threaded fallback.
+    fn try_decode(
+        &self,
+        format: BlockFormat,
+        blocks: &[u8],
+        width: u32,
+        height: u32,
+        floats: bool,
+        output: *mut std::ffi::c_void,
+    ) -> Option<i32> {
+        if self.threads <= 1 {
+            return None;
         }
-        unsafe { unbound_astc_compress_reset(ctx.0.as_ptr()) };
-        let worker_status = self
-            .dispatch
-            .error
-            .load(std::sync::atomic::Ordering::Relaxed);
-        Some(if main_status != 0 {
-            main_status
-        } else {
-            worker_status
-        })
+        let Ok(mut contexts) = self.contexts.try_lock() else {
+            return None;
+        };
+        let slot = decoder_slot(format);
+        let ctx_ptr = contexts.1[slot]
+            .get_or_insert_with(|| Context::new(format, 0.0, true, self.threads as u32))
+            .0
+            .as_ptr();
+        let job = AstcMtJob::Decode {
+            ctx: ctx_ptr as usize,
+            blocks: blocks.as_ptr() as usize,
+            size: blocks.len(),
+            width,
+            height,
+            floats,
+            output: output as usize,
+        };
+        let status = self.run_job(job, || unsafe {
+            astc_decode_slice(
+                ctx_ptr,
+                blocks.as_ptr(),
+                blocks.len(),
+                width,
+                height,
+                floats,
+                output,
+                0,
+            )
+        });
+        unsafe { astc_decompress_reset(ctx_ptr) };
+        Some(status)
     }
 }
 
@@ -444,9 +831,10 @@ impl Encoder {
         };
         let opaque = !hdr && pixels[..count].chunks_exact(4).all(|p| p[3] == 255);
         let mut output = vec![0; self.format.level_size(width, height)];
+        let (_active_guard, active) = ActiveAstcEncodeGuard::enter();
         let side = self.format.footprint() as usize;
         let block_count = (w as usize).div_ceil(side) * (h as usize).div_ceil(side);
-        let status = if block_count >= MT_BLOCK_THRESHOLD {
+        let status = if block_count >= MT_BLOCK_THRESHOLD && active <= 2 {
             AstcMtPool::global().try_encode(
                 self.format,
                 self.effort_idx,
@@ -465,7 +853,7 @@ impl Encoder {
             // The source contains the full level; the codec clamps partial edge blocks. It writes
             // exactly the allocated block count and resets its image state before the next mip.
             with_single_thread_encoder(self.format, self.effort_idx, |context| unsafe {
-                unbound_astc_encode(
+                astc_encode(
                     context.0.as_ptr(),
                     source,
                     hdr,
@@ -515,7 +903,7 @@ fn decode_block_into<T: Pixel>(format: BlockFormat, block: &[u8; 16], output: &m
     with_decoder(format, |context| {
         // Input is one complete block and output holds its full footprint in the declared type.
         unsafe {
-            unbound_astc_decode(
+            astc_decode(
                 context.0.as_ptr(),
                 block.as_ptr(),
                 block.len(),
@@ -542,12 +930,28 @@ fn decode_into<T: Pixel>(blocks: &[u8], width: u32, height: u32, format: BlockFo
     let (w, h) = (width.max(1) as usize, height.max(1) as usize);
     let side = format.footprint() as usize;
     let mut output = vec![T::default(); w * h * 4];
+    let size = format.level_size(width, height);
+    let block_count = w.div_ceil(side) * h.div_ceil(side);
+    if blocks.len() >= size
+        && block_count >= MT_DECODE_BLOCK_THRESHOLD
+        && let Some(status) = AstcMtPool::global().try_decode(
+            format,
+            &blocks[..size],
+            w as u32,
+            h as u32,
+            T::FLOATS,
+            output.as_mut_ptr().cast(),
+        )
+    {
+        assert_eq!(status, 0, "ASTC decoding failed");
+        return output;
+    }
     with_decoder(format, |context| {
         let decode = |bytes: &[u8], w: usize, h: usize, into: &mut [T]| {
             // The byte and float entry points supply an output element type matching `floats`.
             // Input and output are disjoint, and the thread owns this codec context exclusively.
             let status = unsafe {
-                unbound_astc_decode(
+                astc_decode(
                     context.0.as_ptr(),
                     bytes.as_ptr(),
                     bytes.len(),
@@ -559,7 +963,6 @@ fn decode_into<T: Pixel>(blocks: &[u8], width: u32, height: u32, format: BlockFo
             };
             assert_eq!(status, 0, "ASTC decoding failed");
         };
-        let size = format.level_size(width, height);
         if blocks.len() >= size {
             decode(&blocks[..size], w, h, &mut output);
         } else {
@@ -826,7 +1229,7 @@ mod tests {
                 }
                 let mut st = vec![0u8; format.level_size(w, h)];
                 let status = with_single_thread_encoder(format, enc.effort_idx, |ctx| unsafe {
-                    unbound_astc_encode(
+                    astc_encode(
                         ctx.0.as_ptr(),
                         ldr.as_ptr().cast(),
                         false,
@@ -864,7 +1267,7 @@ mod tests {
             .collect();
         let mut st = vec![0u8; format.level_size(w, h)];
         let status = with_single_thread_encoder(format, enc.effort_idx, |ctx| unsafe {
-            unbound_astc_encode(
+            astc_encode(
                 ctx.0.as_ptr(),
                 half.as_ptr().cast(),
                 true,
@@ -908,7 +1311,7 @@ mod tests {
             let mt = enc.compress(&ldr, w, h);
             let mut st = vec![0u8; format.level_size(w, h)];
             let status = with_single_thread_encoder(format, enc.effort_idx, |ctx| unsafe {
-                unbound_astc_encode(
+                astc_encode(
                     ctx.0.as_ptr(),
                     ldr.as_ptr().cast(),
                     false,
@@ -953,7 +1356,7 @@ mod tests {
             .collect();
         let mut hdr_st = vec![0u8; hdr_format.level_size(w, h)];
         let status = with_single_thread_encoder(hdr_format, hdr_enc.effort_idx, |ctx| unsafe {
-            unbound_astc_encode(
+            astc_encode(
                 ctx.0.as_ptr(),
                 half.as_ptr().cast(),
                 true,
@@ -983,5 +1386,193 @@ mod tests {
                 assert_eq!(handle.join().unwrap(), expected);
             }
         });
+    }
+
+    #[test]
+    fn multithreaded_decode_matches_single_threaded_bit_for_bit() {
+        let (w, h) = (131u32, 97u32);
+        let ldr: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let x = i % w;
+                let y = i / w;
+                [
+                    ((x * 7 + y * 3) & 0xff) as u8,
+                    ((x * 5 + y * 11) & 0xff) as u8,
+                    ((x * 13 + y * 2) & 0xff) as u8,
+                    if i % 5 == 0 { 96 } else { 255 },
+                ]
+            })
+            .collect();
+        for format in [BlockFormat::Astc4x4, BlockFormat::Astc6x6] {
+            let blocks = Encoder::new(format, 50, 0).compress(&ldr, w, h);
+            let mt = decode(&blocks, w, h, format);
+            let mut st = vec![0u8; (w * h * 4) as usize];
+            let status = with_decoder(format, |ctx| unsafe {
+                astc_decode(
+                    ctx.0.as_ptr(),
+                    blocks.as_ptr(),
+                    blocks.len(),
+                    w,
+                    h,
+                    false,
+                    st.as_mut_ptr().cast(),
+                )
+            });
+            assert_eq!(status, 0);
+            assert_eq!(mt, st, "MT decode diverged for {format:?} ({w}x{h})");
+        }
+
+        let hdr: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let f = [
+                    (i % w) as f32 * 0.04,
+                    (i / w) as f32 * 0.03,
+                    ((i % 17) as f32) * 0.1,
+                    1.0f32,
+                ];
+                f.into_iter().flat_map(f32::to_le_bytes)
+            })
+            .collect();
+        let hdr_format = BlockFormat::AstcHdr4x4;
+        let hdr_blocks = Encoder::new(hdr_format, 50, 0).compress(&hdr, w, h);
+        let mt_f32 = decode_f32(&hdr_blocks, w, h, hdr_format);
+        let mut st_f32 = vec![0.0f32; (w * h * 4) as usize];
+        let status = with_decoder(hdr_format, |ctx| unsafe {
+            astc_decode(
+                ctx.0.as_ptr(),
+                hdr_blocks.as_ptr(),
+                hdr_blocks.len(),
+                w,
+                h,
+                true,
+                st_f32.as_mut_ptr().cast(),
+            )
+        });
+        assert_eq!(status, 0);
+        assert_eq!(
+            mt_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            st_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "HDR MT decode diverged"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_and_sse2_produce_equivalent_outputs() {
+        if !use_avx2() {
+            return;
+        }
+        let (w, h) = (96u32, 64u32);
+        let ldr: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let x = i % w;
+                let y = i / w;
+                [
+                    ((x * 11 + y * 5) & 0xff) as u8,
+                    ((x * 3 + y * 13) & 0xff) as u8,
+                    ((x * 7 + y * 17) & 0xff) as u8,
+                    if i % 9 == 0 { 128 } else { 255 },
+                ]
+            })
+            .collect();
+        let format = BlockFormat::Astc6x6;
+        let mut sse_blocks = vec![0u8; format.level_size(w, h)];
+        let mut avx_blocks = vec![0u8; format.level_size(w, h)];
+        unsafe {
+            let sctx = unbound_astc_context(format.footprint(), false, 60.0, false, 1);
+            assert!(!sctx.is_null());
+            assert_eq!(
+                unbound_astc_encode(
+                    sctx,
+                    ldr.as_ptr().cast(),
+                    false,
+                    w,
+                    h,
+                    0,
+                    false,
+                    sse_blocks.as_mut_ptr(),
+                    sse_blocks.len(),
+                ),
+                0
+            );
+            unbound_astc_free(sctx);
+
+            let actx = unbound_astc_avx2_context(format.footprint(), false, 60.0, false, 1);
+            assert!(!actx.is_null());
+            assert_eq!(
+                unbound_astc_avx2_encode(
+                    actx,
+                    ldr.as_ptr().cast(),
+                    false,
+                    w,
+                    h,
+                    0,
+                    false,
+                    avx_blocks.as_mut_ptr(),
+                    avx_blocks.len(),
+                ),
+                0
+            );
+            unbound_astc_avx2_free(actx);
+
+            // Decode the same blocks with both SSE2 and AVX2 and verify bit-identical pixels.
+            let mut sse_px = vec![0u8; (w * h * 4) as usize];
+            let mut avx_px = vec![0u8; (w * h * 4) as usize];
+            let sdctx = unbound_astc_context(format.footprint(), false, 0.0, true, 1);
+            let adctx = unbound_astc_avx2_context(format.footprint(), false, 0.0, true, 1);
+            assert_eq!(
+                unbound_astc_decode(
+                    sdctx,
+                    avx_blocks.as_ptr(),
+                    avx_blocks.len(),
+                    w,
+                    h,
+                    false,
+                    sse_px.as_mut_ptr().cast(),
+                ),
+                0
+            );
+            assert_eq!(
+                unbound_astc_avx2_decode(
+                    adctx,
+                    avx_blocks.as_ptr(),
+                    avx_blocks.len(),
+                    w,
+                    h,
+                    false,
+                    avx_px.as_mut_ptr().cast(),
+                ),
+                0
+            );
+            unbound_astc_free(sdctx);
+            unbound_astc_avx2_free(adctx);
+            assert_eq!(sse_px, avx_px, "AVX2 and SSE2 decoders diverged");
+            // Verify AVX2 encoded blocks match SSE2 encoded blocks bit-for-bit or within tiny error.
+            let mut sse_from_sse = vec![0u8; (w * h * 4) as usize];
+            let sdctx2 = unbound_astc_context(format.footprint(), false, 0.0, true, 1);
+            assert_eq!(
+                unbound_astc_decode(
+                    sdctx2,
+                    sse_blocks.as_ptr(),
+                    sse_blocks.len(),
+                    w,
+                    h,
+                    false,
+                    sse_from_sse.as_mut_ptr().cast(),
+                ),
+                0
+            );
+            unbound_astc_free(sdctx2);
+            let mean_abs: f64 = sse_from_sse
+                .iter()
+                .zip(&avx_px)
+                .map(|(&a, &b)| (a as i32 - b as i32).abs() as f64)
+                .sum::<f64>()
+                / sse_from_sse.len() as f64;
+            assert!(
+                mean_abs < 1.0,
+                "AVX2 vs SSE2 encoded output differed too much: mean_abs={mean_abs}"
+            );
+        }
     }
 }

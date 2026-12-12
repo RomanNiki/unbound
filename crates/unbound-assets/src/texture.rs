@@ -2065,7 +2065,7 @@ impl Importer for TextureImporter {
     //     Unity's default platform settings (Automatic, Compressed, 2048) rather than falling back
     //     to legacy top-level textureFormat/maxTextureSize/compressionQuality unless their *Set
     //     flag is nonzero.
-    const VERSION: u32 = 66;
+    const VERSION: u32 = 67;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
