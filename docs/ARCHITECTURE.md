@@ -485,42 +485,46 @@ Packages resolve from the user's package directories (`--packages`, `UNBOUND_PAC
 then the project's `Library/PackageCache` (where the Editor also copies built-in packages), the
 Unbound package store, and finally the release's own built-in packages and bundled tarballs.
 
-## Editor, Shared Edit Command Core, and Compact MCP Facade
+## Editor, Shared Typed Edit Core, and Compact MCP Facade
 
 Authoring features serve two distinct clients — the interactive **GUI Editor** (`unbound-editor-ui`)
 and external **AI/automation MCP clients** (`unbound-mcp`) — without duplicating mutation logic or
-paying JSON serialization overhead on interactive frame paths:
+ever introducing JSON serialization inside the engine or Editor GUI:
 
 ```text
 +-------------------------------+      +-----------------------------------+
 |     GUI Editor (Rust/egui)    |      |    MCP Server (AI / automation)   |
-| - 60 FPS viewports & gizmos   |      | - ~15 eager core tools +          |
-| - Direct Rust SceneGraph /    |      |   tool_search + tool_call         |
-|   AssetDb reads & thumbnails  |      | - Domain-consolidated action tools|
+| - 60 FPS viewports & gizmos   |      | - JSON-RPC wire boundary ONLY     |
+| - Direct typed / binary FFI   |      | - ~15 eager core tools +          |
+|   panel reads, polls & edits  |      |   tool_search + tool_call         |
 +---------------+---------------+      +-----------------+-----------------+
-                | Direct / binary path                   | JSON-RPC
+                | Direct typed / binary path             | Typed EditCommand
+                | (ZERO JSON inside engine/GUI)          | (JSON parsed at boundary)
                 v                                        v
 +--------------------------------------------------------------------------+
-|               Shared Edit Command Core (EditSession / EditEngine)        |
+|          Shared Typed Edit Command Core (EditSession / EditEngine)       |
 | - Single Undo / Redo stack and scene/asset dirty tracking                |
 | - Unified Scene, Prefab, Asset, and ProjectSettings mutations            |
-| - Round-trip-safe Unity YAML serialization                               |
+| - Direct binary/native FFI to CoreCLR; round-trip-safe Unity YAML saves  |
 +--------------------------------------------------------------------------+
 ```
 
-1. **Shared Edit Command Core (`EditSession` / `EditEngine`):** All discrete project mutations
-   (GameObject/component CRUD, property edits, prefab creation/overrides/variants, asset and
-   importer changes, ProjectSettings/Tags/Layers/Build/Quality/Player/Physics/Render settings,
-   NavMesh/Terrain/Lighting/Audio authoring, script compilation, Play Mode transitions, and
-   Undo/Redo) execute through one shared core. GUI edits and MCP edits share the exact same Undo
-   stack, dirty state, and Unity YAML round-trip guarantees.
-2. **Direct native GUI path for 60 FPS and large datasets:** Scene/Game viewport blitting, live
-   gizmo dragging, selection outlines, native `RenderStats`, thumbnails, and large Hierarchy
-   (5k+ GameObjects) or Project Browser (20k+ assets) trees must read/update native Rust state
-   directly (or via incremental diffs) rather than dumping full scene/asset trees through
-   per-frame JSON-RPC. Interactive drags update live transforms directly and commit a single
-   grouped Undo entry to the shared core on mouse release.
-3. **Compact MCP Facade (Progressive Discovery + Domain Consolidation):**
+1. **JSON Exists Only at the External MCP Wire Boundary (`unbound-mcp`):** External MCP clients
+   speak JSON-RPC over stdio/HTTP. `unbound-mcp` parses incoming JSON into typed Rust commands
+   (`EditCommand`) at the wire boundary, executes them through `EditSession` / `EditEngine`, and
+   serializes typed results back to JSON only on egress to the external MCP client.
+2. **Zero JSON Inside the Engine and Editor GUI (`unbound-editor-ui` -> `EditSession` / `EditEngine`
+   -> CoreCLR FFI):** Neither panel reads/live polling (Scene Hierarchy, Project Browser asset list,
+   Inspector transforms/properties/custom GUI, custom EditorWindows, runtime/render stats, console)
+   nor GUI mutations, Undo/Redo, or interactive tools may route through JSON strings, `McpCommand`,
+   or `EditMcpBridge.cs`. The GUI communicates strictly through typed Rust structures, shared native
+   state, dirty-revision counters/incremental diffs, and direct binary/native FFI calls. Interactive
+   drags update live transforms directly and commit a single grouped Undo entry to the shared typed
+   core on mouse release.
+3. **Shared Typed Edit Command Core (`EditSession` / `EditEngine`):** What the GUI and MCP share is
+   the typed command core, single Undo/Redo stack, dirty tracking, and round-trip-safe Unity YAML
+   serialization — never a JSON string transport.
+4. **Compact MCP Facade (Progressive Discovery + Domain Consolidation):**
    - *Progressive Discovery (default `compact` mode):* `tools/list` exposes only ~15 high-frequency
      core tools (`session_status`, `scene_hierarchy`, `scene_open`, `scene_save`,
      `gameobject_create`/`modify`, `property_get`/`set`, `screenshot`, `play_enter`/`stop`,

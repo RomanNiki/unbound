@@ -83,16 +83,20 @@ If `~/.codex/projects/unbound/AGENTS.md` exists, read and follow it before start
   (`crates/`, `native/`). Managed C# (`managed/`) is strictly for the Unity C# API surface,
   compatibility types, and thin zero-alloc bridges forwarding handles/buffers across the native
   boundary — never build large per-frame renderers, cullers, or heavy engine loops in C#.
-- **Shared Edit Command Core vs. Native GUI Path & Compact MCP Facade:** Keep one shared
-  authoring command core (`EditSession` / `EditEngine`) for discrete mutations (scene, prefab,
-  asset, settings edits, shared Undo/Redo, dirty tracking, and round-trip-safe Unity YAML saves)
-  so GUI, CLI, and AI clients stay synchronized. Keep high-frequency GUI reads and 60 FPS
-  interactions (Scene/Game viewports, live gizmo drag, thumbnails, large Hierarchy/Project trees)
-  on direct native Rust paths without per-frame JSON dumps, committing a single Undo step on
-  release. Keep the external MCP surface compact via Progressive Discovery (~15 eager core tools +
-  `tool_search` + `tool_call`, with `--mcp-tools=full` opt-in) and domain-consolidated action
-  tools (`settings`, `prefab`, `navmesh`, `terrain`, etc.) so growing Editor capabilities do not
-  bloat LLM context windows. See `docs/ARCHITECTURE.md`.
+- **Shared Typed Edit Command Core, Zero-JSON Native GUI Path & Compact MCP Facade:** Keep one
+  shared typed authoring command core (`EditSession` / `EditEngine` / `EditCommand`) with a single
+  Undo/Redo stack, dirty tracking, and round-trip-safe Unity YAML saves so GUI, CLI, and AI clients
+  stay synchronized — sharing typed Rust commands, NEVER a JSON string transport. JSON exists ONLY
+  at the external MCP wire boundary (`unbound-mcp`), which parses incoming JSON-RPC into typed Rust
+  commands and serializes typed results back to JSON only on egress to external clients. Inside the
+  engine and Editor GUI (`unbound-editor-ui` -> `EditSession` / `EditEngine` -> CoreCLR FFI), NEVER
+  route Editor GUI panel reads, live polling, mutations, Undo/Redo, or interactive tools through
+  JSON strings, `McpCommand`, or `EditMcpBridge.cs` — use direct typed Rust state and binary/native
+  FFI with dirty-revision counters or incremental diffs instead (committing a single Undo step on
+  interactive drag release). Keep the external MCP surface compact via Progressive Discovery (~15
+  eager core tools + `tool_search` + `tool_call`, with `--mcp-tools=full` opt-in) and
+  domain-consolidated action tools (`settings`, `prefab`, `navmesh`, `terrain`, etc.) so growing
+  Editor capabilities do not bloat LLM context windows. See `docs/ARCHITECTURE.md`.
 
 ## Unity contracts and parity decisions
 
@@ -163,10 +167,12 @@ these requirements in each worker and reviewer brief.
 - Implementing new rendering or performance-critical hot-path subsystems in managed C# instead of
   Rust/native is a P2 (or P1 when it causes frame-time/allocation regressions or duplicates native
   engine subsystems).
-- Routing 60 FPS Editor GUI viewport/gizmo drags or full large-tree Hierarchy/Project refreshes
-  through per-frame JSON-RPC, or adding ungrouped single-purpose tools directly to the eager MCP
-  `tools/list` instead of Progressive Discovery (`tool_search`/`tool_call`) and domain-consolidated
-  action tools, is a P2.
+- Wiring any new Editor GUI panel read, live poll, mutation, Undo/Redo action, or interactive tool
+  through JSON strings, `McpCommand`, or `EditMcpBridge.cs` instead of direct typed Rust / binary
+  native FFI is a P1 when on hot/polling/frame paths or when it causes frame-time or allocation
+  regressions, and a P2 for any discrete GUI action or tool. Adding ungrouped single-purpose tools
+  directly to the eager MCP `tools/list` instead of Progressive Discovery (`tool_search`/`tool_call`)
+  and domain-consolidated action tools is a P2.
 
 ## Multi-agent work
 
