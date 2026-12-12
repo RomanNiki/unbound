@@ -589,35 +589,97 @@ pub fn compress_level_f32(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     compress_f32_with_settings(rgba, width, height, &intel_tex_2::bc6h::fast_settings())
 }
 
+/// Block rows encoded per Rayon task in [`compress_f32_with_settings`]: 4 block rows (16 pixel
+/// rows) keeps each worker's f16 scratch buffer in L2 cache while exposing enough independent
+/// strips to saturate multi-core CPUs on 512–2048 px HDR lightmaps.
+const BC6H_STRIP_BLOCK_ROWS: usize = 4;
+
+/// Minimum BC6H block count before dispatching strips onto Rayon (avoids scheduling overhead on
+/// small mip levels).
+const BC6H_PARALLEL_MIN_BLOCKS: usize = 64;
+
+/// Converts `strip_h` RGBA32F pixel rows starting at `y_start` into tiled unsigned RGBA16F bytes.
+fn fill_bc6h_half_strip(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    pw: usize,
+    y_start: usize,
+    strip_h: usize,
+    half: &mut [u8],
+) {
+    debug_assert_eq!(half.len(), pw * strip_h * 8);
+    for dy in 0..strip_h {
+        let src_row = ((y_start + dy) % h) * w;
+        let dst_row = dy * pw;
+        for x in 0..pw {
+            let from = (src_row + x % w) * 16;
+            let dst = (dst_row + x) * 8;
+            for c in 0..4 {
+                let v = f32::from_le_bytes(rgba[from + c * 4..][..4].try_into().unwrap());
+                let bits = f32_to_f16(if v.is_nan() { 0.0 } else { v.max(0.0) });
+                half[dst + c * 2..][..2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+    }
+}
+
 fn compress_f32_with_settings(
     rgba: &[u8],
     width: u32,
     height: u32,
     settings: &intel_tex_2::bc6h::EncodeSettings,
 ) -> Vec<u8> {
+    use rayon::prelude::*;
     let (w, h) = (width.max(1) as usize, height.max(1) as usize);
-    let (pw, ph) = (w.next_multiple_of(4), h.next_multiple_of(4));
-    // Half floats, a level smaller than a block tiled; negative values clamp to 0 (unsigned).
-    let mut half = vec![0u8; pw * ph * 8];
-    for y in 0..ph {
-        for x in 0..pw {
-            let from = ((y % h) * w + x % w) * 16;
-            for c in 0..4 {
-                let v = f32::from_le_bytes(rgba[from + c * 4..][..4].try_into().unwrap());
-                let bits = f32_to_f16(if v.is_nan() { 0.0 } else { v.max(0.0) });
-                half[(y * pw + x) * 8 + c * 2..][..2].copy_from_slice(&bits.to_le_bytes());
-            }
-        }
+    let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+    let (pw, ph) = (bw * 4, bh * 4);
+    let block_row_bytes = bw * 16;
+    let total_blocks = bw * bh;
+    let mut blocks = vec![0u8; total_blocks * 16];
+
+    // Small levels run directly on the caller thread without Rayon scheduling overhead.
+    if total_blocks < BC6H_PARALLEL_MIN_BLOCKS || bh <= BC6H_STRIP_BLOCK_ROWS {
+        let mut half = vec![0u8; pw * ph * 8];
+        fill_bc6h_half_strip(rgba, w, h, pw, 0, ph, &mut half);
+        intel_tex_2::bc6h::compress_blocks_into(
+            settings,
+            &intel_tex_2::RgbaSurface {
+                data: &half,
+                width: pw as u32,
+                height: ph as u32,
+                stride: (pw * 8) as u32,
+            },
+            &mut blocks,
+        );
+        return blocks;
     }
-    intel_tex_2::bc6h::compress_blocks(
-        settings,
-        &intel_tex_2::RgbaSurface {
-            data: &half,
-            width: pw as u32,
-            height: ph as u32,
-            stride: pw as u32 * 8,
-        },
-    )
+
+    let strip_bytes = block_row_bytes * BC6H_STRIP_BLOCK_ROWS;
+    blocks
+        .par_chunks_mut(strip_bytes)
+        .enumerate()
+        .for_each_init(
+            || vec![0u8; pw * (BC6H_STRIP_BLOCK_ROWS * 4) * 8],
+            |scratch, (strip_idx, out_strip)| {
+                let block_rows = out_strip.len() / block_row_bytes;
+                let y_start = strip_idx * BC6H_STRIP_BLOCK_ROWS * 4;
+                let strip_h = block_rows * 4;
+                let half = &mut scratch[..pw * strip_h * 8];
+                fill_bc6h_half_strip(rgba, w, h, pw, y_start, strip_h, half);
+                intel_tex_2::bc6h::compress_blocks_into(
+                    settings,
+                    &intel_tex_2::RgbaSurface {
+                        data: half,
+                        width: pw as u32,
+                        height: strip_h as u32,
+                        stride: (pw * 8) as u32,
+                    },
+                    out_strip,
+                );
+            },
+        );
+    blocks
 }
 
 /// An f32 as an IEEE half (round to nearest even; overflow to infinity).
@@ -1688,5 +1750,71 @@ fn bc6h_decode_level_matches_float_decoder() {
         assert_eq!(b[1], (f[1].clamp(0.0, 1.0) * 255.0) as u8);
         assert_eq!(b[2], (f[2].clamp(0.0, 1.0) * 255.0) as u8);
         assert_eq!(b[3], 255);
+    }
+}
+
+#[test]
+fn bc6h_parallel_compression_matches_single_threaded_bit_exact() {
+    fn single_threaded_ref(
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        settings: &intel_tex_2::bc6h::EncodeSettings,
+    ) -> Vec<u8> {
+        let (w, h) = (width.max(1) as usize, height.max(1) as usize);
+        let (pw, ph) = (w.next_multiple_of(4), h.next_multiple_of(4));
+        let mut half = vec![0u8; pw * ph * 8];
+        fill_bc6h_half_strip(rgba, w, h, pw, 0, ph, &mut half);
+        intel_tex_2::bc6h::compress_blocks(
+            settings,
+            &intel_tex_2::RgbaSurface {
+                data: &half,
+                width: pw as u32,
+                height: ph as u32,
+                stride: (pw * 8) as u32,
+            },
+        )
+    }
+
+    fn make_hdr_image(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w as usize * h as usize * 16);
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let (r, g, b, a) = match idx % 17 {
+                    0 => (f32::NAN, -1.5, 0.0, 1.0),
+                    1 => (-0.25, 12.5, 65000.0, 0.5),
+                    2 => (0.0, 0.0, 0.0, 0.0),
+                    _ => (
+                        (x as f32 / w.max(1) as f32) * 8.0,
+                        (y as f32 / h.max(1) as f32) * 4.0,
+                        (((x ^ y) & 31) as f32) * 0.375,
+                        1.0,
+                    ),
+                };
+                for c in [r, g, b, a] {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    // Cover sub-block tiling, small fast path, exact multiples of strip height, and partial
+    // final strips with non-multiple-of-4 dimensions.
+    for (w, h) in [(1, 1), (3, 5), (32, 32), (64, 64), (70, 82), (132, 100)] {
+        let rgba = make_hdr_image(w, h);
+        for settings in [
+            intel_tex_2::bc6h::very_fast_settings(),
+            intel_tex_2::bc6h::fast_settings(),
+            intel_tex_2::bc6h::slow_settings(),
+        ] {
+            let expected = single_threaded_ref(&rgba, w, h, &settings);
+            let actual = compress_f32_with_settings(&rgba, w, h, &settings);
+            assert_eq!(
+                actual, expected,
+                "BC6H parallel mismatch for {w}x{h} settings={settings:?}"
+            );
+        }
     }
 }
