@@ -2129,17 +2129,32 @@ fn make_stderr_progress_printer(
             let mb = (snap.bytes_cached as f64) / (1024.0 * 1024.0);
             let label = snap.phase.label();
             let line = if snap.total > 0 {
-                format!(
-                    "[prewarm] {label}: {}/{} ({} cached, {} imported, {} failed, {:.1} MB, {:.0}/s, {:.2}s)",
-                    snap.completed,
-                    snap.total,
-                    snap.skipped_cached,
-                    snap.imported,
-                    snap.failed,
-                    mb,
-                    rate,
-                    elapsed_s,
-                )
+                if snap.deferred > 0 {
+                    format!(
+                        "[prewarm] {label}: {}/{} ({} cached, {} imported, {} deferred, {} failed, {:.1} MB, {:.0}/s, {:.2}s)",
+                        snap.completed,
+                        snap.total,
+                        snap.skipped_cached,
+                        snap.imported,
+                        snap.deferred,
+                        snap.failed,
+                        mb,
+                        rate,
+                        elapsed_s,
+                    )
+                } else {
+                    format!(
+                        "[prewarm] {label}: {}/{} ({} cached, {} imported, {} failed, {:.1} MB, {:.0}/s, {:.2}s)",
+                        snap.completed,
+                        snap.total,
+                        snap.skipped_cached,
+                        snap.imported,
+                        snap.failed,
+                        mb,
+                        rate,
+                        elapsed_s,
+                    )
+                }
             } else {
                 format!("[prewarm] {label} ({:.2}s)", elapsed_s)
             };
@@ -2173,7 +2188,13 @@ pub fn prewarm(args: PrewarmArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let project = Project::open(&args.project)?;
+    let project = Project::open_with_options(
+        &args.project,
+        &unbound_project::OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )?;
     let device = unbound_compat::select_device(
         &project.settings.device_request(None),
         unbound_compat::HostOs::current(),
@@ -2218,12 +2239,13 @@ fn run_startup_prewarm(
     let printer = make_stderr_progress_printer(is_tty);
     let report = unbound_runtime::prewarm::prewarm_project(project, options, Some(printer))?;
     tracing::info!(
-        "upfront prewarm finished in {:.2}s: {}/{} assets ({} cached, {} imported, {} failed, {:.1} MB)",
+        "upfront prewarm finished in {:.2}s: {}/{} assets ({} cached, {} imported, {} deferred, {} failed, {:.1} MB)",
         (report.elapsed_ms as f64) / 1000.0,
-        report.skipped_cached + report.imported + report.failed,
+        report.skipped_cached + report.imported + report.deferred + report.failed,
         report.total_assets,
         report.skipped_cached,
         report.imported,
+        report.deferred,
         report.failed,
         (report.bytes_cached as f64) / (1024.0 * 1024.0),
     );

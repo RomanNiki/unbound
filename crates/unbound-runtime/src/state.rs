@@ -3460,7 +3460,7 @@ pub(crate) fn is_binary_asset_file(file: &Path) -> Result<bool> {
 /// binary `SerializedFile`, allowing callers to fall back to the YAML loader without swallowing
 /// genuine binary deserialization errors.
 #[derive(Debug)]
-struct NotBinarySerializedFile;
+pub(crate) struct NotBinarySerializedFile;
 
 impl std::fmt::Display for NotBinarySerializedFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3858,11 +3858,15 @@ pub(crate) fn build_standalone_yaml_meta(
     db_fp: [u8; 32],
     root_hash: [u8; 32],
     deps: &[Guid],
+    is_prefab_missing: impl Fn(Guid) -> bool,
     lookup_model: impl Fn(Guid, &Path, &Path) -> Option<Arc<unbound_assets::ImportedModel>>,
 ) -> Option<CachedYamlMeta> {
     let mut cached_deps = Vec::with_capacity(deps.len());
     let mut has_model = false;
     for &guid in deps {
+        if is_prefab_missing(guid) {
+            return None;
+        }
         match db.by_guid(guid) {
             None => cached_deps.push(CachedYamlDep::Missing { guid: guid.0 }),
             Some(asset) => {

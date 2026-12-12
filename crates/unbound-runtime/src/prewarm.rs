@@ -22,8 +22,8 @@
 use crate::{
     config::{CachedScriptClass, ScriptClassCache, script_file_stamp},
     state::{
-        AudioMetaCache, BinaryAssetDocsImporter, ModelCache, RawBytes, YAML_DOCS_CACHE_KIND,
-        YAML_DOCS_MIN_CACHE_BYTES, asset_kind, audio_clip_info_from_imported,
+        AudioMetaCache, BinaryAssetDocsImporter, ModelCache, NotBinarySerializedFile, RawBytes,
+        YAML_DOCS_CACHE_KIND, YAML_DOCS_MIN_CACHE_BYTES, asset_kind, audio_clip_info_from_imported,
         build_standalone_yaml_meta, cached_yaml_meta_valid_standalone, compute_db_fingerprint,
         is_binary_asset_file, project_in_gamma_space, yaml_docs_cache_key,
     },
@@ -119,6 +119,7 @@ pub struct PrewarmSnapshot {
     pub total: usize,
     pub skipped_cached: usize,
     pub imported: usize,
+    pub deferred: usize,
     pub failed: usize,
     pub current_asset: String,
     pub cancelled: bool,
@@ -134,6 +135,7 @@ pub struct PrewarmProgress {
     pub total: AtomicUsize,
     pub skipped_cached: AtomicUsize,
     pub imported: AtomicUsize,
+    pub deferred: AtomicUsize,
     pub failed: AtomicUsize,
     pub current_asset: Mutex<String>,
     pub cancelled: AtomicBool,
@@ -153,6 +155,7 @@ impl Default for PrewarmProgress {
             total: AtomicUsize::new(0),
             skipped_cached: AtomicUsize::new(0),
             imported: AtomicUsize::new(0),
+            deferred: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
             current_asset: Mutex::new(String::new()),
             cancelled: AtomicBool::new(false),
@@ -209,6 +212,7 @@ impl PrewarmProgress {
             total: self.total.load(Ordering::Acquire),
             skipped_cached: self.skipped_cached.load(Ordering::Acquire),
             imported: self.imported.load(Ordering::Acquire),
+            deferred: self.deferred.load(Ordering::Acquire),
             failed: self.failed.load(Ordering::Acquire),
             current_asset,
             cancelled: self.is_cancelled(),
@@ -237,7 +241,7 @@ impl PrewarmProgress {
     }
 }
 
-static ACTIVE_PROGRESS: Mutex<Option<PrewarmProgressHandle>> = Mutex::new(None);
+static ACTIVE_PROGRESS: Mutex<Vec<PrewarmProgressHandle>> = Mutex::new(Vec::new());
 
 /// Returns the currently active upfront [`PrewarmProgressHandle`], if a pre-warm pass is running.
 ///
@@ -246,31 +250,30 @@ pub fn active_progress() -> Option<PrewarmProgressHandle> {
     ACTIVE_PROGRESS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone()
+        .last()
+        .cloned()
 }
 
 struct ActiveProgressGuard {
     handle: PrewarmProgressHandle,
-    previous: Option<PrewarmProgressHandle>,
 }
 
 impl ActiveProgressGuard {
     fn install(handle: PrewarmProgressHandle) -> Self {
-        let mut guard = ACTIVE_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
-        let previous = guard.replace(handle.clone());
-        Self { handle, previous }
+        ACTIVE_PROGRESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle.clone());
+        Self { handle }
     }
 }
 
 impl Drop for ActiveProgressGuard {
     fn drop(&mut self) {
-        let mut guard = ACTIVE_PROGRESS.lock().unwrap_or_else(|p| p.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.handle))
-        {
-            *guard = self.previous.take();
-        }
+        ACTIVE_PROGRESS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|cur| !Arc::ptr_eq(cur, &self.handle));
     }
 }
 
@@ -315,6 +318,7 @@ pub struct PrewarmPhaseStats {
     pub total: usize,
     pub skipped_cached: usize,
     pub imported: usize,
+    pub deferred: usize,
     pub failed: usize,
     pub bytes_cached: u64,
     pub elapsed_ms: u64,
@@ -327,6 +331,7 @@ pub struct PrewarmReport {
     pub total_assets: usize,
     pub skipped_cached: usize,
     pub imported: usize,
+    pub deferred: usize,
     pub failed: usize,
     pub bytes_cached: u64,
     pub elapsed_ms: u64,
@@ -387,6 +392,7 @@ fn run_bounded_parallel<T: Sync>(
 struct PhaseCounters {
     skipped_cached: AtomicUsize,
     imported: AtomicUsize,
+    deferred: AtomicUsize,
     failed: AtomicUsize,
     bytes_cached: AtomicU64,
 }
@@ -396,6 +402,7 @@ impl Default for PhaseCounters {
         Self {
             skipped_cached: AtomicUsize::new(0),
             imported: AtomicUsize::new(0),
+            deferred: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
             bytes_cached: AtomicU64::new(0),
         }
@@ -408,6 +415,7 @@ impl PhaseCounters {
             total,
             skipped_cached: self.skipped_cached.load(Ordering::Acquire),
             imported: self.imported.load(Ordering::Acquire),
+            deferred: self.deferred.load(Ordering::Acquire),
             failed: self.failed.load(Ordering::Acquire),
             bytes_cached: self.bytes_cached.load(Ordering::Acquire),
             elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -505,7 +513,9 @@ impl<'a> PrewarmEngine<'a> {
         self.notify();
     }
 
-    fn record_deferred_skip(&self, asset_path: &str) {
+    fn record_deferred_skip(&self, phase: &PhaseCounters, asset_path: &str) {
+        phase.deferred.fetch_add(1, Ordering::Relaxed);
+        self.progress.deferred.fetch_add(1, Ordering::Relaxed);
         self.progress.completed.fetch_add(1, Ordering::AcqRel);
         self.progress.try_set_current_asset(asset_path);
     }
@@ -669,22 +679,31 @@ impl<'a> PrewarmEngine<'a> {
                 (Vec::new(), Vec::new())
             };
 
-        let mut yaml_worklist: Vec<(String, PathBuf)> =
+        let mut priority_yaml: Vec<(String, PathBuf)> = Vec::new();
+        let mut other_yaml: Vec<(String, PathBuf)> =
             Vec::with_capacity(scene_assets.len() + prefab_assets.len() + large_asset_files.len());
         let mut seen_yaml_paths: HashSet<PathBuf> = HashSet::new();
-        for item in scene_assets
+        for item in scene_assets {
+            if seen_yaml_paths.insert(item.1.clone()) {
+                if priority_order.contains_key(&item.0.to_ascii_lowercase()) {
+                    priority_yaml.push(item);
+                } else {
+                    other_yaml.push(item);
+                }
+            }
+        }
+        for item in prefab_assets
             .into_iter()
-            .chain(prefab_assets.into_iter())
             .chain(large_asset_files.into_iter())
         {
             if seen_yaml_paths.insert(item.1.clone()) {
-                yaml_worklist.push(item);
+                other_yaml.push(item);
             }
         }
         drop(seen_yaml_paths);
 
         let atlas_total = master_atlases.len() + variant_atlases.len();
-        let yaml_total = yaml_worklist.len();
+        let yaml_total = priority_yaml.len() + other_yaml.len();
         let grand_total = script_assets.len()
             + texture_assets.len()
             + atlas_total
@@ -738,9 +757,7 @@ impl<'a> PrewarmEngine<'a> {
         for (key, cached) in script_updates.into_iter().flatten() {
             class_cache.insert(key, cached);
         }
-        if !self.project.open_options.read_only
-            && let Err(err) = class_cache.save()
-        {
+        if let Err(err) = class_cache.save() {
             tracing::warn!("cannot save script class cache after prewarm: {err:#}");
         }
         let indexing_stats = indexing_counters.finish(script_assets.len(), phase1_start);
@@ -1141,7 +1158,7 @@ impl<'a> PrewarmEngine<'a> {
             }))
         };
 
-        let actual_yaml_total = yaml_worklist.len();
+        let actual_yaml_total = priority_yaml.len() + other_yaml.len();
 
         let can_expand = |guid: Guid, file: &Path| -> bool {
             if file
@@ -1162,146 +1179,155 @@ impl<'a> PrewarmEngine<'a> {
             true
         };
 
-        pool.install(|| {
-            yaml_worklist.par_iter().for_each(|(asset_path, file)| {
-                if self.progress.is_cancelled() {
-                    return;
-                }
-                // Binary `.asset` files (NavMeshData, TerrainData, LightingData, ...) cache into
-                // `binary-docs` rather than `yaml-docs`.
-                if file
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
-                    && is_binary_asset_file(file).unwrap_or(false)
+        let process_yaml = |(asset_path, file): &(String, PathBuf)| {
+            if self.progress.is_cancelled() {
+                return;
+            }
+            // Binary `.asset` files (NavMeshData, TerrainData, LightingData, ...) cache into
+            // `binary-docs` rather than `yaml-docs`. A false positive on the 64-byte header probe
+            // (`NotBinarySerializedFile`) falls through to the YAML loader, matching runtime.
+            if file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+                && is_binary_asset_file(file).unwrap_or(false)
+            {
+                let key = match imports_arc.entry_key(&BinaryAssetDocsImporter, file, Path::new(""))
                 {
-                    let key = match imports_arc.entry_key(
-                        &BinaryAssetDocsImporter,
-                        file,
-                        Path::new(""),
-                    ) {
-                        Ok(k) => k,
-                        Err(err) => {
-                            self.record_failed(&yaml_counters, &sample_errors, asset_path, &err);
-                            return;
-                        }
-                    };
-                    if imports_arc.has_blob(BinaryAssetDocsImporter::KIND, &key) {
-                        self.record_hit(&yaml_counters, asset_path);
-                        return;
-                    }
-                    match imports_arc.get_or_import_traced(
-                        &BinaryAssetDocsImporter,
-                        file,
-                        Path::new(""),
-                    ) {
-                        Ok((raw, Outcome::Hit)) => {
-                            drop(raw);
-                            self.record_hit(&yaml_counters, asset_path);
-                        }
-                        Ok((raw, Outcome::Imported)) => {
-                            drop(raw);
-                            let bytes = imports_arc
-                                .blob_size(BinaryAssetDocsImporter::KIND, &key)
-                                .unwrap_or(0);
-                            self.record_imported(&yaml_counters, asset_path, bytes);
-                        }
-                        Err(err) => {
-                            self.record_failed(&yaml_counters, &sample_errors, asset_path, &err);
-                        }
-                    }
-                    return;
-                }
-
-                let root_hash = match imports_arc.content_hash_of(file) {
-                    Ok(h) => h,
+                    Ok(k) => k,
                     Err(err) => {
                         self.record_failed(&yaml_counters, &sample_errors, asset_path, &err);
                         return;
                     }
                 };
-                let cache_key = yaml_docs_cache_key(file, &root_hash);
-                if let Some(meta) = imports_arc
-                    .read_header::<crate::state::CachedYamlMeta>(YAML_DOCS_CACHE_KIND, &cache_key)
-                    && cached_yaml_meta_valid_standalone(
-                        &imports_arc,
-                        &db,
-                        &model_importer_arc,
-                        &db_fp,
-                        &meta,
-                        &root_hash,
-                    )
-                {
+                if imports_arc.has_blob(BinaryAssetDocsImporter::KIND, &key) {
                     self.record_hit(&yaml_counters, asset_path);
                     return;
                 }
-
-                match loader.try_load_with_deps_off_main(file, &can_expand) {
-                    Ok(Some((docs, deps))) => {
-                        if self.progress.is_cancelled() {
-                            return;
-                        }
-                        if docs.is_empty() {
-                            self.record_deferred_skip(asset_path);
-                            return;
-                        }
-                        let encoded = unbound_scene::encode_documents(&docs);
-                        drop(docs);
-                        let meta = build_standalone_yaml_meta(
-                            &imports_arc,
-                            &db,
-                            &model_importer_arc,
-                            db_fp,
-                            root_hash,
-                            &deps,
-                            |guid, model_file, meta_path| {
-                                let cached = phase4_models
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .get(guid);
-                                cached.or_else(|| {
-                                    imports_arc
-                                        .get_or_import(&*model_importer_arc, model_file, meta_path)
-                                        .ok()
-                                })
-                            },
-                        );
-                        if let Some(meta) = meta {
-                            let payload = RawBytes(encoded);
-                            match imports_arc.put_keyed_blob_with_header(
-                                YAML_DOCS_CACHE_KIND,
-                                &cache_key,
-                                &meta,
-                                &payload,
-                            ) {
-                                Ok(()) => {
-                                    drop(payload);
-                                    let bytes = imports_arc
-                                        .blob_size(YAML_DOCS_CACHE_KIND, &cache_key)
-                                        .unwrap_or(0);
-                                    self.record_imported(&yaml_counters, asset_path, bytes);
-                                }
-                                Err(err) => {
-                                    self.record_failed(
-                                        &yaml_counters,
-                                        &sample_errors,
-                                        asset_path,
-                                        &err,
-                                    );
-                                }
-                            }
-                        } else {
-                            self.record_deferred_skip(asset_path);
-                        }
+                match imports_arc.get_or_import_traced(
+                    &BinaryAssetDocsImporter,
+                    file,
+                    Path::new(""),
+                ) {
+                    Ok((raw, Outcome::Hit)) => {
+                        drop(raw);
+                        self.record_hit(&yaml_counters, asset_path);
+                        return;
                     }
-                    Ok(None) => {
-                        // References a ScriptedImporter or SpeedTree asset; leave for main thread.
-                        self.record_deferred_skip(asset_path);
+                    Ok((raw, Outcome::Imported)) => {
+                        drop(raw);
+                        let bytes = imports_arc
+                            .blob_size(BinaryAssetDocsImporter::KIND, &key)
+                            .unwrap_or(0);
+                        self.record_imported(&yaml_counters, asset_path, bytes);
+                        return;
                     }
+                    Err(err) if err.is::<NotBinarySerializedFile>() => {}
                     Err(err) => {
                         self.record_failed(&yaml_counters, &sample_errors, asset_path, &err);
+                        return;
                     }
                 }
-            });
+            }
+
+            let root_hash = match imports_arc.content_hash_of(file) {
+                Ok(h) => h,
+                Err(err) => {
+                    self.record_failed(&yaml_counters, &sample_errors, asset_path, &err);
+                    return;
+                }
+            };
+            let cache_key = yaml_docs_cache_key(file, &root_hash);
+            if let Some(meta) = imports_arc
+                .read_header::<crate::state::CachedYamlMeta>(YAML_DOCS_CACHE_KIND, &cache_key)
+                && cached_yaml_meta_valid_standalone(
+                    &imports_arc,
+                    &db,
+                    &model_importer_arc,
+                    &db_fp,
+                    &meta,
+                    &root_hash,
+                )
+            {
+                self.record_hit(&yaml_counters, asset_path);
+                return;
+            }
+
+            match loader.try_load_with_deps_off_main(file, &can_expand) {
+                Ok(Some((docs, deps))) => {
+                    if self.progress.is_cancelled() {
+                        return;
+                    }
+                    if docs.is_empty() {
+                        self.record_deferred_skip(&yaml_counters, asset_path);
+                        return;
+                    }
+                    let encoded = unbound_scene::encode_documents(&docs);
+                    drop(docs);
+                    let meta = build_standalone_yaml_meta(
+                        &imports_arc,
+                        &db,
+                        &model_importer_arc,
+                        db_fp,
+                        root_hash,
+                        &deps,
+                        |g| loader.is_prefab_missing(g),
+                        |guid, model_file, meta_path| {
+                            let cached = phase4_models
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .get(guid);
+                            cached.or_else(|| {
+                                imports_arc
+                                    .get_or_import(&*model_importer_arc, model_file, meta_path)
+                                    .ok()
+                            })
+                        },
+                    );
+                    if let Some(meta) = meta {
+                        let payload = RawBytes(encoded);
+                        match imports_arc.put_keyed_blob_with_header(
+                            YAML_DOCS_CACHE_KIND,
+                            &cache_key,
+                            &meta,
+                            &payload,
+                        ) {
+                            Ok(()) => {
+                                drop(payload);
+                                let bytes = imports_arc
+                                    .blob_size(YAML_DOCS_CACHE_KIND, &cache_key)
+                                    .unwrap_or(0);
+                                self.record_imported(&yaml_counters, asset_path, bytes);
+                            }
+                            Err(err) => {
+                                self.record_failed(
+                                    &yaml_counters,
+                                    &sample_errors,
+                                    asset_path,
+                                    &err,
+                                );
+                            }
+                        }
+                    } else {
+                        self.record_deferred_skip(&yaml_counters, asset_path);
+                    }
+                }
+                Ok(None) => {
+                    // References a ScriptedImporter or SpeedTree asset; leave for main thread.
+                    self.record_deferred_skip(&yaml_counters, asset_path);
+                }
+                Err(err) => {
+                    self.record_failed(&yaml_counters, &sample_errors, asset_path, &err);
+                }
+            }
+        };
+
+        pool.install(|| {
+            // Drain priority / BuildSettings scenes first so early cancellation still caches
+            // startup scenes before background prefabs and secondary assets.
+            priority_yaml.par_iter().for_each(&process_yaml);
+            if !self.progress.is_cancelled() {
+                other_yaml.par_iter().for_each(&process_yaml);
+            }
         });
 
         drop(phase4_models);
@@ -1338,6 +1364,7 @@ impl<'a> PrewarmEngine<'a> {
             total_assets: self.progress.total.load(Ordering::Acquire),
             skipped_cached: self.progress.skipped_cached.load(Ordering::Acquire),
             imported: self.progress.imported.load(Ordering::Acquire),
+            deferred: self.progress.deferred.load(Ordering::Acquire),
             failed: self.progress.failed.load(Ordering::Acquire),
             bytes_cached: self.progress.bytes_cached.load(Ordering::Acquire),
             elapsed_ms,
@@ -1376,6 +1403,7 @@ impl<'a> PrewarmEngine<'a> {
             total_assets: self.progress.total.load(Ordering::Acquire),
             skipped_cached: self.progress.skipped_cached.load(Ordering::Acquire),
             imported: self.progress.imported.load(Ordering::Acquire),
+            deferred: self.progress.deferred.load(Ordering::Acquire),
             failed: self.progress.failed.load(Ordering::Acquire),
             bytes_cached: self.progress.bytes_cached.load(Ordering::Acquire),
             elapsed_ms,
@@ -1818,5 +1846,167 @@ mod tests {
         assert_eq!(after_prefab_edit.skipped_cached, 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_project_never_writes_authored_dirs_and_persists_script_class_cache() {
+        let dir = unique_temp_dir("readonly-scripts");
+        write_sample_project(&dir);
+        fs::create_dir_all(dir.join("Assets/Scripts")).unwrap();
+        let script_path = dir.join("Assets/Scripts/Player.cs");
+        fs::write(
+            &script_path,
+            "namespace Demo { public class Player : UnityEngine.MonoBehaviour {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/Player.cs.meta"),
+            "fileFormatVersion: 2\nguid: 66666666666666666666666666666666\nMonoImporter:\n  serializedVersion: 2\n",
+        )
+        .unwrap();
+
+        // Snapshot ProjectSettings/ files before opening read-only (no InputManager.asset exists).
+        assert!(!dir.join("ProjectSettings/InputManager.asset").exists());
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !dir.join("ProjectSettings/InputManager.asset").exists(),
+            "read-only open must never create ProjectSettings/InputManager.asset"
+        );
+
+        let options = PrewarmOptions {
+            max_threads: Some(2),
+            gpu_bc: false,
+            ..PrewarmOptions::for_target("Standalone")
+        };
+        let report = PrewarmEngine::new(&project, options).run().unwrap();
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.indexing.total, 1);
+        assert_eq!(report.indexing.imported, 1);
+        assert_eq!(
+            report.skipped_cached + report.imported + report.deferred + report.failed,
+            report.total_assets
+        );
+
+        // Even with read_only: true, script-classes-v1.bin must be persisted under unbound_dir/Imports,
+        // while ProjectSettings/ remains completely untouched.
+        let imports_dir = unbound_project::unbound_dir(&project.root).join("Imports");
+        assert!(imports_dir.join("script-classes-v1.bin").is_file());
+        assert!(!dir.join("ProjectSettings/InputManager.asset").exists());
+        assert!(!dir.join("Packages/packages-lock.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_parent_prefab_variant_is_deferred_not_poisoned_in_yaml_docs() {
+        let dir = unique_temp_dir("missing-parent-variant");
+        write_sample_project(&dir);
+
+        // Variant A references a missing parent prefab B.
+        let variant_guid = "77777777777777777777777777777777";
+        let parent_guid = "88888888888888888888888888888888";
+        fs::write(
+            dir.join("Assets/Prefabs/VariantA.prefab"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &100100000\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n    m_RemovedComponents: []\n    m_RemovedGameObjects: []\n    m_AddedGameObjects: []\n    m_AddedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {parent_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Prefabs/VariantA.prefab.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {variant_guid}\nPrefabImporter:\n  serializedVersion: 2\n"
+            ),
+        )
+        .unwrap();
+        let scene_path = dir.join("Assets/Scenes/BrokenVariantScene.unity");
+        fs::write(
+            &scene_path,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &10\nGameObject:\n  m_Name: Root\n  m_Component:\n  - component: {{fileID: 20}}\n--- !u!4 &20\nTransform:\n  m_GameObject: {{fileID: 10}}\n--- !u!1001 &30\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n    m_RemovedComponents: []\n    m_RemovedGameObjects: []\n    m_AddedGameObjects: []\n    m_AddedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {variant_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/BrokenVariantScene.unity.meta"),
+            "fileFormatVersion: 2\nguid: 77777777777777777777777777777778\nDefaultImporter:\n  serializedVersion: 2\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let options = PrewarmOptions {
+            max_threads: Some(2),
+            gpu_bc: false,
+            ..PrewarmOptions::for_target("Standalone")
+        };
+
+        let first = PrewarmEngine::new(&project, options.clone()).run().unwrap();
+        assert_eq!(
+            first.skipped_cached + first.imported + first.deferred + first.failed,
+            first.total_assets
+        );
+        // BrokenVariantScene must NOT be poisoned into yaml-docs while parent B is missing!
+        let imports = AssetCache::for_project(&project.root);
+        let root_hash = imports.content_hash_of(&scene_path).unwrap();
+        let scene_key = yaml_docs_cache_key(&scene_path, &root_hash);
+        assert!(
+            !imports.has_blob(YAML_DOCS_CACHE_KIND, &scene_key),
+            "scene referencing a variant with missing parent must not be cached in yaml-docs"
+        );
+
+        // Restore missing parent prefab B; next prewarm must now cache BrokenVariantScene cleanly.
+        fs::write(
+            dir.join("Assets/Prefabs/ParentB.prefab"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: ParentBRoot\n  m_Component:\n  - component: {fileID: 200}\n--- !u!4 &200\nTransform:\n  m_GameObject: {fileID: 100}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Prefabs/ParentB.prefab.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {parent_guid}\nPrefabImporter:\n  serializedVersion: 2\n"
+            ),
+        )
+        .unwrap();
+        let second = PrewarmEngine::new(&project, options).run().unwrap();
+        assert_eq!(second.failed, 0, "errors: {:?}", second.sample_errors);
+        assert!(
+            imports.has_blob(YAML_DOCS_CACHE_KIND, &scene_key),
+            "once missing parent prefab B exists, BrokenVariantScene should be cached in yaml-docs"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_progress_guard_handles_out_of_order_concurrent_drops() {
+        let a = PrewarmProgress::new();
+        let b = PrewarmProgress::new();
+        let guard_a = ActiveProgressGuard::install(a.clone());
+        let guard_b = ActiveProgressGuard::install(b.clone());
+        // Drop A first while B is still active: B must stay active, A must never be restored.
+        drop(guard_a);
+        assert!(
+            active_progress().is_some_and(|cur| Arc::ptr_eq(&cur, &b)),
+            "dropping older guard A must keep newer guard B active"
+        );
+        drop(guard_b);
+        assert!(
+            !active_progress().is_some_and(|cur| Arc::ptr_eq(&cur, &a) || Arc::ptr_eq(&cur, &b)),
+            "neither dropped guard A nor B may remain installed in ACTIVE_PROGRESS"
+        );
     }
 }

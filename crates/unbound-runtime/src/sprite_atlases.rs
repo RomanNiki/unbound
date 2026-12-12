@@ -816,14 +816,51 @@ fn render_mesh(sprite: &SpriteDef) -> (Vec<[f32; 2]>, Vec<u16>) {
 }
 
 /// The secondary textures a texture's `.meta` names (its sprite sheet's `secondaryTextures`).
+/// Returns `true` only when `text` provably declares no secondary textures without needing a full
+/// YAML parse: either `secondaryTextures` never appears at all, or every occurrence is a plain
+/// unquoted `secondaryTextures: []` key followed only by spaces/tabs/comment to end of line.
+/// Any quoted key, whitespace before `:`, comment/value occurrence, or non-empty value returns
+/// `false` so the caller falls back to full YAML parsing.
+fn has_only_empty_secondary_textures(text: &str) -> bool {
+    let needle = "secondaryTextures";
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find(needle) {
+        let pos = offset + rel;
+        let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let before = &text[line_start..pos];
+        if !before.bytes().all(|b| b == b' ' || b == b'\t') {
+            return false;
+        }
+        let after = &text[pos + needle.len()..];
+        let Some(after_colon) = after.strip_prefix(':') else {
+            return false;
+        };
+        let rest_of_line = after_colon
+            .split(['\n', '\r'])
+            .next()
+            .unwrap_or(after_colon);
+        let trimmed = rest_of_line.trim_start_matches([' ', '\t']);
+        let Some(after_brackets) = trimmed.strip_prefix("[]") else {
+            return false;
+        };
+        let trailing = after_brackets.trim_start_matches([' ', '\t']);
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return false;
+        }
+        offset = pos + needle.len();
+        if offset >= bytes.len() {
+            break;
+        }
+    }
+    true
+}
+
 fn secondary_guids(meta: &Path) -> Vec<Guid> {
     let Ok(text) = std::fs::read_to_string(meta) else {
         return Vec::new();
     };
-    let Some((_, rest)) = text.split_once("secondaryTextures:") else {
-        return Vec::new();
-    };
-    if rest.trim_start_matches([' ', '\t']).starts_with("[]") {
+    if has_only_empty_secondary_textures(&text) {
         return Vec::new();
     }
     let Ok(value) = unbound_yaml::parse_meta_value(&text) else {
@@ -2322,6 +2359,51 @@ mod tests {
         });
         assert!(set.cancelled.is_some());
         assert!(set.atlases.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn secondary_guids_fast_path_handles_unusual_yaml_formatting() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-secondary-guids-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let g1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expected = vec![Guid::parse(g1).unwrap()];
+
+        // 1. Plain Unity default `secondaryTextures: []` uses fast path -> empty.
+        let plain_empty = root.join("empty.meta");
+        let empty_yaml = "fileFormatVersion: 2\nguid: 00000000000000000000000000000001\nTextureImporter:\n  spriteSheet:\n    secondaryTextures: []\n";
+        std::fs::write(&plain_empty, empty_yaml).unwrap();
+        assert!(has_only_empty_secondary_textures(empty_yaml));
+        assert!(secondary_guids(&plain_empty).is_empty());
+
+        // 2. Quoted key `"secondaryTextures":` falls back to YAML parser and extracts GUID.
+        let quoted = root.join("quoted.meta");
+        let quoted_yaml = format!(
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000002\nTextureImporter:\n  spriteSheet:\n    \"secondaryTextures\":\n    - name: _NormalMap\n      texture: {{fileID: 2800000, guid: {g1}, type: 3}}\n"
+        );
+        std::fs::write(&quoted, &quoted_yaml).unwrap();
+        assert!(!has_only_empty_secondary_textures(&quoted_yaml));
+        assert_eq!(secondary_guids(&quoted), expected);
+
+        // 3. Space before colon `secondaryTextures :` must not be skipped by the fast path.
+        let spaced_yaml = format!(
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000003\nTextureImporter:\n  spriteSheet:\n    secondaryTextures :\n    - name: _NormalMap\n      texture: {{fileID: 2800000, guid: {g1}, type: 3}}\n"
+        );
+        assert!(!has_only_empty_secondary_textures(&spaced_yaml));
+
+        // 4. Earlier comment `# secondaryTextures: []` or userData before real entries must NOT short-circuit.
+        let commented = root.join("commented.meta");
+        let commented_yaml = format!(
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000004\n# secondaryTextures: []\nTextureImporter:\n  userData: \"secondaryTextures: []\"\n  spriteSheet:\n    secondaryTextures:\n    - name: _NormalMap\n      texture: {{fileID: 2800000, guid: {g1}, type: 3}}\n"
+        );
+        std::fs::write(&commented, &commented_yaml).unwrap();
+        assert!(!has_only_empty_secondary_textures(&commented_yaml));
+        assert_eq!(secondary_guids(&commented), expected);
 
         let _ = std::fs::remove_dir_all(&root);
     }
