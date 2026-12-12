@@ -462,6 +462,70 @@ namespace Unbound
     }
 
     /// <summary>
+    /// <c>Type.GetType</c> matching Unity's Mono runtime: accepts assembly names written with a
+    /// trailing <c>.dll</c> file suffix (for example <c>"UnityEditor.Modules.ModuleManager, UnityEditor.dll"</c>),
+    /// which CoreCLR rejects with <see cref="System.IO.FileLoadException"/> because the resolved
+    /// assembly's simple name omits <c>.dll</c>. Game assemblies' <c>Type.GetType</c> calls are
+    /// redirected here when they load (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoType
+    {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static Type GetType(string typeName) =>
+            Resolve(Assembly.GetCallingAssembly(), typeName, throwOnError: false, ignoreCase: false);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static Type GetType(string typeName, bool throwOnError) =>
+            Resolve(Assembly.GetCallingAssembly(), typeName, throwOnError, ignoreCase: false);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static Type GetType(string typeName, bool throwOnError, bool ignoreCase) =>
+            Resolve(Assembly.GetCallingAssembly(), typeName, throwOnError, ignoreCase);
+
+        static Type Resolve(Assembly caller, string typeName, bool throwOnError, bool ignoreCase)
+        {
+            if (string.IsNullOrEmpty(typeName))
+                return Type.GetType(typeName, throwOnError, ignoreCase);
+
+            var callerAlc = caller != null ? System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(caller) : null;
+            if (typeName.IndexOf(',') < 0)
+            {
+                var local = caller?.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                if (local != null) return local;
+                using (callerAlc != null ? callerAlc.EnterContextualReflection() : default)
+                    return Type.GetType(typeName, throwOnError, ignoreCase);
+            }
+
+            if (typeName.IndexOf(".dll", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                using (callerAlc != null ? callerAlc.EnterContextualReflection() : default)
+                    return Type.GetType(typeName, throwOnError, ignoreCase);
+            }
+
+            return Type.GetType(
+                typeName,
+                assemblyResolver: name => ResolveAssembly(callerAlc, name),
+                typeResolver: (asm, name, ic) => asm != null
+                    ? asm.GetType(name, throwOnError: false, ignoreCase: ic)
+                    : caller?.GetType(name, throwOnError: false, ignoreCase: ic) ?? Type.GetType(name, throwOnError: false, ignoreCase: ic),
+                throwOnError: throwOnError,
+                ignoreCase: ignoreCase);
+        }
+
+        static Assembly ResolveAssembly(System.Runtime.Loader.AssemblyLoadContext callerAlc, AssemblyName name)
+        {
+            if (name == null || string.IsNullOrEmpty(name.Name)) return null;
+            var target = Unbound.Runtime.GameDomain.StripDllSuffix(name);
+            if (callerAlc != null && callerAlc != System.Runtime.Loader.AssemblyLoadContext.Default)
+            {
+                try { return callerAlc.LoadFromAssemblyName(target); }
+                catch (Exception) { }
+            }
+            return Unbound.Runtime.GameDomain.ResolveAssemblyForType(target);
+        }
+    }
+
+    /// <summary>
     /// <c>Assembly.Location</c> and <c>Assembly.CodeBase</c> as the Editor answers them for the
     /// game's assemblies: a precompiled plugin's own file in the project, which Editor code walks
     /// from to find its package's other files, and a script assembly's

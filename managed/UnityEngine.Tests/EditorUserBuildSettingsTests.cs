@@ -82,6 +82,43 @@ namespace UnityEngine.Tests
             Assert.Equal("Xbox Series X|S", BuildPipeline.GetBuildTargetGroupDisplayName(BuildTargetGroup.GameCoreXboxSeries));
             Assert.Equal("", BuildPipeline.GetBuildTargetGroupDisplayName(BuildTargetGroup.Unknown));
             Assert.Equal("Editor", BuildPipeline.GetEditorTargetName());
+
+            Assert.Equal("Android", PlayerSettings.GetPlatformName(BuildTargetGroup.Android));
+            Assert.Equal("iPhone", PlayerSettings.GetPlatformName(BuildTargetGroup.iOS));
+            Assert.Equal("Standalone", PlayerSettings.GetPlatformName(BuildTargetGroup.Standalone));
+            Assert.Equal("", PlayerSettings.GetPlatformName(BuildTargetGroup.Unknown));
+
+            Assert.Equal("Android", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup(BuildTargetGroup.Android));
+            Assert.Equal("iOS", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup(BuildTargetGroup.iOS));
+            Assert.Equal("Metro", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup(BuildTargetGroup.WSA));
+            Assert.Equal("", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup(BuildTargetGroup.Unknown));
+            Assert.Equal("WindowsStandalone", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget(BuildTarget.StandaloneWindows64));
+            Assert.Equal("LinuxStandalone", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget(BuildTarget.StandaloneLinux64));
+            Assert.Equal("OSXStandalone", UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget(BuildTarget.StandaloneOSX));
+
+            // Reflection pattern validating every BuildTargetGroup enum value via ModuleManager + PlayerSettings.GetPlatformName.
+            var moduleManagerType = Unbound.MonoType.GetType("UnityEditor.Modules.ModuleManager, UnityEditor.dll");
+            Assert.NotNull(moduleManagerType);
+            var getTargetStr = moduleManagerType.GetMethod("GetTargetStringFromBuildTargetGroup", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var getPlatformName = typeof(PlayerSettings).GetMethod("GetPlatformName", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(getTargetStr);
+            Assert.NotNull(getPlatformName);
+
+            bool IsValidGroup(BuildTargetGroup group)
+            {
+                if (group == BuildTargetGroup.Unknown) return false;
+                var targetStr = (string)getTargetStr.Invoke(null, new object[] { group });
+                var platformName = (string)getPlatformName.Invoke(null, new object[] { group });
+                return !string.IsNullOrEmpty(targetStr) || !string.IsNullOrEmpty(platformName);
+            }
+
+            Assert.False(IsValidGroup(BuildTargetGroup.Unknown));
+            Assert.True(IsValidGroup(BuildTargetGroup.Standalone));
+            Assert.True(IsValidGroup(BuildTargetGroup.Android));
+            Assert.True(IsValidGroup(BuildTargetGroup.iOS));
+            Assert.True(IsValidGroup(BuildTargetGroup.WebGL));
+            foreach (BuildTargetGroup g in Enum.GetValues(typeof(BuildTargetGroup)))
+                IsValidGroup(g);
         }
 
         [Fact]
@@ -449,6 +486,16 @@ namespace UnityEngine.Tests
             Assert.Equal(grpDisplay + 1, StubHits("UnityEditor.BuildPipeline.GetBuildTargetGroupDisplayName"));
             Assert.Null(BuildPipeline.GetEditorTargetName());
             Assert.Equal(edName + 1, StubHits("UnityEditor.BuildPipeline.GetEditorTargetName"));
+
+            int platName = StubHits("UnityEditor.PlayerSettings.GetPlatformName");
+            int modTarget = StubHits("UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget");
+            int modGroup = StubHits("UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup");
+            Assert.Null(PlayerSettings.GetPlatformName(BuildTargetGroup.Android));
+            Assert.Equal(platName + 1, StubHits("UnityEditor.PlayerSettings.GetPlatformName"));
+            Assert.Null(UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget(BuildTarget.Android));
+            Assert.Equal(modTarget + 1, StubHits("UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget"));
+            Assert.Null(UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup(BuildTargetGroup.Android));
+            Assert.Equal(modGroup + 1, StubHits("UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup"));
 
             int getPlat = StubHits("UnityEditor.EditorUserBuildSettings.GetPlatformSettings");
             int setPlat = StubHits("UnityEditor.EditorUserBuildSettings.SetPlatformSettings");

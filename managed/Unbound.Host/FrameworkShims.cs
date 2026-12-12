@@ -94,6 +94,8 @@ static class FrameworkShims
             typeof(Unbound.MonoILGenerator).GetMethods().Where(m => m.Name == nameof(Unbound.MonoILGenerator.Emit)).ToArray(),
         [("System.Reflection.Emit.ILGenerator", "EmitCall")] =
             typeof(Unbound.MonoILGenerator).GetMethods().Where(m => m.Name == nameof(Unbound.MonoILGenerator.EmitCall)).ToArray(),
+        [("System.Type", "GetType")] =
+            typeof(Unbound.MonoType).GetMethods().Where(m => m.Name == nameof(Unbound.MonoType.GetType)).ToArray(),
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>

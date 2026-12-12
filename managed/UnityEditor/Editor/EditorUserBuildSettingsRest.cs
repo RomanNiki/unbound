@@ -200,6 +200,116 @@ namespace UnityEditor
         }
     }
 
+    public sealed partial class PlayerSettings
+    {
+        internal static string GetPlatformName(BuildTargetGroup targetGroup)
+        {
+            if (!Compat.EditorUserBuildSettingsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PlayerSettings.GetPlatformName");
+                return default;
+            }
+            return BuildPipeline.GetBuildTargetGroupName(targetGroup);
+        }
+    }
+
+    internal static partial class BuildTargetDiscovery
+    {
+        public static string GetModuleNameForBuildTarget(BuildTarget platform)
+        {
+            if (!Compat.EditorUserBuildSettingsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetModuleNameForBuildTarget");
+                return default;
+            }
+            return platform switch
+            {
+                BuildTarget.StandaloneOSX => "OSXStandalone",
+                BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "WindowsStandalone",
+                BuildTarget.StandaloneLinux64 => "LinuxStandalone",
+                BuildTarget.iOS => "iOS",
+                BuildTarget.Android => "Android",
+                BuildTarget.WebGL => "WebGL",
+                BuildTarget.WSAPlayer => "Metro",
+                BuildTarget.PS4 => "PS4",
+                BuildTarget.XboxOne => "XboxOne",
+                BuildTarget.tvOS => "tvOS",
+                BuildTarget.Switch => "Switch",
+                BuildTarget.LinuxHeadlessSimulation => "LinuxHeadlessSimulation",
+                BuildTarget.GameCoreXboxSeries => "GameCoreScarlett",
+                BuildTarget.GameCoreXboxOne => "GameCoreXboxOne",
+                BuildTarget.PS5 => "PS5",
+                BuildTarget.EmbeddedLinux => "EmbeddedLinux",
+                BuildTarget.QNX => "QNX",
+                BuildTarget.VisionOS => "VisionOS",
+                BuildTarget.Switch2 => "Switch2",
+                BuildTarget.Kepler => "Kepler",
+                _ => "",
+            };
+        }
+
+        public static string GetModuleNameForBuildTargetGroup(BuildTargetGroup group)
+        {
+            if (!Compat.EditorUserBuildSettingsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetModuleNameForBuildTargetGroup");
+                return default;
+            }
+            var target = group switch
+            {
+                BuildTargetGroup.Standalone => EditorUserBuildSettings.DefaultHostStandaloneTarget,
+                BuildTargetGroup.iOS => BuildTarget.iOS,
+                BuildTargetGroup.Android => BuildTarget.Android,
+                BuildTargetGroup.WebGL => BuildTarget.WebGL,
+                BuildTargetGroup.WSA => BuildTarget.WSAPlayer,
+                BuildTargetGroup.PS4 => BuildTarget.PS4,
+                BuildTargetGroup.XboxOne => BuildTarget.XboxOne,
+                BuildTargetGroup.tvOS => BuildTarget.tvOS,
+                BuildTargetGroup.Switch => BuildTarget.Switch,
+                BuildTargetGroup.LinuxHeadlessSimulation => BuildTarget.LinuxHeadlessSimulation,
+                BuildTargetGroup.GameCoreXboxSeries => BuildTarget.GameCoreXboxSeries,
+                BuildTargetGroup.GameCoreXboxOne => BuildTarget.GameCoreXboxOne,
+                BuildTargetGroup.PS5 => BuildTarget.PS5,
+                BuildTargetGroup.EmbeddedLinux => BuildTarget.EmbeddedLinux,
+                BuildTargetGroup.QNX => BuildTarget.QNX,
+                BuildTargetGroup.VisionOS => BuildTarget.VisionOS,
+                BuildTargetGroup.Switch2 => BuildTarget.Switch2,
+                BuildTargetGroup.Kepler => BuildTarget.Kepler,
+                _ => BuildTarget.NoTarget,
+            };
+            return GetModuleNameForBuildTarget(target);
+        }
+    }
+}
+
+namespace UnityEditor.Modules
+{
+    internal static partial class ModuleManager
+    {
+        internal static string GetTargetStringFromBuildTarget(BuildTarget target)
+        {
+            if (!Compat.EditorUserBuildSettingsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTarget");
+                return default;
+            }
+            return BuildTargetDiscovery.GetModuleNameForBuildTarget(target);
+        }
+
+        internal static string GetTargetStringFromBuildTargetGroup(BuildTargetGroup target)
+        {
+            if (!Compat.EditorUserBuildSettingsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Modules.ModuleManager.GetTargetStringFromBuildTargetGroup");
+                return default;
+            }
+            return BuildTargetDiscovery.GetModuleNameForBuildTargetGroup(target);
+        }
+    }
+}
+
+namespace UnityEditor
+{
     /// <summary>
     /// Remaining properties and helpers on <see cref="EditorUserBuildSettings"/> measured against
     /// the Unity 6000.0.71f1 Editor (<c>tests/projects/editoruserbuildsettings</c>).

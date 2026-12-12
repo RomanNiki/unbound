@@ -704,5 +704,72 @@ namespace UnityEngine.Tests
                 });
             }
         }
+
+        [Fact]
+        public void TypeGetTypeResolvesDllSuffixedAssemblyNamesAndCallerLocalTypes()
+        {
+            const string source = """
+                using System;
+                using System.Collections.Generic;
+                using System.Reflection;
+
+                public sealed class LocalProbeType { }
+
+                public static class TypeProbe
+                {
+                    public static bool ResolveDllSuffixed()
+                    {
+                        var mm = Type.GetType("UnityEditor.Modules.ModuleManager, UnityEditor.dll");
+                        var method = mm?.GetMethod("GetTargetStringFromBuildTargetGroup", BindingFlags.Static | BindingFlags.NonPublic);
+                        var engineType = Type.GetType("UnityEngine.GameObject, UnityEngine.dll");
+                        var local = Type.GetType("LocalProbeType");
+                        var localIgnoreCase = Type.GetType("localprobetype", throwOnError: false, ignoreCase: true);
+                        var generic = Type.GetType("System.Collections.Generic.List`1[[UnityEngine.Vector3, UnityEngine.dll]]");
+                        return mm != null
+                            && method != null
+                            && engineType != null && engineType.FullName == "UnityEngine.GameObject"
+                            && local == typeof(LocalProbeType)
+                            && localIgnoreCase == typeof(LocalProbeType)
+                            && generic != null
+                            && generic.IsGenericType
+                            && generic.GetGenericTypeDefinition() == typeof(List<>)
+                            && generic.GetGenericArguments()[0].FullName == "UnityEngine.Vector3";
+                    }
+
+                    public static bool MissingThrowsWhenRequested()
+                    {
+                        if (Type.GetType("No.Such.Type, UnityEditor.dll", throwOnError: false) != null)
+                            return false;
+                        try
+                        {
+                            _ = Type.GetType("No.Such.Type, UnityEditor.dll", throwOnError: true);
+                            return false;
+                        }
+                        catch (TypeLoadException)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                """;
+
+            var raw = Compile(source);
+
+            // Control without FrameworkShims.Redirect: CoreCLR rejects "UnityEditor.dll" as an assembly simple name.
+            CollectibleContexts.Use(nameof(TypeGetTypeResolvesDllSuffixedAssemblyNamesAndCallerLocalTypes) + "_raw", context =>
+            {
+                var plugin = context.LoadFromStream(new MemoryStream(raw));
+                Assert.False((bool)plugin.GetType("TypeProbe").GetMethod("ResolveDllSuffixed").Invoke(null, null));
+            });
+
+            var redirected = FrameworkShims.Redirect(raw);
+            Assert.NotSame(raw, redirected);
+            CollectibleContexts.Use(nameof(TypeGetTypeResolvesDllSuffixedAssemblyNamesAndCallerLocalTypes) + "_fixed", context =>
+            {
+                var plugin = context.LoadFromStream(new MemoryStream(redirected));
+                Assert.True((bool)plugin.GetType("TypeProbe").GetMethod("ResolveDllSuffixed").Invoke(null, null));
+                Assert.True((bool)plugin.GetType("TypeProbe").GetMethod("MissingThrowsWhenRequested").Invoke(null, null));
+            });
+        }
     }
 }

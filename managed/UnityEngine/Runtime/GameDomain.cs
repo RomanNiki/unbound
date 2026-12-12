@@ -1179,6 +1179,42 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Returns <paramref name="name"/> without a trailing <c>.dll</c> suffix when one
+        /// is present (Mono's <c>Type.GetType</c> accepts <c>"Type, UnityEditor.dll"</c>).</summary>
+        internal static AssemblyName StripDllSuffix(AssemblyName name)
+        {
+            if (name == null || string.IsNullOrEmpty(name.Name)) return name;
+            if (name.Name.Length > 4 && name.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            {
+                var copy = (AssemblyName)name.Clone();
+                copy.Name = name.Name.Substring(0, name.Name.Length - 4);
+                return copy;
+            }
+            return name;
+        }
+
+        /// <summary>Resolves an assembly name for <see cref="ResolveType"/> and <see cref="Unbound.MonoType"/>.</summary>
+        internal static Assembly ResolveAssemblyForType(AssemblyName name)
+        {
+            if (name == null || string.IsNullOrEmpty(name.Name)) return null;
+            var target = StripDllSuffix(name);
+            var simple = target.Name;
+            if (Find(simple) is { } loaded) return loaded;
+            if (s_Context != null && s_Context.Has(simple))
+            {
+                try { return s_Context.LoadFromAssemblyName(new AssemblyName(simple)); }
+                catch (Exception) { }
+            }
+            if (s_FacadeContext?.TryResolveForGame(target) is { } facade) return facade;
+            try { return Assembly.Load(target); }
+            catch (Exception) { }
+            if (string.Equals(simple, "UnityEditor", StringComparison.OrdinalIgnoreCase) && EditorHooks.Current.EditorAssembly is { } editorAsm)
+                return editorAsm;
+            if (string.Equals(simple, "UnityEngine", StringComparison.OrdinalIgnoreCase))
+                return typeof(UnityEngine.Object).Assembly;
+            return null;
+        }
+
         /// <summary>Resolves a type name (including assembly-qualified names) across the active
         /// game domain's assemblies first (safe while the domain is collectible) and falls back
         /// to <see cref="Type.GetType(string, bool)"/>.</summary>
@@ -1187,15 +1223,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(qualifiedName)) return null;
             var resolved = Type.GetType(
                 qualifiedName,
-                assemblyResolver: name =>
-                {
-                    if (Find(name.Name) is { } loaded) return loaded;
-                    if (s_Context != null && s_Context.Has(name.Name))
-                        return s_Context.LoadFromAssemblyName(new AssemblyName(name.Name));
-                    if (s_FacadeContext?.TryResolveForGame(name) is { } facade) return facade;
-                    try { return Assembly.Load(name); }
-                    catch (Exception) { return null; }
-                },
+                assemblyResolver: ResolveAssemblyForType,
                 typeResolver: (asm, typeName, ignoreCase) => asm != null ? asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase) : Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase),
                 throwOnError: false);
             return resolved ?? Type.GetType(qualifiedName, throwOnError: false);
