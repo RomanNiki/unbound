@@ -1329,6 +1329,11 @@ namespace Unbound.Runtime
                     }
                     else
                     {
+                        // Clear pooled offscreen screenshot targets before camera rendering so a
+                        // camera with Depth/Nothing clear flags or a partial rect never inherits
+                        // stale pixels (e.g. from a prior Scene View capture).
+                        RenderTexture.active = target;
+                        GL.Clear(true, true, Color.clear);
                         bool srp = RenderPipelineCameras(cameras);
                         if (srp)
                         {
