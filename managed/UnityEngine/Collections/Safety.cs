@@ -88,6 +88,14 @@ namespace Unbound.Runtime
         /// <summary>The node a handle's version pointer is in (the secondary version is its second int).</summary>
         static int* NodeBase(IntPtr versionNode) => (int*)((long)versionNode & ~15L);
 
+        static int NextVersion()
+        {
+            int version = s_NextVersion;
+            s_NextVersion += AtomicSafetyHandle.VersionIncrement;
+            if (s_NextVersion <= 0) s_NextVersion = AtomicSafetyHandle.VersionIncrement;
+            return version;
+        }
+
         // ------------------------------------------------------------------ nodes
 
         /// <summary>A new node with fresh versions: no handle of an earlier use of its memory matches it.</summary>
@@ -109,9 +117,7 @@ namespace Unbound.Runtime
                     node.Memory[3] = KindReal;
                 }
                 // Versions only grow, so a handle to a released node never matches its next use.
-                int version = s_NextVersion;
-                s_NextVersion += AtomicSafetyHandle.VersionIncrement;
-                if (s_NextVersion <= 0) s_NextVersion = AtomicSafetyHandle.VersionIncrement;
+                int version = NextVersion();
                 node.Released = false;
                 node.Temp = temp;
                 node.AllowSecondaryWriting = true;
@@ -190,8 +196,7 @@ namespace Unbound.Runtime
         static void ReleaseNode(Node node)
         {
             if (node.ExternalWriter) throw ExternalWriteError();
-            int next = s_NextVersion;
-            s_NextVersion += AtomicSafetyHandle.VersionIncrement;
+            int next = NextVersion();
             int tempBit = node.Temp ? AtomicSafetyHandle.TempVersion : 0;
             Volatile.Write(ref node.Memory[0], next | tempBit);
             Volatile.Write(ref node.Memory[1], next | tempBit);
