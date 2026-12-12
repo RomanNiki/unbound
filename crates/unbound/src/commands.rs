@@ -960,8 +960,8 @@ pub fn gen_stubs(args: &ProjectArgs) -> Result<()> {
     report.ensure_complete()?;
     if let (Some(ed_src), Some(ed_dll)) = (editor_source, editor_dll) {
         let editor_output_dir = checkout
-            .join("target/managed-build/generated-stubs-editor")
-            .join(&family);
+            .join("target/managed-build/generated-stubs")
+            .join(format!("{family}-editor"));
         let engine_with_stubs = unbound_host::managed_dir()?.join("UnityEngine.CoreModule.dll");
         let ref_impl = if engine_with_stubs.is_file() {
             vec![engine_with_stubs]

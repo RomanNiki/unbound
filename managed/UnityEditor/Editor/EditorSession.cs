@@ -1043,20 +1043,19 @@ namespace Unbound.Editor
                 if (s_SnapshotFields.TryGetValue(type, out var cached)) return cached;
             }
             var fields = new List<FieldInfo>();
-            var engineAsm = typeof(Object).Assembly;
             for (var t = type; t != null && t != typeof(object); t = t.BaseType)
             {
                 var declared = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                 Array.Sort(declared, (a, b) => string.CompareOrdinal(a.Name, b.Name));
                 foreach (var f in declared)
-                    if (!SkipSnapshotField(t, f, engineAsm)) fields.Add(f);
+                    if (!SkipSnapshotField(t, f)) fields.Add(f);
             }
             var result = fields.ToArray();
             lock (s_SnapshotFields) s_SnapshotFields[type] = result;
             return result;
         }
 
-        static bool SkipSnapshotField(Type declaring, FieldInfo field, Assembly engineAsm)
+        static bool SkipSnapshotField(Type declaring, FieldInfo field)
         {
             var ft = field.FieldType;
             if (ft.IsPointer || ft.IsByRefLike || IsEngineInternalType(ft)) return true;
@@ -1116,13 +1115,12 @@ namespace Unbound.Editor
                 null, new[] { typeof(YNode), typeof(IReferenceResolver) }, null);
             if (reader != null) WalkReader(type, reader, true, false, assigned, new HashSet<(MethodBase, bool)>());
             var fields = new List<FieldInfo>();
-            var engineAsm = typeof(Object).Assembly;
             for (var t = type; t != null && t != typeof(object); t = t.BaseType)
             {
                 var declared = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
                 Array.Sort(declared, (a, b) => string.CompareOrdinal(a.Name, b.Name));
                 foreach (var f in declared)
-                    if (assigned.Contains(f) && !SkipSnapshotField(t, f, engineAsm)) fields.Add(f);
+                    if (assigned.Contains(f) && !SkipSnapshotField(t, f)) fields.Add(f);
             }
             var result = fields.ToArray();
             lock (s_ReadStateFields) s_ReadStateFields[type] = result;

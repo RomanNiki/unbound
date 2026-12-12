@@ -59,7 +59,8 @@
     <type fullname="UnityEngine.AnimatorOverrideController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="Unbound.Runtime.RuntimeAnimatorStateMachine" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
     <type fullname="Unbound.Runtime.RuntimeAnimatorState" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
-    <type fullname="Unbound.Runtime.RuntimeAnimatorTransitionBase" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
+    <type fullname="Unbound.Runtime.RuntimeAnimatorStateTransition" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
+    <type fullname="Unbound.Runtime.RuntimeAnimatorTransition" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
     <type fullname="Unbound.Runtime.RuntimeBlendTree" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
     <type fullname="UnityEngine.AnimatorControllerParameter" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Animator" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>

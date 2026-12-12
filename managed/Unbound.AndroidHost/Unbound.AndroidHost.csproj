@@ -5,7 +5,10 @@
     <AssemblyName>Unbound.AndroidHost</AssemblyName>
     <RootNamespace>Unbound.AndroidHost</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <PublishTrimmed>true</PublishTrimmed>
+    <!-- Keep PublishTrimmed=false on Android (see c52bdc9a): Android loads game and third-party
+         SDK assemblies dynamically at runtime and needs the full BCL untrimmed. UnityEditor and
+         Unbound.Mcp are already excluded by the assembly split (not referenced here). -->
+    <PublishTrimmed>false</PublishTrimmed>
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
     <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
     <DebuggerSupport>false</DebuggerSupport>

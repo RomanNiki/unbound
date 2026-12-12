@@ -716,7 +716,8 @@ namespace UnityEditor.Animations
 
         internal void SyncToData(HashSet<Object> visited = null)
         {
-            if (visited != null && !visited.Add(this)) return;
+            visited ??= new HashSet<Object>();
+            if (!visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.States.Clear();
             foreach (var s in States)
@@ -1298,7 +1299,8 @@ namespace UnityEditor.Animations
 
         internal void SyncToData(HashSet<Object> visited = null)
         {
-            if (visited != null && !visited.Add(this)) return;
+            visited ??= new HashSet<Object>();
+            if (!visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.Speed = Speed;
             m_Data.CycleOffset = CycleOffset;
@@ -1556,7 +1558,8 @@ namespace UnityEditor.Animations
 
         internal void SyncToData(HashSet<Object> visited = null)
         {
-            if (visited != null && !visited.Add(this)) return;
+            visited ??= new HashSet<Object>();
+            if (!visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.Conditions.Clear();
             m_Data.Conditions.AddRange(Conditions);
@@ -1751,7 +1754,8 @@ namespace UnityEditor.Animations
 
         internal void SyncToData(HashSet<Object> visited = null)
         {
-            if (visited != null && !visited.Add(this)) return;
+            visited ??= new HashSet<Object>();
+            if (!visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.Parameter = Parameter;
             m_Data.ParameterY = ParameterY;
@@ -1787,62 +1791,6 @@ namespace UnityEditor.Animations
         /// <summary>0 Simple1D, 1 SimpleDirectional2D, 2 FreeformDirectional2D, 3 FreeformCartesian2D, 4 Direct.</summary>
         internal int BlendType;
         internal bool NormalizedBlendValues;
-
-        // Cached static child orderings for zero-alloc BlendWeights evaluation.
-        int m_Order1DStamp = -1, m_Order1DCount = -1;
-        int[] m_Order1D;
-        int m_DirCacheStamp = -1, m_DirCacheCount = -1;
-        int m_DirCenter = -1;
-        int[] m_DirIndices;
-        double[] m_DirAngles;
-
-        internal int[] Order1D()
-        {
-            int n = Children.Count;
-            if (m_Order1D != null && m_Order1DStamp == m_EditStamp && m_Order1DCount == n)
-                return m_Order1D;
-            var order = new int[n];
-            for (int i = 0; i < n; i++) order[i] = i;
-            Array.Sort(order, (a, b) => Children[a].threshold.CompareTo(Children[b].threshold));
-            m_Order1D = order;
-            m_Order1DStamp = m_EditStamp;
-            m_Order1DCount = n;
-            return order;
-        }
-
-        internal void SimpleDirectionalCache(out int center, out int[] directions, out double[] angles)
-        {
-            int n = Children.Count;
-            if (m_DirIndices != null && m_DirCacheStamp == m_EditStamp && m_DirCacheCount == n)
-            {
-                center = m_DirCenter;
-                directions = m_DirIndices;
-                angles = m_DirAngles;
-                return;
-            }
-            int c = -1;
-            int dirCount = 0;
-            for (int i = 0; i < n; i++)
-                if (Children[i].position.sqrMagnitude < 1e-12f) c = i; else dirCount++;
-            var dirs = dirCount == 0 ? Array.Empty<int>() : new int[dirCount];
-            var angs = dirCount == 0 ? Array.Empty<double>() : new double[dirCount];
-            int k = 0;
-            for (int i = 0; i < n; i++)
-            {
-                var pos = Children[i].position;
-                if (pos.sqrMagnitude < 1e-12f) continue;
-                dirs[k] = i;
-                angs[k] = Math.Atan2(pos.y, pos.x);
-                k++;
-            }
-            if (dirCount > 1)
-                Array.Sort(angs, dirs);
-            m_DirCenter = center = c;
-            m_DirIndices = directions = dirs;
-            m_DirAngles = angles = angs;
-            m_DirCacheStamp = m_EditStamp;
-            m_DirCacheCount = n;
-        }
         internal bool UseAutomaticThresholds = true;
         internal float MinThreshold;
         internal float MaxThreshold = 1f;
@@ -2078,8 +2026,6 @@ namespace UnityEditor.Animations
             UseAutomaticThresholds = body.Bool("m_UseAutomaticThresholds", true);
             MinThreshold = body.Float("m_MinThreshold");
             MaxThreshold = body.Float("m_MaxThreshold", 1f);
-            m_Order1DStamp = -1;
-            m_DirCacheStamp = -1;
             m_DataSyncStamp = -1;
         }
 

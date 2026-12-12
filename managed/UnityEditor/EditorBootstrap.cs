@@ -61,9 +61,9 @@ namespace UnityEditor
             AudioMixerEffectAdapters.IsEffectType = t => t == typeof(AudioMixerEffectController) || t == typeof(RuntimeAudioMixerEffect);
             AnimatorModelAdapters.ExtractStateMachine = obj => obj is AnimatorStateMachine sm ? sm.StateMachineData : (obj as RuntimeAnimatorStateMachine)?.Data;
             AnimatorModelAdapters.ExtractState = obj => obj is AnimatorState s ? s.StateData : (obj as RuntimeAnimatorState)?.Data;
-            AnimatorModelAdapters.ExtractTransition = obj => obj is AnimatorTransitionBase t ? t.TransitionData : (obj as RuntimeAnimatorTransition)?.Data;
+            AnimatorModelAdapters.ExtractTransition = obj => obj is AnimatorTransitionBase t ? t.TransitionData
+                : (obj as RuntimeAnimatorStateTransition)?.Data ?? (obj as RuntimeAnimatorTransition)?.Data;
             AnimatorModelAdapters.ExtractBlendTree = obj => obj is UnityEditor.Animations.BlendTree bt ? bt.BlendTreeData : (obj as RuntimeBlendTree)?.Data;
-            AnimatorModelAdapters.SyncController = AnimatorStateMachine.SyncController;
             AnimatorModelAdapters.SyncController = AnimatorStateMachine.SyncController;
 
             // 4. Register Editor YAML asset writers, native document source, and Editor-side asset importers.

@@ -181,5 +181,68 @@ namespace UnityEngine.Tests
                 if (go != null) Object.DestroyImmediate(go);
             }
         }
+
+        [Fact]
+        public void CyclicAnimatorStateMachine_SyncsToDataWithoutStackOverflow()
+        {
+            var controller = new UnityEditor.Animations.AnimatorController();
+            var sm = new UnityEditor.Animations.AnimatorStateMachine { name = "Cyclic" };
+            var stateA = sm.AddState("A");
+            var stateB = sm.AddState("B");
+            stateA.AddTransition(stateB);
+            stateB.AddTransition(stateA);
+            stateA.AddTransition(stateA);
+
+            // Force a fresh sync through both property getter (visited == null) and AddLayer.
+            ControllerEdits.Next();
+            var data = sm.StateMachineData;
+            Assert.Equal(2, data.States.Count);
+            Assert.Equal(2, data.States[0].Transitions.Count);
+            Assert.Single(data.States[1].Transitions);
+
+            controller.AddLayer(new UnityEditor.Animations.AnimatorControllerLayer { name = "Base", stateMachine = sm });
+            Assert.NotNull(controller.Graph);
+            Assert.Equal(2, controller.Graph.Layers[0].States.Count);
+
+            Object.DestroyImmediate(controller);
+            Object.DestroyImmediate(sm);
+            Object.DestroyImmediate(stateA);
+            Object.DestroyImmediate(stateB);
+        }
+
+        [Fact]
+        public void AnimatorModelAdapters_ExtractsBothRuntimeTransitionTypes_WhenEditorLoaded()
+        {
+            var stateTransition = new RuntimeAnimatorStateTransition();
+            var transition = new RuntimeAnimatorTransition();
+            try
+            {
+                Assert.Same(stateTransition.Data, AnimatorModelAdapters.ExtractTransition(stateTransition));
+                Assert.Same(transition.Data, AnimatorModelAdapters.ExtractTransition(transition));
+            }
+            finally
+            {
+                Object.DestroyImmediate(stateTransition);
+                Object.DestroyImmediate(transition);
+            }
+        }
+
+        [Fact]
+        public void VfxResource_SetValueSheet_RejectsNonObjectSkinnedMeshRendererContainer()
+        {
+            var res = new UnityEditor.VFX.VisualEffectResource();
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    res.SetValueSheet(new UnityEditor.VFX.VFXExpressionValueContainerDesc[]
+                    {
+                        new UnityEditor.VFX.VFXExpressionValueContainerDesc<SkinnedMeshRenderer> { expressionIndex = 0, value = null },
+                    }));
+            }
+            finally
+            {
+                Object.DestroyImmediate(res);
+            }
+        }
     }
 }

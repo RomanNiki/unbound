@@ -1176,7 +1176,7 @@ namespace Unbound.Runtime
             if (type.IsGenericType) type = type.GetGenericTypeDefinition();
             if (Unbound.MonoTypeNames.TryShortAssemblyName(type, out var mono)) return mono;
             var assembly = type.Assembly;
-            if (assembly == typeof(Vector3).Assembly)
+            if (EditorHooks.IsEngineOrEditorAssembly(assembly))
                 return s_EngineModules.TryGetValue(type, out var module) ? module
                     : throw new NotSupportedException($"Unbound does not write [SerializeReference] type arguments of the engine's {type.FullName} yet (its Unity module is not known).");
             var name = assembly.GetName().Name;

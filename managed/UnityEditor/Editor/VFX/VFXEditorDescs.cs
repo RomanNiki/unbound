@@ -484,6 +484,7 @@ namespace UnityEditor.VFX
                         else dst.Add(new Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<Mesh> { expressionIndex = v.expressionIndex, value = v.value });
                         break;
                     case VFXExpressionValueContainerDesc<SkinnedMeshRenderer> v:
+                        if (copyCurves) throw new InvalidOperationException("Unknown VFXExpressionValueContainerDesc type : " + entry.GetType());
                         dst.Add(new Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<SkinnedMeshRenderer> { expressionIndex = v.expressionIndex, value = v.value });
                         break;
                     case VFXExpressionObjectValueContainerDesc<Texture> v:

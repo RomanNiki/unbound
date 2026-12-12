@@ -410,6 +410,7 @@ namespace Unbound.Runtime
         {
             var assemblies = new HashSet<Assembly>(ReferenceEqualityComparer.Instance)
             {
+                typeof(Material).Assembly,
                 typeof(MaterialValidation).Assembly,
                 editorType.Assembly,
             };
