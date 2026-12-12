@@ -121,14 +121,14 @@ const SCRIPT_CLASS_CACHE_FILE: &str = "script-classes-v1.bin";
 const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CachedScriptClass {
-    mtime_ns: u128,
-    len: u64,
-    ino: u64,
-    class: Option<(String, String)>,
+pub(crate) struct CachedScriptClass {
+    pub(crate) mtime_ns: u128,
+    pub(crate) len: u64,
+    pub(crate) ino: u64,
+    pub(crate) class: Option<(String, String)>,
 }
 
-struct ScriptClassCache {
+pub(crate) struct ScriptClassCache {
     path: PathBuf,
     recorded_at_ns: u128,
     entries: HashMap<String, CachedScriptClass>,
@@ -141,7 +141,7 @@ fn now_unix_ns() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-fn script_file_stamp(file: &Path) -> Option<(u128, u64, u64)> {
+pub(crate) fn script_file_stamp(file: &Path) -> Option<(u128, u64, u64)> {
     let stat = std::fs::metadata(file).ok()?;
     let mtime_ns = stat
         .modified()
@@ -159,7 +159,7 @@ fn script_file_stamp(file: &Path) -> Option<(u128, u64, u64)> {
 }
 
 impl ScriptClassCache {
-    fn load(imports_dir: &Path) -> Self {
+    pub(crate) fn load(imports_dir: &Path) -> Self {
         let path = imports_dir.join(SCRIPT_CLASS_CACHE_FILE);
         let (recorded_at_ns, entries) = std::fs::read(&path)
             .ok()
@@ -238,7 +238,11 @@ impl ScriptClassCache {
         cursor.is_empty().then_some((recorded_at_ns, entries))
     }
 
-    fn lookup(&self, key: &str, stamp: (u128, u64, u64)) -> Option<Option<(String, String)>> {
+    pub(crate) fn lookup(
+        &self,
+        key: &str,
+        stamp: (u128, u64, u64),
+    ) -> Option<Option<(String, String)>> {
         let entry = self.entries.get(key)?;
         if entry.mtime_ns != stamp.0 || entry.len != stamp.1 || entry.ino != stamp.2 {
             return None;
@@ -249,7 +253,7 @@ impl ScriptClassCache {
         Some(entry.class.clone())
     }
 
-    fn insert(&mut self, key: String, entry: CachedScriptClass) {
+    pub(crate) fn insert(&mut self, key: String, entry: CachedScriptClass) {
         let racy = self.recorded_at_ns.saturating_sub(entry.mtime_ns) < RACY_MTIME_MARGIN_NS;
         if self.entries.get(&key) != Some(&entry) || racy {
             self.entries.insert(key, entry);
@@ -257,7 +261,7 @@ impl ScriptClassCache {
         }
     }
 
-    fn save(&mut self) -> Result<()> {
+    pub(crate) fn save(&mut self) -> Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         if !self.dirty {

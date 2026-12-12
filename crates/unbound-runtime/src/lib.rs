@@ -24,6 +24,7 @@ pub mod native_api;
 pub use unbound_plugin_api as plugin_api;
 mod plugin_import;
 pub mod presentation;
+pub mod prewarm;
 pub mod realtime_gi;
 pub mod render_commands;
 pub mod render_protocol;

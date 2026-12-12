@@ -466,6 +466,16 @@ impl AssetCache {
         self.blob_path(kind, key).is_ok_and(|path| path.is_file())
     }
 
+    /// Returns the on-disk size in bytes of the cached entry or auxiliary blob for `(kind, key)`,
+    /// or `None` if the key is invalid or the file does not exist.
+    pub fn blob_size(&self, kind: &str, key: &str) -> Option<u64> {
+        let path = self.blob_path(kind, key).ok()?;
+        fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+    }
+
     fn blob_path(&self, kind: &str, key: &str) -> Result<PathBuf> {
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("invalid cache blob key");

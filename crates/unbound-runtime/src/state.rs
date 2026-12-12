@@ -203,7 +203,7 @@ struct CachedModel {
     uploaded_meshes: HashSet<usize>,
 }
 
-struct ModelCache {
+pub(crate) struct ModelCache {
     entries: HashMap<Guid, CachedModel>,
     total_bytes: usize,
     clock: u64,
@@ -214,7 +214,7 @@ struct ModelCache {
 }
 
 impl ModelCache {
-    fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
@@ -224,7 +224,7 @@ impl ModelCache {
         }
     }
 
-    fn get(&mut self, guid: Guid) -> Option<Arc<unbound_assets::ImportedModel>> {
+    pub(crate) fn get(&mut self, guid: Guid) -> Option<Arc<unbound_assets::ImportedModel>> {
         let entry = self.entries.get_mut(&guid)?;
         self.clock += 1;
         entry.last_used = self.clock;
@@ -232,7 +232,7 @@ impl ModelCache {
         Some(entry.model.clone())
     }
 
-    fn insert(&mut self, guid: Guid, model: Arc<unbound_assets::ImportedModel>) {
+    pub(crate) fn insert(&mut self, guid: Guid, model: Arc<unbound_assets::ImportedModel>) {
         let bytes = estimate_model_bytes(&model);
         if let Some(old) = self.entries.remove(&guid) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
@@ -448,14 +448,14 @@ struct AudioMetaIndex {
     entries: HashMap<String, CachedAudioMeta>,
 }
 
-struct AudioMetaCache {
+pub(crate) struct AudioMetaCache {
     path: PathBuf,
     entries: HashMap<String, CachedAudioMeta>,
     dirty: bool,
 }
 
 impl AudioMetaCache {
-    fn load(imports_dir: &Path) -> Self {
+    pub(crate) fn load(imports_dir: &Path) -> Self {
         let path = imports_dir.join(AUDIO_META_CACHE_FILE);
         let entries = std::fs::read(&path)
             .ok()
@@ -470,11 +470,15 @@ impl AudioMetaCache {
         }
     }
 
-    fn get(&self, key: &str) -> Option<crate::audio::protocol::AudioClipInfo> {
+    pub(crate) fn get(&self, key: &str) -> Option<crate::audio::protocol::AudioClipInfo> {
         self.entries.get(key).copied().map(Into::into)
     }
 
-    fn insert(&mut self, key: String, info: crate::audio::protocol::AudioClipInfo) {
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: String, info: crate::audio::protocol::AudioClipInfo) {
         let meta = CachedAudioMeta::from(info);
         if self.entries.get(&key) != Some(&meta) {
             self.entries.insert(key, meta);
@@ -482,7 +486,8 @@ impl AudioMetaCache {
         }
     }
 
-    fn save(&mut self) -> Result<()> {
+    pub(crate) fn save(&mut self) -> Result<()> {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         if !self.dirty {
             return Ok(());
         }
@@ -494,13 +499,40 @@ impl AudioMetaCache {
             entries: self.entries.clone(),
         };
         let bytes = serde_json::to_vec(&index)?;
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
-            .with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &self.path)?;
+            .with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+        if let Err(err) =
+            std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &self.path))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         self.dirty = false;
         Ok(())
+    }
+}
+
+pub(crate) fn audio_clip_info_from_imported(
+    imported: &unbound_assets::ImportedAudio,
+) -> crate::audio::protocol::AudioClipInfo {
+    use unbound_assets::audio::LoadType;
+    let settings = &imported.settings;
+    crate::audio::protocol::AudioClipInfo {
+        frames: imported.frames() as i32,
+        channels: imported.channels as i32,
+        frequency: imported.sample_rate as i32,
+        load_type: match settings.sample.load_type {
+            LoadType::DecompressOnLoad => 0,
+            LoadType::CompressedInMemory => 1,
+            LoadType::Streaming => 2,
+        },
+        preload: settings.sample.preload_audio_data as i32,
+        load_in_background: settings.load_in_background as i32,
+        ambisonic: settings.ambisonic as i32,
+        compression_format: settings.sample.compression_format,
+        is_tracker: imported.is_tracker as i32,
     }
 }
 
@@ -586,20 +618,7 @@ impl RuntimeState {
         // `db_fingerprint` as `update_db`) so a concurrent `update_db` cannot race and get
         // overwritten with a stale fingerprint.
         let db = self.db.read_or_recover();
-        let mut entries: Vec<(&str, u128)> = db
-            .iter()
-            .filter(|a| !a.is_folder)
-            .map(|a| (a.path.as_str(), a.guid.0))
-            .collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"unbound-db-fp-v1\0");
-        for (path, guid) in entries {
-            hasher.update(&(path.len() as u32).to_le_bytes());
-            hasher.update(path.as_bytes());
-            hasher.update(&guid.to_le_bytes());
-        }
-        let fp = *hasher.finalize().as_bytes();
+        let fp = compute_db_fingerprint(&db);
         *self.db_fingerprint.write_or_recover() = Some(fp);
         fp
     }
@@ -1270,7 +1289,7 @@ fn resources_keys(path: &str) -> Vec<String> {
 }
 
 /// What the managed side asks about an asset: how it loads.
-fn asset_kind(path: &str) -> &'static str {
+pub(crate) fn asset_kind(path: &str) -> &'static str {
     if unbound_project::assetdb::is_special_default_imported_folder(path) {
         return "unknown";
     }
@@ -3429,7 +3448,7 @@ fn read_header_prefix(file: &Path) -> Result<(u64, [u8; 64], usize)> {
 
 /// Checks whether `file` starts with a Unity binary SerializedFile header by reading only its
 /// leading 64 bytes (avoiding a redundant full-file read on YAML `.asset` files).
-fn is_binary_asset_file(file: &Path) -> Result<bool> {
+pub(crate) fn is_binary_asset_file(file: &Path) -> Result<bool> {
     let (size, head, n) = read_header_prefix(file)?;
     Ok(unbound_assets::serialized::looks_like_binary_header(
         &head[..n],
@@ -3453,7 +3472,7 @@ impl std::error::Error for NotBinarySerializedFile {}
 
 /// Raw byte buffer encoded via serde's byte-slice path for fast postcard serialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RawBytes(Vec<u8>);
+pub(crate) struct RawBytes(pub(crate) Vec<u8>);
 
 impl serde::Serialize for RawBytes {
     fn serialize<S: serde::Serializer>(
@@ -3492,7 +3511,7 @@ impl<'de> serde::Deserialize<'de> for RawBytes {
 }
 
 /// Content-addressed importer caching pre-encoded `YBinary` bytes of binary `.asset` files.
-struct BinaryAssetDocsImporter;
+pub(crate) struct BinaryAssetDocsImporter;
 
 impl unbound_assets::Importer for BinaryAssetDocsImporter {
     type Output = RawBytes;
@@ -3530,7 +3549,7 @@ fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8
 
 /// Cache kind for pre-flattened YAML scenes, prefabs, and large `.asset` documents encoded as
 /// `YBinary`.
-const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
+pub(crate) const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
 /// Session-scoped on-disk cache kind for scenes whose prefab/model dependencies invoke active
 /// postprocessors or scripted importers; overwritten per file path and validated by
 /// `session_nonce` + `postprocess_key` + `root_hash` + dep hashes so zero extra RAM is retained
@@ -3539,7 +3558,7 @@ const YAML_DOCS_SESSION_CACHE_KIND: &str = "yaml-docs-session";
 /// Bump whenever [`CachedYamlMeta`] layout, flattening output, or invalidation rules change.
 const YAML_DOCS_FORMAT_VERSION: u32 = 10;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
-const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
+pub(crate) const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 
 fn next_session_nonce() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -3553,14 +3572,14 @@ fn next_session_nonce() -> u64 {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct CachedMaskDep {
-    guid: u128,
-    path: Option<PathBuf>,
-    hash: Option<[u8; 32]>,
+pub(crate) struct CachedMaskDep {
+    pub(crate) guid: u128,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) hash: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-enum CachedYamlDep {
+pub(crate) enum CachedYamlDep {
     Prefab {
         guid: u128,
         path: PathBuf,
@@ -3590,20 +3609,20 @@ enum CachedYamlDep {
 /// `yaml-docs-session` blobs (payload is [`RawBytes`]) and reused as the validation token for
 /// the opt-in Play Mode decoded-document RAM cache.
 #[derive(Clone, Serialize, Deserialize)]
-struct CachedYamlMeta {
-    root_hash: [u8; 32],
-    deps: Vec<CachedYamlDep>,
+pub(crate) struct CachedYamlMeta {
+    pub(crate) root_hash: [u8; 32],
+    pub(crate) deps: Vec<CachedYamlDep>,
     /// Present when `deps` includes at least one [`CachedYamlDep::Model`] or
     /// [`CachedYamlDep::SessionFile`]: captures the `ModelImporter` options key and `AssetDb`
     /// fingerprint used when synthesizing prefab documents.
-    model_options_key: Option<String>,
-    db_fingerprint: Option<[u8; 32]>,
+    pub(crate) model_options_key: Option<String>,
+    pub(crate) db_fingerprint: Option<[u8; 32]>,
     /// Present for session-scoped entries (`YAML_DOCS_SESSION_CACHE_KIND`).
-    session_nonce: Option<u64>,
+    pub(crate) session_nonce: Option<u64>,
     /// Monotonic session epoch guarding in-memory import settings, prefab writes, postprocessors,
     /// and scripted importer registrations.
-    session_epoch: Option<u64>,
-    postprocess_key: Option<String>,
+    pub(crate) session_epoch: Option<u64>,
+    pub(crate) postprocess_key: Option<String>,
 }
 
 fn yaml_docs_session_cache_key(file: &Path) -> String {
@@ -3623,7 +3642,7 @@ fn is_prefab_file(file: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
 }
 
-fn should_cache_yaml_file(file: &Path) -> bool {
+pub(crate) fn should_cache_yaml_file(file: &Path) -> bool {
     if file
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("unity"))
@@ -3636,11 +3655,11 @@ fn should_cache_yaml_file(file: &Path) -> bool {
 /// Whether `file` may have an on-disk `yaml-docs` cache entry: scenes, files at or above
 /// [`YAML_DOCS_MIN_CACHE_BYTES`], and `.prefab` files (whose variants can be small on disk yet
 /// expand large base prefabs or models).
-fn may_cache_yaml_file(file: &Path) -> bool {
+pub(crate) fn may_cache_yaml_file(file: &Path) -> bool {
     is_prefab_file(file) || should_cache_yaml_file(file)
 }
 
-fn yaml_docs_cache_key(file: &Path, root_hash: &[u8; 32]) -> String {
+pub(crate) fn yaml_docs_cache_key(file: &Path, root_hash: &[u8; 32]) -> String {
     yaml_docs_cache_key_with_version_and_identity(
         file,
         root_hash,
@@ -3680,18 +3699,11 @@ fn yaml_docs_cache_key_with_version_and_identity(
     hasher.finalize().to_hex().to_string()
 }
 
-fn collect_model_mask_deps(
-    s: &RuntimeState,
+fn collect_model_mask_deps_from_model(
+    imports: &AssetCache,
     db: &AssetDb,
-    guid: Guid,
-    file: &Path,
-    meta_path: &Path,
-) -> Option<Vec<CachedMaskDep>> {
-    let model = s.models.lock_or_recover().get(guid).or_else(|| {
-        s.imports
-            .get_or_import(&s.model_importer, file, meta_path)
-            .ok()
-    })?;
+    model: &unbound_assets::ImportedModel,
+) -> Vec<CachedMaskDep> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for clip in &model.clips {
@@ -3704,7 +3716,7 @@ fn collect_model_mask_deps(
         {
             match db.by_guid(mask_guid) {
                 Some(mask_asset) => {
-                    let hash = s.imports.content_hash_of(&mask_asset.file).ok();
+                    let hash = imports.content_hash_of(&mask_asset.file).ok();
                     out.push(CachedMaskDep {
                         guid: mask_guid.0,
                         path: Some(mask_asset.file.clone()),
@@ -3719,10 +3731,25 @@ fn collect_model_mask_deps(
             }
         }
     }
-    Some(out)
+    out
 }
 
-fn mask_deps_valid(s: &RuntimeState, db: &AssetDb, mask_deps: &[CachedMaskDep]) -> bool {
+fn collect_model_mask_deps(
+    s: &RuntimeState,
+    db: &AssetDb,
+    guid: Guid,
+    file: &Path,
+    meta_path: &Path,
+) -> Option<Vec<CachedMaskDep>> {
+    let model = s.models.lock_or_recover().get(guid).or_else(|| {
+        s.imports
+            .get_or_import(&s.model_importer, file, meta_path)
+            .ok()
+    })?;
+    Some(collect_model_mask_deps_from_model(&s.imports, db, &model))
+}
+
+fn mask_deps_valid_with(imports: &AssetCache, db: &AssetDb, mask_deps: &[CachedMaskDep]) -> bool {
     for mask in mask_deps {
         match (&mask.path, db.by_guid(Guid(mask.guid))) {
             (None, None) => {}
@@ -3730,7 +3757,7 @@ fn mask_deps_valid(s: &RuntimeState, db: &AssetDb, mask_deps: &[CachedMaskDep]) 
                 if asset.file != *expected_path {
                     return false;
                 }
-                if s.imports.content_hash_of(expected_path).ok() != mask.hash {
+                if imports.content_hash_of(expected_path).ok() != mask.hash {
                     return false;
                 }
             }
@@ -3738,6 +3765,161 @@ fn mask_deps_valid(s: &RuntimeState, db: &AssetDb, mask_deps: &[CachedMaskDep]) 
         }
     }
     true
+}
+
+fn mask_deps_valid(s: &RuntimeState, db: &AssetDb, mask_deps: &[CachedMaskDep]) -> bool {
+    mask_deps_valid_with(&s.imports, db, mask_deps)
+}
+
+/// Validates a persistent `yaml-docs` [`CachedYamlMeta`] header outside an active [`RuntimeState`]
+/// (used by upfront pre-warming to verify warm cache entries in O(1) without decompressing).
+pub(crate) fn cached_yaml_meta_valid_standalone(
+    imports: &AssetCache,
+    db: &AssetDb,
+    model_importer: &unbound_assets::ModelImporter,
+    db_fp: &[u8; 32],
+    cached: &CachedYamlMeta,
+    expected_root_hash: &[u8; 32],
+) -> bool {
+    if cached.root_hash != *expected_root_hash
+        || cached.session_nonce.is_some()
+        || cached.session_epoch.is_some()
+        || cached.postprocess_key.is_some()
+    {
+        return false;
+    }
+    if let Some(expected_opts) = &cached.model_options_key {
+        use unbound_assets::Importer;
+        if model_importer.options_key() != *expected_opts {
+            return false;
+        }
+    }
+    if let Some(expected_fp) = cached.db_fingerprint
+        && *db_fp != expected_fp
+    {
+        return false;
+    }
+    for dep in &cached.deps {
+        match dep {
+            CachedYamlDep::Prefab { guid, path, hash } => {
+                let Some(asset) = db.by_guid(Guid(*guid)) else {
+                    return false;
+                };
+                if asset.file != *path || asset.importer.as_deref() == Some("ScriptedImporter") {
+                    return false;
+                }
+                if imports.content_hash_of(path).ok().as_ref() != Some(hash) {
+                    return false;
+                }
+            }
+            CachedYamlDep::Model {
+                guid,
+                path,
+                entry_key,
+                mask_deps,
+            } => {
+                let Some(asset) = db.by_guid(Guid(*guid)) else {
+                    return false;
+                };
+                if asset.file != *path || asset.importer.as_deref() == Some("ScriptedImporter") {
+                    return false;
+                }
+                let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+                if imports
+                    .entry_key(model_importer, path, &meta_path)
+                    .ok()
+                    .as_deref()
+                    != Some(entry_key.as_str())
+                {
+                    return false;
+                }
+                if !mask_deps_valid_with(imports, db, mask_deps) {
+                    return false;
+                }
+            }
+            CachedYamlDep::SessionFile { .. } => return false,
+            CachedYamlDep::Missing { guid } => {
+                if db.by_guid(Guid(*guid)).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Builds a persistent `yaml-docs` [`CachedYamlMeta`] header outside an active [`RuntimeState`]
+/// for upfront pre-warming. Returns `None` if any dependency cannot be persistently cached (e.g.
+/// scripted importers or missing prefab markers).
+pub(crate) fn build_standalone_yaml_meta(
+    imports: &AssetCache,
+    db: &AssetDb,
+    model_importer: &unbound_assets::ModelImporter,
+    db_fp: [u8; 32],
+    root_hash: [u8; 32],
+    deps: &[Guid],
+    lookup_model: impl Fn(Guid, &Path, &Path) -> Option<Arc<unbound_assets::ImportedModel>>,
+) -> Option<CachedYamlMeta> {
+    let mut cached_deps = Vec::with_capacity(deps.len());
+    let mut has_model = false;
+    for &guid in deps {
+        match db.by_guid(guid) {
+            None => cached_deps.push(CachedYamlDep::Missing { guid: guid.0 }),
+            Some(asset) => {
+                if asset.importer.as_deref() == Some("ScriptedImporter") {
+                    return None;
+                }
+                if asset
+                    .file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+                {
+                    let hash = imports.content_hash_of(&asset.file).ok()?;
+                    cached_deps.push(CachedYamlDep::Prefab {
+                        guid: guid.0,
+                        path: asset.file.clone(),
+                        hash,
+                    });
+                    continue;
+                }
+                let is_model = asset
+                    .file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        unbound_assets::model::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())
+                    });
+                if is_model {
+                    let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    let entry_key = imports
+                        .entry_key(model_importer, &asset.file, &meta_path)
+                        .ok()?;
+                    let model = lookup_model(guid, &asset.file, &meta_path)?;
+                    let mask_deps = collect_model_mask_deps_from_model(imports, db, &model);
+                    has_model = true;
+                    cached_deps.push(CachedYamlDep::Model {
+                        guid: guid.0,
+                        path: asset.file.clone(),
+                        entry_key,
+                        mask_deps,
+                    });
+                    continue;
+                }
+                // Non-prefab, non-model dependency (e.g. SpeedTree): leave for session runtime.
+                return None;
+            }
+        }
+    }
+    use unbound_assets::Importer;
+    Some(CachedYamlMeta {
+        root_hash,
+        deps: cached_deps,
+        model_options_key: has_model.then(|| model_importer.options_key()),
+        db_fingerprint: has_model.then_some(db_fp),
+        session_nonce: None,
+        session_epoch: None,
+        postprocess_key: None,
+    })
 }
 
 fn cached_yaml_meta_valid(
@@ -4307,7 +4489,6 @@ fn prefetch_audio_clip(
     file: &Path,
     meta: &Path,
 ) {
-    use unbound_assets::audio::LoadType;
     if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         return;
     }
@@ -4326,22 +4507,7 @@ fn prefetch_audio_clip(
     if s.scene_prefetch.lock_or_recover().is_cancelled(generation) {
         return;
     }
-    let settings = &imported.settings;
-    let info = crate::audio::protocol::AudioClipInfo {
-        frames: imported.frames() as i32,
-        channels: imported.channels as i32,
-        frequency: imported.sample_rate as i32,
-        load_type: match settings.sample.load_type {
-            LoadType::DecompressOnLoad => 0,
-            LoadType::CompressedInMemory => 1,
-            LoadType::Streaming => 2,
-        },
-        preload: settings.sample.preload_audio_data as i32,
-        load_in_background: settings.load_in_background as i32,
-        ambisonic: settings.ambisonic as i32,
-        compression_format: settings.sample.compression_format,
-        is_tracker: imported.is_tracker as i32,
-    };
+    let info = audio_clip_info_from_imported(&imported);
     s.audio_meta
         .lock_or_recover()
         .insert(entry_key.clone(), info);
@@ -6323,6 +6489,24 @@ impl RuntimeState {
     }
 }
 
+/// Deterministic content fingerprint of all non-folder `(path, guid)` entries in `db`.
+pub(crate) fn compute_db_fingerprint(db: &AssetDb) -> [u8; 32] {
+    let mut entries: Vec<(&str, u128)> = db
+        .iter()
+        .filter(|a| !a.is_folder)
+        .map(|a| (a.path.as_str(), a.guid.0))
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-db-fp-v1\0");
+    for (path, guid) in entries {
+        hasher.update(&(path.len() as u32).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(&guid.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// The name a ShaderLab file declares: `Shader "Group/Name"` (case-insensitive, after any BOM,
 /// comments, or leading include blocks).
 fn declared_shader_name(text: &str) -> Option<&str> {
@@ -6331,7 +6515,7 @@ fn declared_shader_name(text: &str) -> Option<&str> {
 
 /// Whether the project renders in gamma color space (ProjectSettings' m_ActiveColorSpace 0, the
 /// default when it is missing).
-fn project_in_gamma_space(project: &Project) -> bool {
+pub(crate) fn project_in_gamma_space(project: &Project) -> bool {
     let text = std::fs::read_to_string(project.root.join("ProjectSettings/ProjectSettings.asset"))
         .unwrap_or_default();
     let space = unbound_yaml::parse_documents(&text)
@@ -6357,6 +6541,11 @@ static GPU_BC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 pub fn set_gpu_bc7(supported: bool) {
     let compress = supported && std::env::var_os("UNBOUND_NO_TEXTURE_COMPRESSION").is_none();
     GPU_BC.store(compress, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the active render device samples BC1-BC7 block-compressed textures.
+pub fn gpu_bc7() -> bool {
+    GPU_BC.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Bitmask flags for optional GPU shader-stage and rasterizer capabilities reported by the active

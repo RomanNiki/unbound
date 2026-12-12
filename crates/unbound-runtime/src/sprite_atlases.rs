@@ -34,7 +34,7 @@ const PAGE_BLOB_VERSION: u32 = 2;
 ///
 /// Packing an atlas holds its uncompressed member textures and working page buffers in RAM at
 /// once; bounding concurrency keeps peak RSS low on high-core hosts while staying parallel.
-const MAX_PACK_CONCURRENCY: usize = 2;
+pub(crate) const MAX_PACK_CONCURRENCY: usize = 2;
 
 /// The atlases packed for Play mode, by asset path.
 #[derive(Debug, Default)]
@@ -453,6 +453,85 @@ pub fn pack_all(
     set
 }
 
+/// Partitions `paths` into `(masters, variants)` by inspecting only each atlas's own header
+/// definition in parallel (skipping folder-packable expansion against `db`), so upfront
+/// pre-warming can pack master atlases before variants in O(atlases) time.
+pub(crate) fn partition_masters_and_variants(
+    paths: &[String],
+    db: &AssetDb,
+) -> (Vec<String>, Vec<String>) {
+    use rayon::prelude::*;
+    let classified: Vec<(String, bool)> = paths
+        .par_iter()
+        .filter_map(|path| {
+            let asset = db.by_path(path)?;
+            let is_v1 = !asset
+                .file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
+            let is_variant = std::fs::read(&asset.file)
+                .ok()
+                .and_then(|bytes| {
+                    let meta = if is_v1 {
+                        Value::Null
+                    } else {
+                        std::fs::read_to_string(meta_path(&asset.file))
+                            .ok()
+                            .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
+                            .unwrap_or_default()
+                    };
+                    definition(&asset.file, &bytes, &meta).ok()
+                })
+                .is_some_and(|def| def.variant.is_some());
+            Some((path.clone(), is_variant))
+        })
+        .collect();
+    let mut masters = Vec::new();
+    let mut variants = Vec::new();
+    for (path, is_variant) in classified {
+        if is_variant {
+            variants.push(path);
+        } else {
+            masters.push(path);
+        }
+    }
+    (masters, variants)
+}
+
+/// Pre-warms a single Play-mode sprite atlas into `cache` without retaining its packed buffers in
+/// RAM. Returns `(Outcome::Hit, 0)` when the atlas cache entry is already present on disk, or
+/// `(Outcome::Imported, bytes_cached)` after packing and caching it.
+pub(crate) fn prewarm_one(
+    path: &str,
+    db: &AssetDb,
+    textures: &TextureImporter,
+    cache: &AssetCache,
+) -> Result<(unbound_assets::cache::Outcome, u64)> {
+    let asset = db
+        .by_path(path)
+        .with_context(|| format!("sprite atlas {path} not found in asset database"))?;
+    let meta = meta_path(&asset.file);
+    let importer = AtlasImporter {
+        db,
+        textures,
+        cache,
+    };
+    let key = cache.entry_key(&importer, &asset.file, &meta)?;
+    if cache.has_blob(AtlasImporter::KIND, &key) {
+        return Ok((unbound_assets::cache::Outcome::Hit, 0));
+    }
+    let (packed, outcome) = cache.get_or_import_traced(&importer, &asset.file, &meta)?;
+    let mut bytes = cache.blob_size(AtlasImporter::KIND, &key).unwrap_or(0);
+    for page in &packed.pages {
+        bytes = bytes.saturating_add(cache.blob_size(PAGE_BLOB_KIND, &page.blob).unwrap_or(0));
+        for sec in &page.secondary {
+            bytes = bytes.saturating_add(cache.blob_size(PAGE_BLOB_KIND, &sec.blob).unwrap_or(0));
+        }
+    }
+    drop(packed);
+    Ok((outcome, bytes))
+}
+
 /// Resolves an atlas page key (`<atlas guid>:<page>` or `<atlas guid>:<page>?<property>`) to its
 /// cached page blob key without performing disk I/O.
 pub fn page_blob(set: &AtlasSet, key: &str) -> Result<String> {
@@ -738,10 +817,16 @@ fn render_mesh(sprite: &SpriteDef) -> (Vec<[f32; 2]>, Vec<u16>) {
 
 /// The secondary textures a texture's `.meta` names (its sprite sheet's `secondaryTextures`).
 fn secondary_guids(meta: &Path) -> Vec<Guid> {
-    let Some(value) = std::fs::read_to_string(meta)
-        .ok()
-        .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
-    else {
+    let Ok(text) = std::fs::read_to_string(meta) else {
+        return Vec::new();
+    };
+    let Some((_, rest)) = text.split_once("secondaryTextures:") else {
+        return Vec::new();
+    };
+    if rest.trim_start_matches([' ', '\t']).starts_with("[]") {
+        return Vec::new();
+    }
+    let Ok(value) = unbound_yaml::parse_meta_value(&text) else {
         return Vec::new();
     };
     value
