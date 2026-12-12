@@ -148,7 +148,7 @@ namespace UnityEngine.TextCore.LowLevel
 
         static IEnumerable<GlyphPairAdjustmentRecord> ReadLegacyPairs(bool unscaled)
         {
-            string req = $"{{\"handle\":{s_Face.Handle},\"pixels\":{FaceSize},\"unscaled\":{(unscaled ? "true" : "false")}}}";
+            string req = System.FormattableString.Invariant($"{{\"handle\":{s_Face.Handle},\"pixels\":{FaceSize},\"unscaled\":{(unscaled ? "true" : "false")}}}");
             string reply = Native.Call("font-legacy-kerning", req);
             var list = new List<GlyphPairAdjustmentRecord>();
             using (var doc = JsonDocument.Parse(reply))

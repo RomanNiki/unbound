@@ -107,6 +107,52 @@ pub fn dilate_transparent_edges_rgba8(rgba: &mut [u8], width: u32, height: u32) 
     }
 }
 
+/// Maps a packed `.utex` pixel format and color space to the `unbound_render::protocol::texture_format`
+/// wire code shared by iOS and Android unified renderers.
+pub fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool) -> i32 {
+    use unbound_bundle::utex::UtexFormat as U;
+    match (fmt, srgb) {
+        (U::Rgba8, true) => 0,  // texture_format::SRGB_RGBA8
+        (U::Rgba8, false) => 1, // texture_format::LINEAR_RGBA8
+        (U::Etc2Rgb8, true) => 65,
+        (U::Etc2Rgb8, false) => 66,
+        (U::Etc2Rgba8, true) => 67,
+        (U::Etc2Rgba8, false) => 68,
+        (U::Astc4x4, true) => 47,
+        (U::Astc4x4, false) => 53,
+        (U::Astc6x6, true) => 49,
+        (U::Astc6x6, false) => 55,
+        (U::Astc8x8, true) => 50,
+        (U::Astc8x8, false) => 56,
+    }
+}
+
+/// Flattens decoded `.utex` mip chains into the contiguous byte layout expected by
+/// `unbound_render::resources::upload_texture_with_packed`.
+///
+/// For 2D textures (`is_cube == false`) this concatenates `[mip0, mip1, ...]`. For square cubemaps
+/// (`is_cube == true`), packed `.utex` currently stores one 2D mip chain which is replicated in
+/// **face-major, mip-minor** order (`for face in 0..6 { for mip in mips { ... } }`), matching
+/// `upload_texture_with_packed`'s `layer`-outer, `level`-inner consumption.
+pub fn pack_utex_mips(mips: &[unbound_bundle::utex::UtexMip], is_cube: bool) -> Vec<u8> {
+    let single_face_bytes: usize = mips.iter().map(|m| m.data.len()).sum();
+    if is_cube {
+        let mut buf = Vec::with_capacity(single_face_bytes.saturating_mul(6));
+        for _ in 0..6 {
+            for mip in mips {
+                buf.extend_from_slice(&mip.data);
+            }
+        }
+        buf
+    } else {
+        let mut buf = Vec::with_capacity(single_face_bytes);
+        for mip in mips {
+            buf.extend_from_slice(&mip.data);
+        }
+        buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +173,33 @@ mod tests {
         let mut rgba = vec![200, 100, 50, 255, 0, 0, 0, 0];
         dilate_transparent_edges_rgba8(&mut rgba, 2, 1);
         assert_eq!(&rgba[4..8], &[200, 100, 50, 0]);
+    }
+
+    #[test]
+    fn pack_utex_mips_lays_out_cubemaps_face_major_mip_minor() {
+        let mips = vec![
+            unbound_bundle::utex::UtexMip {
+                width: 4,
+                height: 4,
+                data: vec![0xAA, 0xAB, 0xAC, 0xAD],
+            },
+            unbound_bundle::utex::UtexMip {
+                width: 2,
+                height: 2,
+                data: vec![0xBB, 0xBC],
+            },
+        ];
+        let flat_2d = pack_utex_mips(&mips, false);
+        assert_eq!(flat_2d, vec![0xAA, 0xAB, 0xAC, 0xAD, 0xBB, 0xBC]);
+
+        let cube = pack_utex_mips(&mips, true);
+        assert_eq!(cube.len(), 6 * 6);
+        for face in 0..6 {
+            let start = face * 6;
+            assert_eq!(
+                &cube[start..start + 6],
+                &[0xAA, 0xAB, 0xAC, 0xAD, 0xBB, 0xBC]
+            );
+        }
     }
 }

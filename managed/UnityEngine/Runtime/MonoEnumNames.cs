@@ -33,7 +33,8 @@ namespace Unbound
                 Code = Type.GetTypeCode(Enum.GetUnderlyingType(type));
                 Flags = type.IsDefined(typeof(FlagsAttribute), false);
                 var fields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                Array.Sort(fields, (a, b) => Unbound.FrameworkCompat.get_MetadataToken(a).CompareTo(Unbound.FrameworkCompat.get_MetadataToken(b))); // declaration order
+                if (fields.Length > 1 && fields[0].HasMetadataToken())
+                    Array.Sort(fields, (a, b) => a.MetadataToken.CompareTo(b.MetadataToken)); // declaration order
                 int count = 0;
                 foreach (var field in fields)
                     if (field.IsLiteral) count++;

@@ -46,7 +46,6 @@ fn precompiled_state() -> &'static Mutex<PrecompiledHolder> {
 struct GlobalAndroidRender {
     backend: Arc<GpuBackend>,
     latest: Arc<Mutex<Option<Presented>>>,
-    installed: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -57,7 +56,6 @@ impl Default for GlobalAndroidRender {
         Self {
             backend,
             latest: Arc::new(Mutex::new(None)),
-            installed: false,
         }
     }
 }
@@ -85,7 +83,7 @@ pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> 
     let bundle = PrecompiledShaderBundle::decode(bytes)?;
     let shader_count = bundle.shaders.len();
     let variant_count = bundle.variants.len();
-    let shader_names: Vec<String> = bundle.shaders.iter().map(|s| s.name.clone()).collect();
+    let shader_names = bundle.shader_names_with_aliases();
     #[cfg(target_os = "android")]
     let resolver = unbound_shaders::materials::Resolver::new(bundle.build_shader_index(Some(
         unbound_shaders::shaderlab::SelectionRules::Unity6000_0,
@@ -251,47 +249,48 @@ impl AndroidUnifiedRenderer {
         let presenter = SurfacePresenter::new(&resources, surface, (w, h), PresentMode::AutoVsync)?;
 
         {
-            let mut global = global_render().lock().unwrap_or_else(|e| e.into_inner());
-            if !global.installed {
-                let precompiled = precompiled_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .precompiled
-                    .clone();
-                global.backend.enable_direct_mode();
-                let mut caps = unbound_render::install_unity_renderer(
-                    &resources,
-                    &global.backend,
-                    &[],
-                    None,
-                    precompiled,
-                    global.latest.clone(),
-                    None,
-                    false,
-                );
-                // When the adapter cannot render to signed-normalized GBuffer normal targets
-                // (`Rgba8Snorm`), cap `max_color_targets` to 4 so URP uses Forward rendering
-                // instead of corrupting signed normals in a 5-MRT Deferred GBuffer.
-                let snorm_renderable = resources
-                    .adapter
-                    .get_texture_format_features(wgpu::TextureFormat::Rgba8Snorm)
-                    .allowed_usages
-                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
-                if !snorm_renderable {
-                    caps.max_color_targets = caps.max_color_targets.min(4);
-                }
-                GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
-                crate::android_log_info(&format!(
-                    "Unbound: installed unified Android renderer (max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={})",
-                    caps.max_color_targets,
-                    resources
-                        .device
-                        .limits()
-                        .max_color_attachment_bytes_per_sample,
-                    snorm_renderable,
-                ));
-                global.installed = true;
+            // Every newly created `wgpu::Device` (initial launch, resume fallback, or Activity
+            // recreation in the same process) clears `latest` and reinstalls `UnityRenderer` so
+            // `present_frame` never binds a `TextureView` created on a previous device.
+            let global = global_render().lock().unwrap_or_else(|e| e.into_inner());
+            *global.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let precompiled = precompiled_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .precompiled
+                .clone();
+            global.backend.enable_direct_mode();
+            let mut caps = unbound_render::install_unity_renderer(
+                &resources,
+                &global.backend,
+                &[],
+                None,
+                precompiled,
+                global.latest.clone(),
+                None,
+                false,
+            );
+            // When the adapter cannot render to signed-normalized GBuffer normal targets
+            // (`Rgba8Snorm`), cap `max_color_targets` to 4 so URP uses Forward rendering
+            // instead of corrupting signed normals in a 5-MRT Deferred GBuffer.
+            let snorm_renderable = resources
+                .adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba8Snorm)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+            if !snorm_renderable {
+                caps.max_color_targets = caps.max_color_targets.min(4);
             }
+            GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
+            crate::android_log_info(&format!(
+                "Unbound: installed unified Android renderer (max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={})",
+                caps.max_color_targets,
+                resources
+                    .device
+                    .limits()
+                    .max_color_attachment_bytes_per_sample,
+                snorm_renderable,
+            ));
         }
 
         let info = &resources.adapter_info;

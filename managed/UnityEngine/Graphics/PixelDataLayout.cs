@@ -116,7 +116,10 @@ namespace UnityEngine
         static FieldInfo[] Fields(Type type)
         {
             var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Array.Sort(fields, (a, b) => Unbound.FrameworkCompat.get_MetadataToken(a).CompareTo(Unbound.FrameworkCompat.get_MetadataToken(b)));
+            // Under NativeAOT where metadata tokens are absent, preserve Type.GetFields() declaration order
+            // instead of sorting by synthetic name-hash tokens.
+            if (fields.Length > 1 && fields[0].HasMetadataToken())
+                Array.Sort(fields, (a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
             return fields;
         }
 

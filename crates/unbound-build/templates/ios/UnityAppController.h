@@ -153,6 +153,10 @@ void unbound_ios_render_release_material(uint64_t handle);
 int32_t unbound_ios_render_read_pixels(uint64_t texture, int32_t x, int32_t y, int32_t width, int32_t height, int32_t is_float, void* out_buf);
 int32_t unbound_ios_render_read_texture(uint64_t texture, int32_t mip, int32_t layer, int32_t x, int32_t y, int32_t width, int32_t height, int32_t flags, void* out_buf);
 int32_t unbound_ios_render_read_buffer(uint64_t buffer, int64_t offset, int64_t size, void* out_buf);
+uint32_t unbound_ios_render_gpu_shader_caps(void);
+int32_t unbound_ios_font_glyph(uint64_t font, uint32_t codepoint, float size, int32_t style, void* out_info, void* out_buf);
+uint32_t unbound_ios_font_glyph_index(uint64_t font, uint32_t codepoint);
+int32_t unbound_ios_font_render_glyph(uint64_t font, uint32_t glyph, int32_t pixel_size, int32_t load_flags, int32_t render_mode, int32_t padding, void* out_info, void* out_buf);
 int32_t unbound_ios_decode_image(const uint8_t* data, int32_t data_len, int32_t* out_width, int32_t* out_height, int32_t* out_is_jpeg, uint8_t** out_pixels, int32_t* out_pixels_len);
 void unbound_ios_free_bytes(uint8_t* ptr);
 

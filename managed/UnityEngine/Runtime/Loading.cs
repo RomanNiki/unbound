@@ -1366,6 +1366,12 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<string, LoadedFile> s_Files = new Dictionary<string, LoadedFile>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<(string, long), Object> s_Objects = new Dictionary<(string, long), Object>();
+
+        internal static void SetCachedObjectForTests(string guid, long fileId, Object obj)
+        {
+            if (obj == null) s_Objects.Remove((guid, fileId));
+            else s_Objects[(guid, fileId)] = obj;
+        }
         /// <summary>Stable instance IDs remembered per persistent `(guid, fileId)` so an asset
         /// unloaded via `Resources.UnloadAsset` keeps its ID and can be reloaded by
         /// `Resources.InstanceIDToObject` / `EditorUtility.InstanceIDToObject` (measured in

@@ -274,7 +274,7 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Strikes.TryGetValue((handle, pixels), out var strike)) return strike;
             try
             {
-                string reply = Native.Call("font-strike", $"{{\"handle\":{handle},\"pixels\":{pixels}}}");
+                string reply = Native.Call("font-strike", System.FormattableString.Invariant($"{{\"handle\":{handle},\"pixels\":{pixels}}}"));
                 using var doc = JsonDocument.Parse(reply);
                 var r = doc.RootElement;
                 if (r.ValueKind == JsonValueKind.Object)

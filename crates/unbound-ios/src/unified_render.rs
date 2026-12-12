@@ -19,7 +19,7 @@ use unbound_render::{
     device::RenderResources,
     executor::Presented,
     ffi as render_ffi,
-    protocol::{RenderBackend, owned, texture_format},
+    protocol::{RenderBackend, owned},
     surface::{PresentMode, SurfacePresenter},
 };
 
@@ -48,28 +48,20 @@ fn precompiled_state() -> &'static Mutex<PrecompiledHolder> {
 }
 
 #[cfg(target_os = "ios")]
+#[derive(Default)]
 struct IosRenderState {
-    backend: Arc<GpuBackend>,
-    latest: Arc<Mutex<Option<Presented>>>,
     resources: Option<RenderResources>,
     presenter: Option<SurfacePresenter>,
-    installed: bool,
 }
 
+/// Lock-free handles to the shared `GpuBackend` and latest presented frame, kept outside `RENDER`
+/// so `present_latest_frame` never holds the surface/presenter lock across plugin callbacks or
+/// stalls concurrent render FFI calls.
 #[cfg(target_os = "ios")]
-impl Default for IosRenderState {
-    fn default() -> Self {
-        let backend = Arc::new(GpuBackend::new());
-        backend.enable_direct_mode();
-        Self {
-            backend,
-            latest: Arc::new(Mutex::new(None)),
-            resources: None,
-            presenter: None,
-            installed: false,
-        }
-    }
-}
+static BACKEND: OnceLock<Arc<GpuBackend>> = OnceLock::new();
+
+#[cfg(target_os = "ios")]
+static LATEST: OnceLock<Arc<Mutex<Option<Presented>>>> = OnceLock::new();
 
 #[cfg(target_os = "ios")]
 static RENDER: OnceLock<Mutex<IosRenderState>> = OnceLock::new();
@@ -81,11 +73,18 @@ fn render_state() -> &'static Mutex<IosRenderState> {
 
 #[cfg(target_os = "ios")]
 fn backend_arc() -> Arc<GpuBackend> {
-    render_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .backend
+    BACKEND
+        .get_or_init(|| {
+            let backend = Arc::new(GpuBackend::new());
+            backend.enable_direct_mode();
+            backend
+        })
         .clone()
+}
+
+#[cfg(target_os = "ios")]
+fn latest_slot() -> Arc<Mutex<Option<Presented>>> {
+    LATEST.get_or_init(|| Arc::new(Mutex::new(None))).clone()
 }
 
 /// Loads `Data/unbound/shaders.ushader` at iOS boot so `Shader.Find` and `shader-passes` work
@@ -104,7 +103,7 @@ pub fn load_precompiled_shaders(data_dir: &Path) {
         Ok(bundle) => {
             let shader_count = bundle.shaders.len();
             let variant_count = bundle.variants.len();
-            let shader_names: Vec<String> = bundle.shaders.iter().map(|s| s.name.clone()).collect();
+            let shader_names = bundle.shader_names_with_aliases();
             #[cfg(target_os = "ios")]
             let resolver = unbound_shaders::materials::Resolver::new(bundle.build_shader_index(
                 Some(unbound_shaders::shaderlab::SelectionRules::Unity6000_0),
@@ -201,34 +200,36 @@ pub unsafe fn attach_metal_layer(
         PresentMode::AutoVsync,
     )?;
 
-    if !st.installed {
-        let precompiled = precompiled_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .precompiled
-            .clone();
-        st.backend.enable_direct_mode();
-        let caps = unbound_render::install_unity_renderer(
-            &resources,
-            &st.backend,
-            &[],
-            None,
-            precompiled,
-            st.latest.clone(),
-            None,
-            true,
-        );
-        GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
-        crate::ios_log_info(&format!(
-            "installed unified Metal renderer (max_color_targets={}, limits_bytes_per_sample={})",
-            caps.max_color_targets,
-            resources
-                .device
-                .limits()
-                .max_color_attachment_bytes_per_sample,
-        ));
-        st.installed = true;
-    }
+    // Every newly created `wgpu::Device` gets a fresh `UnityRenderer` and empty `latest` slot so
+    // re-attaching after `shutdown()` never presents stale `TextureView`s from a previous device.
+    let latest = latest_slot();
+    *latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let backend = backend_arc();
+    backend.enable_direct_mode();
+    let precompiled = precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precompiled
+        .clone();
+    let caps = unbound_render::install_unity_renderer(
+        &resources,
+        &backend,
+        &[],
+        None,
+        precompiled,
+        latest,
+        None,
+        true,
+    );
+    GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
+    crate::ios_log_info(&format!(
+        "installed unified Metal renderer (max_color_targets={}, limits_bytes_per_sample={})",
+        caps.max_color_targets,
+        resources
+            .device
+            .limits()
+            .max_color_attachment_bytes_per_sample,
+    ));
 
     st.resources = Some(resources);
     st.presenter = Some(presenter);
@@ -247,8 +248,11 @@ pub fn resize(width: u32, height: u32) {
 /// Presents the latest completed frame produced by `UnityRenderer` onto the `CAMetalLayer`.
 #[cfg(target_os = "ios")]
 pub fn present_latest_frame() -> Result<()> {
+    let frame = latest_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut st = render_state().lock().unwrap_or_else(|e| e.into_inner());
-    let frame = st.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(presenter) = st.presenter.as_mut() {
         let _ = presenter.present_frame(frame.as_ref(), |tex| {
             crate::metal_plugin::with_frame_scope(tex, || {
@@ -263,6 +267,7 @@ pub fn present_latest_frame() -> Result<()> {
 #[cfg(target_os = "ios")]
 pub fn shutdown() {
     let mut st = render_state().lock().unwrap_or_else(|e| e.into_inner());
+    *latest_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(presenter) = st.presenter.as_mut() {
         presenter.suspend_surface();
     }
@@ -290,25 +295,6 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
     }
 }
 
-#[cfg(target_os = "ios")]
-fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool) -> i32 {
-    use unbound_bundle::utex::UtexFormat as U;
-    match (fmt, srgb) {
-        (U::Rgba8, true) => texture_format::SRGB_RGBA8,
-        (U::Rgba8, false) => texture_format::LINEAR_RGBA8,
-        (U::Etc2Rgb8, true) => 65,
-        (U::Etc2Rgb8, false) => 66,
-        (U::Etc2Rgba8, true) => 67,
-        (U::Etc2Rgba8, false) => 68,
-        (U::Astc4x4, true) => 47,
-        (U::Astc4x4, false) => 53,
-        (U::Astc6x6, true) => 49,
-        (U::Astc6x6, false) => 55,
-        (U::Astc8x8, true) => 50,
-        (U::Astc8x8, false) => 56,
-    }
-}
-
 /// Imports a packed iOS `.utex` texture by GUID and uploads it directly into `GpuBackend`.
 pub fn import_packed_texture(
     handle: u64,
@@ -329,32 +315,11 @@ pub fn import_packed_texture(
         let filter_mode = utex.filter_mode as i32;
         let wrap = utex.wrap_mode as i32;
         let unity_fmt = utex.format.unity_texture_format();
+        let proto_fmt = unbound_mobile_runtime::assets::utex_to_protocol_format(utex.format, srgb);
 
-        #[cfg(target_os = "ios")]
-        let proto_fmt = utex_to_protocol_format(utex.format, srgb);
-        #[cfg(not(target_os = "ios"))]
-        let proto_fmt = if srgb { 0 } else { 1 };
-
-        let single_face_bytes: usize = utex.mips.iter().map(|m| m.data.len()).sum();
         let is_cube = meta.is_cubemap && width == height;
-        let (layers, dimension, all_bytes) = if is_cube {
-            // Packed `.utex` textures currently store a single 2D mip chain; when flagged as a
-            // square cubemap in `.meta`, replicate each mip across 6 faces so `wgpu`'s Cube view
-            // receives all 6 layers. Non-square panoramic textures stay 2D.
-            let mut buf = Vec::with_capacity(single_face_bytes.saturating_mul(6));
-            for mip in &utex.mips {
-                for _ in 0..6 {
-                    buf.extend_from_slice(&mip.data);
-                }
-            }
-            (6, 4, buf)
-        } else {
-            let mut buf = Vec::with_capacity(single_face_bytes);
-            for mip in &utex.mips {
-                buf.extend_from_slice(&mip.data);
-            }
-            (1, 2, buf)
-        };
+        let all_bytes = unbound_mobile_runtime::assets::pack_utex_mips(&utex.mips, is_cube);
+        let (layers, dimension) = if is_cube { (6, 4) } else { (1, 2) };
 
         #[cfg(target_os = "ios")]
         {

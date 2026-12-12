@@ -752,22 +752,8 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             let mips = utex.mips.len().max(1) as i32;
             let fmt = utex.format;
             let unity_fmt = fmt.unity_texture_format();
-            let proto_fmt = utex_to_protocol_format(fmt, srgb);
-            let face_bytes: usize = utex.mips.iter().map(|m| m.data.len()).sum();
-            let mut bytes = Vec::with_capacity(if is_cube {
-                face_bytes.saturating_mul(6)
-            } else {
-                face_bytes
-            });
-            for mip in &utex.mips {
-                if is_cube {
-                    for _ in 0..6 {
-                        bytes.extend_from_slice(&mip.data);
-                    }
-                } else {
-                    bytes.extend_from_slice(&mip.data);
-                }
-            }
+            let proto_fmt = unbound_mobile_runtime::assets::utex_to_protocol_format(fmt, srgb);
+            let bytes = unbound_mobile_runtime::assets::pack_utex_mips(&utex.mips, is_cube);
             (w, h, mips, srgb, proto_fmt, unity_fmt, is_cube, bytes)
         } else {
             let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
@@ -857,25 +843,6 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         };
     }
     0
-}
-
-fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool) -> i32 {
-    use unbound_bundle::utex::UtexFormat as U;
-    use unbound_render::protocol::texture_format;
-    match (fmt, srgb) {
-        (U::Rgba8, true) => texture_format::SRGB_RGBA8,
-        (U::Rgba8, false) => texture_format::LINEAR_RGBA8,
-        (U::Etc2Rgb8, true) => 65,
-        (U::Etc2Rgb8, false) => 66,
-        (U::Etc2Rgba8, true) => 67,
-        (U::Etc2Rgba8, false) => 68,
-        (U::Astc4x4, true) => 47,
-        (U::Astc4x4, false) => 53,
-        (U::Astc6x6, true) => 49,
-        (U::Astc6x6, false) => 55,
-        (U::Astc8x8, true) => 50,
-        (U::Astc8x8, false) => 56,
-    }
 }
 
 /// Decodes in-memory PNG/JPG/TGA/BMP/GIF bytes for `ImageConversion.LoadImage` into bottom-up RGBA8.
@@ -2676,6 +2643,7 @@ mod tests {
     #[test]
     fn utex_format_maps_to_expected_render_protocol_codes() {
         use unbound_bundle::utex::UtexFormat;
+        use unbound_mobile_runtime::assets::utex_to_protocol_format;
         assert_eq!(utex_to_protocol_format(UtexFormat::Rgba8, true), 0);
         assert_eq!(utex_to_protocol_format(UtexFormat::Rgba8, false), 1);
         assert_eq!(utex_to_protocol_format(UtexFormat::Etc2Rgb8, true), 65);

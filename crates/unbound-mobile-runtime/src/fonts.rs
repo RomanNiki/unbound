@@ -201,7 +201,7 @@ fn parse_and_register(
         y_min: descender,
         glyph_count,
     });
-    let mut reg = registry().lock().ok()?;
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     reg.next_handle = reg.next_handle.wrapping_add(1).max(1);
     let handle = reg.next_handle;
     reg.faces.insert(handle, loaded.clone());
@@ -217,7 +217,7 @@ pub fn open(
     let req: OpenRequest = serde_json::from_str(request_json)
         .map_err(|e| format!("invalid font-open request: {e}"))?;
 
-    let mut found = true;
+    let found = true;
     let (bytes, family_hint) = if let Some(ref b64) = req.data {
         let bytes = decode_base64(b64).ok_or_else(|| "invalid base64 font data".to_string())?;
         (bytes, "Embedded".to_string())
@@ -257,10 +257,6 @@ pub fn open(
         let Some(path) = find_system_font(&preferred) else {
             return Err("no system font found".to_string());
         };
-        if req.names.is_some() {
-            // Keep found=true so OS font fallbacks populate glyphs.
-            found = true;
-        }
         let hint = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -344,7 +340,12 @@ pub fn handle_font_call(
 }
 
 fn get_face(handle: u64) -> Option<Arc<LoadedFont>> {
-    registry().lock().ok()?.faces.get(&handle).cloned()
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .faces
+        .get(&handle)
+        .cloned()
 }
 
 pub fn describe(handle: u64) -> Result<Value, String> {
@@ -390,6 +391,7 @@ pub fn glyph_index(handle: u64, codepoint: u32) -> u32 {
 }
 
 pub fn os_fonts() -> Value {
+    let mut seen_names = std::collections::HashSet::new();
     let mut names = Vec::new();
     let mut paths = Vec::new();
     let mut faces = Vec::new();
@@ -410,7 +412,9 @@ pub fn os_fonts() -> Value {
                 .unwrap_or("System")
                 .to_string();
             let path_str = path.to_string_lossy().into_owned();
-            names.push(family.clone());
+            if seen_names.insert(family.clone()) {
+                names.push(family.clone());
+            }
             paths.push(path_str.clone());
             faces.push(json!({
                 "family": family,
@@ -420,7 +424,6 @@ pub fn os_fonts() -> Value {
             }));
         }
     }
-    names.dedup();
     json!({ "names": names, "paths": paths, "faces": faces })
 }
 
@@ -642,7 +645,7 @@ mod tests {
 
         // Bitmap render mode (bit 0x10 set) stays unpadded with padding == 0.
         let (bmp_info, bmp) =
-            render_textcore_glyph(handle, gid, 64, 0, 4112 /* RASTER_HINTED */, 9)
+            render_textcore_glyph(handle, gid, 64, 0, 4122 /* RASTER_HINTED */, 9)
                 .expect("render bitmap 'A'");
         assert_eq!(bmp_info.padding, 0);
         assert_eq!(

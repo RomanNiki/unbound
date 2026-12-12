@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 5;
+const PRECOMPILE_CACHE_VERSION: u32 = 6;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -257,6 +257,18 @@ pub fn precompile_project_shaders(
     cache_hasher.update(&[u8::from(linear), u8::from(has_urp)]);
     cache_hasher.update(active_pipeline.as_bytes());
     cache_hasher.update(project.version.to_string().as_bytes());
+    let platform_defines = project
+        .settings
+        .shader_defines(target.target_name, target.device);
+    for def in &platform_defines {
+        cache_hasher.update(def.as_bytes());
+        cache_hasher.update(b"\0");
+    }
+    let mut include_roots = roots.clone();
+    if cg_includes.is_dir() {
+        include_roots.push(cg_includes.clone());
+    }
+    hash_shader_includes(&mut cache_hasher, &include_roots);
 
     for name in &closed_shaders {
         let Some(path) = index.path_of(name).cloned() else {
@@ -266,10 +278,24 @@ pub fn precompile_project_shaders(
             continue;
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
+        let guid = name_to_guid
+            .get(name)
+            .or_else(|| {
+                unbound_shaders::bundle::strip_content_key_suffix(name)
+                    .and_then(|base| name_to_guid.get(base))
+            })
+            .cloned();
         cache_hasher.update(name.as_bytes());
         cache_hasher.update(b"\0");
+        if let Some(g) = &guid {
+            cache_hasher.update(g.as_bytes());
+        }
+        cache_hasher.update(b"\0");
         cache_hasher.update(blake3::hash(&bytes).as_bytes());
-        if let Some(kw_sets) = material_usage.get(name) {
+        if let Some(kw_sets) = material_usage.get(name).or_else(|| {
+            unbound_shaders::bundle::strip_content_key_suffix(name)
+                .and_then(|base| material_usage.get(base))
+        }) {
             for kws in kw_sets {
                 for k in kws {
                     cache_hasher.update(k.as_bytes());
@@ -278,7 +304,6 @@ pub fn precompile_project_shaders(
                 cache_hasher.update(b";");
             }
         }
-        let guid = name_to_guid.get(name).cloned();
         shader_sources.push((name.clone(), path, guid, text));
     }
 
@@ -845,6 +870,69 @@ fn expand_shader_closure(
     closed
 }
 
+/// Hashes all shader include files (`.hlsl`, `.cginc`, `.glslinc`, `.hlslinc`) under `roots`
+/// in deterministic path order so editing any project/package/built-in include invalidates the
+/// cached precompiled bundle.
+fn hash_shader_includes(hasher: &mut blake3::Hasher, roots: &[PathBuf]) {
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (root_idx, root) in roots.iter().enumerate() {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let is_include = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("hlsl")
+                    || e.eq_ignore_ascii_case("cginc")
+                    || e.eq_ignore_ascii_case("glslinc")
+                    || e.eq_ignore_ascii_case("hlslinc")
+            });
+            if !is_include {
+                continue;
+            }
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            files.insert(
+                format!("{root_idx}:{}", rel.to_string_lossy()),
+                path.to_path_buf(),
+            );
+        }
+    }
+    hasher.update(b"includes\0");
+    for (rel, path) in files {
+        if let Ok(bytes) = fs::read(&path) {
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(blake3::hash(&bytes).as_bytes());
+        }
+    }
+}
+
+fn declared_shadergraph_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut prefix = String::from("Shader Graphs");
+    if let Ok(text) = fs::read_to_string(path) {
+        // Unity `.shadergraph` files begin with the serialized `GraphData` JSON object, which
+        // optionally declares `"m_Path": "Custom/Folder"`.
+        let mut de = serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>();
+        if let Some(Ok(first)) = de.next()
+            && let Some(p) = first.get("m_Path").and_then(|v| v.as_str())
+        {
+            let trimmed = p.trim().trim_matches('/');
+            if !trimmed.is_empty() {
+                prefix = trimmed.to_string();
+            }
+        }
+    }
+    Some(format!("{prefix}/{stem}"))
+}
+
 fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for root in roots {
@@ -856,11 +944,10 @@ fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {
                 continue;
             }
             let path = entry.path();
-            if !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
-            {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let is_shader = ext.eq_ignore_ascii_case("shader");
+            let is_shadergraph = ext.eq_ignore_ascii_case("shadergraph");
+            if !is_shader && !is_shadergraph {
                 continue;
             }
             let meta_path = PathBuf::from(format!("{}.meta", path.display()));
@@ -870,11 +957,15 @@ fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {
             let Some(guid) = extract_meta_guid(&meta_text) else {
                 continue;
             };
-            if let Ok(bytes) = fs::read(path) {
-                let text = String::from_utf8_lossy(&bytes);
-                if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
-                    map.insert(guid.to_ascii_lowercase(), name.to_string());
+            if is_shader {
+                if let Ok(bytes) = fs::read(path) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
+                        map.insert(guid.to_ascii_lowercase(), name.to_string());
+                    }
                 }
+            } else if let Some(name) = declared_shadergraph_name(path) {
+                map.insert(guid.to_ascii_lowercase(), name);
             }
         }
     }
@@ -1063,17 +1154,33 @@ fn project_uses_linear_color_space(project: &Project) -> bool {
 }
 
 fn detect_active_pipeline(project: &Project, has_urp: bool) -> String {
+    detect_active_pipeline_in_root(&project.root, has_urp)
+}
+
+fn detect_active_pipeline_in_root(project_root: &Path, has_urp: bool) -> String {
     if !has_urp {
         return String::new();
     }
-    let gs = project
-        .root
-        .join("ProjectSettings")
-        .join("GraphicsSettings.asset");
+    let settings_dir = project_root.join("ProjectSettings");
+    let gs = settings_dir.join("GraphicsSettings.asset");
     if let Ok(text) = fs::read_to_string(gs) {
         for line in text.lines() {
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("m_CustomRenderPipeline:")
+                && rest.contains("guid:")
+                && !rest.contains("fileID: 0")
+            {
+                return "UniversalPipeline".to_string();
+            }
+        }
+    }
+    // Projects configured via per-quality-level `customRenderPipeline` in `QualitySettings.asset`
+    // leave `GraphicsSettings.m_CustomRenderPipeline` null while still rendering with URP.
+    let qs = settings_dir.join("QualitySettings.asset");
+    if let Ok(text) = fs::read_to_string(qs) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("customRenderPipeline:")
                 && rest.contains("guid:")
                 && !rest.contains("fileID: 0")
             {
@@ -1186,6 +1293,78 @@ mod tests {
             )
             .unwrap();
         assert_ne!(base.fragment, half.fragment);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shadergraph_guids_quality_pipeline_and_include_hash_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_precompile_meta_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let assets = tmp.join("Assets");
+        let ps = tmp.join("ProjectSettings");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&ps).unwrap();
+
+        // 1. `.shadergraph` `.meta` GUIDs resolve to `"Shader Graphs/<stem>"` or `"<m_Path>/<stem>"`.
+        let sg_default = assets.join("Triplanar.shadergraph");
+        fs::write(&sg_default, r#"{"m_SGVersion":3,"m_Path":"Shader Graphs"}"#).unwrap();
+        fs::write(
+            format!("{}.meta", sg_default.display()),
+            "fileFormatVersion: 2\nguid: aaaa1111bbbb2222cccc3333dddd4444\n",
+        )
+        .unwrap();
+        let sg_custom = assets.join("Water.shadergraph");
+        fs::write(&sg_custom, r#"{"m_SGVersion":3,"m_Path":"Custom/Env"}"#).unwrap();
+        fs::write(
+            format!("{}.meta", sg_custom.display()),
+            "fileFormatVersion: 2\nguid: 11112222333344445555666677778888\n",
+        )
+        .unwrap();
+
+        let guids = collect_shader_guids(&[assets.clone()]);
+        assert_eq!(
+            guids
+                .get("aaaa1111bbbb2222cccc3333dddd4444")
+                .map(String::as_str),
+            Some("Shader Graphs/Triplanar")
+        );
+        assert_eq!(
+            guids
+                .get("11112222333344445555666677778888")
+                .map(String::as_str),
+            Some("Custom/Env/Water")
+        );
+
+        // 2. QualitySettings-only URP project detects `UniversalPipeline`.
+        fs::write(
+            ps.join("GraphicsSettings.asset"),
+            "m_CustomRenderPipeline: {fileID: 0}\n",
+        )
+        .unwrap();
+        fs::write(
+            ps.join("QualitySettings.asset"),
+            "  - name: High\n    customRenderPipeline: {fileID: 11400000, guid: deadbeef, type: 2}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_active_pipeline_in_root(&tmp, true),
+            "UniversalPipeline"
+        );
+        assert_eq!(detect_active_pipeline_in_root(&tmp, false), "");
+
+        // 3. Editing an `.hlsl` include file changes the include hash.
+        let inc = assets.join("Common.hlsl");
+        fs::write(&inc, "float foo() { return 1.0; }\n").unwrap();
+        let mut h1 = blake3::Hasher::new();
+        hash_shader_includes(&mut h1, &[assets.clone()]);
+        fs::write(&inc, "float foo() { return 2.0; }\n").unwrap();
+        let mut h2 = blake3::Hasher::new();
+        hash_shader_includes(&mut h2, &[assets.clone()]);
+        assert_ne!(h1.finalize(), h2.finalize());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
