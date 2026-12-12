@@ -443,6 +443,73 @@ pub fn provide_plugin_interfaces(device: unbound_compat::GraphicsDevice) {
     let _ = device;
 }
 
+static ALLOW_DESKTOP_MOBILE_TEXTURE_BYPASS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn env_flag_truthy(name: &str) -> Option<bool> {
+    let value = std::env::var(name).ok()?;
+    let trimmed = value.trim();
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Configures whether desktop Editor/Play rendering skips CPU software encoding of mobile block
+/// formats (ASTC, ETC1/ETC2/EAC, ETC Crunch) that the host GPU does not sample natively.
+///
+/// `UNBOUND_FAST_MOBILE_TEXTURES=0` or `UNBOUND_EXACT_MOBILE_COMPRESSION=1` force exact software
+/// compression; `UNBOUND_FAST_MOBILE_TEXTURES=1` forces bypass on even when disabled by default.
+pub fn configure_desktop_mobile_texture_bypass(default_enabled: bool) {
+    let forced_exact = env_flag_truthy("UNBOUND_FAST_MOBILE_TEXTURES") == Some(false)
+        || env_flag_truthy("UNBOUND_EXACT_MOBILE_COMPRESSION") == Some(true);
+    let forced_fast = env_flag_truthy("UNBOUND_FAST_MOBILE_TEXTURES") == Some(true);
+    let enabled = !forced_exact && (forced_fast || default_enabled);
+    ALLOW_DESKTOP_MOBILE_TEXTURE_BYPASS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if !enabled {
+        unbound_assets::texture::set_desktop_mobile_compression_bypass(
+            unbound_assets::texture::MobileCompressionBypass::NONE,
+        );
+        return;
+    }
+    let initial = if forced_fast {
+        unbound_assets::texture::MobileCompressionBypass::ALL
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        unbound_assets::texture::MobileCompressionBypass {
+            skip_astc: false,
+            skip_astc_hdr: true,
+            skip_etc: false,
+        }
+    } else {
+        unbound_assets::texture::MobileCompressionBypass::ALL
+    };
+    unbound_assets::texture::set_desktop_mobile_compression_bypass(initial);
+}
+
+fn publish_gpu_mobile_texture_bypass(features: wgpu::Features) {
+    if !ALLOW_DESKTOP_MOBILE_TEXTURE_BYPASS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let forced_fast = env_flag_truthy("UNBOUND_FAST_MOBILE_TEXTURES") == Some(true);
+    let bypass = if forced_fast {
+        unbound_assets::texture::MobileCompressionBypass::ALL
+    } else {
+        unbound_assets::texture::MobileCompressionBypass {
+            skip_astc: !features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            skip_astc_hdr: !features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR),
+            skip_etc: !features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
+        }
+    };
+    unbound_assets::texture::set_desktop_mobile_compression_bypass(bypass);
+}
+
 /// Owns the GPU device and capture handles for a headless renderer (no `winit` window).
 pub struct HeadlessRenderer {
     _resources: render::device::RenderResources,
@@ -458,6 +525,7 @@ pub fn init_headless_renderer(
 ) -> Result<HeadlessRenderer> {
     let resources = render::device::try_take_started(unbound_runtime::graphics_device::get())
         .context("no graphics device available for headless rendering")?;
+    publish_gpu_mobile_texture_bypass(resources.device.features());
     backend.set_gpu_upload_flusher(
         resources.device.clone(),
         resources.queue.clone(),
@@ -506,6 +574,7 @@ fn run_internal(
     #[cfg(target_os = "macos")]
     let _activity = macos_activity::AppNapGuard::begin();
     let resources = render::device::take_started(unbound_runtime::graphics_device::get());
+    publish_gpu_mobile_texture_bypass(resources.device.features());
     backend.set_gpu_upload_flusher(
         resources.device.clone(),
         resources.queue.clone(),

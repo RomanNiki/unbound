@@ -202,6 +202,7 @@ fn run(
         before_compression: false,
         // As the engine imports for a release of the measured family (it asks the project's).
         oldest_settings_measured: true,
+        mobile_compression_bypass: None,
     };
     let audio = AudioImporter {
         build_target: target.to_string(),

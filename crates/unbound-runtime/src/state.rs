@@ -2326,7 +2326,28 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 guid: String,
             }
             let r: Request = serde_json::from_str(request)?;
-            let texture = imported_texture_shallow(s, &r.guid)?;
+            let mut texture = imported_texture_shallow(s, &r.guid)?;
+            if texture.blocks.is_none()
+                && (texture.deferred_block_format.is_some()
+                    || texture.deferred_crunch_format.is_some())
+            {
+                if r.guid.starts_with(crate::sprite_atlases::PAGE_KEY_PREFIX)
+                    || r.guid.starts_with(GENERATED_KEY_PREFIX)
+                {
+                    let mut owned = (*texture).clone();
+                    owned.ensure_mips(&s.imports)?;
+                    let importer = texture_importer(s);
+                    owned.materialize_deferred_blocks(&importer.project)?;
+                    texture = Arc::new(owned);
+                } else {
+                    // Re-import regular asset textures with exact mobile compression on this
+                    // thread so real ASTC/ETC2/Crunch blocks are encoded from original source
+                    // pixels and cached under the distinct exact cache key.
+                    let _guard =
+                        unbound_assets::texture::ForceExactMobileCompressionGuard::enter();
+                    texture = imported_texture_shallow(s, &r.guid)?;
+                }
+            }
             let blocks = texture
                 .blocks
                 .as_ref()

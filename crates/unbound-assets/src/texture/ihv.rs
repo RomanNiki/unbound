@@ -199,6 +199,8 @@ pub fn import(source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTextu
         mips_blob: None,
         stored_mip_count: 0,
         blocks_top_down: false,
+        deferred_block_format: None,
+        deferred_crunch_format: None,
     })
 }
 

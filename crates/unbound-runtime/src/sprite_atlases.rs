@@ -29,7 +29,7 @@ const SECONDARY_SEPARATOR: char = '?';
 /// Cache directory kind for lazily loaded sprite atlas page textures.
 const PAGE_BLOB_KIND: &str = "sprite-atlas-pages";
 /// Format version hashed into cached page blob keys.
-const PAGE_BLOB_VERSION: u32 = 1;
+const PAGE_BLOB_VERSION: u32 = 2;
 /// Maximum number of sprite atlases packed concurrently.
 ///
 /// Packing an atlas holds its uncompressed member textures and working page buffers in RAM at
@@ -863,7 +863,7 @@ impl AtlasImporter<'_> {
             }
             let name = format!("{}-var-{scale:.2}-#{}", master_page.name, i + 1);
             texture.name = name.clone();
-            let compressed = texture.blocks.is_some() || texture.crunched.is_some();
+            let compressed = texture.is_compressed();
             let width = texture.width;
             let height = texture.height;
             let blob = self
@@ -897,7 +897,8 @@ impl Importer for AtlasImporter<'_> {
     // 9: secondary-texture packing order hashes property names and texture GUID; variants clear
     //    secondary page bindings; single-channel secondary textures are not packed.
     // 10: atlas entries store metadata and per-page blob keys; page textures load lazily on demand.
-    const VERSION: u32 = 10;
+    // 11: atlas page blobs encode deferred mobile block format metadata for desktop rendering bypasses.
+    const VERSION: u32 = 11;
 
     fn is_cache_valid(&self, output: &PackedAtlas) -> bool {
         output.pages.iter().all(|page| {
@@ -1298,7 +1299,7 @@ impl Importer for AtlasImporter<'_> {
                 &hash[..8]
             );
             texture.name = page_name.clone();
-            let compressed = texture.blocks.is_some() || texture.crunched.is_some();
+            let compressed = texture.is_compressed();
             let width = texture.width;
             let height = texture.height;
             let blob = self

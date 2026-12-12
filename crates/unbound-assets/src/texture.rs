@@ -850,6 +850,15 @@ pub struct ImportedTexture {
     /// mip decoding flips rows back to Unity's bottom-up order.
     #[serde(default)]
     pub blocks_top_down: bool,
+    /// Target mobile block format whose CPU software encoding was skipped for desktop rendering
+    /// (`blocks` is `None` and `mips` holds uncompressed pixels directly). Reported by
+    /// [`Self::reported_format`] and lazily encoded on demand if raw blocks are requested.
+    #[serde(default)]
+    pub deferred_block_format: Option<BlockFormat>,
+    /// Target mobile Crunch format whose CPU software encoding was skipped for desktop rendering
+    /// (`crunched` and `blocks` are `None` and `mips` holds uncompressed pixels directly).
+    #[serde(default)]
+    pub deferred_crunch_format: Option<crunch::CrunchFormat>,
 }
 
 /// Cache blob kind and format version for offloaded CPU texture mip chains.
@@ -876,7 +885,9 @@ impl TextureSourceHeader {
             original_width: texture.original_width,
             original_height: texture.original_height,
             has_alpha: texture.has_alpha,
-            compressed_format: texture.blocks.as_ref().map(|b| b.format.unity_format()),
+            compressed_format: texture
+                .effective_block_format()
+                .map(BlockFormat::unity_format),
         }
     }
 }
@@ -1350,6 +1361,27 @@ fn decode_block_mips(
     mips
 }
 
+fn encode_crunch(
+    texture: &ImportedTexture,
+    format: crunch::CrunchFormat,
+) -> Result<(Vec<u8>, crunch::Transcoded)> {
+    let archive = crunch::encode(
+        &texture.mips,
+        format,
+        texture.settings.compression_quality,
+        texture.settings.texture_type != TextureType::NormalMap,
+    )?;
+    let transcoded = crunch::transcode(&archive)?;
+    anyhow::ensure!(
+        transcoded.width == texture.width
+            && transcoded.height == texture.height
+            && transcoded.format == format
+            && transcoded.blocks.mips.len() == texture.mips.len(),
+        "Crunch output does not match the source texture"
+    );
+    Ok((archive, transcoded))
+}
+
 fn compress_blocks(
     texture: &mut ImportedTexture,
     format: BlockFormat,
@@ -1469,8 +1501,14 @@ impl ImportedTexture {
         if let Some(archive) = &self.crunched {
             return Some(archive.format.unity_format());
         }
+        if let Some(format) = self.deferred_crunch_format {
+            return Some(format.unity_format());
+        }
         if let Some(blocks) = &self.blocks {
             return Some(blocks.format.unity_format());
+        }
+        if let Some(format) = self.deferred_block_format {
+            return Some(format.unity_format());
         }
         let s = &self.settings;
         if let Some(format) = self.explicit_byte_format() {
@@ -1516,6 +1554,48 @@ impl ImportedTexture {
         }
     }
 
+    /// The target block format of this import, whether already encoded in [`Self::blocks`] or
+    /// deferred on the desktop rendering bypass ([`Self::deferred_block_format`]).
+    pub fn effective_block_format(&self) -> Option<BlockFormat> {
+        self.blocks
+            .as_ref()
+            .map(|b| b.format)
+            .or(self.deferred_block_format)
+    }
+
+    /// Whether the target stores this texture in a block- or Crunch-compressed format (either
+    /// encoded into [`Self::blocks`]/[`Self::crunched`] or deferred for desktop rendering).
+    pub fn is_compressed(&self) -> bool {
+        self.blocks.is_some()
+            || self.crunched.is_some()
+            || self.deferred_block_format.is_some()
+            || self.deferred_crunch_format.is_some()
+    }
+
+    /// Materializes real block- or Crunch-compressed payloads for a texture whose mobile block
+    /// encoding was deferred by the desktop rendering bypass. Expects [`Self::mips`] to be
+    /// hydrated; no-op when [`Self::blocks`] is already populated or no deferred format is set.
+    pub fn materialize_deferred_blocks(&mut self, project: &ProjectCompression) -> Result<()> {
+        if self.blocks.is_some() {
+            return Ok(());
+        }
+        if let Some(format) = self.deferred_crunch_format.take() {
+            let (archive, transcoded) = encode_crunch(self, format)?;
+            self.blocks_top_down = false;
+            self.blocks = Some(transcoded.blocks);
+            self.crunched = Some(Crunched {
+                format,
+                data: serde_bytes::ByteBuf::from(archive),
+            });
+            self.deferred_block_format = None;
+            return Ok(());
+        }
+        if let Some(format) = self.deferred_block_format.take() {
+            compress_blocks(self, format, project, false);
+        }
+        Ok(())
+    }
+
     /// The one channel the GPU samples of an 8-bit import that keeps a single channel, as the
     /// Unity 6000.0.71f1 Editor samples it (tests/projects/urp texture-samples.jsonl): a Single
     /// Channel texture its alpha (Alpha8, compressed or not) or its red (R8, or BC4 compressed),
@@ -1529,6 +1609,14 @@ impl ImportedTexture {
             .is_some_and(|b| b.format.is_astc() || b.format.is_eac())
         {
             return None;
+        }
+        if let Some(deferred) = self.deferred_block_format {
+            return match deferred {
+                BlockFormat::EacR => Some(GpuChannel::Red),
+                BlockFormat::EacRg => Some(GpuChannel::RedGreen),
+                f if f.is_astc() || f.is_etc() => None,
+                _ => None,
+            };
         }
         match self.explicit_byte_format() {
             Some(unity_format::ALPHA8) => return Some(GpuChannel::Alpha),
@@ -1714,6 +1802,209 @@ impl ImportedTexture {
     }
 }
 
+/// Controls whether desktop Editor/Play rendering skips CPU software encoding of mobile block
+/// formats (ASTC LDR/HDR, ETC1/ETC2/EAC, and ETC Crunch) that the host GPU does not natively
+/// sample and would immediately software-decode back to RGBA8/RGBA32F on upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MobileCompressionBypass {
+    /// Skip CPU software LDR ASTC encoding (`Astc4x4`..`Astc12x12`).
+    pub skip_astc: bool,
+    /// Skip CPU software HDR ASTC encoding (`AstcHdr4x4`..`AstcHdr12x12`).
+    pub skip_astc_hdr: bool,
+    /// Skip CPU software ETC1/ETC2/EAC (and ETC Crunch) encoding.
+    pub skip_etc: bool,
+}
+
+impl MobileCompressionBypass {
+    pub const NONE: Self = Self {
+        skip_astc: false,
+        skip_astc_hdr: false,
+        skip_etc: false,
+    };
+
+    pub const ALL: Self = Self {
+        skip_astc: true,
+        skip_astc_hdr: true,
+        skip_etc: true,
+    };
+
+    pub const fn any(self) -> bool {
+        self.skip_astc || self.skip_astc_hdr || self.skip_etc
+    }
+
+    pub fn should_skip_blocks(self, format: BlockFormat) -> bool {
+        if format.is_astc_hdr() {
+            self.skip_astc_hdr
+        } else if format.is_astc() {
+            self.skip_astc
+        } else if format.is_etc() {
+            self.skip_etc
+        } else {
+            false
+        }
+    }
+
+    pub fn should_skip_crunch(self, format: crunch::CrunchFormat) -> bool {
+        self.skip_etc
+            && matches!(
+                format,
+                crunch::CrunchFormat::Etc1 | crunch::CrunchFormat::Etc2Rgba8
+            )
+    }
+
+    fn to_bits(self) -> u8 {
+        (u8::from(self.skip_astc))
+            | (u8::from(self.skip_astc_hdr) << 1)
+            | (u8::from(self.skip_etc) << 2)
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            skip_astc: (bits & 1) != 0,
+            skip_astc_hdr: (bits & 2) != 0,
+            skip_etc: (bits & 4) != 0,
+        }
+    }
+
+    fn key_suffix(self) -> String {
+        let mut out = String::new();
+        if self.skip_astc {
+            out.push_str("+bypass-astc");
+        }
+        if self.skip_astc_hdr {
+            out.push_str("+bypass-astc-hdr");
+        }
+        if self.skip_etc {
+            out.push_str("+bypass-etc");
+        }
+        out
+    }
+}
+
+static DESKTOP_MOBILE_BYPASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+thread_local! {
+    static FORCE_EXACT_MOBILE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets the process-wide desktop mobile-texture compression bypass policy (disabled by default).
+pub fn set_desktop_mobile_compression_bypass(bypass: MobileCompressionBypass) {
+    DESKTOP_MOBILE_BYPASS.store(bypass.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the active process-wide desktop mobile-texture compression bypass policy.
+pub fn desktop_mobile_compression_bypass() -> MobileCompressionBypass {
+    MobileCompressionBypass::from_bits(
+        DESKTOP_MOBILE_BYPASS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// RAII guard that temporarily disables the process-wide desktop mobile compression bypass on the
+/// current thread so lazy raw-block requests (`GetRawTextureData`) encode exact ASTC/ETC2 blocks
+/// under their distinct exact cache key.
+pub struct ForceExactMobileCompressionGuard {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ForceExactMobileCompressionGuard {
+    pub fn enter() -> Self {
+        FORCE_EXACT_MOBILE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ForceExactMobileCompressionGuard {
+    fn drop(&mut self) {
+        FORCE_EXACT_MOBILE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn force_exact_mobile_active() -> bool {
+    FORCE_EXACT_MOBILE_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Applies the lightweight channel semantics that the bypassed mobile block format would produce
+/// upon decode (without running lossy block compression), so desktop RGBA8/R8/RG8 rendering and
+/// CPU pixel reads match channel swizzles and alpha treatment.
+fn normalize_bypassed_mips(texture: &mut ImportedTexture, format: BlockFormat) {
+    if texture.format != TextureFormat::Rgba8 {
+        return;
+    }
+    if format.is_astc() {
+        if texture.settings.texture_type == TextureType::SingleChannel {
+            let red = texture.settings.single_channel_component == 1;
+            for mip in &mut texture.mips {
+                for texel in mip.data.chunks_exact_mut(4) {
+                    if red {
+                        let r = texel[0];
+                        texel[0] = r;
+                        texel[1] = r;
+                        texel[2] = r;
+                        texel[3] = 255;
+                    } else {
+                        texel[0] = 0;
+                        texel[1] = 0;
+                        texel[2] = 0;
+                    }
+                }
+            }
+            if red {
+                texture.has_alpha = false;
+            }
+        } else if !texture.has_alpha {
+            for mip in &mut texture.mips {
+                for texel in mip.data.chunks_exact_mut(4) {
+                    texel[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+    match format {
+        BlockFormat::Etc1 | BlockFormat::Etc2Rgb => {
+            for mip in &mut texture.mips {
+                for texel in mip.data.chunks_exact_mut(4) {
+                    texel[3] = 255;
+                }
+            }
+            texture.has_alpha = false;
+        }
+        BlockFormat::Etc2Rgba1 => {
+            for mip in &mut texture.mips {
+                for texel in mip.data.chunks_exact_mut(4) {
+                    if texel[3] < 128 {
+                        texel.copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        texel[3] = 255;
+                    }
+                }
+            }
+        }
+        BlockFormat::EacR => {
+            for mip in &mut texture.mips {
+                for texel in mip.data.chunks_exact_mut(4) {
+                    texel[1] = 0;
+                    texel[2] = 0;
+                    texel[3] = 255;
+                }
+            }
+            texture.has_alpha = false;
+        }
+        BlockFormat::EacRg => {
+            for mip in &mut texture.mips {
+                for texel in mip.data.chunks_exact_mut(4) {
+                    texel[2] = 0;
+                    texel[3] = 255;
+                }
+            }
+            texture.has_alpha = false;
+        }
+        _ => {}
+    }
+}
+
 /// The texture importer. Its option is the build target whose platform overrides apply.
 #[derive(Debug, Clone)]
 pub struct TextureImporter {
@@ -1741,6 +2032,10 @@ pub struct TextureImporter {
     /// importer imports with them ([`crate::new_meta::guid_only_section`]), and a section of no
     /// serialized version reads its importer's added default entry ([`TextureSettings::read_measured`]).
     pub oldest_settings_measured: bool,
+    /// Optional explicit override for desktop mobile block compression bypass. `None` inherits
+    /// [`desktop_mobile_compression_bypass`] (unless [`ForceExactMobileCompressionGuard`] is
+    /// active on the current thread).
+    pub mobile_compression_bypass: Option<MobileCompressionBypass>,
 }
 
 impl Default for TextureImporter {
@@ -1755,6 +2050,7 @@ impl Default for TextureImporter {
             tree_textures: Default::default(),
             before_compression: false,
             oldest_settings_measured: false,
+            mobile_compression_bypass: None,
         }
     }
 }
@@ -1866,6 +2162,27 @@ impl TextureImporter {
         settings
     }
 
+    /// Effective mobile compression bypass policy for this importer invocation.
+    pub fn effective_mobile_bypass(&self) -> MobileCompressionBypass {
+        self.effective_mobile_bypass_with(desktop_mobile_compression_bypass())
+    }
+
+    fn effective_mobile_bypass_with(
+        &self,
+        process_policy: MobileCompressionBypass,
+    ) -> MobileCompressionBypass {
+        if self.before_compression {
+            return MobileCompressionBypass::NONE;
+        }
+        if let Some(explicit) = self.mobile_compression_bypass {
+            return explicit;
+        }
+        if force_exact_mobile_active() {
+            return MobileCompressionBypass::NONE;
+        }
+        process_policy
+    }
+
     /// Stores an imported texture as the build target stores it: compressed to the target's
     /// format (its mips then hold the decoded blocks), or kept uncompressed.
     pub fn store(&self, texture: &mut ImportedTexture) -> Result<()> {
@@ -1875,6 +2192,7 @@ impl TextureImporter {
     fn store_with_hydrate(&self, texture: &mut ImportedTexture, hydrate: bool) -> Result<()> {
         encode_lighting(texture);
         let selected = storage(texture, &self.build_target, &self.project, self.gamma);
+        let bypass = self.effective_mobile_bypass();
         if texture.format == TextureFormat::Rgba32F
             && texture.settings.rgbm_encoding
             && matches!(
@@ -1910,21 +2228,18 @@ impl TextureImporter {
                     texture.has_alpha = false;
                 }
             }
+            Storage::Crunched(format) if bypass.should_skip_crunch(format) => {
+                let block_format = format.blocks();
+                normalize_bypassed_mips(texture, block_format);
+                texture.deferred_crunch_format = Some(format);
+                texture.deferred_block_format = Some(block_format);
+                texture.stored_mip_count = texture.mip_count() as u32;
+                texture.blocks = None;
+                texture.crunched = None;
+                texture.bc7 = None;
+            }
             Storage::Crunched(format) => {
-                let archive = crunch::encode(
-                    &texture.mips,
-                    format,
-                    texture.settings.compression_quality,
-                    texture.settings.texture_type != TextureType::NormalMap,
-                )?;
-                let transcoded = crunch::transcode(&archive)?;
-                anyhow::ensure!(
-                    transcoded.width == texture.width
-                        && transcoded.height == texture.height
-                        && transcoded.format == format
-                        && transcoded.blocks.mips.len() == texture.mips.len(),
-                    "Crunch output does not match the source texture"
-                );
+                let (archive, transcoded) = encode_crunch(texture, format)?;
                 let defer_decode = !hydrate
                     && matches!(
                         texture.settings.shape,
@@ -1955,6 +2270,13 @@ impl TextureImporter {
                     format,
                     data: serde_bytes::ByteBuf::from(archive),
                 });
+            }
+            Storage::Blocks(format) if bypass.should_skip_blocks(format) => {
+                normalize_bypassed_mips(texture, format);
+                texture.deferred_block_format = Some(format);
+                texture.stored_mip_count = texture.mip_count() as u32;
+                texture.blocks = None;
+                texture.bc7 = None;
             }
             Storage::Blocks(format) => {
                 let needs_bc7 = format.is_etc()
@@ -2065,7 +2387,9 @@ impl Importer for TextureImporter {
     //     Unity's default platform settings (Automatic, Compressed, 2048) rather than falling back
     //     to legacy top-level textureFormat/maxTextureSize/compressionQuality unless their *Set
     //     flag is nonzero.
-    const VERSION: u32 = 67;
+    // 68: ImportedTexture carries optional deferred mobile block/Crunch format metadata for
+    //     desktop rendering bypasses that skip CPU ASTC/ETC2 encode->decode round-trips.
+    const VERSION: u32 = 68;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
@@ -2162,7 +2486,7 @@ impl Importer for TextureImporter {
     fn options_key(&self) -> String {
         // Resized textures depend on the Editor's job worker count, which follows the machine.
         format!(
-            "{}{}{}{}{}{}+workers{}+{}+{:?}",
+            "{}{}{}{}{}{}{}+workers{}+{}+{:?}",
             self.build_target,
             if self.oldest_settings_measured {
                 "+guid-only-section"
@@ -2177,6 +2501,7 @@ impl Importer for TextureImporter {
             if self.compress { "+bc7" } else { "" },
             if self.gamma { "+gamma" } else { "" },
             if self.normal_maps_xyz { "+xyz" } else { "" },
+            self.effective_mobile_bypass().key_suffix(),
             resize::job_workers(),
             self.project.key(&self.build_target),
             self.lighting
@@ -2615,6 +2940,8 @@ fn import_image(
         mips_blob: None,
         stored_mip_count: 0,
         blocks_top_down: false,
+        deferred_block_format: None,
+        deferred_crunch_format: None,
     })
 }
 
@@ -2702,6 +3029,8 @@ pub fn import_pixels(
         mips_blob: None,
         stored_mip_count: 0,
         blocks_top_down: false,
+        deferred_block_format: None,
+        deferred_crunch_format: None,
     }
 }
 
@@ -2924,6 +3253,8 @@ fn import_flipbook(
         mips_blob: None,
         stored_mip_count: 0,
         blocks_top_down: false,
+        deferred_block_format: None,
+        deferred_crunch_format: None,
     })
 }
 
@@ -3211,6 +3542,8 @@ fn import_cubemap(
         mips_blob: None,
         stored_mip_count: 0,
         blocks_top_down: false,
+        deferred_block_format: None,
+        deferred_crunch_format: None,
     })
 }
 

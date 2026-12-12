@@ -1903,6 +1903,11 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         run.headless.is_none(),
         run.force_gfx_mt,
     )?;
+    let interactive_desktop_play = run.headless.is_none()
+        && run.frames.is_none()
+        && run.screenshot.is_none()
+        && run.snapshots.is_empty();
+    unbound_app::configure_desktop_mobile_texture_bypass(interactive_desktop_play);
     unbound_app::initialize_display();
     if run.headless.is_none()
         && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
@@ -2215,6 +2220,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     };
 
     let gpu_started = choose_graphics_device(&project, edit.forced_device, true, edit.force_gfx_mt);
+    unbound_app::configure_desktop_mobile_texture_bypass(true);
     if let Err(e) = &gpu_started {
         if !edit.headless {
             return Err(anyhow::anyhow!("{e:#}"));

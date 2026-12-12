@@ -3481,3 +3481,327 @@ fn modern_meta_without_default_platform_ignores_legacy_top_level_fields() {
     assert_eq!(v3.settings.explicit_format, Some(1));
     assert_eq!(v3.reported_format(), Some(unity_format::ALPHA8));
 }
+
+#[test]
+fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
+    let measured = unbound_compat::TextureCompressionRules::for_version(
+        unbound_compat::UnityVersion::new(6000, 0, 71),
+    );
+    let rgba = png(32, 32, |x, y| {
+        [
+            (x * 7) as u8,
+            (y * 7) as u8,
+            ((x + y) * 3) as u8,
+            if x < 16 { 96 } else { 255 },
+        ]
+    });
+    let make_importer =
+        |target: &str, default_fmt: i32, bypass: Option<MobileCompressionBypass>| TextureImporter {
+            build_target: target.into(),
+            compress: true,
+            project: ProjectCompression {
+                default_formats: vec![("Android".into(), default_fmt)],
+                encoders: measured,
+                ..ProjectCompression::default()
+            },
+            mobile_compression_bypass: bypass,
+            ..TextureImporter::default()
+        };
+
+    // 1. Android ASTC 6x6: bypass skips CPU ASTC blocks, keeps RGBA8 mips, preserves format 50.
+    let meta_default = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 1\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 isReadable: 1\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: DefaultTexturePlatform\n\
+         \x20   maxTextureSize: 2048\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let exact_astc = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::NONE),
+    )
+    .import(Path::new("Assets/hero.png"), &rgba, &meta_default)
+    .unwrap();
+    let bypassed_astc = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/hero.png"), &rgba, &meta_default)
+    .unwrap();
+    assert!(exact_astc.blocks.is_some());
+    assert!(bypassed_astc.blocks.is_none());
+    assert!(bypassed_astc.bc7.is_none());
+    assert!(bypassed_astc.is_compressed());
+    assert_eq!(
+        bypassed_astc.deferred_block_format,
+        Some(BlockFormat::Astc6x6)
+    );
+    assert_eq!(
+        bypassed_astc.reported_format(),
+        exact_astc.reported_format()
+    );
+    assert_eq!(bypassed_astc.reported_format(), Some(50));
+    assert_eq!(
+        TextureSourceHeader::from_texture(&bypassed_astc).compressed_format,
+        Some(50)
+    );
+    assert_eq!(bypassed_astc.mip_count(), exact_astc.mip_count());
+    assert_eq!(bypassed_astc.mips.len(), bypassed_astc.mip_count());
+    assert!(bypassed_astc.srgb);
+    assert!(bypassed_astc.is_readable);
+    assert!(bypassed_astc.has_alpha);
+
+    // 2. Android ETC2_RGB opaque override: bypass clears alpha to 255 and keeps format 45.
+    let meta_etc2_rgb = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 1\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: Android\n\
+         \x20   overridden: 1\n\
+         \x20   textureFormat: 45\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let bypassed_etc2 = make_importer(
+        "Android",
+        COMPRESSION_ETC2,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/opaque.png"), &rgba, &meta_etc2_rgb)
+    .unwrap();
+    assert!(bypassed_etc2.blocks.is_none());
+    assert!(bypassed_etc2.bc7.is_none());
+    assert_eq!(bypassed_etc2.reported_format(), Some(45));
+    assert!(!bypassed_etc2.has_alpha);
+    assert!(
+        bypassed_etc2.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[3] == 255)
+    );
+
+    // 3. Android SingleChannel Red under ASTC vs EAC_R: swizzles and gpu_channel match.
+    let meta_single_red = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 textureType: 10\n\
+         \x20 singleChannelComponent: 1\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20   sRGBTexture: 0\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: DefaultTexturePlatform\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let astc_sc = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/mask.png"), &rgba, &meta_single_red)
+    .unwrap();
+    assert_eq!(astc_sc.reported_format(), Some(50));
+    assert_eq!(astc_sc.gpu_channel(), None);
+    assert!(
+        astc_sc.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
+    );
+    let eac_sc = make_importer(
+        "Android",
+        COMPRESSION_ETC2,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/mask.png"), &rgba, &meta_single_red)
+    .unwrap();
+    assert_eq!(eac_sc.reported_format(), Some(41)); // EAC_R
+    assert_eq!(eac_sc.gpu_channel(), Some(GpuChannel::Red));
+    assert!(
+        eac_sc.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[1] == 0 && p[2] == 0 && p[3] == 255)
+    );
+
+    // 4. Android ETC2_RGBA8 Crunch: bypass skips Crunch encode/transcode and keeps format 65.
+    let meta_crunch = unbound_yaml::parse_value(
+        "TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 0\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: Android\n\
+         \x20   overridden: 1\n\
+         \x20   textureFormat: 65\n\
+         \x20   crunchedCompression: 1\n\
+         \x20   compressionQuality: 50\n",
+    )
+    .unwrap();
+    let bypassed_crunch = make_importer(
+        "Android",
+        COMPRESSION_ETC2,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/crunch.png"), &rgba, &meta_crunch)
+    .unwrap();
+    assert!(bypassed_crunch.blocks.is_none());
+    assert!(bypassed_crunch.crunched.is_none());
+    assert!(bypassed_crunch.is_compressed());
+    assert_eq!(bypassed_crunch.reported_format(), Some(65));
+    assert_eq!(
+        TextureSourceHeader::from_texture(&bypassed_crunch).compressed_format,
+        Some(47)
+    );
+
+    // 5. Control: Standalone BC compression is NEVER bypassed even with MobileCompressionBypass::ALL.
+    let standalone_bc = make_importer(
+        "Standalone",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    )
+    .import(Path::new("Assets/hero.png"), &rgba, &meta_default)
+    .unwrap();
+    assert!(standalone_bc.blocks.is_some());
+    assert_eq!(standalone_bc.deferred_block_format, None);
+    assert_eq!(standalone_bc.reported_format(), Some(12)); // DXT5
+
+    // 6. Cache isolation & ForceExactMobileCompressionGuard lazy fallback:
+    //    bypassed and exact entries get distinct cache keys and never collide.
+    let dir = std::env::temp_dir().join(format!("unbound-tex-bypass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Assets")).unwrap();
+    let src = dir.join("Assets/hero.png");
+    let meta_path = dir.join("Assets/hero.png.meta");
+    std::fs::write(&src, &rgba).unwrap();
+    std::fs::write(
+        &meta_path,
+        "fileFormatVersion: 2\n\
+         guid: 1234567890abcdef1234567890abcdef\n\
+         TextureImporter:\n\
+         \x20 serializedVersion: 13\n\
+         \x20 mipmaps:\n\
+         \x20   enableMipMap: 1\n\
+         \x20   sRGBTexture: 1\n\
+         \x20 platformSettings:\n\
+         \x20 - buildTarget: DefaultTexturePlatform\n\
+         \x20   maxTextureSize: 2048\n\
+         \x20   textureFormat: -1\n\
+         \x20   textureCompression: 1\n",
+    )
+    .unwrap();
+    let cache = crate::AssetCache::for_project(&dir);
+    let imp_bypass = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    );
+    let imp_exact = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::NONE),
+    );
+    assert_ne!(imp_bypass.options_key(), imp_exact.options_key());
+    let cached_bypass = cache
+        .get_or_import_shallow(&imp_bypass, &src, &meta_path)
+        .unwrap();
+    assert!(cached_bypass.blocks.is_none());
+    assert_eq!(cached_bypass.reported_format(), Some(50));
+    let cached_exact = cache
+        .get_or_import_shallow(&imp_exact, &src, &meta_path)
+        .unwrap();
+    assert!(cached_exact.blocks.is_some());
+    assert_eq!(cached_exact.reported_format(), Some(50));
+
+    // Verify ForceExactMobileCompressionGuard overrides a process-wide bypass policy on the
+    // current thread (without mutating global state across parallel test threads).
+    let imp_inherit = make_importer("Android", COMPRESSION_ASTC, None);
+    assert_eq!(
+        imp_inherit.effective_mobile_bypass_with(MobileCompressionBypass::ALL),
+        MobileCompressionBypass::ALL
+    );
+    {
+        let _guard = ForceExactMobileCompressionGuard::enter();
+        assert_eq!(
+            imp_inherit.effective_mobile_bypass_with(MobileCompressionBypass::ALL),
+            MobileCompressionBypass::NONE
+        );
+        {
+            let _nested = ForceExactMobileCompressionGuard::enter();
+            assert_eq!(
+                imp_inherit.effective_mobile_bypass_with(MobileCompressionBypass::ALL),
+                MobileCompressionBypass::NONE
+            );
+        }
+        assert_eq!(
+            imp_inherit.effective_mobile_bypass_with(MobileCompressionBypass::ALL),
+            MobileCompressionBypass::NONE
+        );
+    }
+    assert_eq!(
+        imp_inherit.effective_mobile_bypass_with(MobileCompressionBypass::ALL),
+        MobileCompressionBypass::ALL
+    );
+    let mut imp_before = make_importer(
+        "Android",
+        COMPRESSION_ASTC,
+        Some(MobileCompressionBypass::ALL),
+    );
+    imp_before.before_compression = true;
+    assert_eq!(
+        imp_before.effective_mobile_bypass(),
+        MobileCompressionBypass::NONE
+    );
+
+    // 7. Lazy materialization of deferred mobile blocks (ASTC and ETC2 Crunch) produces real
+    //    block/Crunch payloads matching the target format.
+    let project_cfg = ProjectCompression {
+        default_formats: vec![("Android".into(), COMPRESSION_ASTC)],
+        encoders: measured,
+        ..ProjectCompression::default()
+    };
+    let mut materialized_astc = bypassed_astc.clone();
+    materialized_astc
+        .materialize_deferred_blocks(&project_cfg)
+        .unwrap();
+    assert_eq!(
+        materialized_astc.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::Astc6x6)
+    );
+    assert_eq!(materialized_astc.deferred_block_format, None);
+    assert_eq!(
+        materialized_astc.blocks.as_ref().unwrap().mips.len(),
+        exact_astc.blocks.as_ref().unwrap().mips.len()
+    );
+    let mut materialized_crunch = bypassed_crunch.clone();
+    materialized_crunch
+        .materialize_deferred_blocks(&project_cfg)
+        .unwrap();
+    assert_eq!(
+        materialized_crunch.crunched.as_ref().map(|c| c.format),
+        Some(crunch::CrunchFormat::Etc2Rgba8)
+    );
+    assert_eq!(
+        materialized_crunch.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::Etc2Rgba8)
+    );
+    assert_eq!(materialized_crunch.deferred_crunch_format, None);
+    assert_eq!(materialized_crunch.deferred_block_format, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
