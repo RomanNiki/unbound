@@ -111,7 +111,7 @@ namespace Unbound.Editor
             newYaw = yaw + mouseDelta.x * OrbitSensitivityDegPerPx;
             newPitch = Mathf.Clamp(pitch - mouseDelta.y * OrbitSensitivityDegPerPx, -89f, 89f);
             newRot = Quaternion.Euler(newPitch, newYaw, 0f);
-            float dist = Mathf.Clamp(distance, 0.25f, 5000f);
+            float dist = Mathf.Clamp(distance, 0.25f, 50000f);
             newPos = pivot - (newRot * Vector3.forward) * dist;
         }
 
@@ -140,19 +140,19 @@ namespace Unbound.Editor
             out float newOrthoSize)
         {
             float safeDist = float.IsFinite(pivotDistance) ? pivotDistance : DefaultPivotDistance;
-            newDistance = Mathf.Clamp(safeDist, 0.25f, 5000f);
+            newDistance = Mathf.Clamp(safeDist, 0.25f, 50000f);
             newOrthoSize = cam.orthographicSize;
             newPos = cam.transform.position;
             if (!float.IsFinite(scrollY) || Mathf.Abs(scrollY) < 1e-6f) return;
 
             if (cam.orthographic)
             {
-                newOrthoSize = Mathf.Clamp(cam.orthographicSize * Mathf.Pow(0.90f, scrollY), 0.05f, 5000f);
+                newOrthoSize = Mathf.Clamp(cam.orthographicSize * Mathf.Pow(0.90f, scrollY), 0.05f, 50000f);
             }
             else
             {
                 float factor = Mathf.Pow(0.85f, scrollY);
-                newDistance = Mathf.Clamp(newDistance * factor, 0.25f, 5000f);
+                newDistance = Mathf.Clamp(newDistance * factor, 0.25f, 50000f);
                 newPos = pivot - cam.transform.forward * newDistance;
             }
         }
@@ -324,7 +324,7 @@ namespace Unbound.Editor
                     {
                         s_DragMode = ViewportDragMode.Orbit;
                         ExtractYawPitch(camT.rotation, out s_Yaw, out s_Pitch);
-                        s_PivotDistance = Mathf.Clamp(Vector3.Distance(camT.position, s_Pivot), 0.25f, 5000f);
+                        s_PivotDistance = Mathf.Clamp(Vector3.Distance(camT.position, s_Pivot), 0.25f, 50000f);
                     }
                 }
                 else if (Tools.current == Tool.View)

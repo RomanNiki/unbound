@@ -113,7 +113,24 @@ namespace Unbound.Editor
         internal static bool RenderSceneInPlayMode { get; set; }
         internal static bool NativeOverlayOwnsShortcuts { get; set; }
         internal static Vector3 Pivot { get => s_Pivot; set => s_Pivot = value; }
-        internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 5000f); }
+        internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 50000f); }
+
+        static void UpdateDynamicClipPlanes(Camera cam)
+        {
+            if (cam == null || cam.m_Destroyed) return;
+            float dist = Mathf.Clamp(s_PivotDistance, 0.25f, 50000f);
+            if (cam.orthographic)
+            {
+                cam.nearClipPlane = 0.01f;
+                cam.farClipPlane = Mathf.Clamp(Mathf.Max(2000f, dist * 4f), 2000f, 100000f);
+            }
+            else
+            {
+                float far = Mathf.Clamp(Mathf.Max(1000f, dist * 10f), 1000f, 100000f);
+                cam.farClipPlane = far;
+                cam.nearClipPlane = Mathf.Clamp(far * 1e-4f, 0.03f, 2f);
+            }
+        }
 
         static void ApplyCameraClearFlags()
         {
@@ -146,12 +163,11 @@ namespace Unbound.Editor
                 s_Is2DMode = true;
                 cam.orthographic = true;
                 cam.orthographicSize = orthoSize;
-                cam.nearClipPlane = 0.01f;
-                cam.farClipPlane = 2000f;
                 t.rotation = Quaternion.identity;
                 t.position = new Vector3(s_Pivot.x, s_Pivot.y, s_Pivot.z - 100f);
                 s_Yaw = 0f;
                 s_Pitch = 0f;
+                UpdateDynamicClipPlanes(cam);
             }
             else
             {
@@ -160,23 +176,20 @@ namespace Unbound.Editor
                 {
                     cam.orthographic = s_Saved3DOrtho;
                     cam.orthographicSize = s_Saved3DOrthoSize;
-                    cam.nearClipPlane = 0.1f;
-                    cam.farClipPlane = 1000f;
                     t.position = s_Saved3DPos;
                     t.rotation = s_Saved3DRot;
                     s_Pivot = s_Saved3DPivot;
-                    s_PivotDistance = Mathf.Clamp(s_Saved3DDist, 0.25f, 5000f);
+                    s_PivotDistance = Mathf.Clamp(s_Saved3DDist, 0.25f, 50000f);
                     ExtractYawPitch(s_Saved3DRot, out s_Yaw, out s_Pitch);
                 }
                 else
                 {
                     cam.orthographic = false;
-                    cam.nearClipPlane = 0.1f;
-                    cam.farClipPlane = 1000f;
                     t.rotation = Quaternion.Euler(20f, 0f, 0f);
                     t.position = s_Pivot - (t.rotation * Vector3.forward) * s_PivotDistance;
                     ExtractYawPitch(t.rotation, out s_Yaw, out s_Pitch);
                 }
+                UpdateDynamicClipPlanes(cam);
             }
             ApplyCameraClearFlags();
         }
@@ -272,7 +285,7 @@ namespace Unbound.Editor
             if (s_Camera == null || s_Camera.m_Destroyed) return;
             var t = s_Camera.transform;
             ExtractYawPitch(t.rotation, out s_Yaw, out s_Pitch);
-            s_PivotDistance = Mathf.Clamp(s_PivotDistance, 0.25f, 5000f);
+            s_PivotDistance = Mathf.Clamp(s_PivotDistance, 0.25f, 50000f);
             s_Pivot = t.position + t.forward * s_PivotDistance;
         }
 
@@ -291,7 +304,7 @@ namespace Unbound.Editor
             Vector3 center = TryComputeBounds(selected, out var b) ? b.center : selected.transform.position;
             s_Pivot = center;
             if (s_Camera != null && !s_Camera.m_Destroyed)
-                s_PivotDistance = Mathf.Clamp(Vector3.Distance(s_Camera.transform.position, s_Pivot), 0.25f, 5000f);
+                s_PivotDistance = Mathf.Clamp(Vector3.Distance(s_Camera.transform.position, s_Pivot), 0.25f, 50000f);
         }
 
         internal static Camera EnsureCamera()
@@ -345,6 +358,7 @@ namespace Unbound.Editor
         {
             if (!Native.IsReady) return;
             var cam = EnsureCamera();
+            UpdateDynamicClipPlanes(cam);
             bool prev = s_RenderingEditCamera;
             s_RenderingEditCamera = true;
             try { FrameBuilder.RenderEditView(cam); }
@@ -825,6 +839,30 @@ namespace Unbound.Editor
             return new Bounds(center, extents * 2f);
         }
 
+        static bool TryComputeRectTransformBounds(RectTransform rt, out Bounds bounds)
+        {
+            bounds = default;
+            if (rt == null || rt.m_Destroyed) return false;
+            var rect = rt.rect;
+            if (!float.IsFinite(rect.x) || !float.IsFinite(rect.y)
+                || !float.IsFinite(rect.width) || !float.IsFinite(rect.height))
+                return false;
+            float hx = Mathf.Abs(rect.width) * 0.5f;
+            float hy = Mathf.Abs(rect.height) * 0.5f;
+            if (hx <= 1e-6f && hy <= 1e-6f)
+                return false;
+            var m = rt.localToWorldMatrix;
+            var localCenter = new Vector3(rect.x + rect.width * 0.5f, rect.y + rect.height * 0.5f, 0f);
+            var center = m.MultiplyPoint3x4(localCenter);
+            var extents = new Vector3(
+                Mathf.Abs(m.m00) * hx + Mathf.Abs(m.m01) * hy,
+                Mathf.Abs(m.m10) * hx + Mathf.Abs(m.m11) * hy,
+                Mathf.Abs(m.m20) * hx + Mathf.Abs(m.m21) * hy);
+            if (!IsFinite(center) || !IsFinite(extents)) return false;
+            bounds = new Bounds(center, extents * 2f);
+            return true;
+        }
+
         static void AccumulateBounds(
             Transform t,
             bool includeChildren,
@@ -839,6 +877,7 @@ namespace Unbound.Editor
             if (go == null || go.m_Destroyed) return;
             if (!includeInactive && !go.m_IsActive) return;
 
+            bool addedFromComponent = false;
             for (int i = 0; i < go.m_Components.Count; i++)
             {
                 var c = go.m_Components[i];
@@ -863,6 +902,14 @@ namespace Unbound.Editor
                 if (!IsFinite(b.center) || !IsFinite(b.size)) continue;
                 if (!hasBounds) { bounds = b; hasBounds = true; }
                 else bounds.Encapsulate(b);
+                sourceCount++;
+                addedFromComponent = true;
+            }
+
+            if (includeRenderers && !addedFromComponent && t is RectTransform rt && TryComputeRectTransformBounds(rt, out var rectBounds))
+            {
+                if (!hasBounds) { bounds = rectBounds; hasBounds = true; }
+                else bounds.Encapsulate(rectBounds);
                 sourceCount++;
             }
 
@@ -921,8 +968,9 @@ namespace Unbound.Editor
             cam.transform.rotation = rot;
             cam.transform.position = center - (rot * Vector3.forward) * dist;
             s_Pivot = center;
-            s_PivotDistance = Mathf.Clamp(dist, 0.25f, 5000f);
+            s_PivotDistance = Mathf.Clamp(dist, 0.25f, 50000f);
             ExtractYawPitch(rot, out s_Yaw, out s_Pitch);
+            UpdateDynamicClipPlanes(cam);
         }
 
         /// <summary>Captures a PNG screenshot from <c>editor_camera</c>, <c>game_view</c>, or a

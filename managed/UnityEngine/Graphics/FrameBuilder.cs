@@ -1114,6 +1114,12 @@ namespace Unbound.Runtime
                 if (EditModeView.ShadingMode == 1)
                     GL.wireframe = true;
 
+                // Ensure root Canvas RectTransforms and uGUI meshes are laid out before Scene View
+                // renders (including in Edit mode before Game View has rendered).
+                CanvasSystem.DriveRootRects();
+                Canvas.ForceUpdateCanvases();
+                CanvasSystem.UpdateDepths();
+
                 // URP/HDRP SceneView cameras (CameraType.SceneView) expect a non-null targetTexture
                 // (mirroring the Unity Editor's offscreen SceneView RenderTexture).
                 if (GraphicsSettings.currentRenderPipeline != null)
@@ -1205,7 +1211,9 @@ namespace Unbound.Runtime
                 }
                 cameras.Sort(s_CompareGameCameras);
 
+                CanvasSystem.DriveRootRects();
                 Canvas.ForceUpdateCanvases();
+                CanvasSystem.UpdateDepths();
                 if (cameras.Count == 0)
                 {
                     GL.Clear(true, true, new Color(0.14f, 0.16f, 0.20f, 1f));
@@ -1268,8 +1276,12 @@ namespace Unbound.Runtime
                 }
                 try
                 {
-                    if (drawOverlayCanvases)
+                    if (drawOverlayCanvases || (cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0])))
+                    {
+                        CanvasSystem.DriveRootRects();
                         Canvas.ForceUpdateCanvases();
+                        CanvasSystem.UpdateDepths();
+                    }
                     if (cameras.Count == 0)
                     {
                         RenderTexture.active = target;

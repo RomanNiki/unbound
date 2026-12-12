@@ -966,9 +966,12 @@ namespace Unbound.Editor
                         if (st.Transform == null || st.Transform.m_Destroyed) continue;
                         if (st.RectTransform != null)
                         {
+                            Vector3 ls = st.RectTransform.lossyScale;
+                            float localDu = du / Mathf.Max(1e-4f, Mathf.Abs(ls.x));
+                            float localDv = dv / Mathf.Max(1e-4f, Mathf.Abs(ls.y));
                             Vector2 sd = st.StartSizeDelta;
-                            if (sxSign != 0f) sd.x = Mathf.Max(1f, sd.x + sxSign * du);
-                            if (sySign != 0f) sd.y = Mathf.Max(1f, sd.y + sySign * dv);
+                            if (sxSign != 0f) sd.x = Mathf.Max(1f, sd.x + sxSign * localDu);
+                            if (sySign != 0f) sd.y = Mathf.Max(1f, sd.y + sySign * localDv);
                             st.FinalSizeDelta = sd;
                             st.RectTransform.sizeDelta = sd;
                             st.FinalPos = st.StartPos + posShift;
@@ -1077,8 +1080,11 @@ namespace Unbound.Editor
                             st.Transform.position = st.FinalPos;
                         }
                     }
-                    PrefabUtility.RecordPrefabInstancePropertyModifications(st.Transform);
-                    EditorUtility.SetDirty(st.Transform);
+                    if (!EditorSession.IsPlaying)
+                    {
+                        PrefabUtility.RecordPrefabInstancePropertyModifications(st.Transform);
+                        EditorUtility.SetDirty(st.Transform);
+                    }
                     var go = st.Transform.m_GameObject;
                     if (go != null && !go.m_Destroyed)
                     {

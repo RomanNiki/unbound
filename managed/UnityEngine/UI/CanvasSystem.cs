@@ -349,6 +349,7 @@ namespace Unbound.Runtime
             var list = s_CameraCanvasesScratch;
             list.Clear();
             bool measured = Compat.CanvasRenderOrderMeasured;
+            bool isSceneView = targetCamera != null && targetCamera.cameraType == CameraType.SceneView;
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
@@ -356,8 +357,13 @@ namespace Unbound.Runtime
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
                 var root = canvas.rootCanvas;
                 if (canvas != root && !canvas.m_OverrideSorting) continue;
-                if (root.m_RenderMode != RenderMode.WorldSpace &&
-                    !(root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == targetCamera)) continue;
+                // Unity Editor's Scene View renders all active canvases (ScreenSpaceOverlay,
+                // ScreenSpaceCamera, and WorldSpace) in 3D world space using their RectTransform
+                // world matrix; Game and other cameras keep strictly WorldSpace and their own
+                // ScreenSpaceCamera canvases.
+                if (!isSceneView
+                    && root.m_RenderMode != RenderMode.WorldSpace
+                    && !(root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == targetCamera)) continue;
                 list.Add(canvas);
             }
             if (list.Count > 1) list.Sort(s_CompareCanvases);
