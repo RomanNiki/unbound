@@ -520,7 +520,6 @@ pub struct EditorState {
     pub last_seen_generation: u64,
     pub last_play_refresh: Instant,
     pub last_play_inspector_refresh: Instant,
-    pub last_console_error_total: usize,
 
     // Tools & Viewport Controls
     pub active_tool: EditorTool,
@@ -744,7 +743,6 @@ impl EditorState {
             last_seen_generation: 0,
             last_play_refresh: now,
             last_play_inspector_refresh: now,
-            last_console_error_total: 0,
             active_tool: EditorTool::Move,
             pivot_mode: PivotMode::Pivot,
             pivot_space: PivotSpace::Local,

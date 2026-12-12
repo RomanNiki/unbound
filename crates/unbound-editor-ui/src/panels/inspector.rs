@@ -977,15 +977,15 @@ fn show_component_card(
                             },
                         );
                         if !events.is_empty() {
-                            bridge.mutate_tagged(
-                                "_editor_gui_inspector",
-                                json!({
-                                    "targetId": comp_id,
-                                    "events": events,
-                                }),
-                                RequestTag::InspectorCustomGui {
+                            bridge.request_native(
+                                crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
                                     go_id: go_id.to_string(),
+                                    instance_id: crate::bridge::parse_instance_id_from_handle(
+                                        &comp_id,
+                                    )
+                                    .unwrap_or(0),
                                     comp_id: comp_id.clone(),
+                                    events,
                                 },
                             );
                         }

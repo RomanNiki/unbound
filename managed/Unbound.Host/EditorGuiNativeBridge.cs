@@ -29,6 +29,10 @@ public static unsafe class EditorGuiNativeBridge
     const uint MagicProps = 0x31504255;     // "UBP1"
     const uint MagicGuiStream = 0x31474255; // "UBG1"
     const uint MagicWindows = 0x31574255;   // "UBW1"
+    const uint MagicEvents = 0x56454255;    // "UBEV"
+
+    const int MaxHierarchyDepth = 256;
+    const int MaxValueDepth = 60;
 
     const byte ValNull = 0;
     const byte ValBool = 1;
@@ -177,6 +181,7 @@ public static unsafe class EditorGuiNativeBridge
     [UnmanagedCallersOnly]
     public static int ReadHierarchy(byte** outPtr, int* outLen)
     {
+        if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
@@ -250,7 +255,7 @@ public static unsafe class EditorGuiNativeBridge
         }
     }
 
-    static void WriteGameObject(BinaryWriter w, GameObject go, bool isPlaying, uint inheritedPrefabPathIdx)
+    static void WriteGameObject(BinaryWriter w, GameObject go, bool isPlaying, uint inheritedPrefabPathIdx, int depth = 0)
     {
         w.Write(go.GetInstanceID());
         WriteUtf8(w, go.m_Name);
@@ -307,7 +312,7 @@ public static unsafe class EditorGuiNativeBridge
 
         var tr = go.m_Transform;
         int childCount = 0;
-        if (tr != null)
+        if (tr != null && depth < MaxHierarchyDepth)
         {
             for (int i = 0; i < tr.m_Children.Count; i++)
             {
@@ -317,14 +322,14 @@ public static unsafe class EditorGuiNativeBridge
             }
         }
         w.Write((uint)childCount);
-        if (tr != null)
+        if (tr != null && depth < MaxHierarchyDepth)
         {
             for (int i = 0; i < tr.m_Children.Count; i++)
             {
                 var childGo = tr.m_Children[i]?.m_GameObject;
                 if (childGo == null || childGo.m_Destroyed)
                     continue;
-                WriteGameObject(w, childGo, isPlaying, prefabPathIdx);
+                WriteGameObject(w, childGo, isPlaying, prefabPathIdx, depth + 1);
             }
         }
     }
@@ -334,6 +339,7 @@ public static unsafe class EditorGuiNativeBridge
     [UnmanagedCallersOnly]
     public static int ReadAssetList(int limit, byte** outPtr, int* outLen)
     {
+        if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
@@ -432,6 +438,7 @@ public static unsafe class EditorGuiNativeBridge
     [UnmanagedCallersOnly]
     public static int ReadComponentProperties(int instanceId, byte** outPtr, int* outLen)
     {
+        if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
@@ -484,9 +491,9 @@ public static unsafe class EditorGuiNativeBridge
         }
     }
 
-    static void WriteSerializedPropertyValue(BinaryWriter w, SerializedProperty? prop)
+    static void WriteSerializedPropertyValue(BinaryWriter w, SerializedProperty? prop, int depth = 0)
     {
-        if (prop == null)
+        if (prop == null || depth >= MaxValueDepth)
         {
             w.Write(ValNull);
             return;
@@ -497,7 +504,7 @@ public static unsafe class EditorGuiNativeBridge
             int count = prop.arraySize;
             w.Write((uint)count);
             for (int i = 0; i < count; i++)
-                WriteSerializedPropertyValue(w, prop.GetArrayElementAtIndex(i));
+                WriteSerializedPropertyValue(w, prop.GetArrayElementAtIndex(i), depth + 1);
             return;
         }
 
@@ -695,7 +702,7 @@ public static unsafe class EditorGuiNativeBridge
                 for (int i = 0; i < children.Count; i++)
                 {
                     WriteUtf8(w, children[i].name);
-                    WriteSerializedPropertyValue(w, children[i].prop);
+                    WriteSerializedPropertyValue(w, children[i].prop, depth + 1);
                 }
                 break;
             }
@@ -876,32 +883,58 @@ public static unsafe class EditorGuiNativeBridge
         return false;
     }
 
+    static readonly Dictionary<Type, bool> s_CustomDrawerCache = new();
+    static int s_CustomDrawerCacheDomainGen = -1;
+
     static bool HasCustomPropertyDrawer(Object target)
     {
         if (target == null || target.m_Destroyed) return false;
         if (target is not MonoBehaviour && target is not ScriptableObject) return false;
-        using var so = new SerializedObject(target);
-        if (!so.isValid) return false;
-        var it = so.GetIterator();
-        int visited = 0;
-        for (bool enter = true; it.NextVisible(enter) && visited < 256; enter = false, visited++)
+        int domainGen = GameDomain.Generation;
+        if (s_CustomDrawerCacheDomainGen != domainGen)
         {
-            if (it.propertyPath == "m_Script") continue;
-            var drawers = DrawerDispatch.For(it);
-            if (drawers.PropertyDrawers != null)
+            s_CustomDrawerCache.Clear();
+            s_CustomDrawerCacheDomainGen = domainGen;
+        }
+        var targetType = target.GetType();
+        if (s_CustomDrawerCache.TryGetValue(targetType, out bool cached))
+            return cached;
+
+        bool found = false;
+        using (var so = new SerializedObject(target))
+        {
+            if (so.isValid)
             {
-                for (int i = 0; i < drawers.PropertyDrawers.Count; i++)
-                    if (DrawerNesting.IsGameDrawer(drawers.PropertyDrawers[i]))
-                        return true;
-            }
-            if (drawers.Decorators != null)
-            {
-                for (int i = 0; i < drawers.Decorators.Count; i++)
-                    if (DrawerNesting.IsGameDrawer(drawers.Decorators[i]))
-                        return true;
+                var it = so.GetIterator();
+                int visited = 0;
+                for (bool enter = true; it.NextVisible(enter) && visited < 256; enter = false, visited++)
+                {
+                    if (it.propertyPath == "m_Script") continue;
+                    var drawers = DrawerDispatch.For(it);
+                    if (drawers.PropertyDrawers != null)
+                    {
+                        for (int i = 0; i < drawers.PropertyDrawers.Count; i++)
+                            if (DrawerNesting.IsGameDrawer(drawers.PropertyDrawers[i]))
+                            {
+                                found = true;
+                                break;
+                            }
+                    }
+                    if (!found && drawers.Decorators != null)
+                    {
+                        for (int i = 0; i < drawers.Decorators.Count; i++)
+                            if (DrawerNesting.IsGameDrawer(drawers.Decorators[i]))
+                            {
+                                found = true;
+                                break;
+                            }
+                    }
+                    if (found) break;
+                }
             }
         }
-        return false;
+        s_CustomDrawerCache[targetType] = found;
+        return found;
     }
 
     static CachedInspectorEditor? GetOrCreateCustomEditor(Object target, Type? explicitEditorType)
@@ -943,85 +976,124 @@ public static unsafe class EditorGuiNativeBridge
 
     static readonly List<GuiStreamEvent> s_EmptyEvents = new(0);
 
+    static void MarkObjectSceneDirty(Object target)
+    {
+        if (EditorSession.IsPlaying || target == null || target.m_Destroyed) return;
+        GameObject? go = target as GameObject ?? (target as Component)?.m_GameObject;
+        if (go != null)
+        {
+            var scene = SceneRegistry.Get(go.m_Scene);
+            if (scene != null) scene.IsDirty = true;
+        }
+        EditorUtility.SetDirty(target);
+    }
+
+    static int EvaluateInspectorCustomGui(int instanceId, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
+    {
+        var target = ObjectRegistry.FindById(instanceId);
+        if (target == null || target.m_Destroyed)
+            return 0;
+
+        Type? customEditorType = CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
+        bool isBuiltinRp = IsBuiltInRenderPipelineEditor(customEditorType);
+        bool isUserCustomEditor = customEditorType != null
+            && customEditorType.Assembly != typeof(Editor).Assembly
+            && !isBuiltinRp;
+        bool hasCustomDrawer = !isUserCustomEditor && HasCustomPropertyDrawer(target);
+
+        // Fast path: 0 bytes allocated for components without custom editors/drawers.
+        if (!isUserCustomEditor && !hasCustomDrawer)
+            return 0;
+
+        var entry = GetOrCreateCustomEditor(target, isUserCustomEditor ? customEditorType : null);
+        if (entry == null || entry.Editor == null)
+            return 0;
+
+        string editorTypeName = entry.EditorType?.FullName ?? entry.Editor.GetType().FullName ?? "";
+        List<GuiStreamCommand> cmds;
+        string? errorMsg = null;
+        try
+        {
+            if (!entry.CheckedUitk)
+            {
+                entry.CheckedUitk = true;
+                var uitk = entry.Editor.CreateInspectorGUI();
+                if (uitk != null)
+                {
+                    entry.UitkRoot = uitk;
+                    entry.UitkPanel = new Panel(entry.Editor, ContextType.Editor, EventDispatcher.CreateDefault());
+                    entry.UitkPanel.visualTree.Add(uitk);
+                    var so = entry.Editor.GetSerializedObjectInternal();
+                    if (so != null) BindingExtensions.Bind(uitk, so);
+                }
+            }
+            bool changed;
+            if (entry.UitkRoot != null)
+            {
+                cmds = EditorGuiStream.RecordVisualElement(
+                    entry.UitkRoot,
+                    entry.Editor.GetSerializedObjectInternal(),
+                    entry.Editor.GetInstanceID(),
+                    events,
+                    out changed);
+            }
+            else
+            {
+                cmds = EditorGuiStream.Record(
+                    entry.Editor.GetInstanceID(),
+                    events,
+                    () => entry.Editor.OnInspectorGUI(),
+                    out changed);
+            }
+            if (changed)
+                MarkObjectSceneDirty(target);
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException != null)
+        {
+            cmds = new List<GuiStreamCommand>();
+            errorMsg = tie.InnerException.Message;
+        }
+        catch (Exception ex)
+        {
+            cmds = new List<GuiStreamCommand>();
+            errorMsg = ex.Message;
+        }
+
+        WriteGuiStreamSnapshot(hasCustomEditor: true, editorTypeName, title: "", errorMsg, cmds, outPtr, outLen);
+        return 0;
+    }
+
     [UnmanagedCallersOnly]
     public static int ReadInspectorCustomGui(int instanceId, byte** outPtr, int* outLen)
     {
+        if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
         {
-            var target = ObjectRegistry.FindById(instanceId);
-            if (target == null || target.m_Destroyed)
-                return 0;
-
-            Type? customEditorType = CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
-            bool isBuiltinRp = IsBuiltInRenderPipelineEditor(customEditorType);
-            bool isUserCustomEditor = customEditorType != null
-                && customEditorType.Assembly != typeof(Editor).Assembly
-                && !isBuiltinRp;
-            bool hasCustomDrawer = !isUserCustomEditor && HasCustomPropertyDrawer(target);
-
-            // Fast path: 0 bytes allocated for components without custom editors/drawers.
-            if (!isUserCustomEditor && !hasCustomDrawer)
-                return 0;
-
-            var entry = GetOrCreateCustomEditor(target, isUserCustomEditor ? customEditorType : null);
-            if (entry == null || entry.Editor == null)
-                return 0;
-
-            string editorTypeName = entry.EditorType?.FullName ?? entry.Editor.GetType().FullName ?? "";
-            List<GuiStreamCommand> cmds;
-            string? errorMsg = null;
-            try
-            {
-                if (!entry.CheckedUitk)
-                {
-                    entry.CheckedUitk = true;
-                    var uitk = entry.Editor.CreateInspectorGUI();
-                    if (uitk != null)
-                    {
-                        entry.UitkRoot = uitk;
-                        entry.UitkPanel = new Panel(entry.Editor, ContextType.Editor, EventDispatcher.CreateDefault());
-                        entry.UitkPanel.visualTree.Add(uitk);
-                        var so = entry.Editor.GetSerializedObjectInternal();
-                        if (so != null) BindingExtensions.Bind(uitk, so);
-                    }
-                }
-                if (entry.UitkRoot != null)
-                {
-                    cmds = EditorGuiStream.RecordVisualElement(
-                        entry.UitkRoot,
-                        entry.Editor.GetSerializedObjectInternal(),
-                        entry.Editor.GetInstanceID(),
-                        s_EmptyEvents,
-                        out _);
-                }
-                else
-                {
-                    cmds = EditorGuiStream.Record(
-                        entry.Editor.GetInstanceID(),
-                        s_EmptyEvents,
-                        () => entry.Editor.OnInspectorGUI(),
-                        out _);
-                }
-            }
-            catch (TargetInvocationException tie) when (tie.InnerException != null)
-            {
-                cmds = new List<GuiStreamCommand>();
-                errorMsg = tie.InnerException.Message;
-            }
-            catch (Exception ex)
-            {
-                cmds = new List<GuiStreamCommand>();
-                errorMsg = ex.Message;
-            }
-
-            WriteGuiStreamSnapshot(hasCustomEditor: true, editorTypeName, title: "", errorMsg, cmds, outPtr, outLen);
-            return 0;
+            return EvaluateInspectorCustomGui(instanceId, s_EmptyEvents, outPtr, outLen);
         }
         catch (Exception e)
         {
             Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadInspectorCustomGui failed: {e}");
+            return 1;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    public static int DispatchInspectorCustomGuiEvents(int instanceId, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
+    {
+        if (outPtr == null || outLen == null) return 1;
+        *outPtr = null;
+        *outLen = 0;
+        try
+        {
+            var events = DecodeGuiEvents(eventsPtr, eventsLen);
+            return EvaluateInspectorCustomGui(instanceId, events, outPtr, outLen);
+        }
+        catch (Exception e)
+        {
+            Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.DispatchInspectorCustomGuiEvents failed: {e}");
             return 1;
         }
     }
@@ -1038,6 +1110,7 @@ public static unsafe class EditorGuiNativeBridge
     [UnmanagedCallersOnly]
     public static int ReadCustomWindows(byte** outPtr, int* outLen)
     {
+        if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
@@ -1081,87 +1154,212 @@ public static unsafe class EditorGuiNativeBridge
         }
     }
 
+    static int EvaluateCustomWindow(int instanceId, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
+    {
+        EditorWindow? win = null;
+        var open = EditorWindow.OpenWindows;
+        for (int i = 0; i < open.Count; i++)
+        {
+            var w = open[i];
+            if (w != null && !w.m_Destroyed && w.GetInstanceID() == instanceId)
+            {
+                win = w;
+                break;
+            }
+        }
+        if (win == null)
+            return 0;
+
+        string title = WindowTitle(win);
+        string typeName = win.GetType().FullName ?? win.GetType().Name;
+        List<GuiStreamCommand> cmds;
+        string? errorMsg = null;
+        try
+        {
+            var onGui = ScriptMessages.Find(win.GetType(), "OnGUI", Type.EmptyTypes);
+            if (onGui != null)
+            {
+                cmds = EditorGuiStream.Record(
+                    win.GetInstanceID(),
+                    events,
+                    () => onGui.Invoke(win, null),
+                    out _);
+                if (cmds.Count == 0 && win.rootVisualElement != null && win.rootVisualElement.childCount > 0)
+                {
+                    cmds = EditorGuiStream.RecordVisualElement(
+                        win.rootVisualElement,
+                        null,
+                        win.GetInstanceID(),
+                        events,
+                        out _);
+                }
+            }
+            else
+            {
+                if (win.rootVisualElement != null && win.rootVisualElement.childCount == 0)
+                {
+                    var createGui = ScriptMessages.Find(win.GetType(), "CreateGUI", Type.EmptyTypes);
+                    createGui?.Invoke(win, null);
+                }
+                cmds = win.rootVisualElement != null && win.rootVisualElement.childCount > 0
+                    ? EditorGuiStream.RecordVisualElement(
+                        win.rootVisualElement,
+                        null,
+                        win.GetInstanceID(),
+                        events,
+                        out _)
+                    : new List<GuiStreamCommand>();
+            }
+            title = WindowTitle(win);
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException != null)
+        {
+            cmds = new List<GuiStreamCommand>();
+            errorMsg = tie.InnerException.Message;
+        }
+        catch (Exception ex)
+        {
+            cmds = new List<GuiStreamCommand>();
+            errorMsg = ex.Message;
+        }
+
+        WriteGuiStreamSnapshot(hasCustomEditor: true, typeName, title, errorMsg, cmds, outPtr, outLen);
+        return 0;
+    }
+
     [UnmanagedCallersOnly]
     public static int ReadCustomWindowRender(int instanceId, byte** outPtr, int* outLen)
     {
+        if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
         try
         {
-            EditorWindow? win = null;
-            var open = EditorWindow.OpenWindows;
-            for (int i = 0; i < open.Count; i++)
-            {
-                var w = open[i];
-                if (w != null && !w.m_Destroyed && w.GetInstanceID() == instanceId)
-                {
-                    win = w;
-                    break;
-                }
-            }
-            if (win == null)
-                return 0;
-
-            string title = WindowTitle(win);
-            string typeName = win.GetType().FullName ?? win.GetType().Name;
-            List<GuiStreamCommand> cmds;
-            string? errorMsg = null;
-            try
-            {
-                var onGui = ScriptMessages.Find(win.GetType(), "OnGUI", Type.EmptyTypes);
-                if (onGui != null)
-                {
-                    cmds = EditorGuiStream.Record(
-                        win.GetInstanceID(),
-                        s_EmptyEvents,
-                        () => onGui.Invoke(win, null),
-                        out _);
-                    if (cmds.Count == 0 && win.rootVisualElement != null && win.rootVisualElement.childCount > 0)
-                    {
-                        cmds = EditorGuiStream.RecordVisualElement(
-                            win.rootVisualElement,
-                            null,
-                            win.GetInstanceID(),
-                            s_EmptyEvents,
-                            out _);
-                    }
-                }
-                else
-                {
-                    if (win.rootVisualElement != null && win.rootVisualElement.childCount == 0)
-                    {
-                        var createGui = ScriptMessages.Find(win.GetType(), "CreateGUI", Type.EmptyTypes);
-                        createGui?.Invoke(win, null);
-                    }
-                    cmds = win.rootVisualElement != null && win.rootVisualElement.childCount > 0
-                        ? EditorGuiStream.RecordVisualElement(
-                            win.rootVisualElement,
-                            null,
-                            win.GetInstanceID(),
-                            s_EmptyEvents,
-                            out _)
-                        : new List<GuiStreamCommand>();
-                }
-                title = WindowTitle(win);
-            }
-            catch (TargetInvocationException tie) when (tie.InnerException != null)
-            {
-                cmds = new List<GuiStreamCommand>();
-                errorMsg = tie.InnerException.Message;
-            }
-            catch (Exception ex)
-            {
-                cmds = new List<GuiStreamCommand>();
-                errorMsg = ex.Message;
-            }
-
-            WriteGuiStreamSnapshot(hasCustomEditor: true, typeName, title, errorMsg, cmds, outPtr, outLen);
-            return 0;
+            return EvaluateCustomWindow(instanceId, s_EmptyEvents, outPtr, outLen);
         }
         catch (Exception e)
         {
             Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadCustomWindowRender failed: {e}");
             return 1;
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    public static int DispatchCustomWindowEvents(int instanceId, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
+    {
+        if (outPtr == null || outLen == null) return 1;
+        *outPtr = null;
+        *outLen = 0;
+        try
+        {
+            var events = DecodeGuiEvents(eventsPtr, eventsLen);
+            return EvaluateCustomWindow(instanceId, events, outPtr, outLen);
+        }
+        catch (Exception e)
+        {
+            Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.DispatchCustomWindowEvents failed: {e}");
+            return 1;
+        }
+    }
+
+    static List<GuiStreamEvent> DecodeGuiEvents(byte* ptr, int len)
+    {
+        if (ptr == null || len <= 0)
+            return s_EmptyEvents;
+        var span = new ReadOnlySpan<byte>(ptr, len);
+        int pos = 0;
+        uint magic = ReadU32(span, ref pos);
+        if (magic != MagicEvents)
+            throw new InvalidOperationException($"invalid GUI events binary magic 0x{magic:x8}");
+        int count = (int)ReadU32(span, ref pos);
+        var list = new List<GuiStreamEvent>(Math.Min(count, 64));
+        for (int i = 0; i < count; i++)
+        {
+            string controlId = ReadUtf8(span, ref pos);
+            string kind = ReadUtf8(span, ref pos);
+            JsonNode? val = ReadBinaryValueAsJsonNode(span, ref pos, 0);
+            list.Add(new GuiStreamEvent
+            {
+                ControlId = controlId,
+                Kind = kind,
+                Value = val,
+            });
+        }
+        return list;
+    }
+
+    static byte ReadU8(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 1 > s.Length) throw new EndOfStreamException();
+        return s[pos++];
+    }
+
+    static uint ReadU32(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 4 > s.Length) throw new EndOfStreamException();
+        uint v = BitConverter.ToUInt32(s.Slice(pos, 4));
+        pos += 4;
+        return v;
+    }
+
+    static long ReadI64(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 8 > s.Length) throw new EndOfStreamException();
+        long v = BitConverter.ToInt64(s.Slice(pos, 8));
+        pos += 8;
+        return v;
+    }
+
+    static double ReadF64(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 8 > s.Length) throw new EndOfStreamException();
+        double v = BitConverter.ToDouble(s.Slice(pos, 8));
+        pos += 8;
+        return v;
+    }
+
+    static string ReadUtf8(ReadOnlySpan<byte> s, ref int pos)
+    {
+        int len = (int)ReadU32(s, ref pos);
+        if (len == 0) return "";
+        if (len < 0 || pos + len > s.Length) throw new EndOfStreamException();
+        string str = Encoding.UTF8.GetString(s.Slice(pos, len));
+        pos += len;
+        return str;
+    }
+
+    static JsonNode? ReadBinaryValueAsJsonNode(ReadOnlySpan<byte> s, ref int pos, int depth)
+    {
+        if (depth >= MaxValueDepth) return null;
+        byte tag = ReadU8(s, ref pos);
+        switch (tag)
+        {
+            case ValNull: return null;
+            case ValBool: return JsonValue.Create(ReadU8(s, ref pos) != 0);
+            case ValI64: return JsonValue.Create(ReadI64(s, ref pos));
+            case ValF64: return JsonValue.Create(ReadF64(s, ref pos));
+            case ValString: return JsonValue.Create(ReadUtf8(s, ref pos));
+            case ValArray:
+            {
+                int count = (int)ReadU32(s, ref pos);
+                var arr = new JsonArray();
+                for (int i = 0; i < count; i++)
+                    arr.Add(ReadBinaryValueAsJsonNode(s, ref pos, depth + 1));
+                return arr;
+            }
+            case ValObject:
+            {
+                int count = (int)ReadU32(s, ref pos);
+                var obj = new JsonObject();
+                for (int i = 0; i < count; i++)
+                {
+                    string k = ReadUtf8(s, ref pos);
+                    obj[k] = ReadBinaryValueAsJsonNode(s, ref pos, depth + 1);
+                }
+                return obj;
+            }
+            default:
+                throw new InvalidOperationException($"unknown binary value tag {tag}");
         }
     }
 
@@ -1213,9 +1411,9 @@ public static unsafe class EditorGuiNativeBridge
         ExportBuffer(s_Scratch, outPtr, outLen);
     }
 
-    static void WriteJsonNodeBinary(BinaryWriter w, JsonNode? node)
+    static void WriteJsonNodeBinary(BinaryWriter w, JsonNode? node, int depth = 0)
     {
-        if (node == null)
+        if (node == null || depth >= MaxValueDepth)
         {
             w.Write(ValNull);
             return;
@@ -1253,9 +1451,33 @@ public static unsafe class EditorGuiNativeBridge
                     w.Write(ValString);
                     WriteUtf8(w, s);
                 }
-                else
+                else if (jv.TryGetValue<uint>(out uint uiv))
                 {
-                    var el = jv.GetValue<JsonElement>();
+                    w.Write(ValI64);
+                    w.Write((long)uiv);
+                }
+                else if (jv.TryGetValue<ulong>(out ulong ulv))
+                {
+                    w.Write(ValF64);
+                    w.Write((double)ulv);
+                }
+                else if (jv.TryGetValue<short>(out short sh))
+                {
+                    w.Write(ValI64);
+                    w.Write((long)sh);
+                }
+                else if (jv.TryGetValue<byte>(out byte by))
+                {
+                    w.Write(ValI64);
+                    w.Write((long)by);
+                }
+                else if (jv.TryGetValue<decimal>(out decimal dec))
+                {
+                    w.Write(ValF64);
+                    w.Write((double)dec);
+                }
+                else if (jv.TryGetValue<JsonElement>(out var el))
+                {
                     switch (el.ValueKind)
                     {
                         case JsonValueKind.True:
@@ -1272,12 +1494,23 @@ public static unsafe class EditorGuiNativeBridge
                             w.Write(ValNull); break;
                     }
                 }
+                else
+                {
+                    string? raw = jv.ToString();
+                    if (string.IsNullOrEmpty(raw))
+                        w.Write(ValNull);
+                    else
+                    {
+                        w.Write(ValString);
+                        WriteUtf8(w, raw);
+                    }
+                }
                 break;
             case JsonArray arr:
                 w.Write(ValArray);
                 w.Write((uint)arr.Count);
                 for (int i = 0; i < arr.Count; i++)
-                    WriteJsonNodeBinary(w, arr[i]);
+                    WriteJsonNodeBinary(w, arr[i], depth + 1);
                 break;
             case JsonObject obj:
                 w.Write(ValObject);
@@ -1285,7 +1518,7 @@ public static unsafe class EditorGuiNativeBridge
                 foreach (var kv in obj)
                 {
                     WriteUtf8(w, kv.Key);
-                    WriteJsonNodeBinary(w, kv.Value);
+                    WriteJsonNodeBinary(w, kv.Value, depth + 1);
                 }
                 break;
             default:

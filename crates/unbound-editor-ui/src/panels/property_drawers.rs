@@ -2207,15 +2207,22 @@ pub fn show_object_picker_modal(
                 json!({"targetId":comp_id, "propertyPath":picker.property_path, "value":val}),
                 "Assign Object Reference", false, true, false,
             ),
-            PickerTarget::Window(window_id) => bridge.mutate_tagged(
-                "_editor_gui_window_render",
-                json!({"windowId":window_id, "events":gui_events()}),
-                RequestTag::CustomWindowRender { window_id },
+            PickerTarget::Window(window_id) => bridge.request_native(
+                crate::bridge::NativeGuiRequest::CustomWindowEvents {
+                    instance_id: crate::bridge::parse_instance_id_from_handle(&window_id)
+                        .unwrap_or(0),
+                    window_id,
+                    events: gui_events().into(),
+                },
             ),
-            PickerTarget::Inspector { go_id, comp_id } => bridge.mutate_tagged(
-                "_editor_gui_inspector",
-                json!({"targetId":comp_id, "events":gui_events()}),
-                RequestTag::InspectorCustomGui { go_id, comp_id },
+            PickerTarget::Inspector { go_id, comp_id } => bridge.request_native(
+                crate::bridge::NativeGuiRequest::InspectorCustomGuiEvents {
+                    go_id,
+                    instance_id: crate::bridge::parse_instance_id_from_handle(&comp_id)
+                        .unwrap_or(0),
+                    comp_id,
+                    events: gui_events().into(),
+                },
             ),
         }
         state.object_picker = None;

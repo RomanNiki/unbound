@@ -6,7 +6,7 @@
 //! by direct binary FFI (`Unbound.Host.EditorGuiNativeBridge`) with zero JSON serialization.
 
 use crate::{
-    imgui_stream::GuiStreamSnapshot,
+    imgui_stream::{GuiEvent, GuiStreamSnapshot},
     state::{AssetEntry, RuntimeStatsData, SceneTree, SerializedProp, TransformData},
 };
 use serde_json::Value;
@@ -35,9 +35,9 @@ pub struct CustomWindowMeta {
     pub title: String,
 }
 
-/// Typed native-FFI panel read request dispatched directly by `EditSession` without JSON or
-/// `McpCommand` routing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Typed native-FFI panel read / custom-GUI event request dispatched directly by `EditSession`
+/// without JSON or `McpCommand` routing.
+#[derive(Clone, Debug, PartialEq)]
 pub enum NativeGuiRequest {
     Hierarchy,
     AssetList {
@@ -57,10 +57,21 @@ pub enum NativeGuiRequest {
         comp_id: String,
         instance_id: i32,
     },
+    InspectorCustomGuiEvents {
+        go_id: String,
+        comp_id: String,
+        instance_id: i32,
+        events: Vec<GuiEvent>,
+    },
     CustomWindowsList,
     CustomWindowRender {
         window_id: String,
         instance_id: i32,
+    },
+    CustomWindowEvents {
+        window_id: String,
+        instance_id: i32,
+        events: Vec<GuiEvent>,
     },
     RuntimeStats,
 }
@@ -101,25 +112,12 @@ pub enum NativeGuiResponse {
     },
 }
 
-/// Tag identifying which GUI cache/panel requested a tool call so responses dispatch cleanly.
+/// Tag identifying which GUI cache/panel requested a legacy one-shot tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestTag {
-    Hierarchy,
-    InspectorProps {
-        go_id: String,
-        comp_id: String,
-    },
-    InspectorTransform {
-        go_id: String,
-    },
-    InspectorCustomGui {
-        go_id: String,
-        comp_id: String,
-    },
     PrefabOverrides {
         go_id: String,
     },
-    AssetList,
     AssetInfo {
         path: String,
     },
@@ -136,7 +134,6 @@ pub enum RequestTag {
     RenderSettings,
     PackagesList,
     SceneValidate,
-    RuntimeStats,
     AnimationClip {
         path: String,
     },
@@ -144,10 +141,6 @@ pub enum RequestTag {
         path: String,
     },
     DynamicMenus,
-    CustomWindowsList,
-    CustomWindowRender {
-        window_id: String,
-    },
     ObjectPickerSearch {
         query_id: u64,
     },
@@ -270,14 +263,19 @@ impl EditorBridge {
         self.has_custom_windows.store(open, Ordering::Release);
     }
 
-    /// Enqueues a direct typed/binary native panel read, deduplicating identical pending reads so
-    /// slow frames can never accumulate duplicate full-scene or polling requests.
+    /// Enqueues a direct typed/binary native panel read or event dispatch, deduplicating identical
+    /// pending read-only polls while preserving every user interaction event.
     pub fn request_native(&self, req: NativeGuiRequest) {
         let mut q = self
             .pending_native_reads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if q.iter().any(|existing| existing == &req) {
+        let is_event = matches!(
+            req,
+            NativeGuiRequest::InspectorCustomGuiEvents { .. }
+                | NativeGuiRequest::CustomWindowEvents { .. }
+        );
+        if !is_event && q.iter().any(|existing| existing == &req) {
             return;
         }
         q.push_back(req);

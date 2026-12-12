@@ -216,7 +216,11 @@ namespace UnityEngine
                         SceneRegistry.BumpHierarchyRevisionFor(go);
                         UnityEditor.EditorApplication.MarkHierarchyDirty(go);
                     }
-                    else if (this is Component c) UnityEditor.EditorApplication.MarkHierarchyDirty(c.m_GameObject);
+                    else if (this is Component c)
+                    {
+                        SceneRegistry.BumpHierarchyRevisionFor(c.m_GameObject);
+                        UnityEditor.EditorApplication.MarkHierarchyDirty(c.m_GameObject);
+                    }
                 }
                 // A renamed asset is dirty (matches the Unity 6000.0.71f1 Editor, tests/projects/tmpatlas
                 // op.Rename, op.RenamedMaterial; a rename to the same name is unmeasured: left clean).

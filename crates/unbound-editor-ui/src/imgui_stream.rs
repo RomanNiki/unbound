@@ -49,7 +49,7 @@ fn default_true() -> bool {
 }
 
 /// Interactive event sent back to managed code when the user clicks or edits a custom GUI control.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuiEvent {
     pub control_id: String,

@@ -437,16 +437,28 @@ fn custom_inspector_shares_native_field_geometry_and_event_target() {
                 ]);
                 app.ui_frame(raw).textures_delta.clear();
             }
-            let req = std::iter::from_fn(|| app.bridge.pop_request()).find(|q| q.is_mutation);
+            let native_ev = std::iter::from_fn(|| app.bridge.pop_native_read())
+                .find(|q| matches!(q, NativeGuiRequest::InspectorCustomGuiEvents { .. }));
+            let json_mut = std::iter::from_fn(|| app.bridge.pop_request()).find(|q| q.is_mutation);
+            assert!(
+                json_mut.is_none(),
+                "custom inspector interactions must not route through JSON _editor_gui_inspector"
+            );
             if row == 3 {
-                assert!(req.is_none());
+                assert!(native_ev.is_none());
             } else {
-                let req = req.unwrap();
-                assert_eq!(req.tool, "_editor_gui_inspector");
-                assert_eq!(
-                    req.arguments,
-                    json!({"targetId":"PlayerMovement","events":[{"controlId":"run","kind":"change","value":true}]})
-                );
+                match native_ev.expect("native custom inspector event") {
+                    NativeGuiRequest::InspectorCustomGuiEvents {
+                        comp_id, events, ..
+                    } => {
+                        assert_eq!(comp_id, "PlayerMovement");
+                        assert_eq!(events.len(), 1);
+                        assert_eq!(events[0].control_id, "run");
+                        assert_eq!(events[0].kind, "change");
+                        assert_eq!(events[0].value, json!(true));
+                    }
+                    other => panic!("unexpected native request: {other:?}"),
+                }
             }
         }
     }
@@ -1280,6 +1292,56 @@ fn zero_custom_window_and_hidden_stats_polling() {
         assert_ne!(req.tool, "_editor_gui_windows");
         assert_ne!(req.tool, "runtime_stats");
     }
+}
+
+#[test]
+fn console_error_pause_triggers_even_after_clear_and_error_in_same_tick() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+    app.state.console_error_pause = true;
+
+    // Seed one pre-existing error before Play Mode starts.
+    shared.push_log_level(unbound_mcp::ConsoleLevel::Error, "Pre-existing error");
+    shared.update_snapshot(|snap| {
+        snap.is_playing = true;
+        snap.is_paused = false;
+    });
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_read().is_some() {}
+
+    // A Warning must NOT trigger Error Pause.
+    shared.push_log_level(unbound_mcp::ConsoleLevel::Warning, "Harmless warning");
+    app.sync_from_shared_and_bridge(false);
+    while let Some(req) = bridge.pop_request() {
+        assert_ne!(req.tool, "play_pause");
+    }
+    while bridge.pop_native_read().is_some() {}
+
+    // Clear console and push a brand-new Error in the same tick (error count stays 1 -> 1).
+    shared.console_clear();
+    shared.push_log_level(
+        unbound_mcp::ConsoleLevel::Error,
+        "New runtime error after clear",
+    );
+    app.sync_from_shared_and_bridge(false);
+
+    let mut paused = false;
+    while let Some(req) = bridge.pop_request() {
+        if req.tool == "play_pause" {
+            paused = true;
+        }
+    }
+    assert!(
+        paused,
+        "console_error_pause must trigger via monotonic seq even when error count stays equal"
+    );
 }
 
 #[test]

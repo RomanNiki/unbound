@@ -16,6 +16,10 @@ const MAGIC_ASSETS: u32 = 0x3141_4255; // "UBA1"
 const MAGIC_PROPS: u32 = 0x3150_4255; // "UBP1"
 const MAGIC_GUI_STREAM: u32 = 0x3147_4255; // "UBG1"
 const MAGIC_WINDOWS: u32 = 0x3157_4255; // "UBW1"
+const MAGIC_EVENTS: u32 = 0x5645_4255; // "UBEV"
+
+const MAX_HIERARCHY_DEPTH: usize = 256;
+const MAX_VALUE_DEPTH: usize = 64;
 
 const VAL_NULL: u8 = 0;
 const VAL_BOOL: u8 = 1;
@@ -28,6 +32,8 @@ const VAL_OBJECT: u8 = 6;
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
 type ReadBuf0Fn = unsafe extern "system" fn(*mut *mut u8, *mut i32) -> i32;
 type ReadBuf1I32Fn = unsafe extern "system" fn(i32, *mut *mut u8, *mut i32) -> i32;
+type DispatchEventsFn =
+    unsafe extern "system" fn(i32, *const u8, i32, *mut *mut u8, *mut i32) -> i32;
 type ReadTransformFn = unsafe extern "system" fn(i32, *mut NativeTransformSnapshot) -> i32;
 type ReadRuntimeStatsFn = unsafe extern "system" fn(*mut NativeRuntimeStats) -> i32;
 
@@ -151,6 +157,13 @@ pub struct NativeGuiCmd {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeGuiEvent {
+    pub control_id: String,
+    pub kind: String,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeGuiStreamSnapshot {
     pub has_custom_editor: bool,
     pub editor_type: Option<String>,
@@ -175,8 +188,10 @@ pub struct EditorGuiFfi {
     read_transform: ReadTransformFn,
     read_component_properties: ReadBuf1I32Fn,
     read_inspector_custom_gui: ReadBuf1I32Fn,
+    dispatch_inspector_custom_gui_events: DispatchEventsFn,
     read_custom_windows: ReadBuf0Fn,
     read_custom_window_render: ReadBuf1I32Fn,
+    dispatch_custom_window_events: DispatchEventsFn,
     read_runtime_stats: ReadRuntimeStatsFn,
 }
 
@@ -192,9 +207,13 @@ impl EditorGuiFfi {
                     .function(BRIDGE_TYPE, "ReadComponentProperties")?,
                 read_inspector_custom_gui: runtime
                     .function(BRIDGE_TYPE, "ReadInspectorCustomGui")?,
+                dispatch_inspector_custom_gui_events: runtime
+                    .function(BRIDGE_TYPE, "DispatchInspectorCustomGuiEvents")?,
                 read_custom_windows: runtime.function(BRIDGE_TYPE, "ReadCustomWindows")?,
                 read_custom_window_render: runtime
                     .function(BRIDGE_TYPE, "ReadCustomWindowRender")?,
+                dispatch_custom_window_events: runtime
+                    .function(BRIDGE_TYPE, "DispatchCustomWindowEvents")?,
                 read_runtime_stats: runtime.function(BRIDGE_TYPE, "ReadRuntimeStats")?,
             })
         }
@@ -263,9 +282,6 @@ impl EditorGuiFfi {
             }
             bail!("EditorGuiNativeBridge.ReadComponentProperties returned {rc}");
         }
-        if ptr.is_null() || len <= 0 {
-            return Ok(Vec::new());
-        }
         self.take_buffer(ptr, len, decode_component_properties)
     }
 
@@ -279,8 +295,31 @@ impl EditorGuiFfi {
             }
             bail!("EditorGuiNativeBridge.ReadInspectorCustomGui returned {rc}");
         }
-        if ptr.is_null() || len <= 0 {
-            return Ok(NativeGuiStreamSnapshot::default());
+        self.take_buffer(ptr, len, decode_gui_stream)
+    }
+
+    pub fn dispatch_inspector_custom_gui_events(
+        &self,
+        instance_id: i32,
+        events: &[NativeGuiEvent],
+    ) -> Result<NativeGuiStreamSnapshot> {
+        let encoded = encode_gui_events(events);
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let rc = unsafe {
+            (self.dispatch_inspector_custom_gui_events)(
+                instance_id,
+                encoded.as_ptr(),
+                encoded.len() as i32,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.DispatchInspectorCustomGuiEvents returned {rc}");
         }
         self.take_buffer(ptr, len, decode_gui_stream)
     }
@@ -295,9 +334,6 @@ impl EditorGuiFfi {
             }
             bail!("EditorGuiNativeBridge.ReadCustomWindows returned {rc}");
         }
-        if ptr.is_null() || len <= 0 {
-            return Ok(Vec::new());
-        }
         self.take_buffer(ptr, len, decode_custom_windows)
     }
 
@@ -311,8 +347,31 @@ impl EditorGuiFfi {
             }
             bail!("EditorGuiNativeBridge.ReadCustomWindowRender returned {rc}");
         }
-        if ptr.is_null() || len <= 0 {
-            return Ok(NativeGuiStreamSnapshot::default());
+        self.take_buffer(ptr, len, decode_gui_stream)
+    }
+
+    pub fn dispatch_custom_window_events(
+        &self,
+        instance_id: i32,
+        events: &[NativeGuiEvent],
+    ) -> Result<NativeGuiStreamSnapshot> {
+        let encoded = encode_gui_events(events);
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let rc = unsafe {
+            (self.dispatch_custom_window_events)(
+                instance_id,
+                encoded.as_ptr(),
+                encoded.len() as i32,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.DispatchCustomWindowEvents returned {rc}");
         }
         self.take_buffer(ptr, len, decode_gui_stream)
     }
@@ -410,7 +469,7 @@ impl<'a> BinReader<'a> {
     }
 
     fn read_value(&mut self, depth: usize) -> Result<Value> {
-        if depth > 64 {
+        if depth > MAX_VALUE_DEPTH {
             bail!("binary value nesting depth exceeded");
         }
         match self.read_u8()? {
@@ -467,7 +526,7 @@ pub fn decode_hierarchy(bytes: &[u8]) -> Result<Vec<NativeSceneTree>> {
         let root_count = r.read_u32()? as usize;
         let mut roots = Vec::with_capacity(root_count.min(4096));
         for _ in 0..root_count {
-            roots.push(decode_go_node(&mut r, session_gen, &strings, "")?);
+            roots.push(decode_go_node(&mut r, session_gen, &strings, "", 0)?);
         }
         scenes.push(NativeSceneTree {
             name,
@@ -486,7 +545,11 @@ fn decode_go_node(
     session_gen: u64,
     strings: &[String],
     parent_path: &str,
+    depth: usize,
 ) -> Result<NativeGameObjectNode> {
+    if depth > MAX_HIERARCHY_DEPTH {
+        bail!("hierarchy binary nesting depth exceeded ({MAX_HIERARCHY_DEPTH})");
+    }
     let instance_id = r.read_i32()?;
     let name = r.read_str()?;
     let tag_idx = r.read_u32()? as usize;
@@ -544,7 +607,7 @@ fn decode_go_node(
     let child_count = r.read_u32()? as usize;
     let mut children = Vec::with_capacity(child_count.min(256));
     for _ in 0..child_count {
-        children.push(decode_go_node(r, session_gen, strings, &path)?);
+        children.push(decode_go_node(r, session_gen, strings, &path, depth + 1)?);
     }
 
     Ok(NativeGameObjectNode {
@@ -735,6 +798,65 @@ pub fn decode_custom_windows(bytes: &[u8]) -> Result<Vec<NativeCustomWindowMeta>
     Ok(windows)
 }
 
+pub fn encode_gui_events(events: &[NativeGuiEvent]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16 + events.len() * 32);
+    buf.extend_from_slice(&MAGIC_EVENTS.to_le_bytes());
+    buf.extend_from_slice(&(events.len() as u32).to_le_bytes());
+    for ev in events {
+        write_bin_str(&mut buf, &ev.control_id);
+        write_bin_str(&mut buf, &ev.kind);
+        write_bin_value(&mut buf, &ev.value, 0);
+    }
+    buf
+}
+
+fn write_bin_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn write_bin_value(buf: &mut Vec<u8>, v: &Value, depth: usize) {
+    if depth >= MAX_VALUE_DEPTH {
+        buf.push(VAL_NULL);
+        return;
+    }
+    match v {
+        Value::Null => buf.push(VAL_NULL),
+        Value::Bool(b) => {
+            buf.push(VAL_BOOL);
+            buf.push(u8::from(*b));
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                buf.push(VAL_I64);
+                buf.extend_from_slice(&i.to_le_bytes());
+            } else {
+                buf.push(VAL_F64);
+                buf.extend_from_slice(&n.as_f64().unwrap_or(0.0).to_le_bytes());
+            }
+        }
+        Value::String(s) => {
+            buf.push(VAL_STRING);
+            write_bin_str(buf, s);
+        }
+        Value::Array(arr) => {
+            buf.push(VAL_ARRAY);
+            buf.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+            for item in arr {
+                write_bin_value(buf, item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            buf.push(VAL_OBJECT);
+            buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
+            for (k, val) in map {
+                write_bin_str(buf, k);
+                write_bin_value(buf, val, depth + 1);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,5 +985,50 @@ mod tests {
         assert!(decode_component_properties(&[0, 1, 2, 3]).is_err());
         assert!(decode_gui_stream(&[0, 1, 2, 3]).is_err());
         assert!(decode_custom_windows(&[0, 1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn encode_gui_events_and_hierarchy_depth_cap() {
+        let encoded = encode_gui_events(&[NativeGuiEvent {
+            control_id: "btn_1".into(),
+            kind: "change".into(),
+            value: serde_json::json!({"assetPath": "Assets/Mat.mat", "flag": true, "n": 42}),
+        }]);
+        let mut r = BinReader::new(&encoded);
+        assert_eq!(r.read_u32().unwrap(), MAGIC_EVENTS);
+        assert_eq!(r.read_u32().unwrap(), 1);
+        assert_eq!(r.read_str().unwrap(), "btn_1");
+        assert_eq!(r.read_str().unwrap(), "change");
+        let val = r.read_value(0).unwrap();
+        assert_eq!(val["assetPath"], "Assets/Mat.mat");
+        assert_eq!(val["flag"], true);
+        assert_eq!(val["n"], 42);
+
+        // Excessively nested hierarchy (> MAX_HIERARCHY_DEPTH) returns an error instead of stack overflow.
+        let mut deep = Vec::new();
+        deep.extend_from_slice(&MAGIC_HIERARCHY.to_le_bytes());
+        deep.extend_from_slice(&1u64.to_le_bytes());
+        deep.extend_from_slice(&0u32.to_le_bytes()); // empty string table
+        deep.extend_from_slice(&1u32.to_le_bytes()); // 1 scene
+        push_str(&mut deep, "Deep");
+        push_str(&mut deep, "");
+        deep.push(1);
+        deep.extend_from_slice(&1u32.to_le_bytes()); // 1 root
+        for depth in 0..=(MAX_HIERARCHY_DEPTH + 1) {
+            deep.extend_from_slice(&(depth as i32).to_le_bytes());
+            push_str(&mut deep, "N");
+            deep.extend_from_slice(&0u32.to_le_bytes());
+            deep.extend_from_slice(&0i32.to_le_bytes());
+            deep.push(3);
+            deep.extend_from_slice(&u32::MAX.to_le_bytes());
+            deep.extend_from_slice(&0u32.to_le_bytes()); // 0 comps
+            let children = if depth <= MAX_HIERARCHY_DEPTH {
+                1u32
+            } else {
+                0u32
+            };
+            deep.extend_from_slice(&children.to_le_bytes());
+        }
+        assert!(decode_hierarchy(&deep).is_err());
     }
 }

@@ -182,7 +182,6 @@ impl EditSession {
     }
 
     fn drain_commands(&mut self) {
-        self.drain_native_gui_reads();
         self.flush_in_flight_gui();
         while self.pending.is_none() && !self.should_quit {
             if let Some(cmd) = self.mcp.try_recv() {
@@ -348,6 +347,28 @@ impl EditSession {
                     stream,
                 }
             }
+            NativeGuiRequest::InspectorCustomGuiEvents {
+                go_id,
+                comp_id,
+                instance_id,
+                events,
+            } => {
+                let native_events = convert_gui_events_to_native(events);
+                let stream = match ffi
+                    .dispatch_inspector_custom_gui_events(instance_id, &native_events)
+                {
+                    Ok(raw) => convert_native_gui_stream(raw),
+                    Err(err) => {
+                        tracing::warn!("native custom inspector event dispatch failed: {err:#}");
+                        GuiStreamSnapshot::default()
+                    }
+                };
+                NativeGuiResponse::InspectorCustomGui {
+                    go_id,
+                    comp_id,
+                    stream,
+                }
+            }
             NativeGuiRequest::CustomWindowsList => {
                 let windows = match ffi.read_custom_windows() {
                     Ok(raw) => raw
@@ -374,6 +395,21 @@ impl EditSession {
                     Ok(raw) => convert_native_gui_stream(raw),
                     Err(err) => {
                         tracing::warn!("native custom window render failed: {err:#}");
+                        GuiStreamSnapshot::default()
+                    }
+                };
+                NativeGuiResponse::CustomWindowRender { window_id, stream }
+            }
+            NativeGuiRequest::CustomWindowEvents {
+                window_id,
+                instance_id,
+                events,
+            } => {
+                let native_events = convert_gui_events_to_native(events);
+                let stream = match ffi.dispatch_custom_window_events(instance_id, &native_events) {
+                    Ok(raw) => convert_native_gui_stream(raw),
+                    Err(err) => {
+                        tracing::warn!("native custom window event dispatch failed: {err:#}");
                         GuiStreamSnapshot::default()
                     }
                 };
@@ -2017,7 +2053,8 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
                 props: Vec::new(),
             }
         }
-        NativeGuiRequest::InspectorCustomGui { go_id, comp_id, .. } => {
+        NativeGuiRequest::InspectorCustomGui { go_id, comp_id, .. }
+        | NativeGuiRequest::InspectorCustomGuiEvents { go_id, comp_id, .. } => {
             NativeGuiResponse::InspectorCustomGui {
                 go_id,
                 comp_id,
@@ -2027,7 +2064,8 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
         NativeGuiRequest::CustomWindowsList => NativeGuiResponse::CustomWindowsList {
             windows: Vec::new(),
         },
-        NativeGuiRequest::CustomWindowRender { window_id, .. } => {
+        NativeGuiRequest::CustomWindowRender { window_id, .. }
+        | NativeGuiRequest::CustomWindowEvents { window_id, .. } => {
             NativeGuiResponse::CustomWindowRender {
                 window_id,
                 stream: GuiStreamSnapshot::default(),
@@ -2076,6 +2114,19 @@ fn convert_native_go(n: unbound_runtime::editor_gui_ffi::NativeGameObjectNode) -
             .collect(),
         children: n.children.into_iter().map(convert_native_go).collect(),
     }
+}
+
+fn convert_gui_events_to_native(
+    events: Vec<unbound_editor_ui::imgui_stream::GuiEvent>,
+) -> Vec<unbound_runtime::editor_gui_ffi::NativeGuiEvent> {
+    events
+        .into_iter()
+        .map(|e| unbound_runtime::editor_gui_ffi::NativeGuiEvent {
+            control_id: e.control_id,
+            kind: e.kind,
+            value: e.value,
+        })
+        .collect()
 }
 
 fn convert_native_gui_stream(

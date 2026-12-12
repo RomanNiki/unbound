@@ -392,21 +392,36 @@ impl EditorApp {
         }
         self.state.status = snap;
 
-        // 2. Sync Console directly from SharedState (zero JSON, avoid cloning 2000 entries when
-        //    the Console tab is hidden).
+        // 2. Sync Console directly from SharedState (zero JSON, exact monotonic seq checks for
+        //    Error Pause, and avoid cloning 2000 entries when the Console tab is hidden).
         let latest_seq = self.bridge.shared().latest_console_seq();
         let prev_seq = self.state.console_last_seq;
-        self.state.console_counts = self.bridge.shared().console_counts();
-        let err_total = self.state.console_counts.errors + self.state.console_counts.exceptions;
-        if self.state.console_error_pause
+        // Refresh console counts when sequence advances, or once pre-frame if non-empty (to
+        // observe an external `console_clear` without scanning twice per frame when idle).
+        if latest_seq != prev_seq || (!record_frame_timing && self.state.console_counts.total > 0) {
+            self.state.console_counts = self.bridge.shared().console_counts();
+        }
+        if latest_seq != prev_seq
+            && self.state.console_error_pause
             && self.state.status.is_playing
             && !self.state.status.is_paused
-            && err_total > self.state.last_console_error_total
+            && matches!(
+                self.bridge.shared().matches_console_since(
+                    prev_seq,
+                    Some(&[
+                        unbound_mcp::ConsoleLevel::Error,
+                        unbound_mcp::ConsoleLevel::Assert,
+                        unbound_mcp::ConsoleLevel::Exception,
+                    ]),
+                    None,
+                    false,
+                ),
+                Ok(Some(_))
+            )
         {
             self.bridge
                 .mutate("play_pause", json!({}), "Error Pause", false, false, false);
         }
-        self.state.last_console_error_total = err_total;
 
         let console_visible = self.layout.is_tab_visible(&EditorTab::Console);
         let cleared =
@@ -936,14 +951,7 @@ impl EditorApp {
                 {
                     page.data = Some(Err(message.clone()));
                 }
-                // Non-fatal custom GUI probes on older/unsupported components stay silent.
-                if !matches!(
-                    resp.tag,
-                    RequestTag::InspectorCustomGui { .. }
-                        | RequestTag::CustomWindowsList
-                        | RequestTag::CustomWindowRender { .. }
-                        | RequestTag::AssetProps { .. }
-                ) {
+                if !matches!(resp.tag, RequestTag::AssetProps { .. }) {
                     self.state.toast(format!("{}: {message}", resp.tool));
                 }
                 return;
@@ -952,23 +960,6 @@ impl EditorApp {
         };
 
         match resp.tag {
-            RequestTag::Hierarchy
-            | RequestTag::InspectorTransform { .. }
-            | RequestTag::InspectorProps { .. }
-            | RequestTag::AssetList
-            | RequestTag::RuntimeStats
-            | RequestTag::CustomWindowsList => {
-                // Handled over direct binary FFI via NativeGuiResponse.
-            }
-            RequestTag::InspectorCustomGui { comp_id, .. } => {
-                if let Ok(stream) = serde_json::from_value::<GuiStreamSnapshot>(val) {
-                    if stream.has_custom_editor {
-                        self.state.inspected_custom_gui.insert(comp_id, stream);
-                    } else {
-                        self.state.inspected_custom_gui.remove(&comp_id);
-                    }
-                }
-            }
             RequestTag::PrefabOverrides { go_id } => {
                 self.state.inspected_prefab_overrides = Some(parse_prefab_overrides(go_id, &val));
             }
@@ -1052,20 +1043,6 @@ impl EditorApp {
                 self.state.dynamic_menus = parse_dynamic_menus(&val);
                 self.state.dynamic_menus_by_root =
                     Arc::new(group_dynamic_menus_by_root(&self.state.dynamic_menus));
-            }
-            RequestTag::CustomWindowRender { window_id } => {
-                if let Ok(stream) = serde_json::from_value::<GuiStreamSnapshot>(val)
-                    && let Some(entry) = self
-                        .state
-                        .custom_windows
-                        .iter_mut()
-                        .find(|w| w.window_id == window_id)
-                {
-                    if !stream.title.is_empty() {
-                        entry.title = stream.title.clone();
-                    }
-                    entry.stream = stream;
-                }
             }
             RequestTag::ObjectPickerSearch { query_id } => {
                 if let Some(picker) = self.state.object_picker.as_mut()
@@ -1701,14 +1678,14 @@ impl TabViewer for EditorTabViewer<'_> {
                                         || crate::state::PickerTarget::Window(id_owned.clone()),
                                     );
                                     if !events.is_empty() {
-                                        self.bridge.mutate_tagged(
-                                            "_editor_gui_window_render",
-                                            json!({
-                                                "windowId": id_owned,
-                                                "events": events,
-                                            }),
-                                            RequestTag::CustomWindowRender {
+                                        self.bridge.request_native(
+                                            NativeGuiRequest::CustomWindowEvents {
+                                                instance_id: parse_instance_id_from_handle(
+                                                    &id_owned,
+                                                )
+                                                .unwrap_or(0),
                                                 window_id: id_owned.clone(),
+                                                events,
                                             },
                                         );
                                     }
