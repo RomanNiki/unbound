@@ -102,6 +102,8 @@ public sealed partial class CompilerService
         lock (_lock)
         {
             var watch = Stopwatch.StartNew();
+            var hashCache = FileHashCache.Load(request.CacheDir);
+            var cliCache = new ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine>();
             using var compileSlots = new SemaphoreSlim(MaxConcurrentCompiles, MaxConcurrentCompiles);
             var tasks = new Dictionary<string, Task<AssemblyResult>>();
             try
@@ -115,15 +117,16 @@ public sealed partial class CompilerService
                     tasks[spec.Name] = Task.Run(async () =>
                     {
                         await Task.WhenAll(dependencies.Select(d => d.Task)).ConfigureAwait(false);
-                        return await CompileOneAsync(spec, request, dependencies.Select(d => d.Task.Result).ToArray(), compileSlots).ConfigureAwait(false);
+                        return await CompileOneAsync(spec, request, dependencies.Select(d => d.Task.Result).ToArray(), compileSlots, hashCache, cliCache).ConfigureAwait(false);
                     });
                 }
                 Task.WaitAll(tasks.Values.ToArray());
                 var results = request.Assemblies.ToDictionary(a => a.Name, a => tasks[a.Name].Result);
-                _ilpp.Run(request, results, PostProcessingReferences);
+                _ilpp.Run(request, results, PostProcessingReferences, hashCache);
             }
             finally
             {
+                hashCache.SaveIfDirty();
                 // Always release Roslyn compilations, syntax trees, generator drivers, and metadata
                 // references (even on failure) so transient compiler state never leaks across calls;
                 // lightweight keys, results, source stamps/hashes, and .ref.dll paths stay in _states.
@@ -218,7 +221,13 @@ public sealed partial class CompilerService
         _ilpp.ReleaseMemory();
     }
 
-    async Task<AssemblyResult> CompileOneAsync(AssemblySpec spec, CompileRequest request, AssemblyResult[] dependencies, SemaphoreSlim compileSlots)
+    async Task<AssemblyResult> CompileOneAsync(
+        AssemblySpec spec,
+        CompileRequest request,
+        AssemblyResult[] dependencies,
+        SemaphoreSlim compileSlots,
+        FileHashCache hashCache,
+        ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine> cliCache)
     {
         var watch = Stopwatch.StartNew();
         var state = _states.GetOrAdd(spec.Name, _ => new AssemblyState());
@@ -233,7 +242,7 @@ public sealed partial class CompilerService
                 return result;
             }
 
-            var commandLine = CommandLine(spec, request);
+            var commandLine = CommandLine(spec, request, cliCache);
             if (commandLine.Errors.Count > 0)
             {
                 result.Errors.AddRange(commandLine.Errors.Select(d => ToInfo(d, request.DisabledModules)));
@@ -248,21 +257,21 @@ public sealed partial class CompilerService
                 state.Generated = null;
                 state.Generators = null;
             }
-            var sources = UpdateSources(state, spec.Sources, parseOptions);
+            var sources = UpdateSources(state, spec.Sources, parseOptions, hashCache);
 
             var referenceIdentities = new List<string>();
             foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences))
-                referenceIdentities.Add(FileIdentity(path));
+                referenceIdentities.Add(hashCache.GetFileIdentity(path));
             foreach (var path in EngineReferences(spec, request))
-                referenceIdentities.Add(FileIdentity(path));
+                referenceIdentities.Add(hashCache.GetFileIdentity(path));
             foreach (var path in spec.Plugins)
-                referenceIdentities.Add(FileIdentity(path));
+                referenceIdentities.Add(hashCache.GetFileIdentity(path));
             foreach (var aliased in spec.AliasedReferences)
-                referenceIdentities.Add($"{FileIdentity(aliased.Path)}:alias={aliased.Alias}");
+                referenceIdentities.Add($"{hashCache.GetFileIdentity(aliased.Path)}:alias={aliased.Alias}");
             foreach (var dependency in dependencies)
                 referenceIdentities.Add($"{dependency.Name}:{dependency.InterfaceHash}");
 
-            var key = Key(spec, request, sources, referenceIdentities, commandLine.RuleSet);
+            var key = Key(spec, request, sources, referenceIdentities, commandLine.RuleSet, hashCache);
             if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
                 && (state.Interface != null || (!string.IsNullOrEmpty(state.RefDll) && File.Exists(state.RefDll))))
             {
@@ -281,7 +290,7 @@ public sealed partial class CompilerService
             {
                 result.WarningList = stored;
                 result.Warnings = stored.Count;
-                result.InterfaceHash = Hash(File.ReadAllBytes(refDll));
+                result.InterfaceHash = hashCache.GetHash(refDll);
                 state.RefDll = refDll;
                 state.Interface = null;
                 state.Key = key;
@@ -377,6 +386,8 @@ public sealed partial class CompilerService
                 state.RefDll = refDll;
                 state.Interface = MetadataReference.CreateFromImage(refImage);
                 result.InterfaceHash = Hash(refImage);
+                var (refResolved, refTicks, refLength, refExists) = FileHashCache.StatTarget(refDll);
+                if (refExists) hashCache.RecordHash(refResolved, refTicks, refLength, result.InterfaceHash);
                 state.Key = key;
                 state.Result = result;
                 return Done(result, "compiled", watch);
@@ -427,22 +438,27 @@ public sealed partial class CompilerService
     }
 
     /// <summary>Brings the assembly's syntax trees up to date with the files on disk.</summary>
-    List<(string Path, SourceFile File)> UpdateSources(AssemblyState state, List<string> paths, CSharpParseOptions options)
+    List<(string Path, SourceFile File)> UpdateSources(
+        AssemblyState state,
+        List<string> paths,
+        CSharpParseOptions options,
+        FileHashCache? hashCache = null)
     {
         var updated = new (string Path, SourceFile File)[paths.Count];
         Parallel.For(0, paths.Count, i =>
         {
             var path = paths[i];
-            var info = new FileInfo(path);
-            var stamp = (info.LastWriteTimeUtc.Ticks, info.Length);
+            var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
+            var stamp = (ticks, length);
             state.Sources.TryGetValue(path, out var previous);
             if (previous != null && previous.Stamp == stamp)
             {
                 updated[i] = (path, previous);
                 return;
             }
-            var bytes = File.ReadAllBytes(path);
-            var hash = Hash(bytes);
+            var hash = hashCache != null
+                ? hashCache.GetHashForPlainFile(resolved, ticks, length)
+                : Hash(File.ReadAllBytes(path));
             var tree = previous != null && previous.Hash == hash ? previous.Tree : null;
             updated[i] = (path, new SourceFile { Stamp = stamp, Hash = hash, Tree = tree });
         });
@@ -512,6 +528,14 @@ public sealed partial class CompilerService
     /// tests/projects/gameinterop rsp.*).</summary>
     sealed record Options(CSharpParseOptions Parse, CSharpCompilationOptions Compilation, List<Diagnostic> Errors, List<string> Ignored, string? RuleSet);
 
+    sealed record ParsedCommandLine(
+        LanguageVersion Language,
+        ImmutableArray<string> PreprocessorSymbols,
+        CSharpCompilationOptions Compilation,
+        List<Diagnostic> Errors,
+        List<string> Ignored,
+        string? RuleSet);
+
     /// <summary>Options that change what the compiler does but that Unbound does not apply.</summary>
     static readonly string[] s_IgnoredOptions = { "analyzer", "a", "additionalfile", "resource", "res", "linkresource", "linkres",
         "link", "l", "addmodule", "keyfile", "keycontainer", "delaysign", "publicsign", "win32res", "win32icon", "win32manifest", "doc", "generatedfilesout",
@@ -519,59 +543,71 @@ public sealed partial class CompilerService
         "pathmap", "embed", "modulename", "nostdlib", "noconfig", "appconfig", "subsystemversion", "baseaddress", "filealign", "highentropyva",
         "sourcelink", "instrument", "errorlog", "reportanalyzer", "skipanalyzers" };
 
-    static Options CommandLine(AssemblySpec spec, CompileRequest request)
+    static Options CommandLine(
+        AssemblySpec spec,
+        CompileRequest request,
+        ConcurrentDictionary<(bool Optimize, bool AllowUnsafe, string ResponseKey), ParsedCommandLine>? cliCache = null)
     {
-        var args = new List<string> { "-target:library", "-langversion:" + request.LanguageVersion, spec.Optimize ? "-optimize+" : "-optimize-" };
-        if (spec.AllowUnsafe) args.Add("-unsafe");
-        args.AddRange(request.CompilerOptions);
-        // The compiler reads each of the response file's lines as a command line of its own.
-        foreach (var argument in spec.ResponseArguments)
-            args.AddRange(CommandLineParser.SplitCommandLineIntoArguments(argument, removeHashComments: false));
-        var parsed = CSharpCommandLineParser.Default.Parse(args, string.IsNullOrEmpty(request.ProjectPath) ? Directory.GetCurrentDirectory() : request.ProjectPath, sdkDirectory: null);
-        // Without source files or an output the parser warns; those are not the options' fault.
-        var errors = parsed.Errors.Where(d => d.Severity == DiagnosticSeverity.Error && d.Id is not ("CS2008" or "CS1562")).ToList();
-        var language = parsed.ParseOptions.LanguageVersion;
-        // The release's compiler is older than Unbound's: "latest", "preview" and the like mean its
-        // newest version, and a version past it is refused as that compiler refuses it.
-        if (request.LanguageVersionMax != null && LanguageVersionFacts.TryParse(request.LanguageVersionMax, out var max) && language > max)
+        ParsedCommandLine ParseShared()
         {
-            var asked = args.LastOrDefault(a => a.Length > 1 && (a[0] == '-' || a[0] == '/') && a.Substring(1).StartsWith("langversion:", StringComparison.OrdinalIgnoreCase));
-            var value = asked?.Substring(asked.IndexOf(':') + 1) ?? "";
-            if (LanguageVersionFacts.TryParse(value, out var named) && named.MapSpecifiedToEffectiveVersion() == named && named > max)
-                errors.Add(Diagnostic.Create(new DiagnosticDescriptor("CS1617", "Invalid option",
-                    $"Invalid option '{value}' for /langversion: the release's compiler knows C# up to {request.LanguageVersionMax}", "Compiler", DiagnosticSeverity.Error, true), Location.None));
-            language = max;
+            var args = new List<string> { "-target:library", "-langversion:" + request.LanguageVersion, spec.Optimize ? "-optimize+" : "-optimize-" };
+            if (spec.AllowUnsafe) args.Add("-unsafe");
+            args.AddRange(request.CompilerOptions);
+            // The compiler reads each of the response file's lines as a command line of its own.
+            foreach (var argument in spec.ResponseArguments)
+                args.AddRange(CommandLineParser.SplitCommandLineIntoArguments(argument, removeHashComments: false));
+            var parsed = CSharpCommandLineParser.Default.Parse(args, string.IsNullOrEmpty(request.ProjectPath) ? Directory.GetCurrentDirectory() : request.ProjectPath, sdkDirectory: null);
+            // Without source files or an output the parser warns; those are not the options' fault.
+            var errors = parsed.Errors.Where(d => d.Severity == DiagnosticSeverity.Error && d.Id is not ("CS2008" or "CS1562")).ToList();
+            var language = parsed.ParseOptions.LanguageVersion;
+            // The release's compiler is older than Unbound's: "latest", "preview" and the like mean its
+            // newest version, and a version past it is refused as that compiler refuses it.
+            if (request.LanguageVersionMax != null && LanguageVersionFacts.TryParse(request.LanguageVersionMax, out var max) && language > max)
+            {
+                var asked = args.LastOrDefault(a => a.Length > 1 && (a[0] == '-' || a[0] == '/') && a.Substring(1).StartsWith("langversion:", StringComparison.OrdinalIgnoreCase));
+                var value = asked?.Substring(asked.IndexOf(':') + 1) ?? "";
+                if (LanguageVersionFacts.TryParse(value, out var named) && named.MapSpecifiedToEffectiveVersion() == named && named > max)
+                    errors.Add(Diagnostic.Create(new DiagnosticDescriptor("CS1617", "Invalid option",
+                        $"Invalid option '{value}' for /langversion: the release's compiler knows C# up to {request.LanguageVersionMax}", "Compiler", DiagnosticSeverity.Error, true), Location.None));
+                language = max;
+            }
+            var ignored = spec.ResponseArguments.Where(a =>
+            {
+                if (a.Length < 2 || (a[0] != '-' && a[0] != '/')) return false;
+                var name = a.Substring(1).Split(':', 2)[0].TrimEnd('+', '-');
+                return s_IgnoredOptions.Contains(name, StringComparer.OrdinalIgnoreCase);
+            }).ToList();
+            var c = parsed.CompilationOptions;
+            // Binding redirect notes that the Editor does not show either.
+            var diagnostics = c.SpecificDiagnosticOptions.SetItem("CS1701", ReportDiagnostic.Suppress).SetItem("CS1702", ReportDiagnostic.Suppress);
+            var compilation = new CSharpCompilationOptions(
+                    OutputKind.DynamicallyLinkedLibrary,
+                    optimizationLevel: c.OptimizationLevel,
+                    checkOverflow: c.CheckOverflow,
+                    allowUnsafe: c.AllowUnsafe,
+                    deterministic: true,
+                    concurrentBuild: true,
+                    nullableContextOptions: c.NullableContextOptions,
+                    generalDiagnosticOption: c.GeneralDiagnosticOption,
+                    warningLevel: c.WarningLevel,
+                    specificDiagnosticOptions: diagnostics,
+                    assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default);
+            return new ParsedCommandLine(language, parsed.ParseOptions.PreprocessorSymbolNames.ToImmutableArray(), compilation, errors, ignored, parsed.RuleSetPath);
         }
-        var ignored = spec.ResponseArguments.Where(a =>
-        {
-            if (a.Length < 2 || (a[0] != '-' && a[0] != '/')) return false;
-            var name = a.Substring(1).Split(':', 2)[0].TrimEnd('+', '-');
-            return s_IgnoredOptions.Contains(name, StringComparer.OrdinalIgnoreCase);
-        }).ToList();
-        var parse = new CSharpParseOptions(language, DocumentationMode.None, SourceCodeKind.Regular,
-            spec.Defines.Concat(parsed.ParseOptions.PreprocessorSymbolNames));
-        var c = parsed.CompilationOptions;
-        // Binding redirect notes that the Editor does not show either.
-        var diagnostics = c.SpecificDiagnosticOptions.SetItem("CS1701", ReportDiagnostic.Suppress).SetItem("CS1702", ReportDiagnostic.Suppress);
-        var compilation = new CSharpCompilationOptions(
-                OutputKind.DynamicallyLinkedLibrary,
-                optimizationLevel: c.OptimizationLevel,
-                checkOverflow: c.CheckOverflow,
-                allowUnsafe: c.AllowUnsafe,
-                deterministic: true,
-                concurrentBuild: true,
-                nullableContextOptions: c.NullableContextOptions,
-                generalDiagnosticOption: c.GeneralDiagnosticOption,
-                warningLevel: c.WarningLevel,
-                specificDiagnosticOptions: diagnostics,
-                assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default);
-        return new Options(parse, compilation, errors, ignored, parsed.RuleSetPath);
-    }
 
-    static string FileIdentity(string path)
-    {
-        var info = new FileInfo(path);
-        return $"{path}:{info.LastWriteTimeUtc.Ticks}:{info.Length}";
+        ParsedCommandLine shared;
+        if (cliCache != null)
+        {
+            string responseKey = spec.ResponseArguments.Count == 0 ? "" : string.Join("\0", spec.ResponseArguments);
+            shared = cliCache.GetOrAdd((spec.Optimize, spec.AllowUnsafe, responseKey), _ => ParseShared());
+        }
+        else
+        {
+            shared = ParseShared();
+        }
+        var parse = new CSharpParseOptions(shared.Language, DocumentationMode.None, SourceCodeKind.Regular,
+            shared.PreprocessorSymbols.Length == 0 ? spec.Defines : spec.Defines.Concat(shared.PreprocessorSymbols));
+        return new Options(parse, shared.Compilation, shared.Errors, shared.Ignored, shared.RuleSet);
     }
 
     MetadataReference GetInterfaceReference(string assemblyName)
@@ -611,12 +647,13 @@ public sealed partial class CompilerService
         CompileRequest request,
         List<(string Path, SourceFile File)> sources,
         List<string> referenceIdentities,
-        string? ruleSet)
+        string? ruleSet,
+        FileHashCache hashCache)
     {
         var builder = new StringBuilder();
         // A rule set file's contents decide diagnostics: an edit of it compiles again (not of a
         // rule set it includes).
-        if (ruleSet != null) builder.Append("ruleset ").Append(File.Exists(ruleSet) ? Hash(File.ReadAllBytes(ruleSet)) : "missing").Append('\n');
+        if (ruleSet != null) builder.Append("ruleset ").Append(File.Exists(ruleSet) ? hashCache.GetHash(ruleSet) : "missing").Append('\n');
         builder.Append(CompilerIdentity).Append('\n');
         builder.Append(spec.Name).Append('\n');
         builder.Append(request.LanguageVersion).Append('\n');
@@ -632,9 +669,7 @@ public sealed partial class CompilerService
         foreach (var identity in referenceIdentities) builder.Append(identity).Append('\n');
         foreach (var analyzer in AnalyzerPaths(spec, request))
         {
-            var info = new FileInfo(analyzer);
-            builder.Append("analyzer ").Append(analyzer).Append(':').Append(info.Exists ? info.LastWriteTimeUtc.Ticks : 0).Append(':')
-                .Append(info.Exists ? info.Length : 0).Append('\n');
+            builder.Append("analyzer ").Append(hashCache.GetFileIdentity(analyzer)).Append('\n');
         }
         builder.Append(request.ProjectPath).Append('\n');
         return Hash(Encoding.UTF8.GetBytes(builder.ToString())).Substring(0, 32);

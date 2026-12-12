@@ -177,4 +177,50 @@ public class CompilerRetentionTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void PersistentFileHashCacheReusesWarmHashesAndInvalidatesOnEditOrCorruption()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var request = MakeDependencyChainRequest(root, 4);
+            var cacheFile = Path.Combine(request.CacheDir, "file-hashes-v1.bin");
+            Assert.False(File.Exists(cacheFile));
+
+            // Cold compile populates the persistent file-hash cache.
+            var cold = new CompilerService().Compile(request);
+            Assert.Equal(4, cold.Compiled);
+            Assert.Equal(0, cold.Failed);
+            Assert.True(File.Exists(cacheFile));
+            var firstCacheWriteUtc = File.GetLastWriteTimeUtc(cacheFile);
+
+            // A fresh CompilerService (simulating a new process warm boot) hits all 4 cached
+            // assemblies without rewriting the hash cache when nothing changed.
+            var warm = new CompilerService().Compile(request);
+            Assert.Equal(0, warm.Compiled);
+            Assert.Equal(4, warm.Cached);
+            Assert.Equal(0, warm.Failed);
+            Assert.Equal(firstCacheWriteUtc, File.GetLastWriteTimeUtc(cacheFile));
+
+            // Editing a source file invalidates its stamp and recompiles only affected assemblies.
+            var leafPath = request.Assemblies[^1].Sources[0];
+            File.WriteAllText(leafPath, "public static class C3 { public static int Value() => C2.Value() + 77; }");
+            var edited = new CompilerService().Compile(request);
+            Assert.Equal(1, edited.Compiled);
+            Assert.Equal(3, edited.Cached);
+            Assert.Equal(0, edited.Failed);
+
+            // Corrupting the cache file recovers cleanly without failing compilation.
+            File.WriteAllBytes(cacheFile, new byte[] { 0x55, 0x48, 0x43, 0x31, 0x01, 0x00, 0x00, 0x00, 0xFF });
+            var recovered = new CompilerService().Compile(request);
+            Assert.Equal(0, recovered.Compiled);
+            Assert.Equal(4, recovered.Cached);
+            Assert.Equal(0, recovered.Failed);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

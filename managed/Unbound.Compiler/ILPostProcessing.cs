@@ -43,14 +43,16 @@ public sealed class ILPostProcessing
         name.StartsWith("Unity.", StringComparison.Ordinal) &&
         (name.EndsWith(".CodeGen", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".Compiler", StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Hash of a file's content, cached by its stamp.</summary>
-    string FileHash(string path)
+    /// <summary>Hash of a file's content, cached by its stamp (persisted across processes when
+    /// <paramref name="hashCache"/> is supplied).</summary>
+    string FileHash(string path, FileHashCache? hashCache)
     {
-        var info = new FileInfo(path);
-        var stamp = (info.LastWriteTimeUtc.Ticks, info.Length);
-        if (_fileHashes.TryGetValue(path, out var known) && known.Item1 == stamp.Ticks && known.Item2 == stamp.Length) return known.Item3;
+        if (hashCache != null)
+            return hashCache.GetHash(path);
+        var (_, ticks, length, _) = FileHashCache.StatTarget(path);
+        if (_fileHashes.TryGetValue(path, out var known) && known.Item1 == ticks && known.Item2 == length) return known.Item3;
         var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
-        _fileHashes[path] = (stamp.Ticks, stamp.Length, hash);
+        _fileHashes[path] = (ticks, length, hash);
         return hash;
     }
 
@@ -61,7 +63,10 @@ public sealed class ILPostProcessing
     /// Post-processes the compiled assemblies of a request in place of their results: the result of
     /// an assembly a processor changed names the processed image (<c>&lt;key&gt;.pp.dll</c>).
     /// </summary>
-    public void Run(CompileRequest request, Dictionary<string, AssemblyResult> results, Func<AssemblySpec, CompileRequest, List<string>> references)
+    public void Run(CompileRequest request, Dictionary<string, AssemblyResult> results, Func<AssemblySpec, CompileRequest, List<string>> references) =>
+        Run(request, results, references, null);
+
+    internal void Run(CompileRequest request, Dictionary<string, AssemblyResult> results, Func<AssemblySpec, CompileRequest, List<string>> references, FileHashCache? hashCache)
     {
         var processorSpecs = request.Assemblies.Where(a => IsPostProcessorAssembly(a.Name)).ToList();
         if (processorSpecs.Count == 0) return;
@@ -96,7 +101,7 @@ public sealed class ILPostProcessing
         hints.AddRange(request.EngineReferences);
         hints = hints.Distinct().ToList();
 
-        var configurationKey = Hash(string.Join("\n", processorPaths.Concat(hints).Select(p => Path.GetFileName(p) + "=" + FileHash(p))));
+        var configurationKey = Hash(string.Join("\n", processorPaths.Concat(hints).Select(p => Path.GetFileName(p) + "=" + FileHash(p, hashCache))));
         var work = request.Assemblies
             .Where(a => !IsPostProcessorAssembly(a.Name) && !a.SkipCodeGen && results.TryGetValue(a.Name, out var r) && r.Dll != null)
             .ToList();
@@ -115,8 +120,8 @@ public sealed class ILPostProcessing
             var result = results[spec.Name];
             var dll = result.UnprocessedDll!;
             var refs = references(spec, request).Select(p => Named(p, named)).ToArray();
-            var key = Hash(FormatVersion + "\n" + configurationKey + "\n" + FileHash(dll) + "\n" + string.Join(";", spec.Defines) + "\n" +
-                string.Join("\n", refs.Where(File.Exists).Select(r => Path.GetFileName(r) + "=" + FileHash(r))));
+            var key = Hash(FormatVersion + "\n" + configurationKey + "\n" + FileHash(dll, hashCache) + "\n" + string.Join(";", spec.Defines) + "\n" +
+                string.Join("\n", refs.Where(File.Exists).Select(r => Path.GetFileName(r) + "=" + FileHash(r, hashCache))));
             var outputDll = Path.Combine(Path.GetDirectoryName(dll)!, Path.GetFileNameWithoutExtension(dll) + "." + key.Substring(0, 16) + ".pp.dll");
             var outputPdb = Path.ChangeExtension(outputDll, ".pdb");
             var unchangedMarker = Path.ChangeExtension(outputDll, ".unchanged");
