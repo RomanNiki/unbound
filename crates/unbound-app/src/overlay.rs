@@ -17,6 +17,9 @@ pub struct OverlayViewportRouting {
     pub pass_keyboard_to_engine: bool,
     /// Whether scroll wheel events should reach the engine this frame.
     pub pass_scroll_to_engine: bool,
+    /// Whether this frame's engine input is owned by the Editor Scene View (e.g. hovering,
+    /// dragging, or focusing the Scene tab during Play Mode) rather than the playing Game.
+    pub scene_view_input: bool,
     /// Set by the overlay when the user chooses File -> Exit or closes the editor cleanly.
     pub quit_requested: bool,
 }
@@ -29,6 +32,7 @@ impl Default for OverlayViewportRouting {
             pass_pointer_to_engine: false,
             pass_keyboard_to_engine: false,
             pass_scroll_to_engine: false,
+            scene_view_input: false,
             quit_requested: false,
         }
     }

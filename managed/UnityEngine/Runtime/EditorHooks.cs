@@ -114,6 +114,8 @@ namespace Unbound.Runtime
         unsafe bool IsPlayToggleShortcut(FrameInput* input);
         void TogglePlayModeShortcut();
         unsafe void ProcessEditModeInput(FrameInput* input);
+        unsafe void ProcessPlayModeSceneInput(FrameInput* input);
+        void ResetPlayModeSceneInput();
 
         // --- AssetDatabase / Importers / Postprocessing ---
         bool IsScriptedImporting { get; }
@@ -391,6 +393,8 @@ namespace Unbound.Runtime
         public unsafe bool IsPlayToggleShortcut(FrameInput* input) => false;
         public void TogglePlayModeShortcut() { }
         public unsafe void ProcessEditModeInput(FrameInput* input) { }
+        public unsafe void ProcessPlayModeSceneInput(FrameInput* input) { }
+        public void ResetPlayModeSceneInput() { }
 
         public bool IsScriptedImporting => false;
         public bool IsAnyAssetImporting => false;
@@ -619,6 +623,8 @@ namespace Unbound.Runtime
         internal static unsafe bool IsPlayToggleShortcut(FrameInput* input) => EditorHooks.Current.IsPlayToggleShortcut(input);
         internal static void TogglePlayModeShortcut() => EditorHooks.Current.TogglePlayModeShortcut();
         internal static unsafe void ProcessInput(FrameInput* input) => EditorHooks.Current.ProcessEditModeInput(input);
+        internal static unsafe void ProcessPlayModeInput(FrameInput* input) => EditorHooks.Current.ProcessPlayModeSceneInput(input);
+        internal static void ResetPlayModeInputState() => EditorHooks.Current.ResetPlayModeSceneInput();
     }
 
     /// <summary>

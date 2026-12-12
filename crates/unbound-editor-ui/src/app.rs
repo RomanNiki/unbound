@@ -1521,13 +1521,17 @@ impl TabViewer for EditorTabViewer<'_> {
             EditorTab::Hierarchy => panels::hierarchy::show(ui, self.state, self.bridge),
             EditorTab::Scene => {
                 panels::viewport::show_scene(ui, self.state, self.bridge);
-                if self.state.scene_viewport_hovered || self.state.scene_viewport_focused {
+                if (!self.state.viewport_pointer_dragging && self.state.scene_viewport_hovered)
+                    || self.state.scene_viewport_focused
+                {
                     self.state.active_viewport_kind = ActiveViewportKind::Scene;
                 }
             }
             EditorTab::Game => {
                 panels::viewport::show_game(ui, self.state, self.bridge);
-                if self.state.game_viewport_hovered || self.state.game_viewport_focused {
+                if (!self.state.viewport_pointer_dragging && self.state.game_viewport_hovered)
+                    || self.state.game_viewport_focused
+                {
                     self.state.active_viewport_kind = ActiveViewportKind::Game;
                 }
             }
@@ -1701,54 +1705,8 @@ impl EditorOverlay for EditorApp {
         self.sync_from_shared_and_bridge(false);
 
         let ppp = self.effective_pixels_per_point(window);
-        let active_rect = match self.state.active_viewport_kind {
-            ActiveViewportKind::Scene => self.state.scene_viewport_rect,
-            ActiveViewportKind::Game => self.state.game_viewport_rect,
-        };
-        let (vp_rect_px, vp_size_px) = if let Some(r) = active_rect {
-            let (rect_px, tex_size) = compute_viewport_routing_rect(r, ppp);
-            (Some(rect_px), tex_size)
-        } else {
-            let sz = window.inner_size();
-            (None, (sz.width.max(64), sz.height.max(64)))
-        };
-
-        let pointer_in_vp = if self.state.status.is_playing {
-            self.state.cursor_locked
-                || self.state.game_viewport_hovered
-                || (self.state.active_viewport_kind == ActiveViewportKind::Game
-                    && self.state.viewport_pointer_dragging)
-        } else {
-            match self.state.active_viewport_kind {
-                ActiveViewportKind::Scene => {
-                    self.state.scene_viewport_hovered || self.state.viewport_pointer_dragging
-                }
-                ActiveViewportKind::Game => {
-                    self.state.game_viewport_hovered || self.state.viewport_pointer_dragging
-                }
-            }
-        };
-        let modal_blocking = self.state.quick_search_open
-            || self.state.add_component_open
-            || self.state.object_picker.is_some();
-
-        let wants_kb = self.ctx.egui_wants_keyboard_input();
-        let pass_kb = !wants_kb
-            && !modal_blocking
-            && (self.state.status.is_playing
-                || self.rmb_held
-                || self.state.scene_viewport_hovered
-                || self.state.scene_viewport_focused
-                || self.state.game_viewport_focused);
-
-        OverlayViewportRouting {
-            viewport_rect_px: vp_rect_px,
-            viewport_size_px: vp_size_px,
-            pass_pointer_to_engine: pointer_in_vp && !modal_blocking,
-            pass_keyboard_to_engine: pass_kb,
-            pass_scroll_to_engine: pointer_in_vp && !modal_blocking,
-            quit_requested: self.state.quit_requested,
-        }
+        let sz = window.inner_size();
+        self.compute_viewport_routing(ppp, (sz.width, sz.height))
     }
 
     fn render(&mut self, ctx: &OverlayRenderContext<'_>, blitter: &mut dyn ViewportBlitter) {
@@ -1877,6 +1835,100 @@ impl EditorOverlay for EditorApp {
 }
 
 impl EditorApp {
+    pub(crate) fn compute_viewport_routing(
+        &self,
+        ppp: f32,
+        window_size: (u32, u32),
+    ) -> OverlayViewportRouting {
+        let modal_blocking = self.state.quick_search_open
+            || self.state.add_component_open
+            || self.state.object_picker.is_some();
+
+        let scene_pointer_active = self.state.scene_viewport_hovered
+            || (self.state.active_viewport_kind == ActiveViewportKind::Scene
+                && self.state.viewport_pointer_dragging);
+        let game_pointer_active = self.state.game_viewport_hovered
+            || (self.state.active_viewport_kind == ActiveViewportKind::Game
+                && self.state.viewport_pointer_dragging);
+
+        // During Play Mode (and Paused Play Mode), hovering/dragging or focusing the Scene View
+        // (while Game View is neither cursor-locked nor actively interacted with) routes input to
+        // Scene View navigation/picking/gizmos without leaking into the running Game.
+        let scene_owns_play_input = self.state.status.is_playing
+            && !self.state.cursor_locked
+            && !modal_blocking
+            && self.state.scene_viewport_rect.is_some()
+            && (scene_pointer_active
+                || (self.state.scene_viewport_focused && !game_pointer_active));
+
+        let pointer_rect = if self.state.status.is_playing {
+            if scene_owns_play_input {
+                self.state.scene_viewport_rect
+            } else {
+                self.state
+                    .game_viewport_rect
+                    .or(self.state.scene_viewport_rect)
+            }
+        } else {
+            match self.state.active_viewport_kind {
+                ActiveViewportKind::Scene => self.state.scene_viewport_rect,
+                ActiveViewportKind::Game => self.state.game_viewport_rect,
+            }
+        };
+        // Keep the running Game's screen resolution anchored to the Game viewport when visible so
+        // hovering a side-by-side Scene View never resizes the playing game.
+        let size_rect = if self.state.status.is_playing {
+            self.state
+                .game_viewport_rect
+                .or(self.state.scene_viewport_rect)
+        } else {
+            pointer_rect
+        };
+
+        let vp_rect_px = pointer_rect.map(|r| compute_viewport_routing_rect(r, ppp).0);
+        let vp_size_px = if let Some(r) = size_rect {
+            compute_viewport_routing_rect(r, ppp).1
+        } else {
+            (window_size.0.max(64), window_size.1.max(64))
+        };
+
+        let pointer_in_vp = if self.state.status.is_playing {
+            if scene_owns_play_input {
+                scene_pointer_active
+            } else {
+                self.state.cursor_locked || game_pointer_active
+            }
+        } else {
+            match self.state.active_viewport_kind {
+                ActiveViewportKind::Scene => {
+                    self.state.scene_viewport_hovered || self.state.viewport_pointer_dragging
+                }
+                ActiveViewportKind::Game => {
+                    self.state.game_viewport_hovered || self.state.viewport_pointer_dragging
+                }
+            }
+        };
+
+        let wants_kb = self.ctx.egui_wants_keyboard_input();
+        let pass_kb = !wants_kb
+            && !modal_blocking
+            && (self.state.status.is_playing
+                || self.rmb_held
+                || self.state.scene_viewport_hovered
+                || self.state.scene_viewport_focused
+                || self.state.game_viewport_focused);
+
+        OverlayViewportRouting {
+            viewport_rect_px: vp_rect_px,
+            viewport_size_px: vp_size_px,
+            pass_pointer_to_engine: pointer_in_vp && !modal_blocking,
+            pass_keyboard_to_engine: pass_kb,
+            pass_scroll_to_engine: pointer_in_vp && !modal_blocking,
+            scene_view_input: scene_owns_play_input,
+            quit_requested: self.state.quit_requested,
+        }
+    }
+
     fn renderer(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> egui_wgpu::Renderer {
         egui_wgpu::Renderer::new(
             device,
@@ -1904,7 +1956,13 @@ impl EditorApp {
         let full_output = self.ctx.run_ui(raw_input, |ui| {
             let egui_ctx = ui.ctx().clone();
             let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
+            let scene_owns_play_shortcuts = self.state.status.is_playing
+                && !self.state.cursor_locked
+                && self.state.scene_viewport_rect.is_some()
+                && (self.state.scene_viewport_hovered
+                    || (self.state.scene_viewport_focused && !self.state.game_viewport_hovered));
             let game_owns_input = self.state.status.is_playing
+                && !scene_owns_play_shortcuts
                 && (self.state.game_viewport_focused
                     || self.state.game_viewport_hovered
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);

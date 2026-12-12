@@ -144,7 +144,8 @@ use std::ffi::c_void;
 /// 120: direct binary FFI (`texture_decode_blocks`, `texture_compress_blocks`,
 /// `light_transport_integrate`, `light_transport_dering`, `call_binary`) replacing Base64-in-JSON
 /// transfers for block textures, baked GI, and CPU light transport.
-pub const NATIVE_API_VERSION: u32 = 120;
+/// 121: `editor_flags` at offset 148 of `FrameInput` (Play Mode Scene View input routing).
+pub const NATIVE_API_VERSION: u32 = 121;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

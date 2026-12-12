@@ -44,6 +44,7 @@ namespace Unbound.Editor
             s_PanMouseButton = -1;
             s_HasLastMousePos = false;
             s_HoverHandle = GizmoHandle.None;
+            ResetPlayModeTrackingOnly();
         }
 
         static bool IsFinite(Vector2 v) => float.IsFinite(v.x) && float.IsFinite(v.y);

@@ -186,6 +186,8 @@ namespace UnityEditor
         public unsafe bool IsPlayToggleShortcut(FrameInput* input) => Unbound.Editor.EditModeView.IsPlayToggleShortcut(input);
         public void TogglePlayModeShortcut() => Unbound.Editor.EditModeView.TogglePlayModeShortcut();
         public unsafe void ProcessEditModeInput(FrameInput* input) => Unbound.Editor.EditModeView.ProcessInput(input);
+        public unsafe void ProcessPlayModeSceneInput(FrameInput* input) => Unbound.Editor.EditModeView.ProcessPlayModeInput(input);
+        public void ResetPlayModeSceneInput() => Unbound.Editor.EditModeView.ResetPlayModeInputState();
 
         // --- AssetDatabase / Importers / Postprocessing ---
         public bool IsScriptedImporting => ScriptedImports.Importing;
