@@ -255,6 +255,34 @@ enum Command {
         /// entry and exit (OFF by default to avoid extra RAM usage). Same as `UNBOUND_PLAY_MODE_RAM_CACHE=1`.
         #[arg(long)]
         play_mode_ram_cache: bool,
+        /// Skip upfront project cache pre-warming before entering Edit Mode.
+        /// Same as `UNBOUND_NO_PREWARM=1`.
+        #[arg(long)]
+        no_prewarm: bool,
+    },
+    /// Pre-warm the project's import and YAML document caches in parallel before interactive editing.
+    Prewarm {
+        /// The Unity project directory (positional; defaults to `--project` or `.`).
+        #[arg(value_name = "PROJECT")]
+        project_pos: Option<PathBuf>,
+        /// The Unity project directory (alternative to positional `<PROJECT>`).
+        #[arg(long, short = 'p', value_name = "DIR")]
+        project: Option<PathBuf>,
+        /// Active build target group: Standalone, Android, iOS, WebGL.
+        #[arg(long, default_value = "Standalone")]
+        target: String,
+        /// Skip pre-warming and exit immediately (parity with `unbound edit --no-prewarm`).
+        #[arg(long)]
+        no_prewarm: bool,
+        /// Skip Sprite Atlas packing during pre-warm.
+        #[arg(long)]
+        no_atlases: bool,
+        /// Maximum worker threads for parallel pre-warming.
+        #[arg(long, value_name = "N")]
+        jobs: Option<usize>,
+        /// Print a machine-readable JSON summary to stdout when finished.
+        #[arg(long)]
+        json: bool,
     },
     /// Compile the project's script assemblies.
     Compile {
@@ -667,6 +695,7 @@ fn main() -> anyhow::Result<()> {
             screenshot,
             frames,
             play_mode_ram_cache,
+            no_prewarm,
         } => exit_after(commands::edit(
             &project,
             commands::EditArgs {
@@ -694,8 +723,27 @@ fn main() -> anyhow::Result<()> {
                 screenshot,
                 frames,
                 play_mode_ram_cache,
+                no_prewarm,
             },
         )),
+        Command::Prewarm {
+            project_pos,
+            project,
+            target,
+            no_prewarm,
+            no_atlases,
+            jobs,
+            json,
+        } => commands::prewarm(commands::PrewarmArgs {
+            project: project_pos
+                .or(project)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            target,
+            no_prewarm,
+            no_atlases,
+            jobs,
+            json,
+        }),
         Command::Facades { project } => commands::facades(&project),
         Command::GenStubs { project } => commands::gen_stubs(&project),
         Command::ApiCheck { project, json } => commands::api_check(&project, json),
@@ -861,6 +909,73 @@ mod cli_tests {
             Some(Command::Edit {
                 headless: true,
                 play_mode_ram_cache: true,
+                no_prewarm: false,
+                ..
+            })
+        ));
+
+        let with_no_prewarm = Cli::try_parse_from([
+            "unbound",
+            "edit",
+            "-p",
+            "/tmp/sample",
+            "--headless",
+            "--no-prewarm",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_no_prewarm.command,
+            Some(Command::Edit {
+                headless: true,
+                no_prewarm: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn prewarm_subcommand_parses_positional_and_flag_forms() {
+        let positional = Cli::try_parse_from([
+            "unbound",
+            "prewarm",
+            "/tmp/sample",
+            "--target",
+            "Android",
+            "--no-prewarm",
+        ])
+        .unwrap();
+        assert!(matches!(
+            positional.command,
+            Some(Command::Prewarm {
+                project_pos: Some(_),
+                project: None,
+                ref target,
+                no_prewarm: true,
+                ..
+            }) if target == "Android"
+        ));
+
+        let flagged = Cli::try_parse_from([
+            "unbound",
+            "--project-data",
+            "/tmp/cache",
+            "prewarm",
+            "-p",
+            "/tmp/sample",
+            "--jobs",
+            "4",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(flagged.project_data, Some(PathBuf::from("/tmp/cache")));
+        assert!(matches!(
+            flagged.command,
+            Some(Command::Prewarm {
+                project_pos: None,
+                project: Some(_),
+                jobs: Some(4),
+                json: true,
+                no_prewarm: false,
                 ..
             })
         ));

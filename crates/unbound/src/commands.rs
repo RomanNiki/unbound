@@ -2056,6 +2056,178 @@ pub struct EditArgs {
     pub screenshot: Option<PathBuf>,
     pub frames: Option<u32>,
     pub play_mode_ram_cache: bool,
+    pub no_prewarm: bool,
+}
+
+pub struct PrewarmArgs {
+    pub project: PathBuf,
+    pub target: String,
+    pub no_prewarm: bool,
+    pub no_atlases: bool,
+    pub jobs: Option<usize>,
+    pub json: bool,
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn make_stderr_progress_printer(
+    is_tty: bool,
+) -> std::sync::Arc<dyn Fn(&unbound_runtime::prewarm::PrewarmProgress) + Send + Sync> {
+    use std::io::Write;
+    use std::sync::Mutex;
+    struct PrinterState {
+        last_print: Option<Instant>,
+        last_phase: u8,
+        printed_inline: bool,
+    }
+    let state = Mutex::new(PrinterState {
+        last_print: None,
+        last_phase: u8::MAX,
+        printed_inline: false,
+    });
+    std::sync::Arc::new(
+        move |progress: &unbound_runtime::prewarm::PrewarmProgress| {
+            let snap = progress.snapshot();
+            let phase_id = snap.phase as u8;
+            let now = Instant::now();
+            let is_terminal = matches!(
+                snap.phase,
+                unbound_runtime::prewarm::PrewarmPhase::Done
+                    | unbound_runtime::prewarm::PrewarmPhase::Cancelled
+            );
+            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+            let phase_changed = st.last_phase != phase_id;
+            let interval = if is_tty {
+                std::time::Duration::from_millis(100)
+            } else {
+                std::time::Duration::from_millis(1000)
+            };
+            if !is_terminal
+                && !phase_changed
+                && st
+                    .last_print
+                    .is_some_and(|last| now.duration_since(last) < interval)
+            {
+                return;
+            }
+            st.last_print = Some(now);
+            st.last_phase = phase_id;
+
+            let elapsed_s = (snap.elapsed_ms as f64) / 1000.0;
+            let rate = if elapsed_s > 0.001 {
+                (snap.completed as f64) / elapsed_s
+            } else {
+                0.0
+            };
+            let mb = (snap.bytes_cached as f64) / (1024.0 * 1024.0);
+            let label = snap.phase.label();
+            let line = if snap.total > 0 {
+                format!(
+                    "[prewarm] {label}: {}/{} ({} cached, {} imported, {} failed, {:.1} MB, {:.0}/s, {:.2}s)",
+                    snap.completed,
+                    snap.total,
+                    snap.skipped_cached,
+                    snap.imported,
+                    snap.failed,
+                    mb,
+                    rate,
+                    elapsed_s,
+                )
+            } else {
+                format!("[prewarm] {label} ({:.2}s)", elapsed_s)
+            };
+            let mut err = std::io::stderr().lock();
+            if is_tty && !is_terminal {
+                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = err.flush();
+                st.printed_inline = true;
+            } else {
+                if st.printed_inline {
+                    let _ = write!(err, "\r\x1b[2K");
+                    st.printed_inline = false;
+                }
+                let _ = writeln!(err, "{line}");
+                let _ = err.flush();
+            }
+        },
+    )
+}
+
+/// CLI entrypoint for `unbound prewarm <project> [--target <target>] [--no-prewarm]`.
+pub fn prewarm(args: PrewarmArgs) -> Result<()> {
+    if args.no_prewarm || env_flag("UNBOUND_NO_PREWARM") {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&unbound_runtime::prewarm::PrewarmReport::default())?
+            );
+        } else {
+            eprintln!("[prewarm] skipped (--no-prewarm / UNBOUND_NO_PREWARM)");
+        }
+        return Ok(());
+    }
+    let project = Project::open(&args.project)?;
+    let device = unbound_compat::select_device(
+        &project.settings.device_request(None),
+        unbound_compat::HostOs::current(),
+        |_| true,
+    )
+    .unwrap_or_else(|_| unbound_compat::HostOs::current().default_devices()[0]);
+    let mut options = unbound_runtime::prewarm::PrewarmOptions::for_target(&args.target);
+    options.graphics_device = device;
+    options.pack_sprite_atlases = !args.no_atlases;
+    options.max_threads = args.jobs;
+
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let printer = make_stderr_progress_printer(is_tty);
+    let report = unbound_runtime::prewarm::prewarm_project(&project, options, Some(printer))?;
+    if !report.sample_errors.is_empty() {
+        tracing::warn!(
+            "prewarm completed with {} asset import error(s); first sample: {}",
+            report.failed,
+            report.sample_errors[0]
+        );
+    }
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    Ok(())
+}
+
+fn run_startup_prewarm(
+    project: &Project,
+    target: &str,
+    scene: Option<&str>,
+    gpu_bc: bool,
+    mcp_stdio: bool,
+) -> Result<()> {
+    let mut options = unbound_runtime::prewarm::PrewarmOptions::for_target(target);
+    options.gpu_bc = gpu_bc;
+    options.graphics_device = unbound_runtime::graphics_device::get();
+    if let Some(scene) = scene {
+        options.priority_scenes.push(scene.to_string());
+    }
+    let is_tty = !mcp_stdio && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let printer = make_stderr_progress_printer(is_tty);
+    let report = unbound_runtime::prewarm::prewarm_project(project, options, Some(printer))?;
+    tracing::info!(
+        "upfront prewarm finished in {:.2}s: {}/{} assets ({} cached, {} imported, {} failed, {:.1} MB)",
+        (report.elapsed_ms as f64) / 1000.0,
+        report.skipped_cached + report.imported + report.failed,
+        report.total_assets,
+        report.skipped_cached,
+        report.imported,
+        report.failed,
+        (report.bytes_cached as f64) / (1024.0 * 1024.0),
+    );
+    Ok(())
 }
 
 /// Launches the standalone Unbound Hub (project launcher) GUI. If the user selects or creates
@@ -2187,13 +2359,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         project.root.display().to_string(),
     ];
 
-    let play_mode_ram_cache = edit.play_mode_ram_cache
-        || std::env::var("UNBOUND_PLAY_MODE_RAM_CACHE").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("yes")
-        });
+    let play_mode_ram_cache = edit.play_mode_ram_cache || env_flag("UNBOUND_PLAY_MODE_RAM_CACHE");
+    let skip_prewarm = edit.no_prewarm || env_flag("UNBOUND_NO_PREWARM");
 
     let options = unbound_runtime::GameOptions {
         target: args.target.clone(),
@@ -2260,6 +2427,20 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         } else {
             None
         };
+        if !skip_prewarm {
+            let gpu_bc = headless_renderer
+                .as_ref()
+                .is_some_and(|_| unbound_runtime::state::gpu_bc7());
+            if let Err(err) = run_startup_prewarm(
+                &project,
+                &args.target,
+                edit.scene.as_deref(),
+                gpu_bc,
+                edit.mcp_stdio,
+            ) {
+                tracing::warn!("upfront prewarm failed ({err:#}); continuing startup");
+            }
+        }
         let mut game = unbound_runtime::Game::start_with_backend(
             &project,
             &options,
@@ -2292,6 +2473,19 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
 
     // Record opened project in Unbound Hub's recent projects store.
     unbound_editor_ui::launcher::record_recent_project(&project.root);
+
+    if !skip_prewarm {
+        let gpu_bc = std::env::var_os("UNBOUND_NO_TEXTURE_COMPRESSION").is_none();
+        if let Err(err) = run_startup_prewarm(
+            &project,
+            &args.target,
+            edit.scene.as_deref(),
+            gpu_bc,
+            edit.mcp_stdio,
+        ) {
+            tracing::warn!("upfront prewarm failed ({err:#}); continuing startup");
+        }
+    }
 
     if ime_supported {
         unbound_app::initialize_ime();
