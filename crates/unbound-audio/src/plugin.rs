@@ -372,8 +372,12 @@ impl PluginRegistry {
             .map(|d| d.params.as_slice())
     }
 
-    pub fn effect_can_be_sidechain_target(&self, name: &str) -> bool {
+    pub(crate) fn is_builtin_sidechain_target(name: &str) -> bool {
         matches!(name, "Receive" | "Duck Volume")
+    }
+
+    pub fn effect_can_be_sidechain_target(&self, name: &str) -> bool {
+        Self::is_builtin_sidechain_target(name)
             || self
                 .definitions
                 .iter()

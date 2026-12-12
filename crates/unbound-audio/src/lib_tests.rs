@@ -1370,6 +1370,8 @@ fn plugin_metadata_and_buffer_queries_do_not_deadlock_inside_audio_callback() {
         let _ = engine_ref.spatializer_plugin_name();
         let _ = engine_ref.mixer_effect_names();
         assert!(engine_ref.mixer_effect_params("NonExistent").is_none());
+        assert!(engine_ref.mixer_effect_can_be_sidechain_target("Duck Volume"));
+        assert!(engine_ref.mixer_effect_can_be_sidechain_target("Receive"));
         assert!(!engine_ref.mixer_effect_can_be_sidechain_target("NonExistent"));
         let mut buf = [0.0f32; 4];
         assert!(!engine_ref.mixer_effect_get_float_buffer_into(1, "NonExistent", "buf", &mut buf));

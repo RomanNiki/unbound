@@ -1999,11 +1999,13 @@ impl Engine {
     }
 
     pub fn mixer_effect_can_be_sidechain_target(&self, name: &str) -> bool {
-        self.plugin_meta
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .sidechain_targets
-            .contains(name)
+        plugin::PluginRegistry::is_builtin_sidechain_target(name)
+            || self
+                .plugin_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .sidechain_targets
+                .contains(name)
     }
 
     pub fn mixer_effect_get_float_buffer_into(
