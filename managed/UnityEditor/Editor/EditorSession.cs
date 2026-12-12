@@ -1083,7 +1083,7 @@ namespace Unbound.Editor
                     || field.Name == nameof(UnityEngine.Tilemaps.Tilemap.Cell.Frame)
                     || field.Name == nameof(UnityEngine.Tilemaps.Tilemap.Cell.AnimationTime)))
                 return true;
-            if (declaring.Assembly == engineAsm)
+            if (EditorHooks.IsEngineOrEditorAssembly(declaring.Assembly))
             {
                 if (typeof(Delegate).IsAssignableFrom(ft) || ft == typeof(IntPtr) || ft == typeof(UIntPtr)) return true;
                 if (field.Name == "m_Registered" || field.Name.EndsWith("Dirty", StringComparison.Ordinal) || field.Name.StartsWith("m_Cached", StringComparison.Ordinal)) return true;

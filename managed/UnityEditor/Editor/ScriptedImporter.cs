@@ -345,7 +345,7 @@ namespace UnityEditor
         {
             if (string.IsNullOrEmpty(name)) return null;
             var full = name.Replace(':', '.');
-            return typeof(Object).Assembly.GetType(full) ?? GameDomain.FindTypeByName(full);
+            return EditorHooks.FindEngineOrEditorType(full) ?? GameDomain.FindTypeByName(full);
         }
 
         public partial struct SourceAssetIdentifier
@@ -1269,7 +1269,7 @@ namespace Unbound.Runtime
             // A class can have a public managed type before its serialized fields are supported.
             // Leaf asset identity uses the release's existing class catalog independently of loaders.
             var concrete = obj.GetType();
-            if (obj is GameObject || obj is Component || concrete.Assembly != typeof(Object).Assembly) return false;
+            if (obj is GameObject || obj is Component || !EditorHooks.IsEngineOrEditorAssembly(concrete.Assembly)) return false;
             lock (s_ClassTableLock)
             {
                 var release = ProjectInfo.UnityVersion;

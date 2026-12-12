@@ -708,6 +708,7 @@ public class SeparatePostprocessor : AssetPostprocessor
             {
                 MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
                 MetadataReference.CreateFromFile(typeof(UnityEngine.Object).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(UnityEditor.Editor).Assembly.Location),
             };
             var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
             var sysRuntime = Path.Combine(runtimeDir, "System.Runtime.dll");

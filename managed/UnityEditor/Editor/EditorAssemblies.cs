@@ -13,7 +13,7 @@ namespace UnityEditor
         {
             get
             {
-                var all = new List<Assembly> { typeof(UnityEngine.Object).Assembly };
+                var all = new List<Assembly> { typeof(UnityEngine.Object).Assembly, typeof(EditorAssemblies).Assembly };
                 all.AddRange(GameDomain.Assemblies());
                 return all.Distinct().ToArray();
             }

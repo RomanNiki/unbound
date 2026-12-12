@@ -167,6 +167,7 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                 var refs = new List<MetadataReference>
                 {
                     MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                    MetadataReference.CreateFromFile(typeof(UnityEngine.Object).Assembly.Location),
                     MetadataReference.CreateFromFile(typeof(EditorWindow).Assembly.Location),
                 };
                 var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);

@@ -112,7 +112,7 @@ namespace UnityEditor
 
         /// <summary>A drawer the game's code wrote (the engine's own drawers have UI Toolkit GUI
         /// only; IMGUI draws their attributes itself).</summary>
-        internal static bool IsGameDrawer(GUIDrawer drawer) => drawer != null && drawer.GetType().Assembly != typeof(UnityEngine.Object).Assembly;
+        internal static bool IsGameDrawer(GUIDrawer drawer) => drawer != null && !Unbound.Runtime.EditorHooks.IsEngineOrEditorAssembly(drawer.GetType().Assembly);
     }
 
     internal static class DrawerDispatch

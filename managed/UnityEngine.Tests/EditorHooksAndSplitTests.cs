@@ -1,0 +1,185 @@
+using System;
+using System.Linq;
+using System.Reflection;
+using Unbound.Mcp;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEngine;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    /// <summary>
+    /// Verifies the unidirectional assembly split between <c>UnityEngine.CoreModule</c>,
+    /// <c>UnityEditor.CoreModule</c>, and <c>Unbound.Mcp</c>, plus <see cref="IEditorHooks"/>
+    /// standalone fallback behaviour for mobile/player hosts.
+    /// </summary>
+    public class EditorHooksAndSplitTests
+    {
+        static bool IsForbiddenInEngineNamespace(string ns)
+        {
+            if (string.IsNullOrEmpty(ns)) return false;
+            return ns == "UnityEditor"
+                || ns.StartsWith("UnityEditor.", StringComparison.Ordinal)
+                || ns == "UnityEditorInternal"
+                || ns.StartsWith("UnityEditorInternal.", StringComparison.Ordinal)
+                || ns == "Unbound.Mcp"
+                || ns.StartsWith("Unbound.Mcp.", StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void UnityEngineCoreModule_ContainsNoEditorOrMcpTypes_AndNoReverseReferences()
+        {
+            var engineAsm = typeof(Object).Assembly;
+            Assert.Equal("UnityEngine.CoreModule", engineAsm.GetName().Name);
+
+            var forbiddenTypes = engineAsm
+                .GetTypes()
+                .Where(t => IsForbiddenInEngineNamespace(t.Namespace))
+                .Select(t => t.FullName)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Empty(forbiddenTypes);
+
+            var referencedNames = engineAsm
+                .GetReferencedAssemblies()
+                .Select(a => a.Name)
+                .ToArray();
+            Assert.DoesNotContain("UnityEditor.CoreModule", referencedNames);
+            Assert.DoesNotContain("UnityEditor", referencedNames);
+            Assert.DoesNotContain("Unbound.Mcp", referencedNames);
+        }
+
+        [Fact]
+        public void UnityEditorCoreModule_ReferencesEngine_NotMcp()
+        {
+            var editorAsm = typeof(EditorApplication).Assembly;
+            Assert.Equal("UnityEditor.CoreModule", editorAsm.GetName().Name);
+
+            var referencedNames = editorAsm
+                .GetReferencedAssemblies()
+                .Select(a => a.Name)
+                .ToArray();
+            Assert.Contains("UnityEngine.CoreModule", referencedNames);
+            Assert.DoesNotContain("Unbound.Mcp", referencedNames);
+
+            var mcpTypes = editorAsm
+                .GetTypes()
+                .Where(t => t.Namespace == "Unbound.Mcp"
+                    || (t.Namespace?.StartsWith("Unbound.Mcp.", StringComparison.Ordinal) ?? false))
+                .ToArray();
+            Assert.Empty(mcpTypes);
+        }
+
+        [Fact]
+        public void UnboundMcp_ReferencesEngineAndEditor_AndOwnsEditMcpBridge()
+        {
+            var mcpAsm = typeof(McpBootstrap).Assembly;
+            Assert.Equal("Unbound.Mcp", mcpAsm.GetName().Name);
+            Assert.Equal(mcpAsm, typeof(EditMcpBridge).Assembly);
+
+            var referencedNames = mcpAsm
+                .GetReferencedAssemblies()
+                .Select(a => a.Name)
+                .ToArray();
+            Assert.Contains("UnityEngine.CoreModule", referencedNames);
+            Assert.Contains("UnityEditor.CoreModule", referencedNames);
+        }
+
+        [Fact]
+        public void EditorHooks_IsRegisteredInDesktopTests_AndResetsCleanlyToStandalone()
+        {
+            Assert.True(EditorHooks.IsEditorLoaded);
+            Assert.Equal(typeof(EditorApplication).Assembly, EditorHooks.Current.EditorAssembly);
+
+            var previous = EditorHooks.Current;
+            var go = new GameObject("EditorHooksStandaloneProbe");
+            try
+            {
+                EditorHooks.ResetToStandalone();
+                Assert.False(EditorHooks.IsEditorLoaded);
+                Assert.Same(StandaloneEditorHooks.Instance, EditorHooks.Current);
+
+                // Register(null) must never leave Current null.
+                EditorHooks.Register(null);
+                Assert.False(EditorHooks.IsEditorLoaded);
+                Assert.Same(StandaloneEditorHooks.Instance, EditorHooks.Current);
+
+                // Standalone hooks must return safe player defaults without throwing.
+                var hooks = EditorHooks.Current;
+                Assert.Null(hooks.EditorAssembly);
+                Assert.False(hooks.IsDirty(go));
+                hooks.MarkObjectDirty(go);
+                hooks.MarkHierarchyDirty(go);
+                Assert.False(hooks.IsDirty(go));
+                Assert.Equal("", hooks.GetAssetPath(go));
+                Assert.Equal("", hooks.AssetPathToGUID("Assets/NonExistent.mat"));
+                Assert.Equal("", hooks.GUIDToAssetPath("00000000000000000000000000000000"));
+                Assert.False(hooks.TryGetGUIDAndLocalFileIdentifier(go, out var guid, out var fileId));
+                Assert.Equal("", guid);
+                Assert.Equal(0L, fileId);
+                Assert.False(hooks.IsProSkin);
+                Assert.NotNull(hooks.GetEditorSkin(0));
+                Assert.True(hooks.RunsBehaviour(null));
+                Assert.Equal("m_FieldName", hooks.NicifyVariableName("m_FieldName"));
+                Assert.False(hooks.HasPackage("com.unity.render-pipelines.universal"));
+                Assert.Empty(hooks.GetNativeFields(go));
+                Assert.True(hooks.GetSpriteAtlasIncludeInBuild(null));
+                Assert.Equal(1f, hooks.GetSpriteAtlasVariantScale(null));
+                Assert.Equal(42, hooks.GetProjectSettingsInt("missing", 42));
+
+                // SuppressSetterDirty scope must be balanced and idempotent on double dispose.
+                int depthBefore = EditorHooks.SuppressSetterDirtyDepth;
+                var scope = EditorHooks.BeginSuppressSetterDirty();
+                Assert.Equal(depthBefore + 1, EditorHooks.SuppressSetterDirtyDepth);
+                scope.Dispose();
+                Assert.Equal(depthBefore, EditorHooks.SuppressSetterDirtyDepth);
+                scope.Dispose();
+                Assert.Equal(depthBefore, EditorHooks.SuppressSetterDirtyDepth);
+            }
+            finally
+            {
+                EditorHooks.Register(previous);
+                Object.DestroyImmediate(go);
+            }
+
+            Assert.True(EditorHooks.IsEditorLoaded);
+            Assert.Same(previous, EditorHooks.Current);
+        }
+
+        [Fact]
+        public void RuntimeOperations_SucceedUnderStandaloneEditorHooks()
+        {
+            var previous = EditorHooks.Current;
+            GameObject go = null;
+            AnimationClip clip = null;
+            Material mat = null;
+            try
+            {
+                EditorHooks.ResetToStandalone();
+                Assert.False(EditorHooks.IsEditorLoaded);
+
+                go = new GameObject("StandaloneRuntimeObject");
+                go.name = "StandaloneRenamed";
+                Assert.Equal("StandaloneRenamed", go.name);
+
+                clip = new AnimationClip { name = "StandaloneClip" };
+                Assert.Equal("StandaloneClip", clip.name);
+
+                mat = new Material(Shader.Find("Standard") ?? Shader.Find("Hidden/InternalErrorShader"));
+                Assert.NotNull(mat);
+
+                Assert.True(EditorSession.Runs(null));
+                Assert.False(EditModeView.IsRenderingEditorCamera(null));
+            }
+            finally
+            {
+                EditorHooks.Register(previous);
+                if (mat != null) Object.DestroyImmediate(mat);
+                if (clip != null) Object.DestroyImmediate(clip);
+                if (go != null) Object.DestroyImmediate(go);
+            }
+        }
+    }
+}

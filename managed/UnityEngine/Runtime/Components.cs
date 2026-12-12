@@ -78,7 +78,7 @@ namespace Unbound.Runtime
                 if (!measured) throw new ArgumentException($"AddComponent asking for invalid type", nameof(type));
                 if (!typeof(UnityEngine.Object).IsAssignableFrom(type))
                     Log.Engine(LogType.Warning, $"AddComponent asking for \"{type.Name}\" which is not a Unity engine type.", go);
-                else if (type.Assembly != typeof(UnityEngine.Object).Assembly)
+                else if (!EditorHooks.IsEngineOrEditorAssembly(type.Assembly))
                     Log.Engine(LogType.Warning, "AddComponent asking for invalid type using [ExtensionOfNativeClass] in its ancestor but cannot be found in the assembly", go);
                 else
                     Log.Engine(LogType.Log, $"Can't add component because '{type.Name}' is not derived from Component.", go);

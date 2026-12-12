@@ -328,10 +328,10 @@ AudioClip:
             var mixer = new AudioMixerController();
             var master = new AudioMixerGroupController(mixer) { m_Name = "Master" };
             var sendFx = new AudioMixerEffectController("Send") { m_EffectId = "fx-send", m_SendTarget = scFx, m_MixLevelGuid = "send-lvl" };
-            master.m_Effects.Add(gainFx);
-            master.m_Effects.Add(sendFx);
-            master.m_Effects.Add(scFx);
-            master.m_Effects.Add(noBufFx);
+            master.m_Effects.Add(gainFx.Data);
+            master.m_Effects.Add(sendFx.Data);
+            master.m_Effects.Add(scFx.Data);
+            master.m_Effects.Add(noBufFx.Data);
             mixer.m_MasterGroup = master;
             mixer.m_Exposed["Gain"] = "p-gain";
             mixer.Build();
@@ -389,7 +389,7 @@ AudioClip:
                 var mixer = new AudioMixerController();
                 var master = new AudioMixerGroupController(mixer) { m_Name = "Master" };
                 var fx = new AudioMixerEffectController("ProbeGainUnmeasured") { m_EffectId = "fx-unm" };
-                master.m_Effects.Add(fx);
+                master.m_Effects.Add(fx.Data);
                 mixer.m_MasterGroup = master;
                 mixer.Build();
 
@@ -416,10 +416,10 @@ AudioClip:
                 // Send targeting a native IS_SIDECHAIN_TARGET effect on an unmeasured release fails loudly.
                 var scGroup = new AudioMixerGroupController(mixer) { m_Name = "ScTarget" };
                 var scFx = new AudioMixerEffectController("ProbeScUnmeasured") { m_EffectId = "fx-sc-unm", m_Bypass = true };
-                scGroup.m_Effects.Add(scFx);
+                scGroup.m_Effects.Add(scFx.Data);
                 var sendGroup = new AudioMixerGroupController(mixer) { m_Name = "Sender" };
                 var sendFx = new AudioMixerEffectController("Send") { m_EffectId = "fx-send-unm", m_SendTarget = scFx };
-                sendGroup.m_Effects.Add(sendFx);
+                sendGroup.m_Effects.Add(sendFx.Data);
                 master.m_Children.Add(scGroup);
                 master.m_Children.Add(sendGroup);
                 mixer.Build();

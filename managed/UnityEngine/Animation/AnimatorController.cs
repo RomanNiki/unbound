@@ -70,6 +70,7 @@ namespace UnityEngine
                 }
                 if (m_Graph == null)
                 {
+                    AnimatorModelAdapters.SyncController?.Invoke(this);
                     m_GraphVersion = ControllerEdits.Version;
                     m_Graph = ControllerGraph.Build(this);
                     if (!m_PlayerForm) Compiled();

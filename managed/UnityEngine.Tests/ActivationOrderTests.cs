@@ -2946,7 +2946,7 @@ CanvasRenderer:
             SceneRegistry.Active = scene;
             SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
             Assert.NotNull(scene.EditModeSnapshot);
-            Assert.False(scene.EditModeSnapshot.HasUnfiledKept);
+            Assert.False(((Unbound.Editor.EditorSession.EditModeSnapshot)scene.EditModeSnapshot).HasUnfiledKept);
             var oldGo = scene.Roots[0];
             var cr = oldGo.GetComponent<CanvasRenderer>();
             if (editCull) cr.cullTransparentMesh = true;

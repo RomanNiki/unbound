@@ -238,7 +238,7 @@ namespace UnityEngine.Tests
         {
             var effect = Effect(Asset(new VFXExpressionSheet
             {
-                expressions = new[] { Value(VFXValueType.Buffer), VisualEffectSimulationTests.Op(VFXExpressionOperation.BufferCount, 0) },
+                expressions = new[] { Value(VFXValueType.Buffer), new VFXExpressionDesc { op = VFXExpressionOperation.BufferCount, data = new[] { 0, -1, -1, -1 } } },
                 values = Array.Empty<VFXExpressionValueContainerDesc>(),
                 exposed = new[] { Exposed("Buffer", 0) },
             }));

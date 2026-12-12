@@ -4,7 +4,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using Unity.Collections;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.VFX;

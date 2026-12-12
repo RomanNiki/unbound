@@ -165,7 +165,7 @@ namespace UnityEngine
             if (Compat.UncreatedObjectWrappersMeasured)
             {
                 var type = GetType();
-                if ((type == typeof(Object) || (type.Assembly != typeof(Object).Assembly && IsUncreatedDirectObjectType(type)))
+                if ((type == typeof(Object) || (!EditorHooks.IsEngineOrEditorAssembly(type.Assembly) && IsUncreatedDirectObjectType(type)))
                     && !ObjectConstruction.TakeBacking(this))
                     MarkUncreated();
             }
@@ -179,7 +179,7 @@ namespace UnityEngine
             for (var t = type; t != null; t = t.BaseType)
             {
                 if (t == typeof(Object)) return true;
-                if (t.Assembly == typeof(Object).Assembly) return false;
+                if (EditorHooks.IsEngineOrEditorAssembly(t.Assembly)) return false;
             }
             return false;
         }

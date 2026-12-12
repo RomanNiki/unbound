@@ -1540,7 +1540,7 @@ namespace UnityEditor
         {
             if (serializedObject == null) return null;
             var type = target != null ? target.GetType() : null;
-            if (type != null && type.Assembly == typeof(Object).Assembly)
+            if (type != null && EditorHooks.IsEngineOrEditorAssembly(type.Assembly))
             {
                 Stubs.NotImplemented($"UnityEditor.GenericInspector (inspector of {type.FullName})");
                 return null;

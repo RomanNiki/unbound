@@ -48,7 +48,7 @@ namespace UnityEditor
             // that hides its parameterless constructor is refused. In the measured family any other
             // engine type has a public one in the release and is made; outside it, an engine type
             // without a public one is refused (unmeasured).
-            bool engine = type.Assembly == typeof(Object).Assembly;
+            bool engine = EditorHooks.IsEngineOrEditorAssembly(type.Assembly);
             bool refused = engine
                 ? Unbound.Runtime.Compat.FactoryRefusesEngineType(type)
                   || (!Unbound.Runtime.Compat.ComponentFactoryEligibilityMeasured && !s_EngineDefaults.Contains(type.FullName) && type.GetConstructor(Type.EmptyTypes) == null)

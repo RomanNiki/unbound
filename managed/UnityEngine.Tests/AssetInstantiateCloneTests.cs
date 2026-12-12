@@ -196,7 +196,7 @@ namespace UnityEngine.Tests
             var machine = new UnityEditor.Animations.AnimatorStateMachine();
             machine.States.Add(new UnityEditor.Animations.AnimatorState { name = "A", Motion = clip });
             machine.States.Add(new UnityEditor.Animations.AnimatorState { name = "B", Motion = clip });
-            controller.m_Layers.Add(new ControllerLayerData { Name = "Base", StateMachine = machine });
+            controller.m_Layers.Add(new ControllerLayerData { Name = "Base", StateMachine = machine.StateMachineData });
             var clone = Object.Instantiate((RuntimeAnimatorController)controller);
             var overrides = new AnimatorOverrideController(clone);
             overrides[clip] = replacement;

@@ -155,7 +155,7 @@ namespace Unbound.UIElements
             };
         }
 
-        internal static bool IsEngineType(Type type) => type.Assembly == typeof(VisualElement).Assembly;
+        internal static bool IsEngineType(Type type) => Unbound.Runtime.EditorHooks.IsEngineOrEditorAssembly(type.Assembly);
 
         static void Refresh()
         {

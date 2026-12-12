@@ -34,7 +34,7 @@ namespace UnityEditor
         static IEnumerable<Assembly> Assemblies(string assemblyName)
         {
             var seen = new HashSet<Assembly>();
-            var all = new List<Assembly>(GameDomain.Assemblies()) { typeof(UnityEngine.Object).Assembly };
+            var all = new List<Assembly>(GameDomain.Assemblies()) { typeof(UnityEngine.Object).Assembly, typeof(TypeCache).Assembly };
             foreach (var a in all)
             {
                 if (a == null || !seen.Add(a)) continue;

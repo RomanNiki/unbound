@@ -133,9 +133,10 @@ namespace UnityEditor.Presets
             if (table != null)
             {
                 var assemblyTypes = new Dictionary<string, Type>(StringComparer.Ordinal);
-                foreach (var t in typeof(Object).Assembly.GetTypes())
-                    if (typeof(Object).IsAssignableFrom(t) && !assemblyTypes.ContainsKey(t.Name))
-                        assemblyTypes[t.Name] = t;
+                foreach (var asm in new[] { typeof(Object).Assembly, typeof(Preset).Assembly })
+                    foreach (var t in asm.GetTypes())
+                        if (typeof(Object).IsAssignableFrom(t) && !assemblyTypes.ContainsKey(t.Name))
+                            assemblyTypes[t.Name] = t;
                 foreach (var pair in table)
                 {
                     if (!byName.ContainsKey(pair.Value.Name)) byName[pair.Value.Name] = pair.Key;
@@ -165,7 +166,7 @@ namespace UnityEditor.Presets
 
         static Type ResolveManagedType(string fullName)
         {
-            if (typeof(Object).Assembly.GetType(fullName) is Type builtIn) return builtIn;
+            if (EditorHooks.FindEngineOrEditorType(fullName) is Type builtIn) return builtIn;
             foreach (var assembly in GameDomain.Assemblies())
                 if (assembly.GetType(fullName) is Type active) return active;
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())

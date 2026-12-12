@@ -661,6 +661,7 @@ public static class S11Subscriber
             {
                 MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
                 MetadataReference.CreateFromFile(typeof(GameObject).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(UnityEditor.Editor).Assembly.Location),
             };
             var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
             foreach (var name in new[] { "System.Runtime.dll", "netstandard.dll" })

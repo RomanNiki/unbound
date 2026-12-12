@@ -134,6 +134,7 @@ static class AccessChecks
         if (skips)
         {
             targets.Add(typeof(UnityEngine.Object).Assembly.GetName().Name!);
+            targets.Add(typeof(UnityEditor.Editor).Assembly.GetName().Name!);
             foreach (var reference in module.AssemblyReferences) targets.Add(reference.Name);
         }
         // The jobs IL post-processor registers private nested job structs from a top-level class

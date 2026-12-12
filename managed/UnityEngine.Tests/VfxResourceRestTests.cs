@@ -94,7 +94,7 @@ namespace UnityEngine.Tests
             {
                 Expressions = res.m_Data.Expressions,
                 ExpressionsPerSpawnEventAttribute = res.m_Data.ExpressionsPerSpawnEventAttribute,
-                Values = (VFXExpressionValueContainerDesc[])res.m_Data.Values.Clone(),
+                Values = (Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc[])res.m_Data.Values.Clone(),
                 Exposed = res.m_Data.Exposed,
                 Systems = res.m_Data.Systems,
                 Events = res.m_Data.Events,
@@ -253,8 +253,8 @@ namespace UnityEngine.Tests
                     // Verify unsealed res.m_Data (distinct from sealed asset.m_Data) also received the merged update.
                     Assert.NotSame(res.m_Data, asset.m_Data);
                     Assert.Empty(res.m_Data.ConstantOf);
-                    var resExpr3 = Array.Find(res.m_Data.Values, d => d != null && d.expressionIndex == 3) as VFXExpressionValueContainerDesc<float>;
-                    var resExpr1 = Array.Find(res.m_Data.Values, d => d != null && d.expressionIndex == 1) as VFXExpressionValueContainerDesc<int>;
+                    var resExpr3 = Array.Find(res.m_Data.Values, d => d != null && d.expressionIndex == 3) as Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<float>;
+                    var resExpr1 = Array.Find(res.m_Data.Values, d => d != null && d.expressionIndex == 1) as Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<int>;
                     Assert.NotNull(resExpr3);
                     Assert.Equal(42.5f, resExpr3.value);
                     Assert.NotNull(resExpr1);
@@ -278,17 +278,17 @@ namespace UnityEngine.Tests
                     // Duplicate unsealed Values entry: UpdateValues overwrites the last entry to match Seal().
                     var dupCompiled = new VisualEffectCompiledData
                     {
-                        Expressions = new[] { new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, (int)VFXValueType.Float } } },
-                        Values = new VFXExpressionValueContainerDesc[]
+                        Expressions = VfxDescConverters.ToRuntime(new[] { new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, (int)VFXValueType.Float } } }),
+                        Values = VfxDescConverters.ToRuntimeValues(new VFXExpressionValueContainerDesc[]
                         {
                             new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 1f },
                             new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 2f },
-                        },
+                        }),
                     };
-                    dupCompiled.UpdateValues(new VFXExpressionValueContainerDesc[]
+                    dupCompiled.UpdateValues(VfxDescConverters.ToRuntimeValues(new VFXExpressionValueContainerDesc[]
                     {
                         new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 9f },
-                    });
+                    }));
                     dupCompiled.Seal();
                     Assert.Equal(9f, new VisualEffectValues(dupCompiled).GetFloat(0));
 
@@ -340,16 +340,16 @@ namespace UnityEngine.Tests
                 var asset = VisualEffectAsset.Create();
                 var otherAsset = VisualEffectAsset.Create();
                 var task = new VFXEditorTaskDesc { type = VFXTaskType.ParticleQuadOutput };
-                var sys = new VFXEditorSystemDesc { type = VFXSystemType.Particle, name = "S0", tasks = new[] { task } };
+                var sys = VfxDescConverters.ToRuntime(new[] { new VFXEditorSystemDesc { type = VFXSystemType.Particle, name = "S0", tasks = new[] { task } } });
                 asset.m_Data = new VisualEffectCompiledData
                 {
-                    Systems = new[] { sys },
+                    Systems = sys,
                     Processors = new Object[][] { new Object[] { mat } },
                 };
                 asset.m_Data.Seal();
                 otherAsset.m_Data = new VisualEffectCompiledData
                 {
-                    Systems = new[] { sys },
+                    Systems = sys,
                     Processors = new Object[][] { new Object[] { otherMat } },
                 };
                 otherAsset.m_Data.Seal();

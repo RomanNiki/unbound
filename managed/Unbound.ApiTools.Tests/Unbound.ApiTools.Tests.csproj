@@ -13,6 +13,7 @@
   <ItemGroup>
     <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" />
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" ReferenceOutputAssembly="false" OutputItemType="EngineMetadata" />
+    <ProjectReference Include="../UnityEditor/UnityEditor.csproj" ReferenceOutputAssembly="false" OutputItemType="EngineMetadata" />
     <ProjectReference Include="../Unbound.Compiler/Unbound.Compiler.csproj" />
   </ItemGroup>
 

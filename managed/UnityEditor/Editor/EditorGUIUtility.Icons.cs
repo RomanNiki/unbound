@@ -49,7 +49,7 @@ namespace UnityEditor
             && type != typeof(MonoBehaviour)
             && !type.IsAbstract
             && !type.ContainsGenericParameters
-            && type.Assembly == typeof(Object).Assembly
+            && EditorHooks.IsEngineOrEditorAssembly(type.Assembly)
             && (typeof(ScriptableObject).IsAssignableFrom(type) || typeof(MonoBehaviour).IsAssignableFrom(type));
 
         /// <summary>

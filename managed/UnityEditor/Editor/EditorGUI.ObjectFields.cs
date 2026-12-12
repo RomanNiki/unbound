@@ -295,7 +295,7 @@ namespace UnityEditor
         /// Unbound does not list as assets.</summary>
         static bool HasValidScript(Object obj)
         {
-            if (obj.GetType().Assembly == typeof(Object).Assembly) return true;
+            if (EditorHooks.IsEngineOrEditorAssembly(obj.GetType().Assembly)) return true;
             MonoScript script = obj is MonoBehaviour behaviour ? MonoScript.FromMonoBehaviour(behaviour)
                 : obj is ScriptableObject scriptable ? MonoScript.FromScriptableObject(scriptable) : null;
             return script != null && script.GetClass() != null;

@@ -23,7 +23,7 @@ namespace UnityEngine.Tests
             ProjectInfo.UnityVersion = m_Release;
         }
 
-        static AudioMixerEffectController UseEffect(AudioMixer mixer, AudioMixerEffectController effect, string name, string[] parameters)
+        static AudioMixerEffectData UseEffect(AudioMixer mixer, AudioMixerEffectData effect, string name, string[] parameters)
         {
             effect.m_EffectName = name; effect.m_ParameterGuids.Clear();
             foreach (string parameter in parameters)
@@ -33,11 +33,11 @@ namespace UnityEngine.Tests
             return effect;
         }
 
-        static (AudioMixer, AudioMixerGroup, AudioMixerEffectController) Fixture()
+        static (AudioMixer, AudioMixerGroup, AudioMixerEffectData) Fixture()
         {
             var mixer = new AudioMixer();
             var group = new AudioMixerGroup { m_Mixer = mixer, m_Name = "Master", m_VolumeGuid = "volume" };
-            var effect = new AudioMixerEffectController { m_EffectName = "Lowpass", m_EffectId = "filter" };
+            var effect = new AudioMixerEffectData { m_EffectName = "Lowpass", m_EffectId = "filter" };
             effect.m_ParameterGuids["Cutoff freq"] = "cutoff";
             effect.m_ParameterGuids["Resonance"] = "resonance";
             group.m_Effects.Add(effect);
@@ -176,7 +176,7 @@ namespace UnityEngine.Tests
         public void GroupPayloadPreservesSerializedEffectOrderBypassAndAttenuation()
         {
             var (mixer, group, filter) = Fixture();
-            group.m_Effects.Insert(0, new AudioMixerEffectController { m_EffectName = "Attenuation", m_EffectId = "level" });
+            group.m_Effects.Insert(0, new AudioMixerEffectData { m_EffectName = "Attenuation", m_EffectId = "level" });
             group.m_BypassEffects = true;
             var snapshot = new AudioMixerSnapshot { m_Mixer = mixer };
             snapshot.m_Values["volume"] = -6;
@@ -196,7 +196,7 @@ namespace UnityEngine.Tests
         public void AttenuationSubmissionDependsOnChainPositionEvenWhenTheFollowingEffectIsBypassed(bool effectBypass, bool groupBypass)
         {
             var (_, group, filter) = Fixture();
-            var attenuation = new AudioMixerEffectController { m_EffectName = "Attenuation", m_EffectId = "level" };
+            var attenuation = new AudioMixerEffectData { m_EffectName = "Attenuation", m_EffectId = "level" };
             group.m_Effects.Insert(0, attenuation);
             filter.m_Bypass = effectBypass; group.m_BypassEffects = groupBypass;
             foreach (bool trailing in new[] { false, true })
@@ -356,7 +356,7 @@ namespace UnityEngine.Tests
             var (mixer, group, effect) = Fixture();
             effect.m_EffectName = "SFX Reverb";
             effect.m_ParameterGuids.Clear(); mixer.m_Exposed.Clear();
-            foreach (var name in AudioMixerEffectController.SfxReverbParameters) effect.m_ParameterGuids[name] = name;
+            foreach (var name in AudioMixerEffectData.SfxReverbParameters) effect.m_ParameterGuids[name] = name;
             mixer.m_Exposed["Room"] = "Room";
             Assert.True(mixer.GetFloat("Room", out float room));
             Assert.Equal(-10000f, room);
@@ -403,12 +403,12 @@ namespace UnityEngine.Tests
             var (mixer, master, target) = Fixture();
             target.m_EffectName = "Receive";
             var sender = new AudioMixerGroup { m_Mixer = mixer, m_Name = "Voice" };
-            var send = new AudioMixerEffectController { m_EffectName = "Send", m_SendTarget = target };
+            var send = new AudioMixerEffectData { m_EffectName = "Send", m_SendTarget = target };
             sender.m_Effects.Add(send); master.m_Children.Add(sender);
             mixer.Build();
             Assert.Same(master, mixer.FindEffectGroup(target));
             Assert.Same(sender, mixer.FindEffectGroup(send));
-            Assert.Null(mixer.FindEffectGroup(new AudioMixerEffectController()));
+            Assert.Null(mixer.FindEffectGroup(new AudioMixerEffectData()));
             sender.ValidateSidechains();
             long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < 1000; i++) sender.ValidateSidechains();
@@ -470,7 +470,7 @@ namespace UnityEngine.Tests
         {
             var (mixer, _, effect) = Fixture();
             mixer.updateMode = AudioMixerUpdateMode.UnscaledTime;
-            UseEffect(mixer, effect, kind, kind == "Send" ? Array.Empty<string>() : AudioMixerEffectController.DuckParameters);
+            UseEffect(mixer, effect, kind, kind == "Send" ? Array.Empty<string>() : AudioMixerEffectData.DuckParameters);
             if (kind == "Send") { effect.m_MixLevelGuid = parameter; mixer.m_Exposed[parameter] = parameter; }
             mixer.Build();
             float initial = mixer.Value(parameter);
@@ -512,7 +512,7 @@ namespace UnityEngine.Tests
         public void LinearSidechainSnapshotsUseScaledTimeAndKeepExposedOwnership(string kind, string parameter)
         {
             var (mixer, _, effect) = Fixture();
-            UseEffect(mixer, effect, kind, kind == "Send" ? Array.Empty<string>() : AudioMixerEffectController.DuckParameters);
+            UseEffect(mixer, effect, kind, kind == "Send" ? Array.Empty<string>() : AudioMixerEffectData.DuckParameters);
             if (kind == "Send") { effect.m_MixLevelGuid = parameter; mixer.m_Exposed[parameter] = parameter; }
             mixer.Build();
             float initial = mixer.Value(parameter);
@@ -545,7 +545,7 @@ namespace UnityEngine.Tests
         {
             ProjectInfo.UnityVersion = release;
             var (mixer, _, effect) = Fixture();
-            UseEffect(mixer, effect, "Duck Volume", AudioMixerEffectController.DuckParameters);
+            UseEffect(mixer, effect, "Duck Volume", AudioMixerEffectData.DuckParameters);
             mixer.Build();
             var target = new AudioMixerSnapshot { m_Mixer = mixer };
             target.m_Values["Threshold"] = -25f;
@@ -566,7 +566,7 @@ namespace UnityEngine.Tests
             foreach (string kind in new[] { "Send", "Duck Volume", "Attenuation" })
             {
                 var (mixer, group, effect) = Fixture();
-                UseEffect(mixer, effect, kind, kind == "Duck Volume" ? AudioMixerEffectController.DuckParameters : Array.Empty<string>());
+                UseEffect(mixer, effect, kind, kind == "Duck Volume" ? AudioMixerEffectData.DuckParameters : Array.Empty<string>());
                 string parameter = kind == "Send" ? "send" : kind == "Duck Volume" ? "Threshold" : "volume";
                 if (kind == "Send") effect.m_MixLevelGuid = parameter;
                 mixer.m_Exposed["Change"] = parameter;
@@ -605,7 +605,7 @@ namespace UnityEngine.Tests
             foreach (bool single in new[] { false, true })
             {
                 var (mixer, _, effect) = Fixture();
-                UseEffect(mixer, effect, kind, kind == "Duck Volume" ? AudioMixerEffectController.DuckParameters : Array.Empty<string>());
+                UseEffect(mixer, effect, kind, kind == "Duck Volume" ? AudioMixerEffectData.DuckParameters : Array.Empty<string>());
                 string parameter = kind == "Send" ? "send" : kind == "Duck Volume" ? "Threshold" : "volume";
                 if (kind == "Send") effect.m_MixLevelGuid = parameter;
                 var start = new AudioMixerSnapshot { m_Mixer = mixer };
@@ -628,7 +628,7 @@ namespace UnityEngine.Tests
         public void SidechainTransitionsRetainRoundedParametersAndStayRenderable(string parameter, float from, float to)
         {
             var (mixer, group, effect) = Fixture();
-            UseEffect(mixer, effect, "Duck Volume", AudioMixerEffectController.DuckParameters);
+            UseEffect(mixer, effect, "Duck Volume", AudioMixerEffectData.DuckParameters);
             var start = new AudioMixerSnapshot { m_Mixer = mixer };
             start.m_Values[parameter] = from;
             start.TransitionTo(0f);
@@ -665,7 +665,7 @@ namespace UnityEngine.Tests
         public void WeightedSnapshotsWithIdenticalSidechainValuesCanChangeOnlyTheirFaders()
         {
             var (mixer, _, effect) = Fixture();
-            UseEffect(mixer, effect, "Duck Volume", AudioMixerEffectController.DuckParameters);
+            UseEffect(mixer, effect, "Duck Volume", AudioMixerEffectData.DuckParameters);
             mixer.Build();
             var snapshots = new AudioMixerSnapshot[3];
             for (int i = 0; i < snapshots.Length; i++)
@@ -684,8 +684,8 @@ namespace UnityEngine.Tests
             var (mixer, master, duck) = Fixture();
             duck.m_EffectName = "Duck Volume"; duck.m_EffectId = "duck";
             duck.m_ParameterGuids.Clear(); mixer.m_Exposed.Clear();
-            foreach (var name in AudioMixerEffectController.DuckParameters) duck.m_ParameterGuids[name] = name;
-            var send = new AudioMixerEffectController { m_EffectName = "Send", m_EffectId = "send", m_MixLevelGuid = "level", m_SendTarget = duck };
+            foreach (var name in AudioMixerEffectData.DuckParameters) duck.m_ParameterGuids[name] = name;
+            var send = new AudioMixerEffectData { m_EffectName = "Send", m_EffectId = "send", m_MixLevelGuid = "level", m_SendTarget = duck };
             var voice = new AudioMixerGroup { m_Mixer = mixer, m_Name = "Voice", m_VolumeGuid = "voice" };
             voice.m_Effects.Add(send);
             master.m_Children.Add(voice);
@@ -733,7 +733,7 @@ namespace UnityEngine.Tests
         public void CompressorTimesClampForDspAndKeepTheirExposedValues(float attack, float release, float expectedAttack, float expectedRelease)
         {
             var (mixer, group, effect) = Fixture();
-            UseEffect(mixer, effect, "Compressor", AudioMixerEffectController.CompressorParameters);
+            UseEffect(mixer, effect, "Compressor", AudioMixerEffectData.CompressorParameters);
             Assert.True(mixer.SetFloat("Attack", attack));
             Assert.True(mixer.SetFloat("Release", release));
             using var payload = JsonDocument.Parse(group.DspConfigurationJson());
@@ -752,7 +752,7 @@ namespace UnityEngine.Tests
         public void InvalidCompressorTimesStillFail(float value)
         {
             var (mixer, group, effect) = Fixture();
-            UseEffect(mixer, effect, "Compressor", AudioMixerEffectController.CompressorParameters);
+            UseEffect(mixer, effect, "Compressor", AudioMixerEffectData.CompressorParameters);
             Assert.True(mixer.SetFloat("Attack", value));
             Assert.Throws<NotSupportedException>(() => group.DspConfigurationJson());
         }
@@ -763,12 +763,12 @@ namespace UnityEngine.Tests
             var (mixer, group, compressor) = Fixture();
             compressor.m_EffectName = "Compressor"; compressor.m_EffectId = "comp";
             compressor.m_ParameterGuids.Clear(); mixer.m_Exposed.Clear();
-            foreach (var name in AudioMixerEffectController.CompressorParameters) compressor.m_ParameterGuids[name] = name;
-            var eq = new AudioMixerEffectController { m_EffectName = "ParamEQ", m_EffectId = "eq" };
+            foreach (var name in AudioMixerEffectData.CompressorParameters) compressor.m_ParameterGuids[name] = name;
+            var eq = new AudioMixerEffectData { m_EffectName = "ParamEQ", m_EffectId = "eq" };
             eq.m_ParameterGuids["Frequency gain"] = "eqgain";
-            var high = new AudioMixerEffectController { m_EffectName = "Highpass Simple", m_EffectId = "high" };
+            var high = new AudioMixerEffectData { m_EffectName = "Highpass Simple", m_EffectId = "high" };
             high.m_ParameterGuids["Cutoff freq"] = "highcut";
-            var low = new AudioMixerEffectController { m_EffectName = "Lowpass Simple", m_EffectId = "low" };
+            var low = new AudioMixerEffectData { m_EffectName = "Lowpass Simple", m_EffectId = "low" };
             group.m_Effects.Add(eq); group.m_Effects.Add(high); group.m_Effects.Add(low);
             mixer.m_Exposed["Threshold"] = "Threshold";
             mixer.m_Exposed["HighCut"] = "highcut";
@@ -835,9 +835,9 @@ namespace UnityEngine.Tests
         {
             var (mixer, group, effect) = Fixture();
             effect.m_EffectName = "Chorus"; effect.m_ParameterGuids.Clear();
-            for (int i = 0; i < AudioMixerEffectController.ChorusParameters.Length; i++)
+            for (int i = 0; i < AudioMixerEffectData.ChorusParameters.Length; i++)
             {
-                string name = AudioMixerEffectController.ChorusParameters[i];
+                string name = AudioMixerEffectData.ChorusParameters[i];
                 effect.m_ParameterGuids[name] = name; mixer.m_Exposed[name] = name;
             }
             Assert.True(mixer.GetFloat("Depth", out float depth)); Assert.Equal(0.03f, depth);
@@ -864,7 +864,7 @@ namespace UnityEngine.Tests
         {
             var (mixer, group, effect) = Fixture();
             effect.m_EffectName = "Flange"; effect.m_ParameterGuids.Clear();
-            foreach (string name in AudioMixerEffectController.FlangeParameters)
+            foreach (string name in AudioMixerEffectData.FlangeParameters)
             {
                 effect.m_ParameterGuids[name] = name; mixer.m_Exposed[name] = name;
             }
@@ -896,7 +896,7 @@ namespace UnityEngine.Tests
         {
             var (mixer, group, effect) = Fixture();
             effect.m_EffectName = "Normalize"; effect.m_ParameterGuids.Clear();
-            foreach (string name in AudioMixerEffectController.NormalizeParameters)
+            foreach (string name in AudioMixerEffectData.NormalizeParameters)
             {
                 effect.m_ParameterGuids[name] = name; mixer.m_Exposed[name] = name;
             }
@@ -930,7 +930,7 @@ namespace UnityEngine.Tests
                 ProjectInfo.UnityVersion = "6000.0.71f1";
                 var (mixer, group, effect) = Fixture();
                 effect.m_EffectName = "Pitch Shifter"; effect.m_ParameterGuids.Clear();
-                foreach (string name in AudioMixerEffectController.PitchShifterParameters)
+                foreach (string name in AudioMixerEffectData.PitchShifterParameters)
                 { effect.m_ParameterGuids[name] = name; mixer.m_Exposed[name] = name; }
                 foreach (var pair in new[] { ("Pitch", 1f), ("FFT size", 1024f), ("Overlap", 4f), ("Max channels", 0f) })
                 {
@@ -980,10 +980,10 @@ namespace UnityEngine.Tests
         public void MeasuredEffectsFailOnOtherReleasesUnlessBypassed(string name)
         {
             var (mixer, group, effect) = Fixture();
-            var parameters = name == "Chorus" ? AudioMixerEffectController.ChorusParameters
-                : name == "Flange" ? AudioMixerEffectController.FlangeParameters
-                : name == "Normalize" ? AudioMixerEffectController.NormalizeParameters
-                : name == "Pitch Shifter" ? AudioMixerEffectController.PitchShifterParameters
+            var parameters = name == "Chorus" ? AudioMixerEffectData.ChorusParameters
+                : name == "Flange" ? AudioMixerEffectData.FlangeParameters
+                : name == "Normalize" ? AudioMixerEffectData.NormalizeParameters
+                : name == "Pitch Shifter" ? AudioMixerEffectData.PitchShifterParameters
                 : new[] { "Level" };
             UseEffect(mixer, effect, name, parameters);
             group.DspConfigurationJson();
@@ -1000,7 +1000,7 @@ namespace UnityEngine.Tests
         public void LayoutLimitedEffectsFailOnUnmeasuredOutputs(string name)
         {
             var (mixer, group, effect) = Fixture();
-            UseEffect(mixer, effect, name, name == "Normalize" ? AudioMixerEffectController.NormalizeParameters : AudioMixerEffectController.PitchShifterParameters);
+            UseEffect(mixer, effect, name, name == "Normalize" ? AudioMixerEffectData.NormalizeParameters : AudioMixerEffectData.PitchShifterParameters);
             var measured = AudioSettings.GetConfiguration();
             Assert.Equal(AudioSpeakerMode.Stereo, measured.speakerMode);
             group.DspConfigurationJson();
@@ -1092,11 +1092,11 @@ namespace UnityEngine.Tests
         public void MonoWetEffectsUseOnlyTheMeasuredReleaseAndSettings(string kind)
         {
             var (mixer, group, effect) = Fixture();
-            var parameters = kind == "Chorus" ? AudioMixerEffectController.ChorusParameters
-                : kind == "Flange" ? AudioMixerEffectController.FlangeParameters
-                : kind == "Normalize" ? AudioMixerEffectController.NormalizeParameters
-                : kind == "Pitch Shifter" ? AudioMixerEffectController.PitchShifterParameters
-                : kind == "SFX Reverb" ? AudioMixerEffectController.SfxReverbParameters : new[] { "Level" };
+            var parameters = kind == "Chorus" ? AudioMixerEffectData.ChorusParameters
+                : kind == "Flange" ? AudioMixerEffectData.FlangeParameters
+                : kind == "Normalize" ? AudioMixerEffectData.NormalizeParameters
+                : kind == "Pitch Shifter" ? AudioMixerEffectData.PitchShifterParameters
+                : kind == "SFX Reverb" ? AudioMixerEffectData.SfxReverbParameters : new[] { "Level" };
             UseEffect(mixer, effect, kind, parameters);
             effect.m_EnableWetMix = true; effect.m_MixLevelGuid = "wet";
             mixer.m_Exposed["Wet"] = "wet"; mixer.SetFloat("Wet", 6f);
@@ -1127,11 +1127,11 @@ namespace UnityEngine.Tests
         public void PrologicFallbackUsesOnlyTheMeasuredReleaseAndSettings(string kind)
         {
             var (mixer, group, effect) = Fixture();
-            var parameters = kind == "Chorus" ? AudioMixerEffectController.ChorusParameters
-                : kind == "Flange" ? AudioMixerEffectController.FlangeParameters
-                : kind == "Normalize" ? AudioMixerEffectController.NormalizeParameters
-                : kind == "Pitch Shifter" ? AudioMixerEffectController.PitchShifterParameters
-                : kind == "SFX Reverb" ? AudioMixerEffectController.SfxReverbParameters : new[] { "Level" };
+            var parameters = kind == "Chorus" ? AudioMixerEffectData.ChorusParameters
+                : kind == "Flange" ? AudioMixerEffectData.FlangeParameters
+                : kind == "Normalize" ? AudioMixerEffectData.NormalizeParameters
+                : kind == "Pitch Shifter" ? AudioMixerEffectData.PitchShifterParameters
+                : kind == "SFX Reverb" ? AudioMixerEffectData.SfxReverbParameters : new[] { "Level" };
             UseEffect(mixer, effect, kind, parameters);
             effect.m_EnableWetMix = true; effect.m_MixLevelGuid = "wet";
             mixer.m_Exposed["Wet"] = "wet"; mixer.SetFloat("Wet", 6f);
@@ -1162,11 +1162,11 @@ namespace UnityEngine.Tests
         public void WideOutputSettingsKeepMeasuredRatesBuffersAndLayouts(string kind)
         {
             var (mixer, group, effect) = Fixture();
-            var parameters = kind == "Chorus" ? AudioMixerEffectController.ChorusParameters
-                : kind == "Flange" ? AudioMixerEffectController.FlangeParameters
-                : kind == "Normalize" ? AudioMixerEffectController.NormalizeParameters
-                : kind == "Pitch Shifter" ? AudioMixerEffectController.PitchShifterParameters
-                : kind == "SFX Reverb" ? AudioMixerEffectController.SfxReverbParameters : new[] { "Level" };
+            var parameters = kind == "Chorus" ? AudioMixerEffectData.ChorusParameters
+                : kind == "Flange" ? AudioMixerEffectData.FlangeParameters
+                : kind == "Normalize" ? AudioMixerEffectData.NormalizeParameters
+                : kind == "Pitch Shifter" ? AudioMixerEffectData.PitchShifterParameters
+                : kind == "SFX Reverb" ? AudioMixerEffectData.SfxReverbParameters : new[] { "Level" };
             UseEffect(mixer, effect, kind, parameters);
             effect.m_EnableWetMix = true; effect.m_MixLevelGuid = "wet";
             mixer.m_Exposed["Wet"] = "wet"; mixer.SetFloat("Wet", 6f);

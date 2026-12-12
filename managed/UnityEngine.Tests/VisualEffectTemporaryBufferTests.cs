@@ -1,6 +1,6 @@
 using System;
 using System.Reflection;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using Unbound.Runtime;
 using UnityEngine.VFX;
 using Xunit;

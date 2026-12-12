@@ -282,8 +282,7 @@ namespace Unbound.Mcp
                 var t = asm?.GetType(fullName, throwOnError: false);
                 if (t != null) return t;
             }
-            var core = typeof(GameObject).Assembly.GetType(fullName, throwOnError: false);
-            return core;
+            return EditorHooks.FindEngineOrEditorType(fullName);
         }
 
         static Type RequireUguiType(string fullName)

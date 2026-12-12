@@ -797,20 +797,20 @@ namespace UnityEngine.Tests
                     ShadowCastingMode = ShadowCastingMode.On,
                     MotionVectorGenerationMode = MotionVectorGenerationMode.Object,
                     InstancingDisabledReason = VFXInstancingDisabledReason.None,
-                    Expressions = new[]
+                    Expressions = VfxDescConverters.ToRuntime(new[]
                     {
                         new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, 0 } },
                         new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 1, 0, 0, 0 } },
                         new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 2, 0, 0, 0 } },
-                    },
-                    Values = new VFXExpressionValueContainerDesc[]
+                    }),
+                    Values = VfxDescConverters.ToRuntimeValues(new VFXExpressionValueContainerDesc[]
                     {
                         new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 3.5f },
                         new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = 1, value = curve },
                         new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = 2, value = grad },
-                    },
-                    Exposed = new[] { new VFXExposedMapping { mapping = new VFXMapping("Rate", 0) } },
-                    Systems = new[]
+                    }),
+                    Exposed = VfxDescConverters.ToRuntime(new[] { new VFXExposedMapping { mapping = new VFXMapping("Rate", 0) } }),
+                    Systems = VfxDescConverters.ToRuntime(new[]
                     {
                         new VFXEditorSystemDesc
                         {
@@ -824,11 +824,11 @@ namespace UnityEngine.Tests
                                 new VFXEditorTaskDesc { type = VFXTaskType.Spawner },
                             }
                         }
-                    },
+                    }),
                     Processors = new[] { new Object[] { mat, extProc } },
                     OutputRefusals = new[] { new string[] { null, null } },
-                    Events = new[] { new VFXEventDesc { name = "OnPlay", startSystems = new uint[] { 0 } } },
-                    CpuBuffers = new[] { new VFXCPUBufferDesc { capacity = 1, stride = 4 } },
+                    Events = VfxDescConverters.ToRuntime(new[] { new VFXEventDesc { name = "OnPlay", startSystems = new uint[] { 0 } } }),
+                    CpuBuffers = VfxDescConverters.ToRuntime(new[] { new VFXCPUBufferDesc { capacity = 1, stride = 4 } }),
                     CpuInitialWords = new[] { new uint[] { 0x12345678u } },
                 };
                 data.Seal();
@@ -891,9 +891,9 @@ namespace UnityEngine.Tests
                 Assert.Single(rAsset.m_Data.Systems);
                 Assert.Equal("SparkSystem", rAsset.m_Data.Systems[0].name);
                 Assert.Equal(256u, rAsset.m_Data.Systems[0].capacity);
-                Assert.Equal(3.5f, Assert.IsType<VFXExpressionValueContainerDesc<float>>(rAsset.m_Data.Values[0]).value);
-                Assert.Equal(2.5f, Assert.IsType<VFXExpressionValueContainerDesc<AnimationCurve>>(rAsset.m_Data.Values[1]).value.Evaluate(1f), 3);
-                Assert.Equal(new Color(0f, 1f, 1f, 0f), Assert.IsType<VFXExpressionValueContainerDesc<Gradient>>(rAsset.m_Data.Values[2]).value.Evaluate(1f));
+                Assert.Equal(3.5f, Assert.IsType<Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<float>>(rAsset.m_Data.Values[0]).value);
+                Assert.Equal(2.5f, Assert.IsType<Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<AnimationCurve>>(rAsset.m_Data.Values[1]).value.Evaluate(1f), 3);
+                Assert.Equal(new Color(0f, 1f, 1f, 0f), Assert.IsType<Unbound.Runtime.Vfx.VFXExpressionValueContainerDesc<Gradient>>(rAsset.m_Data.Values[2]).value.Evaluate(1f));
                 Assert.Equal(0x12345678u, rAsset.m_Data.CpuInitialWords[0][0]);
                 Assert.Equal(2, rAsset.m_Imported.Length);
                 Assert.Same(loaded.Objects[2100001], rAsset.m_Data.Processors[0][0]);

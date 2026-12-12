@@ -981,7 +981,7 @@ namespace Unbound.Runtime
         }
 
         static bool IsSupportedScriptableObjectType(Type type) =>
-            type.Assembly != typeof(Object).Assembly
+            !EditorHooks.IsEngineOrEditorAssembly(type.Assembly)
             || type == typeof(UnityEngine.UIElements.StyleSheet)
             || type == typeof(UnityEngine.UIElements.ThemeStyleSheet)
             || type == typeof(UnityEngine.UIElements.VectorImage);
@@ -1433,9 +1433,10 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(fullName)) return null;
             if (!string.IsNullOrEmpty(assemblyName))
             {
-                if (assemblyName == typeof(Object).Assembly.GetName().Name)
+                if (assemblyName == typeof(Object).Assembly.GetName().Name
+                    || assemblyName == typeof(UnityEditor.Editor).Assembly.GetName().Name)
                 {
-                    var engineType = typeof(Object).Assembly.GetType(fullName, throwOnError: false);
+                    var engineType = EditorHooks.FindEngineOrEditorType(fullName);
                     if (engineType != null) return engineType;
                 }
                 if (GameDomain.Find(assemblyName) is { } gameAsm)
@@ -1449,7 +1450,7 @@ namespace Unbound.Runtime
                         return found;
                 }
             }
-            return typeof(Object).Assembly.GetType(fullName, throwOnError: false)
+            return EditorHooks.FindEngineOrEditorType(fullName)
                 ?? GameDomain.FindTypeByName(fullName);
         }
 

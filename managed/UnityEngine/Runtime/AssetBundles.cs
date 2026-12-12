@@ -764,7 +764,7 @@ namespace Unbound.Runtime
             if (assembly.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) assembly = assembly.Substring(0, assembly.Length - 4);
             var found = GameDomain.Find(assembly)?.GetType(full);
             if (found != null) return found;
-            found = typeof(UnityEngine.Object).Assembly.GetType(full);
+            found = EditorHooks.FindEngineOrEditorType(full);
             if (found != null) return found;
             if (!string.IsNullOrEmpty(assembly))
             {

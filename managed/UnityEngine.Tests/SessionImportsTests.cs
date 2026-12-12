@@ -24,7 +24,7 @@ namespace Unbound.Tests
         {
             var calls = Calls(out var restore);
             using (restore)
-            Unbound.Runtime.EditorSession.AsEditMode(() =>
+            Unbound.Editor.EditorSession.AsEditMode(() =>
             {
                 using (SessionImports.Write())
                 {
@@ -50,7 +50,7 @@ namespace Unbound.Tests
         {
             var calls = Calls(out var restore);
             using (restore)
-            Unbound.Runtime.EditorSession.AsEditMode(() =>
+            Unbound.Editor.EditorSession.AsEditMode(() =>
             {
                 AssetDatabase.StartAssetEditing();
                 AssetDatabase.StartAssetEditing();
@@ -68,7 +68,7 @@ namespace Unbound.Tests
         {
             var calls = Calls(out var restore);
             using (restore)
-            Unbound.Runtime.EditorSession.AsEditMode(() =>
+            Unbound.Editor.EditorSession.AsEditMode(() =>
             {
                 using (SessionImports.Write())
                 {
@@ -114,7 +114,7 @@ namespace Unbound.Tests
                 }
                 calls.Add("end " + string.Join(",", imported));
             }))
-            Unbound.Runtime.EditorSession.AsEditMode(() =>
+            Unbound.Editor.EditorSession.AsEditMode(() =>
             {
                 SessionImports.Imported("Assets/First.asset");
                 Assert.Equal(new[] { "start Assets/First.asset", "end Assets/First.asset", "start Assets/Written.asset", "end Assets/Written.asset" }, calls);
@@ -144,7 +144,7 @@ namespace Unbound.Tests
             s_Round.Clear();
             using (SessionImports.ReportsForTests((imported, deleted, moved, from) =>
                 s_Round.Add("reported " + string.Join(",", imported) + string.Join(",", moved))))
-            Unbound.Runtime.EditorSession.AsEditMode(() =>
+            Unbound.Editor.EditorSession.AsEditMode(() =>
             {
                 var callbacks = new List<System.Reflection.MethodInfo>
                 {

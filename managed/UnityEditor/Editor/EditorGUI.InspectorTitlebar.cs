@@ -730,9 +730,8 @@ namespace UnityEditor
             if (type != null) return type;
             if (Compat.EditorClassTable(ProjectInfo.UnityVersion).TryGetValue(classID, out var entry))
             {
-                var asm = typeof(Object).Assembly;
-                return asm.GetType("UnityEngine." + entry.Name, false)
-                    ?? asm.GetType("UnityEditor." + entry.Name, false)
+                return typeof(Object).Assembly.GetType("UnityEngine." + entry.Name, false)
+                    ?? typeof(Editor).Assembly.GetType("UnityEditor." + entry.Name, false)
                     ?? typeof(DefaultAsset);
             }
             return null;
@@ -758,11 +757,10 @@ namespace UnityEditor
             var cache = s_TypeThumbnails[EditorGUIUtility.isProSkin ? 1 : 0];
             if (cache.TryGetValue(type, out var cached)) return cached;
             Texture2D icon = null;
-            var engineAssembly = typeof(Object).Assembly;
             if (typeof(ScriptableObject).IsAssignableFrom(type) || typeof(MonoBehaviour).IsAssignableFrom(type))
             {
                 if (type != typeof(ScriptableObject) && type != typeof(MonoBehaviour)
-                    && !type.IsAbstract && !type.ContainsGenericParameters && type.Assembly == engineAssembly)
+                    && !type.IsAbstract && !type.ContainsGenericParameters && EditorHooks.IsEngineOrEditorAssembly(type.Assembly))
                     icon = EditorIcons.OwnClassIcon(type);
                 else if (!type.ContainsGenericParameters && MonoScript.FromType(type) != null)
                     icon = EditorIcons.OwnClassIcon(type) ?? EditorIcons.Find("cs Script Icon");
@@ -771,7 +769,7 @@ namespace UnityEditor
             {
                 for (var t = type; t != null && t != typeof(Object); t = t.BaseType)
                 {
-                    if (t.Assembly != engineAssembly) continue;
+                    if (!EditorHooks.IsEngineOrEditorAssembly(t.Assembly)) continue;
                     icon = EditorIcons.OwnClassIcon(t);
                     if (icon != null) break;
                 }
@@ -807,7 +805,7 @@ namespace UnityEditor
                 s_HasIconAttribute[type] = attributed = Attribute.IsDefined(type, typeof(IconAttribute), true);
             if (attributed)
                 Stubs.Ignored("UnityEditor.AssetPreview.GetMiniThumbnail of an [Icon] class", "an [Icon] attribute's icon is not used: the class's default icon stands for it");
-            if (typeof(MonoBehaviour).IsAssignableFrom(type) && type.Assembly != typeof(Object).Assembly)
+            if (typeof(MonoBehaviour).IsAssignableFrom(type) && !EditorHooks.IsEngineOrEditorAssembly(type.Assembly))
             {
                 var icons = s_ScriptIcons[EditorGUIUtility.isProSkin ? 1 : 0];
                 if (!icons.TryGetValue(type, out var icon))

@@ -714,28 +714,73 @@ namespace UnityEditor.Animations
             }
         }
 
-        internal void SyncToData()
+        internal void SyncToData(HashSet<Object> visited = null)
         {
+            if (visited != null && !visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.States.Clear();
-            foreach (var s in States) if (s != null) m_Data.States.Add(s.StateData);
+            foreach (var s in States)
+            {
+                if (s == null) continue;
+                s.SyncToData(visited);
+                m_Data.States.Add(s.RawData);
+            }
             m_Data.Machines.Clear();
-            foreach (var m in Machines) if (m != null) m_Data.Machines.Add(m.StateMachineData);
+            foreach (var m in Machines)
+            {
+                if (m == null) continue;
+                m.SyncToData(visited);
+                m_Data.Machines.Add(m.RawData);
+            }
             m_Data.AnyStateTransitions.Clear();
-            foreach (var t in AnyStateTransitions) if (t != null) m_Data.AnyStateTransitions.Add(t.TransitionData);
+            foreach (var t in AnyStateTransitions)
+            {
+                if (t == null) continue;
+                t.SyncToData(visited);
+                m_Data.AnyStateTransitions.Add(t.RawData);
+            }
             m_Data.EntryTransitions.Clear();
-            foreach (var t in EntryTransitions) if (t != null) m_Data.EntryTransitions.Add(t.TransitionData);
+            foreach (var t in EntryTransitions)
+            {
+                if (t == null) continue;
+                t.SyncToData(visited);
+                m_Data.EntryTransitions.Add(t.RawData);
+            }
             m_Data.MachineTransitions.Clear();
             foreach (var (src, list) in MachineTransitions)
             {
                 if (src == null) continue;
+                src.SyncToData(visited);
                 var synced = new List<AnimatorTransitionData>(list.Count);
-                foreach (var t in list) if (t != null) synced.Add(t.TransitionData);
-                m_Data.MachineTransitions.Add((src.StateMachineData, synced));
+                foreach (var t in list)
+                {
+                    if (t == null) continue;
+                    t.SyncToData(visited);
+                    synced.Add(t.RawData);
+                }
+                m_Data.MachineTransitions.Add((src.RawData, synced));
             }
             m_Data.Behaviours.Clear();
             m_Data.Behaviours.AddRange(Behaviours);
-            m_Data.DefaultState = DefaultState?.StateData;
+            if (DefaultState != null) DefaultState.SyncToData(visited);
+            m_Data.DefaultState = DefaultState?.RawData;
+        }
+
+        internal AnimatorStateMachineData RawData => m_Data;
+
+        internal static void SyncController(RuntimeAnimatorController controller)
+        {
+            if (controller == null) return;
+            var visited = new HashSet<Object>();
+            foreach (var layer in controller.m_Layers)
+            {
+                if (layer.StateMachine?.Owner is AnimatorStateMachine sm) sm.SyncToData(visited);
+                foreach (var (stateData, motion) in layer.SyncedMotions)
+                {
+                    if (stateData?.Owner is AnimatorState st) st.SyncToData(visited);
+                    if (motion is BlendTree bt) bt.SyncToData(visited);
+                }
+            }
         }
 
         internal readonly List<Vector3> StatePositions = new List<Vector3>();
@@ -1192,6 +1237,7 @@ namespace UnityEditor.Animations
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_DataSyncStamp = -1;
             foreach (var child in body.Get("m_ChildStates")?.Seq() ?? Array.Empty<YNode>())
                 if (RuntimeAnimatorController.Resolve<AnimatorState>(resolver, child.Ref("m_State")) is AnimatorState s)
                 {
@@ -1248,13 +1294,21 @@ namespace UnityEditor.Animations
             }
         }
 
-        internal void SyncToData()
+        internal AnimatorStateData RawData => m_Data;
+
+        internal void SyncToData(HashSet<Object> visited = null)
         {
+            if (visited != null && !visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.Speed = Speed;
             m_Data.CycleOffset = CycleOffset;
             m_Data.Transitions.Clear();
-            foreach (var t in Transitions) if (t != null) m_Data.Transitions.Add(t.TransitionData);
+            foreach (var t in Transitions)
+            {
+                if (t == null) continue;
+                t.SyncToData(visited);
+                m_Data.Transitions.Add(t.RawData);
+            }
             m_Data.Behaviours.Clear();
             m_Data.Behaviours.AddRange(Behaviours);
             m_Data.IKOnFeet = IKOnFeet;
@@ -1262,6 +1316,7 @@ namespace UnityEditor.Animations
             m_Data.Mirror = Mirror;
             m_Data.Tag = Tag;
             m_Data.Motion = Motion;
+            if (Motion is BlendTree bt) bt.SyncToData(visited);
             m_Data.SpeedParameter = SpeedParameter;
             m_Data.CycleOffsetParameter = CycleOffsetParameter;
             m_Data.TimeParameter = TimeParameter;
@@ -1443,6 +1498,7 @@ namespace UnityEditor.Animations
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_DataSyncStamp = -1;
             Speed = body.Float("m_Speed", 1f);
             CycleOffset = body.Float("m_CycleOffset");
             AnimatorStateMachine.ReadTransitions(body.Get("m_Transitions"), resolver, Transitions);
@@ -1496,13 +1552,18 @@ namespace UnityEditor.Animations
             }
         }
 
-        internal void SyncToData()
+        internal AnimatorTransitionData RawData => m_Data;
+
+        internal void SyncToData(HashSet<Object> visited = null)
         {
+            if (visited != null && !visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.Conditions.Clear();
             m_Data.Conditions.AddRange(Conditions);
-            m_Data.DstState = DstState?.StateData;
-            m_Data.DstStateMachine = DstStateMachine?.StateMachineData;
+            if (DstState != null) DstState.SyncToData(visited);
+            if (DstStateMachine != null) DstStateMachine.SyncToData(visited);
+            m_Data.DstState = DstState?.RawData;
+            m_Data.DstStateMachine = DstStateMachine?.RawData;
             m_Data.Solo = Solo;
             m_Data.Mute = Mute;
             m_Data.IsExit = IsExit;
@@ -1590,6 +1651,7 @@ namespace UnityEditor.Animations
 
         internal virtual void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_DataSyncStamp = -1;
             foreach (var c in body.Get("m_Conditions")?.Seq() ?? Array.Empty<YNode>())
                 Conditions.Add((c.Int("m_ConditionMode"), c.Str("m_ConditionEvent"), c.Float("m_EventTreshold")));
             DstState = RuntimeAnimatorController.Resolve<AnimatorState>(resolver, body.Ref("m_DstState"));
@@ -1687,8 +1749,9 @@ namespace UnityEditor.Animations
             }
         }
 
-        internal void SyncToData()
+        internal void SyncToData(HashSet<Object> visited = null)
         {
+            if (visited != null && !visited.Add(this)) return;
             m_DataSyncStamp = ControllerEdits.Version;
             m_Data.Parameter = Parameter;
             m_Data.ParameterY = ParameterY;
@@ -1701,6 +1764,7 @@ namespace UnityEditor.Animations
             m_Data.Children.Clear();
             foreach (var c in Children)
             {
+                if (c.motion is BlendTree nested) nested.SyncToData(visited);
                 m_Data.Children.Add(new ChildMotionData
                 {
                     motion = c.motion,
@@ -1990,6 +2054,7 @@ namespace UnityEditor.Animations
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
+            m_DataSyncStamp = -1;
             foreach (var c in body.Get("m_Childs")?.Seq() ?? Array.Empty<YNode>())
             {
                 var reference = c.Ref("m_Motion");

@@ -57,11 +57,14 @@ namespace UnityEditor
 
             // 3. Register AudioMixer & AnimatorController Editor-to-Runtime model adapters
             //    (keeps UnityEditor.Audio / UnityEditor.Animations free of custom interfaces).
-            AudioMixerEffectAdapters.Extract = obj => obj is AudioMixerEffectController c ? c.Data : null;
-            AnimatorModelAdapters.ExtractStateMachine = obj => obj is AnimatorStateMachine sm ? sm.StateMachineData : null;
-            AnimatorModelAdapters.ExtractState = obj => obj is AnimatorState s ? s.StateData : null;
-            AnimatorModelAdapters.ExtractTransition = obj => obj is AnimatorTransitionBase t ? t.TransitionData : null;
-            AnimatorModelAdapters.ExtractBlendTree = obj => obj is UnityEditor.Animations.BlendTree bt ? bt.BlendTreeData : null;
+            AudioMixerEffectAdapters.Extract = obj => obj is AudioMixerEffectController c ? c.Data : (obj as RuntimeAudioMixerEffect)?.Data;
+            AudioMixerEffectAdapters.IsEffectType = t => t == typeof(AudioMixerEffectController) || t == typeof(RuntimeAudioMixerEffect);
+            AnimatorModelAdapters.ExtractStateMachine = obj => obj is AnimatorStateMachine sm ? sm.StateMachineData : (obj as RuntimeAnimatorStateMachine)?.Data;
+            AnimatorModelAdapters.ExtractState = obj => obj is AnimatorState s ? s.StateData : (obj as RuntimeAnimatorState)?.Data;
+            AnimatorModelAdapters.ExtractTransition = obj => obj is AnimatorTransitionBase t ? t.TransitionData : (obj as RuntimeAnimatorTransition)?.Data;
+            AnimatorModelAdapters.ExtractBlendTree = obj => obj is UnityEditor.Animations.BlendTree bt ? bt.BlendTreeData : (obj as RuntimeBlendTree)?.Data;
+            AnimatorModelAdapters.SyncController = AnimatorStateMachine.SyncController;
+            AnimatorModelAdapters.SyncController = AnimatorStateMachine.SyncController;
 
             // 4. Register Editor YAML asset writers, native document source, and Editor-side asset importers.
             UnityYamlWriter.WriteObjectsDelegate = EditorYamlWriter.Write;
@@ -145,7 +148,6 @@ namespace UnityEditor
         public void DestroyPlayModeObjects(bool destroyDetached) => Unbound.Editor.EditorSession.DestroyPlayModeObjects(destroyDetached);
         public void OnBeforeEditModeBoot() => EditorInitialization.LoadEditorDomain();
         public void OnBeforePlayModeBoot(SceneData initialScene) => EditorInitialization.BeforePlayMode(initialScene);
-        public void OnAfterPlayModeSceneLoaded(object directReload, SceneData directFirstScene) { }
         public void MarkActiveEditorTrackersDirtyForPlayMode() => ActiveEditorTracker.MarkAllDirtyForPlayMode();
         public void OnAfterFirstFrame() => EditorInitialization.AfterFirstFrame();
         public void OnQuitSaveAssets(Action saveAction)
@@ -158,7 +160,6 @@ namespace UnityEditor
                 AssetFiles.SaveDirty(willSave: true, callWhenNone: false, exit: true);
         }
         public void SaveSettingsAssetsOnQuit() => SettingsAssets.SaveOnQuit();
-        public void OnQuitAfterPlayMode() { }
 
         // --- EditModeView ---
         public int EditModeViewShadingMode => Unbound.Editor.EditModeView.ShadingMode;
@@ -380,7 +381,16 @@ namespace UnityEditor
         public YText ReadSettingsAssetBody(string name) => SettingsAssets.ReadBody(name);
         public YText ReadSettingsAssetAtPath(string path) => SettingsAssets.AtPath(path)?.Body;
         public void EditSettingsAsset(string name, Action<YText> edit) => SettingsAssets.Edit(name, edit);
-        public UnityEngine.VFX.VisualEffectAsset FindProjectVisualEffectAsset(string path) => null;
+        public UnityEngine.VFX.VisualEffectAsset FindProjectVisualEffectAsset(string path)
+        {
+            foreach (var guid in AssetDatabase.FindAssets("t:VisualEffectAsset"))
+            {
+                string found = AssetDatabase.GUIDToAssetPath(guid);
+                if (string.Equals(found, path, StringComparison.OrdinalIgnoreCase))
+                    return AssetDatabase.LoadAssetAtPath<UnityEngine.VFX.VisualEffectAsset>(found);
+            }
+            return null;
+        }
         public Object GetSettingsAssetSingleton(string name) => SettingsAssets.Singleton(name);
         public void RecordPlayTagManagerEdit() => SettingsAssets.RecordPlayTagManagerEdit();
         public void RaiseTagManagerRenderingLayersChanged() => TagManager.onRenderingLayersChanged?.Invoke();
@@ -434,8 +444,6 @@ namespace UnityEditor
         public Texture2D LoadEditorIcon(string name) => EditorIcons.LoadNamed(name);
         public UnityEngine.TextCore.Text.TextSettings DefaultEditorTextSettings => EditorTextSettings.defaultTextSettings;
         public string NicifyVariableName(string name) => ObjectNames.NicifyVariableName(name);
-        public bool HasPendingUIBindingRequests(VisualElement ve) => false;
-        public IReadOnlyList<IBindingRequest> TakePendingUIBindingRequests(VisualElement ve) => null;
         public Type UxmlAttributeConverterGenericDefinition => typeof(UxmlAttributeConverter<>);
         public object InvokeUxmlAttributeConverterFromString(object converterInstance, string value, CreationContext cc) =>
             ((IUxmlAttributeConverter)converterInstance).FromString(value, cc);
@@ -475,8 +483,14 @@ namespace UnityEditor
         public void ClipAwake(AnimationClip clip) => AnimationUtility.ClipAwake(clip);
         public bool? OffersEngineFloat(Type componentType, string attribute) =>
             AnimationUtility.OffersEngineFloat(componentType, attribute);
-        public RuntimeAnimatorController CreateAnimatorControllerClone(RuntimeAnimatorController source) => null;
-        public void OnAnimatorControllerEdited(Object controller) { }
+        public RuntimeAnimatorController CreateAnimatorControllerClone(RuntimeAnimatorController source) =>
+            new UnityEditor.Animations.AnimatorController
+            {
+                m_Parameters = new List<UnityEngine.AnimatorControllerParameter>(source.m_Parameters),
+                m_Layers = new List<ControllerLayerData>(source.m_Layers),
+                m_PlayerForm = source.m_PlayerForm,
+            };
+        public void OnAnimatorControllerEdited(Object controller) => ControllerObjects.Dirty(controller);
         public TerrainData.TreePrototypeBoundsSnapshot[] SnapshotTerrainPrototypeBounds(TreePrototype[] prototypes) =>
             TerrainInspectorUtil.SnapshotPrototypeBounds(prototypes);
         public void SetAtlasTextureIsReadable(Texture2D texture, bool isReadable) =>

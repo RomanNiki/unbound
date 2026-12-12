@@ -12,7 +12,8 @@ namespace Unbound.ApiTools.Tests;
 static class TestAssemblies
 {
     public static Diagnostic[] EngineDiagnostics(string source, string assemblyName = "Consumer") => Compilation(assemblyName, source,
-        Path.Combine(AppContext.BaseDirectory, "declaration-reference", "UnityEngine.CoreModule.dll")).GetDiagnostics()
+        Path.Combine(AppContext.BaseDirectory, "declaration-reference", "UnityEngine.CoreModule.dll"),
+        Path.Combine(AppContext.BaseDirectory, "declaration-reference", "UnityEditor.CoreModule.dll")).GetDiagnostics()
         .Where(d => d.Severity is DiagnosticSeverity.Error or DiagnosticSeverity.Warning).ToArray();
 
     static readonly MetadataReference[] Framework =

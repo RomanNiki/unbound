@@ -40,7 +40,7 @@ namespace Unbound.Runtime
         internal readonly Dictionary<string, string> m_ParameterGuids = new Dictionary<string, string>(StringComparer.Ordinal);
         internal readonly List<string> m_Parameters = new List<string>();
 
-        internal AudioMixerEffectData(Object owner) => Owner = owner;
+        internal AudioMixerEffectData(Object owner = null) => Owner = owner;
 
         internal bool IsSend() => m_EffectName == "Send";
         internal bool IsReceive() => m_EffectName == "Receive";

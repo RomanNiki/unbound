@@ -198,7 +198,7 @@ namespace UnityEngine.Tests
             finally
             {
                 AssemblyReloadEvents.afterAssemblyReload -= enter;
-                Unbound.Runtime.EditorSession.Request(true);
+                Unbound.Editor.EditorSession.Request(true);
                 Unbound.Runtime.EditorSession.StartedInEditMode = false;
                 Unbound.Runtime.EditorSession.IsPlaying = wasPlaying;
             }

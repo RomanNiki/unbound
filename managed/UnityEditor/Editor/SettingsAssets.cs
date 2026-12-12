@@ -290,7 +290,7 @@ namespace Unbound.Runtime
         static Type FindType(string fullName)
         {
             if (fullName == "UnityEngine.Object") return typeof(Object);
-            var t = typeof(Object).Assembly.GetType(fullName);
+            var t = EditorHooks.FindEngineOrEditorType(fullName);
             return t != null && typeof(Object).IsAssignableFrom(t) && !t.IsAbstract ? t : null;
         }
 

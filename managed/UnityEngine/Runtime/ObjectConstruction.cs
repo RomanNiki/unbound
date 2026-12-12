@@ -41,7 +41,7 @@ namespace Unbound.Runtime
             var own = type.GetConstructor(InstanceMembers, binder: null, Type.EmptyTypes, modifiers: null);
             if (own != null || !typeof(Object).IsAssignableFrom(type)) return own;
             for (var t = type.BaseType; t != null; t = t.BaseType)
-                if (t.Assembly == typeof(Object).Assembly)
+                if (EditorHooks.IsEngineOrEditorAssembly(t.Assembly))
                     return t.GetConstructor(InstanceMembers, binder: null, Type.EmptyTypes, modifiers: null);
             return null;
         }

@@ -38,6 +38,7 @@ namespace Unbound.Runtime
             static o => (o as RuntimeAnimatorStateTransition)?.Data ?? (o as RuntimeAnimatorTransition)?.Data;
         internal static Func<Motion, BlendTreeData> ExtractBlendTree =
             static m => (m as RuntimeBlendTree)?.Data;
+        internal static Action<RuntimeAnimatorController> SyncController;
     }
 
     internal sealed class AnimatorStateMachineData

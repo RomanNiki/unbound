@@ -41,12 +41,12 @@ namespace UnityEngine.Tests
             lp.m_ParameterGuids["Cutoff freq"] = "lp_cutoff";
             lp.m_Parameters.Add("lp_cutoff");
 
-            master.m_Effects.Add(masterAtten);
+            master.m_Effects.Add(masterAtten.Data);
             master.m_Children.Add(sfx);
             master.m_Children.Add(music);
-            sfx.m_Effects.Add(sfxAtten);
-            sfx.m_Effects.Add(lp);
-            music.m_Effects.Add(musicAtten);
+            sfx.m_Effects.Add(sfxAtten.Data);
+            sfx.m_Effects.Add(lp.Data);
+            music.m_Effects.Add(musicAtten.Data);
             mixer.m_MasterGroup = master;
             mixer.m_Exposed["SfxVolume"] = "vol_sfx";
             mixer.m_Exposed["SfxCutoff"] = "lp_cutoff";
@@ -208,7 +208,7 @@ namespace UnityEngine.Tests
 
             var busMixer = new AudioMixer { m_Name = "BusMixer" };
             var busMaster = new AudioMixerGroup { m_Name = "BusMaster", m_Mixer = busMixer, m_VolumeGuid = "bus_vol" };
-            busMaster.m_Effects.Add(new AudioMixerEffectController("Attenuation") { m_EffectId = "bus_atten" });
+            busMaster.m_Effects.Add(new AudioMixerEffectController("Attenuation") { m_EffectId = "bus_atten" }.Data);
             busMixer.m_MasterGroup = busMaster;
             busMixer.Build();
             mixer.outputAudioMixerGroup = busMaster;
@@ -232,12 +232,12 @@ namespace UnityEngine.Tests
 
             int beforeFail = m_Backend.GroupUpdateCount;
             var badEffect = new AudioMixerEffectController("UnsupportedEffect") { m_EffectId = "fx_bad" };
-            sfx.m_Effects.Add(badEffect);
+            sfx.m_Effects.Add(badEffect.Data);
             Assert.Throws<NotSupportedException>(() => AudioSystem.Update());
             Assert.Throws<NotSupportedException>(() => AudioSystem.PushGroup(sfx));
             Assert.Throws<NotSupportedException>(() => AudioSystem.Update());
             Assert.True(m_Backend.GroupUpdateCount > beforeFail);
-            sfx.m_Effects.Remove(badEffect);
+            sfx.m_Effects.Remove(badEffect.Data);
             int beforeRecover = m_Backend.GroupUpdateCount;
             AudioSystem.Update();
             int afterRecover = m_Backend.GroupUpdateCount;

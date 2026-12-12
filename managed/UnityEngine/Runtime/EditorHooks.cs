@@ -92,13 +92,11 @@ namespace Unbound.Runtime
         void DestroyPlayModeObjects(bool destroyDetached);
         void OnBeforeEditModeBoot();
         void OnBeforePlayModeBoot(SceneData initialScene);
-        void OnAfterPlayModeSceneLoaded(object directReload, SceneData directFirstScene);
         void MarkActiveEditorTrackersDirtyForPlayMode();
         void OnAfterFirstFrame();
         void OnQuitSaveAssets(Action saveAction);
         void SaveDirtyAssetsOnQuit();
         void SaveSettingsAssetsOnQuit();
-        void OnQuitAfterPlayMode();
 
         // --- EditModeView ---
         int EditModeViewShadingMode { get; }
@@ -228,8 +226,6 @@ namespace Unbound.Runtime
         Texture2D LoadEditorIcon(string name);
         UnityEngine.TextCore.Text.TextSettings DefaultEditorTextSettings { get; }
         string NicifyVariableName(string name);
-        bool HasPendingUIBindingRequests(VisualElement ve);
-        IReadOnlyList<IBindingRequest> TakePendingUIBindingRequests(VisualElement ve);
         Type UxmlAttributeConverterGenericDefinition { get; }
         object InvokeUxmlAttributeConverterFromString(object converterInstance, string value, CreationContext cc);
         bool IsEditorUxmlExcludedAttribute(Type elementType, string attrName, out string altName);
@@ -270,6 +266,15 @@ namespace Unbound.Runtime
 
         internal static IEditorHooks Current => s_Current;
         internal static bool IsEditorLoaded => !ReferenceEquals(s_Current, StandaloneEditorHooks.Instance);
+
+        /// <summary>True for <c>UnityEngine.CoreModule</c> or (when loaded) <c>UnityEditor.CoreModule</c>.</summary>
+        internal static bool IsEngineOrEditorAssembly(Assembly asm) =>
+            asm != null && (asm == typeof(Object).Assembly || asm == s_Current.EditorAssembly);
+
+        /// <summary>Looks up a type by full name in <c>UnityEngine.CoreModule</c>, then <c>UnityEditor.CoreModule</c> if loaded.</summary>
+        internal static Type FindEngineOrEditorType(string fullName) =>
+            typeof(Object).Assembly.GetType(fullName, throwOnError: false)
+            ?? s_Current.EditorAssembly?.GetType(fullName, throwOnError: false);
 
         /// <summary>Depth counter incremented while suppressing setter dirty notifications (hot-path zero-alloc check).</summary>
         [ThreadStatic] internal static int SuppressSetterDirtyDepth;
@@ -361,13 +366,11 @@ namespace Unbound.Runtime
         public void DestroyPlayModeObjects(bool destroyDetached) { }
         public void OnBeforeEditModeBoot() { }
         public void OnBeforePlayModeBoot(SceneData initialScene) { }
-        public void OnAfterPlayModeSceneLoaded(object directReload, SceneData directFirstScene) { }
         public void MarkActiveEditorTrackersDirtyForPlayMode() { }
         public void OnAfterFirstFrame() { }
         public void OnQuitSaveAssets(Action saveAction) => saveAction?.Invoke();
         public void SaveDirtyAssetsOnQuit() { }
         public void SaveSettingsAssetsOnQuit() { }
-        public void OnQuitAfterPlayMode() { }
 
         public int EditModeViewShadingMode => 0;
         public int EditModeViewGameViewDisplay => 0;
@@ -503,8 +506,6 @@ namespace Unbound.Runtime
         public Texture2D LoadEditorIcon(string name) => null;
         public UnityEngine.TextCore.Text.TextSettings DefaultEditorTextSettings => null;
         public string NicifyVariableName(string name) => name ?? "";
-        public bool HasPendingUIBindingRequests(VisualElement ve) => false;
-        public IReadOnlyList<IBindingRequest> TakePendingUIBindingRequests(VisualElement ve) => null;
         public Type UxmlAttributeConverterGenericDefinition => null;
         public object InvokeUxmlAttributeConverterFromString(object converterInstance, string value, CreationContext cc) => null;
         public bool IsEditorUxmlExcludedAttribute(Type elementType, string attrName, out string altName)

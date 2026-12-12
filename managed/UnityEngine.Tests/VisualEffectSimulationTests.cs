@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using UnityEngine.Rendering;
 using UnityEngine.VFX;
 using Xunit;
@@ -31,7 +31,6 @@ namespace UnityEngine.Tests
             VFXEditorSystemDesc[] systems = null, VFXEventDesc[] events = null, int spawners = 0, VFXExposedMapping[] exposed = null,
             VFXExpressionDesc[] perSpawnEvent = null, uint attributeWords = 1)
         {
-            var resource = new VisualEffectResource();
             // The event attributes (one per spawner after the asset's own): a spawn count of one,
             // then as many words of zero as asked.
             var buffers = new VFXCPUBufferDesc[spawners + 1];
@@ -46,14 +45,13 @@ namespace UnityEngine.Tests
                     layout = new[] { new VFXLayoutElementDesc { name = "spawnCount", type = VFXValueType.Float, offset = new VFXLayoutOffset { structure = 1 } } },
                 };
             }
-            resource.SetRuntimeData(new VFXExpressionSheet
+            var data = VFXExpressionHelper.CompiledData(new VFXExpressionSheet
             {
                 expressions = expressions, values = values, exposed = exposed ?? Array.Empty<VFXExposedMapping>(),
                 expressionsPerSpawnEventAttribute = perSpawnEvent,
             },
-                systems ?? Array.Empty<VFXEditorSystemDesc>(), events ?? Array.Empty<VFXEventDesc>(), null, buffers, null, null,
+                systems ?? Array.Empty<VFXEditorSystemDesc>(), events ?? Array.Empty<VFXEventDesc>(), null, buffers, null,
                 ShadowCastingMode.Off, MotionVectorGenerationMode.Camera, VFXInstancingDisabledReason.None, 7);
-            var data = resource.m_Data;
             data.Seal();
             return data;
         }

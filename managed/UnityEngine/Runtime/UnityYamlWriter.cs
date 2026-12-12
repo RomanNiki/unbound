@@ -1194,7 +1194,7 @@ namespace Unbound.Runtime
             if (Unbound.MonoTypeNames.TryFullAssemblyName(type, out var mono)) return mono;
             var shortName = AssemblyName(type);
             if (shortName == "mscorlib") return MonoCoreLibraryIdentity;
-            if (type.Assembly == typeof(Vector3).Assembly)
+            if (EditorHooks.IsEngineOrEditorAssembly(type.Assembly))
                 return shortName + ", Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
             return type.Assembly.FullName;
         }

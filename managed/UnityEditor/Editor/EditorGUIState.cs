@@ -1913,7 +1913,7 @@ namespace UnityEditor
         /// <summary>A class's own icon (no base class's), or null.</summary>
         internal static Texture2D OwnClassIcon(Type t)
         {
-            bool engine = t.Assembly == typeof(Object).Assembly;
+            bool engine = EditorHooks.IsEngineOrEditorAssembly(t.Assembly);
             if (!engine && string.IsNullOrEmpty(t.Namespace)) return null;
             bool dark = EditorGUIUtility.isProSkin;
             var cache = s_OwnClassIcons[dark ? 1 : 0];

@@ -1006,8 +1006,10 @@ namespace Unbound.Runtime
         static string ComputeAllAssembliesHash(SortedDictionary<string, string> entries)
         {
             var sb = new StringBuilder();
-            sb.Append(typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId.ToString("N"))
-              .Append('|').Append(ImageFilterVersion ?? "").Append('\n');
+            sb.Append(typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
+            if (EditorHooks.Current.EditorAssembly is Assembly editorAsm)
+                sb.Append('|').Append(editorAsm.ManifestModule.ModuleVersionId.ToString("N"));
+            sb.Append('|').Append(ImageFilterVersion ?? "").Append('\n');
             foreach (var pair in entries)
                 sb.Append(pair.Key).Append('=').Append(pair.Value).Append('\n');
             return GameLoadContext.Hash(Encoding.UTF8.GetBytes(sb.ToString()), "all-assemblies");

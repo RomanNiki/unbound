@@ -588,6 +588,7 @@ namespace Unbound.Mcp
             }
 
             Scan(typeof(GameObject).Assembly);
+            Scan(typeof(Editor).Assembly);
             foreach (var asm in GameDomain.Assemblies()) Scan(asm);
 
             if (candidates.Count == 0)
@@ -622,6 +623,7 @@ namespace Unbound.Mcp
                     }
                 }
                 ScanCI(typeof(GameObject).Assembly);
+                ScanCI(typeof(Editor).Assembly);
                 foreach (var asm in GameDomain.Assemblies()) ScanCI(asm);
                 if (candidates.Count == 0)
                 {

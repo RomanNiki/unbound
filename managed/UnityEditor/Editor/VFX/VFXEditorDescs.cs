@@ -349,27 +349,29 @@ namespace UnityEditor.VFX
             return dst;
         }
 
+        internal static Unbound.Runtime.Vfx.VFXEditorTaskDesc ToRuntime(in VFXEditorTaskDesc src)
+        {
+            var t = new Unbound.Runtime.Vfx.VFXEditorTaskDesc
+            {
+                type = src.type,
+                buffers = ToRuntime(src.buffers),
+                temporaryBuffers = ToRuntime(src.temporaryBuffers),
+                values = ToRuntime(src.values),
+                parameters = ToRuntime(src.parameters),
+                instanceSplitIndex = src.instanceSplitIndex,
+                model = src.model,
+                usesMaterialVariant = src.usesMaterialVariant,
+            };
+            if (src.externalProcessor != null) t.externalProcessor = src.externalProcessor;
+            else t.shaderSourceIndex = src.shaderSourceIndex;
+            return t;
+        }
+
         internal static Unbound.Runtime.Vfx.VFXEditorTaskDesc[] ToRuntime(VFXEditorTaskDesc[] src)
         {
             if (src == null) return null;
             var dst = new Unbound.Runtime.Vfx.VFXEditorTaskDesc[src.Length];
-            for (int i = 0; i < src.Length; i++)
-            {
-                var t = new Unbound.Runtime.Vfx.VFXEditorTaskDesc
-                {
-                    type = src[i].type,
-                    buffers = ToRuntime(src[i].buffers),
-                    temporaryBuffers = ToRuntime(src[i].temporaryBuffers),
-                    values = ToRuntime(src[i].values),
-                    parameters = ToRuntime(src[i].parameters),
-                    instanceSplitIndex = src[i].instanceSplitIndex,
-                    model = src[i].model,
-                    usesMaterialVariant = src[i].usesMaterialVariant,
-                };
-                if (src[i].externalProcessor != null) t.externalProcessor = src[i].externalProcessor;
-                else t.shaderSourceIndex = src[i].shaderSourceIndex;
-                dst[i] = t;
-            }
+            for (int i = 0; i < src.Length; i++) dst[i] = ToRuntime(in src[i]);
             return dst;
         }
 

@@ -64,7 +64,7 @@ namespace Unbound.Runtime
 
         internal static Unbound.UnityFrameAttribute UnityFrameOf(MethodBase method)
         {
-            if (method == null || method.Module.Assembly != s_Engine) return null;
+            if (method == null || !EditorHooks.IsEngineOrEditorAssembly(method.Module.Assembly)) return null;
             return s_UnityFrameAttrs.GetValue(method, static m => new UnityFrameBox { Value = m.GetCustomAttribute<Unbound.UnityFrameAttribute>() }).Value;
         }
 
@@ -73,7 +73,7 @@ namespace Unbound.Runtime
             var type = method.DeclaringType;
             if (type == null || type.Name == Lifetime.CallsType) return false;
             var assembly = type.Assembly;
-            if (assembly == s_Engine || assembly == s_CoreLib) return false;
+            if (EditorHooks.IsEngineOrEditorAssembly(assembly) || assembly == s_CoreLib) return false;
             return s_IsScriptLogAssembly.GetValue(assembly, static asm =>
             {
                 string path = GameDomain.LoadedFile(asm) ?? "";
@@ -190,7 +190,7 @@ namespace Unbound.Runtime
         {
             if (method.DeclaringType == null || method.DeclaringType.Name == Unbound.Runtime.Lifetime.CallsType) return false;
             var assembly = method.DeclaringType?.Assembly ?? method.Module.Assembly;
-            if (assembly == s_Engine || assembly == s_CoreLib) return false;
+            if (EditorHooks.IsEngineOrEditorAssembly(assembly) || assembly == s_CoreLib) return false;
             return s_IsGameAssembly.GetValue(assembly, static asm =>
             {
                 string name = asm.GetName().Name ?? "";

@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using UnityEngine.VFX;
 using Xunit;
 using static UnityEngine.Tests.VisualEffectSimulationTests;

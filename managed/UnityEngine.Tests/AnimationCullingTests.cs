@@ -529,8 +529,8 @@ namespace UnityEngine.Tests
             var partial = new UnityEditor.Animations.AnimatorStateMachine { name = "Partial", DefaultState = moving };
             partial.States.Add(moving);
             partial.States.Add(holding);
-            controller.m_Layers.Add(new ControllerLayerData { Name = "Base", StateMachine = basis });
-            controller.m_Layers.Add(new ControllerLayerData { Name = "Partial", StateMachine = partial, DefaultWeight = 0.5f });
+            controller.m_Layers.Add(new ControllerLayerData { Name = "Base", StateMachine = basis.StateMachineData });
+            controller.m_Layers.Add(new ControllerLayerData { Name = "Partial", StateMachine = partial.StateMachineData, DefaultWeight = 0.5f });
             foreach (var asset in new Object[] { controller, clip, empty, moving, holding, basis, partial }) m_Objects.Add(asset);
 
             (Animator Animator, Transform Held) Actor(string name)
@@ -599,7 +599,7 @@ namespace UnityEngine.Tests
             var state = new UnityEditor.Animations.AnimatorState { name = "Moving", Motion = clip, WriteDefaults = writeDefaults };
             var machine = new UnityEditor.Animations.AnimatorStateMachine { name = "Base", DefaultState = state };
             machine.States.Add(state);
-            controller.m_Layers.Add(new ControllerLayerData { Name = "Base", StateMachine = machine });
+            controller.m_Layers.Add(new ControllerLayerData { Name = "Base", StateMachine = machine.StateMachineData });
             foreach (var asset in new Object[] { controller, clip, state, machine }) m_Objects.Add(asset);
             var root = new GameObject("EventBindings");
             m_Objects.Add(root);
