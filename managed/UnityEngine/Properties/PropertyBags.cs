@@ -848,7 +848,7 @@ namespace Unity.Properties.Internal
             {
                 var members = t.GetMembers(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
                     .Where(m => m.MemberType == MemberTypes.Field || m.MemberType == MemberTypes.Property)
-                    .OrderBy(m => m.MetadataToken);
+                    .OrderBy(m => Unbound.FrameworkCompat.get_MetadataToken(m));
                 foreach (var member in members)
                 {
                     if (!IsValid(member) || member.IsDefined(typeof(DontCreatePropertyAttribute))) continue;

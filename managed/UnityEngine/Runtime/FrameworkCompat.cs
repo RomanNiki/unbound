@@ -564,6 +564,17 @@ namespace Unbound
         /// <summary>Saving to disk does not exist in .NET: such builders only run.</summary>
         static AssemblyBuilderAccess RunAccess(AssemblyBuilderAccess access) =>
             access == AssemblyBuilderAccess.RunAndCollect ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run;
+
+        /// <summary>Returns <see cref="MemberInfo.MetadataToken"/> when metadata tokens are present,
+        /// falling back to a deterministic name hash under NativeAOT where ECMA-335 tokens are
+        /// stripped (so URP's <c>VolumeComponent</c> and <c>PostProcessEffectSettings</c> field
+        /// sorting works on iOS without throwing <c>NoMetadataTokenAvailable</c>).</summary>
+        public static int get_MetadataToken(MemberInfo member)
+        {
+            if (member == null) throw new NullReferenceException();
+            if (member.HasMetadataToken()) return member.MetadataToken;
+            return member.Name != null ? StringComparer.Ordinal.GetHashCode(member.Name) : member.GetHashCode();
+        }
     }
 
     /// <summary>

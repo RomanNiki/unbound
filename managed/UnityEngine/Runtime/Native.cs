@@ -879,9 +879,9 @@ namespace Unbound.Runtime
         {
             if (!s_Ready || s_Api.Call == null) return false;
             GfxStream.FlushForMesh(handle);
-            Call("upload-model-mesh",
+            var reply = Call("upload-model-mesh",
                 "{\"handle\":" + handle + ",\"guid\":\"" + System.Text.Json.JsonEncodedText.Encode(guid ?? "") + "\",\"index\":" + index + "}");
-            return true;
+            return !string.Equals(reply, "false", StringComparison.Ordinal);
         }
 
         internal static void ReleaseMesh(ulong handle)

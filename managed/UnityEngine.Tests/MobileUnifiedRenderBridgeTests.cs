@@ -113,5 +113,105 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(tex);
             }
         }
+
+        [Fact]
+        public void FrameworkCompatMetadataTokenReturnsDeterministicTokensAndRejectsNull()
+        {
+            var field = typeof(Vector3).GetField(nameof(Vector3.x));
+            var method = typeof(Vector3).GetMethod(nameof(Vector3.Normalize), Type.EmptyTypes);
+            Assert.NotNull(field);
+            Assert.NotNull(method);
+
+            int fieldToken1 = Unbound.FrameworkCompat.get_MetadataToken(field);
+            int fieldToken2 = Unbound.FrameworkCompat.get_MetadataToken(field);
+            int methodToken = Unbound.FrameworkCompat.get_MetadataToken(method);
+
+            Assert.Equal(fieldToken1, fieldToken2);
+            Assert.NotEqual(0, fieldToken1);
+            Assert.NotEqual(fieldToken1, methodToken);
+            Assert.Throws<NullReferenceException>(() => Unbound.FrameworkCompat.get_MetadataToken(null));
+        }
+
+        [Fact]
+        public void LoadProjectRenderPipelinesFromSettingsReadsGraphicsAndQualityAssets()
+        {
+            string tempRoot = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                "unbound-srp-settings-test-" + Guid.NewGuid().ToString("N"));
+            string settingsDir = System.IO.Path.Combine(tempRoot, "ProjectSettings");
+            System.IO.Directory.CreateDirectory(settingsDir);
+            string gfxAsset = System.IO.Path.Combine(settingsDir, "GraphicsSettings.asset");
+            System.IO.File.WriteAllText(gfxAsset, "%YAML 1.1\n");
+
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            var prevLoader = Native.DocumentLoaderOverride;
+            var prevProject = UnityEngine.Rendering.GraphicsSettings.Project;
+            bool prevLinear = UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity;
+            bool prevColorTemp = UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature;
+            var prevSortMode = UnityEngine.Rendering.GraphicsSettings.transparencySortMode;
+            try
+            {
+                const string rpGuid = "1234567890abcdef1234567890abcdef";
+                ProjectInfo.ProjectPath = tempRoot;
+                Native.DocumentLoaderOverride = path =>
+                {
+                    if (!string.Equals(path, gfxAsset, StringComparison.Ordinal))
+                        return new System.Collections.Generic.List<YDocument>();
+                    var rpRef = new YNode
+                    {
+                        Kind = YKind.Map,
+                        Keys = new[] { "fileID", "guid", "type" },
+                        Values = new[]
+                        {
+                            new YNode { Kind = YKind.Scalar, Scalar = "11400000" },
+                            new YNode { Kind = YKind.Scalar, Scalar = rpGuid },
+                            new YNode { Kind = YKind.Scalar, Scalar = "2" },
+                        },
+                    };
+                    var body = new YNode
+                    {
+                        Kind = YKind.Map,
+                        Keys = new[]
+                        {
+                            "m_CustomRenderPipeline",
+                            "m_LightsUseLinearIntensity",
+                            "m_LightsUseColorTemperature",
+                            "m_TransparencySortMode",
+                        },
+                        Values = new[]
+                        {
+                            rpRef,
+                            new YNode { Kind = YKind.Scalar, Scalar = "1" },
+                            new YNode { Kind = YKind.Scalar, Scalar = "1" },
+                            new YNode { Kind = YKind.Scalar, Scalar = "2" },
+                        },
+                    };
+                    return new System.Collections.Generic.List<YDocument>
+                    {
+                        new YDocument { ClassId = 30, FileId = 1, TypeName = "GraphicsSettings", Body = body },
+                    };
+                };
+
+                UnityEngine.Rendering.GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
+
+                Assert.NotNull(UnityEngine.Rendering.GraphicsSettings.Project.Default);
+                Assert.Equal(rpGuid, UnityEngine.Rendering.GraphicsSettings.Project.Default.Value.Guid);
+                Assert.Equal(11400000L, UnityEngine.Rendering.GraphicsSettings.Project.Default.Value.FileId);
+                Assert.True(UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity);
+                Assert.True(UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature);
+                Assert.Equal(TransparencySortMode.Orthographic, UnityEngine.Rendering.GraphicsSettings.transparencySortMode);
+            }
+            finally
+            {
+                UnityEngine.Rendering.GraphicsSettings.Project = prevProject;
+                UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = prevLinear;
+                UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature = prevColorTemp;
+                UnityEngine.Rendering.GraphicsSettings.transparencySortMode = prevSortMode;
+                Native.DocumentLoaderOverride = prevLoader;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                if (System.IO.Directory.Exists(tempRoot))
+                    System.IO.Directory.Delete(tempRoot, recursive: true);
+            }
+        }
     }
 }

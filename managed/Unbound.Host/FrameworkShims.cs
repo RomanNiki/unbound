@@ -58,6 +58,9 @@ static class FrameworkShims
         // assets that persist string.GetHashCode() across processes.
         [("System.String", "GetHashCode")] = typeof(Unbound.MonoString).GetMethod(nameof(Unbound.MonoString.GetHashCode), new[] { typeof(string) })!,
         [("System.Object", "GetHashCode")] = typeof(Unbound.MonoString).GetMethod(nameof(Unbound.MonoString.GetHashCodeObject), new[] { typeof(object) })!,
+        // NativeAOT strips ECMA-335 metadata tokens; URP VolumeComponent / PostProcessEffectSettings
+        // sort fields by MemberInfo.MetadataToken.
+        [("System.Reflection.MemberInfo", "get_MetadataToken")] = typeof(Unbound.FrameworkCompat).GetMethod(nameof(Unbound.FrameworkCompat.get_MetadataToken))!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -69,6 +72,7 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_Location"), ("System.Reflection.Assembly", "get_CodeBase"),
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),
+        ("System.Reflection.MemberInfo", "get_MetadataToken"),
         ("System.Object", "GetHashCode"),
         ("System.Reflection.Emit.ILGenerator", "Emit"),
         ("System.Reflection.Emit.ILGenerator", "EmitCall"),

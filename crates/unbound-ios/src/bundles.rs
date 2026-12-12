@@ -20,7 +20,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
             unbound_mobile_runtime::bundles::model_mesh_request(request, &models_dir)
         }
         "model-messages" => Ok("{\"errors\":[]}".to_string()),
-        "upload-model-mesh" => Ok("{}".to_string()),
+        "upload-model-mesh" => Ok("false".to_string()),
         "texture-sampler-state" => Ok("0.0".to_string()),
         "texture-mipmap-limit" => Ok("0".to_string()),
         "lighting-data" | "realtime-gi-load" => Ok("null".to_string()),
