@@ -16,14 +16,6 @@ pub use unbound_mobile_runtime::input::{
     compute_android_safe_area_and_cutouts, push_key_event as push_android_key_event,
     push_touch_event as push_android_touch, target_frame_rate,
 };
-pub use unbound_mobile_runtime::lighting::{
-    LocalLightUniform, MAX_LOCAL_LIGHTS as MAX_ANDROID_LOCAL_LIGHTS, SceneLightingUniform,
-};
-pub use unbound_mobile_runtime::render_state::{
-    CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, CLEAR_NONE, DRAW_MODE_ALPHA_FONT, DRAW_MODE_LIT_3D,
-    DRAW_MODE_PACKED_UI, DRAW_MODE_PREMUL_2D, DRAW_MODE_SKYBOX_6SIDED, DRAW_MODE_SKYBOX_PANORAMIC,
-    DRAW_MODE_SKYBOX_PROCEDURAL, DRAW_MODE_TMP_SDF, DRAW_MODE_UNLIT_2D, VERTEX_FLOATS, draw_state,
-};
 
 /// Matches `Unbound.Runtime.NativeBuffer` layout.
 #[repr(C)]
@@ -75,29 +67,6 @@ pub struct ImportedTextureInfo {
     pub ignore_mipmap_limit: i32,
 }
 
-/// Matches `Unbound.Runtime.TexturePacket` (`managed/UnityEngine/Graphics/RenderProtocol.cs`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TexturePacket {
-    pub width: i32,
-    pub height: i32,
-    pub format: i32,
-    pub mip_count: i32,
-    pub data: *const u8,
-    pub data_length: i64,
-    pub filter_mode: i32,
-    pub wrap_u: i32,
-    pub wrap_v: i32,
-    pub aniso_level: i32,
-    pub render_target: i32,
-    pub depth_bits: i32,
-    pub layers: i32,
-    pub dimension: i32,
-    pub wrap_w: i32,
-    pub logical_width: i32,
-    pub logical_height: i32,
-}
-
 /// GPU adapter identity reported to managed `MachineIdentity` / `SystemInfo`.
 #[derive(Debug, Clone)]
 pub struct AndroidGpuIdentity {
@@ -107,103 +76,6 @@ pub struct AndroidGpuIdentity {
     pub version: String,
     pub vendor_id: i32,
     pub device_id: i32,
-}
-
-/// A cached GPU mesh upload submitted from managed `UnityEngine.Mesh` (12 floats per vertex).
-#[derive(Debug, Clone)]
-pub struct MeshUpload {
-    pub mesh_id: u64,
-    pub vertices: Vec<f32>,
-    pub indices: Vec<u32>,
-}
-
-#[derive(Debug, Clone)]
-pub enum TextureUploadData {
-    Rgba8(Vec<u8>),
-    Compressed {
-        format: unbound_bundle::utex::UtexFormat,
-        blocks: Vec<u8>,
-    },
-}
-
-/// A texture upload (bottom-up Unity row layout, either RGBA8 or GPU-compressed ETC2/ASTC blocks)
-/// queued for `AndroidRenderer`.
-#[derive(Debug, Clone)]
-pub struct TextureUpload {
-    pub handle: u64,
-    pub width: u32,
-    pub height: u32,
-    pub srgb: bool,
-    pub filter_mode: i32,
-    pub wrap_u: i32,
-    pub wrap_v: i32,
-    pub data: TextureUploadData,
-}
-
-/// An offscreen `RenderTexture` allocation/update request queued for `AndroidRenderer`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RenderTargetSpec {
-    pub handle: u64,
-    pub width: u32,
-    pub height: u32,
-    pub filter_mode: i32,
-    pub wrap_u: i32,
-    pub wrap_v: i32,
-}
-
-/// A single draw command inside a render pass (either cached `mesh_id != 0` or dynamic vertex/index
-/// slice inside `FrameSceneState::dynamic_vertices` / `dynamic_indices`).
-#[derive(Debug, Clone, Copy)]
-pub struct DrawCmd {
-    pub mesh_id: u64,
-    pub texture_id: u64,
-    pub bump_texture_id: u64,
-    pub state_flags: u64,
-    pub model: [f32; 16],
-    pub color: [f32; 4],
-    pub outline_color: [f32; 4],
-    /// `[mode as f32, p1, p2, p3]`.
-    pub params: [f32; 4],
-    /// `[receive_shadows, has_bump_map, alpha_cutoff, shading_hint]` for lit 3D draws.
-    pub pbr_extra: [f32; 4],
-    /// Screen-space clip rect `[x_min, y_min, x_max, y_max]` (bottom-left origin, in pixels).
-    pub clip_rect: [f32; 4],
-    pub dynamic_index_start: u32,
-    pub dynamic_index_count: u32,
-}
-
-/// A render pass (offscreen `RenderTexture` camera pass, screen camera pass, or screen-space overlay UI pass).
-#[derive(Debug, Clone)]
-pub struct RenderPassCmd {
-    /// Non-zero handle of the offscreen `RenderTexture` color+depth target; `0` renders to swapchain.
-    pub target_texture_id: u64,
-    pub target_width: u32,
-    pub target_height: u32,
-    pub is_overlay: bool,
-    pub clear_flags: u32,
-    pub clear_color: [f32; 4],
-    pub view_proj: [f32; 16],
-    pub lighting: SceneLightingUniform,
-    pub draws: Vec<DrawCmd>,
-}
-
-/// Scene render state populated by `Unbound.AndroidHost` during `Tick` and consumed by `AndroidRenderer`.
-#[derive(Debug, Clone, Default)]
-pub struct FrameSceneState {
-    pub has_frame: bool,
-    pub passes: Vec<RenderPassCmd>,
-    pub pending_mesh_uploads: Vec<MeshUpload>,
-    pub pending_texture_uploads: Vec<TextureUpload>,
-    pub pending_render_targets: Vec<RenderTargetSpec>,
-    pub pending_texture_releases: Vec<u64>,
-    pub dynamic_vertices: Vec<f32>,
-    pub dynamic_indices: Vec<u32>,
-}
-
-static SCENE_STATE: OnceLock<Mutex<FrameSceneState>> = OnceLock::new();
-
-pub fn scene_state() -> &'static Mutex<FrameSceneState> {
-    SCENE_STATE.get_or_init(|| Mutex::new(FrameSceneState::default()))
 }
 
 // -----------------------------------------------------------------------------
@@ -867,25 +739,23 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     let readable = meta.map(|m| m.readable).unwrap_or(false);
     let sprite_count = meta.map(|m| m.sprites.len() as i32).unwrap_or(0);
 
-    let (width, height, srgb, texture_format, upload_data) =
+    let (width, height, mip_count, srgb, proto_fmt, texture_format, all_bytes) =
         if unbound_bundle::utex::is_utex(&file_bytes) {
             let Ok(utex) = unbound_bundle::utex::decode(&file_bytes) else {
                 return 1;
             };
             let srgb = meta.map(|m| m.srgb).unwrap_or(utex.srgb);
-            let w = utex.width;
-            let h = utex.height;
+            let w = utex.width.max(1);
+            let h = utex.height.max(1);
+            let mips = utex.mips.len().max(1) as i32;
             let fmt = utex.format;
             let unity_fmt = fmt.unity_texture_format();
-            let upload_data = if fmt == unbound_bundle::utex::UtexFormat::Rgba8 {
-                TextureUploadData::Rgba8(utex.into_base_blocks())
-            } else {
-                TextureUploadData::Compressed {
-                    format: fmt,
-                    blocks: utex.into_base_blocks(),
-                }
-            };
-            (w, h, srgb, unity_fmt, upload_data)
+            let proto_fmt = utex_to_protocol_format(fmt, srgb);
+            let mut bytes = Vec::new();
+            for mip in &utex.mips {
+                bytes.extend_from_slice(&mip.data);
+            }
+            (w, h, mips, srgb, proto_fmt, unity_fmt, bytes)
         } else {
             let Some((w, h, is_jpeg, mut rgba_bottom_up)) =
                 decode_image_bytes_bottom_up(&file_bytes)
@@ -899,9 +769,11 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             (
                 w,
                 h,
+                1,
                 srgb,
+                if srgb { 0 } else { 1 },
                 4, // TextureFormat.RGBA32
-                TextureUploadData::Rgba8(rgba_bottom_up),
+                rgba_bottom_up,
             )
         };
 
@@ -909,25 +781,43 @@ pub unsafe extern "C" fn unbound_android_import_texture(
         table.texture_dimensions.insert(guid_str, (width, height));
     }
 
-    if let Ok(mut state) = scene_state().lock() {
-        state.pending_texture_uploads.push(TextureUpload {
-            handle,
-            width,
-            height,
-            srgb,
+    let is_cubemap = meta.map(|m| m.is_cubemap).unwrap_or(false);
+    crate::unified_render::upload_imported_texture(
+        handle,
+        unbound_render::protocol::owned::Texture {
+            width: width as i32,
+            height: height as i32,
+            format: proto_fmt,
             filter_mode,
             wrap_u,
             wrap_v,
-            data: upload_data,
-        });
-    }
+            wrap_w,
+            aniso_level,
+            mip_count,
+            layers: if is_cubemap { 6 } else { 1 },
+            dimension: if is_cubemap { 4 } else { 2 },
+            data: all_bytes,
+            render_target: false,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    );
 
-    let is_cubemap = meta.map(|m| m.is_cubemap).unwrap_or(false);
     unsafe {
         *out_info = ImportedTextureInfo {
             width: width as i32,
             height: height as i32,
-            mip_count: 1,
+            mip_count,
             srgb: i32::from(srgb),
             filter_mode,
             wrap_u,
@@ -935,7 +825,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             aniso_level,
             readable: i32::from(readable),
             sprite_count,
-            format: if srgb { 0 } else { 1 },
+            format: proto_fmt,
             dimension: if is_cubemap { 4 } else { 2 },
             wrap_w,
             texture_format,
@@ -946,147 +836,22 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     0
 }
 
-/// Uploads a script-created or runtime-updated texture (`Texture2D.Apply`, `LoadImage`, TMP SDF
-/// `Alpha8` font atlases, procedural textures) to `AndroidRenderer`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_upload_texture(handle: u64, packet: *const TexturePacket) {
-    if packet.is_null() || handle == 0 {
-        return;
-    }
-    let pkt = unsafe { &*packet };
-    if pkt.width <= 0 || pkt.height <= 0 {
-        return;
-    }
-    if pkt.render_target != 0 {
-        if let Ok(mut state) = scene_state().lock() {
-            state.pending_render_targets.push(RenderTargetSpec {
-                handle,
-                width: pkt.width as u32,
-                height: pkt.height as u32,
-                filter_mode: pkt.filter_mode,
-                wrap_u: pkt.wrap_u,
-                wrap_v: pkt.wrap_v,
-            });
-        }
-        return;
-    }
-    let w = pkt.width as usize;
-    let h = pkt.height as usize;
-    let pixel_count = w.saturating_mul(h);
-    if pixel_count == 0 {
-        return;
-    }
-    let src = if !pkt.data.is_null() && pkt.data_length > 0 {
-        unsafe { std::slice::from_raw_parts(pkt.data, pkt.data_length as usize) }
-    } else {
-        &[]
-    };
-
-    if let Some((utex_fmt, compressed_srgb)) =
-        unbound_bundle::utex::UtexFormat::from_gpu_packet_format(pkt.format)
-    {
-        let expected = utex_fmt.expected_byte_len(pkt.width as u32, pkt.height as u32);
-        if src.len() >= expected {
-            if let Ok(mut state) = scene_state().lock() {
-                state.pending_texture_uploads.push(TextureUpload {
-                    handle,
-                    width: pkt.width as u32,
-                    height: pkt.height as u32,
-                    srgb: compressed_srgb,
-                    filter_mode: pkt.filter_mode,
-                    wrap_u: pkt.wrap_u,
-                    wrap_v: pkt.wrap_v,
-                    data: TextureUploadData::Compressed {
-                        format: utex_fmt,
-                        blocks: src[..expected].to_vec(),
-                    },
-                });
-            }
-            return;
-        }
-    }
-
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    let srgb = pkt.format == 0;
-    match pkt.format {
-        // RGBA8 (sRGB or Linear)
-        0 | 1 => {
-            let need = pixel_count * 4;
-            if src.len() >= need {
-                rgba.extend_from_slice(&src[..need]);
-            } else {
-                rgba.resize(need, 255);
-            }
-        }
-        // Alpha8 (TMP SDF & legacy Font atlases): expand to white RGB + alpha.
-        3 => {
-            if src.len() >= pixel_count {
-                for &a in &src[..pixel_count] {
-                    rgba.extend_from_slice(&[255, 255, 255, a]);
-                }
-            } else {
-                rgba.resize(pixel_count * 4, 0);
-            }
-        }
-        // RGBAFloat / RGBAHalf (f32x4 upload stream)
-        2 | 9 => {
-            let need = pixel_count * 16;
-            if src.len() >= need {
-                for px in src[..need].chunks_exact(16) {
-                    for c in px.chunks_exact(4) {
-                        let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        rgba.push((f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-                    }
-                }
-            } else {
-                rgba.resize(pixel_count * 4, 255);
-            }
-        }
-        // Single-channel float (R32F / R16F / R16 unorm sent as f32x4 or f32)
-        6 | 11 | 16 => {
-            let need_f4 = pixel_count * 16;
-            if src.len() >= need_f4 {
-                for px in src[..need_f4].chunks_exact(16) {
-                    let f = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    let v = (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                    rgba.extend_from_slice(&[v, v, v, 255]);
-                }
-            } else {
-                rgba.resize(pixel_count * 4, 255);
-            }
-        }
-        _ => {
-            // Fallback: treat raw RGBA8 if buffer fits, else solid white.
-            let need = pixel_count * 4;
-            if src.len() >= need {
-                rgba.extend_from_slice(&src[..need]);
-            } else {
-                rgba.resize(need, 255);
-            }
-        }
-    }
-
-    if let Ok(mut state) = scene_state().lock() {
-        state.pending_texture_uploads.push(TextureUpload {
-            handle,
-            width: pkt.width as u32,
-            height: pkt.height as u32,
-            srgb,
-            filter_mode: pkt.filter_mode,
-            wrap_u: pkt.wrap_u,
-            wrap_v: pkt.wrap_v,
-            data: TextureUploadData::Rgba8(rgba),
-        });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unbound_android_release_texture(handle: u64) {
-    if handle == 0 {
-        return;
-    }
-    if let Ok(mut state) = scene_state().lock() {
-        state.pending_texture_releases.push(handle);
+fn utex_to_protocol_format(fmt: unbound_bundle::utex::UtexFormat, srgb: bool) -> i32 {
+    use unbound_bundle::utex::UtexFormat as U;
+    use unbound_render::protocol::texture_format;
+    match (fmt, srgb) {
+        (U::Rgba8, true) => texture_format::SRGB_RGBA8,
+        (U::Rgba8, false) => texture_format::LINEAR_RGBA8,
+        (U::Etc2Rgb8, true) => 65,
+        (U::Etc2Rgb8, false) => 66,
+        (U::Etc2Rgba8, true) => 67,
+        (U::Etc2Rgba8, false) => 68,
+        (U::Astc4x4, true) => 47,
+        (U::Astc4x4, false) => 53,
+        (U::Astc6x6, true) => 49,
+        (U::Astc6x6, false) => 55,
+        (U::Astc8x8, true) => 50,
+        (U::Astc8x8, false) => 56,
     }
 }
 
@@ -1220,6 +985,18 @@ pub unsafe extern "C" fn unbound_android_call(
     } else {
         std::borrow::Cow::Borrowed("{}")
     };
+    if let Some(res) = crate::unified_render::handle_render_call(name.as_ref(), &req_str) {
+        return match res {
+            Ok(reply) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                0
+            }
+            Err(err) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(err.to_string().into_bytes()) };
+                1
+            }
+        };
+    }
     match name.as_ref() {
         "asset-info" => {
             let req_json: serde_json::Value =
@@ -1315,7 +1092,9 @@ pub unsafe extern "C" fn unbound_android_call(
             let req_json: serde_json::Value =
                 serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
             let shader_name = req_json.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let guid = find_packed_shader_guid(shader_name).unwrap_or_default();
+            let guid = find_packed_shader_guid(shader_name)
+                .or_else(|| crate::unified_render::precompiled_shader_guid(shader_name))
+                .unwrap_or_default();
             let reply = serde_json::json!(guid).to_string();
             unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
             0
@@ -1407,14 +1186,6 @@ pub unsafe extern "C" fn unbound_android_call(
                 unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
                 1
             }
-        }
-        "texture-sampler-state" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"0.0".to_vec()) };
-            0
-        }
-        "texture-mipmap-limit" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"0".to_vec()) };
-            0
         }
         "font-open" => {
             let resolve_guid = |guid: &str| {
@@ -1796,354 +1567,6 @@ pub extern "C" fn unbound_android_jobs_api() -> *const c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_world_api() -> *const c_void {
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
-}
-
-/// Resets per-frame render passes and dynamic geometry buffers.
-#[unsafe(no_mangle)]
-pub extern "C" fn unbound_android_begin_frame() {
-    let Ok(mut state) = scene_state().lock() else {
-        return;
-    };
-    state.has_frame = true;
-    state.passes.clear();
-    state.dynamic_vertices.clear();
-    state.dynamic_indices.clear();
-}
-
-/// Starts a camera or overlay UI render pass inside the current frame targeting the swapchain.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_begin_pass(
-    is_overlay: i32,
-    clear_flags: u32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    view_proj_16: *const f32,
-) {
-    unsafe {
-        unbound_android_begin_pass_target(
-            0,
-            0,
-            0,
-            is_overlay,
-            clear_flags,
-            r,
-            g,
-            b,
-            a,
-            view_proj_16,
-        );
-    }
-}
-
-/// Starts a render pass targeting either the swapchain (`target_texture_id == 0`) or an offscreen
-/// GPU `RenderTexture` (`target_texture_id != 0`) with explicit pixel dimensions.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn unbound_android_begin_pass_target(
-    target_texture_id: u64,
-    target_width: u32,
-    target_height: u32,
-    is_overlay: i32,
-    clear_flags: u32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    view_proj_16: *const f32,
-) {
-    let Ok(mut state) = scene_state().lock() else {
-        return;
-    };
-    state.has_frame = true;
-    let mut vp = [
-        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-    ];
-    if !view_proj_16.is_null() {
-        let slice = unsafe { std::slice::from_raw_parts(view_proj_16, 16) };
-        vp.copy_from_slice(slice);
-    }
-    state.passes.push(RenderPassCmd {
-        target_texture_id,
-        target_width,
-        target_height,
-        is_overlay: is_overlay != 0,
-        clear_flags,
-        clear_color: [r, g, b, a],
-        view_proj: vp,
-        lighting: SceneLightingUniform::default(),
-        draws: Vec::new(),
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn submit_draw_inner(
-    mesh_id: u64,
-    texture_id: u64,
-    bump_texture_id: u64,
-    mode: u32,
-    state_flags: u64,
-    vertices: *const f32,
-    vertex_count: u32,
-    indices: *const u32,
-    index_count: u32,
-    model_16: *const f32,
-    color_4: *const f32,
-    outline_color_4: *const f32,
-    sdf_params_4: *const f32,
-    pbr_extra_4: *const f32,
-    clip_rect_4: *const f32,
-) {
-    let Ok(mut state) = scene_state().lock() else {
-        return;
-    };
-    let mut dynamic_index_start = 0u32;
-    let mut dynamic_index_count = 0u32;
-
-    if mesh_id != 0 {
-        if !vertices.is_null() && vertex_count > 0 && !indices.is_null() && index_count > 0 {
-            let v_slice = unsafe {
-                std::slice::from_raw_parts(vertices, (vertex_count as usize) * VERTEX_FLOATS)
-            };
-            let i_slice = unsafe { std::slice::from_raw_parts(indices, index_count as usize) };
-            state.pending_mesh_uploads.push(MeshUpload {
-                mesh_id,
-                vertices: v_slice.to_vec(),
-                indices: i_slice.to_vec(),
-            });
-        }
-    } else {
-        if vertices.is_null() || vertex_count == 0 || indices.is_null() || index_count == 0 {
-            return;
-        }
-        let base_vertex = (state.dynamic_vertices.len() / VERTEX_FLOATS) as u32;
-        dynamic_index_start = state.dynamic_indices.len() as u32;
-        dynamic_index_count = index_count;
-        let v_slice = unsafe {
-            std::slice::from_raw_parts(vertices, (vertex_count as usize) * VERTEX_FLOATS)
-        };
-        let i_slice = unsafe { std::slice::from_raw_parts(indices, index_count as usize) };
-        state.dynamic_vertices.extend_from_slice(v_slice);
-        state.dynamic_indices.reserve(i_slice.len());
-        for &idx in i_slice {
-            state.dynamic_indices.push(base_vertex.saturating_add(idx));
-        }
-    }
-
-    let mut model = [
-        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-    ];
-    if !model_16.is_null() {
-        model.copy_from_slice(unsafe { std::slice::from_raw_parts(model_16, 16) });
-    }
-    let mut color = [1.0, 1.0, 1.0, 1.0];
-    if !color_4.is_null() {
-        color.copy_from_slice(unsafe { std::slice::from_raw_parts(color_4, 4) });
-    }
-    let mut outline_color = [0.0, 0.0, 0.0, 0.0];
-    if !outline_color_4.is_null() {
-        outline_color.copy_from_slice(unsafe { std::slice::from_raw_parts(outline_color_4, 4) });
-    }
-    let mut params = [mode as f32, 0.0, 0.0, 0.0];
-    if !sdf_params_4.is_null() {
-        let p = unsafe { std::slice::from_raw_parts(sdf_params_4, 4) };
-        params[1] = p[0];
-        params[2] = p[1];
-        params[3] = p[2];
-    }
-    let mut pbr_extra = [
-        if draw_state::receives_shadows(state_flags) {
-            1.0
-        } else {
-            0.0
-        },
-        if bump_texture_id != 0 { 1.0 } else { 0.0 },
-        0.0,
-        0.0,
-    ];
-    if !pbr_extra_4.is_null() {
-        pbr_extra.copy_from_slice(unsafe { std::slice::from_raw_parts(pbr_extra_4, 4) });
-    }
-    let mut clip_rect = [-1.0e9, -1.0e9, 1.0e9, 1.0e9];
-    if !clip_rect_4.is_null() {
-        clip_rect.copy_from_slice(unsafe { std::slice::from_raw_parts(clip_rect_4, 4) });
-    }
-
-    if let Some(pass) = state.passes.last_mut() {
-        pass.draws.push(DrawCmd {
-            mesh_id,
-            texture_id,
-            bump_texture_id,
-            state_flags,
-            model,
-            color,
-            outline_color,
-            params,
-            pbr_extra,
-            clip_rect,
-            dynamic_index_start,
-            dynamic_index_count,
-        });
-    }
-}
-
-/// Submits a draw call into the active render pass.
-/// - When `mesh_id != 0`: reuses or uploads a cached GPU mesh (`vertices` = `vertex_count * 12` floats).
-/// - When `mesh_id == 0`: appends vertices & indices into the per-frame dynamic geometry buffer
-///   (used for uGUI `CanvasRenderer`, `TextMeshPro`, `SpriteRenderer`, and animated Spine meshes).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_submit_draw(
-    mesh_id: u64,
-    texture_id: u64,
-    mode: u32,
-    state_flags: u64,
-    vertices: *const f32,
-    vertex_count: u32,
-    indices: *const u32,
-    index_count: u32,
-    model_16: *const f32,
-    color_4: *const f32,
-    outline_color_4: *const f32,
-    sdf_params_4: *const f32,
-    clip_rect_4: *const f32,
-) {
-    unsafe {
-        submit_draw_inner(
-            mesh_id,
-            texture_id,
-            0,
-            mode,
-            state_flags,
-            vertices,
-            vertex_count,
-            indices,
-            index_count,
-            model_16,
-            color_4,
-            outline_color_4,
-            sdf_params_4,
-            std::ptr::null(),
-            clip_rect_4,
-        );
-    }
-}
-
-/// Submits a lit 3D PBR draw call (with optional normal map texture and PBR extra parameters)
-/// into the active render pass.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_submit_draw_pbr(
-    mesh_id: u64,
-    texture_id: u64,
-    bump_texture_id: u64,
-    mode: u32,
-    state_flags: u64,
-    vertices: *const f32,
-    vertex_count: u32,
-    indices: *const u32,
-    index_count: u32,
-    model_16: *const f32,
-    color_4: *const f32,
-    emission_color_4: *const f32,
-    pbr_params_4: *const f32,
-    pbr_extra_4: *const f32,
-    clip_rect_4: *const f32,
-) {
-    unsafe {
-        submit_draw_inner(
-            mesh_id,
-            texture_id,
-            bump_texture_id,
-            mode,
-            state_flags,
-            vertices,
-            vertex_count,
-            indices,
-            index_count,
-            model_16,
-            color_4,
-            emission_color_4,
-            pbr_params_4,
-            pbr_extra_4,
-            clip_rect_4,
-        );
-    }
-}
-
-/// Partitions and sorts draw keys natively in `unbound_mobile_runtime::batching` (zero alloc).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_sort_draw_keys(
-    keys: *const unbound_mobile_runtime::batching::DrawSortKey,
-    count: i32,
-    out_opaque: *mut u32,
-    out_opaque_count: *mut i32,
-    out_transparent: *mut u32,
-    out_transparent_count: *mut i32,
-) {
-    unsafe {
-        unbound_mobile_runtime::batching::sort_draw_keys_ffi(
-            keys,
-            count,
-            out_opaque,
-            out_opaque_count,
-            out_transparent,
-            out_transparent_count,
-        );
-    }
-}
-
-/// Selects directional + top 4 local lights, computes the directional shadow frustum, and assigns
-/// `SceneLightingUniform` to the active render pass natively in Rust.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_android_build_and_set_pass_lighting(
-    input: *const unbound_mobile_runtime::lighting::SceneLightingInput,
-    lights: *const unbound_mobile_runtime::lighting::RawSceneLight,
-    light_count: i32,
-) {
-    if input.is_null() {
-        return;
-    }
-    let inp = unsafe { &*input };
-    let light_slice = if lights.is_null() || light_count <= 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(lights, light_count as usize) }
-    };
-    let uniform = unbound_mobile_runtime::lighting::build_scene_lighting_uniform(inp, light_slice);
-    if let Ok(mut s) = scene_state().lock()
-        && let Some(pass) = s.passes.last_mut()
-    {
-        pass.lighting = uniform;
-    }
-}
-
-/// Queues the shared inward-facing unit skybox cube (full 6-face mesh + per-face meshes) built
-/// natively in `unbound_mobile_runtime::skybox`.
-#[unsafe(no_mangle)]
-pub extern "C" fn unbound_android_ensure_skybox_meshes(full_cube_id: u64, face_mesh_base_id: u64) {
-    let verts = unbound_mobile_runtime::skybox::build_skybox_cube_floats();
-    let indices = unbound_mobile_runtime::skybox::build_skybox_cube_indices();
-    if let Ok(mut s) = scene_state().lock() {
-        if full_cube_id != 0 {
-            s.pending_mesh_uploads.push(MeshUpload {
-                mesh_id: full_cube_id,
-                vertices: verts.clone(),
-                indices: indices.to_vec(),
-            });
-        }
-        if face_mesh_base_id != 0 {
-            let face_indices = unbound_mobile_runtime::skybox::SKYBOX_FACE_INDICES.to_vec();
-            for face in 0..6u64 {
-                let start = (face as usize) * 4 * VERTEX_FLOATS;
-                let end = start + 4 * VERTEX_FLOATS;
-                s.pending_mesh_uploads.push(MeshUpload {
-                    mesh_id: face_mesh_base_id + face,
-                    vertices: verts[start..end].to_vec(),
-                    indices: face_indices.clone(),
-                });
-            }
-        }
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2885,61 +2308,59 @@ mod tests {
     static SCENE_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn scene_submission_records_passes_and_draws() {
+    fn unified_render_precompiled_bundle_answers_shader_list_and_find() {
         let _guard = SCENE_STATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let vp = [2.0f32; 16];
-        let model = [3.0f32; 16];
-        let color = [0.2, 0.4, 0.6, 1.0];
-        let verts = [0.0f32; VERTEX_FLOATS * 3];
-        let indices = [0u32, 1, 2];
-        unsafe {
-            unbound_android_begin_frame();
-            unbound_android_begin_pass(0, CLEAR_COLOR_AND_DEPTH, 0.1, 0.2, 0.3, 1.0, vp.as_ptr());
-            unbound_android_submit_draw(
-                7,
-                42,
-                DRAW_MODE_LIT_3D,
-                draw_state::DEPTH_WRITE | (4u64 << draw_state::DEPTH_COMP_SHIFT),
-                verts.as_ptr(),
-                3,
-                indices.as_ptr(),
-                3,
-                model.as_ptr(),
-                color.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-            );
-            unbound_android_begin_pass(1, CLEAR_NONE, 0.0, 0.0, 0.0, 0.0, vp.as_ptr());
-            unbound_android_submit_draw(
-                0,
-                99,
-                DRAW_MODE_UNLIT_2D,
-                8u64 << draw_state::DEPTH_COMP_SHIFT,
-                verts.as_ptr(),
-                3,
-                indices.as_ptr(),
-                3,
-                model.as_ptr(),
-                color.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-            );
-        }
-        let state = scene_state().lock().unwrap();
-        assert!(state.has_frame);
-        assert_eq!(state.passes.len(), 2);
-        assert_eq!(state.passes[0].clear_color, [0.1, 0.2, 0.3, 1.0]);
-        assert_eq!(state.passes[0].draws.len(), 1);
-        assert_eq!(state.passes[0].draws[0].mesh_id, 7);
-        assert_eq!(state.passes[0].draws[0].texture_id, 42);
-        assert!(state.passes[1].is_overlay);
-        assert_eq!(state.passes[1].draws[0].dynamic_index_count, 3);
-        assert_eq!(state.dynamic_indices, vec![0, 1, 2]);
-        assert!(!state.pending_mesh_uploads.is_empty());
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "Vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![unbound_shaders::bundle::PackedShaderEntry {
+                name: "UnboundTest/MobileUnified".to_string(),
+                guid: Some("0123456789abcdef0123456789abcdef".to_string()),
+                virtual_path: "precompiled/MobileUnified.shader".to_string(),
+                stripped_shaderlab:
+                    "Shader \"UnboundTest/MobileUnified\" { SubShader { Pass { } } }".to_string(),
+            }],
+            variants: Vec::new(),
+            compute_kernels: Vec::new(),
+        };
+        let bytes = bundle.encode().expect("encode bundle");
+        let (shaders, variants) =
+            crate::unified_render::install_precompiled_bundle_bytes(&bytes).expect("install");
+        assert_eq!(shaders, 1);
+        assert_eq!(variants, 0);
+
+        let call_native = |method: &str, req: &str| -> (i32, String) {
+            let mut buf = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut buf,
+                )
+            };
+            let slice = if !buf.data.is_null() && buf.length > 0 {
+                unsafe { std::slice::from_raw_parts(buf.data, buf.length as usize) }
+            } else {
+                &[]
+            };
+            let s = String::from_utf8_lossy(slice).into_owned();
+            unsafe { unbound_android_free_buffer(buf) };
+            (rc, s)
+        };
+
+        let (rc_list, list_json) = call_native("shader-list", "{}");
+        assert_eq!(rc_list, 0);
+        let names: Vec<String> = serde_json::from_str(&list_json).unwrap();
+        assert!(names.contains(&"UnboundTest/MobileUnified".to_string()));
+
+        let (rc_find, find_json) =
+            call_native("shader-find", r#"{"name":"UnboundTest/MobileUnified"}"#);
+        assert_eq!(rc_find, 0);
+        assert_eq!(find_json, "\"0123456789abcdef0123456789abcdef\"");
     }
 
     #[test]
@@ -3180,140 +2601,6 @@ mod tests {
     }
 
     #[test]
-    fn pass_lighting_and_pbr_draw_submission_preserve_lights_shadows_and_bump() {
-        use unbound_mobile_runtime::lighting::{RawSceneLight, SceneLightingInput};
-        let _guard = SCENE_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        assert_eq!(std::mem::size_of::<LocalLightUniform>(), 48);
-        assert_eq!(std::mem::size_of::<SceneLightingUniform>(), 416);
-
-        let vp = [1.0f32; 16];
-        let model = [2.0f32; 16];
-        let color = [0.8, 0.2, 0.1, 1.0];
-        let emission = [0.5, 0.4, 0.0, 1.0];
-        let pbr_params = [0.9, 0.85, 1.2, 0.0];
-        let pbr_extra = [1.0, 1.0, 0.5, 0.0];
-        let verts = [0.0f32; VERTEX_FLOATS * 3];
-        let indices = [0u32, 1, 2];
-
-        let light_input = SceneLightingInput {
-            cam_pos: [0.0, 3.0, -8.0],
-            has_shadow_bounds: 1,
-            cam_forward: [0.0, 0.0, 1.0],
-            ambient_mode: 0, // Skybox
-            ambient_sky: [0.25, 0.35, 0.55],
-            ambient_intensity: 1.0,
-            ambient_equator: [0.15, 0.18, 0.22],
-            fog_mode: 1,
-            ambient_ground: [0.08, 0.07, 0.06],
-            fog_start: 15.0,
-            fog_color: [0.6, 0.7, 0.8],
-            fog_end: 80.0,
-            shadow_min: [-5.0, -1.0, -5.0],
-            fog_density: 0.02,
-            shadow_max: [5.0, 5.0, 5.0],
-            _pad: 0.0,
-        };
-        let raw_lights = [
-            RawSceneLight {
-                light_type: 0,
-                is_sun: 1,
-                casts_shadows: 1,
-                forward: [-0.4, -0.8, -0.45],
-                intensity: 1.0,
-                linear_color: [1.2, 1.1, 0.95],
-                shadow_strength: 0.85,
-                shadow_bias: 0.05,
-                shadow_normal_bias: 0.375,
-                ..Default::default()
-            },
-            RawSceneLight {
-                light_type: 1,
-                position: [2.0, 2.5, -1.0],
-                range: 12.0,
-                intensity: 1.0,
-                linear_color: [1.0, 0.4, 0.1],
-                ..Default::default()
-            },
-            RawSceneLight {
-                light_type: 2,
-                position: [-3.0, 4.0, 1.0],
-                range: 18.0,
-                forward: [0.0, -1.0, 0.0],
-                intensity: 1.0,
-                linear_color: [0.2, 0.8, 1.0],
-                spot_angle_deg: 60.0,
-                inner_spot_angle_deg: 30.0,
-                ..Default::default()
-            },
-        ];
-        let expected_lighting = unbound_mobile_runtime::lighting::build_scene_lighting_uniform(
-            &light_input,
-            &raw_lights,
-        );
-
-        let lit_flags = draw_state::BLEND_OPAQUE
-            | draw_state::DEPTH_WRITE
-            | (4u64 << draw_state::DEPTH_COMP_SHIFT)
-            | draw_state::LIT_3D_PIPELINE
-            | draw_state::CAST_SHADOWS
-            | draw_state::RECEIVE_SHADOWS;
-        let lit_flags_no_shadow = draw_state::BLEND_OPAQUE
-            | draw_state::DEPTH_WRITE
-            | (4u64 << draw_state::DEPTH_COMP_SHIFT)
-            | draw_state::LIT_3D_PIPELINE;
-        assert_eq!(
-            draw_state::pipeline_key(lit_flags),
-            draw_state::pipeline_key(lit_flags_no_shadow),
-            "shadow cast/receive flags must not split pipeline cache keys"
-        );
-        assert!(draw_state::is_lit_3d(lit_flags));
-        assert!(draw_state::casts_shadows(lit_flags));
-        assert!(draw_state::receives_shadows(lit_flags));
-
-        unsafe {
-            unbound_android_begin_frame();
-            unbound_android_begin_pass(0, CLEAR_COLOR_AND_DEPTH, 0.1, 0.2, 0.3, 1.0, vp.as_ptr());
-            unbound_android_build_and_set_pass_lighting(
-                &light_input,
-                raw_lights.as_ptr(),
-                raw_lights.len() as i32,
-            );
-            unbound_android_submit_draw_pbr(
-                11,
-                101,
-                202,
-                DRAW_MODE_LIT_3D,
-                lit_flags,
-                verts.as_ptr(),
-                3,
-                indices.as_ptr(),
-                3,
-                model.as_ptr(),
-                color.as_ptr(),
-                emission.as_ptr(),
-                pbr_params.as_ptr(),
-                pbr_extra.as_ptr(),
-                std::ptr::null(),
-            );
-        }
-
-        let state = scene_state().lock().unwrap();
-        assert_eq!(state.passes.len(), 1);
-        let pass = &state.passes[0];
-        assert_eq!(pass.lighting, expected_lighting);
-        assert_eq!(pass.draws.len(), 1);
-        let d = &pass.draws[0];
-        assert_eq!(d.mesh_id, 11);
-        assert_eq!(d.texture_id, 101);
-        assert_eq!(d.bump_texture_id, 202);
-        assert_eq!(d.outline_color, emission);
-        assert_eq!(d.params, [0.0, 0.9, 0.85, 1.2]);
-        assert_eq!(d.pbr_extra, pbr_extra);
-    }
-
-    #[test]
     fn android_safe_area_and_cutouts_convert_top_left_to_bottom_left_with_edge_cases() {
         // Portrait Pixel screen (1080x2400): top camera cutout 118px, bottom gesture bar 63px.
         let raw_cutouts = [[490, 0, 590, 118], [0, 0, 0, 0]]; // second rect is degenerate -> skipped
@@ -3428,114 +2715,14 @@ mod tests {
     }
 
     #[test]
-    fn android_render_target_upload_pass_and_release_roundtrip() {
-        let _guard = SCENE_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Clear any leftover frame state before testing.
-        if let Ok(mut s) = scene_state().lock() {
-            s.pending_render_targets.clear();
-            s.pending_texture_uploads.clear();
-            s.pending_texture_releases.clear();
-            s.passes.clear();
-        }
-
-        // 1. RenderTexture upload routes to pending_render_targets (not pending_textures).
-        let rt_pkt = TexturePacket {
-            width: 512,
-            height: 256,
-            format: 0,
-            mip_count: 1,
-            data: std::ptr::null(),
-            data_length: 0,
-            filter_mode: 1,
-            wrap_u: 1,
-            wrap_v: 1,
-            aniso_level: 1,
-            render_target: 1,
-            depth_bits: 24,
-            layers: 1,
-            dimension: 2,
-            wrap_w: 1,
-            logical_width: 512,
-            logical_height: 256,
-        };
-        unsafe { unbound_android_upload_texture(901, &rt_pkt) };
-
-        // Control: ordinary 2D texture (render_target = 0) routes to pending_textures, not pending_render_targets.
-        let px = [255u8, 0, 0, 255];
-        let tex_pkt = TexturePacket {
-            width: 1,
-            height: 1,
-            format: 0,
-            mip_count: 1,
-            data: px.as_ptr(),
-            data_length: px.len() as i64,
-            filter_mode: 0,
-            wrap_u: 0,
-            wrap_v: 0,
-            aniso_level: 1,
-            render_target: 0,
-            depth_bits: 0,
-            layers: 1,
-            dimension: 2,
-            wrap_w: 0,
-            logical_width: 1,
-            logical_height: 1,
-        };
-        unsafe { unbound_android_upload_texture(902, &tex_pkt) };
-
-        // 2. Offscreen pass targeting handle 901 vs display pass control (target_texture_id = 0).
-        let identity = [
-            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ];
-        unsafe {
-            unbound_android_begin_pass_target(
-                901,
-                512,
-                256,
-                0,
-                1,
-                0.1,
-                0.2,
-                0.3,
-                1.0,
-                identity.as_ptr(),
-            );
-            unbound_android_begin_pass_target(
-                0,
-                1080,
-                2400,
-                0,
-                1,
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                identity.as_ptr(),
-            );
-        }
-
-        // 3. Texture release queues handle 901 for GPU cleanup.
-        unbound_android_release_texture(901);
-
-        let s = scene_state().lock().unwrap();
-        assert_eq!(s.pending_render_targets.len(), 1);
-        assert_eq!(s.pending_render_targets[0].handle, 901);
-        assert_eq!(s.pending_render_targets[0].width, 512);
-        assert_eq!(s.pending_render_targets[0].height, 256);
-        assert_eq!(s.pending_texture_uploads.len(), 1);
-        assert_eq!(s.pending_texture_uploads[0].handle, 902);
-        assert_eq!(s.passes.len(), 2);
-        assert_eq!(s.passes[0].target_texture_id, 901);
-        assert_eq!(s.passes[0].target_width, 512);
-        assert_eq!(s.passes[1].target_texture_id, 0);
-        assert!(s.pending_texture_releases.contains(&901));
-
-        // 4. FRONT_FACE_CCW winding bit distinguishes offscreen flipped-Y pipelines from CW display pipelines.
-        let cw_key = draw_state::pipeline_key(draw_state::BLEND_OPAQUE);
-        let ccw_key =
-            draw_state::pipeline_key(draw_state::BLEND_OPAQUE | draw_state::FRONT_FACE_CCW);
-        assert_ne!(cw_key, ccw_key);
+    fn utex_format_maps_to_expected_render_protocol_codes() {
+        use unbound_bundle::utex::UtexFormat;
+        assert_eq!(utex_to_protocol_format(UtexFormat::Rgba8, true), 0);
+        assert_eq!(utex_to_protocol_format(UtexFormat::Rgba8, false), 1);
+        assert_eq!(utex_to_protocol_format(UtexFormat::Etc2Rgb8, true), 65);
+        assert_eq!(utex_to_protocol_format(UtexFormat::Etc2Rgba8, false), 68);
+        assert_eq!(utex_to_protocol_format(UtexFormat::Astc4x4, true), 47);
+        assert_eq!(utex_to_protocol_format(UtexFormat::Astc6x6, false), 55);
+        assert_eq!(utex_to_protocol_format(UtexFormat::Astc8x8, true), 50);
     }
 }

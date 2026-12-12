@@ -19,11 +19,9 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
-    <ProjectReference Include="../Unbound.MobileHost/Unbound.MobileHost.csproj" />
   </ItemGroup>
   <ItemGroup>
     <TrimmerRootAssembly Include="Unbound.AndroidHost" />
-    <TrimmerRootAssembly Include="Unbound.MobileHost" />
     <TrimmerRootAssembly Include="UnityEngine.CoreModule" />
     <TrimmerRootAssembly Include="netstandard" />
     <TrimmerRootAssembly Include="mscorlib" />

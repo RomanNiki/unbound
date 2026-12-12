@@ -5,7 +5,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Unbound.MobileHost;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -140,18 +139,13 @@ internal struct AndroidDisplayMetrics
 /// <summary>
 /// Native entry points invoked by <c>libunbound.so</c> via <c>coreclr_create_delegate</c>.
 /// Boots Unbound's managed <c>UnityEngine</c> runtime on Android, enables the live JNI bridge,
-/// real-time AAudio backend, texture/image/font importers, touch forwarding, and delegates
-/// multi-pass rendering to shared <see cref="MobileFramePipeline"/> backed by
-/// <c>unbound-mobile-runtime</c>.
+/// real-time AAudio backend, texture/image/font importers, touch forwarding, and wires the
+/// unified <c>CommandStream</c> rendering bridge into shared <c>unbound-render</c>.
 /// </summary>
 public static unsafe class AndroidEntry
 {
     const string Lib = "unbound";
-    const ulong SkyboxCubeMeshId = 0xFFFF_FFFF_0000_0001UL;
-    const ulong SkyboxFaceMeshBaseId = 0xFFFF_FFFF_0000_0010UL;
-    static bool s_SkyboxMeshesUploaded;
 
-    static readonly Dictionary<ulong, (int PosVer, int IdxVer, int SyncVer)> s_UploadedMeshes = new();
     static readonly byte[] s_KeyBitmap = new byte[64];
     static readonly AndroidKeyEvent[] s_RawKeyScratch = new AndroidKeyEvent[32];
     static readonly KeyEvent[] s_FrameKeyEventScratch = new KeyEvent[32];
@@ -167,7 +161,6 @@ public static unsafe class AndroidEntry
     static int s_LastDisplayMetricsWidth;
     static int s_LastDisplayMetricsHeight;
     static bool s_Initialized;
-    static readonly AndroidRenderBackend s_RenderBackend = new();
 
     // ---- Native callbacks exported by libunbound.so ----
 
@@ -293,76 +286,32 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_set_target_frame_rate", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeSetTargetFrameRate(int fps);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_begin_frame", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeBeginFrame();
+    [DllImport(Lib, EntryPoint = "unbound_android_submit_commands", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSubmitCommands(byte* bytes, long length);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_begin_pass", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeBeginPass(int isOverlay, uint clearFlags, float r, float g, float b, float a, float* viewProj16);
+    [DllImport(Lib, EntryPoint = "unbound_android_submit_commands_ex", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeSubmitCommandsEx(byte* bytes, long length, int endFrames, uint flags);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_begin_pass_target", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeBeginPassTarget(
-        ulong targetTextureId,
-        uint targetWidth,
-        uint targetHeight,
-        int isOverlay,
-        uint clearFlags,
-        float r,
-        float g,
-        float b,
-        float a,
-        float* viewProj16);
+    [DllImport(Lib, EntryPoint = "unbound_android_upload_mesh", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeUploadMesh(ulong handle, MeshPacket* mesh);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_sort_draw_keys", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeSortDrawKeys(
-        MobileDrawSortKey* keys,
-        int count,
-        uint* outOpaque,
-        int* outOpaqueCount,
-        uint* outTransparent,
-        int* outTransparentCount);
+    [DllImport(Lib, EntryPoint = "unbound_android_release_mesh", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeReleaseMesh(ulong handle);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_build_and_set_pass_lighting", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeBuildAndSetPassLighting(
-        MobileSceneLightingInput* input,
-        MobileRawSceneLight* lights,
-        int lightCount);
+    [DllImport(Lib, EntryPoint = "unbound_android_update_material", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeUpdateMaterial(ulong handle, MaterialPacket* material);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_ensure_skybox_meshes", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeEnsureSkyboxMeshes(ulong fullCubeId, ulong faceMeshBaseId);
+    [DllImport(Lib, EntryPoint = "unbound_android_release_material", CallingConvention = CallingConvention.Cdecl)]
+    static extern void NativeReleaseMaterial(ulong handle);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_submit_draw", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeSubmitDraw(
-        ulong meshId,
-        ulong textureId,
-        uint mode,
-        ulong stateFlags,
-        float* vertices,
-        uint vertexCount,
-        uint* indices,
-        uint indexCount,
-        float* model16,
-        float* color4,
-        float* outlineColor4,
-        float* sdfParams4,
-        float* clipRect4);
+    [DllImport(Lib, EntryPoint = "unbound_android_read_pixels", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeReadPixels(ulong texture, int x, int y, int width, int height, int isFloat, NativeBuffer* outBuf);
 
-    [DllImport(Lib, EntryPoint = "unbound_android_submit_draw_pbr", CallingConvention = CallingConvention.Cdecl)]
-    static extern void NativeSubmitDrawPbr(
-        ulong meshId,
-        ulong textureId,
-        ulong bumpTextureId,
-        uint mode,
-        ulong stateFlags,
-        float* vertices,
-        uint vertexCount,
-        uint* indices,
-        uint indexCount,
-        float* model16,
-        float* color4,
-        float* emissionColor4,
-        float* pbrParams4,
-        float* pbrExtra4,
-        float* clipRect4);
+    [DllImport(Lib, EntryPoint = "unbound_android_read_texture", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeReadTexture(ulong texture, int mip, int layer, int x, int y, int width, int height, int flags, NativeBuffer* outBuf);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_read_buffer", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeReadBuffer(ulong buffer, long offset, long size, NativeBuffer* outBuf);
 
     // ---- UnmanagedCallersOnly trampolines for NativeApi ----
 
@@ -381,7 +330,20 @@ public static unsafe class AndroidEntry
         NativeLoadDocuments(path, length, outBuf);
 
     [UnmanagedCallersOnly]
-    static void SubmitCommandsTrampoline(byte* data, long length) { }
+    static void SubmitCommandsTrampoline(byte* data, long length) =>
+        NativeSubmitCommands(data, length);
+
+    [UnmanagedCallersOnly]
+    static void SubmitCommandsExTrampoline(byte* data, long length, int endFrames, uint flags) =>
+        NativeSubmitCommandsEx(data, length, endFrames, flags);
+
+    [UnmanagedCallersOnly]
+    static void UploadMeshTrampoline(ulong handle, MeshPacket* mesh) =>
+        NativeUploadMesh(handle, mesh);
+
+    [UnmanagedCallersOnly]
+    static void ReleaseMeshTrampoline(ulong handle) =>
+        NativeReleaseMesh(handle);
 
     [UnmanagedCallersOnly]
     static int ImportTextureTrampoline(ulong handle, byte* guid, int guidLen, ImportedTextureInfo* outInfo) =>
@@ -394,6 +356,26 @@ public static unsafe class AndroidEntry
     [UnmanagedCallersOnly]
     static void ReleaseTextureTrampoline(ulong handle) =>
         NativeReleaseTexture(handle);
+
+    [UnmanagedCallersOnly]
+    static void UpdateMaterialTrampoline(ulong handle, MaterialPacket* material) =>
+        NativeUpdateMaterial(handle, material);
+
+    [UnmanagedCallersOnly]
+    static void ReleaseMaterialTrampoline(ulong handle) =>
+        NativeReleaseMaterial(handle);
+
+    [UnmanagedCallersOnly]
+    static int ReadPixelsTrampoline(ulong texture, int x, int y, int width, int height, int isFloat, NativeBuffer* outBuf) =>
+        NativeReadPixels(texture, x, y, width, height, isFloat, outBuf);
+
+    [UnmanagedCallersOnly]
+    static int ReadTextureTrampoline(ulong texture, int mip, int layer, int x, int y, int width, int height, int flags, NativeBuffer* outBuf) =>
+        NativeReadTexture(texture, mip, layer, x, y, width, height, flags, outBuf);
+
+    [UnmanagedCallersOnly]
+    static int ReadBufferTrampoline(ulong buffer, long offset, long size, NativeBuffer* outBuf) =>
+        NativeReadBuffer(buffer, offset, size, outBuf);
 
     [UnmanagedCallersOnly]
     static int ImageDecodeTrampoline(byte* bytes, int length, int* width, int* height, int* isJpeg, NativeBuffer* outBuf) =>
@@ -531,9 +513,17 @@ public static unsafe class AndroidEntry
                 FreeBuffer = &FreeBufferTrampoline,
                 LoadDocuments = &LoadDocumentsTrampoline,
                 SubmitCommands = &SubmitCommandsTrampoline,
+                SubmitCommandsEx = &SubmitCommandsExTrampoline,
+                UploadMesh = &UploadMeshTrampoline,
+                ReleaseMesh = &ReleaseMeshTrampoline,
                 UploadTexture = &UploadTextureTrampoline,
                 ImportTexture = &ImportTextureTrampoline,
                 ReleaseTexture = &ReleaseTextureTrampoline,
+                UpdateMaterial = &UpdateMaterialTrampoline,
+                ReleaseMaterial = &ReleaseMaterialTrampoline,
+                ReadPixels = &ReadPixelsTrampoline,
+                ReadTexture = &ReadTextureTrampoline,
+                ReadBuffer = &ReadBufferTrampoline,
                 ImageDecode = &ImageDecodeTrampoline,
                 FontGlyph = &FontGlyphTrampoline,
                 FontGlyphIndex = &FontGlyphIndexTrampoline,
@@ -710,7 +700,6 @@ public static unsafe class AndroidEntry
             }
 
             NativeSetTargetFrameRate(Application.targetFrameRate);
-            SubmitSceneForRender(w, h);
             return PlayerLoopDriver.QuitRequested ? 1 : 0;
         }
         catch (Exception e)
@@ -1195,343 +1184,6 @@ public static unsafe class AndroidEntry
         {
             if (BuiltinObjects.DefaultClasses.TryGetValue(pair.Key, out int cls) && cls == shaderClassId && !string.IsNullOrEmpty(pair.Value))
                 Shader.Register(BuiltinShaders.ByName(pair.Value));
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Thin Android Render Backend Adapter (shared pipeline in Unbound.MobileHost)
-    // -------------------------------------------------------------------------
-
-    static void SubmitSceneForRender(int width, int height) =>
-        MobileFramePipeline.SubmitFrame(s_RenderBackend, width, height);
-
-    sealed class AndroidRenderBackend : IMobileRenderBackend
-    {
-        public bool UseUberLitPacking => false;
-        public bool SupportsPassLightingAndShadows => true;
-
-        public void BeginFrame(int width, int height) => NativeBeginFrame();
-
-        public ulong EnsureRenderTarget(RenderTexture rt) => TextureHandles.Of(rt);
-
-        public void BeginPass(
-            ulong targetTexId,
-            uint targetWidth,
-            uint targetHeight,
-            bool isOverlay,
-            uint clearFlags,
-            Color clearColor,
-            float* viewProj16,
-            Vector3 cameraPos)
-        {
-            if (targetTexId != 0)
-            {
-                NativeBeginPassTarget(
-                    targetTexId, targetWidth, targetHeight, isOverlay ? 1 : 0,
-                    clearFlags, clearColor.r, clearColor.g, clearColor.b, clearColor.a, viewProj16);
-            }
-            else
-            {
-                NativeBeginPass(
-                    isOverlay ? 1 : 0, clearFlags,
-                    clearColor.r, clearColor.g, clearColor.b, clearColor.a, viewProj16);
-            }
-        }
-
-        public void EndPass() { }
-
-        public void FinishFrame(int displayCameraCount, int activeRendererCount, int opaqueCount, int transparentCount, int worldDraws, int overlayDraws) { }
-
-        public void SortDrawKeys(
-            MobileDrawSortKey* keys,
-            int count,
-            uint* outOpaque,
-            out int opaqueCount,
-            uint* outTransparent,
-            out int transparentCount)
-        {
-            int opq = 0, trn = 0;
-            NativeSortDrawKeys(keys, count, outOpaque, &opq, outTransparent, &trn);
-            opaqueCount = opq;
-            transparentCount = trn;
-        }
-
-        public void SubmitPassLighting(in MobileSceneLightingInput input, MobileRawSceneLight* lights, int lightCount)
-        {
-            MobileSceneLightingInput copy = input;
-            NativeBuildAndSetPassLighting(&copy, lights, lightCount);
-        }
-
-        public MobilePackedMaterialMeta? GetPackedMaterialMeta(Material? mat) => null;
-
-        public int EmitMeshSubmesh(
-            Mesh mesh,
-            int subMeshIndex,
-            Material? mat,
-            Texture? overrideTexture,
-            Color color,
-            in Matrix4x4 model,
-            int queue,
-            bool isDynamic,
-            bool castShadows,
-            bool receiveShadows,
-            in MobileMaterialResolution resolved)
-        {
-            if (subMeshIndex >= mesh.m_SubMeshes.Count) return 0;
-            var indices = mesh.m_SubMeshes[subMeshIndex].Indices;
-            if (indices == null || indices.Length < 3) return 0;
-
-            float* modelBuf = stackalloc float[16];
-            float* colorBuf = stackalloc float[4];
-            float* outlineBuf = stackalloc float[4];
-            float* sdfBuf = stackalloc float[4];
-
-            MobileMath.WriteMatrixColumnMajor(in model, modelBuf);
-            colorBuf[0] = resolved.Tint.r; colorBuf[1] = resolved.Tint.g; colorBuf[2] = resolved.Tint.b; colorBuf[3] = resolved.Tint.a;
-            outlineBuf[0] = resolved.OutlineOrEmission.r; outlineBuf[1] = resolved.OutlineOrEmission.g; outlineBuf[2] = resolved.OutlineOrEmission.b; outlineBuf[3] = resolved.OutlineOrEmission.a;
-            sdfBuf[0] = resolved.ModeParams.x; sdfBuf[1] = resolved.ModeParams.y; sdfBuf[2] = resolved.ModeParams.z; sdfBuf[3] = resolved.ModeParams.w;
-
-            ulong texId = resolved.Texture != null ? TextureHandles.Of(resolved.Texture) : 0UL;
-            ulong stateFlags = resolved.StateFlags;
-            uint mode = resolved.Mode;
-            bool isLit3D = mode == MobileDrawState.DrawModeLit3D;
-            ulong bumpTexId = 0;
-            float* pbrExtraBuf = stackalloc float[4];
-
-            if (isLit3D)
-            {
-                MobileMaterialResolver.ResolveLit3DPbr(mat, null, queue, out var pbr);
-                if (pbr.BumpMap != null)
-                    bumpTexId = TextureHandles.Of(pbr.BumpMap);
-                if (pbr.EmissionEnabled)
-                {
-                    outlineBuf[0] = pbr.EmissionLinear.r;
-                    outlineBuf[1] = pbr.EmissionLinear.g;
-                    outlineBuf[2] = pbr.EmissionLinear.b;
-                    outlineBuf[3] = 1f;
-                }
-
-                sdfBuf[0] = pbr.Metallic;
-                sdfBuf[1] = pbr.Smoothness;
-                sdfBuf[2] = bumpTexId != 0 ? pbr.NormalScale : 0f;
-                sdfBuf[3] = 0f;
-                pbrExtraBuf[0] = receiveShadows ? 1f : 0f;
-                pbrExtraBuf[1] = bumpTexId != 0 ? 1f : 0f;
-                pbrExtraBuf[2] = pbr.AlphaCutoff;
-                pbrExtraBuf[3] = pbr.IsLegacyBlinn ? 1f : 0f;
-
-                stateFlags |= MobileDrawState.StateLit3DPipeline;
-                if (castShadows && queue <= 2500) stateFlags |= MobileDrawState.StateCastShadows;
-                if (receiveShadows) stateFlags |= MobileDrawState.StateReceiveShadows;
-            }
-
-            if (!isDynamic && isLit3D)
-            {
-                ulong meshId = ((ulong)(uint)mesh.GetInstanceID() << 20) | ((uint)subMeshIndex & 0xFFFFFu);
-                if (meshId == 0) meshId = 1;
-                bool needUpload = !s_UploadedMeshes.TryGetValue(meshId, out var ver)
-                    || ver.PosVer != mesh.m_PositionsVersion
-                    || ver.IdxVer != mesh.m_IndicesVersion
-                    || ver.SyncVer != mesh.m_SyncVersion;
-                if (needUpload)
-                {
-                    MobileFramePipeline.PackMeshVertices(mesh, subMeshIndex, indices, out uint vCount, out uint iCount);
-                    s_UploadedMeshes[meshId] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion, mesh.m_SyncVersion);
-                    fixed (float* vPtr = MobileFramePipeline.VertexScratch)
-                    fixed (uint* iPtr = MobileFramePipeline.IndexScratch)
-                        NativeSubmitDrawPbr(meshId, texId, bumpTexId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
-                }
-                else
-                {
-                    NativeSubmitDrawPbr(meshId, texId, bumpTexId, mode, stateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
-                }
-            }
-            else if (isLit3D)
-            {
-                MobileFramePipeline.PackMeshVertices(mesh, subMeshIndex, indices, out uint vCount, out uint iCount);
-                fixed (float* vPtr = MobileFramePipeline.VertexScratch)
-                fixed (uint* iPtr = MobileFramePipeline.IndexScratch)
-                    NativeSubmitDrawPbr(0, texId, bumpTexId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, pbrExtraBuf, null);
-            }
-            else
-            {
-                MobileFramePipeline.PackMeshVertices(mesh, subMeshIndex, indices, out uint vCount, out uint iCount);
-                fixed (float* vPtr = MobileFramePipeline.VertexScratch)
-                fixed (uint* iPtr = MobileFramePipeline.IndexScratch)
-                    NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-            }
-            return 1;
-        }
-
-        public int EmitSprite(SpriteRenderer sr, Material? mat, in MobileMaterialResolution resolved)
-        {
-            var sprite = sr.sprite;
-            if (sprite == null) return 0;
-            var tex = sprite.texture;
-            float texW = tex != null && tex.width > 0 ? tex.width : 1f;
-            float texH = tex != null && tex.height > 0 ? tex.height : 1f;
-            Rect r = sprite.rect;
-            float ppu = sprite.pixelsPerUnit > 0f ? sprite.pixelsPerUnit : 100f;
-            float w = sr.drawMode == SpriteDrawMode.Simple ? r.width / ppu : sr.size.x;
-            float h = sr.drawMode == SpriteDrawMode.Simple ? r.height / ppu : sr.size.y;
-            if (w <= 0f || h <= 0f) return 0;
-
-            Vector2 pivotNorm = r.width > 0f && r.height > 0f
-                ? new Vector2(sprite.pivot.x / r.width, sprite.pivot.y / r.height)
-                : new Vector2(0.5f, 0.5f);
-            float x0 = -pivotNorm.x * w, x1 = x0 + w;
-            float y0 = -pivotNorm.y * h, y1 = y0 + h;
-            float u0 = r.x / texW, v0 = r.y / texH;
-            float u1 = (r.x + r.width) / texW, v1 = (r.y + r.height) / texH;
-            if (sr.flipX) (u0, u1) = (u1, u0);
-            if (sr.flipY) (v0, v1) = (v1, v0);
-
-            MobileFramePipeline.EnsureVertexScratch(4);
-            MobileFramePipeline.EnsureIndexScratch(6);
-            MobileFramePipeline.WriteQuadVertex(0, x0, y0, 0f, u0, v0);
-            MobileFramePipeline.WriteQuadVertex(1, x1, y0, 0f, u1, v0);
-            MobileFramePipeline.WriteQuadVertex(2, x1, y1, 0f, u1, v1);
-            MobileFramePipeline.WriteQuadVertex(3, x0, y1, 0f, u0, v1);
-            var idx = MobileFramePipeline.IndexScratch;
-            idx[0] = 0; idx[1] = 1; idx[2] = 2; idx[3] = 0; idx[4] = 2; idx[5] = 3;
-
-            uint mode = resolved.Mode;
-            ulong texId = resolved.Texture != null ? TextureHandles.Of(resolved.Texture) : 0UL;
-
-            float* modelBuf = stackalloc float[16];
-            float* colorBuf = stackalloc float[4];
-            float* outlineBuf = stackalloc float[4];
-            float* sdfBuf = stackalloc float[4];
-            var localToWorld = sr.transform.localToWorldMatrix;
-            MobileMath.WriteMatrixColumnMajor(in localToWorld, modelBuf);
-            colorBuf[0] = resolved.Tint.r; colorBuf[1] = resolved.Tint.g; colorBuf[2] = resolved.Tint.b; colorBuf[3] = resolved.Tint.a;
-            outlineBuf[0] = resolved.OutlineOrEmission.r; outlineBuf[1] = resolved.OutlineOrEmission.g; outlineBuf[2] = resolved.OutlineOrEmission.b; outlineBuf[3] = resolved.OutlineOrEmission.a;
-            sdfBuf[0] = resolved.ModeParams.x; sdfBuf[1] = resolved.ModeParams.y; sdfBuf[2] = resolved.ModeParams.z; sdfBuf[3] = resolved.ModeParams.w;
-
-            fixed (float* vPtr = MobileFramePipeline.VertexScratch)
-            fixed (uint* iPtr = MobileFramePipeline.IndexScratch)
-                NativeSubmitDraw(0, texId, mode, resolved.StateFlags, vPtr, 4, iPtr, 6, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-            return 1;
-        }
-
-        public int EmitParticleGeometry(ParticleSystemRenderer.Geometry geom, Material? mat, in MobileMaterialResolution resolved)
-        {
-            if (geom.VertexCount <= 0 || geom.IndexCount < 3) return 0;
-            MobileFramePipeline.PackParticleGeometry(geom, out uint vCount, out uint iCount);
-            return SubmitDynamicUnlitDraw(Matrix4x4.identity, in resolved, vCount, iCount);
-        }
-
-        public int EmitLineStrip(LineStrip strip, Material? mat, in MobileMaterialResolution resolved)
-        {
-            if (strip.VertexCount <= 0 || strip.IndexCount < 3) return 0;
-            MobileFramePipeline.PackLineStrip(strip, out uint vCount, out uint iCount);
-            return SubmitDynamicUnlitDraw(Matrix4x4.identity, in resolved, vCount, iCount);
-        }
-
-        static int SubmitDynamicUnlitDraw(in Matrix4x4 model, in MobileMaterialResolution resolved, uint vCount, uint iCount)
-        {
-            uint mode = resolved.Mode;
-            ulong texId = resolved.Texture != null ? TextureHandles.Of(resolved.Texture) : 0UL;
-            float* modelBuf = stackalloc float[16];
-            float* colorBuf = stackalloc float[4];
-            float* outlineBuf = stackalloc float[4];
-            float* sdfBuf = stackalloc float[4];
-            MobileMath.WriteMatrixColumnMajor(in model, modelBuf);
-            colorBuf[0] = resolved.Tint.r; colorBuf[1] = resolved.Tint.g; colorBuf[2] = resolved.Tint.b; colorBuf[3] = resolved.Tint.a;
-            outlineBuf[0] = resolved.OutlineOrEmission.r; outlineBuf[1] = resolved.OutlineOrEmission.g; outlineBuf[2] = resolved.OutlineOrEmission.b; outlineBuf[3] = resolved.OutlineOrEmission.a;
-            sdfBuf[0] = resolved.ModeParams.x; sdfBuf[1] = resolved.ModeParams.y; sdfBuf[2] = resolved.ModeParams.z; sdfBuf[3] = resolved.ModeParams.w;
-
-            fixed (float* vPtr = MobileFramePipeline.VertexScratch)
-            fixed (uint* iPtr = MobileFramePipeline.IndexScratch)
-                NativeSubmitDraw(0, texId, mode, resolved.StateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-            return 1;
-        }
-
-        public int EmitSkybox(in ShaderLab.MobileSkyboxParams sky)
-        {
-            if (!s_SkyboxMeshesUploaded)
-            {
-                s_SkyboxMeshesUploaded = true;
-                NativeEnsureSkyboxMeshes(SkyboxCubeMeshId, SkyboxFaceMeshBaseId);
-            }
-
-            float* modelBuf = stackalloc float[16];
-            float* colorBuf = stackalloc float[4];
-            float* outlineBuf = stackalloc float[4];
-            float* sdfBuf = stackalloc float[4];
-            var scaleVec = new Vector3(sky.CubeScale, sky.CubeScale, sky.CubeScale);
-
-            if (sky.Kind == MobileSkyboxKind.Procedural)
-            {
-                var model = Matrix4x4.TRS(sky.CameraPos, Quaternion.identity, scaleVec);
-                MobileMath.WriteMatrixColumnMajor(in model, modelBuf);
-                colorBuf[0] = sky.SkyTint.r; colorBuf[1] = sky.SkyTint.g; colorBuf[2] = sky.SkyTint.b; colorBuf[3] = sky.Exposure;
-                outlineBuf[0] = sky.GroundColor.r; outlineBuf[1] = sky.GroundColor.g; outlineBuf[2] = sky.GroundColor.b; outlineBuf[3] = sky.AtmosphereThickness;
-                sdfBuf[0] = sky.SunDisk; sdfBuf[1] = sky.SunConvergence; sdfBuf[2] = sky.SunIntensity; sdfBuf[3] = 0f;
-                float* sunBuf = stackalloc float[4];
-                sunBuf[0] = sky.ToSun.x; sunBuf[1] = sky.ToSun.y; sunBuf[2] = sky.ToSun.z; sunBuf[3] = sky.SunSize;
-                NativeSubmitDrawPbr(SkyboxCubeMeshId, 0, 0, MobileDrawState.DrawModeSkyboxProcedural, MobileDrawState.SkyboxStateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, sunBuf, null);
-                return 1;
-            }
-
-            var rotModel = Matrix4x4.TRS(sky.CameraPos, Quaternion.Euler(0f, -sky.RotationDeg, 0f), scaleVec);
-            MobileMath.WriteMatrixColumnMajor(in rotModel, modelBuf);
-            colorBuf[0] = sky.Tint.r; colorBuf[1] = sky.Tint.g; colorBuf[2] = sky.Tint.b; colorBuf[3] = 1f;
-            outlineBuf[0] = 0f; outlineBuf[1] = 0f; outlineBuf[2] = 0f; outlineBuf[3] = 0f;
-            sdfBuf[0] = sky.Exposure; sdfBuf[1] = 0f; sdfBuf[2] = 0f; sdfBuf[3] = 0f;
-
-            if (sky.Kind == MobileSkyboxKind.SixSided)
-            {
-                for (int f = 0; f < 6; f++)
-                {
-                    var faceTex = ShaderLab.GetSkyboxFaceTexture(sky.Material, f);
-                    ulong faceTexId = faceTex != null ? TextureHandles.Of(faceTex) : 0UL;
-                    NativeSubmitDraw(SkyboxFaceMeshBaseId + (ulong)f, faceTexId, MobileDrawState.DrawModeSkyboxSixSided, MobileDrawState.SkyboxStateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-                }
-                return 6;
-            }
-
-            ulong panoTexId = sky.PanoramicTex != null ? TextureHandles.Of(sky.PanoramicTex) : 0UL;
-            if (panoTexId == 0) return 0;
-            NativeSubmitDraw(SkyboxCubeMeshId, panoTexId, MobileDrawState.DrawModeSkyboxPanoramic, MobileDrawState.SkyboxStateFlags, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-            return 1;
-        }
-
-        public int EmitCanvasSubmesh(
-            CanvasRenderer cr,
-            Mesh mesh,
-            int subMeshIndex,
-            int[] indices,
-            in Matrix4x4 model,
-            in MobileMaterialResolution resolved,
-            bool hasClip,
-            float clipMinX,
-            float clipMinY,
-            float clipMaxX,
-            float clipMaxY)
-        {
-            ulong texId = resolved.Texture != null ? TextureHandles.Of(resolved.Texture) : 0UL;
-            float* modelBuf = stackalloc float[16];
-            float* colorBuf = stackalloc float[4];
-            float* outlineBuf = stackalloc float[4];
-            float* sdfBuf = stackalloc float[4];
-            float* clipBuf = stackalloc float[4];
-            float* clipPtr = null;
-            if (hasClip)
-            {
-                clipBuf[0] = clipMinX; clipBuf[1] = clipMinY; clipBuf[2] = clipMaxX; clipBuf[3] = clipMaxY;
-                clipPtr = clipBuf;
-            }
-            MobileMath.WriteMatrixColumnMajor(in model, modelBuf);
-            colorBuf[0] = resolved.Tint.r; colorBuf[1] = resolved.Tint.g; colorBuf[2] = resolved.Tint.b; colorBuf[3] = resolved.Tint.a;
-            outlineBuf[0] = resolved.OutlineOrEmission.r; outlineBuf[1] = resolved.OutlineOrEmission.g; outlineBuf[2] = resolved.OutlineOrEmission.b; outlineBuf[3] = resolved.OutlineOrEmission.a;
-            sdfBuf[0] = resolved.ModeParams.x; sdfBuf[1] = resolved.ModeParams.y; sdfBuf[2] = resolved.ModeParams.z; sdfBuf[3] = resolved.ModeParams.w;
-
-            MobileFramePipeline.PackMeshVertices(mesh, subMeshIndex, indices, out uint vCount, out uint iCount);
-            fixed (float* vPtr = MobileFramePipeline.VertexScratch)
-            fixed (uint* iPtr = MobileFramePipeline.IndexScratch)
-                NativeSubmitDraw(0, texId, resolved.Mode, resolved.StateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, clipPtr);
-            return 1;
         }
     }
 }

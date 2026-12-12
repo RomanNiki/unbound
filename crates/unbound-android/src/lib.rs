@@ -14,8 +14,7 @@ pub mod fonts;
 pub mod jni_bridge;
 pub mod managed_host;
 pub mod plugins;
-#[cfg(target_os = "android")]
-pub mod renderer;
+pub mod unified_render;
 
 #[cfg(target_os = "android")]
 mod logcat {
@@ -79,7 +78,7 @@ mod app_loop {
     use crate::jni_bridge;
     use crate::managed_host::AndroidManagedHost;
     use crate::plugins;
-    use crate::renderer::AndroidRenderer;
+    use crate::unified_render::AndroidUnifiedRenderer;
     use std::sync::Arc;
     use std::time::Instant;
     use winit::application::ApplicationHandler;
@@ -94,7 +93,7 @@ mod app_loop {
         android_app: AndroidApp,
         manifest: AndroidPackManifest,
         window: Option<Arc<Window>>,
-        renderer: Option<AndroidRenderer>,
+        renderer: Option<AndroidUnifiedRenderer>,
         managed: Option<AndroidManagedHost>,
         managed_attempted: bool,
         plugins_initialized: bool,
@@ -177,7 +176,7 @@ mod app_loop {
                     }
                 }
             }
-            match AndroidRenderer::new(window.clone(), &self.manifest) {
+            match AndroidUnifiedRenderer::new(window.clone(), &self.android_app, &self.manifest) {
                 Ok(renderer) => {
                     crate::android_log_info(&format!(
                         "Unbound: resumed '{}' ({}) on {:?}",
