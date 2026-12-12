@@ -60,6 +60,25 @@ namespace UnityEditor
         }
 
         static Dictionary<string, string> s_OfflinePackageRoots;
+        static List<(string Name, string Root)> s_RegisteredOfflinePackages;
+
+        internal static void RegisterOfflinePackages(IEnumerable<(string Name, string Root)> packages)
+        {
+            var list = new List<(string Name, string Root)>();
+            if (packages != null)
+            {
+                foreach (var (name, root) in packages)
+                {
+                    if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(root))
+                        list.Add((name, root));
+                }
+            }
+            s_RegisteredOfflinePackages = list;
+            s_Entries = null;
+            s_ByGuid = null;
+            s_ByPath = null;
+            s_OfflinePackageRoots = null;
+        }
 
         internal static string ResolveOfflinePackageFile(string assetPath)
         {
@@ -137,6 +156,15 @@ namespace UnityEditor
             if (!string.IsNullOrEmpty(root))
             {
                 ScanTree(System.IO.Path.Combine(root, "Assets"), "Assets");
+
+                if (s_RegisteredOfflinePackages != null)
+                {
+                    foreach (var (pkgName, pkgRoot) in s_RegisteredOfflinePackages)
+                    {
+                        if (System.IO.Directory.Exists(pkgRoot) && pkgRoots.TryAdd(pkgName, pkgRoot))
+                            ScanTree(pkgRoot, "Packages/" + pkgName);
+                    }
+                }
 
                 string pkgCache = System.IO.Path.Combine(root, "Library", "PackageCache");
                 if (System.IO.Directory.Exists(pkgCache))

@@ -1518,6 +1518,27 @@ fn prepare_editor_build_callbacks(
         scripts_by_asm.insert(graph_asm.name.clone(), entries);
     }
 
+    let packages_json: Vec<serde_json::Value> = project
+        .packages
+        .iter()
+        .map(|p| {
+            let source = match p.source {
+                unbound_project::PackageSource::Registry => 1,
+                unbound_project::PackageSource::BuiltIn => 2,
+                unbound_project::PackageSource::Embedded => 3,
+                unbound_project::PackageSource::Local => 4,
+                unbound_project::PackageSource::Git => 5,
+                unbound_project::PackageSource::LocalTarball => 6,
+            };
+            json!({
+                "name": p.name,
+                "version": p.version,
+                "source": source,
+                "resolvedPath": p.root,
+            })
+        })
+        .collect();
+    let view_dir = unbound_runtime::view::build(project).ok();
     let prep: BuildCallbacksPrepareResponse = runtime.call(
         "prepare-build-callbacks",
         &json!({
@@ -1525,7 +1546,9 @@ fn prepare_editor_build_callbacks(
             "release": project.version.to_string(),
             "facadeDir": facades["outputDir"],
             "unboundDir": project.unbound_dir(),
+            "workingDirectory": view_dir,
             "scripts": scripts_by_asm,
+            "packages": packages_json,
         }),
     )?;
     if prep.failed > 0 {
@@ -2595,11 +2618,11 @@ fn pack_reachable_scenes_and_assets(
         project,
         asset_db,
         crate::asset_discovery::AssetDiscoveryOptions {
-            exclude_builtin_packages: true,
+            exclude_builtin_packages: false,
             exclude_samples: true,
             seed_shaders: true,
             seed_streaming_assets: true,
-            seed_project_settings: false,
+            seed_project_settings: true,
         },
     );
 
@@ -3216,13 +3239,23 @@ fn bake_scripted_importer_assets(
     asset_index: &mut [PackedAssetEntry],
 ) -> Result<()> {
     let mut items = Vec::new();
+    let mut shadergraph_guids: BTreeSet<String> = BTreeSet::new();
     for entry in asset_index.iter() {
-        if entry.kind != "text" && entry.kind != "unknown" {
+        let is_shadergraph = entry
+            .unity_path
+            .to_ascii_lowercase()
+            .ends_with(".shadergraph")
+            || entry
+                .unity_path
+                .to_ascii_lowercase()
+                .ends_with(".shadersubgraph");
+        if !is_shadergraph && entry.kind != "text" && entry.kind != "unknown" {
             continue;
         }
         let src_path = project_root.join(&entry.unity_path);
         // Also check LocalPackages / PackageCache via the staged asset's meta if not under project_root.
-        let is_scripted = is_scripted_importer_meta(&src_path)
+        let is_scripted = is_shadergraph
+            || is_scripted_importer_meta(&src_path)
             || (!src_path.is_file()
                 && entry.unity_path.starts_with("Packages/")
                 && !matches!(
@@ -3234,6 +3267,9 @@ fn bake_scripted_importer_assets(
                     Some("txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "md")
                 ));
         if is_scripted {
+            if is_shadergraph {
+                shadergraph_guids.insert(entry.guid.to_ascii_lowercase());
+            }
             items.push(json!({
                 "guid": entry.guid,
                 "outputPath": unbound_assets.join(&entry.pack_path).to_string_lossy(),
@@ -3257,7 +3293,8 @@ fn bake_scripted_importer_assets(
         .map(|g| g.to_ascii_lowercase())
         .collect();
     for entry in asset_index.iter_mut() {
-        if baked.contains(&entry.guid.to_ascii_lowercase()) {
+        let lower = entry.guid.to_ascii_lowercase();
+        if baked.contains(&lower) && !shadergraph_guids.contains(&lower) {
             entry.kind = "yaml".to_string();
         }
     }

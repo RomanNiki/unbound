@@ -1472,6 +1472,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             &managed_out_dir,
             &scenes_out_dir,
             &asset_summary.reachable_guids,
+            args.release,
             &mut managed_runtime,
         )?
     };
@@ -3353,12 +3354,36 @@ fn prepare_ios_build_callbacks(
             "outputDir": facade_dir,
         }),
     )?;
+    let packages_json: Vec<serde_json::Value> = project
+        .packages
+        .iter()
+        .map(|p| {
+            let source = match p.source {
+                unbound_project::PackageSource::Registry => 1,
+                unbound_project::PackageSource::BuiltIn => 2,
+                unbound_project::PackageSource::Embedded => 3,
+                unbound_project::PackageSource::Local => 4,
+                unbound_project::PackageSource::Git => 5,
+                unbound_project::PackageSource::LocalTarball => 6,
+            };
+            json!({
+                "name": p.name,
+                "version": p.version,
+                "source": source,
+                "resolvedPath": p.root,
+            })
+        })
+        .collect();
+    let view_dir = unbound_runtime::view::build(project).ok();
     let prep: BuildCallbacksPrepareResponse = runtime.call(
         "prepare-build-callbacks",
         &json!({
             "compilation": request,
             "release": project.version.to_string(),
             "facadeDir": facades["outputDir"],
+            "unboundDir": project.unbound_dir(),
+            "workingDirectory": view_dir,
+            "packages": packages_json,
         }),
     )?;
     if prep.failed > 0 {
@@ -3500,6 +3525,7 @@ fn compile_ios_scripts(
     out_dir: &Path,
     scenes_out_dir: &Path,
     extra_reachable_guids: &BTreeSet<String>,
+    is_release: bool,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
@@ -3754,13 +3780,22 @@ fn compile_ios_scripts(
         &graph,
         CompileMode::Player,
         false,
-        unbound_project::CodeOptimization::Release,
+        if is_release {
+            unbound_project::CodeOptimization::Release
+        } else {
+            unbound_project::CodeOptimization::Debug
+        },
     );
     // Pin delegate arguments passed to `[DllImport]` / `Marshal.GetFunctionPointerForDelegate`
     // (including inside static constructors) so NativeAOT GC never collects reverse-P/Invoke
     // thunks retained by native iOS SDKs, while preserving the Unity profile's language version.
     request.pin_pinvoke_callbacks = true;
     for asm in &mut request.assemblies {
+        if is_release {
+            // Unity Release iOS builds do not define `DEVELOPMENT_BUILD` or `DEBUG`.
+            asm.defines
+                .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
+        }
         if !asm
             .defines
             .iter()

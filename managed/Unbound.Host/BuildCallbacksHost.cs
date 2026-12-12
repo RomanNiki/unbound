@@ -29,7 +29,9 @@ internal sealed class BuildCallbacksSetup
     public string Release { get; set; } = "";
     public string FacadeDir { get; set; } = "";
     public string UnboundDir { get; set; } = "";
+    public string WorkingDirectory { get; set; } = "";
     public Dictionary<string, List<BuildCallbackScriptInfo>> Scripts { get; set; } = new();
+    public List<PackageConfig> Packages { get; set; } = new();
 }
 
 internal sealed class BuildCallbacksPrepareResponse
@@ -136,6 +138,8 @@ internal sealed class RewriteMobileAssembliesResponse
 
 public static class BuildCallbacksHost
 {
+    static string s_WorkingDirectory = "";
+
     [UnmanagedCallersOnly]
     public static unsafe int InitializeNative(void* api)
     {
@@ -163,10 +167,29 @@ public static class BuildCallbacksHost
 
         ProjectInfo.ProjectPath = setup.Compilation.ProjectPath;
         ProjectInfo.ProjectRootPath = setup.Compilation.ProjectPath;
+        s_WorkingDirectory = !string.IsNullOrEmpty(setup.WorkingDirectory) && Directory.Exists(setup.WorkingDirectory)
+            ? setup.WorkingDirectory
+            : setup.Compilation.ProjectPath;
         ProjectInfo.AssetsPath = Path.Combine(setup.Compilation.ProjectPath, "Assets");
         if (!string.IsNullOrEmpty(setup.UnboundDir))
             ProjectInfo.UnboundDirectoryPath = setup.UnboundDir;
         ProjectInfo.UnityVersion = setup.Release;
+        if (setup.Packages != null && setup.Packages.Count > 0)
+        {
+            UnityEditor.PackageManager.PackageInfo.Register(setup.Packages.Select(p =>
+                UnityEditor.PackageManager.PackageInfo.Create(
+                    p.Name,
+                    p.Version,
+                    (UnityEditor.PackageManager.PackageSource)p.Source,
+                    p.ResolvedPath,
+                    p.DisplayName,
+                    p.Description,
+                    p.Category,
+                    p.Type,
+                    p.Keywords.ToArray(),
+                    p.IsDirectDependency)));
+            AssetDatabase.RegisterOfflinePackages(setup.Packages.Select(p => (p.Name, p.ResolvedPath)));
+        }
         GameDomain.FrameworkDir = setup.Compilation.BclReferences.Select(Path.GetDirectoryName).FirstOrDefault();
 
         var assemblies = new List<GameAssembly>();
@@ -265,9 +288,11 @@ public static class BuildCallbacksHost
         var loaded = GameDomain.Assemblies();
 
         string prevCwd = Directory.GetCurrentDirectory();
-        bool changedCwd = !string.IsNullOrEmpty(ProjectInfo.ProjectPath)
-            && Directory.Exists(ProjectInfo.ProjectPath);
-        if (changedCwd) Directory.SetCurrentDirectory(ProjectInfo.ProjectPath);
+        string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
+            ? s_WorkingDirectory
+            : ProjectInfo.ProjectPath;
+        bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
+        if (changedCwd) Directory.SetCurrentDirectory(workDir);
         try
         {
             List<string> invoked = request.Phase switch
@@ -294,12 +319,22 @@ public static class BuildCallbacksHost
             return new BakeScriptedAssetsResponse { BakedGuids = baked };
 
         string prevCwd = Directory.GetCurrentDirectory();
-        bool changedCwd = !string.IsNullOrEmpty(ProjectInfo.ProjectPath)
-            && Directory.Exists(ProjectInfo.ProjectPath);
-        if (changedCwd) Directory.SetCurrentDirectory(ProjectInfo.ProjectPath);
+        string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
+            ? s_WorkingDirectory
+            : ProjectInfo.ProjectPath;
+        bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
+        if (changedCwd) Directory.SetCurrentDirectory(workDir);
         try
         {
-            foreach (var item in request.Assets)
+            var orderedItems = request.Assets
+                .OrderBy(a =>
+                {
+                    string p = AssetDatabase.GUIDToAssetPath(a.Guid) ?? "";
+                    return p.EndsWith(".shadersubgraph", StringComparison.OrdinalIgnoreCase) ? 0
+                        : p.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
+                })
+                .ToList();
+            foreach (var item in orderedItems)
             {
                 if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.OutputPath)) continue;
                 try
@@ -495,11 +530,18 @@ public static class BuildCallbacksHost
             return response;
 
         string prevCwd = Environment.CurrentDirectory;
-        bool changedCwd = !string.IsNullOrEmpty(ProjectInfo.ProjectPath) && Directory.Exists(ProjectInfo.ProjectPath);
-        if (changedCwd) Environment.CurrentDirectory = ProjectInfo.ProjectPath;
+        string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
+            ? s_WorkingDirectory
+            : ProjectInfo.ProjectPath;
+        bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
+        if (changedCwd) Environment.CurrentDirectory = workDir;
         try
         {
-            foreach (var item in request.Assets)
+            var orderedItems = request.Assets
+                .OrderBy(a => a.Path.EndsWith(".shadersubgraph", StringComparison.OrdinalIgnoreCase) ? 0
+                    : a.Path.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) ? 2 : 1)
+                .ToList();
+            foreach (var item in orderedItems)
             {
                 if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.File) || !File.Exists(item.File))
                     continue;
@@ -730,23 +772,43 @@ public static class BuildCallbacksHost
                 throw new InvalidOperationException($"headless asset '{guid}' not found");
             string fullPath = AssetDatabase.FileOf(relPath);
             string ext = Path.GetExtension(fullPath).ToLowerInvariant();
-            string kind = Directory.Exists(fullPath) ? "folder" : ext switch
+            string? importerGuid = null;
+            long importerFileId = 0;
+            bool isDir = Directory.Exists(fullPath);
+            string kind = isDir ? "folder" : ext switch
             {
                 ".prefab" => "prefab",
                 ".cs" => "script",
                 ".asset" or ".mat" or ".anim" or ".controller" or ".overridecontroller" or ".guiskin" or ".fontsettings" => "yaml",
-                ".txt" or ".json" or ".bytes" or ".xml" or ".csv" or ".yaml" or ".yml" => "text",
+                ".txt" or ".json" or ".bytes" or ".xml" or ".csv" or ".yaml" or ".yml" or ".hlsl" or ".cginc" or ".template" => "text",
+                ".shader" => "shader",
                 ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
                 ".wav" or ".mp3" or ".ogg" => "audio",
                 ".ttf" or ".otf" => "font",
                 _ => "other",
             };
+            if (!isDir && (kind == "other" || ScriptedImports.ForExtension(relPath) != null))
+            {
+                var metaScript = ReadMetaScriptedImporter(fullPath + ".meta");
+                if (metaScript != null)
+                {
+                    kind = "scripted";
+                    importerGuid = metaScript.Value.Guid;
+                    importerFileId = metaScript.Value.FileId;
+                }
+                else if (ScriptedImports.ForExtension(relPath) != null)
+                {
+                    kind = "scripted";
+                }
+            }
             return new AssetDatabaseRuntime.AssetInfo
             {
                 Guid = guid,
                 Path = relPath,
                 File = fullPath,
                 Kind = kind,
+                Importer = importerGuid,
+                ImporterFileId = importerFileId != 0 ? importerFileId : 11500000,
             };
         };
 
@@ -790,6 +852,30 @@ public static class BuildCallbacksHost
             lf.Objects[11500000] = script;
             return lf;
         };
+    }
+
+    static (string Guid, long FileId)? ReadMetaScriptedImporter(string metaPath)
+    {
+        if (!File.Exists(metaPath)) return null;
+        try
+        {
+            var top = UnityYamlText.ParseTopLevel(File.ReadAllText(metaPath)).ToNode();
+            if (top?.Kind != YKind.Map) return null;
+            var si = top["ScriptedImporter"];
+            if (si?.Kind != YKind.Map) return null;
+            var script = si["script"];
+            if (script?.Kind == YKind.Map)
+            {
+                string? g = script["guid"]?.Scalar;
+                if (!string.IsNullOrEmpty(g))
+                {
+                    long.TryParse(script["fileID"]?.Scalar, out long fid);
+                    return (g.ToLowerInvariant(), fid);
+                }
+            }
+        }
+        catch { }
+        return null;
     }
 
     static List<YDocument> ParseMetaImporterDocumentOffline(string metaPath, string assetRelPath)

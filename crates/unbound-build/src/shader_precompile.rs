@@ -47,7 +47,9 @@ pub struct PrecompileSummary {
 /// Built-in shaders always included when present in the scanned Unity / package shader roots.
 const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
     "Hidden/InternalErrorShader",
+    "Hidden/InternalClear",
     "Hidden/Internal-Colored",
+    "Hidden/Internal-StencilWrite",
     "Hidden/BlitCopy",
     "Hidden/BlitCopyDepth",
     "Hidden/BlitCopyWithDepth",
@@ -58,6 +60,11 @@ const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
     "Hidden/Internal-GUITextureClipText",
     "Hidden/Internal-GUIRoundedRect",
     "Hidden/Internal-GUIRoundedRectWithColorPerBorderRadius",
+    "Hidden/Internal-UIRDefault",
+    "Hidden/Unbound/Masked/Hidden/Internal-UIRDefault",
+    "Hidden/Internal-UIE-ColorConversionBlit",
+    "Hidden/TextCore/Distance Field SSD",
+    "Hidden/TextCore/Sprite",
     "Hidden/CubeBlend",
     "Hidden/CubeBlur",
     "Hidden/CubeCopy",
@@ -101,34 +108,49 @@ const ESSENTIAL_BUILTIN_SHADERS: &[&str] = &[
 const ESSENTIAL_URP_SHADERS: &[&str] = &[
     "Universal Render Pipeline/Lit",
     "Universal Render Pipeline/Simple Lit",
+    "Universal Render Pipeline/Complex Lit",
+    "Universal Render Pipeline/Baked Lit",
     "Universal Render Pipeline/Unlit",
+    "Universal Render Pipeline/Terrain/Lit",
     "Universal Render Pipeline/Particles/Unlit",
     "Universal Render Pipeline/Particles/Lit",
     "Universal Render Pipeline/Particles/Simple Lit",
     "Universal Render Pipeline/2D/Sprite-Lit-Default",
     "Universal Render Pipeline/2D/Sprite-Unlit-Default",
-    "Universal Render Pipeline/2D/Sprite-Mask-Default",
+    "Universal Render Pipeline/2D/Sprite-Mask",
+    "Hidden/CoreSRP/CoreCopy",
+    "Hidden/Core/FallbackError",
+    "Hidden/Core/Blit",
+    "Hidden/Universal/CoreBlit",
+    "Hidden/Universal/CoreBlitColorAndDepth",
+    "Hidden/Universal/BlitHDROverlay",
+    "Hidden/Universal/FallbackError",
     "Hidden/Universal Render Pipeline/Blit",
     "Hidden/Universal Render Pipeline/CopyColor",
     "Hidden/Universal Render Pipeline/CopyDepth",
+    "Hidden/Universal Render Pipeline/Sampling",
+    "Hidden/Universal Render Pipeline/Scaling Setup",
+    "Hidden/Universal Render Pipeline/ScreenSpaceShadows",
+    "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion",
+    "Hidden/Universal Render Pipeline/StencilDeferred",
     "Hidden/Universal Render Pipeline/FinalPost",
     "Hidden/Universal Render Pipeline/UberPost",
     "Hidden/Universal Render Pipeline/Bloom",
     "Hidden/Universal Render Pipeline/LutBuilderLdr",
+    "Hidden/Universal Render Pipeline/LutBuilderHdr",
+    "Hidden/Universal Render Pipeline/Stop NaN",
     "Hidden/Universal Render Pipeline/FallbackError",
-    "Hidden/Universal Render Pipeline/CoreBlit",
-    "Hidden/Universal/FallbackError",
-    "Hidden/Core/FallbackError",
-    "Hidden/Core/Blit",
-    "Hidden/Universal Render Pipeline/2D/Light2D-Point",
-    "Hidden/Universal Render Pipeline/2D/Light2D-Shape",
-    "Hidden/Universal Render Pipeline/2D/Light2D-Point-Volumetric",
-    "Hidden/Universal Render Pipeline/2D/Light2D-Shape-Volumetric",
-    "Hidden/Universal Render Pipeline/2D/Shadow2D-Projected",
-    "Hidden/Universal Render Pipeline/2D/Shadow2D-Shadow-Sprite",
-    "Hidden/Universal Render Pipeline/2D/Shadow2D-Unshadow-Geometry",
-    "Hidden/Universal Render Pipeline/2D/Shadow2D-Unshadow-Sprite",
+    "Hidden/Universal Render Pipeline/MaterialError",
+    "Hidden/Light2D",
+    "Hidden/ShadowProjected2D",
+    "Hidden/Shadow2DShadowGeometry",
+    "Hidden/Shadow2DShadowSprite",
+    "Hidden/Shadow2DUnshadowGeometry",
+    "Hidden/Shadow2DUnshadowSprite",
 ];
+
+/// Cache version for host-side mobile shader precompilation selection & keyword rules.
+const PRECOMPILE_CACHE_VERSION: u32 = 5;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -147,8 +169,10 @@ pub fn precompile_project_shaders(
     let mut roots = vec![project.assets.clone()];
     roots.extend(project.packages.iter().map(|p| p.root.clone()));
     let generated = unbound_runtime::shader_declarations::generated_shaders(&project.root);
+    let mut generated_dirs: Vec<PathBuf> = Vec::new();
     if generated.is_dir() {
-        roots.push(generated);
+        roots.push(generated.clone());
+        generated_dirs.push(generated);
     }
 
     let mut cg_includes = project.install.data.join("CGIncludes");
@@ -195,8 +219,10 @@ pub fn precompile_project_shaders(
             }
         }
     }
-    // Include every `.shader` authored under Assets/ or explicitly discovered.
-    for path in collect_asset_shader_files(&project.assets, &target.extra_shader_files) {
+    // Include every `.shader` authored under Assets/, generated from ShaderGraph, or explicitly discovered.
+    for path in
+        collect_asset_shader_files(&project.assets, &generated_dirs, &target.extra_shader_files)
+    {
         if let Ok(bytes) = fs::read(&path) {
             let text = String::from_utf8_lossy(&bytes);
             if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
@@ -222,6 +248,7 @@ pub fn precompile_project_shaders(
     }
 
     let mut cache_hasher = blake3::Hasher::new();
+    cache_hasher.update(&PRECOMPILE_CACHE_VERSION.to_le_bytes());
     cache_hasher.update(&BUNDLE_FORMAT_VERSION.to_le_bytes());
     cache_hasher.update(&unbound_shaders::FORMAT_VERSION.to_le_bytes());
     cache_hasher.update(unbound_shaders::COMPILER.as_bytes());
@@ -415,6 +442,10 @@ fn build_compile_jobs(
 
         let mat_sets: Vec<Vec<String>> = material_usage
             .get(name)
+            .or_else(|| {
+                unbound_shaders::bundle::strip_content_key_suffix(name)
+                    .and_then(|base| material_usage.get(base))
+            })
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
 
@@ -515,23 +546,191 @@ fn build_candidate_keyword_sets(
     if mode_lower == "shadowcaster" {
         dynamic_extras.push(&["SHADOWS_DEPTH"]);
         dynamic_extras.push(&["SHADOWS_CUBE"]);
+        if has_urp {
+            dynamic_extras.push(&["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
+        }
     }
     if shader_name == "Hidden/Internal-ScreenSpaceShadows" {
         dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE"]);
         dynamic_extras.push(&["SHADOWS_SPLIT_SPHERES"]);
         dynamic_extras.push(&["SHADOWS_SINGLE_CASCADE", "SHADOWS_SPLIT_SPHERES"]);
     }
-    if has_urp
-        && (mode_lower == "universalforward"
+    if has_urp {
+        if shader_name.contains("Blit")
+            || shader_name == "Hidden/Universal Render Pipeline/FinalPost"
+        {
+            dynamic_extras.push(&["_LINEAR_TO_SRGB_CONVERSION"]);
+        }
+        if shader_name == "Hidden/Universal Render Pipeline/StencilDeferred" {
+            for render_pass in [false, true] {
+                for ssao in [false, true] {
+                    let mut append = |kws: &[&str]| {
+                        let mut v: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
+                        if ssao {
+                            v.push("_SCREEN_SPACE_OCCLUSION".to_string());
+                        }
+                        if render_pass {
+                            v.push("_RENDER_PASS_ENABLED".to_string());
+                        }
+                        push(v);
+                    };
+                    // Punctual point & spot deferred lighting passes.
+                    for kind in ["_POINT", "_SPOT"] {
+                        append(&[kind]);
+                        append(&[kind, "_ADDITIONAL_LIGHT_SHADOWS"]);
+                        append(&[kind, "_ADDITIONAL_LIGHT_SHADOWS", "_SHADOWS_SOFT"]);
+                        append(&[kind, "_SHADOWS_SOFT"]);
+                    }
+                    // Directional deferred lighting passes (main & additional, first light & subsequent).
+                    for dir_flags in [
+                        &["_DIRECTIONAL"][..],
+                        &["_DIRECTIONAL", "_DEFERRED_MAIN_LIGHT"],
+                        &["_DIRECTIONAL", "_DEFERRED_FIRST_LIGHT"],
+                        &[
+                            "_DIRECTIONAL",
+                            "_DEFERRED_MAIN_LIGHT",
+                            "_DEFERRED_FIRST_LIGHT",
+                        ],
+                    ] {
+                        append(dir_flags);
+                        for shadow_flags in [
+                            &["_MAIN_LIGHT_SHADOWS"][..],
+                            &["_MAIN_LIGHT_SHADOWS_CASCADE"],
+                            &["_MAIN_LIGHT_SHADOWS", "_SHADOWS_SOFT"],
+                            &["_MAIN_LIGHT_SHADOWS_CASCADE", "_SHADOWS_SOFT"],
+                        ] {
+                            let mut combined: Vec<&str> = dir_flags.to_vec();
+                            combined.extend_from_slice(shadow_flags);
+                            append(&combined);
+                        }
+                    }
+                    // ClearStencil / SSAO & Fog passes.
+                    append(&[]);
+                    append(&["FOG_LINEAR"]);
+                    append(&["FOG_EXP"]);
+                    append(&["FOG_EXP2"]);
+                }
+            }
+        } else if shader_name == "Hidden/Universal Render Pipeline/ScreenSpaceAmbientOcclusion" {
+            for noise in ["_INTERLEAVED_GRADIENT", "_BLUE_NOISE"] {
+                for count in ["_SAMPLE_COUNT_LOW", "_SAMPLE_COUNT_MEDIUM"] {
+                    for source in [
+                        "_SOURCE_DEPTH_LOW",
+                        "_SOURCE_DEPTH_MEDIUM",
+                        "_SOURCE_DEPTH_HIGH",
+                        "_SOURCE_DEPTH_NORMALS",
+                    ] {
+                        push(vec![
+                            noise.to_string(),
+                            count.to_string(),
+                            source.to_string(),
+                        ]);
+                    }
+                }
+            }
+        } else if shader_name == "Hidden/Universal Render Pipeline/LutBuilderHdr"
+            || shader_name == "Hidden/Universal Render Pipeline/LutBuilderLdr"
+        {
+            dynamic_extras.push(&["_TONEMAP_ACES"]);
+            dynamic_extras.push(&["_TONEMAP_NEUTRAL"]);
+        } else if shader_name == "Hidden/Light2D" {
+            for shape in [
+                "USE_SHAPE_LIGHT_TYPE_0",
+                "USE_SHAPE_LIGHT_TYPE_1",
+                "USE_SHAPE_LIGHT_TYPE_2",
+                "USE_SHAPE_LIGHT_TYPE_3",
+            ] {
+                push(vec![shape.to_string()]);
+                push(vec![shape.to_string(), "USE_NORMAL_MAP".to_string()]);
+                push(vec![
+                    shape.to_string(),
+                    "USE_ADDITIVE_BLENDING".to_string(),
+                    "USE_NORMAL_MAP".to_string(),
+                ]);
+                push(vec![
+                    shape.to_string(),
+                    "USE_ADDITIVE_BLENDING".to_string(),
+                    "USE_NORMAL_MAP".to_string(),
+                    "USE_SHADOW_MAP".to_string(),
+                ]);
+                push(vec![
+                    shape.to_string(),
+                    "USE_NORMAL_MAP".to_string(),
+                    "USE_SHADOW_MAP".to_string(),
+                ]);
+            }
+            push(vec![
+                "USE_NORMAL_MAP".to_string(),
+                "USE_VOLUMETRIC".to_string(),
+            ]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/Bloom" {
+            dynamic_extras.push(&["_BLOOM_HQ"]);
+            dynamic_extras.push(&["_ENABLE_ALPHA_OUTPUT"]);
+            dynamic_extras.push(&["_BLOOM_HQ", "_ENABLE_ALPHA_OUTPUT"]);
+        } else if shader_name == "Hidden/Universal Render Pipeline/UberPost" {
+            for bloom in ["", "_BLOOM_LQ", "_BLOOM_HQ"] {
+                for grade in ["", "_HDR_GRADING", "_TONEMAP_ACES", "_TONEMAP_NEUTRAL"] {
+                    for distort in ["", "_DISTORTION"] {
+                        for srgb in [
+                            "",
+                            "_LINEAR_TO_SRGB_CONVERSION",
+                            "_USE_FAST_SRGB_LINEAR_CONVERSION",
+                        ] {
+                            let mut v = Vec::new();
+                            for k in [bloom, grade, distort, srgb] {
+                                if !k.is_empty() {
+                                    v.push(k.to_string());
+                                }
+                            }
+                            push(v);
+                        }
+                    }
+                }
+            }
+        }
+        if mode_lower == "universalgbuffer" {
+            dynamic_extras.push(&["_RENDER_PASS_ENABLED"]);
+            dynamic_extras.push(&["_REFLECTION_PROBE_BLENDING"]);
+            dynamic_extras.push(&["_RENDER_PASS_ENABLED", "_REFLECTION_PROBE_BLENDING"]);
+            dynamic_extras.push(&[
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_SHADOWS_SOFT",
+                "_REFLECTION_PROBE_BLENDING",
+                "_RENDER_PASS_ENABLED",
+            ]);
+        }
+        if mode_lower == "universalforward"
             || mode_lower == "universalforwardonly"
-            || mode_lower == "universal2d")
-    {
-        dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS"]);
-        dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE"]);
-        dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
-        dynamic_extras.push(&["_ADDITIONAL_LIGHTS"]);
-        dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
-        dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
+            || mode_lower == "universal2d"
+        {
+            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS"]);
+            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE"]);
+            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS", "_ADDITIONAL_LIGHTS"]);
+            dynamic_extras.push(&["_MAIN_LIGHT_SHADOWS_CASCADE", "_ADDITIONAL_LIGHTS"]);
+            dynamic_extras.push(&[
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_SHADOWS_SOFT",
+            ]);
+            dynamic_extras.push(&[
+                "_MAIN_LIGHT_SHADOWS_CASCADE",
+                "_ADDITIONAL_LIGHTS",
+                "_ADDITIONAL_LIGHT_SHADOWS",
+                "_SHADOWS_SOFT",
+                "_SCREEN_SPACE_OCCLUSION",
+                "_REFLECTION_PROBE_BLENDING",
+            ]);
+            dynamic_extras.push(&["_ADDITIONAL_LIGHTS"]);
+            dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
+            dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
+            dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_3"]);
+            dynamic_extras.push(&["ETC1_EXTERNAL_ALPHA", "USE_SHAPE_LIGHT_TYPE_0"]);
+            dynamic_extras.push(&[
+                "ETC1_EXTERNAL_ALPHA",
+                "USE_SHAPE_LIGHT_TYPE_0",
+                "USE_SHAPE_LIGHT_TYPE_3",
+            ]);
+        }
     }
 
     for base in &base_sets {
@@ -695,15 +894,26 @@ fn extract_meta_guid(meta_text: &str) -> Option<String> {
     None
 }
 
-fn collect_asset_shader_files(assets_dir: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
+fn collect_asset_shader_files(
+    assets_dir: &Path,
+    generated_dirs: &[PathBuf],
+    extra: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut out = BTreeSet::new();
     for p in extra {
         if p.is_file() {
             out.insert(p.clone());
         }
     }
-    if assets_dir.is_dir() {
-        for entry in WalkDir::new(assets_dir).into_iter().filter_map(|e| e.ok()) {
+    let mut scan_dirs: Vec<&Path> = vec![assets_dir];
+    for dir in generated_dirs {
+        scan_dirs.push(dir.as_path());
+    }
+    for dir in scan_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
             if !entry.file_type().is_file() {
                 continue;
             }
