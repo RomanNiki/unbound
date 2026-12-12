@@ -273,9 +273,21 @@ fn is_text_asset_ext(ext: &str) -> bool {
     const EXTS: &[&str] = &[
         "txt", "json", "bytes", "xml", "csv", "yaml", "yml", "html", "htm", "fnt", "md", "crt",
         "key", "pem", "cer", "der", "csr", "ini", "cfg", "conf", "plist", "tsv", "svg", "uss",
-        "uxml", "cginc", "hlsl", "glsl", "lua",
+        "tss", "uxml", "cginc", "hlsl", "glsl", "lua",
     ];
     EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+fn text_asset_kind(ext: &str) -> &'static str {
+    if ext.eq_ignore_ascii_case("uxml") {
+        "uxml"
+    } else if ext.eq_ignore_ascii_case("uss") {
+        "uss"
+    } else if ext.eq_ignore_ascii_case("tss") {
+        "tss"
+    } else {
+        "text"
+    }
 }
 
 fn is_font_asset_ext(ext: &str) -> bool {
@@ -644,7 +656,7 @@ pub fn pack_ios_assets_with_scripted(
                 let out_file = raw_out.join(format!("{guid}.bin"));
                 fs::write(&out_file, bytes)?;
                 raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some("text");
+                packed_kind = Some(text_asset_kind(&ext));
             }
         } else if is_font_asset_ext(&ext) {
             if let Ok(bytes) = fs::read(path) {
@@ -729,7 +741,7 @@ pub fn pack_ios_assets_with_scripted(
             {
                 fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
                 raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some("text");
+                packed_kind = Some(text_asset_kind(&item.ext));
             }
 
             if let Some(kind) = packed_kind {
@@ -1211,8 +1223,7 @@ fn pack_single_texture(
     }
 
     let mut settings = unbound_assets::texture::TextureSettings::read(meta_val, "iPhone");
-    // iOS Metal mobile_lit3d.wgsl unpacks tangent-space XYZ directly (R=X, G=Y, B=Z),
-    // matching Unity iOS UNITY_NO_DXT5nm and flat_normal_texture = [128, 128, 255, 255].
+    // Unity iOS shaders define `UNITY_NO_DXT5nm` and unpack tangent-space XYZ directly (R=X, G=Y, B=Z).
     settings.normal_maps_xyz = true;
     let imported = unbound_assets::texture::import_texture(path, &bytes, meta_val, settings)?;
     let Some(top_mip) = imported.mips.first() else {

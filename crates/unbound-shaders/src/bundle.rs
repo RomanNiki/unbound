@@ -109,6 +109,17 @@ pub fn strip_shaderlab_for_bundle(source: &str) -> String {
     shaderlab::strip_shaderlab_for_bundle(source)
 }
 
+/// Strips a `#<16-hex>` generated-shader content-key suffix from `name`, returning the base
+/// ShaderLab name when present.
+pub fn strip_content_key_suffix(name: &str) -> Option<&str> {
+    let (base, suffix) = name.rsplit_once('#')?;
+    if !base.is_empty() && suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(base)
+    } else {
+        None
+    }
+}
+
 impl PrecompiledShaderBundle {
     /// Encodes this bundle into the versioned LZ4-compressed `shaders.ushader` binary format.
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -159,17 +170,29 @@ impl PrecompiledShaderBundle {
         &self,
         rules: Option<shaderlab::SelectionRules>,
     ) -> shaderlab::ShaderIndex {
-        let entries: Vec<(String, PathBuf, String)> = self
-            .shaders
-            .iter()
-            .map(|s| {
-                (
-                    s.name.clone(),
+        let mut seen: HashSet<String> = HashSet::with_capacity(self.shaders.len());
+        let mut entries: Vec<(String, PathBuf, String)> = Vec::with_capacity(self.shaders.len());
+        for s in &self.shaders {
+            seen.insert(s.name.clone());
+            entries.push((
+                s.name.clone(),
+                PathBuf::from(&s.virtual_path),
+                s.stripped_shaderlab.clone(),
+            ));
+        }
+        // Register base-name aliases for generated shaders (e.g. `Shader Graphs/Example#...`
+        // -> `Shader Graphs/Example`) when no unhashed shader with that exact name exists.
+        for s in &self.shaders {
+            if let Some(base) = strip_content_key_suffix(&s.name)
+                && seen.insert(base.to_string())
+            {
+                entries.push((
+                    base.to_string(),
                     PathBuf::from(&s.virtual_path),
                     s.stripped_shaderlab.clone(),
-                )
-            })
-            .collect();
+                ));
+            }
+        }
         shaderlab::ShaderIndex::from_in_memory(entries, rules)
     }
 }
@@ -228,15 +251,27 @@ impl PrecompiledShaderIndex {
                     uav_formats: v.uav_formats.clone(),
                     compiled: compiled.clone(),
                 });
+            let base_alias = strip_content_key_suffix(&v.shader_name).map(str::to_string);
             by_shader_name
                 .entry(v.shader_name)
                 .or_default()
                 .push(IndexedVariant {
-                    keywords: v.keywords,
+                    keywords: v.keywords.clone(),
                     linear: v.linear,
-                    uav_formats: v.uav_formats,
-                    compiled,
+                    uav_formats: v.uav_formats.clone(),
+                    compiled: compiled.clone(),
                 });
+            if let Some(base) = base_alias {
+                by_shader_name
+                    .entry(base)
+                    .or_default()
+                    .push(IndexedVariant {
+                        keywords: v.keywords,
+                        linear: v.linear,
+                        uav_formats: v.uav_formats,
+                        compiled,
+                    });
+            }
         }
 
         let mut compute_exact = HashMap::with_capacity(bundle.compute_kernels.len());
@@ -264,6 +299,15 @@ impl PrecompiledShaderIndex {
                 let g = guid.to_ascii_lowercase();
                 shader_guid_by_name.insert(s.name.clone(), g.clone());
                 shader_name_by_guid.insert(g, s.name.clone());
+            }
+        }
+        for s in &bundle.shaders {
+            if let Some(guid) = &s.guid
+                && let Some(base) = strip_content_key_suffix(&s.name)
+            {
+                shader_guid_by_name
+                    .entry(base.to_string())
+                    .or_insert_with(|| guid.to_ascii_lowercase());
             }
         }
 
@@ -558,5 +602,76 @@ mod tests {
             .lookup_graphics("Test/Simple", &prog, &[], false, &[])
             .unwrap();
         assert_eq!(gamma_fb.vertex, "// vs base_linear");
+    }
+
+    #[test]
+    fn strip_content_key_suffix_and_base_name_alias() {
+        assert_eq!(
+            strip_content_key_suffix("Shader Graphs/Example#0123456789abcdef"),
+            Some("Shader Graphs/Example")
+        );
+        assert_eq!(
+            strip_content_key_suffix("Shader Graphs/Example#ABCDEF0123456789"),
+            Some("Shader Graphs/Example")
+        );
+        assert_eq!(
+            strip_content_key_suffix("Shader Graphs/Example#short"),
+            None
+        );
+        assert_eq!(
+            strip_content_key_suffix("Shader Graphs/Example#0123456789abcdeg"),
+            None
+        );
+        assert_eq!(strip_content_key_suffix("Shader Graphs/Example"), None);
+        assert_eq!(strip_content_key_suffix("#0123456789abcdef"), None);
+
+        let src = r#"Shader "Shader Graphs/Example#0123456789abcdef" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="UniversalForward" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let stripped = strip_shaderlab_for_bundle(src);
+        let parsed = shaderlab::ShaderLab::parse_file(src, std::path::Path::new("Example.shader"))
+            .expect("parse");
+        let key = program_key(
+            parsed.passes[0].program.as_ref().unwrap().cg,
+            &parsed.passes[0].program.as_ref().unwrap().code,
+        );
+        let bundle = PrecompiledShaderBundle {
+            device: "Metal".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![PackedShaderEntry {
+                name: "Shader Graphs/Example#0123456789abcdef".to_string(),
+                guid: Some("deadbeef".to_string()),
+                virtual_path: "precompiled/Example.shader".to_string(),
+                stripped_shaderlab: stripped,
+            }],
+            variants: vec![PrecompiledVariant {
+                shader_name: "Shader Graphs/Example#0123456789abcdef".to_string(),
+                program_key: key,
+                keywords: vec![],
+                linear: true,
+                uav_formats: vec![],
+                compiled: dummy_compiled("aliased_base", &[]),
+            }],
+            compute_kernels: vec![],
+        };
+
+        let mut shader_idx =
+            bundle.build_shader_index(Some(shaderlab::SelectionRules::Unity6000_0));
+        assert!(shader_idx.get("Shader Graphs/Example").is_some());
+        let precompiled = PrecompiledShaderIndex::from_bundle(bundle);
+        assert_eq!(
+            precompiled.shader_guid("Shader Graphs/Example"),
+            Some("deadbeef")
+        );
     }
 }

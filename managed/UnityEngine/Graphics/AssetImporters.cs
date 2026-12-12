@@ -167,6 +167,8 @@ namespace Unbound.Runtime
             var name = declared ?? System.IO.Path.GetFileNameWithoutExtension(info.Path);
             if (info.Path.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) && declared == null)
             {
+                if (!name.Contains('/'))
+                    name = "Shader Graphs/" + name;
                 source = ShaderLab.SynthesizeFromShaderGraph(name, source);
                 declared = name;
             }

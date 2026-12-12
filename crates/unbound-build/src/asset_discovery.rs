@@ -96,13 +96,13 @@ pub fn is_excluded_runtime_asset(path: &Path) -> bool {
     )
 }
 
-/// Scans `bytes` for Unity YAML `guid: <32-hex>` references and appends lowercase GUID strings.
+/// Scans `bytes` for Unity YAML (`guid: <32-hex>`) and UI Toolkit URL (`guid=<32-hex>`)
+/// references and appends parsed GUIDs.
 pub fn scan_guid_references(bytes: &[u8], out: &mut Vec<Guid>) {
-    let needle = b"guid:";
     let mut i = 0;
-    while i + needle.len() < bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let mut j = i + needle.len();
+    while i + 5 < bytes.len() {
+        if &bytes[i..i + 4] == b"guid" && matches!(bytes[i + 4], b':' | b'=') {
+            let mut j = i + 5;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -157,6 +157,7 @@ fn should_scan_body_for_guids(path: &Path) -> bool {
                 | "vfx"
                 | "uxml"
                 | "uss"
+                | "tss"
                 | "inputactions"
                 | "json"
         )
@@ -429,12 +430,14 @@ mod tests {
     fn scan_guid_references_extracts_32_hex_guids() {
         let yaml = b"m_Material: {fileID: 2100000, guid: AABBCCDD11223344556677889900aabb, type: 2}\n\
                      m_Script: {fileID: 11500000, guid:   0123456789abcdef0123456789abcdef, type: 3}\n\
+                     url(\"project://database/Assets/UI.png?fileID=2800000&amp;guid=fedcba9876543210fedcba9876543210&amp;type=3\")\n\
                      short: {guid: 1234}\n";
         let mut out = Vec::new();
         scan_guid_references(yaml, &mut out);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 3);
         assert_eq!(out[0].to_string(), "aabbccdd11223344556677889900aabb");
         assert_eq!(out[1].to_string(), "0123456789abcdef0123456789abcdef");
+        assert_eq!(out[2].to_string(), "fedcba9876543210fedcba9876543210");
     }
 
     #[test]
