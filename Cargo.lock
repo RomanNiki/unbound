@@ -5429,7 +5429,9 @@ dependencies = [
  "unbound-jobs",
  "unbound-mobile-runtime",
  "unbound-plugin-api",
+ "unbound-render",
  "unbound-scene",
+ "unbound-shaders",
  "unbound-world",
  "unbound-yaml",
  "wgpu",
@@ -5692,7 +5694,6 @@ dependencies = [
  "unbound-audio",
  "unbound-bundle",
  "unbound-scene",
- "wgpu",
 ]
 
 [[package]]

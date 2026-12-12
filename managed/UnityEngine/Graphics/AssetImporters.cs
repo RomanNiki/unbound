@@ -416,7 +416,7 @@ namespace Unbound.Runtime
             return result;
         }
 
-        static List<(long FileId, Sprite Sprite)> ParseImportedSpritesAot(Texture2D texture, string fallbackName, string json)
+        internal static List<(long FileId, Sprite Sprite)> ParseImportedSpritesAot(Texture2D texture, string fallbackName, string json)
         {
             var result = new List<(long, Sprite)>();
             if (string.IsNullOrEmpty(json)) return result;

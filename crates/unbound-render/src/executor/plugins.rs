@@ -238,7 +238,7 @@ fn external_format(format: gl_interop::InternalFormat) -> Option<i32> {
 
 /// A render buffer pointer (`RenderBuffer.GetNativeRenderBufferPtr`, managed `NativePlugins`):
 /// its render texture's handle and whether it is the depth buffer.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(super) fn render_buffer(pointer: u64) -> (u64, bool) {
     const BASE: u64 = 0x5500_0000_0000_0000;
     let rest = pointer.wrapping_sub(BASE);

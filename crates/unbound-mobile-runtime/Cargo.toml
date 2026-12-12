@@ -3,11 +3,7 @@ name = "unbound-mobile-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared platform-neutral mobile engine runtime (rendering state, frustum culling, draw sorting/batching, lighting/shadows, skybox, particles, software audio mixer, bundles/assets, input & lifecycle) for Android and iOS"
-
-[features]
-default = []
-wgpu = ["dep:wgpu"]
+description = "Shared platform-neutral mobile engine runtime (software audio mixer, bundles/assets, input & lifecycle) for Android and iOS"
 
 [dependencies]
 anyhow.workspace = true
@@ -19,4 +15,3 @@ tracing.workspace = true
 unbound-audio.workspace = true
 unbound-bundle.workspace = true
 unbound-scene.workspace = true
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"], optional = true }

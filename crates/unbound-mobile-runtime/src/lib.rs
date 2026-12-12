@@ -1,17 +1,11 @@
 //! Platform-neutral mobile engine runtime shared by `unbound-android` and `unbound-ios`.
 //!
-//! Owns all shared mobile rendering orchestration, frustum culling, draw sorting & batching,
-//! 3D lighting & directional shadow frustum packing, skybox geometry, software audio mixing &
-//! clip decoding, UnityFS AssetBundle & binary asset decoding, multi-touch/safe-area/cutout
-//! input state, and lifecycle/message queues.
+//! Owns software audio mixing & clip decoding, UnityFS AssetBundle & binary asset decoding,
+//! multi-touch/safe-area/cutout input state, and lifecycle/message queues. Rendering lives in
+//! the unified `unbound-render` crate.
 
 pub mod assets;
 pub mod audio;
-pub mod batching;
 pub mod bundles;
-pub mod culling;
 pub mod input;
 pub mod lifecycle;
-pub mod lighting;
-pub mod render_state;
-pub mod skybox;
