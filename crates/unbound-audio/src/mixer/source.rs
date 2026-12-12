@@ -797,6 +797,8 @@ impl Source {
                 prev.state.main != voice_state::NONE
                     || prev.state.one_shots > 0
                     || prev.state.has_channel != 0
+                    || prev.state.is_virtual != i32::from(self.params.clip != 0 || self.played)
+                    || prev.state.position.to_bits() != self.pending_position.to_bits()
                     || prev.active_main_clip != 0
                     || prev.active_multichannel_one_shot
                     || prev.input_rejected

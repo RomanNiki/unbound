@@ -1677,3 +1677,84 @@ fn rt_publish_with_many_idle_sources_tracks_active_transitions_without_allocatin
     assert_eq!(engine.source_state(150).main, voice_state::NONE);
     assert_eq!(engine.source_state(150).is_virtual, 1);
 }
+
+#[test]
+fn rt_component_source_publishes_virtual_state_after_natural_completion() {
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.add_clip(1, Clip::new(1, 48000, vec![0.25; 2048]));
+
+    // Register a component source (`FILTER` enables component_playback so `completed_main` stays
+    // populated until `update_suspension()` clears it on a subsequent `frame()`).
+    engine.update_source(
+        7,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::FILTER,
+            ..Default::default()
+        },
+    );
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 1024 * 2];
+    render(&mut out, 2);
+
+    assert_eq!(
+        engine.source_command(
+            7,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    let _ = engine.frame(&frame_pkt);
+
+    // Render 2 blocks (2048 frames) so the non-looping clip finishes naturally at `end == T`.
+    render(&mut out, 2);
+    render(&mut out, 2);
+
+    // Tick 1 after completion (`mixer.frames == T`): `update_suspension()` releases the stream
+    // while retaining `completed_main`, so `has_channel == 0` and `is_virtual == 0`.
+    let _ = engine.frame(&frame_pkt);
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(allocations::finish(), 0, "post-completion tick 1 allocated");
+    let pub_after_tick1 = engine.source_state(7);
+    let mix_after_tick1 = engine.mixer().source_state(7);
+    assert_eq!(pub_after_tick1.main, mix_after_tick1.main);
+    assert_eq!(pub_after_tick1.has_channel, mix_after_tick1.has_channel);
+    assert_eq!(pub_after_tick1.is_virtual, mix_after_tick1.is_virtual);
+    assert_eq!(
+        pub_after_tick1.position.to_bits(),
+        mix_after_tick1.position.to_bits()
+    );
+
+    // Tick 2 after completion (`mixer.frames > T`): `update_suspension()` clears `completed_main`,
+    // transitioning the idle source back to `is_virtual == 1`. PublishedState must match Mixer.
+    let _ = engine.frame(&frame_pkt);
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(allocations::finish(), 0, "post-completion tick 2 allocated");
+    let pub_after_tick2 = engine.source_state(7);
+    let mix_after_tick2 = engine.mixer().source_state(7);
+    assert_eq!(pub_after_tick2.main, voice_state::NONE);
+    assert_eq!(pub_after_tick2.has_channel, 0);
+    assert_eq!(pub_after_tick2.is_virtual, 1);
+    assert_eq!(pub_after_tick2.main, mix_after_tick2.main);
+    assert_eq!(pub_after_tick2.has_channel, mix_after_tick2.has_channel);
+    assert_eq!(pub_after_tick2.is_virtual, mix_after_tick2.is_virtual);
+    assert_eq!(
+        pub_after_tick2.position.to_bits(),
+        mix_after_tick2.position.to_bits()
+    );
+}
