@@ -12,6 +12,8 @@ using UnityEditor.UIElements;
 using UnityEngine;
 using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
+using EditorSession = Unbound.Editor.EditorSession;
+using EditorGuiStream = Unbound.Editor.EditorGuiStream;
 
 namespace Unbound.Host;
 
@@ -88,7 +90,7 @@ public static unsafe class EditorGuiNativeBridge
 
     sealed class CachedInspectorEditor
     {
-        internal Editor? Editor;
+        internal UnityEditor.Editor? Editor;
         internal Object? Target;
         internal Type? EditorType;
         internal VisualElement? UitkRoot;
@@ -870,7 +872,7 @@ public static unsafe class EditorGuiNativeBridge
 
     static bool IsBuiltInRenderPipelineEditor(Type? editorType)
     {
-        for (var t = editorType; t != null && t != typeof(Editor); t = t.BaseType)
+        for (var t = editorType; t != null && t != typeof(UnityEditor.Editor); t = t.BaseType)
         {
             string ns = t.Namespace ?? "";
             if (ns.StartsWith("UnityEditor.Rendering.", StringComparison.Ordinal)
@@ -960,8 +962,8 @@ public static unsafe class EditorGuiNativeBridge
             ClearCustomEditorCache();
 
         var editor = explicitEditorType != null
-            ? Editor.CreateEditor(target, explicitEditorType)
-            : Editor.CreateEditor(target);
+            ? UnityEditor.Editor.CreateEditor(target, explicitEditorType)
+            : UnityEditor.Editor.CreateEditor(target);
         if (editor == null) return null;
 
         var entry = new CachedInspectorEditor
@@ -997,7 +999,7 @@ public static unsafe class EditorGuiNativeBridge
         Type? customEditorType = CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
         bool isBuiltinRp = IsBuiltInRenderPipelineEditor(customEditorType);
         bool isUserCustomEditor = customEditorType != null
-            && customEditorType.Assembly != typeof(Editor).Assembly
+            && customEditorType.Assembly != typeof(UnityEditor.Editor).Assembly
             && !isBuiltinRp;
         bool hasCustomDrawer = !isUserCustomEditor && HasCustomPropertyDrawer(target);
 
