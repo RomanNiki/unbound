@@ -1,0 +1,910 @@
+diff --git a/wgpu-hal/src/metal/pipeline_cache.rs b/wgpu-hal/src/metal/pipeline_cache.rs
+index e7d6711569..d7bf2b1208 100644
+--- a/wgpu-hal/src/metal/pipeline_cache.rs
++++ b/wgpu-hal/src/metal/pipeline_cache.rs
+@@ -10,7 +10,10 @@ use core::{
+     sync::atomic::{AtomicBool, AtomicU64, Ordering},
+ };
+ use std::{
++    io::Write as _,
+     path::{Path, PathBuf},
++    process::{Command, Stdio},
++    sync::OnceLock,
+     thread::{self, JoinHandle},
+     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+ };
+@@ -42,8 +45,23 @@ const MAX_SHARD_FILES: usize = 16;
+ const MAX_SHARD_BYTES: u64 = 128 * 1024 * 1024;
+ /// File extension for serialized Metal binary archive shards.
+ const SHARD_EXTENSION: &str = "binarchive";
++/// Subdirectory under a binary-archive cache key directory storing persisted `.mlib` libraries.
++const LIB_CACHE_SUBDIR: &str = "msl-lib-v1";
++/// Container format version for persisted compiled `MTLLibrary` payloads.
++const LIB_CACHE_FORMAT_VERSION: u32 = 1;
++/// Container header magic bytes (`UNBMLIB\0`).
++const LIB_CACHE_MAGIC: [u8; 8] = *b"UNBMLIB\0";
++/// Fixed binary container header length in bytes.
++const LIB_CACHE_HEADER_LEN: usize = 48;
++/// File extension for persisted compiled Metal shader libraries.
++const LIB_CACHE_EXTENSION: &str = "mlib";
++/// Maximum number of persisted `.mlib` files retained per cache key directory.
++const MAX_LIB_CACHE_FILES: usize = 4096;
++/// Maximum total bytes of persisted `.mlib` files retained per cache key directory (256 MiB).
++const MAX_LIB_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+ 
+ static SHARD_SEQ: AtomicU64 = AtomicU64::new(0);
++static LIB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Snapshot of Metal pipeline & shader library cache activity for diagnostics and tests.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+@@ -58,6 +76,7 @@ pub struct MetalPipelineCacheStats {
+     pub archive_add_errors: u64,
+     pub archive_flushes: u64,
+     pub library_hits: u64,
++    pub library_disk_hits: u64,
+     pub library_misses: u64,
+     pub render_pso_compile_ns: u64,
+     pub compute_pso_compile_ns: u64,
+@@ -76,6 +95,7 @@ struct AtomicStats {
+     archive_add_errors: AtomicU64,
+     archive_flushes: AtomicU64,
+     library_hits: AtomicU64,
++    library_disk_hits: AtomicU64,
+     library_misses: AtomicU64,
+     render_pso_compile_ns: AtomicU64,
+     compute_pso_compile_ns: AtomicU64,
+@@ -95,6 +115,7 @@ impl AtomicStats {
+             archive_add_errors: self.archive_add_errors.load(Ordering::Relaxed),
+             archive_flushes: self.archive_flushes.load(Ordering::Relaxed),
+             library_hits: self.library_hits.load(Ordering::Relaxed),
++            library_disk_hits: self.library_disk_hits.load(Ordering::Relaxed),
+             library_misses: self.library_misses.load(Ordering::Relaxed),
+             render_pso_compile_ns: self.render_pso_compile_ns.load(Ordering::Relaxed),
+             compute_pso_compile_ns: self.compute_pso_compile_ns.load(Ordering::Relaxed),
+@@ -305,14 +326,14 @@ fn next_shard_paths(dir: &Path) -> (PathBuf, PathBuf) {
+     (dir.join(tmp_name), dir.join(final_name))
+ }
+ 
+-fn prune_excess_shards(dir: &Path) {
++fn prune_excess_files_by_ext(dir: &Path, ext: &str, max_files: usize, max_bytes: u64) {
+     let Ok(read_dir) = std::fs::read_dir(dir) else {
+         return;
+     };
+-    let mut shards: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
++    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+     for entry in read_dir.flatten() {
+         let path = entry.path();
+-        if path.extension().and_then(|e| e.to_str()) != Some(SHARD_EXTENSION) {
++        if path.extension().and_then(|e| e.to_str()) != Some(ext) {
+             continue;
+         }
+         if let Ok(meta) = entry.metadata() {
+@@ -320,14 +341,14 @@ fn prune_excess_shards(dir: &Path) {
+                 continue;
+             }
+             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+-            shards.push((modified, meta.len(), path));
++            files.push((modified, meta.len(), path));
+         }
+     }
+-    // Keep newest shards first (tie-broken by path descending); remove oldest once cap is exceeded.
+-    shards.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
++    // Keep newest files first (tie-broken by path descending); remove oldest once cap is exceeded.
++    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+     let mut kept_bytes: u64 = 0;
+-    for (idx, (_, size, path)) in shards.into_iter().enumerate() {
+-        if idx >= MAX_SHARD_FILES || kept_bytes.saturating_add(size) > MAX_SHARD_BYTES {
++    for (idx, (_, size, path)) in files.into_iter().enumerate() {
++        if idx >= max_files || kept_bytes.saturating_add(size) > max_bytes {
+             let _ = std::fs::remove_file(&path);
+         } else {
+             kept_bytes = kept_bytes.saturating_add(size);
+@@ -335,9 +356,447 @@ fn prune_excess_shards(dir: &Path) {
+     }
+ }
+ 
++fn prune_excess_shards(dir: &Path) {
++    prune_excess_files_by_ext(dir, SHARD_EXTENSION, MAX_SHARD_FILES, MAX_SHARD_BYTES);
++}
++
++fn disk_library_cache_enabled_env() -> bool {
++    match std::env::var("UNBOUND_METAL_LIB_CACHE") {
++        Ok(val) => {
++            let trimmed = val.trim();
++            !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
++        }
++        Err(_) => true,
++    }
++}
++
++/// Deterministic 128-bit dual-lane FNV-1a / FNV-1 digest with length-prefixed framing.
++fn compute_library_key_digest(
++    format_version: u32,
++    compiler_version: &str,
++    msl_version: u64,
++    preserve_invariance: bool,
++    source: &str,
++) -> [u8; 16] {
++    const OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
++    const PRIME_A: u64 = 0x0000_0100_0000_01b3;
++    const OFFSET_B: u64 = 0x8422_2325_cbf2_9ce4;
++    const PRIME_B: u64 = 0x0000_0100_0000_0163;
++
++    let mut a = OFFSET_A;
++    let mut b = OFFSET_B;
++    let mut feed = |bytes: &[u8]| {
++        let len = (bytes.len() as u64).to_le_bytes();
++        for &byte in len.iter().chain(bytes.iter()) {
++            a ^= u64::from(byte);
++            a = a.wrapping_mul(PRIME_A);
++            b = b.wrapping_mul(PRIME_B);
++            b ^= u64::from(byte);
++        }
++    };
++
++    feed(&format_version.to_le_bytes());
++    feed(compiler_version.as_bytes());
++    feed(&msl_version.to_le_bytes());
++    feed(&[u8::from(preserve_invariance)]);
++    feed(source.as_bytes());
++
++    let mut out = [0u8; 16];
++    out[..8].copy_from_slice(&a.to_le_bytes());
++    out[8..].copy_from_slice(&b.to_le_bytes());
++    out
++}
++
++fn digest_hex(digest: &[u8; 16]) -> String {
++    let mut out = String::with_capacity(32);
++    for byte in digest {
++        use core::fmt::Write as _;
++        let _ = write!(out, "{byte:02x}");
++    }
++    out
++}
++
++fn payload_checksum32(payload: &[u8]) -> u32 {
++    const OFFSET: u32 = 0x811c_9dc5;
++    const PRIME: u32 = 0x0100_0193;
++    let mut hash = OFFSET;
++    for &byte in payload {
++        hash ^= u32::from(byte);
++        hash = hash.wrapping_mul(PRIME);
++    }
++    hash
++}
++
++fn encode_cached_library(
++    msl_version: u64,
++    preserve_invariance: bool,
++    key_digest: &[u8; 16],
++    metallib_payload: &[u8],
++) -> Result<Vec<u8>, &'static str> {
++    let payload_len =
++        u32::try_from(metallib_payload.len()).map_err(|_| "metallib payload exceeds u32 length")?;
++    let checksum = payload_checksum32(metallib_payload);
++    let mut out = Vec::with_capacity(LIB_CACHE_HEADER_LEN + metallib_payload.len());
++    out.extend_from_slice(&LIB_CACHE_MAGIC);
++    out.extend_from_slice(&LIB_CACHE_FORMAT_VERSION.to_le_bytes());
++    out.extend_from_slice(&msl_version.to_le_bytes());
++    out.push(u8::from(preserve_invariance));
++    out.extend_from_slice(&[0u8; 3]);
++    out.extend_from_slice(key_digest);
++    out.extend_from_slice(&payload_len.to_le_bytes());
++    out.extend_from_slice(&checksum.to_le_bytes());
++    debug_assert_eq!(out.len(), LIB_CACHE_HEADER_LEN);
++    out.extend_from_slice(metallib_payload);
++    Ok(out)
++}
++
++fn decode_cached_library<'a>(
++    bytes: &'a [u8],
++    expected_msl_version: u64,
++    expected_preserve_invariance: bool,
++    expected_key_digest: &[u8; 16],
++) -> Result<&'a [u8], &'static str> {
++    if bytes.len() < LIB_CACHE_HEADER_LEN {
++        return Err("cached library file is truncated");
++    }
++    if bytes[0..8] != LIB_CACHE_MAGIC {
++        return Err("cached library magic mismatch");
++    }
++    let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
++    if format_version != LIB_CACHE_FORMAT_VERSION {
++        return Err("cached library format version mismatch");
++    }
++    let msl_version = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
++    if msl_version != expected_msl_version {
++        return Err("cached library MSL version mismatch");
++    }
++    let preserve_invariance = match bytes[20] {
++        0 => false,
++        1 => true,
++        _ => return Err("cached library preserve_invariance flag is invalid"),
++    };
++    if preserve_invariance != expected_preserve_invariance {
++        return Err("cached library preserve_invariance mismatch");
++    }
++    if &bytes[24..40] != expected_key_digest {
++        return Err("cached library key digest mismatch");
++    }
++    let payload_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
++    let expected_checksum = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
++    let payload = &bytes[LIB_CACHE_HEADER_LEN..];
++    if payload.len() != payload_len || payload.is_empty() {
++        return Err("cached library payload length mismatch");
++    }
++    if payload_checksum32(payload) != expected_checksum {
++        return Err("cached library payload checksum mismatch");
++    }
++    Ok(payload)
++}
++
++/// Converts a raw `MTLLanguageVersion` (`(major << 16) | minor`) to the `metal` CLI `-std=` flag.
++fn msl_std_flag(msl_version_raw: u64) -> String {
++    let major = (msl_version_raw >> 16) & 0xffff;
++    let minor = msl_version_raw & 0xffff;
++    if major >= 3 {
++        format!("-std=metal{major}.{minor}")
++    } else {
++        format!("-std=macos-metal{major}.{minor}")
++    }
++}
++
++#[derive(Clone)]
++struct MetalCompilerToolchain {
++    metal_bin: PathBuf,
++    version: String,
++}
++
++impl MetalCompilerToolchain {
++    #[cfg(target_os = "macos")]
++    fn detect() -> Option<&'static Self> {
++        static TOOLCHAIN: OnceLock<Option<MetalCompilerToolchain>> = OnceLock::new();
++        TOOLCHAIN
++            .get_or_init(|| {
++                let find_out = Command::new("xcrun")
++                    .args(["-sdk", "macosx", "-find", "metal"])
++                    .stdin(Stdio::null())
++                    .stdout(Stdio::piped())
++                    .stderr(Stdio::null())
++                    .output()
++                    .ok()?;
++                if !find_out.status.success() {
++                    return None;
++                }
++                let bin_str = String::from_utf8(find_out.stdout).ok()?;
++                let metal_bin = PathBuf::from(bin_str.trim());
++                if !metal_bin.is_file() {
++                    return None;
++                }
++                let ver_out = Command::new(&metal_bin)
++                    .arg("--version")
++                    .stdin(Stdio::null())
++                    .stdout(Stdio::piped())
++                    .stderr(Stdio::piped())
++                    .output()
++                    .ok()?;
++                if !ver_out.status.success() {
++                    return None;
++                }
++                let version = String::from_utf8_lossy(&ver_out.stdout)
++                    .lines()
++                    .next()
++                    .unwrap_or("")
++                    .trim()
++                    .to_string();
++                if version.is_empty() {
++                    return None;
++                }
++                Some(MetalCompilerToolchain { metal_bin, version })
++            })
++            .as_ref()
++    }
++
++    #[cfg(not(target_os = "macos"))]
++    fn detect() -> Option<&'static Self> {
++        None
++    }
++
++    fn compile_to_metallib(
++        &self,
++        msl_version_raw: u64,
++        preserve_invariance: bool,
++        source: &str,
++        tmp_metallib_path: &Path,
++    ) -> Result<Vec<u8>, String> {
++        let mut cmd = Command::new(&self.metal_bin);
++        cmd.arg("-x")
++            .arg("metal")
++            .arg(msl_std_flag(msl_version_raw));
++        if preserve_invariance {
++            cmd.arg("-fpreserve-invariance");
++        }
++        cmd.arg("-o")
++            .arg(tmp_metallib_path)
++            .arg("-")
++            .stdin(Stdio::piped())
++            .stdout(Stdio::null())
++            .stderr(Stdio::piped());
++
++        let mut child = cmd
++            .spawn()
++            .map_err(|err| format!("spawning metal compiler: {err}"))?;
++        if let Some(mut stdin) = child.stdin.take() {
++            if let Err(err) = stdin.write_all(source.as_bytes()) {
++                let _ = child.wait();
++                let _ = std::fs::remove_file(tmp_metallib_path);
++                return Err(format!("writing MSL to metal compiler stdin: {err}"));
++            }
++        }
++        let output = child
++            .wait_with_output()
++            .map_err(|err| format!("waiting on metal compiler: {err}"))?;
++        if !output.status.success() {
++            let _ = std::fs::remove_file(tmp_metallib_path);
++            let stderr = String::from_utf8_lossy(&output.stderr);
++            return Err(format!(
++                "metal compiler failed ({}): {}",
++                output.status,
++                stderr.trim()
++            ));
++        }
++        let payload = std::fs::read(tmp_metallib_path).map_err(|err| {
++            format!(
++                "reading compiled metallib at {}: {err}",
++                tmp_metallib_path.display()
++            )
++        });
++        let _ = std::fs::remove_file(tmp_metallib_path);
++        payload
++    }
++}
++
++struct DiskLibraryStore {
++    dir: PathBuf,
++    toolchain: MetalCompilerToolchain,
++    written_since_prune: AtomicU64,
++}
++
++impl DiskLibraryStore {
++    fn open(dir: PathBuf) -> Option<Arc<Self>> {
++        if !disk_library_cache_enabled_env() {
++            return None;
++        }
++        let toolchain = MetalCompilerToolchain::detect()?.clone();
++        if let Err(err) = std::fs::create_dir_all(&dir) {
++            log::warn!(
++                "failed to create Metal library cache directory {}: {err}",
++                dir.display()
++            );
++            return None;
++        }
++        prune_excess_files_by_ext(
++            &dir,
++            LIB_CACHE_EXTENSION,
++            MAX_LIB_CACHE_FILES,
++            MAX_LIB_CACHE_BYTES,
++        );
++
++        Some(Arc::new(Self {
++            dir,
++            toolchain,
++            written_since_prune: AtomicU64::new(0),
++        }))
++    }
++
++    fn key_digest(
++        &self,
++        msl_version_raw: u64,
++        preserve_invariance: bool,
++        source: &str,
++    ) -> [u8; 16] {
++        compute_library_key_digest(
++            LIB_CACHE_FORMAT_VERSION,
++            &self.toolchain.version,
++            msl_version_raw,
++            preserve_invariance,
++            source,
++        )
++    }
++
++    fn entry_path(&self, digest: &[u8; 16]) -> PathBuf {
++        self.dir
++            .join(format!("{}.{LIB_CACHE_EXTENSION}", digest_hex(digest)))
++    }
++
++    fn try_load(
++        &self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        msl_version_raw: u64,
++        preserve_invariance: bool,
++        digest: &[u8; 16],
++    ) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
++        let path = self.entry_path(digest);
++        let bytes = match std::fs::read(&path) {
++            Ok(bytes) => bytes,
++            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
++            Err(err) => {
++                log::warn!(
++                    "failed to read cached Metal library at {}: {err}; removing entry",
++                    path.display()
++                );
++                let _ = std::fs::remove_file(&path);
++                return None;
++            }
++        };
++        let payload =
++            match decode_cached_library(&bytes, msl_version_raw, preserve_invariance, digest) {
++                Ok(payload) => payload,
++                Err(reason) => {
++                    log::warn!(
++                        "invalid cached Metal library at {} ({reason}); removing entry",
++                        path.display()
++                    );
++                    let _ = std::fs::remove_file(&path);
++                    return None;
++                }
++            };
++        match super::library_from_metallib::new_library_from_metallib_bytes(device, payload) {
++            Ok(library) => Some(library),
++            Err(err) => {
++                log::warn!(
++                    "Metal rejected cached library at {}: {err}; removing entry",
++                    path.display()
++                );
++                let _ = std::fs::remove_file(&path);
++                return None;
++            }
++        }
++    }
++
++    /// Compiles `source` via the Metal offline compiler, persists the validated `.mlib` container
++    /// atomically to disk, and loads the resulting `MTLLibrary` so its AIR identity matches
++    /// subsequent warm disk loads for `MTLBinaryArchive` PSO hits.
++    fn compile_persist_and_load(
++        &self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        digest: &[u8; 16],
++        msl_version_raw: u64,
++        preserve_invariance: bool,
++        source: &str,
++    ) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
++        let seq = LIB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
++        let pid = std::process::id();
++        let hex = digest_hex(digest);
++        let tmp_metallib = self.dir.join(format!(".{hex}.{pid}.{seq}.metallib.tmp"));
++        let tmp_mlib = self.dir.join(format!(".{hex}.{pid}.{seq}.mlib.tmp"));
++        let final_path = self.entry_path(digest);
++
++        let payload = match self.toolchain.compile_to_metallib(
++            msl_version_raw,
++            preserve_invariance,
++            source,
++            &tmp_metallib,
++        ) {
++            Ok(payload) => payload,
++            Err(err) => {
++                log::debug!(
++                    "Metal offline library compile failed; falling back to runtime compiler: {err}"
++                );
++                return None;
++            }
++        };
++
++        let library = match super::library_from_metallib::new_library_from_metallib_bytes(
++            device, &payload,
++        ) {
++            Ok(library) => library,
++            Err(err) => {
++                log::debug!(
++                        "Metal rejected freshly compiled metallib; falling back to runtime compiler: {err}"
++                    );
++                return None;
++            }
++        };
++
++        if let Ok(encoded) =
++            encode_cached_library(msl_version_raw, preserve_invariance, digest, &payload)
++        {
++            if let Err(err) = std::fs::write(&tmp_mlib, &encoded) {
++                let _ = std::fs::remove_file(&tmp_mlib);
++                log::debug!(
++                    "writing temp cached Metal library {}: {err}",
++                    tmp_mlib.display()
++                );
++            } else if let Err(err) = std::fs::rename(&tmp_mlib, &final_path) {
++                let _ = std::fs::remove_file(&tmp_mlib);
++                log::debug!(
++                    "renaming cached Metal library to {}: {err}",
++                    final_path.display()
++                );
++            } else {
++                self.written_since_prune.fetch_add(1, Ordering::Relaxed);
++            }
++        }
++
++        Some(library)
++    }
++
++    fn prune_if_dirty(&self) {
++        if self.written_since_prune.swap(0, Ordering::Relaxed) > 0 {
++            prune_excess_files_by_ext(
++                &self.dir,
++                LIB_CACHE_EXTENSION,
++                MAX_LIB_CACHE_FILES,
++                MAX_LIB_CACHE_BYTES,
++            );
++        }
++    }
++}
++
+ struct MetalPipelineCacheInner {
+     libraries: Mutex<LibraryCache>,
+     library_cache_enabled: AtomicBool,
++    /// Persistent content-hashed `.mlib` disk cache for compiled `MTLLibrary` payloads.
++    disk_libs: RwLock<Option<Arc<DiskLibraryStore>>>,
+     /// Immutable read-only `MTLBinaryArchive` shards loaded from disk (or freshly flushed).
+     /// Swapped as a whole `Arc<Vec<_>>` so PSO lookups never block on disk serialization.
+     read_archives: RwLock<Arc<Vec<SendSyncBinaryArchive>>>,
+@@ -356,6 +815,7 @@ impl MetalPipelineCacheInner {
+         Self {
+             libraries: Mutex::new(LibraryCache::default()),
+             library_cache_enabled: AtomicBool::new(true),
++            disk_libs: RwLock::new(None),
+             read_archives: RwLock::new(Arc::new(Vec::new())),
+             write_archive: RwLock::new(None),
+             flush_mutex: Mutex::new(()),
+@@ -568,6 +1028,9 @@ impl Drop for MetalPipelineCache {
+             let _ = handle.join();
+         }
+         let _ = self.inner.flush_if_dirty();
++        if let Some(store) = self.inner.disk_libs.write().take() {
++            store.prune_if_dirty();
++        }
+     }
+ }
+ 
+@@ -608,9 +1071,10 @@ impl MetalPipelineCache {
+         let l_p95 = percentile_ms(&mut p.library_ns, 95.0);
+         let l_max = percentile_ms(&mut p.library_ns, 100.0);
+         Some(format!(
+-            "Metal PSO profile: render(n={r_n} p50={r_p50:.2}ms p95={r_p95:.2}ms max={r_max:.2}ms total={:.1}ms) compute(n={c_n} p50={c_p50:.2}ms p95={c_p95:.2}ms max={c_max:.2}ms total={:.1}ms) msl_lib(n={l_n} p50={l_p50:.2}ms p95={l_p95:.2}ms max={l_max:.2}ms total={:.1}ms)",
++            "Metal PSO profile: render(n={r_n} p50={r_p50:.2}ms p95={r_p95:.2}ms max={r_max:.2}ms total={:.1}ms) compute(n={c_n} p50={c_p50:.2}ms p95={c_p95:.2}ms max={c_max:.2}ms total={:.1}ms) msl_lib(n={l_n} disk_hits={} p50={l_p50:.2}ms p95={l_p95:.2}ms max={l_max:.2}ms total={:.1}ms)",
+             s.render_pso_compile_ns as f64 / 1_000_000.0,
+             s.compute_pso_compile_ns as f64 / 1_000_000.0,
++            s.library_disk_hits,
+             s.library_compile_ns as f64 / 1_000_000.0,
+         ))
+     }
+@@ -683,7 +1147,9 @@ impl MetalPipelineCache {
+         let loaded_count = loaded.len();
+ 
+         let write = new_empty_archive(device)?;
+-        autoreleasepool(|_| {
++        let lib_dir = dir.join(LIB_CACHE_SUBDIR);
++        let new_disk_libs = DiskLibraryStore::open(lib_dir);
++        let prev_disk_libs = autoreleasepool(|_| {
+             *self.inner.read_archives.write() = Arc::new(loaded);
+             *self.inner.write_archive.write() = Some(WriteArchive {
+                 device: SendSyncDevice(device.clone()),
+@@ -691,8 +1157,12 @@ impl MetalPipelineCache {
+                 archive: write,
+                 entries_added: 0,
+             });
++            core::mem::replace(&mut *self.inner.disk_libs.write(), new_disk_libs)
+         });
+         drop(flush_guard);
++        if let Some(prev) = prev_disk_libs {
++            prev.prune_if_dirty();
++        }
+ 
+         self.inner
+             .stats
+@@ -721,13 +1191,17 @@ impl MetalPipelineCache {
+     }
+ 
+     /// Synchronously serializes any newly compiled PSOs in the active write archive to a new
+-    /// atomic shard file on disk.
++    /// atomic shard file on disk and prunes excess persisted shader libraries if needed.
+     pub(crate) fn flush_binary_archive(&self) -> Result<bool, String> {
+-        self.inner.flush_if_dirty()
++        let flushed = self.inner.flush_if_dirty();
++        if let Some(store) = self.inner.disk_libs.read().clone() {
++            store.prune_if_dirty();
++        }
++        flushed
+     }
+ 
+-    /// Returns a cached `MTLLibrary` for `(msl_version, preserve_invariance, source)` or compiles
+-    /// and caches it via `newLibraryWithSource:options:error:`.
++    /// Returns a cached `MTLLibrary` for `(msl_version, preserve_invariance, source)` from memory
++    /// or the persistent disk cache, or compiles and caches it.
+     pub(crate) fn get_or_compile_library(
+         &self,
+         device: &ProtocolObject<dyn MTLDevice>,
+@@ -752,16 +1226,66 @@ impl MetalPipelineCache {
+             }
+         }
+ 
+-        let start = Instant::now();
+-        let options = MTLCompileOptions::new();
+-        options.setLanguageVersion(msl_version);
+-        if preserve_invariance && available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0)
+-        {
+-            options.setPreserveInvariance(true);
++        let disk_store = if cache_enabled {
++            self.inner.disk_libs.read().clone()
++        } else {
++            None
++        };
++        let disk_digest = disk_store
++            .as_ref()
++            .map(|store| store.key_digest(version_raw, preserve_invariance, source));
++
++        if let (Some(store), Some(digest)) = (&disk_store, disk_digest) {
++            let start = Instant::now();
++            if let Some(library) = store.try_load(device, version_raw, preserve_invariance, &digest)
++            {
++                let elapsed_ns = start.elapsed().as_nanos() as u64;
++                self.inner.record_library_ns(elapsed_ns);
++                self.inner
++                    .stats
++                    .library_hits
++                    .fetch_add(1, Ordering::Relaxed);
++                self.inner
++                    .stats
++                    .library_disk_hits
++                    .fetch_add(1, Ordering::Relaxed);
++                self.inner.libraries.lock().insert(
++                    version_raw,
++                    preserve_invariance,
++                    alloc::borrow::ToOwned::to_owned(source),
++                    library.clone(),
++                );
++                return Ok(library);
++            }
+         }
+ 
+-        let library =
+-            device.newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options));
++        let start = Instant::now();
++        let offline_library = if let (Some(store), Some(digest)) = (&disk_store, disk_digest) {
++            store.compile_persist_and_load(
++                device,
++                &digest,
++                version_raw,
++                preserve_invariance,
++                source,
++            )
++        } else {
++            None
++        };
++
++        let library = match offline_library {
++            Some(library) => Ok(library),
++            None => {
++                let options = MTLCompileOptions::new();
++                options.setLanguageVersion(msl_version);
++                if preserve_invariance
++                    && available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0)
++                {
++                    options.setPreserveInvariance(true);
++                }
++                device
++                    .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
++            }
++        };
+         let elapsed_ns = start.elapsed().as_nanos() as u64;
+         self.inner.record_library_ns(elapsed_ns);
+ 
+@@ -1109,3 +1633,209 @@ impl MetalPipelineCache {
+         Ok(pso)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    struct TempDir(PathBuf);
++
++    impl TempDir {
++        fn new(label: &str) -> Self {
++            let seq = LIB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
++            let dir = std::env::temp_dir().join(format!(
++                "unbound-wgpu-hal-metal-lib-cache-{label}-{}-{seq}",
++                std::process::id()
++            ));
++            let _ = std::fs::remove_dir_all(&dir);
++            std::fs::create_dir_all(&dir).expect("create temp dir");
++            Self(dir)
++        }
++    }
++
++    impl Drop for TempDir {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    #[test]
++    fn library_key_digest_isolates_version_compiler_msl_invariance_and_source() {
++        let base = compute_library_key_digest(1, "Apple metal 1.0", 0x30200, true, "shader_a");
++        assert_eq!(
++            base,
++            compute_library_key_digest(1, "Apple metal 1.0", 0x30200, true, "shader_a")
++        );
++        assert_ne!(
++            base,
++            compute_library_key_digest(2, "Apple metal 1.0", 0x30200, true, "shader_a")
++        );
++        assert_ne!(
++            base,
++            compute_library_key_digest(1, "Apple metal 2.0", 0x30200, true, "shader_a")
++        );
++        assert_ne!(
++            base,
++            compute_library_key_digest(1, "Apple metal 1.0", 0x40000, true, "shader_a")
++        );
++        assert_ne!(
++            base,
++            compute_library_key_digest(1, "Apple metal 1.0", 0x30200, false, "shader_a")
++        );
++        assert_ne!(
++            base,
++            compute_library_key_digest(1, "Apple metal 1.0", 0x30200, true, "shader_b")
++        );
++    }
++
++    #[test]
++    fn msl_std_flag_formats_legacy_and_modern_versions() {
++        assert_eq!(msl_std_flag((2 << 16) | 4), "-std=macos-metal2.4");
++        assert_eq!(msl_std_flag((3 << 16) | 0), "-std=metal3.0");
++        assert_eq!(msl_std_flag((3 << 16) | 1), "-std=metal3.1");
++        assert_eq!(msl_std_flag((3 << 16) | 2), "-std=metal3.2");
++        assert_eq!(msl_std_flag((4 << 16) | 0), "-std=metal4.0");
++    }
++
++    #[test]
++    fn container_roundtrip_and_corruption_rejection() {
++        let msl_ver = (3 << 16) | 2;
++        let digest = compute_library_key_digest(
++            LIB_CACHE_FORMAT_VERSION,
++            "test-compiler",
++            msl_ver,
++            true,
++            "fragment float4 f() { return 0; }",
++        );
++        let payload = b"fake-metallib-payload-bytes";
++        let encoded = encode_cached_library(msl_ver, true, &digest, payload).expect("encode");
++        assert_eq!(
++            decode_cached_library(&encoded, msl_ver, true, &digest).expect("valid decode"),
++            payload
++        );
++
++        // Truncated header.
++        assert!(decode_cached_library(&encoded[..10], msl_ver, true, &digest).is_err());
++
++        // Bad magic.
++        let mut bad_magic = encoded.clone();
++        bad_magic[0] ^= 0xff;
++        assert!(decode_cached_library(&bad_magic, msl_ver, true, &digest).is_err());
++
++        // Wrong format version.
++        let mut bad_ver = encoded.clone();
++        bad_ver[8..12].copy_from_slice(&(LIB_CACHE_FORMAT_VERSION + 1).to_le_bytes());
++        assert!(decode_cached_library(&bad_ver, msl_ver, true, &digest).is_err());
++
++        // Wrong MSL version.
++        assert!(decode_cached_library(&encoded, msl_ver + 1, true, &digest).is_err());
++
++        // Wrong invariance flag.
++        assert!(decode_cached_library(&encoded, msl_ver, false, &digest).is_err());
++
++        // Wrong key digest.
++        let mut wrong_digest = digest;
++        wrong_digest[0] ^= 1;
++        assert!(decode_cached_library(&encoded, msl_ver, true, &wrong_digest).is_err());
++
++        // Corrupted payload byte triggers checksum failure.
++        let mut flipped = encoded.clone();
++        *flipped.last_mut().unwrap() ^= 0x01;
++        assert!(decode_cached_library(&flipped, msl_ver, true, &digest).is_err());
++
++        // Truncated payload triggers length failure.
++        assert!(
++            decode_cached_library(&encoded[..encoded.len() - 1], msl_ver, true, &digest).is_err()
++        );
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn disk_library_cache_roundtrip_and_corrupt_fallback() {
++        let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() else {
++            return;
++        };
++        let Some(toolchain) = MetalCompilerToolchain::detect() else {
++            return;
++        };
++
++        let tmp = TempDir::new("roundtrip");
++        let msl_version = MTLLanguageVersion::Version3_0;
++        let msl_src = r#"
++#include <metal_stdlib>
++using namespace metal;
++vertex float4 vs_cache_test(uint vid [[vertex_id]]) {
++    return float4(float(vid), 0.0, 0.0, 1.0);
++}
++"#;
++
++        // Cold cache: compiles via newLibraryWithSource, persists .mlib in background, drains on flush.
++        {
++            let cache = MetalPipelineCache::new();
++            cache
++                .configure_binary_archive(&device, tmp.0.clone())
++                .expect("configure archive");
++            let lib = cache
++                .get_or_compile_library(&device, msl_version, true, msl_src)
++                .expect("cold compile");
++            assert!(lib
++                .newFunctionWithName(&NSString::from_str("vs_cache_test"))
++                .is_some());
++            let _ = cache.flush_binary_archive();
++            let stats = cache.stats();
++            assert_eq!(stats.library_misses, 1);
++            assert_eq!(stats.library_disk_hits, 0);
++        }
++
++        let digest = compute_library_key_digest(
++            LIB_CACHE_FORMAT_VERSION,
++            &toolchain.version,
++            msl_version.0 as u64,
++            true,
++            msl_src,
++        );
++        let entry_path = tmp
++            .0
++            .join(LIB_CACHE_SUBDIR)
++            .join(format!("{}.{LIB_CACHE_EXTENSION}", digest_hex(&digest)));
++        assert!(entry_path.is_file(), "persisted .mlib should exist on disk");
++
++        // Warm cache: fresh MetalPipelineCache hits disk without calling newLibraryWithSource.
++        {
++            let cache = MetalPipelineCache::new();
++            cache
++                .configure_binary_archive(&device, tmp.0.clone())
++                .expect("configure warm archive");
++            let lib = cache
++                .get_or_compile_library(&device, msl_version, true, msl_src)
++                .expect("warm disk load");
++            assert!(lib
++                .newFunctionWithName(&NSString::from_str("vs_cache_test"))
++                .is_some());
++            let stats = cache.stats();
++            assert_eq!(stats.library_misses, 0);
++            assert_eq!(stats.library_hits, 1);
++            assert_eq!(stats.library_disk_hits, 1);
++        }
++
++        // Corrupt the persisted file: cache removes it, falls back cleanly, and rebuilds on flush.
++        std::fs::write(&entry_path, b"corrupt-mlib-payload").expect("write corrupt entry");
++        {
++            let cache = MetalPipelineCache::new();
++            cache
++                .configure_binary_archive(&device, tmp.0.clone())
++                .expect("configure corrupt archive");
++            let lib = cache
++                .get_or_compile_library(&device, msl_version, true, msl_src)
++                .expect("fallback compile after corruption");
++            assert!(lib
++                .newFunctionWithName(&NSString::from_str("vs_cache_test"))
++                .is_some());
++            let stats = cache.stats();
++            assert_eq!(stats.library_misses, 1);
++            assert_eq!(stats.library_disk_hits, 0);
++            let _ = cache.flush_binary_archive();
++        }
++        assert!(entry_path.is_file(), "rebuilt .mlib should exist on disk");
++    }
++}

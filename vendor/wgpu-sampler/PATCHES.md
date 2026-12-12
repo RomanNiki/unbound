@@ -605,3 +605,25 @@ Verified by `wgpu-core` unit tests and Linux Vulkan/OpenGL rendering probes.
     `same_device`/`check_usage`/`merge_single` checks on prescanned Vulkan indirect/vertex/index
     commands, and uses the atomic `Buffer::create_init_action` fast path for indirect buffers.
 
+## Disk-persisted Metal shader library cache (`native-metal-lib-disk-cache.patch`)
+
+On macOS Metal, `MTLBinaryArchive` caches compiled PSOs across launches, but `Device::load_shader`
+previously kept compiled `MTLLibrary` objects only in memory, forcing synchronous MSL-to-AIR
+recompilation on every warm process launch before PSO lookups could even run.
+
+- `wgpu-hal/src/metal/pipeline_cache.rs`:
+  - Adds a versioned, content-hashed disk store (`msl-lib-v1/*.mlib`) nested inside the device's
+    existing isolated `MTLBinaryArchive` cache directory, keyed by `(format_version,
+    compiler_version, msl_version, preserve_invariance, source)` with an authenticated 48-byte
+    header (magic, version, MSL version, invariance flag, 128-bit digest, payload length, and
+    FNV-1a checksum).
+  - On macOS when the offline `metal` toolchain is available (and `UNBOUND_METAL_LIB_CACHE` is not
+    disabled), cold misses compile MSL via `metal` to AIR `.metallib`, load via
+    `newLibraryWithData` (`new_library_from_metallib_bytes`) so the AIR identity matches warm
+    reloads for `MTLBinaryArchive` PSO hits, and persist atomically (`.tmp` + `rename`) with bounded
+    file/byte pruning and clean fallback to `newLibraryWithSource:options:error:` on any compiler
+    absence, I/O error, version mismatch, or corruption.
+  - Exposes `library_disk_hits` on `MetalPipelineCacheStats` and adds unit tests covering key
+    isolation, container corruption/version rejection, and macOS round-trip disk hits.
+
+
