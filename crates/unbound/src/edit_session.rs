@@ -77,6 +77,8 @@ pub struct EditSession {
     last_play_state_flags: u8,
     last_edit_mouse_buttons: u32,
     last_edit_interaction_sync: Instant,
+    gui_undo_group_open: bool,
+    mcp_undo_group_open: bool,
     gui_bridge: Option<Arc<EditorBridge>>,
     _headless_renderer: Option<unbound_app::HeadlessRenderer>,
 }
@@ -109,6 +111,8 @@ impl EditSession {
             last_play_state_flags: 0,
             last_edit_mouse_buttons: 0,
             last_edit_interaction_sync: Instant::now() - Duration::from_secs(1),
+            gui_undo_group_open: false,
+            mcp_undo_group_open: false,
             gui_bridge,
             _headless_renderer: headless_renderer,
         };
@@ -191,9 +195,13 @@ impl EditSession {
     fn drain_commands(&mut self) {
         while self.pending.is_none() && !self.should_quit {
             if let Some(cmd) = self.mcp.try_recv() {
+                if self.gui_undo_group_open {
+                    self.close_gui_undo_group();
+                }
                 if let Some(bridge) = self.gui_bridge.as_ref() {
                     bridge.invalidate_editors(&cmd.tool);
                 }
+                self.track_mcp_undo_group(&cmd.tool);
                 self.handle_command(cmd);
                 continue;
             }
@@ -204,9 +212,36 @@ impl EditSession {
             else {
                 break;
             };
+            if self.mcp_undo_group_open {
+                self.close_mcp_undo_group();
+            }
             self.exec_native_gui_command(gui_cmd);
         }
         self.drain_native_gui_reads();
+    }
+
+    fn track_mcp_undo_group(&mut self, tool: &str) {
+        match tool {
+            "undo_begin_group" => self.mcp_undo_group_open = true,
+            "undo_end_group" | "play_enter" | "play_stop" | "scene_new" | "scene_open" => {
+                self.mcp_undo_group_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn close_gui_undo_group(&mut self) {
+        self.gui_undo_group_open = false;
+        if let Ok(ffi) = self.game.editor_gui_ffi() {
+            let mut w = BinOpWriter::new();
+            w.write_bool(true);
+            let _ = ffi.execute_op(GuiOpCode::UndoEndGroup, &w.finish());
+        }
+    }
+
+    fn close_mcp_undo_group(&mut self) {
+        self.mcp_undo_group_open = false;
+        let _ = self.exec_managed_raw("undo_end_group", json!({ "collapse": true }));
     }
 
     /// Executes one strongly typed Editor GUI authoring command directly over CoreCLR binary FFI
@@ -274,6 +309,16 @@ impl EditSession {
             _ => {}
         }
 
+        match &command {
+            NativeGuiCommand::UndoBeginGroup { .. } => self.gui_undo_group_open = true,
+            NativeGuiCommand::UndoEndGroup { .. }
+            | NativeGuiCommand::PlayEnter
+            | NativeGuiCommand::PlayStop
+            | NativeGuiCommand::SceneNew { .. }
+            | NativeGuiCommand::SceneOpen { .. } => self.gui_undo_group_open = false,
+            _ => {}
+        }
+
         if matches!(command, NativeGuiCommand::PlayEnter) {
             self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
         } else if matches!(command, NativeGuiCommand::PlayStop) {
@@ -334,16 +379,17 @@ impl EditSession {
                 | NativeGuiCommand::MenuExecute { .. }
                 | NativeGuiCommand::CustomWindowClose { .. }
         );
-        let is_asset_mut = matches!(
-            command,
-            NativeGuiCommand::AssetCreate { .. }
-                | NativeGuiCommand::AssetCopy { .. }
-                | NativeGuiCommand::AssetMove { .. }
-                | NativeGuiCommand::AssetDelete { .. }
-                | NativeGuiCommand::AssetRefresh
-                | NativeGuiCommand::AssetReimport { .. }
-                | NativeGuiCommand::PrefabCreate { .. }
-        );
+        let is_asset_mut = refresh.assets
+            || matches!(
+                command,
+                NativeGuiCommand::AssetCreate { .. }
+                    | NativeGuiCommand::AssetCopy { .. }
+                    | NativeGuiCommand::AssetMove { .. }
+                    | NativeGuiCommand::AssetDelete { .. }
+                    | NativeGuiCommand::AssetRefresh
+                    | NativeGuiCommand::AssetReimport { .. }
+                    | NativeGuiCommand::PrefabCreate { .. }
+            );
         let is_status_sync_only = matches!(
             command,
             NativeGuiCommand::EditorCameraSet { .. }

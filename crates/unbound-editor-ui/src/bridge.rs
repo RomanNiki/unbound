@@ -990,8 +990,10 @@ mod tests {
                         .strip_prefix(manifest_dir)
                         .unwrap_or(&path)
                         .display()
-                        .to_string();
+                        .to_string()
+                        .replace('\\', "/");
                     let mut in_static_guard = false;
+                    let mut guard_brace_depth = 0usize;
                     for (idx, line) in content.lines().enumerate() {
                         let trimmed = line.trim();
                         if rel == "src/bridge.rs"
@@ -1000,8 +1002,22 @@ mod tests {
                             )
                         {
                             in_static_guard = true;
+                            guard_brace_depth = 0;
                         }
-                        if in_static_guard || trimmed.starts_with("//") {
+                        if in_static_guard {
+                            for ch in line.chars() {
+                                if ch == '{' {
+                                    guard_brace_depth += 1;
+                                } else if ch == '}' {
+                                    guard_brace_depth = guard_brace_depth.saturating_sub(1);
+                                    if guard_brace_depth == 0 {
+                                        in_static_guard = false;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if trimmed.starts_with("//") {
                             continue;
                         }
                         for forbidden in [
@@ -1010,14 +1026,15 @@ mod tests {
                             "GuiToolRequest",
                             "GuiToolResponse",
                             "RequestTag",
+                            "ToolOutput",
+                            "in_flight_gui",
+                            "mcp-exec",
+                            "mcp-status",
+                            ".mutate(",
+                            ".mutate_tagged(",
+                            ".coalesce_mutate(",
                             "bridge.request(",
-                            "bridge.mutate(",
-                            "bridge.coalesce_mutate(",
-                            "bridge.mutate_tagged(",
                             "b.request(",
-                            "b.mutate(",
-                            "b.coalesce_mutate(",
-                            "b.mutate_tagged(",
                         ] {
                             if line.contains(forbidden) {
                                 violations

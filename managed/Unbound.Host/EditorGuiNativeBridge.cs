@@ -126,7 +126,7 @@ public static unsafe partial class EditorGuiNativeBridge
     }
 
     const int MaxHierarchyDepth = 256;
-    const int MaxValueDepth = 60;
+    const int MaxValueDepth = 64;
 
     const byte ValNull = 0;
     const byte ValBool = 1;
@@ -2186,7 +2186,8 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal ReadBinVal(ReadOnlySpan<byte> s, ref int pos, int depth = 0)
     {
-        if (depth >= MaxValueDepth) return BinVal.Null;
+        if (depth >= MaxValueDepth)
+            throw new GuiOpError("invalid_request", $"Binary value nesting depth exceeded ({MaxValueDepth}).");
         byte tag = ReadU8(s, ref pos);
         switch (tag)
         {

@@ -2160,6 +2160,7 @@ pub fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
             entries.push(PrefabOverrideEntry {
                 target_id: m
                     .get("targetId")
+                    .or_else(|| m.get("instanceObjectId"))
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .into(),
@@ -2181,7 +2182,12 @@ pub fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
     if let Some(added) = v.get("addedComponents").and_then(|m| m.as_array()) {
         for c in added {
             entries.push(PrefabOverrideEntry {
-                target_id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+                target_id: c
+                    .get("id")
+                    .or_else(|| c.get("componentId"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
                 target_name: c
                     .get("type")
                     .and_then(|x| x.as_str())

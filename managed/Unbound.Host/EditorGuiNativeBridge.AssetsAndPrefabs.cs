@@ -12,13 +12,59 @@ namespace Unbound.Host;
 
 public static unsafe partial class EditorGuiNativeBridge
 {
+    static GameObject? s_GuiPrefabStageRoot;
+
+    static void CloseGuiPrefabStage()
+    {
+        var prev = s_GuiPrefabStageRoot;
+        s_GuiPrefabStageRoot = null;
+        if (prev != null && !prev.m_Destroyed)
+        {
+            try { PrefabUtility.UnloadPrefabContents(prev); }
+            catch (Exception e) { Debug.LogWarning($"Unbound: closing GUI prefab stage: {e.Message}"); }
+        }
+    }
+
+    static bool HasTraversalSegment(string normalizedPath)
+    {
+        foreach (var seg in normalizedPath.Split('/'))
+            if (seg == "..") return true;
+        return false;
+    }
+
+    static bool IsRootedOrDrivePath(string rawPath)
+    {
+        if (string.IsNullOrEmpty(rawPath)) return false;
+        if (rawPath[0] == '/' || rawPath[0] == '\\') return true;
+        if (rawPath.Length >= 2 && rawPath[1] == ':') return true;
+        return Path.IsPathRooted(rawPath);
+    }
+
     static string ValidateGuiAssetPath(string? rawPath, string paramName = "path")
     {
         if (string.IsNullOrWhiteSpace(rawPath))
             throw new GuiOpError("invalid_argument", $"Missing required '{paramName}'.");
-        string p = rawPath.Replace('\\', '/').Trim().TrimStart('/');
-        if (p.Contains("..", StringComparison.Ordinal) || (!p.Equals("Assets", StringComparison.OrdinalIgnoreCase) && !p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)))
+        string trimmed = rawPath.Trim();
+        if (IsRootedOrDrivePath(trimmed))
+            throw new GuiOpError("invalid_argument", $"Asset path '{rawPath}' must be project-relative under Assets/.");
+        string p = trimmed.Replace('\\', '/');
+        if (HasTraversalSegment(p) || (!p.Equals("Assets", StringComparison.OrdinalIgnoreCase) && !p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)))
             throw new GuiOpError("invalid_argument", $"Asset path '{rawPath}' must be inside Assets/.");
+        return p;
+    }
+
+    static string ValidateGuiReadPath(string? rawPath, string paramName = "path")
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            throw new GuiOpError("invalid_argument", $"Missing required '{paramName}'.");
+        string trimmed = rawPath.Trim();
+        if (IsRootedOrDrivePath(trimmed))
+            throw new GuiOpError("invalid_argument", $"Asset path '{rawPath}' must be project-relative under Assets/ or Packages/.");
+        string p = trimmed.Replace('\\', '/');
+        bool inAssets = p.Equals("Assets", StringComparison.OrdinalIgnoreCase) || p.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase);
+        bool inPackages = p.Equals("Packages", StringComparison.OrdinalIgnoreCase) || p.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase);
+        if (HasTraversalSegment(p) || (!inAssets && !inPackages))
+            throw new GuiOpError("invalid_argument", $"Asset path '{rawPath}' must be inside Assets/ or Packages/.");
         return p;
     }
 
@@ -64,7 +110,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpPrefabInstantiate(ReadOnlySpan<byte> req, ref int pos)
     {
-        string assetPath = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos), "assetPath");
         string? parentId = ReadOptStr(req, ref pos);
         string? sceneArg = ReadOptStr(req, ref pos);
         Vector3? position = ReadOptVec3(req, ref pos);
@@ -357,12 +403,14 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpPrefabEditOpen(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("prefab_edit_open");
-        string assetPath = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos), "assetPath");
         if (!AssetDatabase.AssetPathExists(assetPath))
             throw new GuiOpError("not_found", $"Prefab asset '{assetPath}' does not exist.");
+        CloseGuiPrefabStage();
         var root = PrefabUtility.LoadPrefabContents(assetPath);
         if (root == null)
             throw new GuiOpError("invalid_operation", $"Failed to load prefab contents for '{assetPath}'.");
+        s_GuiPrefabStageRoot = root;
         Selection.activeGameObject = root;
         EditModeView.UpdatePivotFromSelection();
         return null;
@@ -398,7 +446,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal OpAssetInfo(ReadOnlySpan<byte> req, ref int pos)
     {
-        string path = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string path = ValidateGuiReadPath(ReadUtf8(req, ref pos));
         if (string.IsNullOrEmpty(path) || !AssetDatabase.AssetPathExists(path))
             throw new GuiOpError("not_found", $"Asset '{path}' does not exist.");
         string guid = AssetDatabase.AssetPathToGUID(path);
@@ -421,7 +469,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal OpAssetPropertyGet(ReadOnlySpan<byte> req, ref int pos)
     {
-        string path = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string path = ValidateGuiReadPath(ReadUtf8(req, ref pos));
         var asset = AssetDatabase.LoadMainAssetAtPath(path);
         if (asset == null)
             throw new GuiOpError("not_found", $"Could not load asset at '{path}'.");
@@ -475,7 +523,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpAssetPropertySet(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("asset_property_set");
-        string path = ReadUtf8(req, ref pos).Replace('\\', '/');
+        RequireWritableProjectOp("asset_property_set");
+        string path = ValidateGuiAssetPath(ReadUtf8(req, ref pos));
         string propPath = ReadUtf8(req, ref pos);
         var val = ReadBinVal(req, ref pos);
         bool save = ReadBool(req, ref pos);
@@ -517,6 +566,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpAssetCreate(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("asset_create");
+        RequireWritableProjectOp("asset_create");
         string kind = ReadUtf8(req, ref pos).ToLowerInvariant();
         string path = ValidateGuiAssetPath(ReadUtf8(req, ref pos));
         string? shaderName = ReadOptStr(req, ref pos);
@@ -592,6 +642,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpAssetCopy(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("asset_copy");
+        RequireWritableProjectOp("asset_copy");
         string src = ValidateGuiAssetPath(ReadUtf8(req, ref pos), "sourcePath");
         string dst = ValidateGuiAssetPath(ReadUtf8(req, ref pos), "destPath");
         if (!AssetDatabase.AssetPathExists(src))
@@ -605,6 +656,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpAssetMove(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("asset_move");
+        RequireWritableProjectOp("asset_move");
         string src = ValidateGuiAssetPath(ReadUtf8(req, ref pos), "sourcePath");
         string dst = ValidateGuiAssetPath(ReadUtf8(req, ref pos), "destPath");
         if (!AssetDatabase.AssetPathExists(src))
@@ -619,6 +671,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpAssetDelete(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("asset_delete");
+        RequireWritableProjectOp("asset_delete");
         string path = ValidateGuiAssetPath(ReadUtf8(req, ref pos));
         if (!AssetDatabase.AssetPathExists(path))
             throw new GuiOpError("not_found", $"Asset '{path}' does not exist.");
@@ -635,6 +688,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpAssetReimport(ReadOnlySpan<byte> req, ref int pos)
     {
+        RequireWritableProjectOp("asset_reimport");
         string path = ValidateGuiAssetPath(ReadUtf8(req, ref pos));
         if (!AssetDatabase.AssetPathExists(path))
             throw new GuiOpError("not_found", $"Asset '{path}' does not exist.");

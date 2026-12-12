@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.Loader;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -53,29 +54,54 @@ public static unsafe partial class EditorGuiNativeBridge
             Undo.CollapseUndoOperations(group);
     }
 
+    static bool IsGuiObjectInLiveScene(GameObject go)
+    {
+        if (go == null || go.m_Destroyed) return false;
+        if (go.m_IsPrefabAsset) return true;
+        var scene = SceneRegistry.Get(go.m_Scene);
+        if (scene == null) return false;
+        if (scene.IsPreview) return scene.IsLoaded;
+        if (SceneRegistry.IsDontDestroyOnLoad(scene)) return true;
+        return scene.IsLoaded && SceneRegistry.Loaded.Contains(scene);
+    }
+
     static Object RequireObjectHandle(string? handle, string paramName = "id")
     {
         if (string.IsNullOrEmpty(handle))
             throw new GuiOpError("invalid_argument", $"Missing required handle '{paramName}'.");
+        Object? obj = null;
+        string? expectedPrefix = null;
         var parts = handle.Split(':');
         if (parts.Length == 3
+            && (parts[0] == "go" || parts[0] == "comp" || parts[0] == "obj")
             && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long gen)
             && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int id))
         {
             if (gen != EditorSession.SessionGeneration)
                 throw new GuiOpError("stale_handle", $"Handle '{handle}' is from an older session generation.");
-            var obj = ObjectRegistry.FindById(id);
-            if (obj != null && !obj.m_Destroyed)
-                return obj;
-            throw new GuiOpError("not_found", $"Object for handle '{handle}' was not found.");
+            expectedPrefix = parts[0];
+            obj = ObjectRegistry.FindById(id);
         }
-        if (int.TryParse(handle, NumberStyles.Integer, CultureInfo.InvariantCulture, out int rawId))
+        else if (int.TryParse(handle, NumberStyles.Integer, CultureInfo.InvariantCulture, out int rawId))
         {
-            var obj = ObjectRegistry.FindById(rawId);
-            if (obj != null && !obj.m_Destroyed)
-                return obj;
+            obj = ObjectRegistry.FindById(rawId);
         }
-        throw new GuiOpError("not_found", $"Object '{handle}' was not found.");
+        else
+        {
+            throw new GuiOpError("invalid_argument", $"Malformed object handle '{handle}' for '{paramName}'.");
+        }
+
+        if (obj == null || obj.m_Destroyed)
+            throw new GuiOpError("stale_object_handle", $"Object '{handle}' no longer exists (destroyed, unloaded, or closed).");
+        if (obj is GameObject goCheck && !IsGuiObjectInLiveScene(goCheck))
+            throw new GuiOpError("stale_object_handle", $"GameObject '{handle}' belongs to a closed or unloaded scene.");
+        if (obj is Component compCheck && (compCheck.m_GameObject == null || compCheck.m_GameObject.m_Destroyed || !IsGuiObjectInLiveScene(compCheck.m_GameObject)))
+            throw new GuiOpError("stale_object_handle", $"Component '{handle}' belongs to a destroyed object or closed scene.");
+        if (expectedPrefix == "go" && obj is not GameObject)
+            throw new GuiOpError("type_mismatch", $"Handle '{handle}' expected a GameObject but resolved to {obj.GetType().Name}.");
+        if (expectedPrefix == "comp" && obj is not Component)
+            throw new GuiOpError("type_mismatch", $"Handle '{handle}' expected a Component but resolved to {obj.GetType().Name}.");
+        return obj;
     }
 
     static GameObject RequireGameObjectHandle(string? handle, string paramName = "id")
@@ -127,48 +153,78 @@ public static unsafe partial class EditorGuiNativeBridge
         return string.Join("/", parts);
     }
 
+    static IEnumerable<Assembly> EnumerateLiveManagedAssemblies()
+    {
+        var seen = new HashSet<Assembly>();
+        var core = typeof(GameObject).Assembly;
+        if (seen.Add(core)) yield return core;
+        foreach (var asm in GameDomain.Assemblies())
+            if (asm != null && seen.Add(asm)) yield return asm;
+        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm == null || AssemblyLoadContext.GetLoadContext(asm) != AssemblyLoadContext.Default)
+                continue;
+            var asmName = asm.GetName().Name ?? "";
+            if (asmName.StartsWith("System", StringComparison.Ordinal)
+                || asmName.StartsWith("Microsoft", StringComparison.Ordinal)
+                || asmName == "mscorlib"
+                || asmName == "netstandard")
+                continue;
+            if (seen.Add(asm)) yield return asm;
+        }
+    }
+
     static Type ResolveManagedType(string typeName, Type? requiredBase = null)
     {
         if (string.IsNullOrWhiteSpace(typeName))
             throw new GuiOpError("invalid_argument", "Type name is empty.");
-        var assemblies = AppDomain.CurrentDomain.GetAssemblies();
-        Type? shortMatch = null;
-        foreach (var asm in assemblies)
+
+        var direct = GameDomain.ResolveType(typeName);
+        if (direct != null && (requiredBase == null || requiredBase.IsAssignableFrom(direct)))
+            return direct;
+
+        var candidates = new List<Type>();
+        void Scan(Assembly asm, StringComparison cmp)
         {
-            Type? exact = asm.GetType(typeName, throwOnError: false, ignoreCase: true);
-            if (exact != null && (requiredBase == null || requiredBase.IsAssignableFrom(exact)))
-                return exact;
-            if (!typeName.Contains('.'))
+            foreach (var t in GameDomain.SafeTypes(asm))
             {
-                exact = asm.GetType("UnityEngine." + typeName, throwOnError: false, ignoreCase: true)
-                    ?? asm.GetType("UnityEngine.UI." + typeName, throwOnError: false, ignoreCase: true)
-                    ?? asm.GetType("TMPro." + typeName, throwOnError: false, ignoreCase: true);
-                if (exact != null && (requiredBase == null || requiredBase.IsAssignableFrom(exact)))
-                    return exact;
-            }
-            if (shortMatch == null)
-            {
-                Type[] types;
-                try { types = asm.GetTypes(); }
-                catch (ReflectionTypeLoadException rtle) { types = rtle.Types.Where(t => t != null).ToArray()!; }
-                catch { continue; }
-                for (int i = 0; i < types.Length; i++)
-                {
-                    var t = types[i];
-                    if (t == null) continue;
-                    if (requiredBase != null && !requiredBase.IsAssignableFrom(t)) continue;
-                    if (string.Equals(t.Name, typeName, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(t.FullName, typeName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        shortMatch = t;
-                        break;
-                    }
-                }
+                if (t == null) continue;
+                if (requiredBase != null && !requiredBase.IsAssignableFrom(t)) continue;
+                if (string.Equals(t.FullName, typeName, cmp) || string.Equals(t.Name, typeName, cmp))
+                    candidates.Add(t);
             }
         }
-        if (shortMatch != null) return shortMatch;
+
+        foreach (var asm in EnumerateLiveManagedAssemblies())
+            Scan(asm, StringComparison.Ordinal);
+        if (candidates.Count == 0)
+        {
+            foreach (var asm in EnumerateLiveManagedAssemblies())
+                Scan(asm, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var exactFull = candidates.FirstOrDefault(t => string.Equals(t.FullName, typeName, StringComparison.OrdinalIgnoreCase));
+        if (exactFull != null) return exactFull;
+        var unityNs = candidates.FirstOrDefault(t => t.Namespace == "UnityEngine" || t.Namespace == "UnityEditor");
+        if (unityNs != null) return unityNs;
+        if (candidates.Count > 0) return candidates[0];
         throw new GuiOpError("not_found", $"Type '{typeName}' could not be resolved.");
     }
+
+    static BinVal Vec3Arr(Vector3 v) => BinVal.Arr(new List<BinVal>
+    {
+        BinVal.F64(SafeFinite(v.x)), BinVal.F64(SafeFinite(v.y)), BinVal.F64(SafeFinite(v.z)),
+    });
+
+    static BinVal QuatArr(Quaternion q) => BinVal.Arr(new List<BinVal>
+    {
+        BinVal.F64(SafeFinite(q.x)), BinVal.F64(SafeFinite(q.y)), BinVal.F64(SafeFinite(q.z)), BinVal.F64(SafeFinite(q.w)),
+    });
+
+    static BinVal ColorArr(Color c) => BinVal.Arr(new List<BinVal>
+    {
+        BinVal.F64(SafeFinite(c.r)), BinVal.F64(SafeFinite(c.g)), BinVal.F64(SafeFinite(c.b)), BinVal.F64(SafeFinite(c.a)),
+    });
 
     static BinVal BuildEditorCameraBinVal()
     {
@@ -176,16 +232,16 @@ public static unsafe partial class EditorGuiNativeBridge
         var t = cam.transform;
         return BinVal.Obj(new Dictionary<string, BinVal>
         {
-            ["position"] = ToBinVal(t.position),
-            ["rotation"] = ToBinVal(t.rotation),
-            ["eulerAngles"] = ToBinVal(t.eulerAngles),
-            ["pivot"] = ToBinVal(EditModeView.Pivot),
+            ["position"] = Vec3Arr(t.position),
+            ["rotation"] = QuatArr(t.rotation),
+            ["eulerAngles"] = Vec3Arr(t.eulerAngles),
+            ["pivot"] = Vec3Arr(EditModeView.Pivot),
             ["fov"] = BinVal.F64(SafeFinite(cam.fieldOfView)),
             ["orthographic"] = BinVal.Bool(cam.orthographic),
             ["orthographicSize"] = BinVal.F64(SafeFinite(cam.orthographicSize)),
             ["nearClip"] = BinVal.F64(SafeFinite(cam.nearClipPlane)),
             ["farClip"] = BinVal.F64(SafeFinite(cam.farClipPlane)),
-            ["backgroundColor"] = ToBinVal(cam.backgroundColor),
+            ["backgroundColor"] = ColorArr(cam.backgroundColor),
             ["showGrid"] = BinVal.Bool(EditModeView.ShowGrid),
             ["showSelectionWire"] = BinVal.Bool(EditModeView.ShowSelectionWire),
             ["showColliders"] = BinVal.Bool(EditModeView.ShowColliders),
@@ -214,6 +270,9 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpPlayEnter()
     {
         if (EditorSession.IsPlaying) return null;
+        s_GuiUndoGroup = null;
+        s_GuiUndoGroupName = null;
+        CloseGuiPrefabStage();
         try
         {
             EditorApplication.EnterPlaymode();
@@ -229,6 +288,8 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpPlayStop()
     {
+        s_GuiUndoGroup = null;
+        s_GuiUndoGroupName = null;
         if (!EditorSession.IsPlaying) return null;
         EditorApplication.ExitPlaymode();
         EditorSession.ApplyRequest();
@@ -433,6 +494,7 @@ public static unsafe partial class EditorGuiNativeBridge
             : NewSceneMode.Single;
         if (mode == NewSceneMode.Single)
         {
+            CloseGuiPrefabStage();
             EditModeView.CancelInteraction();
             EditorSession.ClearPlayModeRamCache();
         }
@@ -444,7 +506,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpSceneOpen(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("scene_open");
-        string path = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string path = ValidateGuiReadPath(ReadUtf8(req, ref pos));
         string modeStr = ReadUtf8(req, ref pos);
         var mode = modeStr.ToLowerInvariant() switch
         {
@@ -454,6 +516,7 @@ public static unsafe partial class EditorGuiNativeBridge
         };
         if (mode == OpenSceneMode.Single)
         {
+            CloseGuiPrefabStage();
             EditModeView.CancelInteraction();
             EditorSession.ClearPlayModeRamCache();
         }
@@ -488,8 +551,10 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpSceneSave(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("scene_save");
+        RequireWritableProjectOp("scene_save");
         string? sceneArg = ReadOptStr(req, ref pos);
-        string? dstPath = ReadOptStr(req, ref pos)?.Replace('\\', '/');
+        string? rawDst = ReadOptStr(req, ref pos);
+        string? dstPath = !string.IsNullOrWhiteSpace(rawDst) ? ValidateGuiAssetPath(rawDst) : null;
         var data = ResolveSceneHandle(sceneArg, requireLoaded: true);
         if (string.IsNullOrEmpty(dstPath) && string.IsNullOrEmpty(data.Path))
             throw new GuiOpError("invalid_argument", "Untitled scene requires a destination path.");
@@ -501,6 +566,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpSceneSaveAll()
     {
         RequireEditModeOp("scene_save_all");
+        RequireWritableProjectOp("scene_save_all");
         foreach (var s in SceneRegistry.Loaded)
         {
             if (s != null && !SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && string.IsNullOrEmpty(s.Path) && s.IsDirty)
@@ -549,37 +615,41 @@ public static unsafe partial class EditorGuiNativeBridge
 
         string defaultUndo = string.IsNullOrEmpty(primitiveStr) ? $"Create {(string.IsNullOrEmpty(name) ? "GameObject" : name)}" : $"Create {primitiveStr}";
         int undoGroup = BeginGuiUndo(undoName, defaultUndo);
-        GameObject go = primitive.HasValue
-            ? GameObject.CreatePrimitive(primitive.Value)
-            : new GameObject(string.IsNullOrEmpty(name) ? "GameObject" : name);
-        if (primitive.HasValue && !string.IsNullOrEmpty(name)) go.name = name;
-        if (targetScene != null && go.m_Scene != targetScene.Handle)
-            SceneRegistry.MoveToScene(go, targetScene);
-        if (parentGo != null)
-            go.transform.SetParent(parentGo.transform, worldPositionStays: false);
-        if (position.HasValue)
+        GameObject go;
+        try
         {
-            if (parentGo != null) go.transform.localPosition = position.Value;
-            else go.transform.position = position.Value;
-        }
-        if (localEuler.HasValue)
-            go.transform.localEulerAngles = localEuler.Value;
+            go = primitive.HasValue
+                ? GameObject.CreatePrimitive(primitive.Value)
+                : new GameObject(string.IsNullOrEmpty(name) ? "GameObject" : name);
+            if (primitive.HasValue && !string.IsNullOrEmpty(name)) go.name = name;
+            if (targetScene != null && go.m_Scene != targetScene.Handle)
+                SceneRegistry.MoveToScene(go, targetScene);
+            if (parentGo != null)
+                go.transform.SetParent(parentGo.transform, worldPositionStays: false);
+            if (position.HasValue)
+            {
+                if (parentGo != null) go.transform.localPosition = position.Value;
+                else go.transform.position = position.Value;
+            }
+            if (localEuler.HasValue)
+                go.transform.localEulerAngles = localEuler.Value;
 
-        Undo.RegisterCreatedObjectUndo(go, EffectiveGuiUndoName(undoName, defaultUndo));
+            Undo.RegisterCreatedObjectUndo(go, EffectiveGuiUndoName(undoName, defaultUndo));
 
-        foreach (var ct in resolvedTypes)
-        {
-            var added = EditorSession.IsPlaying ? go.AddComponent(ct) : Undo.AddComponent(go, ct);
-            if (added is Light light && lightType.HasValue)
-                light.type = (LightType)lightType.Value;
-        }
+            foreach (var ct in resolvedTypes)
+            {
+                var added = EditorSession.IsPlaying ? go.AddComponent(ct) : Undo.AddComponent(go, ct);
+                if (added is Light light && lightType.HasValue)
+                    light.type = (LightType)lightType.Value;
+            }
 
-        if (select)
-        {
-            Selection.activeGameObject = go;
-            EditModeView.UpdatePivotFromSelection();
+            if (select)
+            {
+                Selection.activeGameObject = go;
+                EditModeView.UpdatePivotFromSelection();
+            }
         }
-        EndGuiUndo(undoGroup);
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(go);
         return null;
     }
@@ -589,12 +659,16 @@ public static unsafe partial class EditorGuiNativeBridge
         var src = RequireGameObjectHandle(ReadUtf8(req, ref pos));
         var parentGo = src.transform.parent?.gameObject;
         int undoGroup = BeginGuiUndo(null, "Duplicate GameObject");
-        var clone = Object.Instantiate(src, parentGo != null ? parentGo.transform : null);
-        clone.name = src.name;
-        if (parentGo == null && SceneRegistry.Get(src.m_Scene) is SceneData srcScene && clone.m_Scene != srcScene.Handle)
-            SceneRegistry.MoveToScene(clone, srcScene);
-        Undo.RegisterCreatedObjectUndo(clone, EffectiveGuiUndoName(null, "Duplicate GameObject"));
-        EndGuiUndo(undoGroup);
+        GameObject clone;
+        try
+        {
+            clone = Object.Instantiate(src, parentGo != null ? parentGo.transform : null);
+            clone.name = src.name;
+            if (parentGo == null && SceneRegistry.Get(src.m_Scene) is SceneData srcScene && clone.m_Scene != srcScene.Handle)
+                SceneRegistry.MoveToScene(clone, srcScene);
+            Undo.RegisterCreatedObjectUndo(clone, EffectiveGuiUndoName(null, "Duplicate GameObject"));
+        }
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(clone);
         return null;
     }
@@ -604,11 +678,14 @@ public static unsafe partial class EditorGuiNativeBridge
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
         var scene = SceneRegistry.Get(go.m_Scene);
         int undoGroup = BeginGuiUndo(null, "Delete GameObject");
-        if (EditorSession.IsPlaying)
-            Object.Destroy(go);
-        else
-            Undo.DestroyObjectImmediate(go);
-        EndGuiUndo(undoGroup);
+        try
+        {
+            if (EditorSession.IsPlaying)
+                Object.Destroy(go);
+            else
+                Undo.DestroyObjectImmediate(go);
+        }
+        finally { EndGuiUndo(undoGroup); }
         if (scene != null && !scene.IsPreview && !EditorSession.IsPlaying)
             EditorSceneManager.Dirty(scene);
         return null;
@@ -635,19 +712,24 @@ public static unsafe partial class EditorGuiNativeBridge
             if (newParent == go || newParent.transform.IsChildOf(go.transform))
                 throw new GuiOpError("invalid_argument", "Cannot parent a GameObject to itself or a descendant.");
         }
+        if (tag != null && !UnityEditorInternal.InternalEditorUtility.tags.Contains(tag))
+            throw new GuiOpError("invalid_argument", $"Tag '{tag}' is not defined in TagManager.");
 
         int undoGroup = BeginGuiUndo(undoName, "Modify GameObject");
-        Undo.RecordObject(go, EffectiveGuiUndoName(undoName, "Modify GameObject"));
-        if (newName != null) go.name = newName;
-        if (active.HasValue) go.SetActive(active.Value);
-        if (tag != null) go.tag = tag;
-        if (layer.HasValue) go.layer = Math.Clamp(layer.Value, 0, 31);
-        if (isStatic.HasValue) go.isStatic = isStatic.Value;
-        if (parentMode != 0)
-            Undo.SetTransformParent(go.transform, parentMode == 2 ? newParent!.transform : null, worldStays, "Reparent GameObject");
-        if (siblingIdx.HasValue)
-            Undo.SetSiblingIndex(go.transform, siblingIdx.Value, "Reorder Sibling");
-        EndGuiUndo(undoGroup);
+        try
+        {
+            Undo.RecordObject(go, EffectiveGuiUndoName(undoName, "Modify GameObject"));
+            if (newName != null) go.name = newName;
+            if (active.HasValue) go.SetActive(active.Value);
+            if (tag != null) go.tag = tag;
+            if (layer.HasValue) go.layer = Math.Clamp(layer.Value, 0, 31);
+            if (isStatic.HasValue) go.isStatic = isStatic.Value;
+            if (parentMode != 0)
+                Undo.SetTransformParent(go.transform, parentMode == 2 ? newParent!.transform : null, worldStays, "Reparent GameObject");
+            if (siblingIdx.HasValue)
+                Undo.SetSiblingIndex(go.transform, siblingIdx.Value, "Reorder Sibling");
+        }
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(go);
         return null;
     }
@@ -666,21 +748,24 @@ public static unsafe partial class EditorGuiNativeBridge
         var t = go.transform;
         bool localDefault = !string.Equals(space, "world", StringComparison.OrdinalIgnoreCase);
         int undoGroup = BeginGuiUndo(undoName, "Transform Set");
-        Undo.RecordObject(t, EffectiveGuiUndoName(undoName, "Transform Set"));
-        if (position.HasValue)
+        try
         {
-            if (localDefault) t.localPosition = position.Value;
-            else t.position = position.Value;
+            Undo.RecordObject(t, EffectiveGuiUndoName(undoName, "Transform Set"));
+            if (position.HasValue)
+            {
+                if (localDefault) t.localPosition = position.Value;
+                else t.position = position.Value;
+            }
+            if (localPosition.HasValue) t.localPosition = localPosition.Value;
+            if (eulerAngles.HasValue)
+            {
+                if (localDefault) t.localEulerAngles = eulerAngles.Value;
+                else t.eulerAngles = eulerAngles.Value;
+            }
+            if (localEulerAngles.HasValue) t.localEulerAngles = localEulerAngles.Value;
+            if (localScale.HasValue) t.localScale = localScale.Value;
         }
-        if (localPosition.HasValue) t.localPosition = localPosition.Value;
-        if (eulerAngles.HasValue)
-        {
-            if (localDefault) t.localEulerAngles = eulerAngles.Value;
-            else t.eulerAngles = eulerAngles.Value;
-        }
-        if (localEulerAngles.HasValue) t.localEulerAngles = localEulerAngles.Value;
-        if (localScale.HasValue) t.localScale = localScale.Value;
-        EndGuiUndo(undoGroup);
+        finally { EndGuiUndo(undoGroup); }
         PrefabUtility.RecordPrefabInstancePropertyModifications(t);
         MarkObjectSceneDirty(go);
         return null;
@@ -694,10 +779,13 @@ public static unsafe partial class EditorGuiNativeBridge
         if (type.IsAbstract)
             throw new GuiOpError("invalid_argument", $"Cannot add abstract component '{type.FullName}'.");
         int undoGroup = BeginGuiUndo(null, $"Add {type.Name}");
-        var comp = EditorSession.IsPlaying ? go.AddComponent(type) : Undo.AddComponent(go, type);
-        if (comp == null)
-            throw new GuiOpError("invalid_operation", $"Failed to add component '{type.FullName}'.");
-        EndGuiUndo(undoGroup);
+        try
+        {
+            var comp = EditorSession.IsPlaying ? go.AddComponent(type) : Undo.AddComponent(go, type);
+            if (comp == null)
+                throw new GuiOpError("invalid_operation", $"Failed to add component '{type.FullName}'.");
+        }
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(go);
         return null;
     }
@@ -709,11 +797,14 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("invalid_operation", "Cannot remove Transform component.");
         var go = comp.gameObject;
         int undoGroup = BeginGuiUndo(null, $"Remove {comp.GetType().Name}");
-        if (EditorSession.IsPlaying)
-            Object.Destroy(comp);
-        else
-            Undo.DestroyObjectImmediate(comp);
-        EndGuiUndo(undoGroup);
+        try
+        {
+            if (EditorSession.IsPlaying)
+                Object.Destroy(comp);
+            else
+                Undo.DestroyObjectImmediate(comp);
+        }
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(go);
         return null;
     }
@@ -722,13 +813,17 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         var comp = RequireComponentHandle(ReadUtf8(req, ref pos));
         bool enabled = ReadBool(req, ref pos);
+        if (comp is not Behaviour && comp is not Renderer && comp is not Collider)
+            throw new GuiOpError("invalid_operation", $"Component '{comp.GetType().Name}' has no 'enabled' property.");
         int undoGroup = BeginGuiUndo(null, "Set Component Enabled");
-        Undo.RecordObject(comp, "Set Component Enabled");
-        if (comp is Behaviour b) b.enabled = enabled;
-        else if (comp is Renderer r) r.enabled = enabled;
-        else if (comp is Collider col) col.enabled = enabled;
-        else throw new GuiOpError("invalid_operation", $"Component '{comp.GetType().Name}' has no 'enabled' property.");
-        EndGuiUndo(undoGroup);
+        try
+        {
+            Undo.RecordObject(comp, "Set Component Enabled");
+            if (comp is Behaviour b) b.enabled = enabled;
+            else if (comp is Renderer r) r.enabled = enabled;
+            else if (comp is Collider col) col.enabled = enabled;
+        }
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(comp);
         return null;
     }
@@ -759,9 +854,12 @@ public static unsafe partial class EditorGuiNativeBridge
             MarkObjectSceneDirty(go);
         }
         int undoGroup = BeginGuiUndo(null, "Reorder Component");
-        Move(from, to);
-        Undo.RegisterOperation("Reorder Component", () => Move(to, from), () => Move(from, to));
-        EndGuiUndo(undoGroup);
+        try
+        {
+            Move(from, to);
+            Undo.RegisterOperation("Reorder Component", () => Move(to, from), () => Move(from, to));
+        }
+        finally { EndGuiUndo(undoGroup); }
         return null;
     }
 
@@ -773,8 +871,11 @@ public static unsafe partial class EditorGuiNativeBridge
         string? undoName = pos < req.Length ? ReadOptStr(req, ref pos) : null;
 
         int undoGroup = BeginGuiUndo(undoName, $"Set {propPath}");
-        WriteSerializedPropertyBin(target, propPath, val, withUndo: !EditorSession.IsPlaying);
-        EndGuiUndo(undoGroup);
+        try
+        {
+            WriteSerializedPropertyBin(target, propPath, val, withUndo: !EditorSession.IsPlaying);
+        }
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(target);
         return null;
     }
@@ -1056,19 +1157,22 @@ public static unsafe partial class EditorGuiNativeBridge
 
         int undoGroup = BeginGuiUndo(null, $"Create UI {kind}");
         GameObject created;
-        if (kind == "canvas")
+        try
         {
-            created = CreateCanvasObject(targetScene, parentGo);
+            if (kind == "canvas")
+            {
+                created = CreateCanvasObject(targetScene, parentGo);
+            }
+            else
+            {
+                GameObject hostParent = EnsureUiParentCanvas(targetScene, parentGo);
+                created = CreateUiElementObject(kind, hostParent);
+            }
+            Undo.RegisterCreatedObjectUndo(created, $"Create UI {kind}");
+            Selection.activeGameObject = created;
+            EditModeView.UpdatePivotFromSelection();
         }
-        else
-        {
-            GameObject hostParent = EnsureUiParentCanvas(targetScene, parentGo);
-            created = CreateUiElementObject(kind, hostParent);
-        }
-        Undo.RegisterCreatedObjectUndo(created, $"Create UI {kind}");
-        Selection.activeGameObject = created;
-        EditModeView.UpdatePivotFromSelection();
-        EndGuiUndo(undoGroup);
+        finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(created);
         return null;
     }
@@ -1119,8 +1223,29 @@ public static unsafe partial class EditorGuiNativeBridge
         if (targetScene != null && esGo.m_Scene != targetScene.Handle)
             SceneRegistry.MoveToScene(esGo, targetScene);
         esGo.AddComponent(esType);
-        AddOptionalUiComponent(esGo, "UnityEngine.EventSystems.StandaloneInputModule");
+        var inputSysType = TryFindUiType("UnityEngine.InputSystem.UI.InputSystemUIInputModule");
+        var standaloneType = TryFindUiType("UnityEngine.EventSystems.StandaloneInputModule");
+        bool preferInputSys = inputSysType != null && PlayerSettings.s_ActiveInputHandler != 0;
+        if (preferInputSys) esGo.AddComponent(inputSysType!);
+        else if (standaloneType != null) esGo.AddComponent(standaloneType);
+        else if (inputSysType != null) esGo.AddComponent(inputSysType);
         Undo.RegisterCreatedObjectUndo(esGo, "Create EventSystem");
+    }
+
+    static void AssignDefaultFontToUiTexts(GameObject root)
+    {
+        var textType = TryFindUiType("UnityEngine.UI.Text");
+        if (textType == null) return;
+        var fontProp = textType.GetProperty("font", BindingFlags.Public | BindingFlags.Instance);
+        if (fontProp == null || !fontProp.CanWrite) return;
+        var font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf")
+            ?? Resources.GetBuiltinResource<Font>("Arial.ttf");
+        if (font == null) return;
+        foreach (var comp in root.GetComponentsInChildren(textType, includeInactive: true))
+        {
+            if (fontProp.GetValue(comp) == null)
+                fontProp.SetValue(comp, font);
+        }
     }
 
     static GameObject CreateUiElementObject(string kind, GameObject parentCanvas)
@@ -1162,12 +1287,15 @@ public static unsafe partial class EditorGuiNativeBridge
         }
         go.layer = 5;
         go.transform.SetParent(parentCanvas.transform, worldPositionStays: false);
+        AssignDefaultFontToUiTexts(go);
         return go;
     }
 
     static Type? TryFindUiType(string fullName)
     {
-        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+        var direct = GameDomain.ResolveType(fullName);
+        if (direct != null) return direct;
+        foreach (var asm in EnumerateLiveManagedAssemblies())
         {
             var t = asm.GetType(fullName, throwOnError: false);
             if (t != null) return t;

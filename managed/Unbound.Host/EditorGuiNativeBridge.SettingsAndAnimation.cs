@@ -236,7 +236,17 @@ public static unsafe partial class EditorGuiNativeBridge
                 {
                     int idx = item.GetInt("index") ?? -1;
                     if (idx < 8 || idx >= 32) throw new GuiOpError("invalid_argument", $"User layer index must be 8..31 (got {idx}).");
-                    layers[idx] = item.GetStr("name", "") ?? "";
+                    string rawName = item.GetStr("name", "") ?? "";
+                    string trimmed = rawName.Trim();
+                    if (!string.IsNullOrEmpty(trimmed))
+                    {
+                        for (int i = 0; i < 32; i++)
+                        {
+                            if (i != idx && string.Equals(layers[i], trimmed, StringComparison.Ordinal))
+                                throw new GuiOpError("invalid_argument", $"Layer name '{trimmed}' is already assigned to layer {i}.");
+                        }
+                    }
+                    layers[idx] = trimmed;
                 }
             }
             if (layersObj.GetArr("remove") is { } remArr)
@@ -259,11 +269,9 @@ public static unsafe partial class EditorGuiNativeBridge
             {
                 foreach (var item in addArr)
                 {
-                    string nm = item.Tag == ValString ? (item.StrVal ?? "") : (item.GetStr("name") ?? "");
+                    string nm = (item.Tag == ValString ? (item.StrVal ?? "") : (item.GetStr("name") ?? "")).Trim();
                     if (string.IsNullOrEmpty(nm) || sortingLayers.Any(s => string.Equals(s.Name, nm, StringComparison.Ordinal))) continue;
-                    uint uid = unchecked((uint)nm.GetHashCode(StringComparison.Ordinal));
-                    if (uid == 0) uid = 1;
-                    while (sortingLayers.Any(s => s.UniqueId == uid)) uid++;
+                    uint uid = GenerateGuiSortingLayerUniqueId(nm, sortingLayers);
                     sortingLayers.Add((nm, uid, false));
                 }
             }
@@ -316,6 +324,26 @@ public static unsafe partial class EditorGuiNativeBridge
         SettingsAssets.Applied(file);
         SettingsAssets.Save(file);
         return BuildTagsLayersBinVal(customTags, layers, sortingLayers, renderingLayers);
+    }
+
+    static uint GenerateGuiSortingLayerUniqueId(string name, List<(string Name, uint UniqueId, bool Locked)> existing)
+    {
+        uint hash = 2166136261u;
+        for (int i = 0; i < name.Length; i++)
+        {
+            hash ^= name[i];
+            hash *= 16777619u;
+        }
+        if (hash == 0) hash = 1u;
+        while (true)
+        {
+            bool collision = false;
+            for (int i = 0; i < existing.Count; i++)
+                if (existing[i].UniqueId == hash) { collision = true; break; }
+            if (!collision) return hash;
+            hash++;
+            if (hash == 0) hash = 1u;
+        }
     }
 
     // ── RenderSettings ────────────────────────────────────────────────────────────────────────
@@ -374,94 +402,182 @@ public static unsafe partial class EditorGuiNativeBridge
         });
     }
 
+    readonly struct GuiRenderSettingsUndoState : IEquatable<GuiRenderSettingsUndoState>
+    {
+        internal readonly AmbientMode AmbientMode;
+        internal readonly Color AmbientSky, AmbientEquator, AmbientGround, FogColor, SubtractiveShadowColor;
+        internal readonly float AmbientIntensity, FogDensity, FogStart, FogEnd, ReflectionIntensity;
+        internal readonly bool Fog;
+        internal readonly FogMode FogMode;
+        internal readonly int ReflectionBounces;
+        internal readonly Material? Skybox;
+        internal readonly Light? Sun;
+
+        internal GuiRenderSettingsUndoState(
+            AmbientMode ambientMode, Color ambientSky, Color ambientEquator, Color ambientGround,
+            float ambientIntensity, bool fog, FogMode fogMode, Color fogColor,
+            float fogDensity, float fogStart, float fogEnd, Color subtractiveShadowColor,
+            float reflectionIntensity, int reflectionBounces, Material? skybox, Light? sun)
+        {
+            AmbientMode = ambientMode; AmbientSky = ambientSky; AmbientEquator = ambientEquator;
+            AmbientGround = ambientGround; AmbientIntensity = ambientIntensity;
+            Fog = fog; FogMode = fogMode; FogColor = fogColor;
+            FogDensity = fogDensity; FogStart = fogStart; FogEnd = fogEnd;
+            SubtractiveShadowColor = subtractiveShadowColor;
+            ReflectionIntensity = reflectionIntensity; ReflectionBounces = reflectionBounces;
+            Skybox = skybox; Sun = sun;
+        }
+
+        public bool Equals(GuiRenderSettingsUndoState o) =>
+            AmbientMode == o.AmbientMode && AmbientSky == o.AmbientSky && AmbientEquator == o.AmbientEquator
+            && AmbientGround == o.AmbientGround && AmbientIntensity == o.AmbientIntensity
+            && Fog == o.Fog && FogMode == o.FogMode && FogColor == o.FogColor
+            && FogDensity == o.FogDensity && FogStart == o.FogStart && FogEnd == o.FogEnd
+            && SubtractiveShadowColor == o.SubtractiveShadowColor
+            && ReflectionIntensity == o.ReflectionIntensity && ReflectionBounces == o.ReflectionBounces
+            && ReferenceEquals(Skybox, o.Skybox) && ReferenceEquals(Sun, o.Sun);
+    }
+
+    static GuiRenderSettingsUndoState CaptureGuiRenderSettings() => new(
+        RenderSettings.ambientMode, RenderSettings.ambientSkyColor, RenderSettings.ambientEquatorColor, RenderSettings.ambientGroundColor,
+        RenderSettings.ambientIntensity, RenderSettings.fog, RenderSettings.fogMode, RenderSettings.fogColor,
+        RenderSettings.fogDensity, RenderSettings.fogStartDistance, RenderSettings.fogEndDistance, RenderSettings.subtractiveShadowColor,
+        RenderSettings.reflectionIntensity, RenderSettings.reflectionBounces, RenderSettings.skybox, RenderSettings.NamedSun);
+
+    static void ApplyGuiRenderSettings(GuiRenderSettingsUndoState s)
+    {
+        RenderSettings.ambientMode = s.AmbientMode;
+        RenderSettings.ambientSkyColor = s.AmbientSky;
+        RenderSettings.ambientEquatorColor = s.AmbientEquator;
+        RenderSettings.ambientGroundColor = s.AmbientGround;
+        RenderSettings.ambientIntensity = s.AmbientIntensity;
+        RenderSettings.fog = s.Fog;
+        RenderSettings.fogMode = s.FogMode;
+        RenderSettings.fogColor = s.FogColor;
+        RenderSettings.fogDensity = s.FogDensity;
+        RenderSettings.fogStartDistance = s.FogStart;
+        RenderSettings.fogEndDistance = s.FogEnd;
+        RenderSettings.subtractiveShadowColor = s.SubtractiveShadowColor;
+        RenderSettings.reflectionIntensity = s.ReflectionIntensity;
+        RenderSettings.reflectionBounces = s.ReflectionBounces;
+        RenderSettings.skybox = s.Skybox;
+        RenderSettings.sun = s.Sun;
+    }
+
     static BinVal OpRenderSettingsSet(ReadOnlySpan<byte> req, ref int pos)
     {
         var args = ReadBinVal(req, ref pos);
-        var activeScene = SceneRegistry.Active ?? SceneRegistry.EnsureActive();
-        RenderSettings.BindToScene(activeScene);
 
-        var prevAmbientMode = RenderSettings.ambientMode;
-        var prevSky = RenderSettings.ambientSkyColor;
-        var prevEq = RenderSettings.ambientEquatorColor;
-        var prevGrd = RenderSettings.ambientGroundColor;
-        var prevInt = RenderSettings.ambientIntensity;
-        var prevFog = RenderSettings.fog;
-        var prevFogMode = RenderSettings.fogMode;
-        var prevFogCol = RenderSettings.fogColor;
-        var prevFogDen = RenderSettings.fogDensity;
-        var prevFogS = RenderSettings.fogStartDistance;
-        var prevFogE = RenderSettings.fogEndDistance;
-        var prevSkyMat = RenderSettings.skybox;
+        AmbientMode? ambientMode = args.TryGet("ambientMode", out var amVal) && !amVal.IsNull ? ParseBinEnum<AmbientMode>(amVal) : null;
+        Color? ambientSkyColor = args.TryGet("ambientSkyColor", out var asc) && !asc.IsNull ? ParseBinColor(asc, "ambientSkyColor") : null;
+        Color? ambientLight = args.TryGet("ambientLight", out var al) && !al.IsNull ? ParseBinColor(al, "ambientLight") : null;
+        Color? ambientEquatorColor = args.TryGet("ambientEquatorColor", out var aec) && !aec.IsNull ? ParseBinColor(aec, "ambientEquatorColor") : null;
+        Color? ambientGroundColor = args.TryGet("ambientGroundColor", out var agc) && !agc.IsNull ? ParseBinColor(agc, "ambientGroundColor") : null;
+        float? ambientIntensity = args.GetFloat("ambientIntensity");
+        if (ambientIntensity.HasValue && ambientIntensity.Value < 0f)
+            throw new GuiOpError("invalid_argument", "Parameter 'ambientIntensity' must be >= 0.");
+        bool? fog = args.GetBool("fog");
+        FogMode? fogMode = args.TryGet("fogMode", out var fmVal) && !fmVal.IsNull ? ParseBinEnum<FogMode>(fmVal) : null;
+        Color? fogColor = args.TryGet("fogColor", out var fc) && !fc.IsNull ? ParseBinColor(fc, "fogColor") : null;
+        float? fogDensity = args.GetFloat("fogDensity");
+        if (fogDensity.HasValue && fogDensity.Value < 0f)
+            throw new GuiOpError("invalid_argument", "Parameter 'fogDensity' must be >= 0.");
+        float? fogStartDistance = args.GetFloat("fogStartDistance");
+        float? fogEndDistance = args.GetFloat("fogEndDistance");
+        Color? subtractiveShadowColor = args.TryGet("subtractiveShadowColor", out var ssc) && !ssc.IsNull ? ParseBinColor(ssc, "subtractiveShadowColor") : null;
+        float? reflectionIntensity = args.GetFloat("reflectionIntensity");
+        if (reflectionIntensity.HasValue && reflectionIntensity.Value < 0f)
+            throw new GuiOpError("invalid_argument", "Parameter 'reflectionIntensity' must be >= 0.");
+        int? reflectionBounces = args.GetInt("reflectionBounces");
+        if (reflectionBounces.HasValue && (reflectionBounces.Value < 1 || reflectionBounces.Value > 5))
+            throw new GuiOpError("invalid_argument", "Parameter 'reflectionBounces' must be between 1 and 5.");
 
-        if (args.TryGet("ambientMode", out var amVal) && !amVal.IsNull && ParseBinEnum<AmbientMode>(amVal) is AmbientMode am) RenderSettings.ambientMode = am;
-        if (args.TryGet("ambientSkyColor", out var asc) && !asc.IsNull) RenderSettings.ambientSkyColor = ParseBinColor(asc, "ambientSkyColor");
-        else if (args.TryGet("ambientLight", out var al) && !al.IsNull) RenderSettings.ambientLight = ParseBinColor(al, "ambientLight");
-        if (args.TryGet("ambientEquatorColor", out var aec) && !aec.IsNull) RenderSettings.ambientEquatorColor = ParseBinColor(aec, "ambientEquatorColor");
-        if (args.TryGet("ambientGroundColor", out var agc) && !agc.IsNull) RenderSettings.ambientGroundColor = ParseBinColor(agc, "ambientGroundColor");
-        if (args.GetFloat("ambientIntensity") is float ai && ai >= 0f) RenderSettings.ambientIntensity = ai;
-        if (args.GetBool("fog") is bool fog) RenderSettings.fog = fog;
-        if (args.TryGet("fogMode", out var fmVal) && !fmVal.IsNull && ParseBinEnum<FogMode>(fmVal) is FogMode fm) RenderSettings.fogMode = fm;
-        if (args.TryGet("fogColor", out var fc) && !fc.IsNull) RenderSettings.fogColor = ParseBinColor(fc, "fogColor");
-        if (args.GetFloat("fogDensity") is float fd && fd >= 0f) RenderSettings.fogDensity = fd;
-        if (args.GetFloat("fogStartDistance") is float fs) RenderSettings.fogStartDistance = fs;
-        if (args.GetFloat("fogEndDistance") is float fe) RenderSettings.fogEndDistance = fe;
+        bool setSkybox = false;
+        Material? skyboxMat = null;
         if (args.TryGet("skybox", out var skyEl))
         {
-            if (skyEl.IsNull || string.IsNullOrEmpty(skyEl.StrVal)) RenderSettings.skybox = null;
+            setSkybox = true;
+            if (skyEl.IsNull || string.IsNullOrEmpty(skyEl.StrVal)) skyboxMat = null;
             else
             {
                 string sp = skyEl.StrVal!.Replace('\\', '/');
-                var mat = AssetDatabase.LoadAssetAtPath<Material>(sp)
+                skyboxMat = AssetDatabase.LoadAssetAtPath<Material>(sp)
                     ?? (string.Equals(sp, "Default-Skybox.mat", StringComparison.OrdinalIgnoreCase)
                         ? AssetDatabase.GetBuiltinExtraResource<Material>("Default-Skybox.mat")
                         : null);
-                if (mat == null) throw new GuiOpError("not_found", $"Skybox material '{sp}' not found.");
-                RenderSettings.skybox = mat;
+                if (skyboxMat == null) throw new GuiOpError("not_found", $"Skybox material '{sp}' not found.");
             }
         }
 
-        if (!EditorSession.IsPlaying)
+        bool setSun = false;
+        Light? sunLight = null;
+        if (args.TryGet("sun", out var sunEl))
         {
-            var nextAmbientMode = RenderSettings.ambientMode;
-            var nextSky = RenderSettings.ambientSkyColor;
-            var nextEq = RenderSettings.ambientEquatorColor;
-            var nextGrd = RenderSettings.ambientGroundColor;
-            var nextInt = RenderSettings.ambientIntensity;
-            var nextFog = RenderSettings.fog;
-            var nextFogMode = RenderSettings.fogMode;
-            var nextFogCol = RenderSettings.fogColor;
-            var nextFogDen = RenderSettings.fogDensity;
-            var nextFogS = RenderSettings.fogStartDistance;
-            var nextFogE = RenderSettings.fogEndDistance;
-            var nextSkyMat = RenderSettings.skybox;
+            setSun = true;
+            if (sunEl.IsNull || string.IsNullOrEmpty(sunEl.StrVal)) sunLight = null;
+            else if (sunEl.Tag == ValString)
+            {
+                var resolved = RequireObjectHandle(sunEl.StrVal, "sun");
+                if (resolved is Light l) sunLight = l;
+                else if (resolved is GameObject go)
+                    sunLight = go.GetComponent<Light>()
+                        ?? throw new GuiOpError("type_mismatch", $"GameObject '{go.name}' does not have a Light component.");
+                else
+                    throw new GuiOpError("type_mismatch", $"Parameter 'sun' resolved to {resolved.GetType().Name}, expected a Light or GameObject with a Light.");
+            }
+            else
+            {
+                throw new GuiOpError("type_mismatch", "Parameter 'sun' must be a Light/GameObject handle string or null.");
+            }
+        }
+
+        var activeScene = SceneRegistry.Active ?? SceneRegistry.EnsureActive();
+        RenderSettings.BindToScene(activeScene);
+        var beforeState = CaptureGuiRenderSettings();
+
+        if (ambientMode.HasValue) RenderSettings.ambientMode = ambientMode.Value;
+        if (ambientSkyColor.HasValue) RenderSettings.ambientSkyColor = ambientSkyColor.Value;
+        else if (ambientLight.HasValue) RenderSettings.ambientLight = ambientLight.Value;
+        if (ambientEquatorColor.HasValue) RenderSettings.ambientEquatorColor = ambientEquatorColor.Value;
+        if (ambientGroundColor.HasValue) RenderSettings.ambientGroundColor = ambientGroundColor.Value;
+        if (ambientIntensity.HasValue) RenderSettings.ambientIntensity = ambientIntensity.Value;
+        if (fog.HasValue) RenderSettings.fog = fog.Value;
+        if (fogMode.HasValue) RenderSettings.fogMode = fogMode.Value;
+        if (fogColor.HasValue) RenderSettings.fogColor = fogColor.Value;
+        if (fogDensity.HasValue) RenderSettings.fogDensity = fogDensity.Value;
+        if (fogStartDistance.HasValue) RenderSettings.fogStartDistance = fogStartDistance.Value;
+        if (fogEndDistance.HasValue) RenderSettings.fogEndDistance = fogEndDistance.Value;
+        if (subtractiveShadowColor.HasValue) RenderSettings.subtractiveShadowColor = subtractiveShadowColor.Value;
+        if (reflectionIntensity.HasValue) RenderSettings.reflectionIntensity = reflectionIntensity.Value;
+        if (reflectionBounces.HasValue) RenderSettings.reflectionBounces = reflectionBounces.Value;
+        if (setSkybox) RenderSettings.skybox = skyboxMat;
+        if (setSun) RenderSettings.sun = sunLight;
+
+        var afterState = CaptureGuiRenderSettings();
+        if (!EditorSession.IsPlaying && !beforeState.Equals(afterState))
+        {
             var targetScene = activeScene;
             int undoGroup = BeginGuiUndo(null, "RenderSettings Set");
-            Undo.RegisterOperation("RenderSettings Set",
-                () =>
-                {
-                    if (targetScene != null && targetScene.IsLoaded) RenderSettings.BindToScene(targetScene);
-                    RenderSettings.ambientMode = prevAmbientMode; RenderSettings.ambientSkyColor = prevSky;
-                    RenderSettings.ambientEquatorColor = prevEq; RenderSettings.ambientGroundColor = prevGrd;
-                    RenderSettings.ambientIntensity = prevInt; RenderSettings.fog = prevFog;
-                    RenderSettings.fogMode = prevFogMode; RenderSettings.fogColor = prevFogCol;
-                    RenderSettings.fogDensity = prevFogDen; RenderSettings.fogStartDistance = prevFogS;
-                    RenderSettings.fogEndDistance = prevFogE; RenderSettings.skybox = prevSkyMat;
-                    if (targetScene != null && !targetScene.IsPreview) EditorSceneManager.Dirty(targetScene);
-                },
-                () =>
-                {
-                    if (targetScene != null && targetScene.IsLoaded) RenderSettings.BindToScene(targetScene);
-                    RenderSettings.ambientMode = nextAmbientMode; RenderSettings.ambientSkyColor = nextSky;
-                    RenderSettings.ambientEquatorColor = nextEq; RenderSettings.ambientGroundColor = nextGrd;
-                    RenderSettings.ambientIntensity = nextInt; RenderSettings.fog = nextFog;
-                    RenderSettings.fogMode = nextFogMode; RenderSettings.fogColor = nextFogCol;
-                    RenderSettings.fogDensity = nextFogDen; RenderSettings.fogStartDistance = nextFogS;
-                    RenderSettings.fogEndDistance = nextFogE; RenderSettings.skybox = nextSkyMat;
-                    if (targetScene != null && !targetScene.IsPreview) EditorSceneManager.Dirty(targetScene);
-                });
-            EndGuiUndo(undoGroup);
-            if (activeScene != null && !activeScene.IsPreview) EditorSceneManager.Dirty(activeScene);
+            try
+            {
+                Undo.RegisterOperation("RenderSettings Set",
+                    () =>
+                    {
+                        if (targetScene != null && targetScene.IsLoaded) RenderSettings.BindToScene(targetScene);
+                        ApplyGuiRenderSettings(beforeState);
+                        if (targetScene != null && !targetScene.IsPreview) EditorSceneManager.Dirty(targetScene);
+                    },
+                    () =>
+                    {
+                        if (targetScene != null && targetScene.IsLoaded) RenderSettings.BindToScene(targetScene);
+                        ApplyGuiRenderSettings(afterState);
+                        if (targetScene != null && !targetScene.IsPreview) EditorSceneManager.Dirty(targetScene);
+                    });
+            }
+            finally { EndGuiUndo(undoGroup); }
         }
+        if (activeScene != null && !activeScene.IsPreview && !EditorSession.IsPlaying)
+            EditorSceneManager.Dirty(activeScene);
         return OpRenderSettingsGet();
     }
 
@@ -585,6 +701,11 @@ public static unsafe partial class EditorGuiNativeBridge
         if (args.GetObj("physics3d") is { } p3)
         {
             Physics.EnsureSettings();
+            if (EnsureGuiDynamicsManagerExists())
+            {
+                var body = SettingsAssets.ReadBody("DynamicsManager")?.ToNode();
+                if (body != null) Physics.ReadSettings(body);
+            }
             if (p3.TryGet("gravity", out var g) && !g.IsNull)
             {
                 var gv = ParseBinVec3(g, "gravity");
@@ -623,6 +744,15 @@ public static unsafe partial class EditorGuiNativeBridge
         if (args.GetObj("physics2d") is { } p2)
         {
             Physics2D.EnsureSettings();
+            if (EnsureGuiPhysics2DSettingsExists())
+            {
+                var body = SettingsAssets.ReadBody("Physics2DSettings")?.ToNode();
+                if (body != null)
+                {
+                    Physics2D.ReadSettings(body);
+                    Physics2D.ApplyTuning();
+                }
+            }
             if (p2.TryGet("gravity", out var g) && !g.IsNull)
             {
                 var gv = ParseBinVec2(g, "gravity");
@@ -638,6 +768,7 @@ public static unsafe partial class EditorGuiNativeBridge
             if (p2.GetInt("velocityIterations") is int vi) { Physics2D.velocityIterations = vi; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_VelocityIterations", YText.Scalar(vi.ToString(CultureInfo.InvariantCulture)))); }
             if (p2.GetInt("positionIterations") is int pi) { Physics2D.positionIterations = pi; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_PositionIterations", YText.Scalar(pi.ToString(CultureInfo.InvariantCulture)))); }
             if (p2.GetFloat("defaultContactOffset") is float dco) { Physics2D.defaultContactOffset = dco; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_DefaultContactOffset", YText.Scalar(FormatSettingsFloat(dco)))); }
+            if (p2.GetFloat("bounceThreshold") is float bt2d) { Physics2D.bounceThreshold = bt2d; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_BounceThreshold", YText.Scalar(FormatSettingsFloat(bt2d)))); }
             if (p2.GetBool("queriesHitTriggers") is bool qht) { Physics2D.queriesHitTriggers = qht; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_QueriesHitTriggers", YText.Scalar(qht ? "1" : "0"))); }
             if (p2.GetBool("queriesStartInColliders") is bool qsc) { Physics2D.queriesStartInColliders = qsc; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_QueriesStartInColliders", YText.Scalar(qsc ? "1" : "0"))); }
             if (p2.GetBool("autoSyncTransforms") is bool ast) { Physics2D.autoSyncTransforms = ast; SettingsAssets.Edit("Physics2DSettings", b => b.Set("m_AutoSyncTransforms", YText.Scalar(ast ? "1" : "0"))); }
@@ -658,6 +789,53 @@ public static unsafe partial class EditorGuiNativeBridge
         SettingsAssets.Save();
         int dummyPos = 0;
         return OpPhysicsSettingsGet(ReadOnlySpan<byte>.Empty, ref dummyPos);
+    }
+
+    static bool EnsureGuiDynamicsManagerExists()
+    {
+        if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return false;
+        var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+        var path = Path.Combine(dir, "DynamicsManager.asset");
+        if (File.Exists(path)) return false;
+        Directory.CreateDirectory(dir);
+        const string defaultMatrix =
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        var sb = new StringBuilder();
+        sb.Append("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!55 &1\nPhysicsManager:\n");
+        sb.Append("  m_ObjectHideFlags: 0\n  serializedVersion: 23\n  m_Gravity: {x: 0, y: -9.81, z: 0}\n");
+        sb.Append("  m_DefaultMaterial: {fileID: 0}\n  m_BounceThreshold: 2\n  m_DefaultMaxDepenetrationVelocity: 10\n");
+        sb.Append("  m_SleepThreshold: 0.005\n  m_DefaultContactOffset: 0.01\n  m_DefaultSolverIterations: 6\n");
+        sb.Append("  m_DefaultSolverVelocityIterations: 1\n  m_QueriesHitBackfaces: 0\n  m_QueriesHitTriggers: 1\n");
+        sb.Append("  m_LayerCollisionMatrix: ").Append(defaultMatrix).Append('\n');
+        sb.Append("  m_SimulationMode: 0\n  m_AutoSyncTransforms: 0\n  m_ReuseCollisionCallbacks: 0\n  m_InvokeCollisionCallbacks: 1\n");
+        File.WriteAllText(path, sb.ToString());
+        return true;
+    }
+
+    static bool EnsureGuiPhysics2DSettingsExists()
+    {
+        if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return false;
+        var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+        var path = Path.Combine(dir, "Physics2DSettings.asset");
+        if (File.Exists(path)) return false;
+        Directory.CreateDirectory(dir);
+        const string defaultMatrix =
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        var sb = new StringBuilder();
+        sb.Append("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!19 &1\nPhysics2DSettings:\n");
+        sb.Append("  m_ObjectHideFlags: 0\n  serializedVersion: 6\n  m_Gravity: {x: 0, y: -9.81}\n");
+        sb.Append("  m_DefaultMaterial: {fileID: 0}\n  m_VelocityIterations: 8\n  m_PositionIterations: 3\n");
+        sb.Append("  m_BounceThreshold: 1\n  m_DefaultContactOffset: 0.01\n  m_QueriesHitTriggers: 1\n");
+        sb.Append("  m_QueriesStartInColliders: 1\n  m_AutoSyncTransforms: 0\n");
+        sb.Append("  m_LayerCollisionMatrix: ").Append(defaultMatrix).Append('\n');
+        File.WriteAllText(path, sb.ToString());
+        return true;
     }
 
     // ── Build Settings ────────────────────────────────────────────────────────────────────────
@@ -690,10 +868,23 @@ public static unsafe partial class EditorGuiNativeBridge
         });
     }
 
+    static void EnsureGuiBuildSettingsExists()
+    {
+        if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+        var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+        var path = Path.Combine(dir, "EditorBuildSettings.asset");
+        if (File.Exists(path)) return;
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n" +
+            "  m_ObjectHideFlags: 0\n  serializedVersion: 2\n  m_Scenes: []\n");
+    }
+
     static BinVal OpBuildSettingsSet(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("build_settings_set");
         RequireWritableProjectOp("build_settings_set");
+        EnsureGuiBuildSettingsExists();
         var args = ReadBinVal(req, ref pos);
         var next = new List<EditorBuildSettingsScene>(EditorBuildSettings.scenes);
 
@@ -747,6 +938,167 @@ public static unsafe partial class EditorGuiNativeBridge
     }
 
     // ── Quality Settings ──────────────────────────────────────────────────────────────────────
+
+    readonly record struct GuiDefaultQualityPreset(
+        string Name, int PixelLights, int Shadows, int Res, int Cascades, float Dist, int Aniso, int Aa, int Vsync, float Lod, int Skin, int Soft);
+
+    static readonly GuiDefaultQualityPreset[] s_GuiDefaultQualityPresets =
+    {
+        new("Very Low",  0, 0, 0, 1, 15f,  0, 0, 0, 0.3f, 1, 0),
+        new("Low",       0, 0, 0, 1, 20f,  0, 0, 0, 0.4f, 2, 0),
+        new("Medium",    1, 1, 1, 2, 40f,  1, 0, 1, 0.7f, 2, 0),
+        new("High",      2, 2, 1, 2, 40f,  1, 0, 1, 1f,   4, 0),
+        new("Very High", 4, 2, 2, 4, 70f,  2, 2, 1, 1.5f, 4, 1),
+        new("Ultra",     4, 2, 3, 4, 150f, 2, 2, 1, 2f,   4, 1),
+    };
+
+    static void EnsureGuiQualitySettingsExists()
+    {
+        if (ProjectInfo.ReadOnly || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return;
+        var dir = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings");
+        var path = Path.Combine(dir, "QualitySettings.asset");
+        if (File.Exists(path)) return;
+        Directory.CreateDirectory(dir);
+        var sb = new StringBuilder();
+        sb.Append("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 5\n  m_CurrentQuality: 5\n  m_QualitySettings:\n");
+        foreach (var p in s_GuiDefaultQualityPresets)
+        {
+            sb.Append("  - serializedVersion: 4\n");
+            sb.Append("    name: ").Append(p.Name).Append('\n');
+            sb.Append("    pixelLightCount: ").Append(p.PixelLights).Append('\n');
+            sb.Append("    shadows: ").Append(p.Shadows).Append('\n');
+            sb.Append("    shadowResolution: ").Append(p.Res).Append('\n');
+            sb.Append("    shadowProjection: 1\n");
+            sb.Append("    shadowCascades: ").Append(p.Cascades).Append('\n');
+            sb.Append("    shadowDistance: ").Append(p.Dist.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("    shadowNearPlaneOffset: 3\n");
+            sb.Append("    shadowCascade2Split: 0.33333334\n");
+            sb.Append("    shadowCascade4Split: {x: 0.06666667, y: 0.2, z: 0.46666667}\n");
+            sb.Append("    shadowmaskMode: 0\n");
+            sb.Append("    skinWeights: ").Append(p.Skin).Append('\n');
+            sb.Append("    globalTextureMipmapLimit: 0\n");
+            sb.Append("    textureMipmapLimitSettings: []\n");
+            sb.Append("    anisotropicTextures: ").Append(p.Aniso).Append('\n');
+            sb.Append("    antiAliasing: ").Append(p.Aa).Append('\n');
+            sb.Append("    softParticles: ").Append(p.Soft).Append('\n');
+            sb.Append("    softVegetation: ").Append(p.Soft).Append('\n');
+            sb.Append("    realtimeReflectionProbes: ").Append(p.Soft).Append('\n');
+            sb.Append("    billboardsFaceCameraPosition: ").Append(p.Soft).Append('\n');
+            sb.Append("    useLegacyDetailDistribution: 0\n");
+            sb.Append("    adaptiveVsync: 0\n");
+            sb.Append("    vSyncCount: ").Append(p.Vsync).Append('\n');
+            sb.Append("    lodBias: ").Append(p.Lod.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("    maximumLODLevel: 0\n");
+            sb.Append("    customRenderPipeline: {fileID: 0}\n");
+            sb.Append("    excludedTargetPlatforms: []\n");
+        }
+        File.WriteAllText(path, sb.ToString());
+    }
+
+    static void SyncGuiLiveQualitySettingsFromBody(YText? body)
+    {
+        if (body == null) return;
+        var rootNode = body.ToNode();
+        var seqNode = rootNode.Get("m_QualitySettings");
+        if (seqNode == null || seqNode.Kind != YKind.Seq || seqNode.Items == null || seqNode.Items.Length == 0) return;
+        var seq = seqNode.Items;
+
+        string activePlatform = BuildPipeline.GetBuildTargetGroupName(EditorUserBuildSettingsInfo.ActiveGroup);
+        if (string.IsNullOrEmpty(activePlatform)) activePlatform = "Standalone";
+
+        var allLevels = new List<(string Name, (string Guid, long FileId)? Pipeline, string[] ExcludedPlatforms)>(seq.Length);
+        var filtered = new List<(int AssetIndex, YNode Node)>(seq.Length);
+
+        for (int i = 0; i < seq.Length; i++)
+        {
+            var lvl = seq[i];
+            string name = lvl.Str("name", "Default");
+            var excludedList = new List<string>();
+            bool isExcluded = false;
+            foreach (var ex in lvl.Get("excludedTargetPlatforms")?.Seq() ?? Array.Empty<YNode>())
+            {
+                string exName = ex.AsString() ?? "";
+                if (!string.IsNullOrEmpty(exName))
+                {
+                    excludedList.Add(exName);
+                    if (string.Equals(exName, activePlatform, StringComparison.Ordinal))
+                        isExcluded = true;
+                }
+            }
+            (string Guid, long FileId)? pipelineRef = null;
+            var crp = lvl.Ref("customRenderPipeline");
+            if (!crp.IsNull && !string.IsNullOrEmpty(crp.Guid) && crp.FileId != 0)
+                pipelineRef = (crp.Guid, crp.FileId);
+
+            allLevels.Add((name, pipelineRef, excludedList.ToArray()));
+            if (!isExcluded)
+                filtered.Add((i, lvl));
+        }
+
+        if (filtered.Count == 0)
+        {
+            for (int i = 0; i < seq.Length; i++)
+                filtered.Add((i, seq[i]));
+        }
+
+        var existingDicts = QualitySettings.s_LevelSettings;
+        var names = new string[filtered.Count];
+        var levelDicts = new List<Dictionary<string, JsonElement>>(filtered.Count);
+
+        for (int f = 0; f < filtered.Count; f++)
+        {
+            var lvl = filtered[f].Node;
+            names[f] = lvl.Str("name", "Default");
+            var d = (existingDicts != null && f < existingDicts.Count && existingDicts[f] != null)
+                ? new Dictionary<string, JsonElement>(existingDicts[f], StringComparer.Ordinal)
+                : new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+
+            d["pixelLightCount"] = JsonSerializer.SerializeToElement(lvl.Int("pixelLightCount", 4));
+            d["shadows"] = JsonSerializer.SerializeToElement(lvl.Int("shadows", 2));
+            d["shadowResolution"] = JsonSerializer.SerializeToElement(lvl.Int("shadowResolution", 2));
+            d["shadowProjection"] = JsonSerializer.SerializeToElement(lvl.Int("shadowProjection", 1));
+            d["shadowCascades"] = JsonSerializer.SerializeToElement(lvl.Int("shadowCascades", 4));
+            d["shadowDistance"] = JsonSerializer.SerializeToElement(lvl.Float("shadowDistance", 50f));
+            d["shadowNearPlaneOffset"] = JsonSerializer.SerializeToElement(lvl.Float("shadowNearPlaneOffset", 3f));
+            d["shadowCascade2Split"] = JsonSerializer.SerializeToElement(lvl.Float("shadowCascade2Split", 1f / 3f));
+            var split4 = lvl.Get("shadowCascade4Split");
+            if (split4 != null && split4.Kind == YKind.Map)
+            {
+                d["shadowCascade4Split"] = JsonSerializer.SerializeToElement(new[]
+                {
+                    split4.Float("x", 0.06666667f),
+                    split4.Float("y", 0.2f),
+                    split4.Float("z", 0.46666667f),
+                });
+            }
+            d["shadowmaskMode"] = JsonSerializer.SerializeToElement(lvl.Int("shadowmaskMode", 0));
+            d["anisotropicTextures"] = JsonSerializer.SerializeToElement(lvl.Int("anisotropicTextures", 1));
+            d["antiAliasing"] = JsonSerializer.SerializeToElement(lvl.Int("antiAliasing", 0));
+            d["vSyncCount"] = JsonSerializer.SerializeToElement(lvl.Int("vSyncCount", 1));
+            d["lodBias"] = JsonSerializer.SerializeToElement(lvl.Float("lodBias", 1f));
+            d["maximumLODLevel"] = JsonSerializer.SerializeToElement(lvl.Int("maximumLODLevel", 0));
+            d["softParticles"] = JsonSerializer.SerializeToElement(lvl.Bool("softParticles", false) ? 1 : 0);
+            d["softVegetation"] = JsonSerializer.SerializeToElement(lvl.Bool("softVegetation", false) ? 1 : 0);
+            d["realtimeReflectionProbes"] = JsonSerializer.SerializeToElement(lvl.Bool("realtimeReflectionProbes", false) ? 1 : 0);
+            d["globalTextureMipmapLimit"] = JsonSerializer.SerializeToElement(lvl.Int("globalTextureMipmapLimit", 0));
+            d["skinWeights"] = JsonSerializer.SerializeToElement(lvl.Int("skinWeights", 4));
+            levelDicts.Add(d);
+        }
+
+        int rawCurrent = Math.Max(0, rootNode.Int("m_CurrentQuality", 0));
+        int offeredCurrent = 0;
+        if (rawCurrent >= seq.Length) offeredCurrent = filtered.Count - 1;
+        else
+        {
+            for (int f = 0; f < filtered.Count; f++)
+                if (filtered[f].AssetIndex == rawCurrent) { offeredCurrent = f; break; }
+        }
+
+        QualitySettings.Internal_SetAllLevels(allLevels);
+        QualitySettings.Internal_SetNames(names);
+        QualitySettings.s_LevelSettings = levelDicts;
+        QualitySettings.SetQualityLevel(offeredCurrent, applyExpensiveChanges: true);
+    }
 
     static BinVal QualityLevelToBinVal(YNode n, int index) => BinVal.Obj(new Dictionary<string, BinVal>
     {
@@ -833,6 +1185,7 @@ public static unsafe partial class EditorGuiNativeBridge
         RequireEditModeOp("quality_settings_set");
         RequireWritableProjectOp("quality_settings_set");
         var args = ReadBinVal(req, ref pos);
+        EnsureGuiQualitySettingsExists();
         var body = SettingsAssets.ReadBody("QualitySettings");
         var seq = body?.Get("m_QualitySettings");
         if (body == null || seq == null || seq.Kind != YKind.Seq || seq.Items.Count == 0)
@@ -867,7 +1220,7 @@ public static unsafe partial class EditorGuiNativeBridge
             if (args.GetBool("softParticles") is bool sp) lvl.Set("softParticles", YText.Scalar(sp ? "1" : "0"));
             if (args.GetBool("realtimeReflectionProbes") is bool rrp) lvl.Set("realtimeReflectionProbes", YText.Scalar(rrp ? "1" : "0"));
         });
-        QualitySettings.SetQualityLevel(targetCurrent, applyExpensiveChanges: true);
+        SyncGuiLiveQualitySettingsFromBody(SettingsAssets.ReadBody("QualitySettings"));
         SettingsAssets.Save();
         return OpQualitySettingsGet();
     }
@@ -1252,57 +1605,182 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal OpAnimationClipGet(ReadOnlySpan<byte> req, ref int pos)
     {
-        string path = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string path = ValidateGuiReadPath(ReadUtf8(req, ref pos), "path");
         var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(path)
             ?? throw new GuiOpError("not_found", $"AnimationClip not found at '{path}'.");
         return BuildAnimationClipBinVal(clip, path);
     }
 
+    static Type ResolveGuiAnimationBindingType(string typeName)
+    {
+        if (string.Equals(typeName, "GameObject", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "UnityEngine.GameObject", StringComparison.OrdinalIgnoreCase))
+            return typeof(GameObject);
+        return ResolveManagedType(typeName, typeof(Object));
+    }
+
+    static string NormalizeGuiClipPropertyName(Type componentType, string prop)
+    {
+        if (componentType != typeof(Transform) || string.IsNullOrEmpty(prop))
+            return prop;
+        if (prop.StartsWith("localPosition.", StringComparison.Ordinal))
+            return "m_LocalPosition." + prop.Substring("localPosition.".Length);
+        if (prop.StartsWith("localRotation.", StringComparison.Ordinal))
+            return "m_LocalRotation." + prop.Substring("localRotation.".Length);
+        if (prop.StartsWith("localScale.", StringComparison.Ordinal))
+            return "m_LocalScale." + prop.Substring("localScale.".Length);
+        if (prop.StartsWith("localEulerAngles.", StringComparison.Ordinal))
+            return "localEulerAnglesRaw." + prop.Substring("localEulerAngles.".Length);
+        return prop;
+    }
+
+    static AnimationUtility.TangentMode ParseGuiTangentMode(string mode) => mode.Trim().ToLowerInvariant() switch
+    {
+        "free" => AnimationUtility.TangentMode.Free,
+        "auto" => AnimationUtility.TangentMode.Auto,
+        "linear" => AnimationUtility.TangentMode.Linear,
+        "constant" => AnimationUtility.TangentMode.Constant,
+        "clampedauto" or "clamped_auto" => AnimationUtility.TangentMode.ClampedAuto,
+        _ => throw new GuiOpError("invalid_argument", $"Unknown tangentMode '{mode}'."),
+    };
+
+    static AnimationCurve? BuildGuiAnimationCurve(BinVal spec, string label)
+    {
+        if (spec.GetBool("remove") == true) return null;
+        if (!spec.TryGet("keys", out var keysVal) || keysVal.IsNull) return null;
+        if (keysVal.ArrVal == null)
+            throw new GuiOpError("type_mismatch", $"'keys' for '{label}' must be an array.");
+        var keysArr = keysVal.ArrVal;
+        if (keysArr.Count == 0)
+            throw new GuiOpError("invalid_argument", $"'keys' for '{label}' must contain at least one keyframe.");
+
+        string? defaultTangentMode = spec.GetStr("tangentMode");
+        var rawKeys = new List<(Keyframe Key, string? TangentMode, bool ExplicitTangents)>(keysArr.Count);
+        for (int i = 0; i < keysArr.Count; i++)
+        {
+            var k = keysArr[i];
+            float time = k.GetFloat("time") ?? throw new GuiOpError("invalid_argument", $"Keyframe [{i}] missing 'time'.");
+            float value = k.GetFloat("value") ?? throw new GuiOpError("invalid_argument", $"Keyframe [{i}] missing 'value'.");
+            float? inTan = k.GetFloat("inTangent");
+            float? outTan = k.GetFloat("outTangent");
+            float? inWeight = k.GetFloat("inWeight");
+            float? outWeight = k.GetFloat("outWeight");
+            string? mode = k.GetStr("tangentMode") ?? defaultTangentMode;
+            if (!string.IsNullOrEmpty(mode)) ParseGuiTangentMode(mode);
+
+            bool explicitTangents = inTan.HasValue || outTan.HasValue;
+            var kf = new Keyframe(time, value, inTan ?? 0f, outTan ?? 0f);
+            if (inWeight.HasValue) kf.inWeight = inWeight.Value;
+            if (outWeight.HasValue) kf.outWeight = outWeight.Value;
+            if (inWeight.HasValue && outWeight.HasValue) kf.weightedMode = WeightedMode.Both;
+            else if (inWeight.HasValue) kf.weightedMode = WeightedMode.In;
+            else if (outWeight.HasValue) kf.weightedMode = WeightedMode.Out;
+            rawKeys.Add((kf, mode, explicitTangents));
+        }
+
+        rawKeys.Sort((a, b) => a.Key.time.CompareTo(b.Key.time));
+        var keyframes = new Keyframe[rawKeys.Count];
+        for (int i = 0; i < rawKeys.Count; i++) keyframes[i] = rawKeys[i].Key;
+        var curve = new AnimationCurve(keyframes);
+        for (int i = 0; i < rawKeys.Count; i++)
+        {
+            string? modeStr = rawKeys[i].TangentMode;
+            if (string.IsNullOrEmpty(modeStr))
+            {
+                if (rawKeys[i].ExplicitTangents) continue;
+                modeStr = "clampedAuto";
+            }
+            var tm = ParseGuiTangentMode(modeStr);
+            AnimationUtility.SetKeyLeftTangentMode(curve, i, tm);
+            AnimationUtility.SetKeyRightTangentMode(curve, i, tm);
+        }
+        return curve;
+    }
+
     static BinVal OpAnimationClipSetCurve(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("animation_clip_set_curve");
+        RequireWritableProjectOp("animation_clip_set_curve");
         var args = ReadBinVal(req, ref pos);
         string path = ValidateGuiAssetPath(args.GetStr("path"));
         bool createIfMissing = args.GetBool("createIfMissing") ?? false;
+        bool? loopTime = args.GetBool("loopTime");
 
-        var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
-        if (clip == null)
-        {
-            if (!createIfMissing) throw new GuiOpError("not_found", $"AnimationClip not found at '{path}'.");
-            EnsureGuiParentFolderExists(path);
-            clip = new AnimationClip { name = Path.GetFileNameWithoutExtension(path) };
-            AssetDatabase.CreateAsset(clip, path);
-        }
-
-        if (args.GetBool("loopTime") is bool lt)
-        {
-            var settings = AnimationUtility.GetAnimationClipSettings(clip);
-            settings.loopTime = lt;
-            AnimationUtility.SetAnimationClipSettings(clip, settings);
-        }
-
-        if (args.GetStr("componentType") is string ctName && args.GetStr("propertyName") is string propName)
+        EditorCurveBinding? bindingToSet = null;
+        AnimationCurve? curveToSet = null;
+        if (args.GetStr("componentType") is string ctName && args.GetStr("propertyName") is string rawProp)
         {
             string relPath = args.GetStr("relativePath", "") ?? "";
-            var compType = ResolveManagedType(ctName, typeof(Component));
-            var binding = EditorCurveBinding.FloatCurve(relPath, compType, propName);
-            if (args.GetArr("keys") is { } keysArr)
+            var compType = ResolveGuiAnimationBindingType(ctName);
+            string propName = NormalizeGuiClipPropertyName(compType, rawProp);
+            bindingToSet = EditorCurveBinding.FloatCurve(relPath, compType, propName);
+            curveToSet = BuildGuiAnimationCurve(args, propName);
+        }
+
+        var existingClip = AssetDatabase.LoadAssetAtPath<AnimationClip>(path);
+        if (existingClip == null && !createIfMissing)
+            throw new GuiOpError("not_found", $"AnimationClip not found at '{path}'.");
+
+        // Dry-run against a scratch clip so unwritable curve combinations fail atomically.
+        var scratch = new AnimationClip { hideFlags = HideFlags.HideAndDontSave };
+        try
+        {
+            if (existingClip != null)
             {
-                var kfs = new List<Keyframe>(keysArr.Count);
-                foreach (var k in keysArr)
-                    kfs.Add(new Keyframe(k.GetFloat("time") ?? 0f, k.GetFloat("value") ?? 0f));
-                kfs.Sort((a, b) => a.time.CompareTo(b.time));
-                var curve = new AnimationCurve(kfs.ToArray());
-                AnimationUtility.SetEditorCurve(clip, binding, curve);
+                scratch.frameRate = existingClip.frameRate;
+                scratch.wrapMode = existingClip.wrapMode;
+                scratch.legacy = existingClip.legacy;
+                foreach (var b in AnimationUtility.GetCurveBindings(existingClip))
+                {
+                    var c = AnimationUtility.GetEditorCurve(existingClip, b);
+                    if (c != null) AnimationUtility.SetEditorCurve(scratch, b, c);
+                }
+                AnimationUtility.SetAnimationClipSettings(scratch, AnimationUtility.GetAnimationClipSettings(existingClip));
             }
-            else
+            if (bindingToSet.HasValue) AnimationUtility.SetEditorCurve(scratch, bindingToSet.Value, curveToSet);
+            if (loopTime.HasValue)
             {
-                AnimationUtility.SetEditorCurve(clip, binding, null);
+                var st = AnimationUtility.GetAnimationClipSettings(scratch);
+                st.loopTime = loopTime.Value;
+                AnimationUtility.SetAnimationClipSettings(scratch, st);
+            }
+            if (AnimationClipFiles.Unwritable(scratch) is string reason)
+                throw new GuiOpError("unsupported_clip_curve", $"Cannot serialize AnimationClip '{path}': {reason}.");
+        }
+        finally { scratch.MarkDestroyed(); }
+
+        AnimationClip clip;
+        bool createdNow = false;
+        if (existingClip == null)
+        {
+            EnsureGuiParentFolderExists(path);
+            clip = new AnimationClip { name = Path.GetFileNameWithoutExtension(path) };
+            if (bindingToSet.HasValue) AnimationUtility.SetEditorCurve(clip, bindingToSet.Value, curveToSet);
+            if (loopTime.HasValue)
+            {
+                var st = AnimationUtility.GetAnimationClipSettings(clip);
+                st.loopTime = loopTime.Value;
+                AnimationUtility.SetAnimationClipSettings(clip, st);
+            }
+            AssetDatabase.CreateAsset(clip, path);
+            createdNow = true;
+        }
+        else
+        {
+            clip = existingClip;
+            Undo.RecordObject(clip, "Edit AnimationClip");
+            if (bindingToSet.HasValue) AnimationUtility.SetEditorCurve(clip, bindingToSet.Value, curveToSet);
+            if (loopTime.HasValue)
+            {
+                var st = AnimationUtility.GetAnimationClipSettings(clip);
+                st.loopTime = loopTime.Value;
+                AnimationUtility.SetAnimationClipSettings(clip, st);
             }
         }
 
         EditorUtility.SetDirty(clip);
-        AssetDatabase.SaveAssets();
+        if (createdNow) AssetDatabase.SaveAssets();
+        else AssetDatabase.SaveAssetIfDirty(clip);
         return BuildAnimationClipBinVal(clip, path);
     }
 
@@ -1418,7 +1896,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal OpAnimatorControllerInspect(ReadOnlySpan<byte> req, ref int pos)
     {
-        string path = ReadUtf8(req, ref pos).Replace('\\', '/');
+        string path = ValidateGuiReadPath(ReadUtf8(req, ref pos), "path");
         var ctrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(path)
             ?? throw new GuiOpError("not_found", $"AnimatorController not found at '{path}'.");
         return BuildAnimatorControllerBinVal(ctrl, path);
@@ -1427,10 +1905,13 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal OpAnimatorControllerEdit(ReadOnlySpan<byte> req, ref int pos)
     {
         RequireEditModeOp("animator_controller_edit");
+        RequireWritableProjectOp("animator_controller_edit");
         var spec = ReadBinVal(req, ref pos);
         string path = ValidateGuiAssetPath(spec.GetStr("path"));
         var ctrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(path)
             ?? throw new GuiOpError("not_found", $"AnimatorController not found at '{path}'.");
+
+        AssetDatabase.AddsObjectsTo(ctrl);
 
         string op = (spec.GetStr("op") ?? "").ToLowerInvariant();
         int layerIdx = Math.Clamp(spec.GetInt("layer") ?? 0, 0, Math.Max(0, ctrl.layers.Length - 1));
@@ -1455,7 +1936,17 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (spec.GetFloat("defaultFloat") is float df) p.defaultFloat = df;
                 if (spec.GetInt("defaultInt") is int di) p.defaultInt = di;
                 if (spec.GetBool("defaultBool") is bool db) p.defaultBool = db;
-                ctrl.AddParameter(p);
+                var existing = ctrl.parameters;
+                int existingIdx = Array.FindIndex(existing, x => string.Equals(x.name, nm, StringComparison.Ordinal));
+                if (existingIdx >= 0)
+                {
+                    existing[existingIdx] = p;
+                    ctrl.parameters = existing;
+                }
+                else
+                {
+                    ctrl.AddParameter(p);
+                }
                 break;
             }
             case "remove_parameter":
