@@ -207,7 +207,7 @@ namespace UnityEngine
         internal virtual void SetLocalPosition(Vector3 value)
         {
             m_LocalPosition = value;
-            MarkChanged();
+            MarkChanged(rectLayoutAffected: false);
         }
 
         public Quaternion localRotation
@@ -223,7 +223,7 @@ namespace UnityEngine
                 MainThreadCheck.Check("set_localRotation");
                 SyncJobs();
                 m_LocalRotation = NormalizeParentingRotation(value);
-                MarkChanged();
+                MarkChanged(rectLayoutAffected: false);
             }
         }
 
@@ -241,7 +241,7 @@ namespace UnityEngine
                 if (!IsFinite(value)) { InvalidValue("localScale", value); return; }
                 SyncJobs();
                 m_LocalScale = value;
-                MarkChanged();
+                MarkChanged(rectLayoutAffected: false);
             }
         }
 
@@ -829,7 +829,7 @@ namespace UnityEngine
             }
         }
 
-        internal void MarkChanged(bool layoutChanged = false, bool deferDirty = true)
+        internal void MarkChanged(bool layoutChanged = false, bool deferDirty = true, bool rectLayoutAffected = true)
         {
             if (s_AnimatedPhysicsStamp != 0) m_AnimatedPhysicsStamp = s_AnimatedPhysicsStamp;
             if (Unbound.Runtime.PrefabRecordTiming.Quiet == 0)
@@ -855,7 +855,7 @@ namespace UnityEngine
             if (poseChanged && deferDirty && sameParent)
                 QueuePendingDirty();
             var h = m_Header;
-            bool rectLayoutChanged = layoutChanged;
+            bool rectLayoutChanged = layoutChanged || !sameParent || rectLayoutAffected;
             if (h != null)
             {
                 bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
@@ -864,6 +864,7 @@ namespace UnityEngine
                 if (this is RectTransform) SyncRectLocalPositionToHeader();
                 if (m_Children.Count == 0)
                 {
+                    if (m_Parent == null && m_RectHeaderPosDirty) m_RectHeaderPosDirty = false;
                     h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
                     h->Versions[m_Slot]++;
                     if (poseChanged) h->PoseVersions[m_Slot]++;
@@ -877,6 +878,7 @@ namespace UnityEngine
                 {
                     // RectTransform dimension listeners expect depth-first dirtying so a child's
                     // callback sees its own descendants updated while later siblings are not yet traversed.
+                    if (m_Parent == null && m_RectHeaderPosDirty) m_RectHeaderPosDirty = false;
                     h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
                     h->Versions[m_Slot]++;
                     if (poseChanged) h->PoseVersions[m_Slot]++;

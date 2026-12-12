@@ -8,10 +8,11 @@ namespace UnityEngine.Tests
     {
         sealed class Listener : MonoBehaviour
         {
+            [ThreadStatic] internal static List<string> s_FallbackEvents;
             internal List<string> events;
             internal Action onRect;
-            void OnRectTransformDimensionsChange() { events?.Add(name+".rect"); onRect?.Invoke(); }
-            void OnChildRectTransformDimensionsChange() { events?.Add(name+".child"); }
+            void OnRectTransformDimensionsChange() { (events ?? s_FallbackEvents)?.Add(name+".rect"); onRect?.Invoke(); }
+            void OnChildRectTransformDimensionsChange() { (events ?? s_FallbackEvents)?.Add(name+".child"); }
         }
         static RectTransform Rect(string name, Transform parent, List<string> events, bool stretch = false)
         {
@@ -193,6 +194,77 @@ namespace UnityEngine.Tests
                 Assert.Equal(new Vector3(100, 50, 0), child.position);
             }
             finally { Object.DestroyImmediate(rootGo); }
+        }
+
+        [Fact]
+        public void ReparentingAndInstantiatingStretchedSubtreeNotifyDimensionsAndSyncDescendantPositions()
+        {
+            var events = new List<string>();
+            var smallParent = Rect("smallParent", null, events);
+            smallParent.sizeDelta = new Vector2(100, 80);
+            var bigParent = Rect("bigParent", null, events);
+            bigParent.sizeDelta = new Vector2(300, 200);
+            var innerSmall = Rect("innerSmall", bigParent, events);
+            innerSmall.sizeDelta = new Vector2(60, 40);
+            var sibling = Rect("sibling", bigParent, events);
+            sibling.anchoredPosition = new Vector2(12, 34);
+
+            var panel = Rect("panel", smallParent, events, stretch: true);
+            var child = Rect("child", panel, events, stretch: true);
+            var corner = Rect("corner", child, events);
+            corner.anchorMin = corner.anchorMax = Vector2.one;
+            GameObject clone = null;
+            try
+            {
+                Assert.Equal(new Vector3(50, 40, 0), corner.position);
+
+                // 1) Reparenting under a differently sized parent notifies stretched descendants and updates LocalPos.
+                events.Clear();
+                panel.SetParent(bigParent, worldPositionStays: false);
+                Assert.Contains("panel.rect", events);
+                Assert.Contains("child.rect", events);
+                Assert.Equal(new Vector2(300, 200), child.rect.size);
+                Assert.Equal(new Vector3(150, 100, 0), corner.position);
+
+                // 2) Same-hierarchy in-place reparenting (innerSmall.m_Slot < panel.m_Slot) also syncs descendants,
+                // even when a dirty sibling's world position is queried first (triggering propagate_hierarchy for live_count <= 512).
+                Assert.True(innerSmall.m_Slot < panel.m_Slot);
+                events.Clear();
+                panel.SetParent(innerSmall, worldPositionStays: false);
+                sibling.anchoredPosition = new Vector2(14, 34);
+                Assert.Equal(new Vector3(14, 34, 0), sibling.position);
+                Assert.Contains("panel.rect", events);
+                Assert.Contains("child.rect", events);
+                Assert.Equal(new Vector2(60, 40), child.rect.size);
+                Assert.Equal(new Vector3(30, 20, 0), corner.position);
+
+                // 3) Instantiating a stretched subtree under a differently sized parent fires dimension callbacks
+                // and updates m_LastRect + descendant world positions.
+                events.Clear();
+                Listener.s_FallbackEvents = events;
+                try
+                {
+                    clone = Object.Instantiate(panel.gameObject, bigParent);
+                }
+                finally
+                {
+                    Listener.s_FallbackEvents = null;
+                }
+                var clonePanel = (RectTransform)clone.transform;
+                var cloneChild = (RectTransform)clonePanel.GetChild(0);
+                var cloneCorner = (RectTransform)cloneChild.GetChild(0);
+                Assert.Equal(new Vector2(300, 200), clonePanel.rect.size);
+                Assert.Equal(new Vector2(300, 200), cloneChild.rect.size);
+                Assert.Equal(new Vector3(150, 100, 0), cloneCorner.position);
+                Assert.Contains("panel(Clone).rect", events);
+                Assert.Contains("child.rect", events);
+            }
+            finally
+            {
+                if (clone != null) Object.DestroyImmediate(clone);
+                Object.DestroyImmediate(smallParent.gameObject);
+                Object.DestroyImmediate(bigParent.gameObject);
+            }
         }
     }
 }

@@ -176,7 +176,7 @@ namespace UnityEngine
             if (value.Equals(GetLocalPosition()))
             {
                 m_LocalPosition = value;
-                MarkChanged(layoutChanged: false, deferDirty: rotOrScaleChanged);
+                MarkChanged(layoutChanged: false, deferDirty: rotOrScaleChanged, rectLayoutAffected: false);
                 return;
             }
             var reference = AnchorReference();
@@ -185,7 +185,7 @@ namespace UnityEngine
             bool zChanged = m_LocalPosition.z != value.z;
             m_AnchoredPosition = position;
             m_LocalPosition = value;
-            MarkChanged(layoutChanged, deferDirty: layoutChanged || zChanged || rotOrScaleChanged);
+            MarkChanged(layoutChanged, deferDirty: layoutChanged || zChanged || rotOrScaleChanged, rectLayoutAffected: layoutChanged);
         }
 
         public void ForceUpdateRectTransforms() => EnsureWorld();
@@ -293,7 +293,15 @@ namespace UnityEngine
 
         internal override void KeepWorldPose(Vector3 worldPosition, Quaternion worldRotation, Vector3 worldScale, Transform newParent)
         {
-            if (m_HasLastRect) m_SizeDelta = m_LastRect.size - ParentSize() * (m_AnchorMax - m_AnchorMin);
+            if (m_HasLastRect)
+            {
+                var nextSizeDelta = m_LastRect.size - ParentSize() * (m_AnchorMax - m_AnchorMin);
+                if (nextSizeDelta != m_SizeDelta)
+                {
+                    m_SizeDelta = nextSizeDelta;
+                    MarkAttachedRectHeaderDirty();
+                }
+            }
             base.KeepWorldPose(worldPosition, worldRotation, worldScale, newParent);
         }
 

@@ -429,7 +429,6 @@ impl<R: Rendering> Worker<R> {
                 RenderMsg::AsyncReadback(request) => renderer.enqueue_async_readback(request),
                 RenderMsg::FlushDeferred => {
                     renderer.flush_deferred();
-                    staged_bytes = 0;
                 }
                 RenderMsg::Call(op) => {
                     op(&mut renderer);
@@ -450,7 +449,6 @@ impl<R: Rendering> Worker<R> {
                 }
                 RenderMsg::Flush(reply) => {
                     renderer.flush_deferred();
-                    staged_bytes = 0;
                     let _ = reply.send(());
                 }
                 RenderMsg::Shutdown(reply) => {
@@ -999,6 +997,10 @@ impl<R: Rendering> Backend<R> {
                     unbound_runtime::plugin_api::while_rendering(|| {
                         let _ = self.with_direct(|r| r.execute(commands));
                     });
+                    if end_frames > 0 {
+                        self.direct_staged_bytes
+                            .store(0, std::sync::atomic::Ordering::Release);
+                    }
                     return;
                 }
                 BackendState::Pending => {
@@ -1012,6 +1014,10 @@ impl<R: Rendering> Backend<R> {
             unbound_runtime::plugin_api::while_rendering(|| {
                 let _ = self.fallback_direct_after_closed(|r| r.execute(commands));
             });
+            if end_frames > 0 {
+                self.direct_staged_bytes
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -2232,8 +2238,14 @@ SubShader {
         backend.flush();
         assert_eq!(flushes.load(Ordering::Acquire), 0);
 
-        // 3) 4 textures (64 MiB) without an intervening EndFrame triggers a worker staging flush.
-        for id in 20..24 {
+        // 3) 4 textures (64 MiB) without an intervening EndFrame triggers a worker staging flush,
+        // even when `backend.flush()` runs between uploads (a no-op flush_deferred must not clear
+        // the staging accumulator).
+        for id in 20..22 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        backend.flush();
+        for id in 22..24 {
             backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
         }
         backend.flush();

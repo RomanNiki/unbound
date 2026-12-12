@@ -1143,11 +1143,11 @@ fn clip_document_inner(
             let mut has_keys_after_start = clip
                 .floats
                 .iter()
-                .any(|f| f.keys.last().is_some_and(|k| k.time > 0.0))
+                .any(|f| f.keys.iter().any(|k| k.time > 0.0))
                 || clip
                     .parameters
                     .iter()
-                    .any(|p| p.keys.last().is_some_and(|k| k.time > 0.0));
+                    .any(|p| p.keys.iter().any(|k| k.time > 0.0));
             for node in &clip.curves {
                 if !clip_keeps_node(clip, mask, &node.path) {
                     continue;
@@ -1162,9 +1162,9 @@ fn clip_document_inner(
                     has_root_transform = true;
                 }
                 if !has_keys_after_start
-                    && (node.positions.last().is_some_and(|k| k.time > 0.0)
-                        || node.rotations.last().is_some_and(|k| k.time > 0.0)
-                        || node.scales.last().is_some_and(|k| k.time > 0.0))
+                    && (node.positions.iter().any(|k| k.time > 0.0)
+                        || node.rotations.iter().any(|k| k.time > 0.0)
+                        || node.scales.iter().any(|k| k.time > 0.0))
                 {
                     has_keys_after_start = true;
                 }

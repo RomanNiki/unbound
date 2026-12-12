@@ -210,7 +210,11 @@ namespace UnityEngine
                     index.ToString(System.Globalization.CultureInfo.InvariantCulture), "}");
                 Native.CallBinary("model-clip-curves", req, ReadOnlySpan<byte>.Empty, out var blob);
                 if (blob != null && blob.Length > 0)
-                    DecodeBinaryCurves(blob, m_State.m_Curves);
+                {
+                    var decoded = new List<ClipCurve>();
+                    DecodeBinaryCurves(blob, decoded);
+                    m_State.m_Curves.AddRange(decoded);
+                }
             }
             catch (Exception e)
             {
@@ -236,14 +240,39 @@ namespace UnityEngine
             pos += 4;
             const float OneThird = 1f / 3f;
 
+            static void RequireBytes(ReadOnlySpan<byte> src, int offset, long needed)
+            {
+                if (needed < 0 || needed > src.Length - offset)
+                    throw new InvalidOperationException("truncated UMC1 model clip curves payload");
+            }
+
+            static int ReadKeyCount(ReadOnlySpan<byte> src, ref int offset, int stride)
+            {
+                RequireBytes(src, offset, 4);
+                uint rawCount = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(offset, 4));
+                offset += 4;
+                RequireBytes(src, offset, (long)rawCount * stride);
+                return checked((int)rawCount);
+            }
+
             static string ReadUtf8(ReadOnlySpan<byte> src, ref int offset)
             {
-                int len = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(offset, 4)));
+                RequireBytes(src, offset, 4);
+                uint rawLen = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(offset, 4));
                 offset += 4;
+                RequireBytes(src, offset, rawLen);
+                int len = checked((int)rawLen);
                 if (len == 0) return "";
                 string s = Encoding.UTF8.GetString(src.Slice(offset, len));
                 offset += len;
                 return s;
+            }
+
+            static Keyframe UnweightedKey(float t, float v, float inSlope, float outSlope)
+            {
+                var k = new Keyframe(t, v, inSlope, outSlope, OneThird, OneThird);
+                k.weightedMode = WeightedMode.None;
+                return k;
             }
 
             static WrapMode InfinityOf(int infinity) =>
@@ -251,12 +280,12 @@ namespace UnityEngine
 
             for (uint r = 0; r < recordCount; r++)
             {
+                RequireBytes(data, pos, 1);
                 byte kind = data[pos++];
                 string path = ReadUtf8(data, ref pos);
                 if (kind == BinaryCurvePosition || kind == BinaryCurveScale)
                 {
-                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
-                    pos += 4;
+                    int keyCount = ReadKeyCount(data, ref pos, 40);
                     var kx = new Keyframe[keyCount];
                     var ky = new Keyframe[keyCount];
                     var kz = new Keyframe[keyCount];
@@ -273,9 +302,9 @@ namespace UnityEngine
                         float oy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 32, 4));
                         float oz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 36, 4));
                         pos += 40;
-                        kx[i] = new Keyframe(t, vx, ix, ox, OneThird, OneThird);
-                        ky[i] = new Keyframe(t, vy, iy, oy, OneThird, OneThird);
-                        kz[i] = new Keyframe(t, vz, iz, oz, OneThird, OneThird);
+                        kx[i] = UnweightedKey(t, vx, ix, ox);
+                        ky[i] = UnweightedKey(t, vy, iy, oy);
+                        kz[i] = UnweightedKey(t, vz, iz, oz);
                     }
                     string attrBase = kind == BinaryCurvePosition ? "m_LocalPosition." : "m_LocalScale.";
                     target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = attrBase + "x", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kx) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
@@ -284,8 +313,7 @@ namespace UnityEngine
                 }
                 else if (kind == BinaryCurveRotation)
                 {
-                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
-                    pos += 4;
+                    int keyCount = ReadKeyCount(data, ref pos, 52);
                     var kx = new Keyframe[keyCount];
                     var ky = new Keyframe[keyCount];
                     var kz = new Keyframe[keyCount];
@@ -306,10 +334,10 @@ namespace UnityEngine
                         float oz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 44, 4));
                         float ow = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 48, 4));
                         pos += 52;
-                        kx[i] = new Keyframe(t, vx, ix, ox, OneThird, OneThird);
-                        ky[i] = new Keyframe(t, vy, iy, oy, OneThird, OneThird);
-                        kz[i] = new Keyframe(t, vz, iz, oz, OneThird, OneThird);
-                        kw[i] = new Keyframe(t, vw, iw, ow, OneThird, OneThird);
+                        kx[i] = UnweightedKey(t, vx, ix, ox);
+                        ky[i] = UnweightedKey(t, vy, iy, oy);
+                        kz[i] = UnweightedKey(t, vz, iz, oz);
+                        kw[i] = UnweightedKey(t, vw, iw, ow);
                     }
                     target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = "m_LocalRotation.x", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kx) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever }, QuaternionStart = true });
                     target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = "m_LocalRotation.y", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(ky) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
@@ -319,10 +347,10 @@ namespace UnityEngine
                 else if (kind == BinaryCurveFloat)
                 {
                     string attribute = ReadUtf8(data, ref pos);
+                    RequireBytes(data, pos, 4);
                     int classId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos, 4));
                     pos += 4;
-                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
-                    pos += 4;
+                    int keyCount = ReadKeyCount(data, ref pos, 16);
                     var keys = new Keyframe[keyCount];
                     for (int i = 0; i < keyCount; i++)
                     {
@@ -331,7 +359,7 @@ namespace UnityEngine
                         float ins = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 8, 4));
                         float outs = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 12, 4));
                         pos += 16;
-                        keys[i] = new Keyframe(t, v, ins, outs, OneThird, OneThird);
+                        keys[i] = UnweightedKey(t, v, ins, outs);
                     }
                     target.Add(new ClipCurve
                     {
@@ -342,11 +370,12 @@ namespace UnityEngine
                 else if (kind == BinaryCurveParameter)
                 {
                     string attribute = ReadUtf8(data, ref pos);
+                    RequireBytes(data, pos, 12);
                     int classId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos, 4));
                     int pre = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos + 4, 4));
                     int post = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos + 8, 4));
-                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos + 12, 4)));
-                    pos += 16;
+                    pos += 12;
+                    int keyCount = ReadKeyCount(data, ref pos, 32);
                     var keys = new Keyframe[keyCount];
                     for (int i = 0; i < keyCount; i++)
                     {
@@ -375,6 +404,8 @@ namespace UnityEngine
                     throw new InvalidOperationException($"unknown UMC1 curve kind {kind}");
                 }
             }
+            if (pos != data.Length)
+                throw new InvalidOperationException("trailing bytes in UMC1 model clip curves payload");
         }
         /// <summary>Authored editor curves in their own order (e.g. a single Euler axis from
         /// <c>m_EditorCurves</c> or <c>AnimationUtility.SetEditorCurve</c>). Null when the clip has

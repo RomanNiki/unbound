@@ -165,21 +165,25 @@ namespace UnityEngine.Tests
             Assert.Equal(1f, curves[0].Curve[0].value);
             Assert.Equal(0.1f, curves[0].Curve[0].inTangent);
             Assert.Equal(0.4f, curves[0].Curve[0].outTangent);
+            Assert.Equal(WeightedMode.None, curves[0].Curve[0].weightedMode);
             Assert.Equal("m_LocalPosition.z", curves[2].Binding.Attribute);
             Assert.Equal(3f, curves[2].Curve[0].value);
 
             Assert.Equal("m_LocalRotation.w", curves[6].Binding.Attribute);
             Assert.Equal(0.866f, curves[6].Curve[0].value);
             Assert.Equal(-2f, curves[6].Curve[0].outTangent);
+            Assert.Equal(WeightedMode.None, curves[6].Curve[0].weightedMode);
 
             Assert.Equal("Arm", curves[7].Binding.Path);
             Assert.Equal("m_LocalScale.x", curves[7].Binding.Attribute);
             Assert.Equal(2f, curves[7].Curve[0].value);
+            Assert.Equal(WeightedMode.None, curves[7].Curve[0].weightedMode);
 
             Assert.Equal("Body", curves[10].Binding.Path);
             Assert.Equal("blendShape.Blink", curves[10].Binding.Attribute);
             Assert.Equal(137, curves[10].Binding.ClassId);
             Assert.Equal(75f, curves[10].Curve[0].value);
+            Assert.Equal(WeightedMode.None, curves[10].Curve[0].weightedMode);
 
             Assert.Equal("", curves[11].Binding.Path);
             Assert.Equal("Speed", curves[11].Binding.Attribute);
@@ -189,6 +193,23 @@ namespace UnityEngine.Tests
             Assert.Equal(WeightedMode.Both, curves[11].Curve[0].weightedMode);
             Assert.Equal(0.2f, curves[11].Curve[0].inWeight);
             Assert.Equal(0.8f, curves[11].Curve[0].outWeight);
+        }
+
+        [Fact]
+        public void DecodeBinaryCurvesRejectsTruncatedPayloadBeforeAllocatingKeys()
+        {
+            // Header declares 1 position curve with 0x7FFFFFF0 keys, but no key bytes follow.
+            var corrupt = new List<byte>();
+            corrupt.AddRange(Encoding.ASCII.GetBytes("UMC1"));
+            WriteU32(corrupt, 1);
+            corrupt.Add(0);
+            WriteStr(corrupt, "Hips");
+            WriteU32(corrupt, 0x7FFFFFF0u);
+
+            var curves = new List<ClipCurve>();
+            Assert.Throws<InvalidOperationException>(() =>
+                AnimationClip.DecodeBinaryCurves(corrupt.ToArray(), curves));
+            Assert.Empty(curves);
         }
     }
 }
