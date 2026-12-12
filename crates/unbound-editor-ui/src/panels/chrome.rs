@@ -787,7 +787,7 @@ pub fn show_menu_bar(
                                 .color(theme.text),
                         );
                         let ver = if state.status.unity_version.is_empty() {
-                            "6000.0".to_string()
+                            unbound_compat::DEFAULT_FAMILY.to_string()
                         } else {
                             state.status.unity_version.clone()
                         };

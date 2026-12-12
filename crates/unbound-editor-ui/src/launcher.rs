@@ -268,7 +268,8 @@ pub fn inspect_unity_project(dir: &Path) -> Result<ProjectEntry, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("Unity Project")
         .to_string();
-    let unity_version = read_project_version(dir).unwrap_or_else(|| "6000.0.71f1".into());
+    let unity_version =
+        read_project_version(dir).unwrap_or_else(|| unbound_compat::DEFAULT_RELEASE.into());
     let render_pipeline = detect_render_pipeline(dir);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -383,7 +384,7 @@ pub fn scaffold_project(
     }
 
     let version = if unity_version.trim().is_empty() {
-        "6000.0.0f1"
+        unbound_compat::DEFAULT_RELEASE
     } else {
         unity_version.trim()
     };
@@ -1447,7 +1448,7 @@ impl LauncherState {
             new_template: ProjectTemplate::ThreeDBuiltIn,
             new_name: "NewUnboundProject".into(),
             new_location: default_loc.display().to_string(),
-            new_version: "6000.0.0f1".into(),
+            new_version: unbound_compat::DEFAULT_RELEASE.into(),
             new_error: None,
             custom_theme_path: ThemeSpec::default_config_dir()
                 .join("custom-theme.json")

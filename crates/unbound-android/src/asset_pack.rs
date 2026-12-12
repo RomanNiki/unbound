@@ -173,7 +173,7 @@ impl Default for AndroidPackManifest {
             package_name: "com.unbound.player".to_string(),
             version_name: "1.0".to_string(),
             version_code: 1,
-            unity_version: "6000.0.71f1".to_string(),
+            unity_version: unbound_compat::DEFAULT_RELEASE.to_string(),
             graphics_apis: vec!["Vulkan".to_string(), "OpenGLES3".to_string()],
             // Unity's default Camera background color (0.192, 0.302, 0.475, 0.0).
             clear_color: [0.19215687, 0.3019608, 0.4745098, 1.0],

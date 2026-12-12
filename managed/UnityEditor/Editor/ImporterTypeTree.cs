@@ -87,7 +87,7 @@ namespace Unbound.Runtime
             {
                 if (s_MeasuredSchemas != null) return s_MeasuredSchemas;
                 var schemas = new Dictionary<string, MeasuredSchema>(StringComparer.Ordinal);
-                using var stream = typeof(ImporterTypeTree).Assembly.GetManifestResourceStream("Unbound.importer-types-6000.0.json");
+                using var stream = typeof(ImporterTypeTree).Assembly.GetManifestResourceStream($"Unbound.importer-types-{Compat.DefaultFamily}.json");
                 if (stream != null)
                 {
                     using var doc = JsonDocument.Parse(stream);

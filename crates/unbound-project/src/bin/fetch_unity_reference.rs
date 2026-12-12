@@ -7,8 +7,8 @@ use unbound_compat::{MeasuredFamily, UnityVersion};
 use unbound_project::{UnityInstall, editor_archive, install};
 
 fn resolve_release(arg: &str) -> Result<UnityVersion> {
-    if arg == "6000.0" {
-        return Ok(MeasuredFamily::Unity6000_0.release());
+    if let Some(family) = MeasuredFamily::from_family(arg) {
+        return Ok(family.release());
     }
     arg.parse::<UnityVersion>()
         .map_err(|e| anyhow::anyhow!("invalid Unity release or family '{arg}': {e}"))
@@ -17,7 +17,7 @@ fn resolve_release(arg: &str) -> Result<UnityVersion> {
 fn main() -> Result<()> {
     let arg = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "6000.0".to_string());
+        .unwrap_or_else(|| unbound_compat::DEFAULT_FAMILY.to_string());
     let release = resolve_release(&arg)?;
 
     if let Ok(explicit) = std::env::var("UNBOUND_UNITY")

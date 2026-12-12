@@ -216,7 +216,7 @@ namespace Unbound.Runtime
                 if (s_Documents != null) return;
                 if (!Compat.NewObjectDocumentsMeasured)
                     throw new NotSupportedException("Unbound has no measured documents of new objects for this Unity release, so it cannot save its scenes");
-                using var stream = typeof(SceneFiles).Assembly.GetManifestResourceStream("Unbound.default-documents-6000.0.unity")
+                using var stream = typeof(SceneFiles).Assembly.GetManifestResourceStream($"Unbound.default-documents-{Compat.DefaultFamily}.unity")
                     ?? throw new InvalidOperationException("the measured documents of new objects are missing from the engine");
                 using var reader = new StreamReader(stream);
                 s_Documents = UnityYamlText.Parse(reader.ReadToEnd());

@@ -1839,7 +1839,7 @@ namespace UnityEditor
             {
                 if (s_Names != null) return s_Names;
                 var names = new HashSet<string>(StringComparer.Ordinal);
-                using var stream = typeof(EditorIcons).Assembly.GetManifestResourceStream("Unbound.editor-icons-6000.0.txt");
+                using var stream = typeof(EditorIcons).Assembly.GetManifestResourceStream($"Unbound.editor-icons-{Compat.DefaultFamily}.txt");
                 if (stream != null)
                 {
                     using var reader = new StreamReader(stream);

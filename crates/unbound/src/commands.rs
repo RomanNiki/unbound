@@ -1280,7 +1280,11 @@ pub fn api_gaps(args: &ProjectArgs, top: usize, as_json: bool) -> Result<()> {
     let managed_dir = unbound_host::managed_dir()?;
     let implementation = managed_dir.join("UnityEngine.CoreModule.dll");
     let editor_impl = managed_dir.join("UnityEditor.CoreModule.dll");
-    let additional_impls: Vec<PathBuf> = editor_impl.is_file().then_some(editor_impl).into_iter().collect();
+    let additional_impls: Vec<PathBuf> = editor_impl
+        .is_file()
+        .then_some(editor_impl)
+        .into_iter()
+        .collect();
     let (major, minor) = project.version.family();
     let gaps_request = json!({
         "gameAssemblies": game,

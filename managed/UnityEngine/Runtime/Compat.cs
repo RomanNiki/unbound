@@ -1802,6 +1802,7 @@ namespace Unbound.Runtime
         };
 
         /// <summary>The release the 6000.0 family's answers were measured on.</summary>
+        internal const string DefaultFamily = "6000.0";
         internal const string Measured6000_0 = "6000.0.71f1";
 
         /// <summary>Names the measured families in messages of the paths other families lack.</summary>
@@ -1919,7 +1920,7 @@ namespace Unbound.Runtime
         /// ids later in a session (the shaders it loads itself) are not among them, and the ids'
         /// values (negative for some, one shared by each group of legacy aliases) are not modelled:
         /// only their order.</summary>
-        internal static string[] EnginePropertyNames => RenderingMeasured ? s_EnginePropertyNames6000_0 ??= ReadEnginePropertyNames("6000.0") : null;
+        internal static string[] EnginePropertyNames => RenderingMeasured ? s_EnginePropertyNames6000_0 ??= ReadEnginePropertyNames(DefaultFamily) : null;
 
         static string[] s_EnginePropertyNames6000_0;
 

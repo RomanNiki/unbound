@@ -14,7 +14,7 @@ mod threading;
 mod version;
 
 pub use audio::AudioOutputRules;
-pub use family::MeasuredFamily;
+pub use family::{DEFAULT_FAMILY, DEFAULT_RELEASE, MeasuredFamily};
 pub use gamepads::sdl_controller_overrides;
 pub use lighting::{HdrEncoding, LightingEncodings};
 pub use mtl::{MtlColor, MtlRules, MtlTransparency};

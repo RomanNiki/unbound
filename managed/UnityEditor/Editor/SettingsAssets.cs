@@ -132,7 +132,7 @@ namespace Unbound.Runtime
             {
                 if (s_Files != null) return s_Files;
                 var files = new Dictionary<string, SettingsFile>(StringComparer.OrdinalIgnoreCase);
-                var family = "6000.0";
+                var family = Compat.DefaultFamily;
                 var asm = typeof(SettingsAssets).Assembly;
                 using var stream = asm.GetManifestResourceStream($"Unbound.settings-types-{family}.json");
                 if (stream != null)

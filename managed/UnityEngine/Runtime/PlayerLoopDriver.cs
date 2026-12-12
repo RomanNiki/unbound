@@ -536,7 +536,7 @@ namespace Unbound.Runtime
         {
             if (s_MeasuredLoopLeaves == null)
             {
-                using var stream = typeof(PlayerLoopDriver).Assembly.GetManifestResourceStream("Unbound.PlayerLoop.unity-6000.0.71f1.json");
+                using var stream = typeof(PlayerLoopDriver).Assembly.GetManifestResourceStream($"Unbound.PlayerLoop.unity-{Compat.Measured6000_0}.json");
                 if (stream == null) throw new InvalidOperationException("The measured player-loop profile is missing.");
                 s_MeasuredLoopLeaves = System.Text.Json.JsonSerializer.Deserialize<string[]>(stream);
             }

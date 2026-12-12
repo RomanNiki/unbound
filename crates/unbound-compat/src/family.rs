@@ -8,6 +8,10 @@
 //! unmeasured behaviour (a fallback, or a loud failure).
 use crate::version::UnityVersion;
 
+/// The default measured Unity release family and release string.
+pub const DEFAULT_FAMILY: &str = "6000.0";
+pub const DEFAULT_RELEASE: &str = "6000.0.71f1";
+
 /// A release family whose behaviour Unbound has measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MeasuredFamily {
@@ -38,6 +42,13 @@ impl MeasuredFamily {
             .iter()
             .find(|(_, release)| release.family() == (major, minor))
             .map(|(f, _)| *f)
+    }
+
+    /// The `MAJOR.MINOR` family string (e.g. `"6000.0"`).
+    pub fn family_str(self) -> &'static str {
+        match self {
+            MeasuredFamily::Unity6000_0 => DEFAULT_FAMILY,
+        }
     }
 
     /// The Editor release the family's answers were measured on (for messages and references).

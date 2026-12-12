@@ -5590,6 +5590,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "unbound-app",
+ "unbound-compat",
  "unbound-mcp",
  "unbound-project",
  "wgpu",

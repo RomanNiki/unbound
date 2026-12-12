@@ -21,7 +21,7 @@ internal sealed class AndroidBootConfig
     public string CompanyName { get; set; } = "DefaultCompany";
     public string PackageName { get; set; } = "com.unbound.player";
     public string VersionName { get; set; } = "1.0";
-    public string UnityVersion { get; set; } = "6000.0.71f1";
+    public string UnityVersion { get; set; } = Unbound.Runtime.Compat.Measured6000_0;
     public string GraphicsDevice { get; set; } = "Vulkan";
     public string GraphicsDeviceName { get; set; } = "";
     public string GraphicsDeviceVendor { get; set; } = "";
