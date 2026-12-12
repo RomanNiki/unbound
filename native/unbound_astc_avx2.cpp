@@ -22,7 +22,7 @@
 #include <utility>
 #include <assert.h>
 #include <stdio.h>
-#if defined(_WIN32)
+#if !defined(__clang__) && defined(_MSC_VER)
     #define WIN32_LEAN_AND_MEAN
     #include <windows.h>
     #include <intrin.h>

@@ -26,24 +26,27 @@ static class AccessChecks
     const string AttributeNamespace = "System.Runtime.CompilerServices";
     const string AttributeName = "IgnoresAccessChecksToAttribute";
 
-    internal static DefaultAssemblyResolver Resolver => s_Resolvers.Value!;
+    internal static DefaultAssemblyResolver Resolver => System.Threading.Volatile.Read(ref s_Resolvers).Value!;
 
     static string[] s_Directories = Array.Empty<string>();
     static IReadOnlyDictionary<string, string> s_GameAssemblies = new Dictionary<string, string>();
     static System.Threading.ThreadLocal<DefaultAssemblyResolver> s_Resolvers =
-        new System.Threading.ThreadLocal<DefaultAssemblyResolver>(CreateResolver, trackAllValues: true);
+        CreateThreadLocal(Array.Empty<string>(), new Dictionary<string, string>());
 
-    static DefaultAssemblyResolver CreateResolver()
-    {
-        var resolver = new GameAssemblyResolver(s_GameAssemblies);
-        foreach (var d in resolver.GetSearchDirectories()) resolver.RemoveSearchDirectory(d);
-        foreach (var d in s_Directories) resolver.AddSearchDirectory(d);
-        return resolver;
-    }
+    static System.Threading.ThreadLocal<DefaultAssemblyResolver> CreateThreadLocal(
+        string[] directories,
+        IReadOnlyDictionary<string, string> gameAssemblies) =>
+        new System.Threading.ThreadLocal<DefaultAssemblyResolver>(() =>
+        {
+            var resolver = new GameAssemblyResolver(gameAssemblies);
+            foreach (var d in resolver.GetSearchDirectories()) resolver.RemoveSearchDirectory(d);
+            foreach (var d in directories) resolver.AddSearchDirectory(d);
+            return resolver;
+        }, trackAllValues: true);
 
-    static void DisposeResolvers()
+    static void SwapAndDispose(System.Threading.ThreadLocal<DefaultAssemblyResolver> next)
     {
-        var previous = s_Resolvers;
+        var previous = System.Threading.Interlocked.Exchange(ref s_Resolvers, next);
         foreach (var r in previous.Values) r.Dispose();
         previous.Dispose();
     }
@@ -56,17 +59,17 @@ static class AccessChecks
         var validDirs = new List<string>();
         foreach (var d in directories)
             if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) validDirs.Add(d);
-        DisposeResolvers();
-        s_Directories = validDirs.ToArray();
-        s_GameAssemblies = new Dictionary<string, string>(gameAssemblies, StringComparer.Ordinal);
-        s_Resolvers = new System.Threading.ThreadLocal<DefaultAssemblyResolver>(CreateResolver, trackAllValues: true);
+        var dirs = validDirs.ToArray();
+        var game = new Dictionary<string, string>(gameAssemblies, StringComparer.Ordinal);
+        s_Directories = dirs;
+        s_GameAssemblies = game;
+        SwapAndDispose(CreateThreadLocal(dirs, game));
     }
 
     /// <summary>Drops the assemblies the resolver has read (it reads them again when asked).</summary>
     internal static void ReleaseResolved()
     {
-        DisposeResolvers();
-        s_Resolvers = new System.Threading.ThreadLocal<DefaultAssemblyResolver>(CreateResolver, trackAllValues: true);
+        SwapAndDispose(CreateThreadLocal(s_Directories, s_GameAssemblies));
     }
 
     /// <summary>The portable PDB of the image the filters are rewriting (null: none). They read the

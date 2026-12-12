@@ -367,6 +367,9 @@ public static unsafe class Game
             EditorSession.PlayModeRamCacheEnabled = settings.PlayModeRamCache;
             GameDomain.SetExecutionOrders(settings.ExecutionOrders);
             GameDomain.Load(assemblies, settings.FacadeDir, collectible: collectibleStart);
+            // Release per-thread Mono.Cecil assembly resolvers immediately after initial domain
+            // adaptation so their resolved facade graphs do not overlap with initial scene uploads.
+            AccessChecks.ReleaseResolved();
             HotReload.Loaded.Clear();
             HotReload.ResetSessions();
             HotReload.RememberStartupSearchDirs(settings.FacadeDir, settings.FrameworkDir);

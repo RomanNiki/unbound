@@ -336,9 +336,9 @@ namespace Unbound.Runtime
             internal List<(string FullPath, long Length, long LastWriteTicks)> DependencyStamps;
         }
 
-        const int AdaptedManifestVersion = 1;
+        const int AdaptedManifestVersion = 2;
         const long AdaptedManifestRacyMarginTicks = TimeSpan.TicksPerSecond * 2;
-        const string AdaptedManifestFileName = "manifest-v1.bin";
+        const string AdaptedManifestFileName = "manifest-v2.bin";
 
         internal sealed class AdaptedManifestEntry
         {
@@ -1013,6 +1013,23 @@ namespace Unbound.Runtime
             return GameLoadContext.Hash(Encoding.UTF8.GetBytes(sb.ToString()), "all-assemblies");
         }
 
+        static FileInfo ResolveTargetFileInfo(string fullPath)
+        {
+            var info = new FileInfo(fullPath);
+            if (info.LinkTarget != null)
+            {
+                try
+                {
+                    if (info.ResolveLinkTarget(returnFinalTarget: true) is FileInfo target)
+                        info = target;
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                }
+            }
+            return info;
+        }
+
         static bool TryStatFile(string path, out string fullPath, out long length, out long lastWriteTicks)
         {
             fullPath = null;
@@ -1022,7 +1039,7 @@ namespace Unbound.Runtime
             try
             {
                 fullPath = Path.GetFullPath(path);
-                var info = new FileInfo(fullPath);
+                var info = ResolveTargetFileInfo(fullPath);
                 if (!info.Exists) return false;
                 length = info.Length;
                 lastWriteTicks = info.LastWriteTimeUtc.Ticks;
@@ -1039,7 +1056,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(fullPath)) return false;
             try
             {
-                var info = new FileInfo(fullPath);
+                var info = ResolveTargetFileInfo(fullPath);
                 return info.Exists && info.Length == length && info.LastWriteTimeUtc.Ticks == lastWriteTicks;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)

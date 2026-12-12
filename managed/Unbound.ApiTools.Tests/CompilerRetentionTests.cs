@@ -185,38 +185,84 @@ public class CompilerRetentionTests
         try
         {
             var request = MakeDependencyChainRequest(root, 4);
-            var cacheFile = Path.Combine(request.CacheDir, "file-hashes-v1.bin");
+            var cacheFile = Path.Combine(request.CacheDir, "file-hashes-v2.bin");
             Assert.False(File.Exists(cacheFile));
+
+            // Backdate source files past the 2-second racy-mtime margin so after cold compile and
+            // backdating produced .ref.dlls, warm runs hit the persisted cache cleanly.
+            var aged = DateTime.UtcNow.AddSeconds(-30);
+            foreach (var asm in request.Assemblies)
+                foreach (var src in asm.Sources)
+                    File.SetLastWriteTimeUtc(src, aged);
 
             // Cold compile populates the persistent file-hash cache.
             var cold = new CompilerService().Compile(request);
             Assert.Equal(4, cold.Compiled);
             Assert.Equal(0, cold.Failed);
             Assert.True(File.Exists(cacheFile));
-            var firstCacheWriteUtc = File.GetLastWriteTimeUtc(cacheFile);
 
-            // A fresh CompilerService (simulating a new process warm boot) hits all 4 cached
-            // assemblies without rewriting the hash cache when nothing changed.
+            // Freshly produced outputs (.dll/.ref.dll) are within the 2-second racy-mtime window,
+            // so a same-tick, same-length edit on a freshly written source still triggers a recompile.
+            var leafPath = request.Assemblies[^1].Sources[0];
+            var now = DateTime.UtcNow;
+            File.WriteAllText(leafPath, "public static class C3 { public static int Value() => C2.Value() + 10; }");
+            File.SetLastWriteTimeUtc(leafPath, now);
+            var racyFirst = new CompilerService().Compile(request);
+            Assert.Equal(1, racyFirst.Compiled);
+            Assert.Equal(0, racyFirst.Failed);
+
+            // Same-length, identical-mtime overwrite while within the racy window must NOT serve a stale hash.
+            File.WriteAllText(leafPath, "public static class C3 { public static int Value() => C2.Value() + 20; }");
+            File.SetLastWriteTimeUtc(leafPath, now);
+            var racySecond = new CompilerService().Compile(request);
+            Assert.Equal(1, racySecond.Compiled);
+            Assert.Equal(0, racySecond.Failed);
+
+            // Once all inputs/outputs are aged past the 2-second racy window and re-recorded, a
+            // subsequent fresh CompilerService hits the persisted cache without rewriting it.
+            foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+                if (!string.Equals(file, cacheFile, StringComparison.Ordinal))
+                    File.SetLastWriteTimeUtc(file, aged);
+            var settle = new CompilerService().Compile(request);
+            Assert.Equal(0, settle.Compiled);
+            Assert.Equal(4, settle.Cached);
+            var settledCacheWriteUtc = File.GetLastWriteTimeUtc(cacheFile);
+
             var warm = new CompilerService().Compile(request);
             Assert.Equal(0, warm.Compiled);
             Assert.Equal(4, warm.Cached);
             Assert.Equal(0, warm.Failed);
-            Assert.Equal(firstCacheWriteUtc, File.GetLastWriteTimeUtc(cacheFile));
+            Assert.Equal(settledCacheWriteUtc, File.GetLastWriteTimeUtc(cacheFile));
 
             // Editing a source file invalidates its stamp and recompiles only affected assemblies.
-            var leafPath = request.Assemblies[^1].Sources[0];
             File.WriteAllText(leafPath, "public static class C3 { public static int Value() => C2.Value() + 77; }");
             var edited = new CompilerService().Compile(request);
             Assert.Equal(1, edited.Compiled);
             Assert.Equal(3, edited.Cached);
             Assert.Equal(0, edited.Failed);
 
-            // Corrupting the cache file recovers cleanly without failing compilation.
-            File.WriteAllBytes(cacheFile, new byte[] { 0x55, 0x48, 0x43, 0x31, 0x01, 0x00, 0x00, 0x00, 0xFF });
-            var recovered = new CompilerService().Compile(request);
-            Assert.Equal(0, recovered.Compiled);
-            Assert.Equal(4, recovered.Cached);
-            Assert.Equal(0, recovered.Failed);
+            // Corrupting the cache file with an invalid 7-bit string length (FormatException) and
+            // with trailing bytes must both recover cleanly without failing compilation.
+            var badVarint = new byte[29];
+            BitConverter.GetBytes(0x31434855u).CopyTo(badVarint, 0); // "UHC1"
+            BitConverter.GetBytes(2).CopyTo(badVarint, 4);           // FormatVersion = 2
+            BitConverter.GetBytes(DateTime.UtcNow.Ticks).CopyTo(badVarint, 8);
+            BitConverter.GetBytes(1).CopyTo(badVarint, 16);          // count = 1
+            badVarint[20] = 0xFF; badVarint[21] = 0xFF; badVarint[22] = 0xFF;
+            badVarint[23] = 0xFF; badVarint[24] = 0xFF;              // invalid 7-bit Int32
+            File.WriteAllBytes(cacheFile, badVarint);
+            var recoveredVarint = new CompilerService().Compile(request);
+            Assert.Equal(0, recoveredVarint.Compiled);
+            Assert.Equal(4, recoveredVarint.Cached);
+            Assert.Equal(0, recoveredVarint.Failed);
+
+            // Append trailing garbage bytes to a valid cache file and verify clean recovery.
+            using (var append = new FileStream(cacheFile, FileMode.Append, FileAccess.Write))
+                append.Write(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF });
+            var recoveredTrailing = new CompilerService().Compile(request);
+            Assert.Equal(0, recoveredTrailing.Compiled);
+            Assert.Equal(4, recoveredTrailing.Cached);
+            Assert.Equal(0, recoveredTrailing.Failed);
         }
         finally
         {

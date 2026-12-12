@@ -250,13 +250,16 @@ impl ScriptClassCache {
     }
 
     fn insert(&mut self, key: String, entry: CachedScriptClass) {
-        if self.entries.get(&key) != Some(&entry) {
+        let racy = self.recorded_at_ns.saturating_sub(entry.mtime_ns) < RACY_MTIME_MARGIN_NS;
+        if self.entries.get(&key) != Some(&entry) || racy {
             self.entries.insert(key, entry);
             self.dirty = true;
         }
     }
 
     fn save(&mut self) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         if !self.dirty {
             return Ok(());
         }
@@ -287,9 +290,10 @@ impl ScriptClassCache {
                 }
             }
         }
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
-            .with_extension(format!("bin.tmp.{}", std::process::id()));
+            .with_extension(format!("bin.tmp.{}.{seq}", std::process::id()));
         if let Err(err) =
             std::fs::write(&tmp, &out).and_then(|()| std::fs::rename(&tmp, &self.path))
         {
@@ -1530,9 +1534,21 @@ mod mobile_hint_tests {
         );
         cache.save().unwrap();
 
-        // Freshly written file is within the racy-mtime window, so reload misses until aged.
+        // Freshly written file is within the racy-mtime window, so reload misses and re-inserting
+        // the same verified entry marks the cache dirty so `recorded_at_ns` advances on save.
         let mut reloaded = ScriptClassCache::load(&imports);
         assert!(reloaded.lookup(&key, stamp).is_none());
+        assert!(!reloaded.dirty);
+        reloaded.insert(
+            key.clone(),
+            CachedScriptClass {
+                mtime_ns: stamp.0,
+                len: stamp.1,
+                ino: stamp.2,
+                class: Some(("Demo".into(), "Player".into())),
+            },
+        );
+        assert!(reloaded.dirty);
         reloaded.recorded_at_ns = reloaded
             .recorded_at_ns
             .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);

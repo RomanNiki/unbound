@@ -343,11 +343,11 @@ namespace Unbound.Tests
                 unloaded = null;
                 Assert.Equal(2, filterCalls);
 
-                var manifestPath = Path.Combine(ProjectInfo.UnboundPath("AdaptedAssemblies"), "manifest-v1.bin");
+                var manifestPath = Path.Combine(ProjectInfo.UnboundPath("AdaptedAssemblies"), "manifest-v2.bin");
                 Assert.True(File.Exists(manifestPath));
 
                 // Second cold-list load (different List instance, so in-memory s_LastLoadResolved
-                // cannot be reused) must hit manifest-v1.bin with 0 filter invocations.
+                // cannot be reused) must hit manifest-v2.bin with 0 filter invocations.
                 unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 11, expectedB: 22);
                 UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
                 unloaded = null;
@@ -361,20 +361,49 @@ namespace Unbound.Tests
                 unloaded = null;
                 Assert.Equal(3, filterCalls);
 
+                // Symlinked DLL target edits must invalidate the manifest stamp (not stat the link inode).
+                var linkA = Path.Combine(tempDir, "ManifestProbeA.link.dll");
+                bool createdLink = false;
+                try
+                {
+                    File.CreateSymbolicLink(linkA, dllA);
+                    createdLink = File.Exists(linkA);
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+                if (createdLink)
+                {
+                    int beforeLink = filterCalls;
+                    unloaded = RunManifestLoadAndAssert(linkA, dllB, expectedA: 33, expectedB: 22);
+                    UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                    unloaded = null;
+                    int afterFirstLink = filterCalls;
+                    // Rebuilding the symlink target must invalidate linkA's manifest entry.
+                    CompileToFile("ManifestProbeA", "public static class ProbeA { public static int Value() => 44; }", dllA);
+                    File.SetLastWriteTimeUtc(dllA, DateTime.UtcNow.AddSeconds(-10));
+                    unloaded = RunManifestLoadAndAssert(linkA, dllB, expectedA: 44, expectedB: 22);
+                    UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
+                    unloaded = null;
+                    Assert.True(filterCalls > afterFirstLink && afterFirstLink >= beforeLink);
+                    // Restore dllA back to 33 for subsequent checks.
+                    CompileToFile("ManifestProbeA", "public static class ProbeA { public static int Value() => 33; }", dllA);
+                    File.SetLastWriteTimeUtc(dllA, DateTime.UtcNow.AddSeconds(-15));
+                }
+
                 // Changing ImageFilterVersion invalidates the manifest header.
+                int beforeVersionBump = filterCalls;
                 GameDomain.ImageFilterVersion = "manifest-test-v2";
                 unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 33, expectedB: 22);
                 UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
                 unloaded = null;
-                Assert.Equal(5, filterCalls);
+                Assert.Equal(beforeVersionBump + 2, filterCalls);
 
                 // Corrupted manifest recovers cleanly without throwing.
-                File.WriteAllBytes(manifestPath, new byte[] { (byte)'U', (byte)'A', (byte)'M', (byte)'1', 1, 0, 0 });
+                File.WriteAllBytes(manifestPath, new byte[] { (byte)'U', (byte)'A', (byte)'M', (byte)'1', 2, 0, 0 });
                 unloaded = RunManifestLoadAndAssert(dllA, dllB, expectedA: 33, expectedB: 22);
                 UnityEngine.Tests.CollectibleContexts.WaitForCollection(unloaded);
                 unloaded = null;
                 // Disk `inputs/<hash>` still catches unchanged images after manifest corruption!
-                Assert.Equal(5, filterCalls);
+                Assert.Equal(beforeVersionBump + 2, filterCalls);
             }
             finally
             {

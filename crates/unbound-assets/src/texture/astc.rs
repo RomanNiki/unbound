@@ -179,22 +179,20 @@ unsafe extern "C" {
     fn unbound_astc_avx2_decompress_reset(context: *mut std::ffi::c_void);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn use_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *HAS_AVX2.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("sse4.1")
-                && std::arch::is_x86_feature_detected!("popcnt")
-                && std::arch::is_x86_feature_detected!("f16c")
-        })
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_AVX2.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("popcnt")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && (!cfg!(target_env = "msvc")
+                || (std::arch::is_x86_feature_detected!("bmi1")
+                    && std::arch::is_x86_feature_detected!("bmi2")
+                    && std::arch::is_x86_feature_detected!("fma")))
+    })
 }
 
 unsafe fn astc_context(

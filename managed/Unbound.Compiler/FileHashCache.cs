@@ -8,20 +8,25 @@ namespace Unbound.Compiler;
 
 /// <summary>
 /// Persistent, stamp-validated SHA-256 content-hash cache stored under the compiler cache
-/// directory (<c>file-hashes-v1.bin</c>) plus per-compile memoization of file identity strings.
+/// directory (<c>file-hashes-v2.bin</c>) plus per-compile memoization of file identity strings.
 /// Entries are validated against each target file's <c>(LastWriteTimeUtc.Ticks, Length)</c>
-/// stamp (resolving symbolic links so target edits always invalidate), eliminating full-file
-/// reads and SHA-256 hashing of unchanged sources and reference assemblies on warm boots.
+/// stamp (resolving symbolic links and enforcing a 2-second racy-mtime guard so same-tick edits
+/// can never serve stale digests), eliminating full-file reads and SHA-256 hashing of unchanged
+/// sources and reference assemblies on warm boots.
 /// </summary>
 internal sealed class FileHashCache
 {
     const uint Magic = 0x31434855; // "UHC1"
-    const int FormatVersion = 1;
+    const int FormatVersion = 2;
     const int MaxEntries = 65536;
+    const long RacyMtimeMarginTicks = TimeSpan.TicksPerSecond * 2;
+    internal const string FileName = "file-hashes-v2.bin";
 
     readonly string? _path;
+    long _recordedAtTicks;
     readonly ConcurrentDictionary<string, (long Ticks, long Length, string Hash)> _hashes =
         new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<(string Key, long Ticks, long Length), string> _sessionHashes = new();
     readonly ConcurrentDictionary<string, string> _identities = new(StringComparer.Ordinal);
     volatile bool _dirty;
 
@@ -30,11 +35,14 @@ internal sealed class FileHashCache
         _path = path;
     }
 
+    bool IsStampSafe(long ticks) =>
+        _recordedAtTicks > ticks && (_recordedAtTicks - ticks) >= RacyMtimeMarginTicks;
+
     internal static FileHashCache Load(string? cacheDir)
     {
         if (string.IsNullOrEmpty(cacheDir))
             return new FileHashCache(null);
-        var path = Path.Combine(cacheDir, "file-hashes-v1.bin");
+        var path = Path.Combine(cacheDir, FileName);
         var cache = new FileHashCache(path);
         if (!File.Exists(path))
             return cache;
@@ -42,10 +50,18 @@ internal sealed class FileHashCache
         {
             using var stream = File.OpenRead(path);
             using var reader = new BinaryReader(stream, Encoding.UTF8);
-            if (reader.ReadUInt32() != Magic) return cache;
-            if (reader.ReadInt32() != FormatVersion) return cache;
+            if (reader.ReadUInt32() != Magic || reader.ReadInt32() != FormatVersion)
+            {
+                cache._dirty = true;
+                return cache;
+            }
+            long recordedAtTicks = reader.ReadInt64();
             int count = reader.ReadInt32();
-            if (count < 0 || count > MaxEntries) return cache;
+            if (count < 0 || count > MaxEntries)
+            {
+                cache._dirty = true;
+                return cache;
+            }
             for (int i = 0; i < count; i++)
             {
                 string key = reader.ReadString();
@@ -54,11 +70,19 @@ internal sealed class FileHashCache
                 string hash = reader.ReadString();
                 cache._hashes[key] = (ticks, length, hash);
             }
+            if (stream.Position != stream.Length)
+            {
+                cache._hashes.Clear();
+                cache._dirty = true;
+                return cache;
+            }
+            cache._recordedAtTicks = recordedAtTicks;
         }
-        catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is EndOfStreamException)
+        catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is EndOfStreamException || e is FormatException)
         {
             // Corrupt or truncated cache file: start fresh cleanly and rewrite on next save.
             cache._hashes.Clear();
+            cache._recordedAtTicks = 0;
             cache._dirty = true;
         }
         return cache;
@@ -110,26 +134,42 @@ internal sealed class FileHashCache
 
     string GetHashWithStamp(string cacheKey, string readPath, long ticks, long length)
     {
-        if (ticks != 0
-            && _hashes.TryGetValue(cacheKey, out var cached)
-            && cached.Ticks == ticks
-            && cached.Length == length)
+        if (ticks != 0)
         {
-            return cached.Hash;
+            if (_sessionHashes.TryGetValue((cacheKey, ticks, length), out var sessionHash))
+                return sessionHash;
+            if (_hashes.TryGetValue(cacheKey, out var cached)
+                && cached.Ticks == ticks
+                && cached.Length == length
+                && IsStampSafe(cached.Ticks))
+            {
+                _sessionHashes[(cacheKey, ticks, length)] = cached.Hash;
+                return cached.Hash;
+            }
         }
         string hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(readPath)));
-        if (ticks != 0 && _hashes.Count < MaxEntries)
+        if (ticks != 0)
         {
-            _hashes[cacheKey] = (ticks, length, hash);
-            _dirty = true;
+            _sessionHashes[(cacheKey, ticks, length)] = hash;
+            if (_hashes.ContainsKey(cacheKey) || _hashes.Count < MaxEntries)
+            {
+                _hashes[cacheKey] = (ticks, length, hash);
+                _dirty = true;
+            }
         }
         return hash;
     }
 
     internal void RecordHash(string path, long ticks, long length, string hash)
     {
-        if (ticks == 0 || _hashes.Count >= MaxEntries) return;
-        if (_hashes.TryGetValue(path, out var existing) && existing.Ticks == ticks && existing.Length == length && existing.Hash == hash)
+        if (ticks == 0) return;
+        _sessionHashes[(path, ticks, length)] = hash;
+        if (!_hashes.ContainsKey(path) && _hashes.Count >= MaxEntries) return;
+        if (_hashes.TryGetValue(path, out var existing)
+            && existing.Ticks == ticks
+            && existing.Length == length
+            && existing.Hash == hash
+            && IsStampSafe(existing.Ticks))
             return;
         _hashes[path] = (ticks, length, hash);
         _dirty = true;
@@ -138,12 +178,14 @@ internal sealed class FileHashCache
     internal void SaveIfDirty()
     {
         if (!_dirty || string.IsNullOrEmpty(_path)) return;
+        string? temp = null;
         try
         {
             var dir = Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
-            var temp = _path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
+            long recordedAtTicks = DateTime.UtcNow.Ticks;
+            temp = _path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + "." + Guid.NewGuid().ToString("N") + ".tmp";
             using (var stream = File.Create(temp))
             using (var writer = new BinaryWriter(stream, Encoding.UTF8))
             {
@@ -151,6 +193,7 @@ internal sealed class FileHashCache
                 int count = Math.Min(snapshot.Length, MaxEntries);
                 writer.Write(Magic);
                 writer.Write(FormatVersion);
+                writer.Write(recordedAtTicks);
                 writer.Write(count);
                 for (int i = 0; i < count; i++)
                 {
@@ -162,10 +205,15 @@ internal sealed class FileHashCache
                 }
             }
             File.Move(temp, _path, overwrite: true);
+            _recordedAtTicks = recordedAtTicks;
             _dirty = false;
         }
         catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
         {
+            if (temp != null)
+            {
+                try { File.Delete(temp); } catch { }
+            }
         }
     }
 }
