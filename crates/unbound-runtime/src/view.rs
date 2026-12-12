@@ -124,7 +124,13 @@ pub fn build(project: &Project) -> Result<PathBuf> {
                 continue;
             }
             let name = entry.file_name();
-            if name == ".gitignore" || name == "VirtualPlayer.log" || name == "ImportRecord.json" {
+            let name_str = name.to_string_lossy();
+            if name == ".gitignore"
+                || name == "VirtualPlayer.log"
+                || name == "ImportRecord.json"
+                || name == "ImportRecord.bin"
+                || (name_str.starts_with("ImportRecord.bin.") && name_str.ends_with(".tmp"))
+            {
                 continue;
             }
             let dst = data.join(&name);
@@ -570,6 +576,7 @@ mod tests {
             .unwrap();
         std::fs::write(vp.join("SystemData.json"), r#"{"players":[]}"#).unwrap();
         std::fs::write(vp.join("ImportRecord.json"), r#"{"sentinel":true}"#).unwrap();
+        std::fs::write(vp.join("ImportRecord.bin"), b"UBIMPREC").unwrap();
 
         let opts = OpenOptions {
             library_redirect: Some(PathBuf::from("../..")),
@@ -592,8 +599,9 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        // Unbound's own data files (ImportRecord.json) are never linked from the parent folder.
+        // Unbound's own data files (ImportRecord.json / ImportRecord.bin) are never linked from the parent folder.
         assert!(!project_data.join("ImportRecord.json").exists());
+        assert!(!project_data.join("ImportRecord.bin").exists());
         assert_eq!(
             std::fs::read_to_string(&sys_data_in_project_data).unwrap(),
             r#"{"players":[]}"#

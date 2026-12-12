@@ -1,7 +1,11 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine;
@@ -20,7 +24,7 @@ namespace UnityEditor
     /// <c>Library/</c>, which Unbound does not have. Their order is the database's (the Editor's is
     /// a hash order Unity does not specify).
     /// Unbound keeps what it saw of each asset (GUID, size, time, content hash of the file and of its
-    /// <c>.meta</c>) in <c>ImportRecord.json</c> of its project directory: written after the start's
+    /// <c>.meta</c>) in <c>ImportRecord.bin</c> of its project directory: written after the start's
     /// import and its writes, and as the session ends for the files the session itself wrote, moved
     /// or deleted, so that those are not imported again at the next start (the Editor imports them
     /// during the session) while changes made outside are.
@@ -28,8 +32,129 @@ namespace UnityEditor
     internal static class ProjectImports
     {
         /// <summary>The record's format; a record of another format is not used (a first open).</summary>
-        internal const int FormatVersion = 1;
-        const string RecordFile = "ImportRecord.json";
+        internal const int FormatVersion = 2;
+        const int LegacyJsonFormatVersion = 1;
+        internal const string RecordFile = "ImportRecord.bin";
+        internal const string LegacyRecordFile = "ImportRecord.json";
+
+        // 8-byte binary header magic: ASCII "UBIMPREC".
+        static ReadOnlySpan<byte> BinaryMagic => "UBIMPREC"u8;
+        const int HeaderBytes = 20; // 8 magic + 4 version + 4 count + 4 flags
+        const int FooterBytes = 4;  // 4 IEEE CRC-32
+        const int MinEntryBytes = 22; // 2 path varints + 1 guid tag + 1 size + 8 time + 1 hash + 1 metaSize + 8 metaTime + 1 metaHash - conservative lower bound (22)
+        const int MaxPathBytes = 65536;
+        const int MaxStringBytes = 65536;
+        const int BufferBytes = 65536;
+
+        internal enum ContentHashKind : byte
+        {
+            Empty = 0,
+            Folder = 1,
+            Unreadable = 2,
+            Sha256 = 3,
+            Other = 4,
+        }
+
+        /// <summary>Compact content hash value avoiding per-asset 64-char hex string allocations.</summary>
+        internal readonly struct ContentHash : IEquatable<ContentHash>
+        {
+            internal readonly ContentHashKind Kind;
+            readonly ulong m_H0;
+            readonly ulong m_H1;
+            readonly ulong m_H2;
+            readonly ulong m_H3;
+            readonly string m_Other;
+
+            internal static readonly ContentHash Empty = default;
+            internal static readonly ContentHash Folder = new ContentHash(ContentHashKind.Folder);
+            internal static readonly ContentHash Unreadable = new ContentHash(ContentHashKind.Unreadable);
+
+            ContentHash(ContentHashKind kind)
+            {
+                Kind = kind;
+                m_H0 = m_H1 = m_H2 = m_H3 = 0;
+                m_Other = null;
+            }
+
+            ContentHash(ulong h0, ulong h1, ulong h2, ulong h3)
+            {
+                Kind = ContentHashKind.Sha256;
+                m_H0 = h0;
+                m_H1 = h1;
+                m_H2 = h2;
+                m_H3 = h3;
+                m_Other = null;
+            }
+
+            internal ContentHash(string other)
+            {
+                if (string.IsNullOrEmpty(other))
+                {
+                    Kind = ContentHashKind.Empty;
+                    m_H0 = m_H1 = m_H2 = m_H3 = 0;
+                    m_Other = null;
+                }
+                else
+                {
+                    Kind = ContentHashKind.Other;
+                    m_H0 = m_H1 = m_H2 = m_H3 = 0;
+                    m_Other = other;
+                }
+            }
+
+            internal bool IsEmpty => Kind == ContentHashKind.Empty;
+            internal string OtherText => m_Other ?? "";
+
+            internal static ContentHash FromSha256(ReadOnlySpan<byte> digest) => new ContentHash(
+                BinaryPrimitives.ReadUInt64LittleEndian(digest),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(8)),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(16)),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(24)));
+
+            internal void WriteSha256(Span<byte> dest)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(dest, m_H0);
+                BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice(8), m_H1);
+                BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice(16), m_H2);
+                BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice(24), m_H3);
+            }
+
+            internal static ContentHash FromLegacyString(string value)
+            {
+                if (string.IsNullOrEmpty(value)) return Empty;
+                if (value == "folder") return Folder;
+                if (value == "unreadable") return Unreadable;
+                if (value.Length == 64)
+                {
+                    Span<byte> raw = stackalloc byte[32];
+                    if (TryParseHex(value, raw, allowMixedCase: true, out _)) return FromSha256(raw);
+                }
+                return new ContentHash(value);
+            }
+
+            public bool Equals(ContentHash other)
+            {
+                if (Kind != other.Kind) return false;
+                return Kind switch
+                {
+                    ContentHashKind.Sha256 => m_H0 == other.m_H0 && m_H1 == other.m_H1 && m_H2 == other.m_H2 && m_H3 == other.m_H3,
+                    ContentHashKind.Other => string.Equals(m_Other, other.m_Other, StringComparison.Ordinal),
+                    _ => true,
+                };
+            }
+
+            public override bool Equals(object obj) => obj is ContentHash other && Equals(other);
+
+            public override int GetHashCode() => Kind switch
+            {
+                ContentHashKind.Sha256 => HashCode.Combine((int)Kind, m_H0, m_H1, m_H2, m_H3),
+                ContentHashKind.Other => HashCode.Combine((int)Kind, m_Other),
+                _ => (int)Kind,
+            };
+
+            public static bool operator ==(ContentHash a, ContentHash b) => a.Equals(b);
+            public static bool operator !=(ContentHash a, ContentHash b) => !a.Equals(b);
+        }
 
         internal sealed class Changes
         {
@@ -62,16 +187,28 @@ namespace UnityEditor
             public string Guid { get; set; }
             public long Size { get; set; }
             public long Time { get; set; }
+            public ContentHash Hash { get; set; }
+            public long MetaSize { get; set; }
+            public long MetaTime { get; set; }
+            public ContentHash MetaHash { get; set; }
+        }
+
+        sealed class LegacyEntry
+        {
+            public string Path { get; set; }
+            public string Guid { get; set; }
+            public long Size { get; set; }
+            public long Time { get; set; }
             public string Hash { get; set; }
             public long MetaSize { get; set; }
             public long MetaTime { get; set; }
             public string MetaHash { get; set; }
         }
 
-        sealed class Record
+        sealed class LegacyRecord
         {
             public int Format { get; set; }
-            public List<Entry> Assets { get; set; } = new List<Entry>();
+            public List<LegacyEntry> Assets { get; set; }
         }
 
         static bool s_Taken;
@@ -107,7 +244,7 @@ namespace UnityEditor
             var file = RecordPath();
             if (EditorInitialization.ContinuesScriptReload())
             {
-                s_Base = Load(file);
+                s_Base = Load(file, out _);
                 // As the last session left the record: what changed outside since is found by a Refresh.
                 See(s_Base);
                 return null;
@@ -158,7 +295,7 @@ namespace UnityEditor
         static void See(List<Entry> entries)
         {
             if (entries == null) return;
-            s_Session = new Dictionary<string, Entry>(StringComparer.Ordinal);
+            s_Session = new Dictionary<string, Entry>(entries.Count, StringComparer.Ordinal);
             foreach (var e in entries) s_Session[e.Path] = e;
         }
 
@@ -285,10 +422,10 @@ namespace UnityEditor
         internal static void Settle(IReadOnlyList<Asset> assets, string file)
         {
             if (s_Base == null) return;
-            var known = new Dictionary<string, Entry>(StringComparer.Ordinal);
+            var known = new Dictionary<string, Entry>(s_Base.Count, StringComparer.Ordinal);
             foreach (var e in s_Base) known[e.Path] = e;
-            var now = new List<Entry>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var now = new List<Entry>(assets.Count);
+            var seen = new HashSet<string>(assets.Count, StringComparer.Ordinal);
             foreach (var a in assets)
             {
                 seen.Add(a.Path);
@@ -342,18 +479,18 @@ namespace UnityEditor
         internal static Changes Scan(IReadOnlyList<Asset> assets, string recordFile, out List<Entry> now) =>
             Scan(assets, recordFile, out now, out _);
 
-        static Changes Scan(IReadOnlyList<Asset> assets, string recordFile, out List<Entry> now, out bool matchesDisk)
+        internal static Changes Scan(IReadOnlyList<Asset> assets, string recordFile, out List<Entry> now, out bool matchesDisk)
         {
-            var old = Load(recordFile);
-            var byPath = new Dictionary<string, Entry>(StringComparer.Ordinal);
-            var byGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            var old = Load(recordFile, out var fromLegacy);
+            var byPath = new Dictionary<string, Entry>(old?.Count ?? 0, StringComparer.Ordinal);
+            var byGuid = new Dictionary<string, Entry>(old?.Count ?? 0, StringComparer.OrdinalIgnoreCase);
             if (old != null)
                 foreach (var e in old)
                 {
                     byPath[e.Path] = e;
                     if (e.Guid.Length > 0) byGuid[e.Guid] = e;
                 }
-            var current = new HashSet<string>(StringComparer.Ordinal);
+            var current = new HashSet<string>(assets.Count, StringComparer.Ordinal);
             foreach (var a in assets) current.Add(a.Path);
 
             var changes = new Changes { First = old == null };
@@ -391,7 +528,7 @@ namespace UnityEditor
             changes.Deleted = deleted.ToArray();
             changes.Moved = moved.ToArray();
             changes.MovedFrom = movedFrom.ToArray();
-            matchesDisk = exact && imported.Count == 0 && deleted.Count == 0 && moved.Count == 0;
+            matchesDisk = !fromLegacy && exact && imported.Count == 0 && deleted.Count == 0 && moved.Count == 0;
             return changes;
         }
 
@@ -419,25 +556,25 @@ namespace UnityEditor
             return entry;
         }
 
-        /// <summary>A file's size, time and content hash; a folder is "folder" (its contents are
-        /// assets of their own), what does not exist size -1.</summary>
-        static void Stat(string file, (long Size, long Time, string Hash)? known, out long size, out long time, out string hash)
+        /// <summary>A file's size, time and content hash; a folder is <see cref="ContentHash.Folder"/>
+        /// (its contents are assets of their own), what does not exist size -1.</summary>
+        static void Stat(string file, (long Size, long Time, ContentHash Hash)? known, out long size, out long time, out ContentHash hash)
         {
             size = -1;
             time = 0;
-            hash = "";
+            hash = ContentHash.Empty;
             if (file == null) return;
             if (Directory.Exists(file))
             {
                 size = 0;
-                hash = "folder";
+                hash = ContentHash.Folder;
                 return;
             }
             var info = new FileInfo(file);
             if (!info.Exists) return;
             size = info.Length;
             time = info.LastWriteTimeUtc.Ticks;
-            if (known is { } k && k.Size == size && k.Time == time && !string.IsNullOrEmpty(k.Hash))
+            if (known is { } k && k.Size == size && k.Time == time && !k.Hash.IsEmpty)
             {
                 hash = k.Hash;
                 return;
@@ -445,42 +582,616 @@ namespace UnityEditor
             try
             {
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
-                hash = Convert.ToHexString(SHA256.HashData(stream));
+                Span<byte> digest = stackalloc byte[32];
+                SHA256.HashData(stream, digest);
+                hash = ContentHash.FromSha256(digest);
             }
-            catch (IOException) { hash = "unreadable"; }
-            catch (UnauthorizedAccessException) { hash = "unreadable"; }
+            catch (IOException) { hash = ContentHash.Unreadable; }
+            catch (UnauthorizedAccessException) { hash = ContentHash.Unreadable; }
         }
 
-        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { WriteIndented = false };
+        // ---------------------------------------------------------------- binary & legacy persistence
 
-        static List<Entry> Load(string file)
+        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { WriteIndented = false };
+        static readonly uint[][] s_Crc32Tables = BuildCrc32Tables();
+        static readonly byte[] s_HexNibbles = BuildHexNibbles();
+        static readonly ushort[] s_HexPairsLower = BuildHexPairs(lower: true);
+        static readonly ushort[] s_HexPairsUpper = BuildHexPairs(lower: false);
+
+        static uint[][] BuildCrc32Tables()
+        {
+            var tables = new uint[8][];
+            var t0 = new uint[256];
+            for (uint i = 0; i < 256; i++)
+            {
+                uint c = i;
+                for (int k = 0; k < 8; k++)
+                    c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : (c >> 1);
+                t0[i] = c;
+            }
+            tables[0] = t0;
+            for (int t = 1; t < 8; t++)
+            {
+                var prev = tables[t - 1];
+                var curr = new uint[256];
+                for (int i = 0; i < 256; i++)
+                    curr[i] = (prev[i] >> 8) ^ t0[prev[i] & 0xFF];
+                tables[t] = curr;
+            }
+            return tables;
+        }
+
+        static byte[] BuildHexNibbles()
+        {
+            var table = new byte[128];
+            Array.Fill(table, (byte)0xFF);
+            for (int i = 0; i < 10; i++) table['0' + i] = (byte)i;
+            for (int i = 0; i < 6; i++)
+            {
+                table['a' + i] = (byte)(10 + i);
+                table['A' + i] = (byte)(10 + i);
+            }
+            return table;
+        }
+
+        static ushort[] BuildHexPairs(bool lower)
+        {
+            const string lowerAlphabet = "0123456789abcdef";
+            const string upperAlphabet = "0123456789ABCDEF";
+            string alpha = lower ? lowerAlphabet : upperAlphabet;
+            var pairs = new ushort[256];
+            for (int i = 0; i < 256; i++)
+                pairs[i] = (ushort)(alpha[i >> 4] | (alpha[i & 0xF] << 8));
+            return pairs;
+        }
+
+        static uint UpdateCrc32(uint crc, ReadOnlySpan<byte> data)
+        {
+            var tables = s_Crc32Tables;
+            var t0 = tables[0];
+            var t1 = tables[1];
+            var t2 = tables[2];
+            var t3 = tables[3];
+            var t4 = tables[4];
+            var t5 = tables[5];
+            var t6 = tables[6];
+            var t7 = tables[7];
+            int i = 0;
+            int len = data.Length;
+            while (i + 8 <= len)
+            {
+                uint lo = crc ^ BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(i, 4));
+                uint hi = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(i + 4, 4));
+                crc = t7[lo & 0xFF] ^ t6[(lo >> 8) & 0xFF] ^ t5[(lo >> 16) & 0xFF] ^ t4[lo >> 24]
+                    ^ t3[hi & 0xFF] ^ t2[(hi >> 8) & 0xFF] ^ t1[(hi >> 16) & 0xFF] ^ t0[hi >> 24];
+                i += 8;
+            }
+            while (i < len)
+                crc = t0[(crc ^ data[i++]) & 0xFF] ^ (crc >> 8);
+            return crc;
+        }
+
+        internal static List<Entry> Load(string file) => Load(file, out _);
+
+        static List<Entry> Load(string file, out bool fromLegacy)
+        {
+            fromLegacy = false;
+            if (string.IsNullOrEmpty(file)) return null;
+            if (File.Exists(file))
+                return LoadBinary(file);
+
+            // Migration fallback: if ImportRecord.bin does not exist yet but a legacy sibling
+            // ImportRecord.json exists, read it once so the session upgrades seamlessly to binary.
+            if (string.Equals(System.IO.Path.GetFileName(file), RecordFile, StringComparison.OrdinalIgnoreCase))
+            {
+                var dir = System.IO.Path.GetDirectoryName(file);
+                var legacy = string.IsNullOrEmpty(dir) ? LegacyRecordFile : System.IO.Path.Combine(dir, LegacyRecordFile);
+                if (File.Exists(legacy))
+                {
+                    var migrated = LoadLegacyJson(legacy);
+                    if (migrated != null)
+                    {
+                        fromLegacy = true;
+                        return migrated;
+                    }
+                }
+            }
+            return null;
+        }
+
+        static List<Entry> LoadLegacyJson(string file)
         {
             try
             {
-                if (!File.Exists(file)) return null;
-                var record = JsonSerializer.Deserialize<Record>(File.ReadAllBytes(file), s_Json);
-                if (record == null || record.Format != FormatVersion || record.Assets == null) return null;
+                var record = JsonSerializer.Deserialize<LegacyRecord>(File.ReadAllBytes(file), s_Json);
+                if (record == null || record.Format != LegacyJsonFormatVersion || record.Assets == null) return null;
+                var list = new List<Entry>(record.Assets.Count);
                 foreach (var e in record.Assets)
-                    if (e.Path == null) return null;
-                    else e.Guid ??= "";
-                return record.Assets;
+                {
+                    if (e == null || e.Path == null) return null;
+                    list.Add(new Entry
+                    {
+                        Path = e.Path,
+                        Guid = e.Guid ?? "",
+                        Size = e.Size,
+                        Time = e.Time,
+                        Hash = ContentHash.FromLegacyString(e.Hash),
+                        MetaSize = e.MetaSize,
+                        MetaTime = e.MetaTime,
+                        MetaHash = ContentHash.FromLegacyString(e.MetaHash),
+                    });
+                }
+                return list;
             }
             catch (JsonException) { return null; }
             catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
 
-        static void Save(string file, List<Entry> entries)
+        static List<Entry> LoadBinary(string file)
         {
+            byte[] rented = null;
             try
             {
-                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file));
-                var temp = file + ".tmp";
-                File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new Record { Format = FormatVersion, Assets = entries }, s_Json));
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, BufferBytes, FileOptions.SequentialScan);
+                long fileLen = stream.Length;
+                if (fileLen < HeaderBytes + FooterBytes || fileLen > int.MaxValue) return null;
+                int totalBytes = (int)fileLen;
+                rented = ArrayPool<byte>.Shared.Rent(totalBytes);
+                int readTotal = 0;
+                while (readTotal < totalBytes)
+                {
+                    int n = stream.Read(rented, readTotal, totalBytes - readTotal);
+                    if (n <= 0) return null;
+                    readTotal += n;
+                }
+                return ParseBinary(rented.AsSpan(0, totalBytes));
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return null;
+            }
+            finally
+            {
+                if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        static List<Entry> ParseBinary(ReadOnlySpan<byte> data)
+        {
+            int payloadLen = data.Length - FooterBytes;
+            if (payloadLen < HeaderBytes) return null;
+
+            uint expectedCrc = ~UpdateCrc32(0xFFFFFFFFu, data.Slice(0, payloadLen));
+            uint storedCrc = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(payloadLen, FooterBytes));
+            if (storedCrc != expectedCrc) return null;
+
+            if (!data.Slice(0, 8).SequenceEqual(BinaryMagic)) return null;
+            int version = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(8, 4));
+            if (version != FormatVersion) return null;
+            int count = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(12, 4));
+            uint flags = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(16, 4));
+            if (flags != 0 || count < 0) return null;
+            if ((long)count * MinEntryBytes > payloadLen - HeaderBytes) return null;
+
+            var payload = data.Slice(0, payloadLen);
+            int pos = HeaderBytes;
+            var list = new List<Entry>(count);
+            var pathBuf = new byte[256];
+            int prevPathLen = 0;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (!TryReadVarUInt(payload, ref pos, out uint prefixLen) || !TryReadVarUInt(payload, ref pos, out uint suffixLen)) return null;
+                if (prefixLen > (uint)prevPathLen) return null;
+                long totalLong = (long)prefixLen + suffixLen;
+                if (totalLong > MaxPathBytes || pos + (int)suffixLen > payloadLen) return null;
+                int totalLen = (int)totalLong;
+                if (totalLen > pathBuf.Length)
+                {
+                    int nextCap = pathBuf.Length;
+                    while (nextCap < totalLen) nextCap *= 2;
+                    Array.Resize(ref pathBuf, nextCap);
+                }
+                if (suffixLen > 0)
+                {
+                    payload.Slice(pos, (int)suffixLen).CopyTo(pathBuf.AsSpan((int)prefixLen));
+                    pos += (int)suffixLen;
+                }
+                string path = totalLen == 0 ? "" : Encoding.UTF8.GetString(pathBuf, 0, totalLen);
+                prevPathLen = totalLen;
+
+                if (!TryReadGuid(payload, ref pos, out var guid)) return null;
+                if (!TryReadZigZagLong(payload, ref pos, out long size)) return null;
+                if (pos + 8 > payloadLen) return null;
+                long time = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos, 8));
+                pos += 8;
+                if (!TryReadContentHash(payload, ref pos, out var hash)) return null;
+                if (!TryReadZigZagLong(payload, ref pos, out long metaSize)) return null;
+                if (pos + 8 > payloadLen) return null;
+                long metaTime = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos, 8));
+                pos += 8;
+                if (!TryReadContentHash(payload, ref pos, out var metaHash)) return null;
+
+                list.Add(new Entry
+                {
+                    Path = path,
+                    Guid = guid,
+                    Size = size,
+                    Time = time,
+                    Hash = hash,
+                    MetaSize = metaSize,
+                    MetaTime = metaTime,
+                    MetaHash = metaHash,
+                });
+            }
+
+            return pos == payloadLen ? list : null;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool TryReadVarUInt(ReadOnlySpan<byte> data, ref int pos, out uint value)
+        {
+            if (pos < data.Length)
+            {
+                byte b0 = data[pos++];
+                if (b0 < 0x80) { value = b0; return true; }
+                uint result = (uint)(b0 & 0x7F);
+                int shift = 7;
+                while (shift < 35 && pos < data.Length)
+                {
+                    byte b = data[pos++];
+                    result |= (uint)(b & 0x7F) << shift;
+                    if (b < 0x80) { value = result; return true; }
+                    shift += 7;
+                }
+            }
+            value = 0;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool TryReadZigZagLong(ReadOnlySpan<byte> data, ref int pos, out long value)
+        {
+            ulong zz = 0;
+            int shift = 0;
+            while (shift < 70 && pos < data.Length)
+            {
+                byte b = data[pos++];
+                zz |= (ulong)(b & 0x7F) << shift;
+                if (b < 0x80)
+                {
+                    value = (long)(zz >> 1) ^ -(long)(zz & 1UL);
+                    return true;
+                }
+                shift += 7;
+            }
+            value = 0;
+            return false;
+        }
+
+        static bool TryReadUtf8String(ReadOnlySpan<byte> data, ref int pos, out string value)
+        {
+            value = null;
+            if (!TryReadVarUInt(data, ref pos, out uint len) || len > MaxStringBytes) return false;
+            int count = (int)len;
+            if (pos + count > data.Length) return false;
+            value = count == 0 ? "" : Encoding.UTF8.GetString(data.Slice(pos, count));
+            pos += count;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool TryReadGuid(ReadOnlySpan<byte> data, ref int pos, out string guid)
+        {
+            guid = null;
+            if (pos >= data.Length) return false;
+            byte kind = data[pos++];
+            switch (kind)
+            {
+                case 0:
+                    guid = "";
+                    return true;
+                case 1:
+                case 2:
+                    if (pos + 16 > data.Length) return false;
+                    guid = FormatHex16(data.Slice(pos, 16), lower: kind == 1);
+                    pos += 16;
+                    return true;
+                case 3:
+                    return TryReadUtf8String(data, ref pos, out guid);
+                default:
+                    return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool TryReadContentHash(ReadOnlySpan<byte> data, ref int pos, out ContentHash hash)
+        {
+            hash = default;
+            if (pos >= data.Length) return false;
+            switch ((ContentHashKind)data[pos++])
+            {
+                case ContentHashKind.Empty:
+                    hash = ContentHash.Empty;
+                    return true;
+                case ContentHashKind.Folder:
+                    hash = ContentHash.Folder;
+                    return true;
+                case ContentHashKind.Unreadable:
+                    hash = ContentHash.Unreadable;
+                    return true;
+                case ContentHashKind.Sha256:
+                    if (pos + 32 > data.Length) return false;
+                    hash = ContentHash.FromSha256(data.Slice(pos, 32));
+                    pos += 32;
+                    return true;
+                case ContentHashKind.Other:
+                    if (!TryReadUtf8String(data, ref pos, out var text)) return false;
+                    hash = new ContentHash(text);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        internal static void Save(string file, List<Entry> entries)
+        {
+            string temp = null;
+            try
+            {
+                var dir = System.IO.Path.GetDirectoryName(file);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                temp = $"{file}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, BufferBytes, FileOptions.SequentialScan))
+                {
+                    var writer = new BinaryRecordWriter(stream);
+                    Span<byte> header = stackalloc byte[HeaderBytes];
+                    BinaryMagic.CopyTo(header);
+                    BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), FormatVersion);
+                    BinaryPrimitives.WriteInt32LittleEndian(header.Slice(12, 4), entries.Count);
+                    BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(16, 4), 0u);
+                    writer.WriteBytes(header);
+
+                    var prevPathBuf = new byte[256];
+                    var currPathBuf = new byte[256];
+                    int prevPathLen = 0;
+                    Span<byte> scratch32 = stackalloc byte[32];
+
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        var e = entries[i];
+                        var path = e.Path ?? "";
+                        int maxBytes = Encoding.UTF8.GetMaxByteCount(path.Length);
+                        if (maxBytes > currPathBuf.Length)
+                        {
+                            int nextCap = currPathBuf.Length;
+                            while (nextCap < maxBytes) nextCap *= 2;
+                            currPathBuf = new byte[nextCap];
+                        }
+                        int currLen = Encoding.UTF8.GetBytes(path, currPathBuf);
+                        int common = CommonPrefixLength(prevPathBuf, prevPathLen, currPathBuf, currLen);
+                        writer.WriteVarUInt((uint)common);
+                        writer.WriteVarUInt((uint)(currLen - common));
+                        if (currLen > common) writer.WriteBytes(currPathBuf.AsSpan(common, currLen - common));
+                        var swap = prevPathBuf;
+                        prevPathBuf = currPathBuf;
+                        currPathBuf = swap;
+                        prevPathLen = currLen;
+
+                        writer.WriteGuid(e.Guid ?? "", scratch32.Slice(0, 16));
+                        writer.WriteZigZagLong(e.Size);
+                        writer.WriteInt64(e.Time);
+                        writer.WriteContentHash(e.Hash, scratch32);
+                        writer.WriteZigZagLong(e.MetaSize);
+                        writer.WriteInt64(e.MetaTime);
+                        writer.WriteContentHash(e.MetaHash, scratch32);
+                    }
+
+                    writer.FinishWithCrc();
+                }
                 File.Move(temp, file, overwrite: true);
+                temp = null;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
                 Debug.LogWarning($"Unbound: the project's import record is not saved ({e.Message}); the next start imports the assets changed since the last one saved");
+            }
+            finally
+            {
+                if (temp != null)
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+
+        static int CommonPrefixLength(byte[] a, int aLen, byte[] b, int bLen)
+        {
+            int limit = Math.Min(aLen, bLen);
+            int i = 0;
+            while (i < limit && a[i] == b[i]) i++;
+            return i;
+        }
+
+        static bool TryParseHex(string s, Span<byte> dest, bool allowMixedCase, out bool isLower)
+        {
+            isLower = true;
+            if (s.Length != dest.Length * 2) return false;
+            var nibbles = s_HexNibbles;
+            bool sawUpper = false;
+            bool sawLower = false;
+            for (int i = 0; i < dest.Length; i++)
+            {
+                char c0 = s[i * 2];
+                char c1 = s[i * 2 + 1];
+                if ((c0 | c1) >= 128) return false;
+                byte hi = nibbles[c0];
+                byte lo = nibbles[c1];
+                if ((hi | lo) == 0xFF) return false;
+                if (c0 >= 'A' && c0 <= 'F') sawUpper = true;
+                else if (c0 >= 'a' && c0 <= 'f') sawLower = true;
+                if (c1 >= 'A' && c1 <= 'F') sawUpper = true;
+                else if (c1 >= 'a' && c1 <= 'f') sawLower = true;
+                dest[i] = (byte)((hi << 4) | lo);
+            }
+            if (!allowMixedCase && sawUpper && sawLower) return false; // mixed case preserves exact spelling via UTF-8 fallback
+            isLower = !sawUpper;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static string FormatHex16(ReadOnlySpan<byte> bytes, bool lower)
+        {
+            var pairs = lower ? s_HexPairsLower : s_HexPairsUpper;
+            Span<char> chars = stackalloc char[32];
+            for (int i = 0; i < 16; i++)
+            {
+                ushort pair = pairs[bytes[i]];
+                chars[i * 2] = (char)(pair & 0xFF);
+                chars[i * 2 + 1] = (char)(pair >> 8);
+            }
+            return new string(chars);
+        }
+
+        struct BinaryRecordWriter
+        {
+            readonly FileStream m_Stream;
+            readonly byte[] m_Buffer;
+            int m_Pos;
+            uint m_Crc;
+            byte[] m_StrBuf;
+
+            internal BinaryRecordWriter(FileStream stream)
+            {
+                m_Stream = stream;
+                m_Buffer = new byte[BufferBytes];
+                m_Pos = 0;
+                m_Crc = 0xFFFFFFFFu;
+                m_StrBuf = null;
+            }
+
+            void Flush()
+            {
+                if (m_Pos == 0) return;
+                m_Crc = UpdateCrc32(m_Crc, m_Buffer.AsSpan(0, m_Pos));
+                m_Stream.Write(m_Buffer, 0, m_Pos);
+                m_Pos = 0;
+            }
+
+            void Ensure(int needed)
+            {
+                if (m_Pos + needed > m_Buffer.Length) Flush();
+            }
+
+            internal void WriteByte(byte value)
+            {
+                if (m_Pos == m_Buffer.Length) Flush();
+                m_Buffer[m_Pos++] = value;
+            }
+
+            internal void WriteBytes(ReadOnlySpan<byte> data)
+            {
+                if (data.Length <= m_Buffer.Length - m_Pos)
+                {
+                    data.CopyTo(m_Buffer.AsSpan(m_Pos));
+                    m_Pos += data.Length;
+                    return;
+                }
+                Flush();
+                if (data.Length >= m_Buffer.Length)
+                {
+                    m_Crc = UpdateCrc32(m_Crc, data);
+                    m_Stream.Write(data);
+                    return;
+                }
+                data.CopyTo(m_Buffer);
+                m_Pos = data.Length;
+            }
+
+            internal void WriteVarUInt(uint value)
+            {
+                Ensure(5);
+                while (value >= 0x80u)
+                {
+                    m_Buffer[m_Pos++] = (byte)(value | 0x80u);
+                    value >>= 7;
+                }
+                m_Buffer[m_Pos++] = (byte)value;
+            }
+
+            internal void WriteZigZagLong(long value)
+            {
+                ulong zz = (ulong)((value << 1) ^ (value >> 63));
+                Ensure(10);
+                while (zz >= 0x80UL)
+                {
+                    m_Buffer[m_Pos++] = (byte)(zz | 0x80UL);
+                    zz >>= 7;
+                }
+                m_Buffer[m_Pos++] = (byte)zz;
+            }
+
+            internal void WriteInt64(long value)
+            {
+                Ensure(8);
+                BinaryPrimitives.WriteInt64LittleEndian(m_Buffer.AsSpan(m_Pos, 8), value);
+                m_Pos += 8;
+            }
+
+            internal void WriteUtf8String(string value)
+            {
+                int max = Encoding.UTF8.GetMaxByteCount(value.Length);
+                if (m_StrBuf == null || m_StrBuf.Length < max)
+                    m_StrBuf = new byte[Math.Max(256, max)];
+                int len = Encoding.UTF8.GetBytes(value, m_StrBuf);
+                WriteVarUInt((uint)len);
+                if (len > 0) WriteBytes(m_StrBuf.AsSpan(0, len));
+            }
+
+            internal void WriteGuid(string guid, Span<byte> scratch16)
+            {
+                if (guid.Length == 0)
+                {
+                    WriteByte(0);
+                    return;
+                }
+                if (guid.Length == 32 && TryParseHex(guid, scratch16, allowMixedCase: false, out bool lower))
+                {
+                    Ensure(17);
+                    m_Buffer[m_Pos++] = lower ? (byte)1 : (byte)2;
+                    scratch16.CopyTo(m_Buffer.AsSpan(m_Pos, 16));
+                    m_Pos += 16;
+                    return;
+                }
+                WriteByte(3);
+                WriteUtf8String(guid);
+            }
+
+            internal void WriteContentHash(ContentHash hash, Span<byte> scratch32)
+            {
+                WriteByte((byte)hash.Kind);
+                if (hash.Kind == ContentHashKind.Sha256)
+                {
+                    Ensure(32);
+                    hash.WriteSha256(m_Buffer.AsSpan(m_Pos, 32));
+                    m_Pos += 32;
+                }
+                else if (hash.Kind == ContentHashKind.Other)
+                {
+                    WriteUtf8String(hash.OtherText);
+                }
+            }
+
+            internal void FinishWithCrc()
+            {
+                Flush();
+                uint crc = ~m_Crc;
+                Span<byte> footer = stackalloc byte[FooterBytes];
+                BinaryPrimitives.WriteUInt32LittleEndian(footer, crc);
+                m_Stream.Write(footer);
             }
         }
 

@@ -17,7 +17,8 @@ namespace UnityEngine.Tests
     public class ProjectImportsTests : IDisposable
     {
         readonly string m_Root = Path.Combine(Path.GetTempPath(), "unbound-imports-" + Guid.NewGuid().ToString("N"));
-        string Record => Path.Combine(m_Root, ProjectInfo.UnboundFolder, "ImportRecord.json");
+        string Record => Path.Combine(m_Root, ProjectInfo.UnboundFolder, ProjectImports.RecordFile);
+        string LegacyRecord => Path.Combine(m_Root, ProjectInfo.UnboundFolder, ProjectImports.LegacyRecordFile);
 
         public ProjectImportsTests()
         {
@@ -46,8 +47,7 @@ namespace UnityEngine.Tests
         ProjectImports.Changes Scan(List<ProjectImports.Asset> assets)
         {
             var changes = ProjectImports.Scan(assets, Record, out var now);
-            Directory.CreateDirectory(Path.GetDirectoryName(Record));
-            File.WriteAllText(Record, System.Text.Json.JsonSerializer.Serialize(new { Format = ProjectImports.FormatVersion, Assets = now }));
+            ProjectImports.Save(Record, now);
             return changes;
         }
 
@@ -477,12 +477,220 @@ namespace UnityEngine.Tests
         public void ARecordOfAnotherFormatIsAFirstOpen()
         {
             Scan(Initial());
-            File.WriteAllText(Record, "{\"Format\":0,\"Assets\":[]}");
+            // Wrong format version in a valid binary header -> treated as first open.
+            var bytes = File.ReadAllBytes(Record);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(8, 4), ProjectImports.FormatVersion + 1);
+            File.WriteAllBytes(Record, bytes);
             var changes = Scan(Initial());
             Assert.True(changes.First);
             Assert.Equal(5, changes.Imported.Length);
-            File.WriteAllText(Record, "not json");
+            // Non-binary garbage -> treated as first open without throwing.
+            File.WriteAllText(Record, "not binary");
             Assert.True(Scan(Initial()).First);
+        }
+
+        [Fact]
+        public void BinaryRecordRoundTripsAllEntryVariantsAndPrefixCompressedPaths()
+        {
+            var shaA = new byte[32];
+            var shaB = new byte[32];
+            for (int i = 0; i < 32; i++) { shaA[i] = (byte)(i * 7 + 1); shaB[i] = (byte)(255 - i * 3); }
+
+            var expected = new List<ProjectImports.Entry>
+            {
+                new ProjectImports.Entry
+                {
+                    Path = "Assets",
+                    Guid = "",
+                    Size = 0,
+                    Time = 0,
+                    Hash = ProjectImports.ContentHash.Folder,
+                    MetaSize = -1,
+                    MetaTime = 0,
+                    MetaHash = ProjectImports.ContentHash.Empty,
+                },
+                new ProjectImports.Entry
+                {
+                    Path = "Assets/Art/Hero_日本語/Diffuse.png",
+                    Guid = "0123456789abcdef0123456789abcdef",
+                    Size = 1234567890123L,
+                    Time = 638600000123456789L,
+                    Hash = ProjectImports.ContentHash.FromSha256(shaA),
+                    MetaSize = 420,
+                    MetaTime = 638600000999999999L,
+                    MetaHash = ProjectImports.ContentHash.FromSha256(shaB),
+                },
+                new ProjectImports.Entry
+                {
+                    Path = "Assets/Art/Hero_日本語/Normal.png",
+                    Guid = "FEDCBA9876543210FEDCBA9876543210",
+                    Size = -1,
+                    Time = 0,
+                    Hash = ProjectImports.ContentHash.Unreadable,
+                    MetaSize = 0,
+                    MetaTime = -42,
+                    MetaHash = new ProjectImports.ContentHash("custom-tag"),
+                },
+                new ProjectImports.Entry
+                {
+                    Path = "Assets/Mixed/Case.mat",
+                    Guid = "aAbBcCdDeEfF00112233445566778899",
+                    Size = 1,
+                    Time = 1,
+                    Hash = ProjectImports.ContentHash.Empty,
+                    MetaSize = 2,
+                    MetaTime = 3,
+                    MetaHash = ProjectImports.ContentHash.Folder,
+                },
+                new ProjectImports.Entry
+                {
+                    Path = "Packages/com.example.pkg/non-hex-guid.asset",
+                    Guid = "short-guid-xyz",
+                    Size = 0,
+                    Time = long.MaxValue,
+                    Hash = ProjectImports.ContentHash.FromSha256(shaB),
+                    MetaSize = long.MinValue + 1,
+                    MetaTime = long.MinValue,
+                    MetaHash = ProjectImports.ContentHash.Unreadable,
+                },
+            };
+
+            ProjectImports.Save(Record, expected);
+            var loaded = ProjectImports.Load(Record);
+            Assert.NotNull(loaded);
+            Assert.Equal(expected.Count, loaded.Count);
+            for (int i = 0; i < expected.Count; i++)
+            {
+                Assert.Equal(expected[i].Path, loaded[i].Path);
+                Assert.Equal(expected[i].Guid, loaded[i].Guid);
+                Assert.Equal(expected[i].Size, loaded[i].Size);
+                Assert.Equal(expected[i].Time, loaded[i].Time);
+                Assert.Equal(expected[i].Hash, loaded[i].Hash);
+                Assert.Equal(expected[i].MetaSize, loaded[i].MetaSize);
+                Assert.Equal(expected[i].MetaTime, loaded[i].MetaTime);
+                Assert.Equal(expected[i].MetaHash, loaded[i].MetaHash);
+            }
+
+            // Empty entry list also round-trips cleanly.
+            ProjectImports.Save(Record, new List<ProjectImports.Entry>());
+            var emptyLoaded = ProjectImports.Load(Record);
+            Assert.NotNull(emptyLoaded);
+            Assert.Empty(emptyLoaded);
+        }
+
+        [Fact]
+        public void TruncatedAndCorruptBinaryRecordsRecoverCleanlyAsFirstOpen()
+        {
+            Scan(Initial());
+            var valid = File.ReadAllBytes(Record);
+            Assert.True(valid.Length > 40);
+
+            // Truncation at header, middle, and footer offsets.
+            foreach (int cut in new[] { 0, 4, 19, 20, 23, valid.Length / 2, valid.Length - 5, valid.Length - 1 })
+            {
+                File.WriteAllBytes(Record, valid.AsSpan(0, cut).ToArray());
+                Assert.Null(ProjectImports.Load(Record));
+            }
+
+            // Single-bit flip in magic, payload, and CRC footer.
+            foreach (int pos in new[] { 0, 10, 16, valid.Length / 2, valid.Length - 1 })
+            {
+                var flipped = (byte[])valid.Clone();
+                flipped[pos] ^= 0x01;
+                File.WriteAllBytes(Record, flipped);
+                Assert.Null(ProjectImports.Load(Record));
+            }
+
+            // Trailing garbage breaks exact-EOF / CRC check.
+            var withTrailing = new byte[valid.Length + 1];
+            Buffer.BlockCopy(valid, 0, withTrailing, 0, valid.Length);
+            withTrailing[^1] = 0x42;
+            File.WriteAllBytes(Record, withTrailing);
+            Assert.Null(ProjectImports.Load(Record));
+
+            // Forged huge entry count is rejected immediately without allocating.
+            var forgedCount = (byte[])valid.Clone();
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(forgedCount.AsSpan(12, 4), int.MaxValue);
+            File.WriteAllBytes(Record, forgedCount);
+            Assert.Null(ProjectImports.Load(Record));
+
+            // Scanning over a corrupt file rebuilds cleanly as First = true.
+            var rebuilt = Scan(Initial());
+            Assert.True(rebuilt.First);
+            Assert.Equal(5, rebuilt.Imported.Length);
+            Assert.False(Scan(Initial()).First);
+        }
+
+        [Fact]
+        public void BinarySaveWritesAtomicallyWithoutLeavingTemporaryFiles()
+        {
+            Scan(Initial());
+            var dir = Path.GetDirectoryName(Record);
+            Assert.True(File.Exists(Record));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+
+            // Second atomic overwrite replaces the file cleanly with no leftover temps.
+            Write("Assets/M/A.mat", "updated");
+            var changes = Scan(Initial());
+            Assert.False(changes.First);
+            Assert.Equal(new[] { "Assets/M/A.mat" }, changes.Imported);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+
+        [Fact]
+        public void LegacyJsonRecordMigratesCleanlyWhenBinaryRecordIsAbsent()
+        {
+            // Capture real disk hashes by scanning once, then emit a legacy format-1 JSON file and delete the binary file.
+            ProjectImports.Scan(Initial(), Record, out var entries);
+            Directory.CreateDirectory(Path.GetDirectoryName(LegacyRecord));
+            var legacyAssets = entries.Select(e =>
+            {
+                static string ToLegacyHash(ProjectImports.ContentHash h)
+                {
+                    if (h.Kind == ProjectImports.ContentHashKind.Empty) return "";
+                    if (h.Kind == ProjectImports.ContentHashKind.Folder) return "folder";
+                    if (h.Kind == ProjectImports.ContentHashKind.Unreadable) return "unreadable";
+                    if (h.Kind == ProjectImports.ContentHashKind.Sha256)
+                    {
+                        var buf = new byte[32];
+                        h.WriteSha256(buf);
+                        return Convert.ToHexString(buf);
+                    }
+                    return h.OtherText;
+                }
+                return new
+                {
+                    e.Path,
+                    e.Guid,
+                    e.Size,
+                    e.Time,
+                    Hash = ToLegacyHash(e.Hash),
+                    e.MetaSize,
+                    e.MetaTime,
+                    MetaHash = ToLegacyHash(e.MetaHash),
+                };
+            }).ToList();
+            File.WriteAllText(LegacyRecord, System.Text.Json.JsonSerializer.Serialize(new { Format = 1, Assets = legacyAssets }));
+            Assert.False(File.Exists(Record));
+
+            // Scanning without ImportRecord.bin reads legacy ImportRecord.json seamlessly and requests rewrite (matchesDisk=false).
+            var migrated = ProjectImports.Scan(Initial(), Record, out var now, out var matchesDisk);
+            Assert.False(migrated.First);
+            Assert.Empty(migrated.Imported);
+            Assert.Empty(migrated.Deleted);
+            Assert.Empty(migrated.Moved);
+            Assert.False(matchesDisk);
+
+            // Once saved as binary, subsequent scan matches disk directly.
+            ProjectImports.Save(Record, now);
+            var next = ProjectImports.Scan(Initial(), Record, out _, out matchesDisk);
+            Assert.False(next.First);
+            Assert.Empty(next.Imported);
+            Assert.True(matchesDisk);
+
+            // If the binary record exists but is corrupt, do NOT fall back to a stale legacy JSON file.
+            File.WriteAllText(Record, "corrupt");
+            Assert.True(ProjectImports.Scan(Initial(), Record, out _).First);
         }
 
         [Fact]
