@@ -17,6 +17,9 @@ const MAGIC_PROPS: u32 = 0x3150_4255; // "UBP1"
 const MAGIC_GUI_STREAM: u32 = 0x3147_4255; // "UBG1"
 const MAGIC_WINDOWS: u32 = 0x3157_4255; // "UBW1"
 const MAGIC_EVENTS: u32 = 0x5645_4255; // "UBEV"
+const MAGIC_STATUS: u32 = 0x3153_4255; // "UBS1"
+const MAGIC_OP_REQ: u32 = 0x3151_4255; // "UBQ1"
+const MAGIC_OP_RESP: u32 = 0x3152_4255; // "UBR1"
 
 const MAX_HIERARCHY_DEPTH: usize = 256;
 const MAX_VALUE_DEPTH: usize = 64;
@@ -28,6 +31,125 @@ const VAL_F64: u8 = 3;
 const VAL_STRING: u8 = 4;
 const VAL_ARRAY: u8 = 5;
 const VAL_OBJECT: u8 = 6;
+
+/// Strongly typed opcode for `EditorGuiNativeBridge.ExecuteGuiOp`.
+/// Numeric discriminants must match `EditorGuiNativeBridge.GuiOp` in C#.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiOpCode {
+    // Play Mode (10..19)
+    PlayEnter = 10,
+    PlayStop = 11,
+    PlayPause = 12,
+    PlayResume = 13,
+    PlayStep = 14,
+
+    // Undo / Redo (20..29)
+    Undo = 20,
+    Redo = 21,
+    UndoBeginGroup = 22,
+    UndoEndGroup = 23,
+
+    // Editor Selection / Camera / Tool (30..39)
+    EditorSelectionSet = 30,
+    EditorToolSet = 31,
+    EditorCameraSet = 32,
+    EditorCameraFocus = 33,
+
+    // Scenes (40..49)
+    SceneNew = 40,
+    SceneOpen = 41,
+    SceneClose = 42,
+    SceneSetActive = 43,
+    SceneSave = 44,
+    SceneSaveAll = 45,
+
+    // GameObjects / Transform / Components / Properties / UI (50..69)
+    GameObjectCreate = 50,
+    GameObjectDuplicate = 51,
+    GameObjectDelete = 52,
+    GameObjectModify = 53,
+    TransformSet = 54,
+    ComponentAdd = 55,
+    ComponentRemove = 56,
+    ComponentSetEnabled = 57,
+    ComponentReorder = 58,
+    PropertySet = 59,
+    UiCreate = 60,
+
+    // Prefabs (70..79)
+    PrefabInstantiate = 70,
+    PrefabCreate = 71,
+    PrefabUnpack = 72,
+    PrefabOverridesGet = 73,
+    PrefabOverrideApply = 74,
+    PrefabOverrideRevert = 75,
+    PrefabEditOpen = 76,
+
+    // Assets (80..99)
+    AssetFind = 80,
+    AssetInfo = 81,
+    AssetPropertyGet = 82,
+    AssetPropertySet = 83,
+    AssetCreate = 84,
+    AssetCopy = 85,
+    AssetMove = 86,
+    AssetDelete = 87,
+    AssetRefresh = 88,
+    AssetReimport = 89,
+
+    // Menus & Custom Windows (100..109)
+    MenuList = 100,
+    MenuExecute = 101,
+    CustomWindowClose = 102,
+
+    // Settings, Packages & Validation (110..129)
+    TagsLayersGet = 110,
+    TagsLayersSet = 111,
+    RenderSettingsGet = 112,
+    RenderSettingsSet = 113,
+    PhysicsSettingsGet = 114,
+    PhysicsSettingsSet = 115,
+    BuildSettingsGet = 116,
+    BuildSettingsSet = 117,
+    QualitySettingsGet = 118,
+    QualitySettingsSet = 119,
+    PlayerSettingsGet = 120,
+    PlayerSettingsSet = 121,
+    ProjectSettingsGet = 122,
+    ProjectSettingsSet = 123,
+    PackagesList = 124,
+    SceneValidate = 125,
+
+    // Animation & Animator (130..139)
+    AnimationClipGet = 130,
+    AnimationClipSetCurve = 131,
+    AnimatorControllerInspect = 132,
+    AnimatorControllerEdit = 133,
+}
+
+/// Decoded result of `EditorGuiNativeBridge.ExecuteGuiOp` (`"UBR1"`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NativeOpResponse {
+    Ok(Value),
+    Err { code: String, message: String },
+}
+
+/// Decoded binary editor status snapshot returned by `EditorGuiNativeBridge.ReadStatus` (`"UBS1"`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativeStatusSnapshot {
+    pub phase: String,
+    pub is_playing: bool,
+    pub is_paused: bool,
+    pub session_generation: u64,
+    pub open_scenes: Value,
+    pub undo: Value,
+    pub editor_camera: Value,
+    pub selected_ids: Vec<String>,
+    pub active_selection_id: Option<String>,
+    pub editor_tool: String,
+    pub pivot_space: String,
+}
 
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
 type ReadBuf0Fn = unsafe extern "system" fn(*mut *mut u8, *mut i32) -> i32;
@@ -193,6 +315,8 @@ pub struct EditorGuiFfi {
     read_custom_window_render: ReadBuf1I32Fn,
     dispatch_custom_window_events: DispatchEventsFn,
     read_runtime_stats: ReadRuntimeStatsFn,
+    read_status: ReadBuf0Fn,
+    execute_gui_op: DispatchEventsFn,
 }
 
 impl EditorGuiFfi {
@@ -215,6 +339,8 @@ impl EditorGuiFfi {
                 dispatch_custom_window_events: runtime
                     .function(BRIDGE_TYPE, "DispatchCustomWindowEvents")?,
                 read_runtime_stats: runtime.function(BRIDGE_TYPE, "ReadRuntimeStats")?,
+                read_status: runtime.function(BRIDGE_TYPE, "ReadStatus")?,
+                execute_gui_op: runtime.function(BRIDGE_TYPE, "ExecuteGuiOp")?,
             })
         }
     }
@@ -383,6 +509,45 @@ impl EditorGuiFfi {
             bail!("EditorGuiNativeBridge.ReadRuntimeStats returned {rc}");
         }
         Ok(stats)
+    }
+
+    pub fn read_status(&self) -> Result<NativeStatusSnapshot> {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let rc = unsafe { (self.read_status)(&mut ptr, &mut len) };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.ReadStatus returned {rc}");
+        }
+        self.take_buffer(ptr, len, decode_status)
+    }
+
+    pub fn execute_op(&self, op: GuiOpCode, req_bytes: &[u8]) -> Result<NativeOpResponse> {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let req_ptr = if req_bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            req_bytes.as_ptr()
+        };
+        let rc = unsafe {
+            (self.execute_gui_op)(
+                op as i32,
+                req_ptr,
+                req_bytes.len().min(i32::MAX as usize) as i32,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.ExecuteGuiOp({op:?}) returned {rc}");
+        }
+        self.take_buffer(ptr, len, decode_op_response)
     }
 }
 
@@ -810,6 +975,194 @@ pub fn encode_gui_events(events: &[NativeGuiEvent]) -> Vec<u8> {
     buf
 }
 
+/// Binary request builder for `EditorGuiNativeBridge.ExecuteGuiOp` (`"UBQ1"`).
+#[derive(Clone, Debug)]
+pub struct BinOpWriter {
+    buf: Vec<u8>,
+}
+
+impl BinOpWriter {
+    pub fn new() -> Self {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&MAGIC_OP_REQ.to_le_bytes());
+        Self { buf }
+    }
+
+    pub fn write_u8(&mut self, v: u8) -> &mut Self {
+        self.buf.push(v);
+        self
+    }
+
+    pub fn write_bool(&mut self, v: bool) -> &mut Self {
+        self.buf.push(u8::from(v));
+        self
+    }
+
+    pub fn write_i32(&mut self, v: i32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    pub fn write_u32(&mut self, v: u32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    pub fn write_f32(&mut self, v: f32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    pub fn write_str(&mut self, s: &str) -> &mut Self {
+        write_bin_str(&mut self.buf, s);
+        self
+    }
+
+    pub fn write_opt_str(&mut self, s: Option<&str>) -> &mut Self {
+        match s {
+            Some(v) => {
+                self.buf.push(1);
+                write_bin_str(&mut self.buf, v);
+            }
+            None => self.buf.push(0),
+        }
+        self
+    }
+
+    pub fn write_opt_bool(&mut self, v: Option<bool>) -> &mut Self {
+        match v {
+            Some(b) => {
+                self.buf.push(1);
+                self.buf.push(u8::from(b));
+            }
+            None => self.buf.push(0),
+        }
+        self
+    }
+
+    pub fn write_opt_i32(&mut self, v: Option<i32>) -> &mut Self {
+        match v {
+            Some(i) => {
+                self.buf.push(1);
+                self.buf.extend_from_slice(&i.to_le_bytes());
+            }
+            None => self.buf.push(0),
+        }
+        self
+    }
+
+    pub fn write_opt_f32(&mut self, v: Option<f32>) -> &mut Self {
+        match v {
+            Some(f) => {
+                self.buf.push(1);
+                self.buf.extend_from_slice(&f.to_le_bytes());
+            }
+            None => self.buf.push(0),
+        }
+        self
+    }
+
+    pub fn write_opt_vec3(&mut self, v: Option<[f32; 3]>) -> &mut Self {
+        match v {
+            Some(arr) => {
+                self.buf.push(1);
+                for c in arr {
+                    self.buf.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            None => self.buf.push(0),
+        }
+        self
+    }
+
+    pub fn write_str_slice(&mut self, items: &[String]) -> &mut Self {
+        self.buf
+            .extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for item in items {
+            write_bin_str(&mut self.buf, item);
+        }
+        self
+    }
+
+    pub fn write_value(&mut self, v: &Value) -> &mut Self {
+        write_bin_value(&mut self.buf, v, 0);
+        self
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Default for BinOpWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
+    if bytes.is_empty() {
+        return Ok(NativeStatusSnapshot::default());
+    }
+    let mut r = BinReader::new(bytes);
+    let magic = r.read_u32()?;
+    if magic != MAGIC_STATUS {
+        bail!("invalid status binary magic: 0x{magic:08x}");
+    }
+    let phase = r.read_str()?;
+    let flags = r.read_u8()?;
+    let session_generation = r.read_u64()?;
+    let open_scenes = r.read_value(0)?;
+    let undo = r.read_value(0)?;
+    let editor_camera = r.read_value(0)?;
+    let sel_count = r.read_u32()? as usize;
+    let mut selected_ids = Vec::with_capacity(sel_count.min(1024));
+    for _ in 0..sel_count {
+        selected_ids.push(r.read_str()?);
+    }
+    let active_str = r.read_str()?;
+    let editor_tool = r.read_str()?;
+    let pivot_space = r.read_str()?;
+    Ok(NativeStatusSnapshot {
+        phase,
+        is_playing: (flags & 1) != 0,
+        is_paused: (flags & 2) != 0,
+        session_generation,
+        open_scenes,
+        undo,
+        editor_camera,
+        selected_ids,
+        active_selection_id: (!active_str.is_empty()).then_some(active_str),
+        editor_tool,
+        pivot_space,
+    })
+}
+
+pub fn decode_op_response(bytes: &[u8]) -> Result<NativeOpResponse> {
+    if bytes.is_empty() {
+        return Ok(NativeOpResponse::Ok(Value::Null));
+    }
+    let mut r = BinReader::new(bytes);
+    let magic = r.read_u32()?;
+    if magic != MAGIC_OP_RESP {
+        bail!("invalid op response binary magic: 0x{magic:08x}");
+    }
+    let status = r.read_u8()?;
+    if status == 0 {
+        let has_val = r.read_u8()?;
+        let val = if has_val != 0 {
+            r.read_value(0)?
+        } else {
+            Value::Null
+        };
+        Ok(NativeOpResponse::Ok(val))
+    } else {
+        let code = r.read_str()?;
+        let message = r.read_str()?;
+        Ok(NativeOpResponse::Err { code, message })
+    }
+}
+
 fn write_bin_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
@@ -1030,5 +1383,128 @@ mod tests {
             deep.extend_from_slice(&children.to_le_bytes());
         }
         assert!(decode_hierarchy(&deep).is_err());
+    }
+
+    #[test]
+    fn bin_op_writer_and_status_and_op_response_round_trip() {
+        // 1. BinOpWriter round-trip with UTF-8, optional fields, vec3, str_slice, nested Value
+        let mut w = BinOpWriter::new();
+        w.write_bool(true)
+            .write_i32(-42)
+            .write_u8(2)
+            .write_str("Hero_🚀")
+            .write_opt_str(Some("Assets/Prefabs/Hero.prefab"))
+            .write_opt_str(None)
+            .write_opt_bool(Some(false))
+            .write_opt_bool(None)
+            .write_opt_i32(Some(7))
+            .write_opt_i32(None)
+            .write_opt_vec3(Some([1.5, -2.25, 3.0]))
+            .write_opt_vec3(None)
+            .write_str_slice(&["Light".into(), "BoxCollider".into()])
+            .write_value(&serde_json::json!({
+                "nested": [1, true, "ok", null, 3.25],
+                "empty": {}
+            }));
+        let bytes = w.finish();
+        let mut r = BinReader::new(&bytes);
+        assert_eq!(r.read_u32().unwrap(), MAGIC_OP_REQ);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), -42);
+        assert_eq!(r.read_u8().unwrap(), 2);
+        assert_eq!(r.read_str().unwrap(), "Hero_🚀");
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_str().unwrap(), "Assets/Prefabs/Hero.prefab");
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_i32().unwrap(), 7);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        let vx = f32::from_le_bytes(r.read_bytes(4).unwrap().try_into().unwrap());
+        let vy = f32::from_le_bytes(r.read_bytes(4).unwrap().try_into().unwrap());
+        let vz = f32::from_le_bytes(r.read_bytes(4).unwrap().try_into().unwrap());
+        assert_eq!([vx, vy, vz], [1.5, -2.25, 3.0]);
+        assert_eq!(r.read_u8().unwrap(), 0);
+        assert_eq!(r.read_u32().unwrap(), 2);
+        assert_eq!(r.read_str().unwrap(), "Light");
+        assert_eq!(r.read_str().unwrap(), "BoxCollider");
+        let val = r.read_value(0).unwrap();
+        assert_eq!(val["nested"][0], 1);
+        assert_eq!(val["nested"][1], true);
+        assert_eq!(val["nested"][2], "ok");
+        assert!(val["nested"][3].is_null());
+        assert_eq!(val["nested"][4], 3.25);
+
+        // 2. decode_status round-trip
+        let mut sbuf = Vec::new();
+        sbuf.extend_from_slice(&MAGIC_STATUS.to_le_bytes());
+        push_str(&mut sbuf, "Play");
+        sbuf.push(3); // is_playing | is_paused
+        sbuf.extend_from_slice(&9u64.to_le_bytes());
+        write_bin_value(
+            &mut sbuf,
+            &serde_json::json!([{"name": "Main", "isDirty": true}]),
+            0,
+        );
+        write_bin_value(&mut sbuf, &serde_json::json!({"canUndo": true}), 0);
+        write_bin_value(&mut sbuf, &serde_json::json!({"fov": 60.0}), 0);
+        sbuf.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut sbuf, "obj:9:10");
+        push_str(&mut sbuf, "obj:9:20");
+        push_str(&mut sbuf, "obj:9:10");
+        push_str(&mut sbuf, "rotate");
+        push_str(&mut sbuf, "global");
+        let status = decode_status(&sbuf).expect("decode status");
+        assert_eq!(status.phase, "Play");
+        assert!(status.is_playing);
+        assert!(status.is_paused);
+        assert_eq!(status.session_generation, 9);
+        assert_eq!(status.open_scenes[0]["name"], "Main");
+        assert_eq!(status.undo["canUndo"], true);
+        assert_eq!(status.editor_camera["fov"], 60.0);
+        assert_eq!(status.selected_ids, vec!["obj:9:10", "obj:9:20"]);
+        assert_eq!(status.active_selection_id.as_deref(), Some("obj:9:10"));
+        assert_eq!(status.editor_tool, "rotate");
+        assert_eq!(status.pivot_space, "global");
+
+        // 3. decode_op_response Ok (with value + empty) + Err + malformed payloads
+        let mut ok_buf = Vec::new();
+        ok_buf.extend_from_slice(&MAGIC_OP_RESP.to_le_bytes());
+        ok_buf.push(0); // status = Ok
+        ok_buf.push(1); // has_value = true
+        write_bin_value(&mut ok_buf, &serde_json::json!({"count": 3}), 0);
+        assert_eq!(
+            decode_op_response(&ok_buf).unwrap(),
+            NativeOpResponse::Ok(serde_json::json!({"count": 3}))
+        );
+
+        let mut ok_empty = Vec::new();
+        ok_empty.extend_from_slice(&MAGIC_OP_RESP.to_le_bytes());
+        ok_empty.push(0); // status = Ok
+        ok_empty.push(0); // has_value = false
+        assert_eq!(
+            decode_op_response(&ok_empty).unwrap(),
+            NativeOpResponse::Ok(Value::Null)
+        );
+
+        let mut err_buf = Vec::new();
+        err_buf.extend_from_slice(&MAGIC_OP_RESP.to_le_bytes());
+        err_buf.push(1);
+        push_str(&mut err_buf, "not_found");
+        push_str(&mut err_buf, "Missing target");
+        assert_eq!(
+            decode_op_response(&err_buf).unwrap(),
+            NativeOpResponse::Err {
+                code: "not_found".into(),
+                message: "Missing target".into(),
+            }
+        );
+
+        assert!(decode_status(&[0, 1, 2, 3]).is_err());
+        assert!(decode_op_response(&[0, 1, 2, 3]).is_err());
+        assert!(decode_op_response(&MAGIC_OP_RESP.to_le_bytes()).is_err());
     }
 }

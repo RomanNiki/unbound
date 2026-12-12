@@ -24,7 +24,7 @@ namespace Unbound.Host;
 /// EditorWindows, and Runtime/Render Stats) directly over binary buffers and fixed C structs
 /// with zero JSON serialization or <c>EditMcpBridge</c> dispatch.
 /// </summary>
-public static unsafe class EditorGuiNativeBridge
+public static unsafe partial class EditorGuiNativeBridge
 {
     const uint MagicHierarchy = 0x31484255; // "UBH1"
     const uint MagicAssets = 0x31414255;    // "UBA1"
@@ -32,6 +32,98 @@ public static unsafe class EditorGuiNativeBridge
     const uint MagicGuiStream = 0x31474255; // "UBG1"
     const uint MagicWindows = 0x31574255;   // "UBW1"
     const uint MagicEvents = 0x56454255;    // "UBEV"
+    const uint MagicStatus = 0x31534255;    // "UBS1"
+    const uint MagicOpReq = 0x31514255;     // "UBQ1"
+    const uint MagicOpResp = 0x31524255;    // "UBR1"
+
+    enum GuiOp
+    {
+        PlayEnter = 10,
+        PlayStop = 11,
+        PlayPause = 12,
+        PlayResume = 13,
+        PlayStep = 14,
+
+        Undo = 20,
+        Redo = 21,
+        UndoBeginGroup = 22,
+        UndoEndGroup = 23,
+
+        EditorSelectionSet = 30,
+        EditorToolSet = 31,
+        EditorCameraSet = 32,
+        EditorCameraFocus = 33,
+
+        SceneNew = 40,
+        SceneOpen = 41,
+        SceneClose = 42,
+        SceneSetActive = 43,
+        SceneSave = 44,
+        SceneSaveAll = 45,
+
+        GameObjectCreate = 50,
+        GameObjectDuplicate = 51,
+        GameObjectDelete = 52,
+        GameObjectModify = 53,
+        TransformSet = 54,
+        ComponentAdd = 55,
+        ComponentRemove = 56,
+        ComponentSetEnabled = 57,
+        ComponentReorder = 58,
+        PropertySet = 59,
+        UiCreate = 60,
+
+        PrefabInstantiate = 70,
+        PrefabCreate = 71,
+        PrefabUnpack = 72,
+        PrefabOverridesGet = 73,
+        PrefabOverrideApply = 74,
+        PrefabOverrideRevert = 75,
+        PrefabEditOpen = 76,
+
+        AssetFind = 80,
+        AssetInfo = 81,
+        AssetPropertyGet = 82,
+        AssetPropertySet = 83,
+        AssetCreate = 84,
+        AssetCopy = 85,
+        AssetMove = 86,
+        AssetDelete = 87,
+        AssetRefresh = 88,
+        AssetReimport = 89,
+
+        MenuList = 100,
+        MenuExecute = 101,
+        CustomWindowClose = 102,
+
+        TagsLayersGet = 110,
+        TagsLayersSet = 111,
+        RenderSettingsGet = 112,
+        RenderSettingsSet = 113,
+        PhysicsSettingsGet = 114,
+        PhysicsSettingsSet = 115,
+        BuildSettingsGet = 116,
+        BuildSettingsSet = 117,
+        QualitySettingsGet = 118,
+        QualitySettingsSet = 119,
+        PlayerSettingsGet = 120,
+        PlayerSettingsSet = 121,
+        ProjectSettingsGet = 122,
+        ProjectSettingsSet = 123,
+        PackagesList = 124,
+        SceneValidate = 125,
+
+        AnimationClipGet = 130,
+        AnimationClipSetCurve = 131,
+        AnimatorControllerInspect = 132,
+        AnimatorControllerEdit = 133,
+    }
+
+    sealed class GuiOpError : Exception
+    {
+        public readonly string Code;
+        public GuiOpError(string code, string message) : base(message) => Code = code;
+    }
 
     const int MaxHierarchyDepth = 256;
     const int MaxValueDepth = 60;
@@ -1654,5 +1746,766 @@ public static unsafe class EditorGuiNativeBridge
                         ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
             }
         }
+    }
+
+    // ── 8. Binary Editor Status Snapshot ("UBS1", zero JSON) ──────────────────────────────────
+
+    static string CurrentPhaseString()
+    {
+        if (EditorSession.IsEnteringPlayMode) return "EnteringPlay";
+        if (EditorSession.IsPlaying)
+            return EditorApplication.isPaused ? "Paused" : "Play";
+        return "Edit";
+    }
+
+    static string MakeObjectHandle(Object? obj)
+    {
+        if (obj == null || obj.m_Destroyed) return "";
+        string prefix = obj is GameObject ? "go" : obj is Component ? "comp" : "obj";
+        return $"{prefix}:{EditorSession.SessionGeneration}:{obj.GetInstanceID()}";
+    }
+
+    static float SafeFinite(float v) => float.IsFinite(v) ? v : 0f;
+
+    [UnmanagedCallersOnly]
+    public static int ReadStatus(byte** outPtr, int* outLen)
+    {
+        if (outPtr == null || outLen == null) return 1;
+        *outPtr = null;
+        *outLen = 0;
+        try
+        {
+            var scenesList = new List<BinVal>();
+            var activeScene = SceneRegistry.Active;
+            foreach (var s in SceneRegistry.Loaded)
+            {
+                if (s == null || SceneRegistry.IsDontDestroyOnLoad(s)) continue;
+                scenesList.Add(BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["handle"] = BinVal.I64(s.Handle.Value),
+                    ["name"] = BinVal.Str(s.Name ?? ""),
+                    ["path"] = BinVal.Str(s.Path ?? ""),
+                    ["buildIndex"] = BinVal.I64(s.BuildIndex),
+                    ["isLoaded"] = BinVal.Bool(s.IsLoaded),
+                    ["isDirty"] = BinVal.Bool(s.IsDirty),
+                    ["isActive"] = BinVal.Bool(ReferenceEquals(s, activeScene)),
+                    ["rootCount"] = BinVal.I64(s.Roots.Count),
+                }));
+            }
+
+            var undoNames = new List<string>();
+            var redoNames = new List<string>();
+            Undo.GetRecords(undoNames, redoNames);
+            var undoVal = BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["canUndo"] = BinVal.Bool(Undo.HasUndo()),
+                ["canRedo"] = BinVal.Bool(Undo.HasRedo()),
+                ["currentGroup"] = BinVal.I64(Undo.GetCurrentGroup()),
+                ["undoCount"] = BinVal.I64(undoNames.Count),
+                ["redoCount"] = BinVal.I64(redoNames.Count),
+                ["latestUndo"] = undoNames.Count > 0 ? BinVal.Str(undoNames[^1]) : BinVal.Null,
+                ["latestRedo"] = redoNames.Count > 0 ? BinVal.Str(redoNames[^1]) : BinVal.Null,
+            });
+
+            var camVal = BuildEditorCameraBinVal();
+
+            var selectedIds = new List<string>();
+            var rawSel = Selection.CurrentIdsSpan;
+            for (int i = 0; i < rawSel.Length; i++)
+            {
+                if (ObjectRegistry.FindById(rawSel[i]) is GameObject selGo && !selGo.m_Destroyed)
+                    selectedIds.Add(MakeObjectHandle(selGo));
+            }
+            var activeSel = Selection.activeGameObject;
+            string activeHandle = (activeSel != null && !activeSel.m_Destroyed) ? MakeObjectHandle(activeSel) : "";
+
+            s_Scratch.SetLength(0);
+            using (var w = new BinaryWriter(s_Scratch, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicStatus);
+                WriteUtf8(w, CurrentPhaseString());
+                byte flags = 0;
+                if (EditorSession.IsPlaying) flags |= 1;
+                if (EditorApplication.isPaused) flags |= 2;
+                w.Write(flags);
+                w.Write((ulong)EditorSession.SessionGeneration);
+                WriteBinVal(w, BinVal.Arr(scenesList));
+                WriteBinVal(w, undoVal);
+                WriteBinVal(w, camVal);
+                w.Write((uint)selectedIds.Count);
+                for (int i = 0; i < selectedIds.Count; i++)
+                    WriteUtf8(w, selectedIds[i]);
+                WriteUtf8(w, activeHandle);
+                WriteUtf8(w, EditModeView.CurrentToolName());
+                WriteUtf8(w, EditModeView.CurrentPivotSpaceName());
+                w.Flush();
+            }
+            ExportBuffer(s_Scratch, outPtr, outLen);
+            return 0;
+        }
+        catch (Exception e)
+        {
+            Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadStatus failed: {e}");
+            return 1;
+        }
+    }
+
+    // ── 9. Unified Typed Binary GUI Op Dispatcher ("UBQ1" -> "UBR1", zero JSON) ───────────────
+
+    [UnmanagedCallersOnly]
+    public static int ExecuteGuiOp(int opCode, byte* reqPtr, int reqLen, byte** outPtr, int* outLen)
+    {
+        if (outPtr == null || outLen == null) return 1;
+        *outPtr = null;
+        *outLen = 0;
+        try
+        {
+            var span = (reqPtr != null && reqLen > 0) ? new ReadOnlySpan<byte>(reqPtr, reqLen) : ReadOnlySpan<byte>.Empty;
+            int pos = 0;
+            if (span.Length > 0)
+            {
+                uint magic = ReadU32(span, ref pos);
+                if (magic != MagicOpReq)
+                    throw new GuiOpError("invalid_request", $"Invalid binary op request magic 0x{magic:x8}.");
+            }
+
+            BinVal? result = DispatchGuiOp((GuiOp)opCode, span, ref pos);
+            WriteOpOk(result, outPtr, outLen);
+            return 0;
+        }
+        catch (GuiOpError err)
+        {
+            WriteOpErr(err.Code, err.Message, outPtr, outLen);
+            return 0;
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException != null)
+        {
+            WriteOpErr("exception", tie.InnerException.Message, outPtr, outLen);
+            return 0;
+        }
+        catch (Exception e)
+        {
+            WriteOpErr("exception", e.Message, outPtr, outLen);
+            return 0;
+        }
+    }
+
+    static BinVal? DispatchGuiOp(GuiOp op, ReadOnlySpan<byte> req, ref int pos) => op switch
+    {
+        // Play Mode
+        GuiOp.PlayEnter => OpPlayEnter(),
+        GuiOp.PlayStop => OpPlayStop(),
+        GuiOp.PlayPause => OpPlayPause(),
+        GuiOp.PlayResume => OpPlayResume(),
+        GuiOp.PlayStep => OpPlayStep(),
+
+        // Undo / Redo
+        GuiOp.Undo => OpUndo(req, ref pos),
+        GuiOp.Redo => OpRedo(req, ref pos),
+        GuiOp.UndoBeginGroup => OpUndoBeginGroup(req, ref pos),
+        GuiOp.UndoEndGroup => OpUndoEndGroup(req, ref pos),
+
+        // Editor Selection / Tool / Camera
+        GuiOp.EditorSelectionSet => OpEditorSelectionSet(req, ref pos),
+        GuiOp.EditorToolSet => OpEditorToolSet(req, ref pos),
+        GuiOp.EditorCameraSet => OpEditorCameraSet(req, ref pos),
+        GuiOp.EditorCameraFocus => OpEditorCameraFocus(req, ref pos),
+
+        // Scenes
+        GuiOp.SceneNew => OpSceneNew(req, ref pos),
+        GuiOp.SceneOpen => OpSceneOpen(req, ref pos),
+        GuiOp.SceneClose => OpSceneClose(req, ref pos),
+        GuiOp.SceneSetActive => OpSceneSetActive(req, ref pos),
+        GuiOp.SceneSave => OpSceneSave(req, ref pos),
+        GuiOp.SceneSaveAll => OpSceneSaveAll(),
+
+        // GameObjects / Transform / Components / Properties / UI
+        GuiOp.GameObjectCreate => OpGameObjectCreate(req, ref pos),
+        GuiOp.GameObjectDuplicate => OpGameObjectDuplicate(req, ref pos),
+        GuiOp.GameObjectDelete => OpGameObjectDelete(req, ref pos),
+        GuiOp.GameObjectModify => OpGameObjectModify(req, ref pos),
+        GuiOp.TransformSet => OpTransformSet(req, ref pos),
+        GuiOp.ComponentAdd => OpComponentAdd(req, ref pos),
+        GuiOp.ComponentRemove => OpComponentRemove(req, ref pos),
+        GuiOp.ComponentSetEnabled => OpComponentSetEnabled(req, ref pos),
+        GuiOp.ComponentReorder => OpComponentReorder(req, ref pos),
+        GuiOp.PropertySet => OpPropertySet(req, ref pos),
+        GuiOp.UiCreate => OpUiCreate(req, ref pos),
+
+        // Prefabs
+        GuiOp.PrefabInstantiate => OpPrefabInstantiate(req, ref pos),
+        GuiOp.PrefabCreate => OpPrefabCreate(req, ref pos),
+        GuiOp.PrefabUnpack => OpPrefabUnpack(req, ref pos),
+        GuiOp.PrefabOverridesGet => OpPrefabOverridesGet(req, ref pos),
+        GuiOp.PrefabOverrideApply => OpPrefabOverrideApply(req, ref pos),
+        GuiOp.PrefabOverrideRevert => OpPrefabOverrideRevert(req, ref pos),
+        GuiOp.PrefabEditOpen => OpPrefabEditOpen(req, ref pos),
+
+        // Assets
+        GuiOp.AssetFind => OpAssetFind(req, ref pos),
+        GuiOp.AssetInfo => OpAssetInfo(req, ref pos),
+        GuiOp.AssetPropertyGet => OpAssetPropertyGet(req, ref pos),
+        GuiOp.AssetPropertySet => OpAssetPropertySet(req, ref pos),
+        GuiOp.AssetCreate => OpAssetCreate(req, ref pos),
+        GuiOp.AssetCopy => OpAssetCopy(req, ref pos),
+        GuiOp.AssetMove => OpAssetMove(req, ref pos),
+        GuiOp.AssetDelete => OpAssetDelete(req, ref pos),
+        GuiOp.AssetRefresh => OpAssetRefresh(),
+        GuiOp.AssetReimport => OpAssetReimport(req, ref pos),
+
+        // Menus & Custom Windows
+        GuiOp.MenuList => OpMenuList(req, ref pos),
+        GuiOp.MenuExecute => OpMenuExecute(req, ref pos),
+        GuiOp.CustomWindowClose => OpCustomWindowClose(req, ref pos),
+
+        // Settings, Packages & Validation
+        GuiOp.TagsLayersGet => OpTagsLayersGet(),
+        GuiOp.TagsLayersSet => OpTagsLayersSet(req, ref pos),
+        GuiOp.RenderSettingsGet => OpRenderSettingsGet(),
+        GuiOp.RenderSettingsSet => OpRenderSettingsSet(req, ref pos),
+        GuiOp.PhysicsSettingsGet => OpPhysicsSettingsGet(req, ref pos),
+        GuiOp.PhysicsSettingsSet => OpPhysicsSettingsSet(req, ref pos),
+        GuiOp.BuildSettingsGet => OpBuildSettingsGet(),
+        GuiOp.BuildSettingsSet => OpBuildSettingsSet(req, ref pos),
+        GuiOp.QualitySettingsGet => OpQualitySettingsGet(),
+        GuiOp.QualitySettingsSet => OpQualitySettingsSet(req, ref pos),
+        GuiOp.PlayerSettingsGet => OpPlayerSettingsGet(),
+        GuiOp.PlayerSettingsSet => OpPlayerSettingsSet(req, ref pos),
+        GuiOp.ProjectSettingsGet => OpProjectSettingsGet(req, ref pos),
+        GuiOp.ProjectSettingsSet => OpProjectSettingsSet(req, ref pos),
+        GuiOp.PackagesList => OpPackagesList(),
+        GuiOp.SceneValidate => OpSceneValidate(),
+
+        // Animation & Animator
+        GuiOp.AnimationClipGet => OpAnimationClipGet(req, ref pos),
+        GuiOp.AnimationClipSetCurve => OpAnimationClipSetCurve(req, ref pos),
+        GuiOp.AnimatorControllerInspect => OpAnimatorControllerInspect(req, ref pos),
+        GuiOp.AnimatorControllerEdit => OpAnimatorControllerEdit(req, ref pos),
+
+        _ => throw new GuiOpError("unknown_op", $"Unknown native GUI opcode {(int)op}."),
+    };
+
+    static void WriteOpOk(BinVal? value, byte** outPtr, int* outLen)
+    {
+        s_Scratch.SetLength(0);
+        using (var w = new BinaryWriter(s_Scratch, Encoding.UTF8, leaveOpen: true))
+        {
+            w.Write(MagicOpResp);
+            w.Write((byte)0); // status = Ok
+            if (value == null)
+            {
+                w.Write((byte)0);
+            }
+            else
+            {
+                w.Write((byte)1);
+                WriteBinVal(w, value);
+            }
+            w.Flush();
+        }
+        ExportBuffer(s_Scratch, outPtr, outLen);
+    }
+
+    static void WriteOpErr(string code, string message, byte** outPtr, int* outLen)
+    {
+        s_Scratch.SetLength(0);
+        using (var w = new BinaryWriter(s_Scratch, Encoding.UTF8, leaveOpen: true))
+        {
+            w.Write(MagicOpResp);
+            w.Write((byte)1); // status = Err
+            WriteUtf8(w, code);
+            WriteUtf8(w, message);
+            w.Flush();
+        }
+        ExportBuffer(s_Scratch, outPtr, outLen);
+    }
+
+    // ── Shared Binary Value Tree & Primitive Readers (Zero JSON) ──────────────────────────────
+
+    internal sealed class BinVal
+    {
+        public readonly byte Tag;
+        public readonly bool BoolVal;
+        public readonly long I64Val;
+        public readonly double F64Val;
+        public readonly string? StrVal;
+        public readonly List<BinVal>? ArrVal;
+        public readonly Dictionary<string, BinVal>? ObjVal;
+
+        public static readonly BinVal Null = new(ValNull);
+
+        BinVal(byte tag) => Tag = tag;
+        BinVal(bool b) { Tag = ValBool; BoolVal = b; }
+        BinVal(long l) { Tag = ValI64; I64Val = l; }
+        BinVal(double d) { Tag = ValF64; F64Val = d; }
+        BinVal(string s) { Tag = ValString; StrVal = s; }
+        BinVal(List<BinVal> a) { Tag = ValArray; ArrVal = a; }
+        BinVal(Dictionary<string, BinVal> o) { Tag = ValObject; ObjVal = o; }
+
+        public static BinVal Bool(bool b) => new(b);
+        public static BinVal I64(long l) => new(l);
+        public static BinVal F64(double d) => double.IsFinite(d) ? new(d) : new(0.0);
+        public static BinVal Str(string? s) => s == null ? Null : new(s);
+        public static BinVal Arr(List<BinVal> a) => new(a);
+        public static BinVal Obj(Dictionary<string, BinVal> o) => new(o);
+        public static BinVal Obj() => new(new Dictionary<string, BinVal>(StringComparer.Ordinal));
+
+        public bool IsNull => Tag == ValNull;
+        public bool TryGet(string key, out BinVal val)
+        {
+            if (ObjVal != null && ObjVal.TryGetValue(key, out var found))
+            {
+                val = found;
+                return true;
+            }
+            val = Null;
+            return false;
+        }
+        public string? GetStr(string key, string? fallback = null) =>
+            TryGet(key, out var v) && v.Tag == ValString ? v.StrVal : fallback;
+        public bool? GetBool(string key) =>
+            TryGet(key, out var v) && v.Tag == ValBool ? v.BoolVal : null;
+        public int? GetInt(string key) =>
+            TryGet(key, out var v) ? v.AsInt() : null;
+        public long? GetLong(string key) =>
+            TryGet(key, out var v) ? v.AsLong() : null;
+        public float? GetFloat(string key) =>
+            TryGet(key, out var v) ? v.AsFloat() : null;
+        public double? GetDouble(string key) =>
+            TryGet(key, out var v) ? v.AsDouble() : null;
+        public List<BinVal>? GetArr(string key) =>
+            TryGet(key, out var v) && v.Tag == ValArray ? v.ArrVal : null;
+        public BinVal? GetObj(string key) =>
+            TryGet(key, out var v) && v.Tag == ValObject ? v : null;
+
+        public int? AsInt() => Tag switch
+        {
+            ValI64 => checked((int)I64Val),
+            ValF64 when double.IsFinite(F64Val) && Math.Truncate(F64Val) == F64Val => checked((int)(long)F64Val),
+            _ => null,
+        };
+        public long? AsLong() => Tag switch
+        {
+            ValI64 => I64Val,
+            ValF64 when double.IsFinite(F64Val) && Math.Truncate(F64Val) == F64Val => (long)F64Val,
+            _ => null,
+        };
+        public float? AsFloat() => Tag switch
+        {
+            ValI64 => (float)I64Val,
+            ValF64 when double.IsFinite(F64Val) => (float)F64Val,
+            _ => null,
+        };
+        public double? AsDouble() => Tag switch
+        {
+            ValI64 => (double)I64Val,
+            ValF64 when double.IsFinite(F64Val) => F64Val,
+            _ => null,
+        };
+    }
+
+    static BinVal ToBinVal(Vector2 v) => BinVal.Obj(new Dictionary<string, BinVal>
+    {
+        ["x"] = BinVal.F64(SafeFinite(v.x)),
+        ["y"] = BinVal.F64(SafeFinite(v.y)),
+    });
+
+    static BinVal ToBinVal(Vector3 v) => BinVal.Obj(new Dictionary<string, BinVal>
+    {
+        ["x"] = BinVal.F64(SafeFinite(v.x)),
+        ["y"] = BinVal.F64(SafeFinite(v.y)),
+        ["z"] = BinVal.F64(SafeFinite(v.z)),
+    });
+
+    static BinVal ToBinVal(Quaternion q) => BinVal.Obj(new Dictionary<string, BinVal>
+    {
+        ["x"] = BinVal.F64(SafeFinite(q.x)),
+        ["y"] = BinVal.F64(SafeFinite(q.y)),
+        ["z"] = BinVal.F64(SafeFinite(q.z)),
+        ["w"] = BinVal.F64(SafeFinite(q.w)),
+    });
+
+    static BinVal ToBinVal(Color c) => BinVal.Obj(new Dictionary<string, BinVal>
+    {
+        ["r"] = BinVal.F64(SafeFinite(c.r)),
+        ["g"] = BinVal.F64(SafeFinite(c.g)),
+        ["b"] = BinVal.F64(SafeFinite(c.b)),
+        ["a"] = BinVal.F64(SafeFinite(c.a)),
+    });
+
+    static void WriteBinVal(BinaryWriter w, BinVal? v, int depth = 0)
+    {
+        if (v == null || v.Tag == ValNull || depth >= MaxValueDepth)
+        {
+            w.Write(ValNull);
+            return;
+        }
+        switch (v.Tag)
+        {
+            case ValBool:
+                w.Write(ValBool);
+                w.Write(v.BoolVal ? (byte)1 : (byte)0);
+                break;
+            case ValI64:
+                w.Write(ValI64);
+                w.Write(v.I64Val);
+                break;
+            case ValF64:
+                w.Write(ValF64);
+                w.Write(v.F64Val);
+                break;
+            case ValString:
+                w.Write(ValString);
+                WriteUtf8(w, v.StrVal);
+                break;
+            case ValArray:
+                w.Write(ValArray);
+                int arrLen = v.ArrVal?.Count ?? 0;
+                w.Write((uint)arrLen);
+                for (int i = 0; i < arrLen; i++)
+                    WriteBinVal(w, v.ArrVal![i], depth + 1);
+                break;
+            case ValObject:
+                w.Write(ValObject);
+                int mapLen = v.ObjVal?.Count ?? 0;
+                w.Write((uint)mapLen);
+                if (v.ObjVal != null)
+                {
+                    foreach (var kv in v.ObjVal)
+                    {
+                        WriteUtf8(w, kv.Key);
+                        WriteBinVal(w, kv.Value, depth + 1);
+                    }
+                }
+                break;
+            default:
+                w.Write(ValNull);
+                break;
+        }
+    }
+
+    static BinVal ReadBinVal(ReadOnlySpan<byte> s, ref int pos, int depth = 0)
+    {
+        if (depth >= MaxValueDepth) return BinVal.Null;
+        byte tag = ReadU8(s, ref pos);
+        switch (tag)
+        {
+            case ValNull: return BinVal.Null;
+            case ValBool: return BinVal.Bool(ReadU8(s, ref pos) != 0);
+            case ValI64: return BinVal.I64(ReadI64(s, ref pos));
+            case ValF64: return BinVal.F64(ReadF64(s, ref pos));
+            case ValString: return BinVal.Str(ReadUtf8(s, ref pos));
+            case ValArray:
+            {
+                int count = (int)ReadU32(s, ref pos);
+                var list = new List<BinVal>(Math.Min(count, 256));
+                for (int i = 0; i < count; i++)
+                    list.Add(ReadBinVal(s, ref pos, depth + 1));
+                return BinVal.Arr(list);
+            }
+            case ValObject:
+            {
+                int count = (int)ReadU32(s, ref pos);
+                var map = new Dictionary<string, BinVal>(Math.Min(count, 64), StringComparer.Ordinal);
+                for (int i = 0; i < count; i++)
+                {
+                    string k = ReadUtf8(s, ref pos);
+                    map[k] = ReadBinVal(s, ref pos, depth + 1);
+                }
+                return BinVal.Obj(map);
+            }
+            default:
+                throw new GuiOpError("invalid_request", $"Unknown binary value tag {tag}.");
+        }
+    }
+
+    static bool ReadBool(ReadOnlySpan<byte> s, ref int pos) => ReadU8(s, ref pos) != 0;
+
+    static int ReadI32(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 4 > s.Length) throw new EndOfStreamException();
+        int v = BitConverter.ToInt32(s.Slice(pos, 4));
+        pos += 4;
+        return v;
+    }
+
+    static float ReadF32(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 4 > s.Length) throw new EndOfStreamException();
+        float v = BitConverter.ToSingle(s.Slice(pos, 4));
+        pos += 4;
+        return v;
+    }
+
+    static string? ReadOptStr(ReadOnlySpan<byte> s, ref int pos) =>
+        ReadBool(s, ref pos) ? ReadUtf8(s, ref pos) : null;
+
+    static bool? ReadOptBool(ReadOnlySpan<byte> s, ref int pos) =>
+        ReadBool(s, ref pos) ? ReadBool(s, ref pos) : null;
+
+    static int? ReadOptI32(ReadOnlySpan<byte> s, ref int pos) =>
+        ReadBool(s, ref pos) ? ReadI32(s, ref pos) : null;
+
+    static float? ReadOptF32(ReadOnlySpan<byte> s, ref int pos) =>
+        ReadBool(s, ref pos) ? ReadF32(s, ref pos) : null;
+
+    static Vector3? ReadOptVec3(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (!ReadBool(s, ref pos)) return null;
+        float x = ReadF32(s, ref pos);
+        float y = ReadF32(s, ref pos);
+        float z = ReadF32(s, ref pos);
+        return new Vector3(x, y, z);
+    }
+
+    static List<string> ReadStrList(ReadOnlySpan<byte> s, ref int pos)
+    {
+        int count = (int)ReadU32(s, ref pos);
+        var list = new List<string>(Math.Min(count, 256));
+        for (int i = 0; i < count; i++)
+            list.Add(ReadUtf8(s, ref pos));
+        return list;
+    }
+
+    static Vector2 ParseBinVec2(BinVal v, string label)
+    {
+        if (v.Tag == ValArray && v.ArrVal is { Count: 2 })
+            return new Vector2(v.ArrVal[0].AsFloat() ?? 0f, v.ArrVal[1].AsFloat() ?? 0f);
+        if (v.Tag == ValObject)
+            return new Vector2(v.GetFloat("x") ?? 0f, v.GetFloat("y") ?? 0f);
+        throw new GuiOpError("type_mismatch", $"'{label}' must be [x, y] or {{x, y}}.");
+    }
+
+    static Vector3 ParseBinVec3(BinVal v, string label)
+    {
+        if (v.Tag == ValArray && v.ArrVal is { Count: 3 })
+            return new Vector3(v.ArrVal[0].AsFloat() ?? 0f, v.ArrVal[1].AsFloat() ?? 0f, v.ArrVal[2].AsFloat() ?? 0f);
+        if (v.Tag == ValObject)
+            return new Vector3(v.GetFloat("x") ?? 0f, v.GetFloat("y") ?? 0f, v.GetFloat("z") ?? 0f);
+        throw new GuiOpError("type_mismatch", $"'{label}' must be [x, y, z] or {{x, y, z}}.");
+    }
+
+    static Vector4 ParseBinVec4(BinVal v, string label)
+    {
+        if (v.Tag == ValArray && v.ArrVal is { Count: 4 })
+            return new Vector4(v.ArrVal[0].AsFloat() ?? 0f, v.ArrVal[1].AsFloat() ?? 0f, v.ArrVal[2].AsFloat() ?? 0f, v.ArrVal[3].AsFloat() ?? 0f);
+        if (v.Tag == ValObject)
+            return new Vector4(v.GetFloat("x") ?? 0f, v.GetFloat("y") ?? 0f, v.GetFloat("z") ?? 0f, v.GetFloat("w") ?? 0f);
+        throw new GuiOpError("type_mismatch", $"'{label}' must be [x, y, z, w] or {{x, y, z, w}}.");
+    }
+
+    static Color ParseBinColor(BinVal v, string label)
+    {
+        if (v.Tag == ValArray && v.ArrVal is { Count: >= 3 and <= 4 })
+            return new Color(
+                v.ArrVal[0].AsFloat() ?? 0f,
+                v.ArrVal[1].AsFloat() ?? 0f,
+                v.ArrVal[2].AsFloat() ?? 0f,
+                v.ArrVal.Count == 4 ? (v.ArrVal[3].AsFloat() ?? 1f) : 1f);
+        if (v.Tag == ValObject)
+            return new Color(
+                v.GetFloat("r") ?? 0f,
+                v.GetFloat("g") ?? 0f,
+                v.GetFloat("b") ?? 0f,
+                v.GetFloat("a") ?? 1f);
+        throw new GuiOpError("type_mismatch", $"'{label}' must be [r,g,b(,a)] or {{r,g,b,a}}.");
+    }
+
+    static BinVal SerializePropertyBinVal(SerializedProperty? prop, int depth = 0)
+    {
+        if (prop == null || depth >= MaxValueDepth) return BinVal.Null;
+        if (prop.isArray && prop.propertyType != SerializedPropertyType.String)
+        {
+            int count = prop.arraySize;
+            var arr = new List<BinVal>(count);
+            for (int i = 0; i < count; i++)
+                arr.Add(SerializePropertyBinVal(prop.GetArrayElementAtIndex(i), depth + 1));
+            return BinVal.Arr(arr);
+        }
+        switch (prop.propertyType)
+        {
+            case SerializedPropertyType.Integer:
+                return BinVal.I64(prop.type == "long" || prop.type == "int64" ? prop.longValue : prop.intValue);
+            case SerializedPropertyType.Boolean:
+                return BinVal.Bool(prop.boolValue);
+            case SerializedPropertyType.Float:
+                return BinVal.F64(prop.type == "double" ? prop.doubleValue : prop.floatValue);
+            case SerializedPropertyType.String:
+                return BinVal.Str(prop.stringValue ?? "");
+            case SerializedPropertyType.Color:
+                return ToBinVal(prop.colorValue);
+            case SerializedPropertyType.ObjectReference:
+                return SerializeObjectRefBinVal(prop.objectReferenceValue);
+            case SerializedPropertyType.LayerMask:
+            case SerializedPropertyType.ArraySize:
+                return BinVal.I64(prop.intValue);
+            case SerializedPropertyType.Enum:
+            {
+                var names = prop.enumNames;
+                int idx = prop.enumValueIndex;
+                string? name = (names != null && idx >= 0 && idx < names.Length) ? names[idx] : null;
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["index"] = BinVal.I64(idx),
+                    ["value"] = BinVal.I64(prop.intValue),
+                    ["name"] = BinVal.Str(name),
+                });
+            }
+            case SerializedPropertyType.Vector2:
+                return ToBinVal(prop.vector2Value);
+            case SerializedPropertyType.Vector3:
+                return ToBinVal(prop.vector3Value);
+            case SerializedPropertyType.Vector4:
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["x"] = BinVal.F64(SafeFinite(prop.vector4Value.x)),
+                    ["y"] = BinVal.F64(SafeFinite(prop.vector4Value.y)),
+                    ["z"] = BinVal.F64(SafeFinite(prop.vector4Value.z)),
+                    ["w"] = BinVal.F64(SafeFinite(prop.vector4Value.w)),
+                });
+            case SerializedPropertyType.Quaternion:
+                return ToBinVal(prop.quaternionValue);
+            case SerializedPropertyType.Rect:
+            {
+                var r = prop.rectValue;
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["x"] = BinVal.F64(SafeFinite(r.x)),
+                    ["y"] = BinVal.F64(SafeFinite(r.y)),
+                    ["width"] = BinVal.F64(SafeFinite(r.width)),
+                    ["height"] = BinVal.F64(SafeFinite(r.height)),
+                });
+            }
+            case SerializedPropertyType.Vector2Int:
+            {
+                var v = prop.vector2IntValue;
+                return BinVal.Obj(new Dictionary<string, BinVal> { ["x"] = BinVal.I64(v.x), ["y"] = BinVal.I64(v.y) });
+            }
+            case SerializedPropertyType.Vector3Int:
+            {
+                var v = prop.vector3IntValue;
+                return BinVal.Obj(new Dictionary<string, BinVal> { ["x"] = BinVal.I64(v.x), ["y"] = BinVal.I64(v.y), ["z"] = BinVal.I64(v.z) });
+            }
+            case SerializedPropertyType.RectInt:
+            {
+                var r = prop.rectIntValue;
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["x"] = BinVal.I64(r.x), ["y"] = BinVal.I64(r.y),
+                    ["width"] = BinVal.I64(r.width), ["height"] = BinVal.I64(r.height),
+                });
+            }
+            case SerializedPropertyType.Bounds:
+            {
+                var b = prop.boundsValue;
+                return BinVal.Obj(new Dictionary<string, BinVal> { ["center"] = ToBinVal(b.center), ["size"] = ToBinVal(b.size) });
+            }
+            case SerializedPropertyType.BoundsInt:
+            {
+                var b = prop.boundsIntValue;
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["position"] = BinVal.Obj(new Dictionary<string, BinVal> { ["x"] = BinVal.I64(b.position.x), ["y"] = BinVal.I64(b.position.y), ["z"] = BinVal.I64(b.position.z) }),
+                    ["size"] = BinVal.Obj(new Dictionary<string, BinVal> { ["x"] = BinVal.I64(b.size.x), ["y"] = BinVal.I64(b.size.y), ["z"] = BinVal.I64(b.size.z) }),
+                });
+            }
+            case SerializedPropertyType.Character:
+                return BinVal.Str(((char)prop.intValue).ToString());
+            case SerializedPropertyType.Hash128:
+                return BinVal.Str(prop.hash128Value.ToString());
+            case SerializedPropertyType.AnimationCurve:
+            {
+                var c = prop.animationCurveValue;
+                if (c == null) return BinVal.Null;
+                var keys = new List<BinVal>(c.keys.Length);
+                foreach (var k in c.keys)
+                {
+                    keys.Add(BinVal.Obj(new Dictionary<string, BinVal>
+                    {
+                        ["time"] = BinVal.F64(SafeFinite(k.time)),
+                        ["value"] = BinVal.F64(SafeFinite(k.value)),
+                        ["inTangent"] = BinVal.F64(SafeFinite(k.inTangent)),
+                        ["outTangent"] = BinVal.F64(SafeFinite(k.outTangent)),
+                        ["inWeight"] = BinVal.F64(SafeFinite(k.inWeight)),
+                        ["outWeight"] = BinVal.F64(SafeFinite(k.outWeight)),
+                        ["weightedMode"] = BinVal.Str(k.weightedMode.ToString()),
+                    }));
+                }
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["preWrapMode"] = BinVal.Str(c.preWrapMode.ToString()),
+                    ["postWrapMode"] = BinVal.Str(c.postWrapMode.ToString()),
+                    ["keys"] = BinVal.Arr(keys),
+                });
+            }
+            case SerializedPropertyType.Gradient:
+            {
+                var g = prop.gradientValue;
+                if (g == null) return BinVal.Null;
+                var cks = new List<BinVal>(g.colorKeys.Length);
+                foreach (var ck in g.colorKeys)
+                    cks.Add(BinVal.Obj(new Dictionary<string, BinVal> { ["color"] = ToBinVal(ck.color), ["time"] = BinVal.F64(SafeFinite(ck.time)) }));
+                var aks = new List<BinVal>(g.alphaKeys.Length);
+                foreach (var ak in g.alphaKeys)
+                    aks.Add(BinVal.Obj(new Dictionary<string, BinVal> { ["alpha"] = BinVal.F64(SafeFinite(ak.alpha)), ["time"] = BinVal.F64(SafeFinite(ak.time)) }));
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["mode"] = BinVal.Str(g.mode.ToString()),
+                    ["colorKeys"] = BinVal.Arr(cks),
+                    ["alphaKeys"] = BinVal.Arr(aks),
+                });
+            }
+            case SerializedPropertyType.Generic:
+            case SerializedPropertyType.ManagedReference:
+            {
+                var map = new Dictionary<string, BinVal>(StringComparer.Ordinal);
+                var child = prop.Copy();
+                var end = prop.GetEndProperty();
+                if (child.Next(true))
+                {
+                    int childDepth = prop.depth + 1;
+                    while (!SerializedProperty.EqualContents(child, end))
+                    {
+                        if (child.depth == childDepth)
+                            map[child.name ?? ""] = SerializePropertyBinVal(child.Copy(), depth + 1);
+                        if (!child.Next(false)) break;
+                    }
+                }
+                return BinVal.Obj(map);
+            }
+            default:
+                return BinVal.Str(prop.propertyType.ToString());
+        }
+    }
+
+    static BinVal SerializeObjectRefBinVal(Object? obj)
+    {
+        if (obj == null || obj.m_Destroyed) return BinVal.Null;
+        string? assetPath = null;
+        string? guid = null;
+        if (AssetDatabaseRuntime.TryGetLocation(obj, out var locGuid, out _))
+        {
+            guid = locGuid;
+            try { assetPath = AssetDatabase.GetAssetPath(obj); } catch { }
+        }
+        else if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+        {
+            try
+            {
+                assetPath = AssetDatabase.GetAssetPath(obj);
+                if (!string.IsNullOrEmpty(assetPath))
+                    guid = AssetDatabase.AssetPathToGUID(assetPath);
+            }
+            catch { }
+        }
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["id"] = BinVal.Str(MakeObjectHandle(obj)),
+            ["instanceId"] = BinVal.I64(obj.GetInstanceID()),
+            ["name"] = BinVal.Str(obj.name ?? ""),
+            ["type"] = BinVal.Str(obj.GetType().FullName ?? obj.GetType().Name),
+            ["assetPath"] = BinVal.Str(string.IsNullOrEmpty(assetPath) ? null : assetPath),
+            ["guid"] = BinVal.Str(string.IsNullOrEmpty(guid) ? null : guid),
+        });
     }
 }
