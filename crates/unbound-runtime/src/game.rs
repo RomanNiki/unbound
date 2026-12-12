@@ -476,11 +476,11 @@ impl Game {
         options: &GameOptions,
         backend: Option<Arc<dyn RenderBackend>>,
     ) -> Result<Self> {
-        let mut project = Project::open_with_options(&project.root, &project.open_options)?;
+        let mut project = project.clone();
         apply_define_overrides(&mut project.settings);
-        let plugins = crate::prepare_plugins(&project);
+        let (plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
         let runtime = ManagedRuntime::start()?;
-        let runtime_state = state::initialize(&project)?;
+        let runtime_state = state::initialize_with_db(&project, db)?;
         // Play-mode sessions pack the atlases (sprite_atlases); an Edit-mode session can enter
         // Play mode (EditorApplication.EnterPlaymode) with the sprites it loaded unpacked.
         if options.edit_mode
@@ -501,7 +501,15 @@ impl Game {
         if let Some(backend) = backend {
             state::set_backend(backend);
         }
-        let config = crate::config::prepare(&project, &runtime, options, &plugins)?;
+        let db = runtime_state.db();
+        let config = crate::config::prepare_with_scan(
+            &project,
+            &runtime,
+            options,
+            &plugins,
+            Some(&db),
+            Some(&scripts),
+        )?;
         let (start, frame, shutdown) = unsafe {
             (
                 runtime.function::<StartFn>("Unbound.Host.Game, Unbound.Host", "Start")?,
@@ -980,11 +988,14 @@ impl Game {
         let _ = state::refresh_assets();
         self.project = Project::open_with_options(&self.project.root, &self.project.open_options)?;
         apply_define_overrides(&mut self.project.settings);
+        let db = state::state().db();
         let plugins = crate::prepare_plugins(&self.project);
-        let graph = self.project.script_graph_with_plugins(
+        let graph = self.project.script_graph_with_plugins_and_scan(
             self.options.mode,
             &self.options.target,
             &plugins,
+            Some(&db),
+            None,
         )?;
         let editor = self.options.mode == unbound_compat::CompileMode::EditorPlayMode;
         let request = self.project.compile_request(
@@ -1000,8 +1011,10 @@ impl Game {
                 .assemblies
                 .iter()
                 .map(|spec| (spec.name.as_str(), None, None)),
+            Some(&db),
+            Some(&plugins),
         )?;
-        let execution_orders = crate::config::execution_orders(&graph);
+        let execution_orders = crate::config::execution_orders(&graph, Some(&db));
         let payload = serde_json::json!({
             "compile": request,
             "assemblies": assemblies,

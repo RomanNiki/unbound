@@ -796,6 +796,7 @@ impl RuntimeState {
             labels,
             importer,
             bundle,
+            execution_order,
         } = unbound_project::assetdb::read_meta_header(&meta);
         let mut guid = guid.with_context(|| format!("{}.meta has no guid", request.path))?;
         let path = request.path.to_ascii_lowercase();
@@ -836,6 +837,7 @@ impl RuntimeState {
                 labels,
                 importer,
                 bundle,
+                execution_order,
             },
             conflict,
             own_section,
@@ -1055,7 +1057,12 @@ pub fn release_texture_sampler(handle: u64) {
 
 /// Sets up the state for a project; once per process.
 pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
-    let db = Arc::new(project.asset_db());
+    initialize_with_db(project, project.asset_db())
+}
+
+/// Sets up the state for a project using an already-scanned [`AssetDb`]; once per process.
+pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static RuntimeState> {
+    let db = Arc::new(db);
     let locator: Locator = Box::new(move |guid| state().db().by_guid(guid).map(|a| a.file.clone()));
     let resources = resources_of(&db);
     let play_mode_atlases = project.settings.play_mode_atlases(
@@ -7371,6 +7378,7 @@ mod tests {
             labels: vec![],
             importer: Some("ScriptedImporter".into()),
             bundle: Default::default(),
+            execution_order: 0,
         };
         // Unbound does not run a precompiled importer as a scripted import of its own, yet the
         // override is set.
@@ -8128,6 +8136,7 @@ mod tests {
             labels: Vec::new(),
             importer: importer.map(str::to_string),
             bundle: Default::default(),
+            execution_order: 0,
         };
         // A native-format kind the list does not know (a package's preset library).
         let colors = asset(
@@ -9463,6 +9472,7 @@ mod tests {
                 labels: Vec::new(),
                 importer: None,
                 bundle: Default::default(),
+                execution_order: 0,
             });
         });
         assert_ne!(fp_before, state.db_fingerprint());
@@ -9500,6 +9510,7 @@ mod tests {
                 labels: Vec::new(),
                 importer: None,
                 bundle: Default::default(),
+                execution_order: 0,
             });
             db.insert(unbound_project::assetdb::Asset {
                 guid: mask_guid,
@@ -9509,6 +9520,7 @@ mod tests {
                 labels: Vec::new(),
                 importer: None,
                 bundle: Default::default(),
+                execution_order: 0,
             });
         });
         let entry_key = state

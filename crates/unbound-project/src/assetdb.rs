@@ -19,6 +19,8 @@ pub struct Asset {
     pub importer: Option<String>,
     /// The AssetBundle name and variant its `.meta` gives it, in lower case ("" for none).
     pub bundle: Bundle,
+    /// `MonoImporter.executionOrder` for script assets (`0` otherwise).
+    pub execution_order: i64,
 }
 
 /// An asset's AssetBundle name and variant, in lower case as the Editor holds them ("" for none).
@@ -28,22 +30,66 @@ pub struct Bundle {
     pub variant: String,
 }
 
-/// What `AssetDb` reads of a `.meta`: its GUID, labels, importer section and AssetBundle name.
+/// What `AssetDb` reads of a `.meta`: its GUID, labels, importer section, AssetBundle name and
+/// script execution order.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MetaHeader {
     pub guid: Option<Guid>,
     pub labels: Vec<String>,
     pub importer: Option<String>,
     pub bundle: Bundle,
+    pub execution_order: i64,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct AssetDb {
     assets: Vec<Asset>,
+    /// `(mtime_ns, len, ino)` of each asset's `.meta` file when recorded (parallel to `assets`),
+    /// used by [`changes`] to skip re-reading unchanged `.meta` files whose mtime is older than
+    /// the racy filesystem-tick window.
+    meta_stamps: Vec<Option<(u128, u64, u64)>>,
+    /// Wall-clock nanoseconds (`UNIX_EPOCH`) when this database snapshot was recorded.
+    recorded_at_ns: u128,
     by_guid: HashMap<Guid, usize>,
     by_path: HashMap<String, usize>,
     /// Assets whose `.meta` has no readable GUID, or a GUID another asset has.
     pub problems: Vec<String>,
+}
+
+/// Files whose mtime is within this window of the database snapshot are always re-read during
+/// [`changes`] so same-tick, same-length edits can never be missed.
+const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
+
+pub(crate) fn now_unix_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+pub(crate) fn meta_file_stamp(meta: &Path) -> Option<(u128, u64, u64)> {
+    let stat = std::fs::metadata(meta).ok()?;
+    let mtime_ns = stat
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        stat.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    (mtime_ns != 0).then_some((mtime_ns, stat.len(), ino))
+}
+
+fn meta_stamp_for_asset(asset: &Asset) -> Option<(u128, u64, u64)> {
+    if asset.is_root() {
+        return None;
+    }
+    let mut meta = asset.file.as_os_str().to_owned();
+    meta.push(".meta");
+    meta_file_stamp(Path::new(&meta))
 }
 
 /// The GUID the Editor gives the project's `Assets` folder, which has no `.meta` (matches the
@@ -119,6 +165,7 @@ pub fn is_hidden(name: &str) -> bool {
 
 impl AssetDb {
     pub fn scan(roots: &[Root<'_>]) -> Self {
+        let recorded_at_ns = now_unix_ns();
         let mut metas = Vec::new();
         for root in roots {
             let walker = walkdir::WalkDir::new(root.dir)
@@ -139,16 +186,34 @@ impl AssetDb {
         let read: Vec<_> = metas
             .into_par_iter()
             .map(|(meta, file, path)| {
+                let stamp = meta_file_stamp(&meta);
                 let header = read_meta_header(&meta);
                 let is_folder = header
                     .guid
                     .is_some()
                     .then(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
                     .flatten();
-                (header, is_folder, file, path)
+                (header, stamp, is_folder, file, path)
             })
             .collect();
-        let mut db = AssetDb::default();
+        Self::from_scanned(roots, recorded_at_ns, read)
+    }
+
+    pub(crate) fn from_scanned(
+        roots: &[Root<'_>],
+        recorded_at_ns: u128,
+        read: Vec<(
+            MetaHeader,
+            Option<(u128, u64, u64)>,
+            Option<bool>,
+            PathBuf,
+            String,
+        )>,
+    ) -> Self {
+        let mut db = AssetDb {
+            recorded_at_ns,
+            ..AssetDb::default()
+        };
         // The `Assets` folder is an asset of its own (GetAllAssetPaths lists it; it loads as a
         // folder), under a fixed GUID instead of one from a `.meta`.
         if let Some(root) = roots.iter().find(|r| r.virtual_path == ASSETS_ROOT_PATH) {
@@ -160,6 +225,7 @@ impl AssetDb {
                 labels: Vec::new(),
                 importer: Some("DefaultImporter".to_string()),
                 bundle: Bundle::default(),
+                execution_order: 0,
             });
         }
         // So is each package's root folder (GetAllAssetPaths lists it, it loads as a folder),
@@ -177,15 +243,17 @@ impl AssetDb {
                     labels: Vec::new(),
                     importer: Some("DefaultImporter".to_string()),
                     bundle: Bundle::default(),
+                    execution_order: 0,
                 });
             }
         }
-        for (header, is_folder, file, path) in read {
+        for (header, stamp, is_folder, file, path) in read {
             let MetaHeader {
                 guid,
                 labels,
                 importer,
                 bundle,
+                execution_order,
             } = header;
             let Some(guid) = guid else {
                 db.problems.push(format!("{path}: .meta has no guid"));
@@ -212,9 +280,29 @@ impl AssetDb {
                 labels,
                 importer,
                 bundle,
+                execution_order,
             });
+            db.meta_stamps.push(stamp);
         }
         db
+    }
+
+    fn meta_stamp_unchanged(&self, path: &str, meta: &Path) -> bool {
+        let Some(&index) = self.by_path.get(&path.to_ascii_lowercase()) else {
+            return false;
+        };
+        if self.assets[index].path != path {
+            return false;
+        }
+        let Some((recorded_mtime, recorded_len, recorded_ino)) =
+            self.meta_stamps.get(index).copied().flatten()
+        else {
+            return false;
+        };
+        if self.recorded_at_ns.saturating_sub(recorded_mtime) < RACY_MTIME_MARGIN_NS {
+            return false;
+        }
+        meta_file_stamp(meta) == Some((recorded_mtime, recorded_len, recorded_ino))
     }
 
     pub fn len(&self) -> usize {
@@ -249,7 +337,12 @@ impl AssetDb {
         asset.labels = header.labels;
         asset.importer = header.importer;
         asset.bundle = header.bundle;
-        Some(asset)
+        asset.execution_order = header.execution_order;
+        let stamp = meta_stamp_for_asset(asset);
+        if let Some(slot) = self.meta_stamps.get_mut(i) {
+            *slot = stamp;
+        }
+        Some(&self.assets[i])
     }
 
     /// Lists `asset`, in place of what had its GUID or its path.
@@ -259,10 +352,12 @@ impl AssetDb {
             self.remove_path(&path);
         }
         self.remove_path(&asset.path);
+        let stamp = meta_stamp_for_asset(&asset);
         let index = self.assets.len();
         self.by_guid.insert(asset.guid, index);
         self.by_path.insert(asset.path.to_ascii_lowercase(), index);
         self.assets.push(asset);
+        self.meta_stamps.push(stamp);
     }
 
     /// Drops the asset at `path` (Unity paths compare case-insensitively), if any.
@@ -271,6 +366,9 @@ impl AssetDb {
             return;
         };
         let removed = self.assets.swap_remove(index);
+        if index < self.meta_stamps.len() {
+            self.meta_stamps.swap_remove(index);
+        }
         self.by_guid.remove(&removed.guid);
         if let Some(moved) = self.assets.get(index) {
             self.by_guid.insert(moved.guid, index);
@@ -306,23 +404,27 @@ pub fn changes(
                 continue;
             }
             let file = entry.path().with_extension("");
-            if !file.exists() {
-                continue;
-            }
             let relative = file.strip_prefix(root.dir).unwrap_or(&file);
             let path = format!("{}/{}", root.virtual_path, crate::unity_path(relative));
-            metas.push((path, entry.into_path()));
+            metas.push((path, entry.into_path(), file));
         }
     }
     let changed = metas
         .into_par_iter()
-        .filter_map(|(path, meta)| {
+        .filter_map(|(path, meta, file)| {
+            if !file.exists() {
+                return None;
+            }
+            if db.meta_stamp_unchanged(&path, &meta) {
+                return None;
+            }
             let header = read_meta_header(&meta);
             let same = db.by_path(&path).is_some_and(|known| {
                 Some(known.guid) == header.guid
                     && known.labels == header.labels
                     && known.importer == header.importer
                     && known.bundle == header.bundle
+                    && known.execution_order == header.execution_order
                     && known.path == path
             });
             (!same).then_some(path)
@@ -348,8 +450,12 @@ pub fn read_meta_header(meta: &Path) -> MetaHeader {
     let Ok(text) = std::fs::read_to_string(meta) else {
         return MetaHeader::default();
     };
-    if meta_needs_yaml_validation(&text) {
-        match unbound_yaml::parse_meta_value_with_recovery(&text) {
+    read_meta_header_from_text(meta, &text)
+}
+
+pub(crate) fn read_meta_header_from_text(meta: &Path, text: &str) -> MetaHeader {
+    if meta_needs_yaml_validation(text) {
+        match unbound_yaml::parse_meta_value_with_recovery(text) {
             Ok((value, recovered)) => {
                 if recovered {
                     tracing::warn!(
@@ -367,14 +473,21 @@ pub fn read_meta_header(meta: &Path) -> MetaHeader {
                         labels: Vec::new(),
                         importer,
                         bundle: Bundle::default(),
+                        execution_order: 0,
                     };
                 }
                 let (guid, labels) = meta_header(&value);
+                let execution_order = value
+                    .get("MonoImporter")
+                    .and_then(|m| m.get("executionOrder"))
+                    .and_then(unbound_yaml::Value::as_i64)
+                    .unwrap_or(0);
                 return MetaHeader {
                     guid,
                     labels,
-                    importer: importer_section(&text),
-                    bundle: bundle(&text),
+                    importer: importer_section(text),
+                    bundle: bundle(text),
+                    execution_order,
                 };
             }
             Err(err) => {
@@ -386,13 +499,65 @@ pub fn read_meta_header(meta: &Path) -> MetaHeader {
             }
         }
     }
-    let (guid, labels) = header(text.as_str());
+    let (guid, labels) = header(text);
+    let importer = importer_section(text);
+    let execution_order = if importer.as_deref() == Some("MonoImporter") {
+        mono_execution_order(text)
+    } else {
+        0
+    };
     MetaHeader {
         guid,
         labels,
-        importer: importer_section(&text),
-        bundle: bundle(&text),
+        importer,
+        bundle: bundle(text),
+        execution_order,
     }
+}
+
+/// Reads `MonoImporter.executionOrder` directly from a valid `.meta` text without full YAML
+/// parsing, falling back to YAML parsing when the value is non-numeric (quoted or commented).
+fn mono_execution_order(text: &str) -> i64 {
+    let mut in_mono = false;
+    let mut child_indent: Option<usize> = None;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !in_mono {
+            if line == "MonoImporter:" {
+                in_mono = true;
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if indent == 0 {
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            break;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let expected = *child_indent.get_or_insert(indent);
+        if indent != expected {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("executionOrder:") {
+            let value = rest.trim();
+            if let Ok(order) = value.parse::<i64>() {
+                return order;
+            }
+            return unbound_yaml::parse_meta_value(text)
+                .ok()
+                .and_then(|v| v.get("MonoImporter")?.get("executionOrder")?.as_i64())
+                .unwrap_or(0);
+        }
+    }
+    0
 }
 
 /// Fast linear check for lines that need YAML validation or merge-conflict recovery: conflict
@@ -526,8 +691,12 @@ pub fn read_meta_guid(meta: &Path) -> Option<Guid> {
 /// Reads the authored GUID for collision checks, including one that needs YAML reserialization.
 pub(crate) fn authored_meta_guid(meta: &Path) -> Option<Guid> {
     let text = std::fs::read_to_string(meta).ok()?;
-    let scalar = text.as_str().scalar("guid")?;
-    Guid::parse(scalar).or_else(|| meta_header(&unbound_yaml::parse_meta_value(&text).ok()?).0)
+    authored_meta_guid_from_text(&text)
+}
+
+pub(crate) fn authored_meta_guid_from_text(text: &str) -> Option<Guid> {
+    let scalar = text.scalar("guid")?;
+    Guid::parse(scalar).or_else(|| meta_header(&unbound_yaml::parse_meta_value(text).ok()?).0)
 }
 
 /// The database metadata reader, shared with field coverage. The file scanner retains its
@@ -787,6 +956,7 @@ mod db_tests {
             labels: Vec::new(),
             importer: None,
             bundle: Bundle::default(),
+            execution_order: 0,
         }
     }
 
@@ -901,6 +1071,64 @@ mod db_tests {
             assert_eq!(read_meta_header(&p).guid, None, "{name}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changes_uses_meta_stamp_safely_and_tracks_execution_order() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-assetdb-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("Mover.cs");
+        let meta = dir.join("Mover.cs.meta");
+        std::fs::write(&script, "class Mover {}").unwrap();
+        std::fs::write(
+            &meta,
+            "fileFormatVersion: 2\nguid: 000000000000000000000000000000aa\nMonoImporter:\n  executionOrder: -100\n  userData: \n",
+        )
+        .unwrap();
+        let roots = [Root {
+            dir: &dir,
+            virtual_path: "Assets".into(),
+        }];
+
+        // Freshly written file is within the racy-mtime window, so a same-length edit is still
+        // detected by `changes` even if the filesystem mtime tick did not advance.
+        let mut db = AssetDb::scan(&roots);
+        assert_eq!(db.by_path("Assets/Mover.cs").unwrap().execution_order, -100);
+        assert!(!db.meta_stamp_unchanged("Assets/Mover.cs", &meta));
+
+        // Once the snapshot timestamp is past the racy-mtime window, an untouched `.meta` hits
+        // the fast stamp skip path.
+        db.recorded_at_ns = db
+            .recorded_at_ns
+            .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
+        assert!(db.meta_stamp_unchanged("Assets/Mover.cs", &meta));
+        let (changed, gone) = changes(&db, &roots, |_| false);
+        assert!(changed.is_empty() && gone.is_empty());
+
+        // Editing executionOrder (even with a different length) invalidates the stamp and reports
+        // the asset as changed.
+        std::fs::write(
+            &meta,
+            "fileFormatVersion: 2\nguid: 000000000000000000000000000000aa\nMonoImporter:\n  executionOrder: 2500\n  userData: \n  assetBundleName: \n",
+        )
+        .unwrap();
+        assert!(!db.meta_stamp_unchanged("Assets/Mover.cs", &meta));
+        let (changed, gone) = changes(&db, &roots, |_| false);
+        assert_eq!(changed, ["Assets/Mover.cs"]);
+        assert!(gone.is_empty());
+
+        // Updating the header propagates the new execution order into AssetDb.
+        let header = read_meta_header(&meta);
+        assert_eq!(header.execution_order, 2500);
+        assert_eq!(
+            db.set_header("Assets/Mover.cs", header)
+                .unwrap()
+                .execution_order,
+            2500
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

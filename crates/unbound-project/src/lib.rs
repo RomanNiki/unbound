@@ -108,6 +108,7 @@ impl OpenOptions {
     }
 }
 
+#[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
     /// `<root>/Assets`
@@ -488,6 +489,16 @@ pub fn prepare_unbound_dir(project_root: &Path, dir: &Path) -> std::io::Result<O
     )))
 }
 
+/// Combined result of a single filesystem walk over `Assets/` and resolved packages:
+/// the asset database, precompiled managed plugins, authored GUID collision map, and
+/// script-graph inputs (`.asmdef`, `.asmref`, `.cs`).
+pub struct ProjectScan {
+    pub db: AssetDb,
+    pub plugins: Vec<plugins::Plugin>,
+    pub authored_guids: BTreeMap<unbound_yaml::Guid, Vec<String>>,
+    pub scripts: Vec<assemblies::ScannedScript>,
+}
+
 impl Project {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_options(root, &OpenOptions::default())
@@ -754,6 +765,144 @@ impl Project {
         self.discover_plugins(Some(is_folder_plugin))
     }
 
+    /// Scans `Assets/` and every resolved package in a single walk, reading each `.meta` file once
+    /// in parallel to build the [`AssetDb`], managed plugins, authored GUID collision map, and
+    /// pre-walked script-graph entries (`.asmdef`, `.asmref`, `.cs`).
+    pub fn scan_project(&self, is_folder_plugin: fn(&Path) -> bool) -> ProjectScan {
+        let recorded_at_ns = assetdb::now_unix_ns();
+        let asset_roots = self.asset_roots();
+        let mut dlls = Vec::new();
+        let mut metas = Vec::new();
+        let mut scripts = Vec::new();
+
+        let mut walk_roots = vec![(0usize, self.assets.as_path(), "Assets".to_string(), true)];
+        walk_roots.extend(self.packages.iter().enumerate().map(|(idx, p)| {
+            (
+                idx + 1,
+                p.root.as_path(),
+                format!("Packages/{}", p.name),
+                matches!(p.source, PackageSource::Embedded | PackageSource::Local),
+            )
+        }));
+
+        for (root_index, dir, virtual_path, mutable) in walk_roots {
+            let walker = walkdir::WalkDir::new(dir)
+                .follow_links(true)
+                .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0 || !assetdb::is_hidden(&e.file_name().to_string_lossy())
+                });
+            for entry in walker.flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy();
+                if name.ends_with(".meta") {
+                    let file = path.with_extension("");
+                    let relative = file.strip_prefix(dir).unwrap_or(&file);
+                    let asset_path = format!("{virtual_path}/{}", unity_path(relative));
+                    let relative_meta = path.strip_prefix(dir).unwrap_or(path);
+                    let track_authored = !relative_meta.ancestors().skip(1).any(is_folder_plugin);
+                    metas.push((entry.into_path(), file, asset_path, track_authored));
+                    continue;
+                }
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if ext.eq_ignore_ascii_case("dll") {
+                    let relative = path.strip_prefix(dir).unwrap_or(path);
+                    let project_path = format!("{virtual_path}/{}", unity_path(relative));
+                    if !assetdb::is_special_default_imported_folder(&project_path) {
+                        dlls.push((path.to_path_buf(), project_path, mutable));
+                    }
+                } else {
+                    let kind = match ext {
+                        "asmdef" => Some(assemblies::ScannedScriptKind::Asmdef),
+                        "asmref" => Some(assemblies::ScannedScriptKind::Asmref),
+                        "cs" => Some(assemblies::ScannedScriptKind::Cs),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let relative = path.strip_prefix(dir).unwrap_or(path);
+                        let script_virtual_path = if kind == assemblies::ScannedScriptKind::Cs {
+                            format!("{virtual_path}/{}", unity_path(relative))
+                        } else {
+                            String::new()
+                        };
+                        scripts.push(assemblies::ScannedScript {
+                            root_index,
+                            file: path.to_path_buf(),
+                            relative: relative.to_path_buf(),
+                            virtual_path: script_virtual_path,
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Match `WalkDir::sort_by_file_name()` order per root.
+        scripts.sort_by(|a, b| {
+            a.root_index
+                .cmp(&b.root_index)
+                .then_with(|| a.relative.cmp(&b.relative))
+        });
+
+        let mut plugins: Vec<_> = dlls
+            .into_par_iter()
+            .filter_map(|(file, path, mutable)| plugins::read_plugin(&file, path, mutable))
+            .collect();
+        plugins.sort_by(|a, b| a.path.cmp(&b.path));
+        if self.version.measured_family().is_none() && plugins.iter().any(|p| p.settings_defaulted)
+        {
+            plugins::warn_unmeasured_defaults(&self.version);
+        }
+
+        let need_authored_guids = plugins.iter().any(|plugin| plugin.guid.is_some());
+        let scanned_metas: Vec<_> = metas
+            .into_par_iter()
+            .map(|(meta, file, path, track_authored)| {
+                let stamp = assetdb::meta_file_stamp(&meta);
+                let text = std::fs::read_to_string(&meta).ok();
+                let header = text
+                    .as_deref()
+                    .map(|t| assetdb::read_meta_header_from_text(&meta, t))
+                    .unwrap_or_default();
+                let is_folder = if header.guid.is_some() || (need_authored_guids && track_authored)
+                {
+                    std::fs::metadata(&file).ok().map(|m| m.is_dir())
+                } else {
+                    None
+                };
+                let authored = if need_authored_guids && track_authored && is_folder.is_some() {
+                    text.as_deref()
+                        .and_then(assetdb::authored_meta_guid_from_text)
+                } else {
+                    None
+                };
+                (header, stamp, is_folder, file, path, authored)
+            })
+            .collect();
+
+        let mut authored_guids = BTreeMap::<_, Vec<_>>::new();
+        let mut db_entries = Vec::with_capacity(scanned_metas.len());
+        for (header, stamp, is_folder, file, path, authored) in scanned_metas {
+            if let Some(guid) = authored {
+                authored_guids.entry(guid).or_default().push(path.clone());
+            }
+            db_entries.push((header, stamp, is_folder, file, path));
+        }
+
+        let db = AssetDb::from_scanned(&asset_roots, recorded_at_ns, db_entries);
+        ProjectScan {
+            db,
+            plugins,
+            authored_guids,
+            scripts,
+        }
+    }
+
     fn discover_plugins(
         &self,
         is_folder_plugin: Option<fn(&Path) -> bool>,
@@ -888,6 +1037,55 @@ impl Project {
         out
     }
 
+    /// [`Self::native_plugin_libraries`] answered from an already-scanned [`AssetDb`] without
+    /// walking the project directories again.
+    pub fn native_plugin_libraries_from_db(&self, db: &AssetDb) -> Vec<(PathBuf, bool)> {
+        let mut out = Vec::new();
+        for asset in db.iter() {
+            if asset.is_root() {
+                continue;
+            }
+            let path = asset.file.as_path();
+            let native = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| plugins::NATIVE_EXTENSIONS.contains(&e));
+            if !native {
+                continue;
+            }
+            // A bundle directory is one plugin, never searched inside (matching `skip_current_dir`).
+            let inside_native_bundle = Path::new(&asset.path)
+                .parent()
+                .into_iter()
+                .flat_map(Path::ancestors)
+                .any(|ancestor| {
+                    ancestor
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| plugins::NATIVE_EXTENSIONS.contains(&e))
+                });
+            if inside_native_bundle {
+                continue;
+            }
+            if assetdb::is_special_default_imported_folder(&asset.path) {
+                continue;
+            }
+            let Some(plugin) = plugins::native_plugin(path, &asset.path) else {
+                continue;
+            };
+            if plugin.settings_defaulted && self.version.measured_family().is_none() {
+                plugins::warn_unmeasured_defaults(&self.version);
+            }
+            if plugin.loads_in_editor()
+                && let Some(library) = plugins::native_library_file(path)
+            {
+                out.push((library, plugin.is_preloaded()));
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub fn script_graph(&self, mode: CompileMode, target_group: &str) -> Result<Graph> {
         self.script_graph_with_plugins(mode, target_group, &self.plugins())
     }
@@ -897,6 +1095,17 @@ impl Project {
         mode: CompileMode,
         target_group: &str,
         plugins: &[plugins::Plugin],
+    ) -> Result<Graph> {
+        self.script_graph_with_plugins_and_scan(mode, target_group, plugins, None, None)
+    }
+
+    pub fn script_graph_with_plugins_and_scan(
+        &self,
+        mode: CompileMode,
+        target_group: &str,
+        plugins: &[plugins::Plugin],
+        db: Option<&AssetDb>,
+        scanned: Option<&[assemblies::ScannedScript]>,
     ) -> Result<Graph> {
         let mut roots = vec![assemblies::ScriptRoot {
             dir: self.root.join("Assets"),
@@ -918,6 +1127,15 @@ impl Project {
             .map(|p| (p.name.clone(), p.version.clone()))
             .collect();
         let guid_of = |file: &Path| {
+            if let Some(db) = db
+                && let Some(virtual_path) = roots.iter().find_map(|root| {
+                    let relative = file.strip_prefix(&root.dir).ok()?;
+                    Some(format!("{}/{}", root.virtual_path, unity_path(relative)))
+                })
+                && let Some(asset) = db.by_path(&virtual_path)
+            {
+                return Some(asset.guid.to_string());
+            }
             assetdb::read_meta_guid(Path::new(&format!("{}.meta", file.display())))
                 .map(|g| g.to_string())
         };
@@ -943,6 +1161,7 @@ impl Project {
             bcl_names: &bcl_names,
             net_standard,
             roots: &roots,
+            scanned,
             profile: &self.profile,
             settings: &self.settings,
             mode,
@@ -2094,5 +2313,166 @@ mod tests {
             }),
             PathBuf::from("/users/alice/.cache/unbound")
         );
+    }
+
+    #[test]
+    fn scan_project_matches_separate_asset_db_plugin_and_native_walks() {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        let root = scratch_project("single-walk-parity");
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(assets.join("Scripts/Sub")).unwrap();
+        std::fs::create_dir_all(assets.join("Plugins/Native")).unwrap();
+        std::fs::create_dir_all(assets.join("Plugins/Outer.bundle/Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(assets.join("StreamingAssets")).unwrap();
+
+        // Scripts + asmdef + asmref
+        std::fs::write(assets.join("Scripts/Main.cs"), "class Main {}").unwrap();
+        std::fs::write(
+            assets.join("Scripts/Main.cs.meta"),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000011\nMonoImporter:\n  executionOrder: -50\n",
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Scripts/Sub/MyAsm.asmdef"),
+            r#"{"name":"MyAsm"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Scripts/Sub/MyAsm.asmdef.meta"),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000012\nAssemblyDefinitionImporter:\n",
+        )
+        .unwrap();
+        std::fs::write(assets.join("Scripts/Sub/Helper.cs"), "class Helper {}").unwrap();
+        std::fs::write(
+            assets.join("Scripts/Sub/Helper.cs.meta"),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000013\nMonoImporter:\n  executionOrder: 0\n",
+        )
+        .unwrap();
+
+        // Managed plugin DLL copied from existing probe fixture
+        let probe_dll = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/compilesetup/Assets/Plugins/Dup/ProbeDup.dll");
+        std::fs::copy(&probe_dll, assets.join("Plugins/ProbeDup.dll")).unwrap();
+        std::fs::write(
+            assets.join("Plugins/ProbeDup.dll.meta"),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000021\nPluginImporter:\n  platformData:\n    Any:\n      enabled: 1\n",
+        )
+        .unwrap();
+
+        // Native plugin matching host extension + StreamingAssets control (ignored)
+        let ext = super::plugins::NATIVE_EXTENSIONS[0];
+        let native_name = format!("libprobe.{ext}");
+        std::fs::write(assets.join("Plugins/Native").join(&native_name), b"bin").unwrap();
+        std::fs::write(
+            assets
+                .join("Plugins/Native")
+                .join(format!("{native_name}.meta")),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000031\nPluginImporter:\n  platformData:\n    Editor:\n      enabled: 1\n      settings:\n        OS: AnyOS\n        CPU: AnyCPU\n",
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("StreamingAssets").join(&native_name),
+            b"ignored",
+        )
+        .unwrap();
+        std::fs::write(
+            assets
+                .join("StreamingAssets")
+                .join(format!("{native_name}.meta")),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000032\nDefaultImporter:\n",
+        )
+        .unwrap();
+
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let project = super::Project {
+            root: root.clone(),
+            assets: assets.clone(),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: super::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: super::UnityInstall {
+                version,
+                data: root.clone(),
+            },
+            settings: super::Settings::default(),
+            packages: Vec::new(),
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let is_folder_plugin = |p: &Path| p.extension().is_some_and(|e| e == "bundle");
+        let scan = project.scan_project(is_folder_plugin);
+        let sep_db = project.asset_db();
+        let (sep_plugins, sep_guids) = project.plugin_assets(is_folder_plugin);
+
+        // AssetDb parity
+        let db_map = |db: &super::AssetDb| -> BTreeMap<String, (unbound_yaml::Guid, i64)> {
+            db.iter()
+                .map(|a| (a.path.clone(), (a.guid, a.execution_order)))
+                .collect()
+        };
+        assert_eq!(db_map(&scan.db), db_map(&sep_db));
+        assert_eq!(
+            scan.db
+                .by_path("Assets/Scripts/Main.cs")
+                .unwrap()
+                .execution_order,
+            -50
+        );
+
+        // Managed plugin + authored GUID map parity
+        assert_eq!(
+            scan.plugins
+                .iter()
+                .map(|p| (&p.path, p.guid))
+                .collect::<Vec<_>>(),
+            sep_plugins
+                .iter()
+                .map(|p| (&p.path, p.guid))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scan.authored_guids, sep_guids);
+
+        // Native plugin libraries parity
+        assert_eq!(
+            project.native_plugin_libraries_from_db(&scan.db),
+            project.native_plugin_libraries()
+        );
+
+        // Script graph parity (scanned vs fresh WalkDir)
+        let g_scan = project
+            .script_graph_with_plugins_and_scan(
+                unbound_compat::CompileMode::EditorPlayMode,
+                "Standalone",
+                &scan.plugins,
+                Some(&scan.db),
+                Some(&scan.scripts),
+            )
+            .unwrap();
+        let g_walk = project
+            .script_graph_with_plugins(
+                unbound_compat::CompileMode::EditorPlayMode,
+                "Standalone",
+                &sep_plugins,
+            )
+            .unwrap();
+        let graph_sig = |g: &super::Graph| {
+            g.assemblies
+                .iter()
+                .map(|a| {
+                    (
+                        a.name.clone(),
+                        a.sources.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(graph_sig(&g_scan), graph_sig(&g_walk));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

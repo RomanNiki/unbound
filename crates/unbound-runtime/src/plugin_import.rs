@@ -53,6 +53,39 @@ pub fn prepare_plugins(project: &Project) -> Vec<Plugin> {
     repair_groups(project, PluginAssets::scan(project), &library)
 }
 
+/// Scans the project once for managed plugins, the [`unbound_project::AssetDb`], and script-graph
+/// entries, repairing authored plugin GUID conflicts if any exist.
+pub fn prepare_plugins_and_scan(
+    project: &Project,
+) -> (
+    Vec<Plugin>,
+    unbound_project::AssetDb,
+    Vec<unbound_project::assemblies::ScannedScript>,
+) {
+    let scan = project.scan_project(is_folder_plugin);
+    if project.version.measured_family() != Some(unbound_compat::MeasuredFamily::Unity6000_0) {
+        return (scan.plugins, scan.db, scan.scripts);
+    }
+    let found = PluginAssets {
+        plugins: scan.plugins,
+        guids: scan.authored_guids,
+    };
+    if !found.has_conflicts() {
+        return (found.plugins, scan.db, scan.scripts);
+    }
+    let library = project.unbound_dir();
+    let _lock = match import_lock(&library) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!("Skipping plugin GUID repair: {error:#}");
+            return (found.plugins, scan.db, scan.scripts);
+        }
+    };
+    let repaired = repair_groups(project, PluginAssets::scan(project), &library);
+    // Re-scan AssetDb after GUID repair so it reflects the rewritten `.meta` GUIDs.
+    (repaired, project.asset_db(), scan.scripts)
+}
+
 fn import_lock(library: &Path) -> Result<File> {
     fs::create_dir_all(library)?;
     let file = OpenOptions::new()

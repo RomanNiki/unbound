@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -84,15 +84,28 @@ pub fn ensure_facades(project: &Project, runtime: &ManagedRuntime) -> Result<Fac
 /// The plugin DLLs the game loads, as `view` names them, each with its asset GUID: every copy of
 /// an assembly, since scripts are named through the GUID of the copy a scene or prefab used (the
 /// managed side binds each assembly name to its highest version).
-fn plugin_assemblies(plugins: &BTreeSet<PathBuf>, view: impl Fn(&Path) -> PathBuf) -> Vec<Json> {
+fn plugin_assemblies(
+    plugins: &BTreeSet<PathBuf>,
+    known_plugins: Option<&[unbound_project::plugins::Plugin]>,
+    view: impl Fn(&Path) -> PathBuf,
+) -> Vec<Json> {
+    let known_guids: HashMap<&Path, Option<String>> = known_plugins
+        .into_iter()
+        .flatten()
+        .map(|p| (p.file.as_path(), p.guid.map(|g| g.to_string())))
+        .collect();
     plugins
         .iter()
         .filter_map(|plugin| {
             let name = plugin.file_stem()?.to_str()?;
+            let guid = match known_guids.get(plugin.as_path()) {
+                Some(guid) => guid.clone(),
+                None => meta_guid(plugin),
+            };
             Some(json!({
                 "name": name,
                 "dll": view(plugin),
-                "pluginGuid": meta_guid(plugin),
+                "pluginGuid": guid,
             }))
         })
         .collect()
@@ -100,6 +113,193 @@ fn plugin_assemblies(plugins: &BTreeSet<PathBuf>, view: impl Fn(&Path) -> PathBu
 
 fn meta_guid(file: &Path) -> Option<String> {
     read_meta_guid(Path::new(&format!("{}.meta", file.display()))).map(|g| g.to_string())
+}
+
+const SCRIPT_CLASS_CACHE_MAGIC: &[u8; 4] = b"USC1";
+const SCRIPT_CLASS_CACHE_VERSION: u32 = 1;
+const SCRIPT_CLASS_CACHE_FILE: &str = "script-classes-v1.bin";
+const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedScriptClass {
+    mtime_ns: u128,
+    len: u64,
+    ino: u64,
+    class: Option<(String, String)>,
+}
+
+struct ScriptClassCache {
+    path: PathBuf,
+    recorded_at_ns: u128,
+    entries: HashMap<String, CachedScriptClass>,
+    dirty: bool,
+}
+
+fn now_unix_ns() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+fn script_file_stamp(file: &Path) -> Option<(u128, u64, u64)> {
+    let stat = std::fs::metadata(file).ok()?;
+    let mtime_ns = stat
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        stat.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    (mtime_ns != 0).then_some((mtime_ns, stat.len(), ino))
+}
+
+impl ScriptClassCache {
+    fn load(imports_dir: &Path) -> Self {
+        let path = imports_dir.join(SCRIPT_CLASS_CACHE_FILE);
+        let (recorded_at_ns, entries) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| Self::decode(&bytes))
+            .unwrap_or_default();
+        Self {
+            path,
+            recorded_at_ns,
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Option<(u128, HashMap<String, CachedScriptClass>)> {
+        fn take<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            if cur.len() < n {
+                return None;
+            }
+            let (head, tail) = cur.split_at(n);
+            *cur = tail;
+            Some(head)
+        }
+        fn take_u32(cur: &mut &[u8]) -> Option<u32> {
+            Some(u32::from_le_bytes(take(cur, 4)?.try_into().ok()?))
+        }
+        fn take_u64(cur: &mut &[u8]) -> Option<u64> {
+            Some(u64::from_le_bytes(take(cur, 8)?.try_into().ok()?))
+        }
+        fn take_u128(cur: &mut &[u8]) -> Option<u128> {
+            Some(u128::from_le_bytes(take(cur, 16)?.try_into().ok()?))
+        }
+        fn take_str(cur: &mut &[u8]) -> Option<String> {
+            let len = take_u32(cur)? as usize;
+            let raw = take(cur, len)?;
+            std::str::from_utf8(raw).ok().map(str::to_string)
+        }
+        let mut cursor = bytes;
+
+        if take(&mut cursor, 4)? != SCRIPT_CLASS_CACHE_MAGIC {
+            return None;
+        }
+        if take_u32(&mut cursor)? != SCRIPT_CLASS_CACHE_VERSION {
+            return None;
+        }
+        let recorded_at_ns = take_u128(&mut cursor)?;
+        let count = take_u32(&mut cursor)? as usize;
+        if count > 1_000_000 {
+            return None;
+        }
+        let mut entries = HashMap::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let key = take_str(&mut cursor)?;
+            let mtime_ns = take_u128(&mut cursor)?;
+            let len = take_u64(&mut cursor)?;
+            let ino = take_u64(&mut cursor)?;
+            let has_class = take(&mut cursor, 1)?[0];
+            let class = match has_class {
+                0 => None,
+                1 => {
+                    let ns = take_str(&mut cursor)?;
+                    let name = take_str(&mut cursor)?;
+                    Some((ns, name))
+                }
+                _ => return None,
+            };
+            entries.insert(
+                key,
+                CachedScriptClass {
+                    mtime_ns,
+                    len,
+                    ino,
+                    class,
+                },
+            );
+        }
+        cursor.is_empty().then_some((recorded_at_ns, entries))
+    }
+
+    fn lookup(&self, key: &str, stamp: (u128, u64, u64)) -> Option<Option<(String, String)>> {
+        let entry = self.entries.get(key)?;
+        if entry.mtime_ns != stamp.0 || entry.len != stamp.1 || entry.ino != stamp.2 {
+            return None;
+        }
+        if self.recorded_at_ns.saturating_sub(entry.mtime_ns) < RACY_MTIME_MARGIN_NS {
+            return None;
+        }
+        Some(entry.class.clone())
+    }
+
+    fn insert(&mut self, key: String, entry: CachedScriptClass) {
+        if self.entries.get(&key) != Some(&entry) {
+            self.entries.insert(key, entry);
+            self.dirty = true;
+        }
+    }
+
+    fn save(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let recorded_at_ns = now_unix_ns();
+        let mut out = Vec::with_capacity(28 + self.entries.len() * 96);
+        out.extend_from_slice(SCRIPT_CLASS_CACHE_MAGIC);
+        out.extend_from_slice(&SCRIPT_CLASS_CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&recorded_at_ns.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for (key, entry) in &self.entries {
+            push_str(&mut out, key);
+            out.extend_from_slice(&entry.mtime_ns.to_le_bytes());
+            out.extend_from_slice(&entry.len.to_le_bytes());
+            out.extend_from_slice(&entry.ino.to_le_bytes());
+            match &entry.class {
+                None => out.push(0),
+                Some((ns, name)) => {
+                    out.push(1);
+                    push_str(&mut out, ns);
+                    push_str(&mut out, name);
+                }
+            }
+        }
+        let tmp = self
+            .path
+            .with_extension(format!("bin.tmp.{}", std::process::id()));
+        if let Err(err) =
+            std::fs::write(&tmp, &out).and_then(|()| std::fs::rename(&tmp, &self.path))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        self.recorded_at_ns = recorded_at_ns;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 /// A hint for code that compiles for mobile targets only: the files of the first errors branch on
@@ -164,12 +364,16 @@ pub(crate) fn assembly_configs<'a>(
     project: &Project,
     graph: &unbound_project::Graph,
     entries: impl IntoIterator<Item = (&'a str, Option<&'a Path>, Option<&'a Path>)>,
+    db: Option<&unbound_project::AssetDb>,
+    known_plugins: Option<&[unbound_project::plugins::Plugin]>,
 ) -> Result<Vec<Json>> {
     let mut assemblies = Vec::new();
     let mut plugins: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut class_cache = ScriptClassCache::load(&project.unbound_dir().join("Imports"));
     // A response file's `-r` may name a plugin no assembly references otherwise (one with Auto
     // Reference off): it loads like the others; class library references do not.
-    let mut project_plugins: Option<BTreeSet<PathBuf>> = None;
+    let mut project_plugins: Option<BTreeSet<PathBuf>> =
+        known_plugins.map(|list| list.iter().map(|p| p.file.clone()).collect());
     for (name, dll, pdb) in entries {
         let script = graph
             .get(name)
@@ -190,24 +394,57 @@ pub(crate) fn assembly_configs<'a>(
                     .cloned(),
             );
         }
-        let scripts: Vec<Json> = script
+        let resolved: Vec<(Json, Option<(String, CachedScriptClass)>)> = script
             .sources
             .par_iter()
             .filter_map(|s| {
                 let stem = s.file.file_stem()?.to_str()?.to_string();
-                let guid = meta_guid(&s.file)?;
-                // The class the file declares (named like it, else its first type): the script
-                // is that class.
-                let class = std::fs::read_to_string(&s.file)
-                    .ok()
-                    .and_then(|text| unbound_project::script_class::script_class(&text, &stem));
+                let guid = db
+                    .and_then(|db| db.by_path(&s.path))
+                    .map(|a| a.guid.to_string())
+                    .or_else(|| meta_guid(&s.file))?;
+                let key = s.file.to_string_lossy();
+                let stamp = script_file_stamp(&s.file);
+                let (class, update) = if let Some(stamp) = stamp
+                    && let Some(cached) = class_cache.lookup(key.as_ref(), stamp)
+                {
+                    (cached, None)
+                } else {
+                    // The class the file declares (named like it, else its first type): the
+                    // script is that class.
+                    let parsed = std::fs::read_to_string(&s.file)
+                        .ok()
+                        .and_then(|text| unbound_project::script_class::script_class(&text, &stem));
+                    let update = stamp.map(|(mtime_ns, len, ino)| {
+                        (
+                            key.into_owned(),
+                            CachedScriptClass {
+                                mtime_ns,
+                                len,
+                                ino,
+                                class: parsed.clone(),
+                            },
+                        )
+                    });
+                    (parsed, update)
+                };
                 let (namespace, class_name) = match class {
                     Some((namespace, name)) => (Some(namespace), name),
                     None => (None, stem.clone()),
                 };
-                Some(json!({ "fileName": stem, "className": class_name, "guid": guid, "namespace": namespace }))
+                Some((
+                    json!({ "fileName": stem, "className": class_name, "guid": guid, "namespace": namespace }),
+                    update,
+                ))
             })
             .collect();
+        let mut scripts = Vec::with_capacity(resolved.len());
+        for (entry, update) in resolved {
+            scripts.push(entry);
+            if let Some((key, cached)) = update {
+                class_cache.insert(key, cached);
+            }
+        }
         // What CompilationPipeline reports about it, with Unity's project-relative paths.
         let sources: Vec<&str> = script.sources.iter().map(|s| s.path.as_str()).collect();
         let compiled_references: Vec<String> = script
@@ -239,7 +476,12 @@ pub(crate) fn assembly_configs<'a>(
             "responseFileDefines": script.response_file.as_ref().map(|r| &r.defines),
         }));
     }
-    assemblies.extend(plugin_assemblies(&plugins, |p| {
+    if !project.open_options.read_only
+        && let Err(err) = class_cache.save()
+    {
+        tracing::warn!("cannot save the script class cache: {err:#}");
+    }
+    assemblies.extend(plugin_assemblies(&plugins, known_plugins, |p| {
         crate::view::to_view(project, p)
     }));
     Ok(assemblies)
@@ -252,8 +494,27 @@ pub fn prepare(
     options: &GameOptions,
     plugins: &[unbound_project::plugins::Plugin],
 ) -> Result<Json> {
+    prepare_with_scan(project, runtime, options, plugins, None, None)
+}
+
+/// As [`prepare`], reusing an already-scanned [`unbound_project::AssetDb`] and pre-walked script
+/// list to avoid redundant project directory walks and `.meta` reads.
+pub fn prepare_with_scan(
+    project: &Project,
+    runtime: &ManagedRuntime,
+    options: &GameOptions,
+    plugins: &[unbound_project::plugins::Plugin],
+    db: Option<&unbound_project::AssetDb>,
+    scanned_scripts: Option<&[unbound_project::assemblies::ScannedScript]>,
+) -> Result<Json> {
     let start = Instant::now();
-    let graph = project.script_graph_with_plugins(options.mode, &options.target, plugins)?;
+    let graph = project.script_graph_with_plugins_and_scan(
+        options.mode,
+        &options.target,
+        plugins,
+        db,
+        scanned_scripts,
+    )?;
     // Play mode runs inside the Editor, which has every editor assembly loaded (importers, editor
     // windows, [InitializeOnLoad] code); a player has none.
     let editor = options.mode == CompileMode::EditorPlayMode;
@@ -291,6 +552,8 @@ pub fn prepare(
                 result.pdb.as_deref(),
             )
         }),
+        db,
+        Some(plugins),
     )?;
 
     let settings = &project.settings;
@@ -338,7 +601,10 @@ pub fn prepare(
     .join(company)
     .join(product);
     let persistent = options.persistent_data_path.clone().unwrap_or(persistent);
-    let native_plugins = project.native_plugin_libraries();
+    let native_plugins = match db {
+        Some(db) => project.native_plugin_libraries_from_db(db),
+        None => project.native_plugin_libraries(),
+    };
 
     let mut config = json!({
         // The game sees the project through its view (its working directory, see view.rs).
@@ -379,7 +645,7 @@ pub fn prepare(
             unbound_compat::InputHandling::InputSystem => 1,
             unbound_compat::InputHandling::Both => 2,
         },
-        "executionOrders": execution_orders(&graph),
+        "executionOrders": execution_orders(&graph, db),
         "builtins": builtins(project),
         "builtinRemovedPaths": builtin_removed_paths(project),
         "sortingLayers": sorting_layers(project),
@@ -881,10 +1147,19 @@ fn input_axes(project: &Project) -> Vec<Json> {
 }
 
 /// `executionOrder` of every script `.meta` (MonoImporter), by script GUID.
-pub(crate) fn execution_orders(graph: &unbound_project::Graph) -> BTreeMap<String, i64> {
+pub(crate) fn execution_orders(
+    graph: &unbound_project::Graph,
+    db: Option<&unbound_project::AssetDb>,
+) -> BTreeMap<String, i64> {
     let mut orders = BTreeMap::new();
     for assembly in &graph.assemblies {
         for source in &assembly.sources {
+            if let Some(asset) = db.and_then(|db| db.by_path(&source.path)) {
+                if asset.execution_order != 0 {
+                    orders.insert(asset.guid.to_string(), asset.execution_order);
+                }
+                continue;
+            }
             let meta = format!("{}.meta", source.file.display());
             let Ok(text) = std::fs::read_to_string(&meta) else {
                 continue;
@@ -1084,7 +1359,7 @@ mod plugin_list_tests {
         let v1 = probe.join("Assets/Plugins/Alias/ProbeAlias.dll");
         let v2 = probe.join("Packages/com.probe.setup/Plugins/ProbeAliasNew.dll");
         let plugins: BTreeSet<PathBuf> = [v1.clone(), v2.clone()].into_iter().collect();
-        let listed = plugin_assemblies(&plugins, Path::to_path_buf);
+        let listed = plugin_assemblies(&plugins, None, Path::to_path_buf);
         let entries: Vec<(String, Option<String>)> = listed
             .iter()
             .map(|e| {
@@ -1226,6 +1501,59 @@ mod mobile_hint_tests {
             render_pipeline(&project, "Standalone")["lightProbeOutsideHullStrategy"],
             json!(0)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_class_cache_persists_invalidates_and_recovers_from_corruption() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-script-class-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let imports = dir.join("Imports");
+        std::fs::create_dir_all(&imports).unwrap();
+        let script = dir.join("Player.cs");
+        std::fs::write(&script, "namespace Demo { public class Player {} }\n").unwrap();
+        let key = script.to_string_lossy().into_owned();
+        let stamp = script_file_stamp(&script).unwrap();
+
+        let mut cache = ScriptClassCache::load(&imports);
+        assert!(cache.lookup(&key, stamp).is_none());
+        cache.insert(
+            key.clone(),
+            CachedScriptClass {
+                mtime_ns: stamp.0,
+                len: stamp.1,
+                ino: stamp.2,
+                class: Some(("Demo".into(), "Player".into())),
+            },
+        );
+        cache.save().unwrap();
+
+        // Freshly written file is within the racy-mtime window, so reload misses until aged.
+        let mut reloaded = ScriptClassCache::load(&imports);
+        assert!(reloaded.lookup(&key, stamp).is_none());
+        reloaded.recorded_at_ns = reloaded
+            .recorded_at_ns
+            .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
+        assert_eq!(
+            reloaded.lookup(&key, stamp),
+            Some(Some(("Demo".into(), "Player".into())))
+        );
+
+        // Editing the script changes its stamp and invalidates the cached entry.
+        std::fs::write(
+            &script,
+            "namespace Demo.V2 { public class PlayerController {} }\n",
+        )
+        .unwrap();
+        let edited_stamp = script_file_stamp(&script).unwrap();
+        assert!(reloaded.lookup(&key, edited_stamp).is_none());
+
+        // Corrupted cache file falls back cleanly to an empty cache.
+        std::fs::write(imports.join(SCRIPT_CLASS_CACHE_FILE), b"BAD!truncated").unwrap();
+        let recovered = ScriptClassCache::load(&imports);
+        assert!(recovered.entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

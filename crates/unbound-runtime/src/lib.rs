@@ -43,5 +43,5 @@ pub use game::{
     scripting_define_overrides, startup_compile_restart_requested, take_session_state_snapshot,
 };
 pub use native_api::{LogSink, set_log_sink};
-pub use plugin_import::prepare_plugins;
+pub use plugin_import::{prepare_plugins, prepare_plugins_and_scan};
 pub use scripted::ScriptedInput;

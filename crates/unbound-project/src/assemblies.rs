@@ -142,8 +142,32 @@ pub struct ScriptRoot {
     pub testable: bool,
 }
 
+/// A script-graph input file discovered during an earlier project walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScannedScriptKind {
+    Asmdef,
+    Asmref,
+    Cs,
+}
+
+/// Pre-walked `.asmdef`, `.asmref`, or `.cs` file in `WalkDir::sort_by_file_name()` order.
+#[derive(Debug, Clone)]
+pub struct ScannedScript {
+    /// Index into `GraphInput::roots` (`0` = `Assets`, `1..` = packages in order).
+    pub root_index: usize,
+    pub file: PathBuf,
+    /// Path relative to the root directory (determines `sort_by_file_name()` order).
+    pub relative: PathBuf,
+    /// Unity virtual path (`Assets/...` or `Packages/<name>/...`).
+    pub virtual_path: String,
+    pub kind: ScannedScriptKind,
+}
+
 pub struct GraphInput<'a> {
     pub roots: &'a [ScriptRoot],
+    /// Pre-walked script files from [`crate::Project::scan_project`], avoiding a redundant
+    /// `WalkDir` over `Assets/` and `Packages/`. When `None`, `build` walks `roots` directly.
+    pub scanned: Option<&'a [ScannedScript]>,
     pub profile: &'a Profile,
     pub settings: &'a Settings,
     pub mode: CompileMode,
@@ -213,64 +237,89 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
     let mut owners: HashMap<PathBuf, Owner> = HashMap::new();
     let mut scripts: Vec<(Source, bool)> = Vec::new(); // (source, in a package)
 
-    for root in input.roots {
-        let walker = walkdir::WalkDir::new(&root.dir)
-            .follow_links(true)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy()));
-        for entry in walker {
-            let entry = entry?;
-            if !entry.file_type().is_file() {
-                continue;
+    let mut handle_entry = |file: &Path,
+                            kind: ScannedScriptKind,
+                            virtual_path: String,
+                            root: &ScriptRoot|
+     -> Result<()> {
+        let dir = file.parent().unwrap().to_path_buf();
+        match kind {
+            ScannedScriptKind::Asmdef => {
+                let text = std::fs::read_to_string(file)?;
+                let json: AsmdefJson = parse_lenient_json(&text)
+                    .with_context(|| format!("reading {}", file.display()))?;
+                if owners.contains_key(&dir) {
+                    graph.warnings.push(format!(
+                        "{}: a folder can have one asmdef or asmref",
+                        file.display()
+                    ));
+                    return Ok(());
+                }
+                owners.insert(dir, Owner::Asmdef(definitions.len()));
+                definitions.push(Definition {
+                    guid: (input.asmdef_guid)(file),
+                    json,
+                    file: file.to_path_buf(),
+                    sources: Vec::new(),
+                    untestable_package: root.is_package && !root.testable,
+                });
             }
-            let file = entry.path();
-            let Some(ext) = file.extension().and_then(|e| e.to_str()) else {
+            ScannedScriptKind::Asmref => {
+                #[derive(Deserialize)]
+                struct Asmref {
+                    reference: String,
+                }
+                let text = std::fs::read_to_string(file)?;
+                let asmref: Asmref = parse_lenient_json(&text)
+                    .with_context(|| format!("reading {}", file.display()))?;
+                owners.entry(dir).or_insert(Owner::Asmref(asmref.reference));
+            }
+            ScannedScriptKind::Cs => {
+                scripts.push((
+                    Source {
+                        file: file.to_path_buf(),
+                        path: virtual_path,
+                    },
+                    root.is_package,
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(scanned) = input.scanned {
+        for entry in scanned {
+            let Some(root) = input.roots.get(entry.root_index) else {
                 continue;
             };
-            let dir = file.parent().unwrap().to_path_buf();
-            match ext {
-                "asmdef" => {
-                    let text = std::fs::read_to_string(file)?;
-                    let json: AsmdefJson = parse_lenient_json(&text)
-                        .with_context(|| format!("reading {}", file.display()))?;
-                    if owners.contains_key(&dir) {
-                        graph.warnings.push(format!(
-                            "{}: a folder can have one asmdef or asmref",
-                            file.display()
-                        ));
-                        continue;
-                    }
-                    owners.insert(dir, Owner::Asmdef(definitions.len()));
-                    definitions.push(Definition {
-                        guid: (input.asmdef_guid)(file),
-                        json,
-                        file: file.to_path_buf(),
-                        sources: Vec::new(),
-                        untestable_package: root.is_package && !root.testable,
-                    });
+            handle_entry(&entry.file, entry.kind, entry.virtual_path.clone(), root)?;
+        }
+    } else {
+        for root in input.roots {
+            let walker = walkdir::WalkDir::new(&root.dir)
+                .follow_links(true)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|e| e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy()));
+            for entry in walker {
+                let entry = entry?;
+                if !entry.file_type().is_file() {
+                    continue;
                 }
-                "asmref" => {
-                    #[derive(Deserialize)]
-                    struct Asmref {
-                        reference: String,
-                    }
-                    let text = std::fs::read_to_string(file)?;
-                    let asmref: Asmref = parse_lenient_json(&text)
-                        .with_context(|| format!("reading {}", file.display()))?;
-                    owners.entry(dir).or_insert(Owner::Asmref(asmref.reference));
-                }
-                "cs" => {
+                let file = entry.path();
+                let kind = match file.extension().and_then(|e| e.to_str()) {
+                    Some("asmdef") => ScannedScriptKind::Asmdef,
+                    Some("asmref") => ScannedScriptKind::Asmref,
+                    Some("cs") => ScannedScriptKind::Cs,
+                    _ => continue,
+                };
+                let virtual_path = if kind == ScannedScriptKind::Cs {
                     let relative = file.strip_prefix(&root.dir).unwrap_or(file);
-                    scripts.push((
-                        Source {
-                            file: file.to_path_buf(),
-                            path: format!("{}/{}", root.virtual_path, crate::unity_path(relative)),
-                        },
-                        root.is_package,
-                    ));
-                }
-                _ => {}
+                    format!("{}/{}", root.virtual_path, crate::unity_path(relative))
+                } else {
+                    String::new()
+                };
+                handle_entry(file, kind, virtual_path, root)?;
             }
         }
     }
