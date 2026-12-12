@@ -1794,9 +1794,22 @@ fn append_key128_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch, n: us
     }
 }
 
+/// Result of attempting a zero-allocation radix/MSD sort into `scratch.keys_out`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortOutcome {
+    /// `keys` is already in exact sorted order; no copy or swap needed.
+    AlreadySorted,
+    /// Sorted result was written into `scratch.keys_out[..keys.len()]`.
+    WrittenToOut,
+    /// Input contains duplicate `sequence` ties; caller falls back to `sort_keys_introsort`
+    /// to preserve exact `.NET Array.Sort` (`IntrospectiveSort`) tie-breaking.
+    FallbackIntrosort,
+}
+
 /// Populates `scratch.idx_a[..n]` sorted ascending by `sequence` (using `Key64Idx` radix sort).
-/// Caller only invokes this when `keys` is not already non-decreasing in `sequence`.
-fn presort_indices_by_sequence(keys: &[NativeSortKey], scratch: &mut SortScratch) {
+/// Returns `true` if any two keys share the same `sequence` value.
+/// Caller only invokes this when `keys` is not already strictly increasing in `sequence`.
+fn presort_indices_by_sequence(keys: &[NativeSortKey], scratch: &mut SortScratch) -> bool {
     let n = keys.len();
     let in_b = build_and_radix_sort_key64_direct(n, scratch, |i| i64_to_u64_asc(keys[i].sequence));
     let sorted = if in_b {
@@ -1806,39 +1819,56 @@ fn presort_indices_by_sequence(keys: &[NativeSortKey], scratch: &mut SortScratch
     };
     scratch.idx_a.clear();
     scratch.idx_a.reserve(n);
-    for item in sorted {
+    let mut has_dup = false;
+    let mut prev_key = sorted[0].key;
+    scratch.idx_a.push(sorted[0].idx);
+    for item in &sorted[1..] {
+        if item.key == prev_key {
+            has_dup = true;
+        }
+        prev_key = item.key;
         scratch.idx_a.push(item.idx);
     }
+    has_dup
 }
 
 /// Sorts `subset` of indices ascending by `keys[idx].sequence` in place.
+/// Returns `true` if any two entries in `subset` share the same `sequence` value.
 fn presort_subset_by_sequence(
     keys: &[NativeSortKey],
     subset: &mut [u32],
     scratch: &mut SortScratch,
-) {
+) -> bool {
     let n = subset.len();
     if n <= 1 {
-        return;
+        return false;
     }
-    let mut sorted = true;
+    let mut strictly_increasing = true;
     let mut prev = keys[subset[0] as usize].sequence;
     for &idx in &subset[1..] {
         let s = keys[idx as usize].sequence;
-        if s < prev {
-            sorted = false;
+        if s <= prev {
+            strictly_increasing = false;
             break;
         }
         prev = s;
     }
-    if sorted {
-        return;
+    if strictly_increasing {
+        return false;
     }
     if n <= RADIX_SMALL_THRESHOLD {
         introsort_by(subset, &|&a, &b| {
             keys[a as usize].sequence.cmp(&keys[b as usize].sequence)
         });
-        return;
+        let mut prev_s = keys[subset[0] as usize].sequence;
+        for &idx in &subset[1..] {
+            let s = keys[idx as usize].sequence;
+            if s == prev_s {
+                return true;
+            }
+            prev_s = s;
+        }
+        return false;
     }
     let in_b = build_and_radix_sort_key64(subset, scratch, |idx| {
         i64_to_u64_asc(keys[idx as usize].sequence)
@@ -1848,9 +1878,17 @@ fn presort_subset_by_sequence(
     } else {
         &scratch.key64_a[..n]
     };
-    for (dst, item) in subset.iter_mut().zip(res.iter()) {
+    let mut has_dup = false;
+    let mut prev_key = res[0].key;
+    subset[0] = res[0].idx;
+    for (dst, item) in subset[1..].iter_mut().zip(res[1..].iter()) {
+        if item.key == prev_key {
+            has_dup = true;
+        }
+        prev_key = item.key;
         *dst = item.idx;
     }
+    has_dup
 }
 
 #[inline(always)]
@@ -2339,7 +2377,7 @@ impl VariantRankTable {
 /// falling back to index-based iterative MSD when total active width exceeds 128 bits.
 ///
 /// Returns `true` if `scratch.keys_out` contains the sorted result, `false` if `keys` was already sorted.
-fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -> bool {
+fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -> SortOutcome {
     const OPAQUE_FIELDS: [MsdField; 7] = [
         MsdField::HighKey,
         MsdField::QueueDist,
@@ -2375,7 +2413,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
     let mut var_table = VariantRankTable::new(f.variant_key);
     let mut last_var = f.variant_key;
 
-    let mut seq_sorted = true;
+    let mut seq_strict = true;
     let mut prev_seq = f.sequence;
     for k in &keys[1..] {
         let hhi = (k.high_key >> 32) as u32;
@@ -2410,8 +2448,8 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
         min_sub = min_sub.min(k.submesh_or_index_start);
         max_sub = max_sub.max(k.submesh_or_index_start);
 
-        if k.sequence < prev_seq {
-            seq_sorted = false;
+        if k.sequence <= prev_seq {
+            seq_strict = false;
         }
         prev_seq = k.sequence;
     }
@@ -2437,12 +2475,18 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
 
     let total_bits = b_hhi + b_hlo + b_qk + b_dk + b_sh + b_var + b_st + b_mat + b_mesh + b_sub;
     if total_bits == 0 {
-        if seq_sorted {
-            return false;
+        if seq_strict {
+            return SortOutcome::AlreadySorted;
         }
-        presort_indices_by_sequence(keys, scratch);
+        if presort_indices_by_sequence(keys, scratch) {
+            return SortOutcome::FallbackIntrosort;
+        }
         gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
-        return true;
+        return SortOutcome::WrittenToOut;
+    }
+
+    if !seq_strict && presort_indices_by_sequence(keys, scratch) {
+        return SortOutcome::FallbackIntrosort;
     }
 
     // Fast Path A: active subfields fit in <= 31 bits -> 8-byte `Key32Idx` fused 11-11-10 LSD!
@@ -2479,8 +2523,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             acc
         };
         scratch.keys_out.clear();
-        if !seq_sorted {
-            presort_indices_by_sequence(keys, scratch);
+        if !seq_strict {
             let indices = std::mem::take(&mut scratch.idx_a);
             let in_b =
                 build_and_radix_sort_key32(&indices, scratch, |idx| pack32(&keys[idx as usize]));
@@ -2490,7 +2533,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             let in_b = build_and_radix_sort_key32_direct(n, scratch, |i| pack32(&keys[i]));
             append_key32_to_out(keys, scratch, n, in_b);
         }
-        return true;
+        return SortOutcome::WrittenToOut;
     }
 
     // Fast Path B: active subfields fit in <= 64 bits -> 16-byte `Key64Idx` fused LSD radix sort!
@@ -2526,8 +2569,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             acc
         };
         scratch.keys_out.clear();
-        if !seq_sorted {
-            presort_indices_by_sequence(keys, scratch);
+        if !seq_strict {
             let indices = std::mem::take(&mut scratch.idx_a);
             let in_b =
                 build_and_radix_sort_key64(&indices, scratch, |idx| pack64(&keys[idx as usize]));
@@ -2537,7 +2579,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             let in_b = build_and_radix_sort_key64_direct(n, scratch, |i| pack64(&keys[i]));
             append_key64_to_out(keys, scratch, n, in_b);
         }
-        return true;
+        return SortOutcome::WrittenToOut;
     }
 
     // Fast Path C: active subfields fit in <= 128 bits -> 24-byte `Key128Idx` fused LSD radix sort!
@@ -2573,8 +2615,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             (acc as u64, (acc >> 64) as u64)
         };
         scratch.keys_out.clear();
-        if !seq_sorted {
-            presort_indices_by_sequence(keys, scratch);
+        if !seq_strict {
             let indices = std::mem::take(&mut scratch.idx_a);
             let in_b =
                 build_and_radix_sort_key128(&indices, scratch, |idx| pack128(&keys[idx as usize]));
@@ -2584,7 +2625,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
             let in_b = build_and_radix_sort_key128_direct(n, scratch, |i| pack128(&keys[i]));
             append_key128_to_out(keys, scratch, n, in_b);
         }
-        return true;
+        return SortOutcome::WrittenToOut;
     }
 
     // Fallback Path D (> 128 active bits): iterative MSD on u32 indices.
@@ -2611,9 +2652,7 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
         mask |= 1 << 6;
     }
 
-    if !seq_sorted {
-        presort_indices_by_sequence(keys, scratch);
-    } else {
+    if seq_strict {
         scratch.idx_a.clear();
         scratch.idx_a.reserve(n);
         for i in 0..n {
@@ -2623,16 +2662,15 @@ fn sort_opaque_state_to_out(keys: &[NativeSortKey], scratch: &mut SortScratch) -
 
     run_msd_indices(keys, &OPAQUE_FIELDS, mask, scratch);
     gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
-    true
+    SortOutcome::WrittenToOut
 }
 
 /// Sorts `keys` by `compare_for_list` when `OptimizeStateChanges` is enabled (including `RendererPriority`).
-/// Returns `true` if `scratch.keys_out` contains the sorted result, `false` if `keys` was already sorted.
 fn sort_optimize_state_list_to_out(
     keys: &[NativeSortKey],
     criteria: u32,
     scratch: &mut SortScratch,
-) -> bool {
+) -> SortOutcome {
     let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
     let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
     let priority = (criteria & SORT_CRITERIA_RENDERER_PRIORITY) != 0;
@@ -2670,7 +2708,7 @@ fn sort_optimize_state_list_to_out(
     let active_fields = &fields[..fc];
     let n = keys.len();
     let f = &keys[0];
-    let mut seq_sorted = true;
+    let mut seq_strict = true;
     let mut prev_seq = f.sequence;
     let mut diffs = [0u64; 9];
     let mut firsts = [0u64; 9];
@@ -2685,8 +2723,8 @@ fn sort_optimize_state_list_to_out(
         {
             *diff |= msd_field_value(k, field) ^ first;
         }
-        if k.sequence < prev_seq {
-            seq_sorted = false;
+        if k.sequence <= prev_seq {
+            seq_strict = false;
         }
         prev_seq = k.sequence;
     }
@@ -2696,11 +2734,13 @@ fn sort_optimize_state_list_to_out(
             mask |= 1u32 << i;
         }
     }
-    if mask == 0 && seq_sorted {
-        return false;
+    if mask == 0 && seq_strict {
+        return SortOutcome::AlreadySorted;
     }
-    if !seq_sorted {
-        presort_indices_by_sequence(keys, scratch);
+    if !seq_strict {
+        if presort_indices_by_sequence(keys, scratch) {
+            return SortOutcome::FallbackIntrosort;
+        }
     } else {
         scratch.idx_a.clear();
         scratch.idx_a.reserve(n);
@@ -2710,24 +2750,25 @@ fn sort_optimize_state_list_to_out(
     }
     run_msd_indices(keys, active_fields, mask, scratch);
     gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
-    true
+    SortOutcome::WrittenToOut
 }
 
 /// Sorts an ungrouped transparent subset `subset` (indices into `keys`) by
 /// `(sorting_layer asc, sorting_order asc, queue asc, distance desc, sequence asc)`,
 /// appending the sorted `NativeSortKey`s to `scratch.keys_out`.
+/// Returns `false` if duplicate `sequence` ties require falling back to `introsort_by`.
 fn sort_ungrouped_transparent_subset_append(
     keys: &[NativeSortKey],
     subset: &mut [u32],
     scratch: &mut SortScratch,
-) {
+) -> bool {
     let n = subset.len();
     if n == 0 {
-        return;
+        return true;
     }
     if n == 1 {
         scratch.keys_out.push(keys[subset[0] as usize]);
-        return;
+        return true;
     }
     if n <= RADIX_SMALL_THRESHOLD {
         let start = scratch.keys_out.len();
@@ -2738,9 +2779,11 @@ fn sort_ungrouped_transparent_subset_append(
         introsort_by(&mut scratch.keys_out[start..], &|a, b| {
             compare_transparent(a, b, &[])
         });
-        return;
+        return true;
     }
-    presort_subset_by_sequence(keys, subset, scratch);
+    if presort_subset_by_sequence(keys, subset, scratch) {
+        return false;
+    }
 
     let k0 = &keys[subset[0] as usize];
     let first_hi = ((i32_to_u32_asc(k0.sorting_layer) as u64) << 32)
@@ -2786,15 +2829,15 @@ fn sort_ungrouped_transparent_subset_append(
         });
         append_key128_to_out(keys, scratch, n, in_b);
     }
+    true
 }
 
-/// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out` (always returns `true` when
-/// `scratch.keys_out` holds the sorted output).
+/// Sorts `keys` by `compare_builtin_camera` into `scratch.keys_out`.
 fn sort_builtin_camera_to_out(
     keys: &[NativeSortKey],
     group_levels: &[NativeSortLevel],
     scratch: &mut SortScratch,
-) -> bool {
+) -> SortOutcome {
     let n = keys.len();
     let gl_len = group_levels.len();
     scratch.idx_a.clear();
@@ -2822,6 +2865,10 @@ fn sort_builtin_camera_to_out(
     } else if opaque_n > 1 {
         let mut opaque_idx = std::mem::take(&mut scratch.idx_a);
         if opaque_n <= RADIX_SMALL_THRESHOLD {
+            if presort_subset_by_sequence(keys, &mut opaque_idx, scratch) {
+                scratch.idx_a = opaque_idx;
+                return SortOutcome::FallbackIntrosort;
+            }
             for &idx in &opaque_idx {
                 scratch.keys_out.push(keys[idx as usize]);
             }
@@ -2832,7 +2879,10 @@ fn sort_builtin_camera_to_out(
                     .then_with(|| a.sequence.cmp(&b.sequence))
             });
         } else {
-            presort_subset_by_sequence(keys, &mut opaque_idx, scratch);
+            if presort_subset_by_sequence(keys, &mut opaque_idx, scratch) {
+                scratch.idx_a = opaque_idx;
+                return SortOutcome::FallbackIntrosort;
+            }
 
             let first_q = keys[opaque_idx[0] as usize].queue;
             let q_varies = opaque_idx[1..]
@@ -2861,6 +2911,10 @@ fn sort_builtin_camera_to_out(
     } else if trans_n > 1 {
         let mut trans_idx = std::mem::take(&mut scratch.trans_idx);
         if trans_any_grouped || trans_n <= RADIX_SMALL_THRESHOLD {
+            if !trans_any_grouped && presort_subset_by_sequence(keys, &mut trans_idx, scratch) {
+                scratch.trans_idx = trans_idx;
+                return SortOutcome::FallbackIntrosort;
+            }
             let trans_start = scratch.keys_out.len();
             for &idx in &trans_idx {
                 scratch.keys_out.push(keys[idx as usize]);
@@ -2868,21 +2922,21 @@ fn sort_builtin_camera_to_out(
             introsort_by(&mut scratch.keys_out[trans_start..], &|a, b| {
                 compare_transparent(a, b, group_levels)
             });
-        } else {
-            sort_ungrouped_transparent_subset_append(keys, &mut trans_idx, scratch);
+        } else if !sort_ungrouped_transparent_subset_append(keys, &mut trans_idx, scratch) {
+            scratch.trans_idx = trans_idx;
+            return SortOutcome::FallbackIntrosort;
         }
         scratch.trans_idx = trans_idx;
     }
-    true
+    SortOutcome::WrittenToOut
 }
 
 /// Sorts `keys` by `compare_for_list` when `OptimizeStateChanges` is NOT set.
-/// Returns `true` if `scratch.keys_out` contains the sorted output, `false` if already sorted.
 fn sort_general_non_state_to_out(
     keys: &[NativeSortKey],
     criteria: u32,
     scratch: &mut SortScratch,
-) -> bool {
+) -> SortOutcome {
     let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
     let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
     let back_to_front = (criteria & SORT_CRITERIA_BACK_TO_FRONT) != 0;
@@ -2891,7 +2945,7 @@ fn sort_general_non_state_to_out(
     let has_dist = back_to_front || quantized_ftb;
     let n = keys.len();
 
-    let mut seq_sorted = true;
+    let mut seq_strict = true;
     let mut prev_seq = keys[0].sequence;
     let k0 = &keys[0];
     let first_lo = if layer {
@@ -2934,18 +2988,20 @@ fn sort_general_non_state_to_out(
             };
             d_dist |= d ^ first_d;
         }
-        if k.sequence < prev_seq {
-            seq_sorted = false;
+        if k.sequence <= prev_seq {
+            seq_strict = false;
         }
         prev_seq = k.sequence;
     }
 
-    if d_layer == 0 && d_prio == 0 && d_q == 0 && d_dist == 0 && seq_sorted {
-        return false;
+    if d_layer == 0 && d_prio == 0 && d_q == 0 && d_dist == 0 && seq_strict {
+        return SortOutcome::AlreadySorted;
     }
 
-    if !seq_sorted {
-        presort_indices_by_sequence(keys, scratch);
+    if !seq_strict {
+        if presort_indices_by_sequence(keys, scratch) {
+            return SortOutcome::FallbackIntrosort;
+        }
     } else {
         scratch.idx_a.clear();
         scratch.idx_a.reserve(n);
@@ -2970,18 +3026,10 @@ fn sort_general_non_state_to_out(
                 f32_to_u32_asc(keys[idx as usize].distance)
             }
         });
-        let res = if in_b {
-            &scratch.key32_b[..n]
-        } else {
-            &scratch.key32_a[..n]
-        };
         scratch.keys_out.clear();
-        scratch.keys_out.reserve(n);
-        for item in res {
-            scratch.keys_out.push(keys[item.idx as usize]);
-        }
+        append_key32_to_out(keys, scratch, n, in_b);
         scratch.idx_a = indices;
-        return true;
+        return SortOutcome::WrittenToOut;
     }
 
     if !need_layer_pass && d_prio == 0 && (d_q != 0 || need_dist_pass) {
@@ -3002,18 +3050,10 @@ fn sort_general_non_state_to_out(
             };
             (q << 32) | d
         });
-        let res = if in_b {
-            &scratch.key64_b[..n]
-        } else {
-            &scratch.key64_a[..n]
-        };
         scratch.keys_out.clear();
-        scratch.keys_out.reserve(n);
-        for item in res {
-            scratch.keys_out.push(keys[item.idx as usize]);
-        }
+        append_key64_to_out(keys, scratch, n, in_b);
         scratch.idx_a = indices;
-        return true;
+        return SortOutcome::WrittenToOut;
     }
 
     // General path (handles any combination of layer, priority, queue, distance):
@@ -3056,22 +3096,14 @@ fn sort_general_non_state_to_out(
             };
             (lo, hi)
         });
-        let res = if in_b {
-            &scratch.key128_b[..n]
-        } else {
-            &scratch.key128_a[..n]
-        };
         scratch.keys_out.clear();
-        scratch.keys_out.reserve(n);
-        for item in res {
-            scratch.keys_out.push(keys[item.idx as usize]);
-        }
+        append_key128_to_out(keys, scratch, n, in_b);
     } else {
         gather_keys_by_indices(keys, &indices, &mut scratch.keys_out);
     }
 
     scratch.idx_a = indices;
-    true
+    SortOutcome::WrittenToOut
 }
 
 /// Sorts `keys` by ascending `sequence` (used for `SORT_CRITERIA_NONE` in `emit_sorted_segments`),
@@ -3097,7 +3129,7 @@ fn sort_by_sequence_vec(keys: &mut Vec<NativeSortKey>, scratch: &mut SortScratch
         keys.sort_unstable_by_key(|k| k.sequence);
         return;
     }
-    presort_indices_by_sequence(keys, scratch);
+    let _ = presort_indices_by_sequence(keys, scratch);
     gather_keys_by_indices(keys, &scratch.idx_a[..n], &mut scratch.keys_out);
     std::mem::swap(keys, &mut scratch.keys_out);
 }
@@ -3118,43 +3150,57 @@ fn sort_keys_core(
         sort_keys_introsort(keys, group_levels, criteria);
         return false;
     }
-    if (criteria & SORT_MODE_BUILTIN_CAMERA) != 0 {
-        return sort_builtin_camera_to_out(keys, group_levels, scratch);
-    }
-    let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
-    let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
-    let back_to_front = (criteria & SORT_CRITERIA_BACK_TO_FRONT) != 0;
-    let priority = (criteria & SORT_CRITERIA_RENDERER_PRIORITY) != 0;
-    let optimize_state = !back_to_front && (criteria & SORT_CRITERIA_OPTIMIZE_STATE_CHANGES) != 0;
+    let outcome = if (criteria & SORT_MODE_BUILTIN_CAMERA) != 0 {
+        sort_builtin_camera_to_out(keys, group_levels, scratch)
+    } else {
+        let layer = (criteria & SORT_CRITERIA_SORTING_LAYER) != 0;
+        let queue = (criteria & SORT_CRITERIA_RENDER_QUEUE) != 0;
+        let back_to_front = (criteria & SORT_CRITERIA_BACK_TO_FRONT) != 0;
+        let priority = (criteria & SORT_CRITERIA_RENDERER_PRIORITY) != 0;
+        let optimize_state =
+            !back_to_front && (criteria & SORT_CRITERIA_OPTIMIZE_STATE_CHANGES) != 0;
 
-    if optimize_state && !priority {
-        return sort_opaque_state_to_out(keys, scratch);
-    }
-    if back_to_front && layer && queue && !priority {
-        let gl_len = group_levels.len();
-        let any_grouped = gl_len > 0
-            && keys
-                .iter()
-                .any(|k| k.group_level_count > 0 && (k.group_level_start as usize) < gl_len);
-        if any_grouped {
-            introsort_by(keys, &|a, b| compare_transparent(a, b, group_levels));
-            return false;
+        if optimize_state && !priority {
+            sort_opaque_state_to_out(keys, scratch)
+        } else if back_to_front && layer && queue && !priority {
+            let gl_len = group_levels.len();
+            let any_grouped = gl_len > 0
+                && keys
+                    .iter()
+                    .any(|k| k.group_level_count > 0 && (k.group_level_start as usize) < gl_len);
+            if any_grouped {
+                SortOutcome::FallbackIntrosort
+            } else {
+                scratch.idx_a.clear();
+                scratch.idx_a.reserve(n);
+                for i in 0..n {
+                    scratch.idx_a.push(i as u32);
+                }
+                let mut all_idx = std::mem::take(&mut scratch.idx_a);
+                scratch.keys_out.clear();
+                let ok = sort_ungrouped_transparent_subset_append(keys, &mut all_idx, scratch);
+                scratch.idx_a = all_idx;
+                if ok {
+                    SortOutcome::WrittenToOut
+                } else {
+                    SortOutcome::FallbackIntrosort
+                }
+            }
+        } else if optimize_state {
+            sort_optimize_state_list_to_out(keys, criteria, scratch)
+        } else {
+            sort_general_non_state_to_out(keys, criteria, scratch)
         }
-        scratch.idx_a.clear();
-        scratch.idx_a.reserve(n);
-        for i in 0..n {
-            scratch.idx_a.push(i as u32);
+    };
+
+    match outcome {
+        SortOutcome::WrittenToOut => true,
+        SortOutcome::AlreadySorted => false,
+        SortOutcome::FallbackIntrosort => {
+            sort_keys_introsort(keys, group_levels, criteria);
+            false
         }
-        let mut all_idx = std::mem::take(&mut scratch.idx_a);
-        scratch.keys_out.clear();
-        sort_ungrouped_transparent_subset_append(keys, &mut all_idx, scratch);
-        scratch.idx_a = all_idx;
-        return true;
     }
-    if optimize_state {
-        return sort_optimize_state_list_to_out(keys, criteria, scratch);
-    }
-    sort_general_non_state_to_out(keys, criteria, scratch)
 }
 
 /// Reference introsort dispatch (used for small slices `<= RADIX_SMALL_THRESHOLD`, grouped
@@ -6943,34 +6989,22 @@ mod tests {
             }
         }
 
-        // 2. Duplicate-sequence stability & comparator monotonicity check.
+        // 2. Duplicate-sequence exact tie-break identity check (matches .NET `Array.Sort` IntroSort
+        // even when many items tie on every key including `sequence`).
         let dup_base = make_fuzz_keys(&mut rng, 400, false, false, true, true);
         for &crit in &criteria_list {
             if crit == SORT_CRITERIA_NONE {
                 continue;
             }
+            let mut expected = dup_base.clone();
+            sort_keys_introsort(&mut expected, &[], crit);
             let mut actual = dup_base.clone();
             sort_keys_in_place(&mut actual, &[], crit);
-            let mut idxs: Vec<i32> = actual.iter().map(|k| k.index).collect();
-            idxs.sort_unstable();
-            assert_eq!(idxs, (0..400).collect::<Vec<i32>>());
-            for w in actual.windows(2) {
-                let ord = if (crit & SORT_MODE_BUILTIN_CAMERA) != 0 {
-                    compare_builtin_camera(&w[0], &w[1], &[])
-                } else if (crit & SORT_CRITERIA_BACK_TO_FRONT) == 0
-                    && (crit & SORT_CRITERIA_OPTIMIZE_STATE_CHANGES) != 0
-                    && (crit & SORT_CRITERIA_RENDERER_PRIORITY) == 0
-                {
-                    w[0].cmp_opaque_state(&w[1])
-                } else {
-                    compare_for_list(&w[0], &w[1], crit, &[])
-                };
-                assert_ne!(
-                    ord,
-                    Ordering::Greater,
-                    "monotonicity violated for crit={crit:#x}"
-                );
-            }
+            assert_eq!(
+                actual.iter().map(|k| k.index).collect::<Vec<_>>(),
+                expected.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "duplicate-sequence tie-break mismatch for crit={crit:#x}"
+            );
         }
 
         // 3. Built-in camera mixed opaque + grouped transparent parity check.
