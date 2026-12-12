@@ -1367,7 +1367,6 @@ namespace Unbound.Runtime
 
         static void Render()
         {
-            if (ProjectInfo.IsAndroidPlayer) return;
             RenderWorldNative.InvalidateDynamicSync();
             InDrawingFrame = true;
             Camera.Internal_SetCurrent(null);

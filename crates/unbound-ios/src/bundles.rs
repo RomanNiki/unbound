@@ -10,7 +10,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
     if let Some(audio_res) = crate::audio::handle_audio_call(method, request) {
         return audio_res;
     }
-    let data_dir = crate::gfx::bundle_data_dir();
+    let data_dir = crate::resources::bundle_data_dir();
     match method {
         "bundle-open" => unbound_mobile_runtime::bundles::open_request(request, Some(&data_dir)),
         "bundle-close" => unbound_mobile_runtime::bundles::close_request(request),
@@ -30,7 +30,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
 
 /// Opens an AssetBundle from a file path starting at byte `offset`.
 pub fn open_file(path: &str, offset: u64, crc: u32) -> Result<String> {
-    let data_dir = crate::gfx::bundle_data_dir();
+    let data_dir = crate::resources::bundle_data_dir();
     unbound_mobile_runtime::bundles::open_file(path, offset, crc, Some(&data_dir))
 }
 
@@ -38,7 +38,7 @@ pub fn open_file(path: &str, offset: u64, crc: u32) -> Result<String> {
 /// when `key` begins with `"umesh:"`) into `YBinary` encoded documents.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
     if key.starts_with("umesh:") {
-        let unbound_dir = crate::gfx::bundle_data_dir().join("unbound");
+        let unbound_dir = crate::resources::bundle_data_dir().join("unbound");
         return unbound_mobile_runtime::bundles::load_umesh_documents(key, &unbound_dir);
     }
     unbound_mobile_runtime::bundles::documents(key)

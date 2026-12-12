@@ -12,7 +12,7 @@ pub use unbound_mobile_runtime::audio::{
 };
 
 fn find_packed_audio_file(guid: &str) -> Option<PathBuf> {
-    let base = crate::gfx::bundle_data_dir();
+    let base = crate::resources::bundle_data_dir();
     let audio_dir = base.join("unbound/audio");
     let lower = guid.to_ascii_lowercase();
     for ext in ["wav", "ogg", "mp3", "flac", "aif", "aiff"] {
