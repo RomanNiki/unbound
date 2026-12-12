@@ -1,8 +1,14 @@
-//! Lock-free/low-overhead main-thread bridge between `EditorApp` (GUI) and `EditSession` (MCP + CoreCLR).
+//! Lock-free/low-overhead main-thread bridge between `EditorApp` (GUI) and `EditSession` (CoreCLR).
 //!
-//! Every GUI user action routes through the exact same 117-tool `EditSession` / `EditMcpBridge`
-//! rails as AI MCP clients, guaranteeing 100% live synchronization and shared Undo/Redo.
+//! All live Editor GUI panel reads and polling (`Hierarchy`, `AssetList`, `InspectorTransform`,
+//! `InspectorProps`, `InspectorCustomGui`, `CustomWindowsList`, `CustomWindowRender`,
+//! `RuntimeStats`) travel over the typed `NativeGuiRequest` / `NativeGuiResponse` channel backed
+//! by direct binary FFI (`Unbound.Host.EditorGuiNativeBridge`) with zero JSON serialization.
 
+use crate::{
+    imgui_stream::GuiStreamSnapshot,
+    state::{AssetEntry, RuntimeStatsData, SceneTree, SerializedProp, TransformData},
+};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -10,8 +16,90 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use unbound_mcp::{SharedState, ToolOutput};
+
+/// Parses the Unity `instanceID` suffix out of a session object/window handle
+/// (`"obj:{gen}:{id}"` or `"win:{gen}:{id}"`).
+pub fn parse_instance_id_from_handle(handle: &str) -> Option<i32> {
+    handle.rsplit(':').next()?.parse::<i32>().ok()
+}
+
+/// Metadata for an open custom C# `EditorWindow` returned over direct binary FFI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomWindowMeta {
+    pub window_id: String,
+    pub instance_id: i32,
+    pub type_name: String,
+    pub title: String,
+}
+
+/// Typed native-FFI panel read request dispatched directly by `EditSession` without JSON or
+/// `McpCommand` routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeGuiRequest {
+    Hierarchy,
+    AssetList {
+        limit: usize,
+    },
+    InspectorTransform {
+        go_id: String,
+        instance_id: i32,
+    },
+    InspectorProps {
+        go_id: String,
+        comp_id: String,
+        instance_id: i32,
+    },
+    InspectorCustomGui {
+        go_id: String,
+        comp_id: String,
+        instance_id: i32,
+    },
+    CustomWindowsList,
+    CustomWindowRender {
+        window_id: String,
+        instance_id: i32,
+    },
+    RuntimeStats,
+}
+
+/// Strongly typed native-FFI panel read response returned directly to `EditorApp` (zero JSON).
+#[derive(Clone, Debug)]
+pub enum NativeGuiResponse {
+    Hierarchy {
+        scenes: Vec<SceneTree>,
+        elapsed: Duration,
+    },
+    AssetList {
+        assets: Vec<AssetEntry>,
+    },
+    InspectorTransform {
+        go_id: String,
+        transform: Option<TransformData>,
+    },
+    InspectorProps {
+        go_id: String,
+        comp_id: String,
+        props: Vec<SerializedProp>,
+    },
+    InspectorCustomGui {
+        go_id: String,
+        comp_id: String,
+        stream: GuiStreamSnapshot,
+    },
+    CustomWindowsList {
+        windows: Vec<CustomWindowMeta>,
+    },
+    CustomWindowRender {
+        window_id: String,
+        stream: GuiStreamSnapshot,
+    },
+    RuntimeStats {
+        stats: RuntimeStatsData,
+    },
+}
 
 /// Tag identifying which GUI cache/panel requested a tool call so responses dispatch cleanly.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,9 +183,13 @@ pub struct EditorBridge {
     shared: Arc<SharedState>,
     pending_requests: Mutex<VecDeque<GuiToolRequest>>,
     pending_responses: Mutex<VecDeque<GuiToolResponse>>,
+    pending_native_reads: Mutex<VecDeque<NativeGuiRequest>>,
+    pending_native_responses: Mutex<VecDeque<NativeGuiResponse>>,
     mutation_revision: AtomicU64,
     inspector_revision: AtomicU64,
     asset_revision: AtomicU64,
+    hierarchy_revision: AtomicU64,
+    has_custom_windows: AtomicBool,
     settings_changed: AtomicBool,
     animator_changed: AtomicBool,
 }
@@ -108,9 +200,13 @@ impl EditorBridge {
             shared,
             pending_requests: Mutex::new(VecDeque::new()),
             pending_responses: Mutex::new(VecDeque::new()),
+            pending_native_reads: Mutex::new(VecDeque::new()),
+            pending_native_responses: Mutex::new(VecDeque::new()),
             mutation_revision: AtomicU64::new(1),
             inspector_revision: AtomicU64::new(1),
             asset_revision: AtomicU64::new(1),
+            hierarchy_revision: AtomicU64::new(1),
+            has_custom_windows: AtomicBool::new(false),
             settings_changed: AtomicBool::new(false),
             animator_changed: AtomicBool::new(false),
         })
@@ -149,6 +245,69 @@ impl EditorBridge {
 
     pub fn bump_asset_revision(&self) {
         self.asset_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Monotonic counter incremented when the runtime scene hierarchy structurally changes
+    /// (object create/destroy/reparent/reorder/rename/SetActive/component add-remove/scene load).
+    pub fn hierarchy_revision(&self) -> u64 {
+        self.hierarchy_revision.load(Ordering::Acquire)
+    }
+
+    pub fn set_hierarchy_revision(&self, rev: u64) {
+        self.hierarchy_revision.store(rev, Ordering::Release);
+    }
+
+    pub fn bump_hierarchy_revision(&self) {
+        self.hierarchy_revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// True when at least one custom C# `EditorWindow` is open (zero-alloc bit from `Game.Frame`).
+    pub fn has_custom_windows(&self) -> bool {
+        self.has_custom_windows.load(Ordering::Acquire)
+    }
+
+    pub fn set_has_custom_windows(&self, open: bool) {
+        self.has_custom_windows.store(open, Ordering::Release);
+    }
+
+    /// Enqueues a direct typed/binary native panel read, deduplicating identical pending reads so
+    /// slow frames can never accumulate duplicate full-scene or polling requests.
+    pub fn request_native(&self, req: NativeGuiRequest) {
+        let mut q = self
+            .pending_native_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if q.iter().any(|existing| existing == &req) {
+            return;
+        }
+        q.push_back(req);
+    }
+
+    /// Pops the next queued native GUI read (called by `EditSession` on the main thread).
+    pub fn pop_native_read(&self) -> Option<NativeGuiRequest> {
+        self.pending_native_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+
+    /// Pushes a completed typed native GUI read response back to `EditorApp`.
+    pub fn push_native_response(&self, resp: NativeGuiResponse) {
+        self.pending_native_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(resp);
+    }
+
+    /// Drains all completed typed native GUI read responses (called by `EditorApp`).
+    pub fn drain_native_responses(&self, out: &mut Vec<NativeGuiResponse>) {
+        let mut q = self
+            .pending_native_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while let Some(resp) = q.pop_front() {
+            out.push(resp);
+        }
     }
 
     /// External edits do not have a GUI response tag. Coalesce invalidations until

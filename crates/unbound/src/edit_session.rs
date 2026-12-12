@@ -16,7 +16,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use unbound_editor_ui::{EditorBridge, GuiToolResponse, RequestTag};
+use unbound_editor_ui::{
+    CustomWindowMeta, EditorBridge, GuiToolResponse, NativeGuiRequest, NativeGuiResponse,
+    RequestTag,
+    imgui_stream::{GuiCmd, GuiStreamSnapshot},
+    state::{
+        AssetEntry, ComponentSummary, GameObjectNode, RuntimeStatsData, SceneTree, SerializedProp,
+        TransformData,
+    },
+};
 use unbound_mcp::{
     CompileDiagnostic, CompileState, ConsoleLevel, McpCommand, McpServer, SessionPhase, ToolOutput,
     parse_nunit_xml,
@@ -174,6 +182,7 @@ impl EditSession {
     }
 
     fn drain_commands(&mut self) {
+        self.drain_native_gui_reads();
         self.flush_in_flight_gui();
         while self.pending.is_none() && !self.should_quit {
             if let Some(cmd) = self.mcp.try_recv() {
@@ -213,7 +222,196 @@ impl EditSession {
                 Err(TryRecvError::Disconnected) => {}
             }
         }
+        self.drain_native_gui_reads();
         self.flush_in_flight_gui();
+    }
+
+    /// Serves all queued Editor GUI panel reads directly over CoreCLR binary/native FFI
+    /// (`Unbound.Host.EditorGuiNativeBridge`) with zero JSON serialization and zero `McpCommand`
+    /// dispatch. Always emits a response per request so GUI in-flight guards never stall.
+    fn drain_native_gui_reads(&mut self) {
+        let Some(bridge) = self.gui_bridge.clone() else {
+            return;
+        };
+        while let Some(req) = bridge.pop_native_read() {
+            let resp = self.exec_native_gui_read(req);
+            bridge.push_native_response(resp);
+        }
+    }
+
+    fn exec_native_gui_read(&self, req: NativeGuiRequest) -> NativeGuiResponse {
+        let ffi = match self.game.editor_gui_ffi() {
+            Ok(ffi) => ffi,
+            Err(err) => {
+                tracing::warn!("EditorGuiNativeBridge unavailable: {err:#}");
+                return empty_native_gui_response(req);
+            }
+        };
+        match req {
+            NativeGuiRequest::Hierarchy => {
+                let start = Instant::now();
+                let scenes = match ffi.read_hierarchy() {
+                    Ok(raw) => raw.into_iter().map(convert_native_scene).collect(),
+                    Err(err) => {
+                        tracing::warn!("native hierarchy read failed: {err:#}");
+                        Vec::new()
+                    }
+                };
+                NativeGuiResponse::Hierarchy {
+                    scenes,
+                    elapsed: start.elapsed(),
+                }
+            }
+            NativeGuiRequest::AssetList { limit } => {
+                let assets = match ffi.read_asset_list(limit.min(i32::MAX as usize) as i32) {
+                    Ok(raw) => raw
+                        .into_iter()
+                        .map(|a| AssetEntry {
+                            path: a.path,
+                            name: a.name,
+                            guid: a.guid,
+                            asset_type: a.asset_type,
+                            short_type: a.short_type,
+                            is_folder: a.is_folder,
+                            parent_folder: a.parent_folder,
+                            labels: a.labels,
+                        })
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!("native asset list read failed: {err:#}");
+                        Vec::new()
+                    }
+                };
+                NativeGuiResponse::AssetList { assets }
+            }
+            NativeGuiRequest::InspectorTransform { go_id, instance_id } => {
+                let transform = match ffi.read_transform(instance_id) {
+                    Ok(Some(snap)) => Some(TransformData {
+                        go_id: go_id.clone(),
+                        local_position: snap.local_position,
+                        local_euler_angles: snap.local_euler_angles,
+                        local_scale: snap.local_scale,
+                        world_position: snap.world_position,
+                        world_euler_angles: snap.world_euler_angles,
+                    }),
+                    Ok(None) => None,
+                    Err(err) => {
+                        tracing::warn!("native transform read failed: {err:#}");
+                        None
+                    }
+                };
+                NativeGuiResponse::InspectorTransform { go_id, transform }
+            }
+            NativeGuiRequest::InspectorProps {
+                go_id,
+                comp_id,
+                instance_id,
+            } => {
+                let props = match ffi.read_component_properties(instance_id) {
+                    Ok(raw) => raw
+                        .into_iter()
+                        .map(|p| SerializedProp {
+                            property_path: p.property_path,
+                            name: p.name,
+                            property_type: p.property_type,
+                            type_name: p.type_name,
+                            is_array: p.is_array,
+                            value: p.value,
+                        })
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!("native property read failed: {err:#}");
+                        Vec::new()
+                    }
+                };
+                NativeGuiResponse::InspectorProps {
+                    go_id,
+                    comp_id,
+                    props,
+                }
+            }
+            NativeGuiRequest::InspectorCustomGui {
+                go_id,
+                comp_id,
+                instance_id,
+            } => {
+                let stream = match ffi.read_inspector_custom_gui(instance_id) {
+                    Ok(raw) => convert_native_gui_stream(raw),
+                    Err(err) => {
+                        tracing::warn!("native custom inspector read failed: {err:#}");
+                        GuiStreamSnapshot::default()
+                    }
+                };
+                NativeGuiResponse::InspectorCustomGui {
+                    go_id,
+                    comp_id,
+                    stream,
+                }
+            }
+            NativeGuiRequest::CustomWindowsList => {
+                let windows = match ffi.read_custom_windows() {
+                    Ok(raw) => raw
+                        .into_iter()
+                        .map(|w| CustomWindowMeta {
+                            window_id: w.window_id,
+                            instance_id: w.instance_id,
+                            type_name: w.type_name,
+                            title: w.title,
+                        })
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!("native custom windows read failed: {err:#}");
+                        Vec::new()
+                    }
+                };
+                NativeGuiResponse::CustomWindowsList { windows }
+            }
+            NativeGuiRequest::CustomWindowRender {
+                window_id,
+                instance_id,
+            } => {
+                let stream = match ffi.read_custom_window_render(instance_id) {
+                    Ok(raw) => convert_native_gui_stream(raw),
+                    Err(err) => {
+                        tracing::warn!("native custom window render failed: {err:#}");
+                        GuiStreamSnapshot::default()
+                    }
+                };
+                NativeGuiResponse::CustomWindowRender { window_id, stream }
+            }
+            NativeGuiRequest::RuntimeStats => {
+                let stats = match ffi.read_runtime_stats() {
+                    Ok(s) => RuntimeStatsData {
+                        draw_calls: s.draw_calls,
+                        batches: s.batches,
+                        set_pass_calls: s.set_pass_calls,
+                        triangles: s.triangles,
+                        vertices: s.vertices,
+                        managed_heap_mb: s.managed_heap_mb,
+                        fps: s.fps,
+                        frame_time_ms: s.frame_time_ms,
+                        delta_time_ms: s.delta_time_ms,
+                        frame_count: s.frame_count,
+                        gc_gen0: s.gc_gen0,
+                        gc_gen1: s.gc_gen1,
+                        gc_gen2: s.gc_gen2,
+                        game_object_count: s.game_object_count,
+                        active_camera_count: s.active_camera_count,
+                        active_audio_source_count: s.active_audio_source_count,
+                        playing_audio_source_count: s.playing_audio_source_count,
+                        rigidbody_count: s.rigidbody_count,
+                        rigidbody2d_count: s.rigidbody2d_count,
+                        screen_width: s.screen_width,
+                        screen_height: s.screen_height,
+                    },
+                    Err(err) => {
+                        tracing::warn!("native runtime stats read failed: {err:#}");
+                        RuntimeStatsData::default()
+                    }
+                };
+                NativeGuiResponse::RuntimeStats { stats }
+            }
+        }
     }
 
     fn flush_in_flight_gui(&mut self) {
@@ -1575,6 +1773,10 @@ impl unbound_app::FrameDriver for EditSession {
         }
         self.advance_pending_after_frame();
         self.sync_play_state_from_atomic();
+        if let Some(bridge) = self.gui_bridge.as_ref() {
+            bridge.set_hierarchy_revision(unbound_runtime::hierarchy_revision());
+            bridge.set_has_custom_windows(unbound_runtime::has_custom_editor_windows());
+        }
 
         // Keep GUI camera orientation gizmo, Scene View picking, and Inspector Transform in sync
         // with interactive Edit-mode viewport navigation & 3D gizmo drags — zero overhead when idle.
@@ -1793,6 +1995,118 @@ pub fn install_console_sink(shared: Arc<unbound_mcp::SharedState>) {
     unbound_runtime::set_log_sink(Some(Arc::new(move |level, text| {
         shared.push_log(level, text);
     })));
+}
+
+fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
+    match req {
+        NativeGuiRequest::Hierarchy => NativeGuiResponse::Hierarchy {
+            scenes: Vec::new(),
+            elapsed: Duration::ZERO,
+        },
+        NativeGuiRequest::AssetList { .. } => NativeGuiResponse::AssetList { assets: Vec::new() },
+        NativeGuiRequest::InspectorTransform { go_id, .. } => {
+            NativeGuiResponse::InspectorTransform {
+                go_id,
+                transform: None,
+            }
+        }
+        NativeGuiRequest::InspectorProps { go_id, comp_id, .. } => {
+            NativeGuiResponse::InspectorProps {
+                go_id,
+                comp_id,
+                props: Vec::new(),
+            }
+        }
+        NativeGuiRequest::InspectorCustomGui { go_id, comp_id, .. } => {
+            NativeGuiResponse::InspectorCustomGui {
+                go_id,
+                comp_id,
+                stream: GuiStreamSnapshot::default(),
+            }
+        }
+        NativeGuiRequest::CustomWindowsList => NativeGuiResponse::CustomWindowsList {
+            windows: Vec::new(),
+        },
+        NativeGuiRequest::CustomWindowRender { window_id, .. } => {
+            NativeGuiResponse::CustomWindowRender {
+                window_id,
+                stream: GuiStreamSnapshot::default(),
+            }
+        }
+        NativeGuiRequest::RuntimeStats => NativeGuiResponse::RuntimeStats {
+            stats: RuntimeStatsData::default(),
+        },
+    }
+}
+
+fn convert_native_scene(s: unbound_runtime::editor_gui_ffi::NativeSceneTree) -> SceneTree {
+    SceneTree {
+        name: s.name,
+        path: s.path,
+        is_loaded: s.is_loaded,
+        is_dirty: s.is_dirty,
+        is_active: s.is_active,
+        roots: s.roots.into_iter().map(convert_native_go).collect(),
+    }
+}
+
+fn convert_native_go(n: unbound_runtime::editor_gui_ffi::NativeGameObjectNode) -> GameObjectNode {
+    GameObjectNode {
+        id: n.id,
+        instance_id: n.instance_id,
+        name: n.name,
+        path: n.path,
+        active_self: n.active_self,
+        active_in_hierarchy: n.active_in_hierarchy,
+        tag: n.tag,
+        layer: n.layer,
+        is_static: n.is_static,
+        is_prefab_instance: n.is_prefab_instance,
+        prefab_asset_path: n.prefab_asset_path,
+        has_prefab_overrides: n.has_prefab_overrides,
+        components: n
+            .components
+            .into_iter()
+            .map(|c| ComponentSummary {
+                id: c.id,
+                type_name: c.type_name,
+                short_name: c.short_name,
+                enabled: c.enabled,
+            })
+            .collect(),
+        children: n.children.into_iter().map(convert_native_go).collect(),
+    }
+}
+
+fn convert_native_gui_stream(
+    s: unbound_runtime::editor_gui_ffi::NativeGuiStreamSnapshot,
+) -> GuiStreamSnapshot {
+    GuiStreamSnapshot {
+        has_custom_editor: s.has_custom_editor,
+        editor_type: s.editor_type,
+        title: s.title,
+        commands: s
+            .commands
+            .into_iter()
+            .map(|c| GuiCmd {
+                id: c.id,
+                kind: c.kind,
+                label: c.label,
+                text: c.text,
+                tooltip: c.tooltip,
+                value: c.value,
+                min: c.min,
+                max: c.max,
+                options: c.options,
+                message_type: c.message_type,
+                enabled: c.enabled,
+                bold: c.bold,
+                indent: c.indent,
+                object_type: c.object_type,
+            })
+            .collect(),
+        error: s.error,
+    }
 }
 
 fn is_hex32(s: &str) -> bool {

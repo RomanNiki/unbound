@@ -1,16 +1,18 @@
 //! Top-level native Rust GPU Editor host (`EditorApp`) implementing `unbound_app::overlay::EditorOverlay`.
 
 use crate::{
-    bridge::{EditorBridge, GuiToolResponse, RequestTag},
+    bridge::{
+        EditorBridge, GuiToolResponse, NativeGuiRequest, NativeGuiResponse, RequestTag,
+        parse_instance_id_from_handle,
+    },
     imgui_stream::{self, GuiStreamSnapshot},
     layout::{DockAction, EditorDockLayout, EditorTab},
     panels,
     shortcuts::{self, ShortcutAction},
     state::{
-        ActiveViewportKind, AssetEntry, ComponentSummary, CustomWindowEntry, DynamicMenuItem,
-        EditorState, EditorTool, GameObjectNode, GamePlayFocusMode, PivotMode, PivotSpace,
-        PrefabOverrideEntry, PrefabOverridesData, ProfilerSample, SceneTree, SerializedProp,
-        TransformData,
+        ActiveViewportKind, AssetEntry, CustomWindowEntry, DynamicMenuItem, EditorState,
+        EditorTool, GamePlayFocusMode, PivotMode, PivotSpace, PrefabOverrideEntry,
+        PrefabOverridesData, ProfilerSample, SerializedProp,
     },
     theme::ThemePreset,
 };
@@ -51,7 +53,19 @@ pub struct EditorApp {
     dock_targets: Vec<(EditorTab, usize, bool)>,
     bridge: Arc<EditorBridge>,
     response_scratch: Vec<GuiToolResponse>,
+    native_response_scratch: Vec<NativeGuiResponse>,
     last_runtime_stats_poll: Instant,
+    last_hierarchy_completed: Instant,
+    last_hierarchy_duration: Duration,
+    hierarchy_in_flight: bool,
+    hierarchy_play_deferred: bool,
+    hierarchy_force_immediate: bool,
+    assets_in_flight: bool,
+    inspector_in_flight: bool,
+    custom_windows_in_flight: bool,
+    runtime_stats_in_flight: bool,
+    console_loaded_full: bool,
+    pre_frame_dispatched: bool,
     last_scene_window_mode: ActiveViewportKind,
     last_render_both_viewports: bool,
     last_render_scene_in_play: bool,
@@ -61,6 +75,14 @@ pub struct EditorApp {
     was_viewport_dragging: bool,
     frame_counter: u64,
     reopen_launcher_flag: Arc<AtomicBool>,
+}
+
+/// Adaptive Play Mode hierarchy refresh cooldown after the previous snapshot completes:
+/// never faster than 250 ms and never spending more than ~10% of frame time (capped at 5 s).
+pub(crate) fn play_hierarchy_cooldown(last_duration: Duration) -> Duration {
+    last_duration
+        .saturating_mul(10)
+        .clamp(Duration::from_millis(250), Duration::from_millis(5000))
 }
 
 /// Converts a logical `egui::Rect` into:
@@ -114,7 +136,19 @@ impl EditorApp {
             dock_targets: Vec::new(),
             bridge,
             response_scratch: Vec::with_capacity(32),
+            native_response_scratch: Vec::with_capacity(32),
             last_runtime_stats_poll: now - Duration::from_secs(5),
+            last_hierarchy_completed: now - Duration::from_secs(5),
+            last_hierarchy_duration: Duration::ZERO,
+            hierarchy_in_flight: false,
+            hierarchy_play_deferred: false,
+            hierarchy_force_immediate: true,
+            assets_in_flight: false,
+            inspector_in_flight: false,
+            custom_windows_in_flight: false,
+            runtime_stats_in_flight: false,
+            console_loaded_full: false,
+            pre_frame_dispatched: false,
             last_scene_window_mode: ActiveViewportKind::Scene,
             last_render_both_viewports: false,
             last_render_scene_in_play: false,
@@ -209,6 +243,15 @@ impl EditorApp {
     }
 
     fn sync_from_shared_and_bridge(&mut self, record_frame_timing: bool) {
+        self.sync_shared_and_responses(record_frame_timing);
+        self.dispatch_bridge_requests();
+        self.pre_frame_dispatched = true;
+    }
+
+    /// Syncs SharedState status, console tail/panel, and drains completed responses without
+    /// re-dispatching periodic polling requests (used post-frame in `render()` so a single frame
+    /// never dispatches duplicate bridge reads).
+    fn sync_shared_and_responses(&mut self, record_frame_timing: bool) {
         if let Some(job) = &mut self.state.build_job
             && job.update()
         {
@@ -243,6 +286,7 @@ impl EditorApp {
             self.state.last_seen_generation = snap.session_generation;
             self.state.settings_dirty = true;
             self.state.hierarchy_dirty = true;
+            self.hierarchy_force_immediate = true;
             self.state.inspector_dirty = true;
             self.state.dynamic_menus_dirty = true;
         }
@@ -266,6 +310,12 @@ impl EditorApp {
                 }
                 GamePlayFocusMode::PlayUnfocused => {}
             }
+            if !self.layout.is_tab_visible(&EditorTab::Scene) {
+                self.state.scene_viewport_rect = None;
+            }
+            self.state.hierarchy_dirty = true;
+            self.hierarchy_force_immediate = true;
+            self.state.last_play_inspector_refresh = now;
         } else if was_playing && !now_playing {
             if self.maximized_for_play {
                 self.layout.restore_from_maximize();
@@ -276,6 +326,7 @@ impl EditorApp {
             self.state.scene_viewport_focused = true;
             self.state.game_viewport_focused = false;
             self.state.hierarchy_dirty = true;
+            self.hierarchy_force_immediate = true;
             self.state.inspector_dirty = true;
             // Force immediate Scene View sync back to Edit mode.
             self.last_scene_window_mode = ActiveViewportKind::Game;
@@ -341,40 +392,62 @@ impl EditorApp {
         }
         self.state.status = snap;
 
-        // 2. Sync Console directly from SharedState (only when latest_seq changes — zero JSON!).
+        // 2. Sync Console directly from SharedState (zero JSON, avoid cloning 2000 entries when
+        //    the Console tab is hidden).
         let latest_seq = self.bridge.shared().latest_console_seq();
         let prev_seq = self.state.console_last_seq;
         self.state.console_counts = self.bridge.shared().console_counts();
-        if latest_seq != prev_seq
-            || (self.state.console_counts.total == 0 && !self.state.console_entries.is_empty())
+        let err_total = self.state.console_counts.errors + self.state.console_counts.exceptions;
+        if self.state.console_error_pause
+            && self.state.status.is_playing
+            && !self.state.status.is_paused
+            && err_total > self.state.last_console_error_total
         {
+            self.bridge
+                .mutate("play_pause", json!({}), "Error Pause", false, false, false);
+        }
+        self.state.last_console_error_total = err_total;
+
+        let console_visible = self.layout.is_tab_visible(&EditorTab::Console);
+        let cleared =
+            self.state.console_counts.total == 0 && !self.state.console_entries.is_empty();
+        if cleared {
             self.state.console_last_seq = latest_seq;
+            self.state.console_entries.clear();
+            self.console_loaded_full = console_visible;
+        } else if console_visible && (latest_seq != prev_seq || !self.console_loaded_full) {
+            self.state.console_last_seq = latest_seq;
+            self.console_loaded_full = true;
             if let Ok(res) = self
                 .bridge
                 .shared()
                 .console_read(None, None, false, 0, 2000)
             {
-                if self.state.console_error_pause
-                    && self.state.status.is_playing
-                    && !self.state.status.is_paused
-                    && res.entries.iter().any(|e| {
-                        e.seq > prev_seq
-                            && matches!(
-                                e.level,
-                                unbound_mcp::ConsoleLevel::Error
-                                    | unbound_mcp::ConsoleLevel::Assert
-                                    | unbound_mcp::ConsoleLevel::Exception
-                            )
-                    })
-                {
-                    self.bridge
-                        .mutate("play_pause", json!({}), "Error Pause", false, false, false);
-                }
+                self.state.console_entries = res.entries;
+            }
+        } else if !console_visible && latest_seq != prev_seq {
+            self.state.console_last_seq = latest_seq;
+            self.console_loaded_full = false;
+            // Fetch only the latest single entry for the bottom status bar preview.
+            let tail_offset = self.state.console_counts.total.saturating_sub(1);
+            if let Ok(res) = self
+                .bridge
+                .shared()
+                .console_read(None, None, false, tail_offset, 1)
+            {
                 self.state.console_entries = res.entries;
             }
         }
 
-        // 3. Drain completed tool responses from EditSession (reusing scratch Vec capacity).
+        // 3. Drain completed responses (both native binary reads and discrete tool responses).
+        let mut native_responses = std::mem::take(&mut self.native_response_scratch);
+        native_responses.clear();
+        self.bridge.drain_native_responses(&mut native_responses);
+        for resp in native_responses.drain(..) {
+            self.apply_native_response(resp);
+        }
+        self.native_response_scratch = native_responses;
+
         let mut responses = std::mem::take(&mut self.response_scratch);
         responses.clear();
         self.bridge.drain_responses(&mut responses);
@@ -382,14 +455,19 @@ impl EditorApp {
             self.apply_response(resp);
         }
         self.response_scratch = responses;
+    }
 
-        // 4. Trigger dirty refreshes (event-driven by mutation_revision, inspector_revision,
-        // asset_revision, or throttled Play tick).
+    fn dispatch_bridge_requests(&mut self) {
+        let now = Instant::now();
+
+        // 4. Trigger dirty refreshes (strictly revision-driven + visibility-gated, routed over
+        //    direct binary/native FFI with zero JSON-RPC polling).
         let live_dragging = self.state.active_live_drag.is_some();
         let mut_rev = self.bridge.mutation_revision();
         if mut_rev != self.state.last_seen_mutation_rev {
             self.state.last_seen_mutation_rev = mut_rev;
             self.state.hierarchy_dirty = true;
+            self.hierarchy_force_immediate = true;
             if !live_dragging {
                 self.state.inspector_dirty = true;
             }
@@ -419,32 +497,57 @@ impl EditorApp {
                 self.state.settings_page = None;
             }
         }
-
-        if self.state.status.is_playing
-            && !self.state.status.is_paused
-            && self.state.last_play_refresh.elapsed() >= Duration::from_millis(250)
-        {
-            self.state.last_play_refresh = now;
-            // RequestTag::Hierarchy completion sets inspector_dirty once.
-            self.state.hierarchy_dirty = true;
+        let hier_rev = self.bridge.hierarchy_revision();
+        if hier_rev != self.state.last_seen_hierarchy_rev {
+            self.state.last_seen_hierarchy_rev = hier_rev;
+            self.hierarchy_play_deferred = true;
+            if !self.state.status.is_playing {
+                self.state.hierarchy_dirty = true;
+            }
         }
 
+        // Hierarchy refresh: zero unconditional Play Mode timer; strictly revision-driven,
+        // visibility-gated, in-flight guarded, and adaptively budgeted in Play Mode.
+        let hier_visible = self.layout.is_tab_visible(&EditorTab::Hierarchy);
+        let inspector_visible = self.layout.is_tab_visible(&EditorTab::Inspector);
+        let needs_initial_hierarchy = self.state.scenes.is_empty();
         if self.state.hierarchy_dirty {
-            self.state.hierarchy_dirty = false;
-            self.bridge.request(
-                "scene_hierarchy",
-                json!({ "includeComponents": true }),
-                RequestTag::Hierarchy,
-            );
+            self.hierarchy_force_immediate = true;
+        }
+        if !self.hierarchy_in_flight {
+            let should_fetch_hierarchy =
+                if self.state.status.is_playing && !self.state.status.is_paused {
+                    if !hier_visible && !needs_initial_hierarchy {
+                        false
+                    } else if self.hierarchy_force_immediate {
+                        true
+                    } else if self.hierarchy_play_deferred {
+                        self.last_hierarchy_completed.elapsed()
+                            >= play_hierarchy_cooldown(self.last_hierarchy_duration)
+                    } else {
+                        false
+                    }
+                } else {
+                    (self.state.hierarchy_dirty
+                        || self.hierarchy_play_deferred
+                        || needs_initial_hierarchy)
+                        && (hier_visible || inspector_visible || needs_initial_hierarchy)
+                };
+            if should_fetch_hierarchy {
+                self.state.hierarchy_dirty = false;
+                self.hierarchy_play_deferred = false;
+                self.hierarchy_force_immediate = false;
+                self.hierarchy_in_flight = true;
+                self.state.last_play_refresh = now;
+                self.bridge.request_native(NativeGuiRequest::Hierarchy);
+            }
         }
 
-        if self.state.assets_dirty {
+        if self.state.assets_dirty && !self.assets_in_flight {
             self.state.assets_dirty = false;
-            self.bridge.request(
-                "asset_list",
-                json!({ "folder": "", "limit": 5000 }),
-                RequestTag::AssetList,
-            );
+            self.assets_in_flight = true;
+            self.bridge
+                .request_native(NativeGuiRequest::AssetList { limit: 5000 });
         }
 
         self.refresh_changed_editors();
@@ -482,38 +585,60 @@ impl EditorApp {
             );
         }
 
-        if self.state.inspector_dirty {
+        // In Play Mode, refresh only the single currently selected GameObject in the Inspector
+        // at a sensible throttled cadence when the Inspector panel is visible (never cascading
+        // full-scene hierarchy dumps).
+        if self.state.status.is_playing
+            && !self.state.status.is_paused
+            && inspector_visible
+            && !live_dragging
+            && !self.inspector_in_flight
+            && self.state.effective_inspected_go_id().is_some()
+            && self.state.last_play_inspector_refresh.elapsed() >= Duration::from_millis(250)
+        {
+            self.state.last_play_inspector_refresh = now;
+            self.state.inspector_dirty = true;
+        }
+
+        if self.state.inspector_dirty && inspector_visible && !self.inspector_in_flight {
             self.state.inspector_dirty = false;
             self.request_inspector_refresh();
         }
 
-        // Poll custom EditorWindows cleanly at 4 Hz.
-        if self.state.last_custom_window_poll.elapsed() >= Duration::from_millis(250) {
+        // Poll custom EditorWindows over direct binary FFI ONLY when at least one custom
+        // EditorWindow is open (zero FFI calls when none exist).
+        if (self.bridge.has_custom_windows() || !self.state.custom_windows.is_empty())
+            && !self.custom_windows_in_flight
+            && self.state.last_custom_window_poll.elapsed() >= Duration::from_millis(250)
+        {
             self.state.last_custom_window_poll = now;
-            self.bridge.request(
-                "_editor_gui_windows",
-                json!({}),
-                RequestTag::CustomWindowsList,
-            );
+            self.custom_windows_in_flight = true;
+            self.bridge
+                .request_native(NativeGuiRequest::CustomWindowsList);
         }
 
-        // Poll runtime stats at 4 Hz when Profiler / Frame Debugger / Game Stats are active.
-        if self.last_runtime_stats_poll.elapsed() >= Duration::from_millis(250) {
+        // Poll runtime stats over fixed-struct binary FFI at 4 Hz ONLY when a consuming panel
+        // is actually visible and active.
+        let want_runtime_stats = (self.state.profiler_recording
+            && self.layout.is_tab_visible(&EditorTab::Profiler))
+            || (self.state.game_show_stats && self.layout.is_tab_visible(&EditorTab::Game))
+            || (self.state.frame_debugger_enabled
+                && self.layout.is_tab_visible(&EditorTab::FrameDebugger));
+        if want_runtime_stats
+            && !self.runtime_stats_in_flight
+            && self.last_runtime_stats_poll.elapsed() >= Duration::from_millis(250)
+        {
             self.last_runtime_stats_poll = now;
-            if self.state.profiler_recording
-                || self.state.game_show_stats
-                || self.state.frame_debugger_enabled
-            {
-                self.bridge
-                    .request("runtime_stats", json!({}), RequestTag::RuntimeStats);
-            }
+            self.runtime_stats_in_flight = true;
+            self.bridge.request_native(NativeGuiRequest::RuntimeStats);
         }
 
-        // Sync native overlay shortcut ownership once on startup, plus Scene/Game dual-viewport flags.
-        let both_visible =
-            self.state.scene_viewport_rect.is_some() && self.state.game_viewport_rect.is_some();
-        let want_scene_in_play =
-            self.state.status.is_playing && self.state.scene_viewport_rect.is_some();
+        // Sync native overlay shortcut ownership once on startup, plus Scene/Game dual-viewport
+        // flags directly from live dock visibility (never stale rects from the previous frame).
+        let scene_tab_visible = self.layout.is_tab_visible(&EditorTab::Scene);
+        let game_tab_visible = self.layout.is_tab_visible(&EditorTab::Game);
+        let both_visible = !self.state.status.is_playing && scene_tab_visible && game_tab_visible;
+        let want_scene_in_play = self.state.status.is_playing && scene_tab_visible;
         let viewport_mode_changed = !self.state.status.is_playing
             && self.state.active_viewport_kind != self.last_scene_window_mode;
         if !self.native_shortcuts_synced
@@ -562,15 +687,16 @@ impl EditorApp {
 
     fn request_inspector_refresh(&mut self) {
         if let Some(go_id) = self.state.effective_inspected_go_id().map(str::to_string) {
-            self.bridge.request(
-                "transform_get",
-                json!({ "id": go_id }),
-                RequestTag::InspectorTransform {
-                    go_id: go_id.clone(),
-                },
-            );
+            if let Some(go_inst_id) = parse_instance_id_from_handle(&go_id) {
+                self.inspector_in_flight = true;
+                self.bridge
+                    .request_native(NativeGuiRequest::InspectorTransform {
+                        go_id: go_id.clone(),
+                        instance_id: go_inst_id,
+                    });
+            }
             if let Some(node) = self.state.find_gameobject(&go_id).cloned() {
-                if node.is_prefab_instance {
+                if node.is_prefab_instance && !self.state.status.is_playing {
                     self.bridge.request(
                         "prefab_overrides_get",
                         json!({ "id": go_id }),
@@ -578,29 +704,27 @@ impl EditorApp {
                             go_id: go_id.clone(),
                         },
                     );
-                } else {
+                } else if !node.is_prefab_instance {
                     self.state.inspected_prefab_overrides = None;
                 }
                 for comp in &node.components {
                     if comp.short_name == "Transform" {
                         continue;
                     }
-                    self.bridge.request(
-                        "property_get",
-                        json!({ "targetId": comp.id }),
-                        RequestTag::InspectorProps {
-                            go_id: go_id.clone(),
-                            comp_id: comp.id.clone(),
-                        },
-                    );
-                    self.bridge.request(
-                        "_editor_gui_inspector",
-                        json!({ "targetId": comp.id }),
-                        RequestTag::InspectorCustomGui {
-                            go_id: go_id.clone(),
-                            comp_id: comp.id.clone(),
-                        },
-                    );
+                    if let Some(comp_inst_id) = parse_instance_id_from_handle(&comp.id) {
+                        self.bridge
+                            .request_native(NativeGuiRequest::InspectorProps {
+                                go_id: go_id.clone(),
+                                comp_id: comp.id.clone(),
+                                instance_id: comp_inst_id,
+                            });
+                        self.bridge
+                            .request_native(NativeGuiRequest::InspectorCustomGui {
+                                go_id: go_id.clone(),
+                                comp_id: comp.id.clone(),
+                                instance_id: comp_inst_id,
+                            });
+                    }
                 }
             }
         } else if let Some(asset_path) = self.state.selected_asset_path.clone() {
@@ -621,6 +745,184 @@ impl EditorApp {
                 json!({ "path": asset_path }),
                 RequestTag::AssetProps { path: asset_path },
             );
+        }
+    }
+
+    fn apply_native_response(&mut self, resp: NativeGuiResponse) {
+        match resp {
+            NativeGuiResponse::Hierarchy { scenes, elapsed } => {
+                self.hierarchy_in_flight = false;
+                self.last_hierarchy_completed = Instant::now();
+                self.last_hierarchy_duration = elapsed;
+                let was_empty = self.state.scenes.is_empty();
+                self.state.search_cache = None;
+                self.state.scenes = scenes;
+                self.state.hierarchy_cache_version =
+                    self.state.hierarchy_cache_version.wrapping_add(1);
+                if was_empty {
+                    if let Some(selected) = self.state.active_selection_id.clone() {
+                        self.state.reveal_in_hierarchy(&selected);
+                    }
+                    if self.state.active_selection_id.is_none()
+                        && let Some(first) = self.state.scenes.first().and_then(|s| s.roots.first())
+                    {
+                        self.state.active_selection_id = Some(first.id.clone());
+                        self.state.selected_ids = vec![first.id.clone()];
+                        self.bridge.mutate(
+                            "editor_selection_set",
+                            json!({ "id": first.id }),
+                            "Select Initial Object",
+                            false,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                if self.state.active_live_drag.is_none()
+                    && self.layout.is_tab_visible(&EditorTab::Inspector)
+                    && (!self.state.status.is_playing || was_empty)
+                {
+                    self.state.inspector_dirty = true;
+                }
+            }
+            NativeGuiResponse::AssetList { assets } => {
+                self.assets_in_flight = false;
+                self.state.search_cache = None;
+                self.state.assets = assets;
+                self.state.rebuild_asset_index();
+                self.state.project_folder_children =
+                    build_project_folder_children(&self.state.assets);
+                self.state.assets_cache_version = self.state.assets_cache_version.wrapping_add(1);
+                if self.state.animation_clip_path.is_empty()
+                    && let Some(clip) = self.state.assets.iter().find(|a| a.path.ends_with(".anim"))
+                {
+                    self.state.animation_clip_path = clip.path.clone();
+                }
+                if self.state.animator_controller_path.is_empty()
+                    && let Some(ctrl) = self
+                        .state
+                        .assets
+                        .iter()
+                        .find(|a| a.path.ends_with(".controller"))
+                {
+                    self.state.animator_controller_path = ctrl.path.clone();
+                }
+            }
+            NativeGuiResponse::InspectorTransform { transform, .. } => {
+                self.inspector_in_flight = false;
+                if let Some(tf) = transform {
+                    self.state.inspected_transform = Some(tf);
+                }
+            }
+            NativeGuiResponse::InspectorProps { comp_id, props, .. } => {
+                self.state.inspected_component_props.insert(comp_id, props);
+            }
+            NativeGuiResponse::InspectorCustomGui {
+                comp_id, stream, ..
+            } => {
+                if stream.has_custom_editor {
+                    self.state.inspected_custom_gui.insert(comp_id, stream);
+                } else {
+                    self.state.inspected_custom_gui.remove(&comp_id);
+                }
+            }
+            NativeGuiResponse::CustomWindowsList { windows } => {
+                self.custom_windows_in_flight = false;
+                let mut live_ids = HashSet::with_capacity(windows.len());
+                for item in windows {
+                    live_ids.insert(item.window_id.clone());
+                    let is_new = !self
+                        .state
+                        .custom_windows
+                        .iter()
+                        .any(|w| w.window_id == item.window_id);
+                    if is_new {
+                        self.state.custom_windows.push(CustomWindowEntry {
+                            window_id: item.window_id.clone(),
+                            type_name: item.type_name,
+                            title: item.title.clone(),
+                            stream: GuiStreamSnapshot::default(),
+                        });
+                        self.layout.focus_or_open(EditorTab::CustomWindow {
+                            window_id: item.window_id.clone(),
+                            title: item.title,
+                        });
+                    }
+                    if is_new || self.layout.is_custom_window_visible(&item.window_id) {
+                        self.bridge
+                            .request_native(NativeGuiRequest::CustomWindowRender {
+                                window_id: item.window_id,
+                                instance_id: item.instance_id,
+                            });
+                    }
+                }
+                let removed: Vec<String> = self
+                    .state
+                    .custom_windows
+                    .iter()
+                    .filter(|w| !live_ids.contains(&w.window_id))
+                    .map(|w| w.window_id.clone())
+                    .collect();
+                for rid in removed {
+                    self.layout.close_custom_window(&rid);
+                }
+                self.state
+                    .custom_windows
+                    .retain(|w| live_ids.contains(&w.window_id));
+            }
+            NativeGuiResponse::CustomWindowRender { window_id, stream } => {
+                if let Some(entry) = self
+                    .state
+                    .custom_windows
+                    .iter_mut()
+                    .find(|w| w.window_id == window_id)
+                {
+                    if !stream.title.is_empty() {
+                        entry.title = stream.title.clone();
+                    }
+                    entry.stream = stream;
+                }
+            }
+            NativeGuiResponse::RuntimeStats { stats } => {
+                self.runtime_stats_in_flight = false;
+                let native = if self.state.native_game_stats.draw_calls > 0
+                    || self.state.native_game_stats.render_passes > 0
+                {
+                    self.state.native_game_stats
+                } else {
+                    self.state.native_render_stats
+                };
+                let draw_calls = if native.draw_calls > 0 {
+                    native.draw_calls
+                } else {
+                    stats.draw_calls
+                };
+                let set_pass_calls = if native.set_pass_calls > 0 {
+                    native.set_pass_calls
+                } else {
+                    stats.set_pass_calls
+                };
+                let triangles = if native.triangles > 0 {
+                    native.triangles
+                } else {
+                    stats.triangles
+                };
+                if self.state.profiler_recording {
+                    if self.state.profiler_history.len() >= 240 {
+                        self.state.profiler_history.pop_front();
+                    }
+                    self.state.profiler_history.push_back(ProfilerSample {
+                        fps: self.state.fps_smoothed,
+                        frame_ms: self.state.frame_ms_smoothed,
+                        ui_ms: self.state.ui_ms_smoothed,
+                        draw_calls,
+                        set_pass_calls,
+                        triangles,
+                        memory_mb: stats.managed_heap_mb as f32,
+                    });
+                }
+                self.state.runtime_stats = stats;
+            }
         }
     }
 
@@ -650,65 +952,13 @@ impl EditorApp {
         };
 
         match resp.tag {
-            RequestTag::Hierarchy => {
-                let was_empty = self.state.scenes.is_empty();
-                self.state.search_cache = None;
-                self.state.scenes = parse_scenes(&val);
-                self.state.hierarchy_cache_version =
-                    self.state.hierarchy_cache_version.wrapping_add(1);
-                if was_empty {
-                    // Start with the scene roots. Selection reveals only the ancestors it needs.
-                    if let Some(selected) = self.state.active_selection_id.clone() {
-                        self.state.reveal_in_hierarchy(&selected);
-                    }
-                    // Auto-select the first root object if nothing is selected yet.
-                    if self.state.active_selection_id.is_none()
-                        && let Some(first) = self.state.scenes.first().and_then(|s| s.roots.first())
-                    {
-                        self.state.active_selection_id = Some(first.id.clone());
-                        self.state.selected_ids = vec![first.id.clone()];
-                        self.bridge.mutate(
-                            "editor_selection_set",
-                            json!({ "id": first.id }),
-                            "Select Initial Object",
-                            false,
-                            true,
-                            false,
-                        );
-                    }
-                }
-                if self.state.active_live_drag.is_none() {
-                    self.state.inspector_dirty = true;
-                }
-            }
-            RequestTag::InspectorTransform { go_id } => {
-                self.state.inspected_transform = Some(TransformData {
-                    go_id,
-                    local_position: parse_vec3(
-                        val.get("localPosition").unwrap_or(&Value::Null),
-                        [0.0; 3],
-                    ),
-                    local_euler_angles: parse_vec3(
-                        val.get("localEulerAngles").unwrap_or(&Value::Null),
-                        [0.0; 3],
-                    ),
-                    local_scale: parse_vec3(
-                        val.get("localScale").unwrap_or(&Value::Null),
-                        [1.0; 3],
-                    ),
-                    world_position: parse_vec3(
-                        val.get("position").unwrap_or(&Value::Null),
-                        [0.0; 3],
-                    ),
-                    world_euler_angles: parse_vec3(
-                        val.get("eulerAngles").unwrap_or(&Value::Null),
-                        [0.0; 3],
-                    ),
-                });
-            }
-            RequestTag::InspectorProps { comp_id, .. } => {
-                let props = parse_serialized_props(&val);
-                self.state.inspected_component_props.insert(comp_id, props);
+            RequestTag::Hierarchy
+            | RequestTag::InspectorTransform { .. }
+            | RequestTag::InspectorProps { .. }
+            | RequestTag::AssetList
+            | RequestTag::RuntimeStats
+            | RequestTag::CustomWindowsList => {
+                // Handled over direct binary FFI via NativeGuiResponse.
             }
             RequestTag::InspectorCustomGui { comp_id, .. } => {
                 if let Ok(stream) = serde_json::from_value::<GuiStreamSnapshot>(val) {
@@ -721,28 +971,6 @@ impl EditorApp {
             }
             RequestTag::PrefabOverrides { go_id } => {
                 self.state.inspected_prefab_overrides = Some(parse_prefab_overrides(go_id, &val));
-            }
-            RequestTag::AssetList => {
-                self.state.search_cache = None;
-                self.state.assets = parse_assets(&val);
-                self.state.rebuild_asset_index();
-                self.state.project_folder_children =
-                    build_project_folder_children(&self.state.assets);
-                self.state.assets_cache_version = self.state.assets_cache_version.wrapping_add(1);
-                if self.state.animation_clip_path.is_empty()
-                    && let Some(clip) = self.state.assets.iter().find(|a| a.path.ends_with(".anim"))
-                {
-                    self.state.animation_clip_path = clip.path.clone();
-                }
-                if self.state.animator_controller_path.is_empty()
-                    && let Some(ctrl) = self
-                        .state
-                        .assets
-                        .iter()
-                        .find(|a| a.path.ends_with(".controller"))
-                {
-                    self.state.animator_controller_path = ctrl.path.clone();
-                }
             }
             RequestTag::AssetInfo { path } => {
                 if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
@@ -813,60 +1041,6 @@ impl EditorApp {
             RequestTag::RenderSettings => self.state.render_settings_raw = val,
             RequestTag::PackagesList => self.state.packages_raw = val,
             RequestTag::SceneValidate => self.state.validation_report_raw = val,
-            RequestTag::RuntimeStats => {
-                let native = if self.state.native_game_stats.draw_calls > 0
-                    || self.state.native_game_stats.render_passes > 0
-                {
-                    self.state.native_game_stats
-                } else {
-                    self.state.native_render_stats
-                };
-                let draw_calls = if native.draw_calls > 0 {
-                    native.draw_calls
-                } else {
-                    val.get("rendering")
-                        .and_then(|r| r.get("drawCalls"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32
-                };
-                let set_pass_calls = if native.set_pass_calls > 0 {
-                    native.set_pass_calls
-                } else {
-                    val.get("rendering")
-                        .and_then(|r| r.get("setPassCalls"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32
-                };
-                let triangles = if native.triangles > 0 {
-                    native.triangles
-                } else {
-                    val.get("rendering")
-                        .and_then(|r| r.get("triangles"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0)
-                };
-                let mem_mb = val
-                    .get("memory")
-                    .and_then(|m| m.get("totalAllocatedMb"))
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| val.get("managedHeapMb").and_then(|v| v.as_f64()))
-                    .unwrap_or(0.0) as f32;
-                if self.state.profiler_recording {
-                    if self.state.profiler_history.len() >= 240 {
-                        self.state.profiler_history.pop_front();
-                    }
-                    self.state.profiler_history.push_back(ProfilerSample {
-                        fps: self.state.fps_smoothed,
-                        frame_ms: self.state.frame_ms_smoothed,
-                        ui_ms: self.state.ui_ms_smoothed,
-                        draw_calls,
-                        set_pass_calls,
-                        triangles,
-                        memory_mb: mem_mb,
-                    });
-                }
-                self.state.runtime_stats_raw = val;
-            }
             RequestTag::AnimationClip { .. } => self.state.animation_clip_raw = val,
             RequestTag::AnimatorController { path } => {
                 if path == self.state.animator_controller_path {
@@ -878,64 +1052,6 @@ impl EditorApp {
                 self.state.dynamic_menus = parse_dynamic_menus(&val);
                 self.state.dynamic_menus_by_root =
                     Arc::new(group_dynamic_menus_by_root(&self.state.dynamic_menus));
-            }
-            RequestTag::CustomWindowsList => {
-                if let Some(arr) = val.get("windows").and_then(|v| v.as_array()) {
-                    let mut live_ids = HashSet::new();
-                    for item in arr {
-                        let Some(window_id) = item.get("windowId").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let title = item
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("EditorWindow")
-                            .to_string();
-                        let type_name = item
-                            .get("typeName")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        live_ids.insert(window_id.to_string());
-                        let is_new = !self
-                            .state
-                            .custom_windows
-                            .iter()
-                            .any(|w| w.window_id == window_id);
-                        if is_new {
-                            self.state.custom_windows.push(CustomWindowEntry {
-                                window_id: window_id.to_string(),
-                                type_name,
-                                title: title.clone(),
-                                stream: GuiStreamSnapshot::default(),
-                            });
-                            self.layout.focus_or_open(EditorTab::CustomWindow {
-                                window_id: window_id.to_string(),
-                                title,
-                            });
-                        }
-                        self.bridge.request(
-                            "_editor_gui_window_render",
-                            json!({ "windowId": window_id }),
-                            RequestTag::CustomWindowRender {
-                                window_id: window_id.to_string(),
-                            },
-                        );
-                    }
-                    let removed: Vec<String> = self
-                        .state
-                        .custom_windows
-                        .iter()
-                        .filter(|w| !live_ids.contains(&w.window_id))
-                        .map(|w| w.window_id.clone())
-                        .collect();
-                    for rid in removed {
-                        self.layout.close_custom_window(&rid);
-                    }
-                    self.state
-                        .custom_windows
-                        .retain(|w| live_ids.contains(&w.window_id));
-                }
             }
             RequestTag::CustomWindowRender { window_id } => {
                 if let Ok(stream) = serde_json::from_value::<GuiStreamSnapshot>(val)
@@ -1733,7 +1849,13 @@ impl EditorOverlay for EditorApp {
         self.state.native_render_stats = ctx.render_stats;
         self.state.native_game_stats = ctx.game_render_stats;
         self.state.cursor_locked = ctx.cursor_locked;
-        self.sync_from_shared_and_bridge(true);
+        // Post-frame sync: record frame timing and drain responses from the frame that just ran
+        // without re-dispatching periodic bridge requests if `viewport_routing` already ran.
+        self.sync_shared_and_responses(true);
+        if !self.pre_frame_dispatched {
+            self.dispatch_bridge_requests();
+        }
+        self.pre_frame_dispatched = false;
 
         if self.state.theme_dirty {
             self.state.theme.apply_to_egui(&self.ctx);
@@ -1744,8 +1866,8 @@ impl EditorOverlay for EditorApp {
         // viewport textures so Scene View never displays Game View / Play Mode UI and vice versa.
         // Skip hidden viewports once initialized so switching tabs never thrashes GPU allocations.
         let ppp = self.effective_pixels_per_point(ctx.window);
-        let scene_visible = self.state.scene_viewport_rect.is_some();
-        let game_visible = self.state.game_viewport_rect.is_some();
+        let scene_visible = self.layout.is_tab_visible(&EditorTab::Scene);
+        let game_visible = self.layout.is_tab_visible(&EditorTab::Game);
         let scene_desired = self
             .state
             .scene_viewport_rect
@@ -2078,101 +2200,6 @@ fn parse_vec3(v: &Value, fallback: [f32; 3]) -> [f32; 3] {
         ]
     } else {
         fallback
-    }
-}
-
-fn parse_scenes(val: &Value) -> Vec<SceneTree> {
-    let Some(arr) = val.get("scenes").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .map(|s| SceneTree {
-            name: s.get("name").and_then(|v| v.as_str()).unwrap_or("").into(),
-            path: s.get("path").and_then(|v| v.as_str()).unwrap_or("").into(),
-            is_loaded: s.get("isLoaded").and_then(|v| v.as_bool()).unwrap_or(true),
-            is_dirty: s.get("isDirty").and_then(|v| v.as_bool()).unwrap_or(false),
-            is_active: s.get("isActive").and_then(|v| v.as_bool()).unwrap_or(false),
-            roots: s
-                .get("roots")
-                .and_then(|v| v.as_array())
-                .map(|r| r.iter().map(parse_go_node).collect())
-                .unwrap_or_default(),
-        })
-        .collect()
-}
-
-fn parse_go_node(v: &Value) -> GameObjectNode {
-    let components = v
-        .get("components")
-        .and_then(|c| c.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let type_name = c
-                        .get("type")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("Component")
-                        .to_string();
-                    let short_name = type_name
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(&type_name)
-                        .to_string();
-                    ComponentSummary {
-                        id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
-                        type_name,
-                        short_name,
-                        enabled: c.get("enabled").and_then(|x| x.as_bool()),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let children = v
-        .get("children")
-        .and_then(|c| c.as_array())
-        .map(|arr| arr.iter().map(parse_go_node).collect())
-        .unwrap_or_default();
-
-    let prefab_asset_path = v
-        .get("prefabAssetPath")
-        .and_then(|p| p.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let is_prefab_instance = v
-        .get("isPrefabInstance")
-        .and_then(|b| b.as_bool())
-        .unwrap_or_else(|| prefab_asset_path.is_some());
-
-    GameObjectNode {
-        id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
-        instance_id: v.get("instanceId").and_then(|x| x.as_i64()).unwrap_or(0),
-        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
-        path: v.get("path").and_then(|x| x.as_str()).unwrap_or("").into(),
-        active_self: v
-            .get("activeSelf")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true),
-        active_in_hierarchy: v
-            .get("activeInHierarchy")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true),
-        tag: v
-            .get("tag")
-            .and_then(|x| x.as_str())
-            .unwrap_or("Untagged")
-            .into(),
-        layer: v.get("layer").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
-        is_static: v.get("isStatic").and_then(|x| x.as_bool()).unwrap_or(false),
-        is_prefab_instance,
-        prefab_asset_path,
-        has_prefab_overrides: v
-            .get("hasPrefabOverrides")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
-        components,
-        children,
     }
 }
 

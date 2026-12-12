@@ -3,6 +3,7 @@
 //! UNBOUND_UI_SCENE supplies an optional viewport PNG. UI assets always come from the editor.
 use super::*;
 use crate::layout::LayoutPreset;
+use crate::state::{ComponentSummary, GameObjectNode, SceneTree, TransformData};
 use egui::{ColorImage, RawInput, Rect, TextureOptions, pos2, vec2};
 
 fn node(name: &str, children: Vec<GameObjectNode>) -> GameObjectNode {
@@ -848,10 +849,12 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
         ThemePreset::Noir,
         Arc::new(AtomicBool::new(false)),
     );
+    app.layout.apply_preset(LayoutPreset::Default);
 
     // Calling sync_from_shared_and_bridge(false) (as viewport_routing does before Frame 1 /
     // when macOS Metal surface is occluded) immediately enqueues initial hierarchy & asset loads
-    // and populates active_scene_label() from StatusSnapshot before SceneTree arrives.
+    // over the direct binary native-FFI channel (zero JSON-RPC tools!) and populates
+    // active_scene_label() from StatusSnapshot before SceneTree arrives.
     app.sync_from_shared_and_bridge(false);
     assert_eq!(app.state.active_scene_label(), "DemoScene*");
 
@@ -859,29 +862,424 @@ fn sync_populates_scene_label_and_avoids_hierarchy_dump_on_inspector_revision() 
     while let Some(req) = bridge.pop_request() {
         initial_tools.push(req.tool);
     }
-    assert!(initial_tools.contains(&"scene_hierarchy".to_string()));
-    assert!(initial_tools.contains(&"asset_list".to_string()));
+    let mut initial_native = Vec::new();
+    while let Some(req) = bridge.pop_native_read() {
+        initial_native.push(req);
+    }
+    assert!(initial_native.contains(&NativeGuiRequest::Hierarchy));
+    assert!(
+        initial_native
+            .iter()
+            .any(|r| matches!(r, NativeGuiRequest::AssetList { .. }))
+    );
+    for forbidden in [
+        "scene_hierarchy",
+        "asset_list",
+        "transform_get",
+        "property_get",
+        "_editor_gui_inspector",
+        "_editor_gui_windows",
+        "runtime_stats",
+    ] {
+        assert!(
+            !initial_tools.iter().any(|t| t == forbidden),
+            "GUI panel read `{forbidden}` must not route through JSON-RPC"
+        );
+    }
 
-    // Inspector-only revision (e.g. transform_set / property_set) refreshes Inspector without
-    // triggering a full scene_hierarchy JSON dump.
-    bridge.shared().update_snapshot(|snap| {
-        snap.active_selection_id = Some("go:1".into());
-        snap.selected_ids = vec!["go:1".into()];
+    // Complete initial Hierarchy load so subsequent inspector revisions do not re-fetch Hierarchy.
+    bridge.push_native_response(NativeGuiResponse::Hierarchy {
+        scenes: vec![SceneTree {
+            name: "DemoScene".into(),
+            path: "Assets/DemoScene.unity".into(),
+            is_loaded: true,
+            is_active: true,
+            roots: vec![GameObjectNode {
+                id: "obj:1:42".into(),
+                instance_id: 42,
+                name: "Actor".into(),
+                active_self: true,
+                active_in_hierarchy: true,
+                components: vec![ComponentSummary {
+                    id: "obj:1:43".into(),
+                    type_name: "UnityEngine.Light".into(),
+                    short_name: "Light".into(),
+                    enabled: Some(true),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        elapsed: Duration::from_millis(1),
     });
-    app.state.hierarchy_dirty = false;
+    bridge.shared().update_snapshot(|snap| {
+        snap.active_selection_id = Some("obj:1:42".into());
+        snap.selected_ids = vec!["obj:1:42".into()];
+    });
     app.sync_from_shared_and_bridge(false);
     while bridge.pop_request().is_some() {}
+    while bridge.pop_native_read().is_some() {}
+    // Complete in-flight inspector read before bumping inspector revision.
+    bridge.push_native_response(NativeGuiResponse::InspectorTransform {
+        go_id: "obj:1:42".into(),
+        transform: None,
+    });
+    app.sync_shared_and_responses(false);
 
+    // Inspector-only revision (e.g. transform_set / property_set) refreshes Inspector over direct
+    // binary FFI without triggering any Hierarchy refresh or JSON-RPC calls.
     app.state.hierarchy_dirty = false;
     app.state.inspector_dirty = false;
     bridge.bump_inspector_revision();
     app.sync_from_shared_and_bridge(false);
-    let mut after_insp = Vec::new();
+    let mut after_insp_json = Vec::new();
     while let Some(req) = bridge.pop_request() {
-        after_insp.push(req.tool);
+        after_insp_json.push(req.tool);
     }
-    assert!(after_insp.contains(&"transform_get".to_string()));
-    assert!(!after_insp.contains(&"scene_hierarchy".to_string()));
+    let mut after_insp_native = Vec::new();
+    while let Some(req) = bridge.pop_native_read() {
+        after_insp_native.push(req);
+    }
+    assert!(after_insp_native.iter().any(|r| matches!(
+        r,
+        NativeGuiRequest::InspectorTransform {
+            instance_id: 42,
+            ..
+        }
+    )));
+    assert!(after_insp_native.iter().any(|r| matches!(
+        r,
+        NativeGuiRequest::InspectorProps {
+            instance_id: 43,
+            ..
+        }
+    )));
+    assert!(after_insp_native.iter().any(|r| matches!(
+        r,
+        NativeGuiRequest::InspectorCustomGui {
+            instance_id: 43,
+            ..
+        }
+    )));
+    assert!(!after_insp_native.contains(&NativeGuiRequest::Hierarchy));
+    assert!(after_insp_json.is_empty());
+}
+
+#[test]
+fn play_mode_no_hierarchy_polling_storm_when_revision_unchanged() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+
+    // Enter Play Mode and complete the initial Play Hierarchy load.
+    shared.update_snapshot(|snap| {
+        snap.is_playing = true;
+        snap.is_paused = false;
+        snap.session_generation = 2;
+    });
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_read().is_some() {}
+    bridge.push_native_response(NativeGuiResponse::Hierarchy {
+        scenes: vec![SceneTree {
+            name: "Main".into(),
+            is_loaded: true,
+            is_active: true,
+            roots: vec![node("Hero", vec![])],
+            ..Default::default()
+        }],
+        elapsed: Duration::from_millis(2),
+    });
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_read().is_some() {}
+
+    // Simulate 10 slow frames (each > 250 ms — the old death-spiral threshold) with ZERO
+    // structural hierarchy changes: ZERO Hierarchy or scene_hierarchy requests may fire!
+    for _ in 0..10 {
+        app.state.last_play_refresh = Instant::now() - Duration::from_secs(2);
+        app.last_hierarchy_completed = Instant::now() - Duration::from_secs(2);
+        app.sync_from_shared_and_bridge(false);
+        while let Some(req) = bridge.pop_native_read() {
+            assert_ne!(
+                req,
+                NativeGuiRequest::Hierarchy,
+                "Steady Play Mode must never poll Hierarchy when hierarchy_revision is unchanged"
+            );
+        }
+        while let Some(req) = bridge.pop_request() {
+            assert_ne!(req.tool, "scene_hierarchy");
+            assert_ne!(req.tool, "_editor_gui_windows");
+            assert_ne!(req.tool, "runtime_stats");
+        }
+    }
+}
+
+#[test]
+fn play_mode_refreshes_hierarchy_on_structural_revision_and_defers_when_hidden() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+
+    shared.update_snapshot(|snap| {
+        snap.is_playing = true;
+        snap.is_paused = false;
+        snap.session_generation = 2;
+    });
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_native_read().is_some() {}
+    bridge.push_native_response(NativeGuiResponse::Hierarchy {
+        scenes: vec![SceneTree {
+            name: "Main".into(),
+            is_loaded: true,
+            is_active: true,
+            roots: vec![node("Hero", vec![])],
+            ..Default::default()
+        }],
+        elapsed: Duration::from_millis(5),
+    });
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_native_read().is_some() {}
+
+    // 1. Structural change in Play Mode with Hierarchy tab visible -> refreshes promptly once
+    //    past cooldown, and in-flight guard blocks duplicate requests until completion.
+    app.last_hierarchy_completed = Instant::now() - Duration::from_secs(1);
+    bridge.bump_hierarchy_revision();
+    app.sync_from_shared_and_bridge(false);
+    let mut reads = Vec::new();
+    while let Some(r) = bridge.pop_native_read() {
+        reads.push(r);
+    }
+    assert!(reads.contains(&NativeGuiRequest::Hierarchy));
+
+    // Another bump while previous Hierarchy read is still in flight must NOT queue a second one.
+    bridge.bump_hierarchy_revision();
+    app.sync_from_shared_and_bridge(false);
+    while let Some(r) = bridge.pop_native_read() {
+        assert_ne!(r, NativeGuiRequest::Hierarchy);
+    }
+
+    // Complete in-flight read (taking 100 ms -> adaptive cooldown = 1000 ms).
+    bridge.push_native_response(NativeGuiResponse::Hierarchy {
+        scenes: vec![SceneTree {
+            name: "Main".into(),
+            is_loaded: true,
+            is_active: true,
+            roots: vec![node("Hero", vec![]), node("Spawned", vec![])],
+            ..Default::default()
+        }],
+        elapsed: Duration::from_millis(100),
+    });
+    app.sync_shared_and_responses(false);
+    assert_eq!(
+        play_hierarchy_cooldown(Duration::from_millis(100)),
+        Duration::from_millis(1000)
+    );
+    assert_eq!(
+        play_hierarchy_cooldown(Duration::from_millis(1)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        play_hierarchy_cooldown(Duration::from_secs(2)),
+        Duration::from_millis(5000)
+    );
+
+    // 2. Maximize Game tab (hides Hierarchy) -> structural changes defer until restored!
+    app.layout.toggle_maximize_tab(EditorTab::Game);
+    assert!(!app.layout.is_tab_visible(&EditorTab::Hierarchy));
+    app.last_hierarchy_completed = Instant::now() - Duration::from_secs(10);
+    bridge.bump_hierarchy_revision();
+    app.sync_from_shared_and_bridge(false);
+    while let Some(r) = bridge.pop_native_read() {
+        assert_ne!(
+            r,
+            NativeGuiRequest::Hierarchy,
+            "Hidden Hierarchy tab must not fetch snapshots in Play Mode"
+        );
+    }
+
+    // Restore layout -> deferred structural change flushes immediately!
+    app.layout.restore_from_maximize();
+    assert!(app.layout.is_tab_visible(&EditorTab::Hierarchy));
+    app.sync_from_shared_and_bridge(false);
+    let mut restored_reads = Vec::new();
+    while let Some(r) = bridge.pop_native_read() {
+        restored_reads.push(r);
+    }
+    assert!(restored_reads.contains(&NativeGuiRequest::Hierarchy));
+}
+
+#[test]
+fn no_double_sync_dispatch_within_single_frame() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+
+    // Complete initial setup cleanly.
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_request().is_some() {}
+    while bridge.pop_native_read().is_some() {}
+    bridge.push_native_response(NativeGuiResponse::Hierarchy {
+        scenes: vec![SceneTree {
+            name: "Main".into(),
+            is_loaded: true,
+            is_active: true,
+            roots: vec![node("Root", vec![])],
+            ..Default::default()
+        }],
+        elapsed: Duration::from_millis(1),
+    });
+    app.sync_shared_and_responses(false);
+    app.pre_frame_dispatched = false;
+
+    // Frame start (viewport_routing): dispatches once and marks `pre_frame_dispatched = true`.
+    bridge.set_has_custom_windows(true);
+    app.state.last_custom_window_poll = Instant::now() - Duration::from_secs(1);
+    app.sync_from_shared_and_bridge(false);
+    assert!(app.pre_frame_dispatched);
+    let mut pre_reads = Vec::new();
+    while let Some(r) = bridge.pop_native_read() {
+        pre_reads.push(r);
+    }
+    assert_eq!(pre_reads, vec![NativeGuiRequest::CustomWindowsList]);
+
+    // Simulate response arriving before render() in the same frame, with poll timer expired again
+    // (as happens whenever a game frame takes > 250 ms).
+    bridge.push_native_response(NativeGuiResponse::CustomWindowsList { windows: vec![] });
+    app.state.last_custom_window_poll = Instant::now() - Duration::from_secs(1);
+
+    // Post-frame (render): drains response, sees pre_frame_dispatched == true, does NOT dispatch a
+    // second poll in the same frame, and resets pre_frame_dispatched for the next frame.
+    app.sync_shared_and_responses(true);
+    if !app.pre_frame_dispatched {
+        app.dispatch_bridge_requests();
+    }
+    app.pre_frame_dispatched = false;
+    assert!(
+        bridge.pop_native_read().is_none(),
+        "render() must not dispatch a second round of bridge polls in the same frame"
+    );
+}
+
+#[test]
+fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+
+    // In Edit Mode (Default layout), Scene tab is active and has a live viewport rect from the
+    // previous frame.
+    app.state.scene_viewport_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0)));
+    app.sync_from_shared_and_bridge(false);
+    while bridge.pop_request().is_some() {}
+
+    // Enter Play Mode (PlayFocused switches the shared Scene/Game leaf to Game immediately).
+    // Even though scene_viewport_rect still holds last Edit frame's rect before ui_frame runs,
+    // renderSceneInPlayMode must stay FALSE on Frame 1!
+    shared.update_snapshot(|snap| {
+        snap.is_playing = true;
+        snap.is_paused = false;
+    });
+    app.sync_from_shared_and_bridge(false);
+    assert!(!app.layout.is_tab_visible(&EditorTab::Scene));
+    assert!(app.state.scene_viewport_rect.is_none());
+    while let Some(req) = bridge.pop_request() {
+        if req.tool == "editor_camera_set" {
+            assert_eq!(
+                req.arguments["renderSceneInPlayMode"],
+                json!(false),
+                "Hidden Scene tab must NEVER enable renderSceneInPlayMode"
+            );
+        }
+    }
+
+    // Switching to TwoByThree (Scene and Game visible side-by-side) enables renderSceneInPlayMode.
+    app.layout.apply_preset(LayoutPreset::TwoByThree);
+    assert!(app.layout.is_tab_visible(&EditorTab::Scene));
+    app.sync_from_shared_and_bridge(false);
+    let mut saw_scene_on = false;
+    while let Some(req) = bridge.pop_request() {
+        if req.tool == "editor_camera_set" && req.arguments["renderSceneInPlayMode"] == json!(true)
+        {
+            saw_scene_on = true;
+        }
+    }
+    assert!(saw_scene_on);
+
+    // Maximizing Game hides Scene again -> immediately turns renderSceneInPlayMode back OFF.
+    app.layout.toggle_maximize_tab(EditorTab::Game);
+    assert!(!app.layout.is_tab_visible(&EditorTab::Scene));
+    app.sync_from_shared_and_bridge(false);
+    let mut saw_scene_off = false;
+    while let Some(req) = bridge.pop_request() {
+        if req.tool == "editor_camera_set" && req.arguments["renderSceneInPlayMode"] == json!(false)
+        {
+            saw_scene_off = true;
+        }
+    }
+    assert!(saw_scene_off);
+}
+
+#[test]
+fn zero_custom_window_and_hidden_stats_polling() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared);
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    app.layout.apply_preset(LayoutPreset::Default);
+
+    // Default layout has no Profiler/FrameDebugger tab open and no custom EditorWindows open.
+    app.state.last_custom_window_poll = Instant::now() - Duration::from_secs(5);
+    app.last_runtime_stats_poll = Instant::now() - Duration::from_secs(5);
+    app.sync_from_shared_and_bridge(false);
+    while let Some(req) = bridge.pop_native_read() {
+        assert_ne!(req, NativeGuiRequest::CustomWindowsList);
+        assert_ne!(req, NativeGuiRequest::RuntimeStats);
+    }
+    while let Some(req) = bridge.pop_request() {
+        assert_ne!(req.tool, "_editor_gui_windows");
+        assert_ne!(req.tool, "runtime_stats");
+    }
+
+    // Opening Profiler tab + custom window flag triggers strictly native binary reads (zero JSON).
+    app.layout.focus_or_open(EditorTab::Profiler);
+    bridge.set_has_custom_windows(true);
+    app.state.last_custom_window_poll = Instant::now() - Duration::from_secs(5);
+    app.last_runtime_stats_poll = Instant::now() - Duration::from_secs(5);
+    app.sync_from_shared_and_bridge(false);
+    let mut native = Vec::new();
+    while let Some(r) = bridge.pop_native_read() {
+        native.push(r);
+    }
+    assert!(native.contains(&NativeGuiRequest::CustomWindowsList));
+    assert!(native.contains(&NativeGuiRequest::RuntimeStats));
+    while let Some(req) = bridge.pop_request() {
+        assert_ne!(req.tool, "_editor_gui_windows");
+        assert_ne!(req.tool, "runtime_stats");
+    }
 }
 
 #[test]

@@ -655,39 +655,24 @@ pub fn show_frame_debugger(ui: &mut Ui, state: &mut EditorState, bridge: &Editor
         {
             state.frame_debugger_enabled = !state.frame_debugger_enabled;
             if state.frame_debugger_enabled {
-                bridge.request("runtime_stats", json!({}), RequestTag::RuntimeStats);
+                bridge.request_native(crate::bridge::NativeGuiRequest::RuntimeStats);
             }
         }
         if ui.small_button("Refresh").clicked() {
-            bridge.request("runtime_stats", json!({}), RequestTag::RuntimeStats);
+            bridge.request_native(crate::bridge::NativeGuiRequest::RuntimeStats);
         }
     });
 
-    let stats = &state.runtime_stats_raw;
-    let draw_calls = stats
-        .get("rendering")
-        .and_then(|r| r.get("drawCalls"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let set_pass = stats
-        .get("rendering")
-        .and_then(|r| r.get("setPassCalls"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let triangles = stats
-        .get("rendering")
-        .and_then(|r| r.get("triangles"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let batches = stats
-        .get("rendering")
-        .and_then(|r| r.get("batches"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(draw_calls);
-    let active_cameras = stats
-        .get("activeCameraCount")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let stats = &state.runtime_stats;
+    let draw_calls = u64::from(stats.draw_calls);
+    let set_pass = u64::from(stats.set_pass_calls);
+    let triangles = stats.triangles;
+    let batches = if stats.batches > 0 {
+        u64::from(stats.batches)
+    } else {
+        draw_calls
+    };
+    let active_cameras = u64::from(stats.active_camera_count);
 
     // Top metric tiles
     egui::Frame::NONE
@@ -1916,7 +1901,7 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
             state.profiler_selected_idx = None;
         }
         if ui.small_button("Sample").clicked() {
-            bridge.request("runtime_stats", json!({}), RequestTag::RuntimeStats);
+            bridge.request_native(crate::bridge::NativeGuiRequest::RuntimeStats);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
@@ -1970,49 +1955,20 @@ pub fn show_profiler(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge
                             memory_mb: 0.0,
                         });
 
-                    let stats = &state.runtime_stats_raw;
-                    let heap_mb = stats
-                        .get("managedHeapMb")
-                        .and_then(|v| v.as_f64())
-                        .or_else(|| {
-                            stats
-                                .get("memory")
-                                .and_then(|m| m.get("totalAllocatedMb"))
-                                .and_then(|v| v.as_f64())
-                        })
-                        .unwrap_or(sample.memory_mb as f64);
-                    let gc0 = stats
-                        .get("gcGen0Collections")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let gc1 = stats
-                        .get("gcGen1Collections")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let gc2 = stats
-                        .get("gcGen2Collections")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let go_count = stats
-                        .get("gameObjectCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let rb_count = stats
-                        .get("rigidbodyCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let cam_count = stats
-                        .get("activeCameraCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let audio_playing = stats
-                        .get("playingAudioSourceCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let frame_count = stats
-                        .get("frameCount")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
+                    let stats = &state.runtime_stats;
+                    let heap_mb = if stats.managed_heap_mb > 0.0 {
+                        stats.managed_heap_mb
+                    } else {
+                        f64::from(sample.memory_mb)
+                    };
+                    let gc0 = u64::from(stats.gc_gen0);
+                    let gc1 = u64::from(stats.gc_gen1);
+                    let gc2 = u64::from(stats.gc_gen2);
+                    let go_count = u64::from(stats.game_object_count);
+                    let rb_count = u64::from(stats.rigidbody_count);
+                    let cam_count = u64::from(stats.active_camera_count);
+                    let audio_playing = u64::from(stats.playing_audio_source_count);
+                    let frame_count = u64::from(stats.frame_count);
 
                     ui.columns(2, |cols| {
                         egui::Frame::NONE

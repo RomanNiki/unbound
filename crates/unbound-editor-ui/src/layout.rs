@@ -150,6 +150,23 @@ impl EditorDockLayout {
         self.dock_state = build_preset(preset);
     }
 
+    /// Returns `true` when `tab` is currently the active (visible) tab of any dock leaf.
+    pub fn is_tab_visible(&self, tab: &EditorTab) -> bool {
+        self.dock_state
+            .iter_leaves()
+            .any(|(_, leaf)| leaf.tabs.get(leaf.active.0) == Some(tab))
+    }
+
+    /// Returns `true` when a custom `EditorWindow` tab with `window_id` is currently active/visible.
+    pub fn is_custom_window_visible(&self, window_id: &str) -> bool {
+        self.dock_state.iter_leaves().any(|(_, leaf)| {
+            matches!(
+                leaf.tabs.get(leaf.active.0),
+                Some(EditorTab::CustomWindow { window_id: id, .. }) if id == window_id
+            )
+        })
+    }
+
     /// Focuses `tab` if it is already open, or opens it into the appropriate dock leaf.
     pub fn focus_or_open(&mut self, tab: EditorTab) {
         if self.maximized_tab.is_some() {

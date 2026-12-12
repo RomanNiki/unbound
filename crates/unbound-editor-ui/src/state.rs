@@ -444,6 +444,31 @@ pub struct ObjectPickerState {
     pub results: Vec<AssetEntry>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RuntimeStatsData {
+    pub draw_calls: u32,
+    pub batches: u32,
+    pub set_pass_calls: u32,
+    pub triangles: u64,
+    pub vertices: u64,
+    pub managed_heap_mb: f64,
+    pub fps: f32,
+    pub frame_time_ms: f32,
+    pub delta_time_ms: f32,
+    pub frame_count: u32,
+    pub gc_gen0: u32,
+    pub gc_gen1: u32,
+    pub gc_gen2: u32,
+    pub game_object_count: u32,
+    pub active_camera_count: u32,
+    pub active_audio_source_count: u32,
+    pub playing_audio_source_count: u32,
+    pub rigidbody_count: u32,
+    pub rigidbody2d_count: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProfilerSample {
     pub fps: f32,
@@ -491,8 +516,11 @@ pub struct EditorState {
     pub last_seen_mutation_rev: u64,
     pub last_seen_inspector_rev: u64,
     pub last_seen_asset_rev: u64,
+    pub last_seen_hierarchy_rev: u64,
     pub last_seen_generation: u64,
     pub last_play_refresh: Instant,
+    pub last_play_inspector_refresh: Instant,
+    pub last_console_error_total: usize,
 
     // Tools & Viewport Controls
     pub active_tool: EditorTool,
@@ -655,7 +683,7 @@ pub struct EditorState {
     pub animator_pan: egui::Vec2,
     pub animator_zoom: f32,
     pub animator_selected_state: Option<String>,
-    pub runtime_stats_raw: Value,
+    pub runtime_stats: RuntimeStatsData,
     pub profiler_history: VecDeque<ProfilerSample>,
     pub profiler_recording: bool,
     pub profiler_selected_idx: Option<usize>,
@@ -712,8 +740,11 @@ impl EditorState {
             last_seen_mutation_rev: 0,
             last_seen_inspector_rev: 0,
             last_seen_asset_rev: 0,
+            last_seen_hierarchy_rev: 0,
             last_seen_generation: 0,
             last_play_refresh: now,
+            last_play_inspector_refresh: now,
+            last_console_error_total: 0,
             active_tool: EditorTool::Move,
             pivot_mode: PivotMode::Pivot,
             pivot_space: PivotSpace::Local,
@@ -862,7 +893,7 @@ impl EditorState {
             animator_pan: egui::Vec2::ZERO,
             animator_zoom: 1.0,
             animator_selected_state: None,
-            runtime_stats_raw: Value::Null,
+            runtime_stats: RuntimeStatsData::default(),
             profiler_history: VecDeque::with_capacity(240),
             profiler_recording: true,
             profiler_selected_idx: None,
