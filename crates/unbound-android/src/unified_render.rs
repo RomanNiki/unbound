@@ -1,0 +1,598 @@
+//! Unified Android rendering runtime backed by `unbound-render` (`GpuBackend` + `UnityRenderer` +
+//! `SurfacePresenter`) and host-precompiled `shaders.ushader` bundles on Vulkan / OpenGL ES 3.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::Result;
+use unbound_render::protocol::{MaterialPacket, MeshPacket, TexturePacket, owned};
+use unbound_shaders::bundle::{PrecompiledShaderBundle, PrecompiledShaderIndex};
+
+#[cfg(target_os = "android")]
+use crate::asset_pack::AndroidPackManifest;
+#[cfg(target_os = "android")]
+use crate::managed_host::AndroidGpuIdentity;
+#[cfg(target_os = "android")]
+use crate::plugins;
+#[cfg(target_os = "android")]
+use unbound_render::{
+    backend::GpuBackend,
+    device::RenderResources,
+    executor::Presented,
+    ffi as render_ffi,
+    protocol::RenderBackend,
+    surface::{PresentMode, SurfacePresenter},
+};
+#[cfg(target_os = "android")]
+use winit::platform::android::activity::AndroidApp;
+#[cfg(target_os = "android")]
+use winit::window::Window;
+
+#[derive(Default)]
+struct PrecompiledHolder {
+    shader_names: Vec<String>,
+    precompiled: Option<Arc<PrecompiledShaderIndex>>,
+}
+
+static PRECOMPILED: OnceLock<Mutex<PrecompiledHolder>> = OnceLock::new();
+
+fn precompiled_state() -> &'static Mutex<PrecompiledHolder> {
+    PRECOMPILED.get_or_init(|| Mutex::new(PrecompiledHolder::default()))
+}
+
+#[cfg(target_os = "android")]
+struct GlobalAndroidRender {
+    backend: Arc<GpuBackend>,
+    latest: Arc<Mutex<Option<Presented>>>,
+    installed: bool,
+}
+
+#[cfg(target_os = "android")]
+impl Default for GlobalAndroidRender {
+    fn default() -> Self {
+        let backend = Arc::new(GpuBackend::new());
+        backend.enable_direct_mode();
+        Self {
+            backend,
+            latest: Arc::new(Mutex::new(None)),
+            installed: false,
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+static GLOBAL_RENDER: OnceLock<Mutex<GlobalAndroidRender>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn global_render() -> &'static Mutex<GlobalAndroidRender> {
+    GLOBAL_RENDER.get_or_init(|| Mutex::new(GlobalAndroidRender::default()))
+}
+
+#[cfg(target_os = "android")]
+fn backend_arc() -> Arc<GpuBackend> {
+    global_render()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .backend
+        .clone()
+}
+
+/// Decodes `shaders.ushader` bytes into the precompiled shader index and seeds `GpuBackend`'s
+/// `Resolver` so `Shader.Find` / `shader-passes` work immediately.
+pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> {
+    let bundle = PrecompiledShaderBundle::decode(bytes)?;
+    let shader_count = bundle.shaders.len();
+    let variant_count = bundle.variants.len();
+    let shader_names: Vec<String> = bundle.shaders.iter().map(|s| s.name.clone()).collect();
+    #[cfg(target_os = "android")]
+    let resolver = unbound_shaders::materials::Resolver::new(bundle.build_shader_index(Some(
+        unbound_shaders::shaderlab::SelectionRules::Unity6000_0,
+    )));
+    let index = Arc::new(PrecompiledShaderIndex::from_bundle(bundle));
+    {
+        let mut holder = precompiled_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        holder.shader_names = shader_names;
+        holder.precompiled = Some(index);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        backend.set_resolver(resolver);
+    }
+    Ok((shader_count, variant_count))
+}
+
+#[cfg(target_os = "android")]
+fn load_precompiled_shaders_from_apk(android_app: &AndroidApp) {
+    use std::ffi::CString;
+    let Ok(cname) = CString::new("unbound/shaders.ushader") else {
+        return;
+    };
+    let Some(mut asset) = android_app.asset_manager().open(&cname) else {
+        crate::android_log_warn("Unbound: assets/unbound/shaders.ushader not found in APK");
+        return;
+    };
+    match asset.buffer() {
+        Ok(bytes) => match install_precompiled_bundle_bytes(bytes) {
+            Ok((shaders, variants)) => {
+                crate::android_log_info(&format!(
+                    "Unbound: loaded precompiled shader bundle (shaders={shaders}, variants={variants})"
+                ));
+            }
+            Err(err) => {
+                crate::android_log_error(&format!(
+                    "Unbound: failed decoding shaders.ushader: {err:#}"
+                ));
+            }
+        },
+        Err(err) => {
+            crate::android_log_error(&format!(
+                "Unbound: failed reading shaders.ushader from APK: {err}"
+            ));
+        }
+    }
+}
+
+/// Lists all shader names present in the loaded `shaders.ushader` bundle.
+pub fn precompiled_shader_names() -> Vec<String> {
+    precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .shader_names
+        .clone()
+}
+
+/// Looks up a shader GUID from the loaded `shaders.ushader` bundle.
+pub fn precompiled_shader_guid(name: &str) -> Option<String> {
+    precompiled_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .precompiled
+        .as_ref()
+        .and_then(|idx| idx.shader_guid(name))
+        .map(str::to_string)
+}
+
+/// Uploads an imported texture directly into `GpuBackend` (called by `unbound_android_import_texture`).
+pub fn upload_imported_texture(handle: u64, texture: owned::Texture) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        backend.upload_texture(handle, texture);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, texture);
+}
+
+/// Dispatches rendering RPCs (`shader-passes`, `shader-list`, `shader-warmup`, `graphics-fence`,
+/// `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`).
+pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>> {
+    if method == "shader-list" {
+        let names = precompiled_shader_names();
+        return Some(Ok(serde_json::json!(names).to_string()));
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::handle_render_call(&backend, method, request)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (method, request);
+        None
+    }
+}
+
+/// Unified Android surface + `unbound-render` host driven by `UnboundAndroidApp`.
+#[cfg(target_os = "android")]
+pub struct AndroidUnifiedRenderer {
+    resources: RenderResources,
+    presenter: SurfacePresenter,
+    gpu_identity: AndroidGpuIdentity,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidUnifiedRenderer {
+    pub fn new(
+        window: Arc<Window>,
+        android_app: &AndroidApp,
+        manifest: &AndroidPackManifest,
+    ) -> Result<Self> {
+        load_precompiled_shaders_from_apk(android_app);
+
+        let size = window.inner_size();
+        let w = size.width.max(1);
+        let h = size.height.max(1);
+        let cache_dir = android_app.internal_data_path();
+
+        let backend_order = select_backend_order(&manifest.graphics_apis);
+        let mut last_err = None;
+        let mut created = None;
+        for backends in backend_order {
+            let win = window.clone();
+            match unbound_render::device::initialize_mobile_surface_renderer(
+                backends,
+                |instance| instance.create_surface(win).map_err(anyhow::Error::from),
+                cache_dir.as_deref(),
+            ) {
+                Ok(pair) => {
+                    created = Some(pair);
+                    break;
+                }
+                Err(err) => {
+                    crate::android_log_warn(&format!(
+                        "Unbound: mobile backend {backends:?} unavailable: {err:#}"
+                    ));
+                    last_err = Some(err);
+                }
+            }
+        }
+        let (resources, surface) = created.ok_or_else(|| {
+            last_err.unwrap_or_else(|| anyhow::anyhow!("no compatible Android GPU backend"))
+        })?;
+
+        let (gfx_dev, renderer_id, device_type_name) = match resources.adapter_info.backend {
+            wgpu::Backend::Vulkan => (
+                unbound_graphics::GraphicsDevice::Vulkan,
+                unbound_plugin_api::RENDERER_VULKAN,
+                "Vulkan",
+            ),
+            _ => (
+                unbound_graphics::GraphicsDevice::OpenGLCore,
+                unbound_plugin_api::RENDERER_OPENGLES30,
+                "OpenGLES3",
+            ),
+        };
+        unbound_graphics::set_current_device(gfx_dev);
+        plugins::init_graphics_interface(renderer_id);
+        if resources.adapter_info.backend == wgpu::Backend::Vulkan {
+            expose_vulkan_handles(&resources.device, &resources.queue);
+        }
+
+        let presenter = SurfacePresenter::new(&resources, surface, (w, h), PresentMode::AutoVsync)?;
+
+        {
+            let mut global = global_render().lock().unwrap_or_else(|e| e.into_inner());
+            if !global.installed {
+                let precompiled = precompiled_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .precompiled
+                    .clone();
+                global.backend.enable_direct_mode();
+                let _caps = unbound_render::install_unity_renderer(
+                    &resources,
+                    &global.backend,
+                    &[],
+                    None,
+                    precompiled,
+                    global.latest.clone(),
+                    None,
+                    false,
+                );
+                global.installed = true;
+            }
+        }
+
+        let info = &resources.adapter_info;
+        let gpu_identity = AndroidGpuIdentity {
+            device_type: device_type_name,
+            name: info.name.clone(),
+            vendor: format!("0x{:04x}", info.vendor),
+            version: if info.driver_info.is_empty() {
+                format!("{:?}", info.backend)
+            } else {
+                info.driver_info.clone()
+            },
+            vendor_id: info.vendor as i32,
+            device_id: info.device as i32,
+        };
+
+        Ok(Self {
+            resources,
+            presenter,
+            gpu_identity,
+        })
+    }
+
+    pub fn backend(&self) -> wgpu::Backend {
+        self.resources.adapter_info.backend
+    }
+
+    pub fn gpu_identity(&self) -> &AndroidGpuIdentity {
+        &self.gpu_identity
+    }
+
+    pub fn surface_size(&self) -> (u32, u32) {
+        self.presenter.surface_size()
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.presenter.resize(width, height);
+    }
+
+    pub fn suspend_surface(&mut self) {
+        plugins::notify_before_reset();
+        self.presenter.suspend_surface();
+    }
+
+    pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<()> {
+        let size = window.inner_size();
+        let surface = self.resources.instance.create_surface(window)?;
+        self.presenter
+            .recreate_surface(surface, (size.width.max(1), size.height.max(1)))?;
+        plugins::notify_after_reset();
+        Ok(())
+    }
+
+    pub fn render_frame(&mut self) -> Result<()> {
+        let frame = {
+            let global = global_render().lock().unwrap_or_else(|e| e.into_inner());
+            global
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        let _ = self.presenter.present_frame(frame.as_ref(), |_| {});
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for AndroidUnifiedRenderer {
+    fn drop(&mut self) {
+        if self.resources.adapter_info.backend == wgpu::Backend::Vulkan {
+            plugins::vulkan::detach_device();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn select_backend_order(apis: &[String]) -> Vec<wgpu::Backends> {
+    let mut order = Vec::new();
+    for api in apis {
+        let b = match api.to_ascii_lowercase().as_str() {
+            "vulkan" => Some(wgpu::Backends::VULKAN),
+            "opengles3" | "gles3" | "gles" | "opengl" => Some(wgpu::Backends::GL),
+            _ => None,
+        };
+        if let Some(b) = b
+            && !order.contains(&b)
+        {
+            order.push(b);
+        }
+    }
+    if order.is_empty() {
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+    } else {
+        order
+    }
+}
+
+#[cfg(target_os = "android")]
+fn expose_vulkan_handles(device: &wgpu::Device, queue: &wgpu::Queue) {
+    use ash::vk;
+    use plugins::vulkan::UnityVulkanInstance;
+    use wgpu::hal::api::Vulkan;
+
+    let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
+        return;
+    };
+    let Some(queue_hal) = (unsafe { queue.as_hal::<Vulkan>() }) else {
+        return;
+    };
+    let raw_device = hal.raw_device().clone();
+    let family = hal.queue_family_index();
+    let pipeline_cache =
+        unsafe { raw_device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+            .unwrap_or_default();
+    let command_pool = unsafe {
+        raw_device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(family)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+            None,
+        )
+    }
+    .unwrap_or_default();
+
+    let shared = hal.shared_instance();
+    let handles = UnityVulkanInstance {
+        pipeline_cache,
+        instance: shared.raw_instance().handle(),
+        physical_device: hal.raw_physical_device(),
+        device: raw_device.handle(),
+        graphics_queue: queue_hal.as_raw(),
+        get_instance_proc_addr: Some(shared.entry().static_fn().get_instance_proc_addr),
+        queue_family_index: family,
+        reserved: [0; 8],
+    };
+    plugins::vulkan::attach_device(raw_device, command_pool, pipeline_cache);
+    plugins::vulkan::provide(handles);
+}
+
+// =========================================================================
+// C ABI exports wired directly into Unbound.AndroidHost's NativeApi table
+// =========================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_submit_commands(bytes: *const u8, length: i64) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe { render_ffi::submit_commands(&backend, bytes, length) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (bytes, length);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_submit_commands_ex(
+    bytes: *const u8,
+    length: i64,
+    end_frames: i32,
+    flags: u32,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe { render_ffi::submit_commands_ex(&backend, bytes, length, end_frames, flags) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (bytes, length, end_frames, flags);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_upload_mesh(handle: u64, mesh: *const MeshPacket) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe { render_ffi::upload_mesh(&backend, handle, mesh) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, mesh);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_release_mesh(handle: u64) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::release_mesh(&backend, handle);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = handle;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_upload_texture(
+    handle: u64,
+    texture: *const TexturePacket,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe { render_ffi::upload_texture(&backend, handle, texture) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, texture);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_release_texture(handle: u64) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::release_texture(&backend, handle);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = handle;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_update_material(
+    handle: u64,
+    material: *const MaterialPacket,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        unsafe { render_ffi::update_material(&backend, handle, material) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (handle, material);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_release_material(handle: u64) {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::release_material(&backend, handle);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = handle;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_read_pixels(
+    texture: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    float: i32,
+    out: *mut crate::managed_host::NativeBuffer,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        if let Some(bytes) =
+            render_ffi::read_pixels(&backend, texture, x, y, width, height, float != 0)
+        {
+            unsafe { *out = crate::managed_host::NativeBuffer::from_vec(bytes) };
+            return 1;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (texture, x, y, width, height, float);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_read_texture(
+    texture: u64,
+    mip: i32,
+    layer: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: i32,
+    out: *mut crate::managed_host::NativeBuffer,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        if let Some(bytes) =
+            render_ffi::read_texture(&backend, texture, mip, layer, x, y, width, height, flags)
+        {
+            unsafe { *out = crate::managed_host::NativeBuffer::from_vec(bytes) };
+            return 1;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (texture, mip, layer, x, y, width, height, flags);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_read_buffer(
+    buffer: u64,
+    offset: i64,
+    size: i64,
+    out: *mut crate::managed_host::NativeBuffer,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        if let Some(bytes) = render_ffi::read_buffer(&backend, buffer, offset, size) {
+            unsafe { *out = crate::managed_host::NativeBuffer::from_vec(bytes) };
+            return 1;
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (buffer, offset, size);
+    0
+}
