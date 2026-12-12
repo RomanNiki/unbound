@@ -1844,12 +1844,14 @@ impl EditorApp {
             || self.state.add_component_open
             || self.state.object_picker.is_some();
 
-        let scene_pointer_active = self.state.scene_viewport_hovered
-            || (self.state.active_viewport_kind == ActiveViewportKind::Scene
-                && self.state.viewport_pointer_dragging);
-        let game_pointer_active = self.state.game_viewport_hovered
-            || (self.state.active_viewport_kind == ActiveViewportKind::Game
-                && self.state.viewport_pointer_dragging);
+        let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene
+            && self.state.viewport_pointer_dragging;
+        let game_dragging = self.state.active_viewport_kind == ActiveViewportKind::Game
+            && self.state.viewport_pointer_dragging;
+        let scene_pointer_active =
+            scene_dragging || (!game_dragging && self.state.scene_viewport_hovered);
+        let game_pointer_active =
+            game_dragging || (!scene_dragging && self.state.game_viewport_hovered);
 
         // During Play Mode (and Paused Play Mode), hovering/dragging or focusing the Scene View
         // (while Game View is neither cursor-locked nor actively interacted with) routes input to
@@ -1943,6 +1945,13 @@ impl EditorApp {
     }
 
     fn ui_frame(&mut self, raw_input: egui::RawInput) -> egui::FullOutput {
+        // Snapshot the previous frame's live viewport geometry and hover state before clearing
+        // them for this UI pass, so shortcut routing knows which viewport the pointer is over
+        // before DockArea::show_inside repopulates the rects.
+        let prev_scene_rect_visible = self.state.scene_viewport_rect.is_some();
+        let prev_scene_hovered = self.state.scene_viewport_hovered;
+        let prev_game_hovered = self.state.game_viewport_hovered;
+
         self.state.scene_viewport_rect = None;
         self.state.game_viewport_rect = None;
         self.state.scene_viewport_hovered = false;
@@ -1956,15 +1965,21 @@ impl EditorApp {
         let full_output = self.ctx.run_ui(raw_input, |ui| {
             let egui_ctx = ui.ctx().clone();
             let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
+            let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene
+                && self.state.viewport_pointer_dragging;
+            let game_dragging = self.state.active_viewport_kind == ActiveViewportKind::Game
+                && self.state.viewport_pointer_dragging;
+            let scene_pointer_active = scene_dragging || (!game_dragging && prev_scene_hovered);
+            let game_pointer_active = game_dragging || (!scene_dragging && prev_game_hovered);
             let scene_owns_play_shortcuts = self.state.status.is_playing
                 && !self.state.cursor_locked
-                && self.state.scene_viewport_rect.is_some()
-                && (self.state.scene_viewport_hovered
-                    || (self.state.scene_viewport_focused && !self.state.game_viewport_hovered));
+                && prev_scene_rect_visible
+                && (scene_pointer_active
+                    || (self.state.scene_viewport_focused && !game_pointer_active));
             let game_owns_input = self.state.status.is_playing
                 && !scene_owns_play_shortcuts
                 && (self.state.game_viewport_focused
-                    || self.state.game_viewport_hovered
+                    || game_pointer_active
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
             shortcut_actions = shortcuts::collect_shortcuts(
                 &egui_ctx,

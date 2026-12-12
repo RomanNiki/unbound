@@ -60,6 +60,19 @@ namespace Unbound.Editor
             if (input == null || !EditorSession.IsPlaying || !EditorSession.InteractiveEditMode)
                 return;
 
+            var prevScreen = Screen.PushTemporarySize(input->ScreenWidth, input->ScreenHeight);
+            try
+            {
+                ProcessPlayModeInputCore(input);
+            }
+            finally
+            {
+                Screen.PopTemporarySize(prevScreen);
+            }
+        }
+
+        static unsafe void ProcessPlayModeInputCore(FrameInput* input)
+        {
             s_PlayInputActive = true;
             var cam = EnsureCamera();
             var camT = cam.transform;

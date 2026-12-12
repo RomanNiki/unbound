@@ -51,18 +51,57 @@ namespace Unbound.Editor
 
             public int CompareTo(PickHit other)
             {
-                if (Source == PickHitSource.RectTransform && other.Source == PickHitSource.RectTransform
-                    && Mathf.Abs(Distance - other.Distance) <= 1e-3f)
+                int cmp = Distance.CompareTo(other.Distance);
+                if (cmp != 0) return cmp;
+                if (Source == PickHitSource.RectTransform && other.Source == PickHitSource.RectTransform)
                 {
-                    // Coplanar UI elements on the same Canvas pick front-to-back (higher draw order first).
                     int uiCmp = other.UiOrder.CompareTo(UiOrder);
                     if (uiCmp != 0) return uiCmp;
                 }
-                int cmp = Distance.CompareTo(other.Distance);
-                if (cmp != 0) return cmp;
                 int a = GameObject != null ? GameObject.GetInstanceID() : 0;
                 int b = other.GameObject != null ? other.GameObject.GetInstanceID() : 0;
                 return a.CompareTo(b);
+            }
+        }
+
+        static readonly IComparer<PickHit> s_CoplanarUiComparer = Comparer<PickHit>.Create(static (a, b) =>
+        {
+            int uiCmp = b.UiOrder.CompareTo(a.UiOrder);
+            if (uiCmp != 0) return uiCmp;
+            int distCmp = a.Distance.CompareTo(b.Distance);
+            if (distCmp != 0) return distCmp;
+            int idA = a.GameObject != null ? a.GameObject.GetInstanceID() : 0;
+            int idB = b.GameObject != null ? b.GameObject.GetInstanceID() : 0;
+            return idA.CompareTo(idB);
+        });
+
+        /// <summary>Re-orders contiguous spans of near-coplanar UI RectTransform hits (within 1e-3
+        /// world units of the span's frontmost hit) front-to-back by canvas/hierarchy draw order
+        /// while keeping <see cref="PickHit.CompareTo"/> strictly transitive.</summary>
+        static void SortCoplanarUiSpans(List<PickHit> results)
+        {
+            const float CoplanarEpsilon = 1e-3f;
+            int count = results.Count;
+            int i = 0;
+            while (i < count)
+            {
+                if (results[i].Source != PickHitSource.RectTransform)
+                {
+                    i++;
+                    continue;
+                }
+                float anchorDist = results[i].Distance;
+                int end = i + 1;
+                while (end < count
+                    && results[end].Source == PickHitSource.RectTransform
+                    && (results[end].Distance - anchorDist) <= CoplanarEpsilon)
+                {
+                    end++;
+                }
+                int spanLen = end - i;
+                if (spanLen > 1)
+                    results.Sort(i, spanLen, s_CoplanarUiComparer);
+                i = end;
             }
         }
 
@@ -356,6 +395,7 @@ namespace Unbound.Editor
             }
 
             results.Sort();
+            SortCoplanarUiSpans(results);
             return results.Count;
         }
 

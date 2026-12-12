@@ -448,7 +448,15 @@ namespace UnityEngine.Tests
                 Assert.Same(targetGo, Selection.activeGameObject);
 
                 // 3. Paused Play Mode: Alt+LMB orbit still moves the Scene View camera!
+                var displayFrameField = typeof(Screen).GetField("s_DisplayFrame",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                int dfBeforePlayTick = (int)displayFrameField.GetValue(null);
+                PlayerLoopDriver.Tick(&pickUp);
+                int dfAfterPlayTick = (int)displayFrameField.GetValue(null);
+                Assert.Equal(dfBeforePlayTick + 1, dfAfterPlayTick);
+
                 EditorHooks.Current.IsPaused = true;
+                int dfBeforePausedTick = (int)displayFrameField.GetValue(null);
                 Vector3 posBeforePauseOrbit = cam.transform.position;
                 keys[(int)KeyCode.LeftAlt >> 3] |= (byte)(1 << ((int)KeyCode.LeftAlt & 7));
                 var pauseOrbitDown = new FrameInput
@@ -472,6 +480,17 @@ namespace UnityEngine.Tests
                 PlayerLoopDriver.Tick(&pauseOrbitMove);
                 Assert.True(Vector3.Distance(cam.transform.position, posBeforePauseOrbit) > 0.25f,
                     "Alt+LMB orbit in Scene View must work while Play Mode is paused");
+                Assert.Equal(dfBeforePausedTick, (int)displayFrameField.GetValue(null));
+
+                // Control: headless/non-interactive paused Play Mode does not mutate Screen size.
+                EditorSession.InteractiveEditMode = false;
+                var headlessPaused = pauseOrbitMove;
+                headlessPaused.ScreenWidth = 800;
+                headlessPaused.ScreenHeight = 600;
+                PlayerLoopDriver.Tick(&headlessPaused);
+                Assert.Equal(1280, Screen.width);
+                Assert.Equal(720, Screen.height);
+                Assert.Equal(dfBeforePausedTick, (int)displayFrameField.GetValue(null));
             }
             finally
             {
@@ -484,6 +503,90 @@ namespace UnityEngine.Tests
                 EditModeView.Is2DMode = prev2D;
                 EditModeView.NativeOverlayOwnsShortcuts = prevNativeShortcuts;
                 Tools.current = prevTool;
+                CleanupOpenScenes();
+            }
+        }
+
+        [Fact]
+        public void PickAllIsStrictlyTransitiveWithOffsetRectTransformsAndInterleavedMesh()
+        {
+            CleanupOpenScenes();
+            var quadMesh = MakeUnitQuadMesh();
+            Shader uiShader = null;
+            Material mat = null;
+            Mesh thinMesh = null;
+            try
+            {
+                uiShader = ShaderUtil.CreateShaderAsset("Shader \"Tests/PickTransitiveUi\" { SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { } } }");
+                mat = new Material(uiShader);
+                var canvasGo = new GameObject("WorldCanvas", typeof(RectTransform));
+                var canvas = canvasGo.AddComponent<Canvas>();
+                canvas.renderMode = RenderMode.WorldSpace;
+                var canvasRt = (RectTransform)canvasGo.transform;
+                canvasRt.position = Vector3.zero;
+                canvasRt.localScale = Vector3.one;
+                canvasRt.sizeDelta = new Vector2(100f, 100f);
+
+                // Create 20 slightly-offset RectTransforms at 0.0008 world-unit spacing (which
+                // previously formed comparison cycles in PickHit.CompareTo and triggered IntroSort),
+                // plus an interleaved thin Mesh at z = 0.0004 straddling the first two UI panels.
+                for (int i = 0; i < 20; i++)
+                {
+                    var ui = CreateUiQuad($"Panel_{i}", canvasGo.transform, new Vector2(10f, 10f), Vector2.zero, quadMesh, mat);
+                    ui.transform.localPosition = new Vector3(0f, 0f, i * 0.0008f);
+                }
+
+                var meshGo = new GameObject("InterleavedMesh");
+                meshGo.transform.position = new Vector3(0f, 0f, 0.0004f);
+                thinMesh = new Mesh();
+                thinMesh.vertices = new[]
+                {
+                    new Vector3(-5f, -5f, 0f),
+                    new Vector3(5f, -5f, 0f),
+                    new Vector3(5f, 5f, 0f),
+                    new Vector3(-5f, 5f, 0f),
+                };
+                thinMesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+                thinMesh.RecalculateBounds();
+                meshGo.AddComponent<MeshFilter>().sharedMesh = thinMesh;
+                meshGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+                var hits = new List<EditModeView.PickHit>(32);
+                int count = EditModeView.PickAll(new Ray(new Vector3(0f, 0f, -10f), Vector3.forward), hits);
+                Assert.Equal(21, count);
+
+                // Verify PickHit.CompareTo is strictly antisymmetric and transitive on all triples.
+                for (int a = 0; a < hits.Count; a++)
+                {
+                    for (int b = 0; b < hits.Count; b++)
+                    {
+                        int ab = hits[a].CompareTo(hits[b]);
+                        int ba = hits[b].CompareTo(hits[a]);
+                        Assert.Equal(-Math.Sign(ab), Math.Sign(ba));
+                    }
+                }
+                for (int a = 0; a < Math.Min(8, hits.Count); a++)
+                    for (int b = 0; b < Math.Min(8, hits.Count); b++)
+                        for (int c = 0; c < Math.Min(8, hits.Count); c++)
+                            if (hits[a].CompareTo(hits[b]) < 0 && hits[b].CompareTo(hits[c]) < 0)
+                                Assert.True(hits[a].CompareTo(hits[c]) < 0);
+
+                // Panel_0 (z = 0.0) stays in front of InterleavedMesh (z = 0.0004), which stays in
+                // front of Panel_1 (z = 0.0008): the post-sort coplanar span pass never jumps over
+                // an interleaved Mesh hit.
+                Assert.Equal("Panel_0", hits[0].GameObject.name);
+                Assert.Equal("InterleavedMesh", hits[1].GameObject.name);
+                // Panel_2 (z = 0.0016, within 1e-3f of Panel_1 at z = 0.0008) sorts ahead of Panel_1
+                // because both are contiguous near-coplanar RectTransform hits with higher draw order.
+                Assert.Equal("Panel_2", hits[2].GameObject.name);
+                Assert.Equal("Panel_1", hits[3].GameObject.name);
+            }
+            finally
+            {
+                if (quadMesh != null) Object.DestroyImmediate(quadMesh);
+                if (thinMesh != null) Object.DestroyImmediate(thinMesh);
+                if (mat != null) Object.DestroyImmediate(mat);
+                if (uiShader != null) Object.DestroyImmediate(uiShader);
                 CleanupOpenScenes();
             }
         }
