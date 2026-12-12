@@ -14,8 +14,11 @@ using Object = UnityEngine.Object;
 namespace UnityEngine.Tests
 {
     [Collection("Frames")]
-    public sealed class CustomEditorGuiStreamTests
+    public sealed class CustomEditorGuiStreamTests : IDisposable
     {
+        readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
+
+        public void Dispose() => m_Release.Dispose();
         // ── Sample Types for CustomEditor, PropertyDrawer, EditorWindow, MenuItem ─────────────
 
         sealed class SampleComponent : MonoBehaviour

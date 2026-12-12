@@ -153,6 +153,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void LogExceptionCallerLinesLeaveTheInvokableCallOut()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             string trace = null;
             var e = new UnityEvent();
             e.AddListener(() =>
@@ -172,6 +173,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheEventsFrameCallingAnInvokableCallHasNoPlaceInLogExceptionCallerLines()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var data = UnityEditor.UnityInstallInfo.DataPath;
             var root = Path.Combine(Path.GetTempPath(), "unbound-eventplaces-" + Guid.NewGuid().ToString("N"));
             try

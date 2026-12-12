@@ -729,6 +729,8 @@ namespace UnityEngine.Tests
 
             using (TestRelease.Pin(TestRelease.Measured))
             {
+                RenderRegistry.Renderers.EnsureNativeSynced();
+                RenderWorldNative.InvalidateDynamicSync();
                 // 1. Call 1: prepare layerA only -> psrPrepare on layerB has not been prepared.
                 RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
                 Assert.True(RenderWorldNative.TryGetRendererWorldBounds(lr, out var lineWb1));

@@ -155,8 +155,11 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void GradientAndCurveFieldsAreWrittenAsTheEditorWritesThem() =>
+        public void GradientAndCurveFieldsAreWrittenAsTheEditorWritesThem()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.Equal(CurveGradientText, JsonUtility.ToJson(MakeCurveGradient()));
+        }
 
         [Fact]
         public void GradientAndCurveFieldsAreReadBack()

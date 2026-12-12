@@ -15,6 +15,7 @@ namespace UnityEngine.Tests
     {
         readonly List<string> m_Logs = new List<string>();
         readonly List<GameObject> m_Objects = new List<GameObject>();
+        readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
         readonly ILogger m_Logger = Debug.unityLogger;
         readonly ILogHandler m_PreviousHandler;
         readonly bool m_PreviousLogEnabled;
@@ -36,6 +37,7 @@ namespace UnityEngine.Tests
             m_Logger.logHandler = m_PreviousHandler;
             m_Logger.logEnabled = m_PreviousLogEnabled;
             m_Logger.filterLogType = m_PreviousFilter;
+            m_Release.Dispose();
         }
 
         sealed class CaptureHandler : ILogHandler

@@ -24,6 +24,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TargetlessEditorsMatchUnityDefaultTargetTargetsAndSerializedObjectWithoutStubWarnings()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var prevHandler = Debug.unityLogger.logHandler;
             var capture = new CapturingLogHandler();
             Debug.unityLogger.logHandler = capture;

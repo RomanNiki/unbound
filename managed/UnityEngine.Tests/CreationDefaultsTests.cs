@@ -10,9 +10,12 @@ namespace Unbound.Tests
     /// <summary>Creation defaults measured by tests/projects/defaultstate with their controls in
     /// tests/projects/defaultcontrols (Unity 6000.0.71f1), and the path other releases keep.</summary>
     [Collection("Project release")]
-    public class CreationDefaultsTests
+    public class CreationDefaultsTests : IDisposable
     {
         const ulong EditorDefaultSceneCullingMask = 0xE000000000000000UL;
+        readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
+
+        public void Dispose() => m_Release.Dispose();
 
         [Fact]
         public void CommandBufferStartsUnnamedAndKeepsTheNameSet()

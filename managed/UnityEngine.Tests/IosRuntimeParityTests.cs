@@ -731,6 +731,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void AudioMixerGroupDspConfigurationJsonSerializesWithoutReflection()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var mixer = new UnityEditor.Audio.AudioMixerController { name = "TestMixer" };
             var master = new UnityEditor.Audio.AudioMixerGroupController(mixer)
             {

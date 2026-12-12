@@ -48,12 +48,14 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheEditorsExitWithPlayModeOnRaisesNoApplicationQuitCallbacks()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.Empty(Raised(editorExit: true, playing: true));
         }
 
         [Fact]
         public void LeavingPlayModeRaisesItsMessagesAndApplicationQuittingInPlayMode()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.Equal(new[] { "ExitingPlayMode", "quitting:play:leaving" }, Raised(editorExit: false, playing: true));
             Assert.True(EditorApplication.isPlayingOrWillChangePlaymode == EditorSession.IsPlaying);
         }
@@ -61,6 +63,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheEditorsExitInEditModeRaisesNoApplicationQuitting()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.Empty(Raised(editorExit: true, playing: false));
         }
 

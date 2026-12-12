@@ -52,6 +52,7 @@ namespace UnityEngine.Tests
         [InlineData("dc/moving/die1")]
         public void DeathChildrenComeAsTheParticlesLeaveTheBuffer(string key)
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var reference = Reference();
             bool dieWithParticles = key.EndsWith("die1"), moving = key.StartsWith("dc/moving");
             var root = new GameObject(key + "/root");

@@ -36,8 +36,11 @@ namespace UnityEngine.Tests
     /// <summary>Entering Play mode with Enter Play Mode Options that keep the domain or the open
     /// scene (tests/projects/scenereloadoff): the Edit-mode start's end and the kept scene's play.</summary>
     [Collection("Frames")]
-    public class EnterPlayModeKeptSceneTests
+    public class EnterPlayModeKeptSceneTests : IDisposable
     {
+        readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
+
+        public void Dispose() => m_Release.Dispose();
         static readonly FieldInfo s_StartRoots = typeof(EditorSession).GetField("s_EditModeStartRoots", BindingFlags.Static | BindingFlags.NonPublic);
 
         sealed class Setup : IDisposable

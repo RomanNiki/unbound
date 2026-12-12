@@ -273,6 +273,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void BuiltInDrawersAreBuiltAnIMGUIDrawerRunsInAContainerAndWhatIsNotDrawnIsReported()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             using var f = new Fixture();
             Assert.NotNull(f.Field("ratio").Q<Slider>());
             var counted = f.Field("counted");

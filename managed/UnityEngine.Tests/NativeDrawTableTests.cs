@@ -1327,25 +1327,31 @@ namespace UnityEngine.Tests
         [Fact]
         public void PerObjectDataLightDataOffsetPopulatedWithoutPriorFillLightIndices()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.True(RenderWorldNative.HasDrawTable);
             using var mock = MockStandardPasses();
             GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
             GraphicsSettings.useScriptableRenderPipelineBatching = false;
 
+            const int testLayer = 29;
             var cam = MakeCamera();
+            cam.cullingMask = 1 << testLayer;
             var mesh = MakeQuadMesh("LightOffsetQuad");
             var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
                 "Shader \"Unbound/TestLightOffset\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
             var mat = Track(new Material(shader) { name = "LightOffsetMat", renderQueue = 2000 });
 
-            MakeMeshRenderer("R0", new Vector3(-1f, 0f, 0f), mesh, mat);
-            MakeMeshRenderer("R1", new Vector3(1f, 0f, 0f), mesh, mat);
+            var r0 = MakeMeshRenderer("R0", new Vector3(-1f, 0f, 0f), mesh, mat);
+            var r1 = MakeMeshRenderer("R1", new Vector3(1f, 0f, 0f), mesh, mat);
+            r0.gameObject.layer = testLayer;
+            r1.gameObject.layer = testLayer;
 
             var lightGo = Track(new GameObject("OffsetPoint"));
             lightGo.transform.position = new Vector3(0f, 0f, -1f);
             var point = lightGo.AddComponent<Light>();
             point.type = LightType.Point;
             point.range = 10f;
+            point.cullingMask = 1 << testLayer;
 
             var ctx = new ScriptableRenderContext();
             Assert.True(cam.TryGetCullingParameters(out var cullParams));

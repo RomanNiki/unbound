@@ -91,6 +91,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ANativeExtensionAnImporterDeclaresIsNotImportedByIt()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.True(ScriptedImports.ImportsAsset(typeof(JsonImporter), "Assets/Data/a.json", overridden: false));
             ScriptedImports.SetNativeDeclared(new[] { "json" });
             try
@@ -136,6 +137,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void AnImporterImportsTheExtensionsItListsOrAnOverride()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Assert.True(ScriptedImports.ImportsAsset(typeof(GenImporter), "Assets/Data/Thing.gen", overridden: false));
             Assert.True(ScriptedImports.ImportsAsset(typeof(GenImporter), "Assets/Data/THING.GEN", overridden: false));
             Assert.False(ScriptedImports.ImportsAsset(typeof(GenImporter), "Assets/Data/Mismatch.json", overridden: false));

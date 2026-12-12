@@ -100,6 +100,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void FromJsonReadsNumbersThatWayAndRefusesOnesTooBig()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var read = UnityEngine.JsonUtility.FromJson<Numbers>("{\"floats\":[0.20000000298023225,3.4028236e38,1e-46,-0.0],\"doubles\":[133333.33333333335,-0,1e-310]}");
             Assert.Equal(new[] { 0.2f, float.PositiveInfinity, 0f, -0f }, read.floats);
             Assert.True(float.IsNegative(read.floats[3]));

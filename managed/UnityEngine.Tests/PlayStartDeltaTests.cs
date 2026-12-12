@@ -26,6 +26,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheDeltasBeforeTheFirstFrameAndInItIgnoreTheFixedTimestepAndTheTimeScale() => Restoring(() =>
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Time.captureDeltaTime = 0f;
             Time.fixedDeltaTime = 0.05f;
             Time.timeScale = 0.5f;
@@ -41,6 +42,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ACaptureRateSetBeforeTheFirstFrameStepsIt() => Restoring(() =>
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             Time.captureDeltaTime = 0f;
             Time.ResetForPlayMode();
             Assert.Equal(StartDelta, Time.deltaTime);

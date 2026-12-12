@@ -77,6 +77,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheStartGivesOnlySingleSpritesWithoutAnIdTheirsAndWarnsOfAnUnreadableMeta()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             static TextureImporter Importer(string path, string text) =>
                 (TextureImporter)AssetImporter.FromMeta(path, "8123456789abcdef0123456789abcdef", "TextureImporter", TestYaml.DocumentBody(text));
             var sprite = Importer("Assets/Sprite.png", SingleWithoutId + "  nPOTScale: 1\n");
@@ -108,6 +109,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ASpritesNpotScalingReadsAsNone()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var sprite = Sprite("1");
             Assert.Equal(TextureImporterNPOTScale.None, sprite.npotScale);
             // A Default texture reads what its .meta holds.

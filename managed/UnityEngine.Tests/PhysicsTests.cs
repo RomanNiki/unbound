@@ -143,6 +143,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ArticulationParentAnchorUpdatesOnActivationReparentAndParentReenable()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var rootA = Make("anchor-root-a", Vector3.zero);
             rootA.AddComponent<ArticulationBody>().immovable = true;
             var rootB = Make("anchor-root-b", Vector3.right * 10f);

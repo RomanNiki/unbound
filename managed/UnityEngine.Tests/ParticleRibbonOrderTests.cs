@@ -43,6 +43,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void RibbonJoinsParticlesInTheEditorsOrderAtEveryStep()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var reference = Reference();
             var ps = Make();
             var cameraObject = new GameObject("BakeCamera");

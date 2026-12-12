@@ -880,6 +880,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void Shader_DrawnName_CachesAndInvalidatesOnLodOrSourceNameChange()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             int previousGlobal = Shader.globalMaximumLOD;
             var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
                 "Shader \"PoolTest/DrawnNameCache\" { SubShader { LOD 300 Pass { } } }");

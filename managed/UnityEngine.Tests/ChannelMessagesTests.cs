@@ -10,9 +10,13 @@ namespace UnityEngine.Tests
 {
     /// <summary>Messages between the channel service and its clients in one process, as the Unity
     /// 6000.0.71f1 Editor's (tests/projects/channelmessages).</summary>
-    public sealed class ChannelMessagesTests
+    [Collection("Project release")]
+    public sealed class ChannelMessagesTests : IDisposable
     {
         const string Channel = "unit-channel";
+        readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
+
+        public void Dispose() => m_Release.Dispose();
 
         static void Settle() => Thread.Sleep(300);
 

@@ -640,6 +640,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void EditModeStaticBatchingGuard2DToggleAndRectPivotCenter()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             bool prevPlaying = EditorSession.IsPlaying;
             bool prevInteractive = EditorSession.InteractiveEditMode;
             bool prev2D = EditModeView.Is2DMode;

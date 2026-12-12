@@ -125,6 +125,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void AHumanoidReadMaskProtectsPositionAndRotation()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var animator = Human();
             var arm = animator.transform.Find("Hips/Spine/Chest/LeftUpperArm");
             var handle = animator.BindStreamTransform(arm);
