@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "aiff"] }
 tracing.workspace = true
+unbound-audio.workspace = true
 unbound-bundle.workspace = true
 unbound-scene.workspace = true
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"], optional = true }

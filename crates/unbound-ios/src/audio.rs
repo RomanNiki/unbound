@@ -1,18 +1,14 @@
-//! iOS CoreAudio (`AudioToolbox` `AudioQueue`) hardware audio output backend and C-ABI exports
-//! backed by `unbound_mobile_runtime::audio`.
+//! iOS CoreAudio (`AudioToolbox` `AudioQueue`) [`DeviceOpener`] backend and C-ABI audio exports
+//! backed by the unified `f32` `unbound-audio` engine (`unbound_mobile_runtime::audio`).
 
 use std::path::PathBuf;
 #[cfg(target_os = "ios")]
-use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "ios")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Arc;
 
-use unbound_mobile_runtime::audio::{
-    self as shared_audio, DEFAULT_DSP_BUFFER_SIZE, DEFAULT_SAMPLE_RATE,
-};
+use unbound_mobile_runtime::audio::{self as shared_audio, AudioPlatformHooks};
 pub use unbound_mobile_runtime::audio::{
-    AudioCallback, AudioClipInfo, AudioFilterDescriptor, AudioFramePacket, AudioPlatformHooks,
-    AudioSourceCommand, AudioSourcePacket, AudioSourceState, AudioStatus, Vec3, handle_audio_call,
+    AudioCallback, AudioClipInfo, AudioFilterDescriptor, AudioFramePacket, AudioSourceCommand,
+    AudioSourcePacket, AudioSourceState, AudioStatus, Vec3, handle_audio_call,
 };
 
 fn find_packed_audio_file(guid: &str) -> Option<PathBuf> {
@@ -38,26 +34,14 @@ pub fn register_platform_hooks() {
 }
 
 #[cfg(target_os = "ios")]
-struct IosAudioDeviceState {
-    running: AtomicBool,
-    queue: Mutex<Option<audio_queue::AudioQueueHandle>>,
-}
-
-#[cfg(target_os = "ios")]
-fn ios_device() -> &'static IosAudioDeviceState {
-    static STATE: OnceLock<IosAudioDeviceState> = OnceLock::new();
-    STATE.get_or_init(|| IosAudioDeviceState {
-        running: AtomicBool::new(false),
-        queue: Mutex::new(None),
-    })
-}
-
-#[cfg(target_os = "ios")]
 mod audio_queue {
-    use super::{DEFAULT_DSP_BUFFER_SIZE, DEFAULT_SAMPLE_RATE, ios_device, shared_audio};
     use anyhow::{Result, bail};
+    use std::cell::UnsafeCell;
     use std::ffi::c_void;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use unbound_mobile_runtime::audio::{
+        AudioDevice, DEFAULT_DSP_BUFFER_SIZE, DEFAULT_SAMPLE_RATE, DeviceOpener, RenderFn,
+    };
 
     const AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70_636D; // 'lpcm'
     const AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
@@ -122,15 +106,26 @@ mod audio_queue {
         fn AudioQueueDispose(in_aq: AudioQueueRef, in_immediate: u8) -> i32;
     }
 
+    struct CallbackState {
+        // Accessed exclusively on AudioQueue's serialized output callback thread until
+        // `AudioQueueDispose(queue, 1)` synchronously completes in `AudioQueueDevice::drop`.
+        render: UnsafeCell<RenderFn>,
+        running: AtomicBool,
+    }
+
+    unsafe impl Send for CallbackState {}
+    unsafe impl Sync for CallbackState {}
+
     unsafe extern "C" fn output_callback(
-        _user_data: *mut c_void,
+        user_data: *mut c_void,
         queue: AudioQueueRef,
         buffer: *mut AudioQueueBuffer,
     ) {
-        if queue.is_null() || buffer.is_null() {
+        if user_data.is_null() || queue.is_null() || buffer.is_null() {
             return;
         }
-        if !ios_device().running.load(Ordering::Acquire) {
+        let state = unsafe { &*user_data.cast::<CallbackState>() };
+        if !state.running.load(Ordering::Acquire) {
             return;
         }
         let buf = unsafe { &mut *buffer };
@@ -146,28 +141,90 @@ mod audio_queue {
         }
         let out =
             unsafe { std::slice::from_raw_parts_mut(buf.m_audio_data.cast::<f32>(), used_samples) };
-        shared_audio::render_realtime_interleaved_f32(out, CHANNELS as usize);
+        let render = unsafe { &mut *state.render.get() };
+        render(out, CHANNELS as usize);
         buf.m_audio_data_byte_size = (used_samples * std::mem::size_of::<f32>()) as u32;
         unsafe {
             let _ = AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null());
         }
     }
 
-    pub struct AudioQueueHandle {
+    pub struct AudioQueueOpener;
+
+    struct AudioQueueDevice {
         queue: AudioQueueRef,
-        pub sample_rate: u32,
-        pub channels: u32,
-        pub buffer_frames: u32,
+        state: *mut CallbackState,
+        sample_rate: u32,
+        channels: usize,
     }
 
-    // SAFETY: `AudioQueueRef` is thread-safe per Apple AudioToolbox documentation and is
-    // exclusively managed under `IosAudioDeviceState::queue` mutex on lifecycle boundaries.
-    unsafe impl Send for AudioQueueHandle {}
+    // SAFETY: `AudioQueueRef` is thread-safe per Apple AudioToolbox documentation and `state` is
+    // freed only after `AudioQueueDispose(queue, 1)` synchronously drains all callbacks.
+    unsafe impl Send for AudioQueueDevice {}
 
-    impl AudioQueueHandle {
-        pub fn open_and_start() -> Result<Self> {
-            let sample_rate = DEFAULT_SAMPLE_RATE;
-            let buffer_frames = DEFAULT_DSP_BUFFER_SIZE;
+    impl AudioDevice for AudioQueueDevice {
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        fn channels(&self) -> usize {
+            self.channels
+        }
+
+        fn name(&self) -> String {
+            "iOS CoreAudio AudioQueue".to_string()
+        }
+
+        fn pause(&mut self) {
+            if !self.queue.is_null() {
+                unsafe {
+                    let _ = AudioQueuePause(self.queue);
+                }
+            }
+        }
+
+        fn resume(&mut self) -> bool {
+            if self.queue.is_null() {
+                return false;
+            }
+            unsafe { AudioQueueStart(self.queue, std::ptr::null()) == 0 }
+        }
+    }
+
+    impl Drop for AudioQueueDevice {
+        fn drop(&mut self) {
+            if !self.state.is_null() {
+                unsafe {
+                    (*self.state).running.store(false, Ordering::Release);
+                }
+            }
+            if !self.queue.is_null() {
+                unsafe {
+                    let _ = AudioQueueStop(self.queue, 1);
+                    let _ = AudioQueueDispose(self.queue, 1);
+                }
+                self.queue = std::ptr::null_mut();
+            }
+            if !self.state.is_null() {
+                let _ = unsafe { Box::from_raw(self.state) };
+                self.state = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl DeviceOpener for AudioQueueOpener {
+        fn open(
+            &self,
+            sample_rate: Option<u32>,
+            buffer_size: u32,
+            render: RenderFn,
+        ) -> Result<Box<dyn AudioDevice>> {
+            let sample_rate = sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE).max(8000);
+            let buffer_frames = if buffer_size > 0 {
+                buffer_size
+            } else {
+                DEFAULT_DSP_BUFFER_SIZE
+            };
             let bytes_per_frame = CHANNELS * std::mem::size_of::<f32>() as u32;
             let asbd = AudioStreamBasicDescription {
                 m_sample_rate: f64::from(sample_rate),
@@ -181,12 +238,17 @@ mod audio_queue {
                 m_reserved: 0,
             };
 
+            let state_ptr = Box::into_raw(Box::new(CallbackState {
+                render: UnsafeCell::new(render),
+                running: AtomicBool::new(true),
+            }));
+
             let mut queue: AudioQueueRef = std::ptr::null_mut();
             let status = unsafe {
                 AudioQueueNewOutput(
                     &asbd,
                     output_callback,
-                    std::ptr::null_mut(),
+                    state_ptr.cast(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     0,
@@ -194,11 +256,9 @@ mod audio_queue {
                 )
             };
             if status != 0 || queue.is_null() {
+                let _ = unsafe { Box::from_raw(state_ptr) };
                 bail!("AudioQueueNewOutput failed (OSStatus={status})");
             }
-
-            shared_audio::configure_device(sample_rate, buffer_frames);
-            ios_device().running.store(true, Ordering::Release);
 
             let buffer_bytes = buffer_frames * bytes_per_frame;
             for _ in 0..BUFFER_COUNT {
@@ -206,9 +266,10 @@ mod audio_queue {
                 let alloc_status =
                     unsafe { AudioQueueAllocateBuffer(queue, buffer_bytes, &mut buf) };
                 if alloc_status != 0 || buf.is_null() {
-                    ios_device().running.store(false, Ordering::Release);
                     unsafe {
+                        (*state_ptr).running.store(false, Ordering::Release);
                         let _ = AudioQueueDispose(queue, 1);
+                        let _ = Box::from_raw(state_ptr);
                     }
                     bail!("AudioQueueAllocateBuffer failed (OSStatus={alloc_status})");
                 }
@@ -224,8 +285,9 @@ mod audio_queue {
                     b.m_audio_data_byte_size = buffer_bytes;
                     let enq_status = AudioQueueEnqueueBuffer(queue, buf, 0, std::ptr::null());
                     if enq_status != 0 {
-                        ios_device().running.store(false, Ordering::Release);
+                        (*state_ptr).running.store(false, Ordering::Release);
                         let _ = AudioQueueDispose(queue, 1);
+                        let _ = Box::from_raw(state_ptr);
                         bail!("AudioQueueEnqueueBuffer failed (OSStatus={enq_status})");
                     }
                 }
@@ -233,129 +295,59 @@ mod audio_queue {
 
             let start_status = unsafe { AudioQueueStart(queue, std::ptr::null()) };
             if start_status != 0 {
-                ios_device().running.store(false, Ordering::Release);
                 unsafe {
+                    (*state_ptr).running.store(false, Ordering::Release);
                     let _ = AudioQueueDispose(queue, 1);
+                    let _ = Box::from_raw(state_ptr);
                 }
                 bail!("AudioQueueStart failed (OSStatus={start_status})");
             }
 
-            Ok(Self {
+            Ok(Box::new(AudioQueueDevice {
                 queue,
+                state: state_ptr,
                 sample_rate,
-                channels: CHANNELS,
-                buffer_frames,
-            })
-        }
-
-        pub fn pause(&self) {
-            if !self.queue.is_null() {
-                unsafe {
-                    let _ = AudioQueuePause(self.queue);
-                }
-            }
-        }
-
-        pub fn resume(&self) -> bool {
-            if self.queue.is_null() {
-                return false;
-            }
-            unsafe { AudioQueueStart(self.queue, std::ptr::null()) == 0 }
-        }
-
-        pub fn stop_and_dispose(&mut self) {
-            ios_device().running.store(false, Ordering::Release);
-            if !self.queue.is_null() {
-                unsafe {
-                    let _ = AudioQueueStop(self.queue, 1);
-                    let _ = AudioQueueDispose(self.queue, 1);
-                }
-                self.queue = std::ptr::null_mut();
-            }
-        }
-    }
-
-    impl Drop for AudioQueueHandle {
-        fn drop(&mut self) {
-            self.stop_and_dispose();
+                channels: CHANNELS as usize,
+            }))
         }
     }
 }
 
-/// Initializes the real-time iOS `AudioQueue` output stream (idempotent).
+/// Initializes the real-time iOS `AudioQueue` `DeviceOpener` on the unified `f32` engine
+/// (idempotent).
 pub fn init_device() {
     register_platform_hooks();
     #[cfg(target_os = "ios")]
     {
-        let dev = ios_device();
-        let mut slot = dev.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return;
+        if shared_audio::init_device_with_opener(Arc::new(audio_queue::AudioQueueOpener)) {
+            let cfg = shared_audio::engine().configuration();
+            crate::ios_log_info(&format!(
+                "Unbound iOS: unified f32 AudioQueue output active ({} Hz, {} ch, {} frames)",
+                cfg.sample_rate,
+                shared_audio::engine().device_channels(),
+                cfg.dsp_buffer_size,
+            ));
+        } else {
+            crate::ios_log_error(
+                "Unbound iOS: AudioQueue unavailable; unified f32 mixer running on virtual audio clock",
+            );
         }
-        match audio_queue::AudioQueueHandle::open_and_start() {
-            Ok(handle) => {
-                shared_audio::set_has_device(true);
-                crate::ios_log_info(&format!(
-                    "Unbound iOS: AudioQueue output started ({} Hz, {} ch, {} frames)",
-                    handle.sample_rate, handle.channels, handle.buffer_frames
-                ));
-                *slot = Some(handle);
-            }
-            Err(err) => {
-                shared_audio::set_has_device(false);
-                crate::ios_log_error(&format!(
-                    "Unbound iOS: AudioQueue unavailable ({err:#}); falling back to virtual audio clock"
-                ));
-            }
-        }
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
-        shared_audio::configure_device(DEFAULT_SAMPLE_RATE, DEFAULT_DSP_BUFFER_SIZE);
     }
 }
 
 /// Pauses the iOS `AudioQueue` output stream (called on background / audio interruption).
 pub fn pause_device() {
-    #[cfg(target_os = "ios")]
-    {
-        let dev = ios_device();
-        if let Ok(slot) = dev.queue.lock()
-            && let Some(ref handle) = *slot
-        {
-            handle.pause();
-        }
-    }
+    shared_audio::pause_device();
 }
 
 /// Resumes the iOS `AudioQueue` output stream, recreating it if interrupted/disposed.
 pub fn resume_device() {
-    #[cfg(target_os = "ios")]
-    {
-        let dev = ios_device();
-        let mut slot = dev.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref handle) = *slot {
-            if handle.resume() {
-                shared_audio::set_has_device(true);
-                return;
-            }
-        }
-        *slot = None;
-        drop(slot);
-        init_device();
-    }
+    let _ = shared_audio::resume_device();
 }
 
 /// Stops and disposes the iOS `AudioQueue` output stream on application shutdown.
 pub fn shutdown_device() {
-    #[cfg(target_os = "ios")]
-    {
-        let dev = ios_device();
-        if let Ok(mut slot) = dev.queue.lock() {
-            *slot = None;
-        }
-        shared_audio::set_has_device(false);
-    }
+    shared_audio::shutdown_device();
 }
 
 // ============================================================================

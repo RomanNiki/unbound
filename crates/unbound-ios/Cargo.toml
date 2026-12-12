@@ -15,6 +15,7 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+unbound-audio.workspace = true
 unbound-bundle.workspace = true
 unbound-compat.workspace = true
 unbound-graphics.workspace = true

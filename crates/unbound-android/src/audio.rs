@@ -1,15 +1,13 @@
-//! Android AAudio (`libaaudio.so`, API 26+) hardware audio output backend and C-ABI exports
-//! backed by `unbound_mobile_runtime::audio`.
+//! Android AAudio (`libaaudio.so`, API 26+) [`DeviceOpener`] backend and C-ABI audio exports
+//! backed by the unified `f32` `unbound-audio` engine (`unbound_mobile_runtime::audio`).
 
 #[cfg(target_os = "android")]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(target_os = "android")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Arc;
 
-use unbound_mobile_runtime::audio::{self as shared_audio, DEFAULT_SAMPLE_RATE};
+use unbound_mobile_runtime::audio::{self as shared_audio, AudioPlatformHooks};
 pub use unbound_mobile_runtime::audio::{
-    AudioCallback, AudioClipInfo, AudioFilterDescriptor, AudioFramePacket, AudioPlatformHooks,
-    AudioSourceCommand, AudioSourcePacket, AudioSourceState, AudioStatus, Vec3, handle_audio_call,
+    AudioCallback, AudioClipInfo, AudioFilterDescriptor, AudioFramePacket, AudioSourceCommand,
+    AudioSourcePacket, AudioSourceState, AudioStatus, Vec3, handle_audio_call,
 };
 
 /// Registers Android clip lookup & logging hooks with the shared mobile audio engine.
@@ -21,131 +19,56 @@ pub fn register_platform_hooks() {
     });
 }
 
-#[cfg(target_os = "android")]
-struct AndroidAudioDeviceState {
-    stream_channels: AtomicU32,
-    stream_format: AtomicU32,
-    device_disconnected: AtomicBool,
-    aaudio: Mutex<Option<aaudio::AAudioStreamHandle>>,
-}
-
-#[cfg(target_os = "android")]
-fn android_device() -> &'static AndroidAudioDeviceState {
-    static STATE: OnceLock<AndroidAudioDeviceState> = OnceLock::new();
-    STATE.get_or_init(|| AndroidAudioDeviceState {
-        stream_channels: AtomicU32::new(2),
-        stream_format: AtomicU32::new(2), // AAUDIO_FORMAT_PCM_FLOAT
-        device_disconnected: AtomicBool::new(false),
-        aaudio: Mutex::new(None),
-    })
-}
-
-/// Initializes the Android AAudio output stream (safe to call once at startup).
+/// Initializes the Android AAudio `DeviceOpener` and starts the unified `f32` audio engine
+/// (idempotent).
 pub fn init_device() {
     register_platform_hooks();
     #[cfg(target_os = "android")]
     {
-        let dev = android_device();
-        let mut slot = dev.aaudio.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
-            return;
+        if shared_audio::init_device_with_opener(Arc::new(aaudio::AAudioOpener)) {
+            let cfg = shared_audio::engine().configuration();
+            crate::android_log_info(&format!(
+                "Unbound: unified f32 AAudio output active ({} Hz, {} ch, dsp_buf={})",
+                cfg.sample_rate,
+                shared_audio::engine().device_channels(),
+                cfg.dsp_buffer_size,
+            ));
+        } else {
+            crate::android_log_warn(
+                "Unbound: AAudio output unavailable; unified f32 mixer running on virtual audio clock",
+            );
         }
-        match aaudio::AAudioStreamHandle::open_and_start(
-            DEFAULT_SAMPLE_RATE,
-            |rate, ch, fmt, burst| {
-                dev.stream_channels.store(ch, Ordering::Release);
-                dev.stream_format.store(fmt as u32, Ordering::Release);
-                shared_audio::configure_device(rate, burst);
-            },
-        ) {
-            Ok(stream) => {
-                let rate = stream.sample_rate;
-                let burst = stream.frames_per_burst;
-                shared_audio::set_has_device(true);
-                dev.device_disconnected.store(false, Ordering::Release);
-                crate::android_log_info(&format!(
-                    "Unbound: AAudio output stream started ({rate} Hz, {} ch, fmt={}, burst={burst} frames)",
-                    stream.channels, stream.format
-                ));
-                *slot = Some(stream);
-            }
-            Err(err) => {
-                crate::android_log_warn(&format!(
-                    "Unbound: AAudio output unavailable ({err:#}); falling back to virtual audio clock"
-                ));
-            }
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        shared_audio::configure_device(DEFAULT_SAMPLE_RATE, shared_audio::DEFAULT_DSP_BUFFER_SIZE);
     }
 }
 
 /// Pauses real-time AAudio output when Android suspends / pauses the Activity.
 pub fn pause_device() {
+    shared_audio::pause_device();
     #[cfg(target_os = "android")]
-    {
-        let dev = android_device();
-        if let Ok(mut slot) = dev.aaudio.lock()
-            && let Some(stream) = slot.as_mut()
-        {
-            stream.pause();
-            crate::android_log_info("Unbound: AAudio output stream paused");
-        }
-    }
+    crate::android_log_info("Unbound: AAudio output stream paused");
 }
 
 /// Resumes (or reopens if disconnected) real-time AAudio output when Android resumes the Activity.
 pub fn resume_device() {
-    #[cfg(target_os = "android")]
-    {
-        let dev = android_device();
-        if dev.device_disconnected.swap(false, Ordering::AcqRel) {
-            if let Ok(mut slot) = dev.aaudio.lock() {
-                *slot = None;
-            }
-            shared_audio::set_has_device(false);
-            init_device();
-            return;
-        }
-        if let Ok(mut slot) = dev.aaudio.lock() {
-            if let Some(stream) = slot.as_mut() {
-                if stream.resume() {
-                    crate::android_log_info("Unbound: AAudio output stream resumed");
-                } else {
-                    *slot = None;
-                    shared_audio::set_has_device(false);
-                    drop(slot);
-                    init_device();
-                }
-            } else {
-                drop(slot);
-                init_device();
-            }
-        }
+    if shared_audio::resume_device() {
+        #[cfg(target_os = "android")]
+        crate::android_log_info("Unbound: AAudio output stream resumed");
     }
 }
 
 /// Stops and closes the AAudio stream on application exit.
 pub fn shutdown_device() {
-    #[cfg(target_os = "android")]
-    {
-        let dev = android_device();
-        if let Ok(mut slot) = dev.aaudio.lock() {
-            *slot = None;
-        }
-        shared_audio::set_has_device(false);
-    }
+    shared_audio::shutdown_device();
 }
 
 #[cfg(target_os = "android")]
 mod aaudio {
-    use super::{android_device, shared_audio};
     use anyhow::{Result, bail};
+    use std::cell::UnsafeCell;
     use std::ffi::c_void;
     use std::sync::OnceLock;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    use unbound_mobile_runtime::audio::{AudioDevice, DEFAULT_SAMPLE_RATE, DeviceOpener, RenderFn};
 
     type AAudioStreamBuilder = c_void;
     type AAudioStream = c_void;
@@ -199,7 +122,6 @@ mod aaudio {
         get_sample_rate: unsafe extern "C" fn(*mut AAudioStream) -> i32,
         get_channel_count: unsafe extern "C" fn(*mut AAudioStream) -> i32,
         get_format: unsafe extern "C" fn(*mut AAudioStream) -> i32,
-        get_frames_per_burst: unsafe extern "C" fn(*mut AAudioStream) -> i32,
     }
 
     unsafe impl Send for AAudioFns {}
@@ -241,7 +163,6 @@ mod aaudio {
                 get_sample_rate: sym!(b"AAudioStream_getSampleRate\0"),
                 get_channel_count: sym!(b"AAudioStream_getChannelCount\0"),
                 get_format: sym!(b"AAudioStream_getFormat\0"),
-                get_frames_per_burst: sym!(b"AAudioStream_getFramesPerBurst\0"),
                 _lib: lib,
             })
         });
@@ -251,29 +172,61 @@ mod aaudio {
         }
     }
 
+    struct CallbackState {
+        // Accessed exclusively on AAudio's serialized RT data-callback thread until
+        // `AAudioStream_close` synchronously joins it in `AAudioDevice::drop`.
+        render: UnsafeCell<RenderFn>,
+        channels: AtomicU32,
+        format: AtomicI32,
+        disconnected: AtomicBool,
+    }
+
+    unsafe impl Send for CallbackState {}
+    unsafe impl Sync for CallbackState {}
+
+    #[inline]
+    fn f32_to_i16(sample: f32) -> i16 {
+        (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16
+    }
+
     unsafe extern "C" fn data_callback(
         _stream: *mut AAudioStream,
-        _user_data: *mut c_void,
+        user_data: *mut c_void,
         audio_data: *mut c_void,
         num_frames: i32,
     ) -> AAudioDataCallbackResult {
-        if audio_data.is_null() || num_frames <= 0 {
+        if user_data.is_null() || audio_data.is_null() || num_frames <= 0 {
             return AAUDIO_CALLBACK_RESULT_CONTINUE;
         }
-        let dev = android_device();
-        let channels = (dev.stream_channels.load(Ordering::Acquire) as usize).max(1);
-        let format = dev.stream_format.load(Ordering::Acquire) as i32;
+        let state = unsafe { &*user_data.cast::<CallbackState>() };
+        let channels = (state.channels.load(Ordering::Acquire) as usize).max(1);
+        let format = state.format.load(Ordering::Acquire);
         let total_samples = (num_frames as usize).saturating_mul(channels);
+        let render = unsafe { &mut *state.render.get() };
 
         if format == AAUDIO_FORMAT_PCM_FLOAT {
             let out =
                 unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), total_samples) };
-            shared_audio::render_realtime_interleaved_f32(out, channels);
+            render(out, channels);
             AAUDIO_CALLBACK_RESULT_CONTINUE
         } else if format == AAUDIO_FORMAT_PCM_I16 {
             let out_i16 =
                 unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<i16>(), total_samples) };
-            shared_audio::render_realtime_interleaved_i16(out_i16, channels);
+            const CHUNK_FLOATS: usize = 2048;
+            let max_chunk_frames = (CHUNK_FLOATS / channels).max(1);
+            let mut scratch = [0.0f32; CHUNK_FLOATS];
+            let mut frame_off = 0usize;
+            let total_frames = num_frames as usize;
+            while frame_off < total_frames {
+                let n = (total_frames - frame_off).min(max_chunk_frames);
+                let samples = n * channels;
+                render(&mut scratch[..samples], channels);
+                let dst = &mut out_i16[frame_off * channels..(frame_off + n) * channels];
+                for (d, &s) in dst.iter_mut().zip(&scratch[..samples]) {
+                    *d = f32_to_i16(s);
+                }
+                frame_off += n;
+            }
             AAUDIO_CALLBACK_RESULT_CONTINUE
         } else {
             AAUDIO_CALLBACK_RESULT_STOP
@@ -282,87 +235,41 @@ mod aaudio {
 
     unsafe extern "C" fn error_callback(
         _stream: *mut AAudioStream,
-        _user_data: *mut c_void,
+        user_data: *mut c_void,
         _error: AAudioResult,
     ) {
-        android_device()
-            .device_disconnected
-            .store(true, Ordering::Release);
+        if !user_data.is_null() {
+            let state = unsafe { &*user_data.cast::<CallbackState>() };
+            state.disconnected.store(true, Ordering::Release);
+        }
     }
 
-    pub struct AAudioStreamHandle {
+    pub struct AAudioOpener;
+
+    struct AAudioDevice {
         fns: &'static AAudioFns,
         stream: *mut AAudioStream,
-        pub sample_rate: u32,
-        pub channels: u32,
-        pub format: i32,
-        pub frames_per_burst: u32,
+        state: *mut CallbackState,
+        sample_rate: u32,
+        channels: usize,
     }
 
-    unsafe impl Send for AAudioStreamHandle {}
+    unsafe impl Send for AAudioDevice {}
 
-    impl AAudioStreamHandle {
-        pub fn open_and_start<F>(requested_rate: u32, before_start: F) -> Result<Self>
-        where
-            F: FnOnce(u32, u32, i32, u32),
-        {
-            let fns = load_aaudio_fns()?;
-            let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
-            let rc = unsafe { (fns.create_builder)(&mut builder) };
-            if rc != AAUDIO_OK || builder.is_null() {
-                bail!("AAudio_createStreamBuilder failed with {rc}");
-            }
-            let channels: u32 = 2;
-            unsafe {
-                (fns.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
-                (fns.set_format)(builder, AAUDIO_FORMAT_PCM_FLOAT);
-                (fns.set_channel_count)(builder, channels as i32);
-                (fns.set_sample_rate)(builder, requested_rate as i32);
-                (fns.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-                (fns.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
-                if let Some(set_usage) = fns.set_usage {
-                    set_usage(builder, AAUDIO_USAGE_GAME);
-                }
-                (fns.set_data_callback)(builder, data_callback, std::ptr::null_mut());
-                (fns.set_error_callback)(builder, error_callback, std::ptr::null_mut());
-            }
-            let mut stream: *mut AAudioStream = std::ptr::null_mut();
-            let open_rc = unsafe { (fns.open_stream)(builder, &mut stream) };
-            unsafe {
-                (fns.delete_builder)(builder);
-            }
-            if open_rc != AAUDIO_OK || stream.is_null() {
-                bail!("AAudioStreamBuilder_openStream failed with {open_rc}");
-            }
-            let actual_rate = unsafe { (fns.get_sample_rate)(stream) }.max(8000) as u32;
-            let actual_channels = unsafe { (fns.get_channel_count)(stream) }.max(1) as u32;
-            let actual_format = unsafe { (fns.get_format)(stream) };
-            let burst = unsafe { (fns.get_frames_per_burst)(stream) }.max(0) as u32;
-            if actual_format != AAUDIO_FORMAT_PCM_FLOAT && actual_format != AAUDIO_FORMAT_PCM_I16 {
-                unsafe {
-                    (fns.close_stream)(stream);
-                }
-                bail!("unsupported AAudio stream format {actual_format}");
-            }
-            before_start(actual_rate, actual_channels, actual_format, burst);
-            let start_rc = unsafe { (fns.request_start)(stream) };
-            if start_rc != AAUDIO_OK {
-                unsafe {
-                    (fns.close_stream)(stream);
-                }
-                bail!("AAudioStream_requestStart failed with {start_rc}");
-            }
-            Ok(Self {
-                fns,
-                stream,
-                sample_rate: actual_rate,
-                channels: actual_channels,
-                format: actual_format,
-                frames_per_burst: burst,
-            })
+    impl AudioDevice for AAudioDevice {
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
         }
 
-        pub fn pause(&mut self) {
+        fn channels(&self) -> usize {
+            self.channels
+        }
+
+        fn name(&self) -> String {
+            "Android AAudio".to_string()
+        }
+
+        fn pause(&mut self) {
             if !self.stream.is_null() {
                 unsafe {
                     (self.fns.request_pause)(self.stream);
@@ -370,15 +277,19 @@ mod aaudio {
             }
         }
 
-        pub fn resume(&mut self) -> bool {
-            if self.stream.is_null() {
+        fn resume(&mut self) -> bool {
+            if self.stream.is_null() || self.is_disconnected() {
                 return false;
             }
             unsafe { (self.fns.request_start)(self.stream) == AAUDIO_OK }
         }
+
+        fn is_disconnected(&self) -> bool {
+            !self.state.is_null() && unsafe { (*self.state).disconnected.load(Ordering::Acquire) }
+        }
     }
 
-    impl Drop for AAudioStreamHandle {
+    impl Drop for AAudioDevice {
         fn drop(&mut self) {
             if !self.stream.is_null() {
                 unsafe {
@@ -387,6 +298,94 @@ mod aaudio {
                 }
                 self.stream = std::ptr::null_mut();
             }
+            if !self.state.is_null() {
+                // SAFETY: `AAudioStream_close` synchronously completes all callbacks before returning.
+                let _ = unsafe { Box::from_raw(self.state) };
+                self.state = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl DeviceOpener for AAudioOpener {
+        fn open(
+            &self,
+            sample_rate: Option<u32>,
+            _buffer_size: u32,
+            render: RenderFn,
+        ) -> Result<Box<dyn AudioDevice>> {
+            let fns = load_aaudio_fns()?;
+            let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
+            let rc = unsafe { (fns.create_builder)(&mut builder) };
+            if rc != AAUDIO_OK || builder.is_null() {
+                bail!("AAudio_createStreamBuilder failed with {rc}");
+            }
+
+            let state_ptr = Box::into_raw(Box::new(CallbackState {
+                render: UnsafeCell::new(render),
+                channels: AtomicU32::new(2),
+                format: AtomicI32::new(AAUDIO_FORMAT_PCM_FLOAT),
+                disconnected: AtomicBool::new(false),
+            }));
+
+            let requested_rate = sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE);
+            unsafe {
+                (fns.set_direction)(builder, AAUDIO_DIRECTION_OUTPUT);
+                (fns.set_format)(builder, AAUDIO_FORMAT_PCM_FLOAT);
+                (fns.set_channel_count)(builder, 2);
+                (fns.set_sample_rate)(builder, requested_rate as i32);
+                (fns.set_performance_mode)(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+                (fns.set_sharing_mode)(builder, AAUDIO_SHARING_MODE_SHARED);
+                if let Some(set_usage) = fns.set_usage {
+                    set_usage(builder, AAUDIO_USAGE_GAME);
+                }
+                (fns.set_data_callback)(builder, data_callback, state_ptr.cast());
+                (fns.set_error_callback)(builder, error_callback, state_ptr.cast());
+            }
+
+            let mut stream: *mut AAudioStream = std::ptr::null_mut();
+            let open_rc = unsafe { (fns.open_stream)(builder, &mut stream) };
+            unsafe {
+                (fns.delete_builder)(builder);
+            }
+            if open_rc != AAUDIO_OK || stream.is_null() {
+                let _ = unsafe { Box::from_raw(state_ptr) };
+                bail!("AAudioStreamBuilder_openStream failed with {open_rc}");
+            }
+
+            let actual_rate = unsafe { (fns.get_sample_rate)(stream) }.max(8000) as u32;
+            let actual_channels = unsafe { (fns.get_channel_count)(stream) }.max(1) as u32;
+            let actual_format = unsafe { (fns.get_format)(stream) };
+            if actual_format != AAUDIO_FORMAT_PCM_FLOAT && actual_format != AAUDIO_FORMAT_PCM_I16 {
+                unsafe {
+                    (fns.close_stream)(stream);
+                    let _ = Box::from_raw(state_ptr);
+                }
+                bail!("unsupported AAudio stream format {actual_format}");
+            }
+
+            unsafe {
+                (*state_ptr)
+                    .channels
+                    .store(actual_channels, Ordering::Release);
+                (*state_ptr).format.store(actual_format, Ordering::Release);
+            }
+
+            let start_rc = unsafe { (fns.request_start)(stream) };
+            if start_rc != AAUDIO_OK {
+                unsafe {
+                    (fns.close_stream)(stream);
+                    let _ = Box::from_raw(state_ptr);
+                }
+                bail!("AAudioStream_requestStart failed with {start_rc}");
+            }
+
+            Ok(Box::new(AAudioDevice {
+                fns,
+                stream,
+                state: state_ptr,
+                sample_rate: actual_rate,
+                channels: actual_channels as usize,
+            }))
         }
     }
 }

@@ -1671,8 +1671,16 @@ pub unsafe extern "C" fn unbound_android_call(
                 1
             }
         },
-        "audio-settings" | "audio-load-clip" | "audio-unload-clip" | "audio-reset"
-        | "audio-mixer-group" => match crate::audio::handle_audio_call(name.as_ref(), &req_str) {
+        "audio-settings"
+        | "audio-load-clip"
+        | "audio-unload-clip"
+        | "audio-reset"
+        | "audio-mixer-group"
+        | "audio-renderer-start"
+        | "audio-renderer-stop"
+        | "audio-renderer-count"
+        | "audio-renderer-render" => match crate::audio::handle_audio_call(name.as_ref(), &req_str)
+        {
             Some(Ok(json)) => {
                 unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
                 0
@@ -1696,14 +1704,6 @@ pub unsafe extern "C" fn unbound_android_call(
         }
         "audio-spatializer-name" => {
             unsafe { *out_buf = NativeBuffer::from_vec(b"\"\"".to_vec()) };
-            0
-        }
-        "audio-renderer-start" | "audio-renderer-stop" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"false".to_vec()) };
-            0
-        }
-        "audio-renderer-count" => {
-            unsafe { *out_buf = NativeBuffer::from_vec(b"0".to_vec()) };
             0
         }
         _ => {
