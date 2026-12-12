@@ -1399,11 +1399,7 @@ namespace UnityEditor
             }
         }
 
-        internal static List<(string Guid, long FileId)> s_PreloadedRefs
-        {
-            get => PreloadedAssets.Refs;
-            set => PreloadedAssets.Refs = value ?? new List<(string Guid, long FileId)>();
-        }
+        internal static readonly List<(string Guid, long FileId)> s_PreloadedRefs = PreloadedAssets.Refs;
         internal static Object[] s_Preloaded
         {
             get => PreloadedAssets.Loaded;

@@ -12,7 +12,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class PreloadedAssets
     {
-        internal static List<(string Guid, long FileId)> Refs = new List<(string, long)>();
+        internal static readonly List<(string Guid, long FileId)> Refs = new List<(string, long)>();
         internal static Object[] Loaded;
 
         internal static void ClearCache() => Loaded = null;

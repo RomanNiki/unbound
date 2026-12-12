@@ -665,7 +665,7 @@ namespace Unbound.UIElements
         // A type by its full name, in the engine, the active game domain, or another non-stale loaded assembly.
         static Type FindType(string full)
         {
-            Type found = typeof(VisualElement).Assembly.GetType(full);
+            Type found = Unbound.Runtime.EditorHooks.FindEngineOrEditorType(full);
             if (found != null) return found;
             foreach (var assembly in Unbound.Runtime.GameDomain.Assemblies())
             {

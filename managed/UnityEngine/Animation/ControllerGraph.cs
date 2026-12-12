@@ -24,6 +24,7 @@ namespace Unbound.Runtime
 
         internal static ControllerGraph Build(RuntimeAnimatorController controller)
         {
+            AnimatorModelAdapters.SyncController?.Invoke(controller);
             var g = new ControllerGraph();
             var parameters = new List<ParameterDef>();
             foreach (var p in controller.m_Parameters)

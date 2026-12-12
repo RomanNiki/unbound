@@ -101,7 +101,12 @@ mod tests {
         }
         assert_eq!(
             MeasuredFamily::Unity6000_0.release().to_string(),
-            "6000.0.71f1"
+            DEFAULT_RELEASE
+        );
+        assert_eq!(MeasuredFamily::Unity6000_0.family_str(), DEFAULT_FAMILY);
+        assert_eq!(
+            MeasuredFamily::from_family(DEFAULT_FAMILY),
+            Some(MeasuredFamily::Unity6000_0)
         );
     }
 

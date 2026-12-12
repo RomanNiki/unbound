@@ -226,7 +226,7 @@ namespace Unbound.UIElements
         /// dynamic ones.</summary>
         static bool IsGameAssembly(Assembly assembly)
         {
-            if (assembly == null || assembly == typeof(VisualElement).Assembly || assembly.IsDynamic) return false;
+            if (assembly == null || EditorHooks.IsEngineOrEditorAssembly(assembly) || assembly.IsDynamic) return false;
             var name = assembly.GetName().Name ?? "";
             return !(name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.", StringComparison.Ordinal)
                 || name == "System" || name == "mscorlib" || name == "netstandard");

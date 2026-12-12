@@ -93,7 +93,10 @@ namespace Unity.Jobs { public interface IJob { void Execute(); } }
             .Split(Path.PathSeparator).Where(p => Path.GetFileName(p).StartsWith("System.", StringComparison.Ordinal) || Path.GetFileName(p) is "mscorlib.dll" or "netstandard.dll")
             .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p)).ToArray();
 
-        static readonly MetadataReference[] s_EngineReferences = s_References.Append(MetadataReference.CreateFromFile(typeof(Vector3).Assembly.Location)).ToArray();
+        static readonly MetadataReference[] s_EngineReferences = s_References
+            .Append(MetadataReference.CreateFromFile(typeof(Vector3).Assembly.Location))
+            .Append(MetadataReference.CreateFromFile(typeof(UnityEditor.Editor).Assembly.Location))
+            .ToArray();
 
         /// <summary>The source compiled as game code; <paramref name="engine"/> references the engine.</summary>
         internal static CSharpCompilation Compilation(string source, OptimizationLevel optimization, string name = "WideFloatsProbe", bool engine = false) =>

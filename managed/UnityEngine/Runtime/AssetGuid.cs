@@ -46,7 +46,7 @@ namespace Unbound.Runtime
                 {
                     int n = HexValue(hex[w * 8 + b]);
                     if (n < 0) return false;
-                    word |= (uint)n << ((b ^ 1) * 4);
+                    word |= (uint)n << (b * 4);
                 }
                 words[w] = word;
             }
@@ -76,7 +76,7 @@ namespace Unbound.Runtime
         static void WriteWord(Span<char> chars, int offset, uint word, string hex)
         {
             for (int b = 0; b < 8; b++)
-                chars[offset + b] = hex[(int)((word >> ((b ^ 1) * 4)) & 0xFu)];
+                chars[offset + b] = hex[(int)((word >> (b * 4)) & 0xFu)];
         }
 
         public bool Equals(AssetGuid other) =>
