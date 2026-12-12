@@ -156,6 +156,7 @@ mod audio_queue {
         state: *mut CallbackState,
         sample_rate: u32,
         channels: usize,
+        paused: bool,
     }
 
     // SAFETY: `AudioQueueRef` is thread-safe per Apple AudioToolbox documentation and `state` is
@@ -176,10 +177,11 @@ mod audio_queue {
         }
 
         fn pause(&mut self) {
-            if !self.queue.is_null() {
+            if !self.queue.is_null() && !self.paused {
                 unsafe {
                     let _ = AudioQueuePause(self.queue);
                 }
+                self.paused = true;
             }
         }
 
@@ -187,7 +189,14 @@ mod audio_queue {
             if self.queue.is_null() {
                 return false;
             }
-            unsafe { AudioQueueStart(self.queue, std::ptr::null()) == 0 }
+            if !self.paused {
+                return true;
+            }
+            let ok = unsafe { AudioQueueStart(self.queue, std::ptr::null()) == 0 };
+            if ok {
+                self.paused = false;
+            }
+            ok
         }
     }
 
@@ -308,6 +317,7 @@ mod audio_queue {
                 state: state_ptr,
                 sample_rate,
                 channels: CHANNELS as usize,
+                paused: false,
             }))
         }
     }

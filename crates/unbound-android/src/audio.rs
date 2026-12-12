@@ -252,6 +252,7 @@ mod aaudio {
         state: *mut CallbackState,
         sample_rate: u32,
         channels: usize,
+        paused: bool,
     }
 
     unsafe impl Send for AAudioDevice {}
@@ -270,10 +271,11 @@ mod aaudio {
         }
 
         fn pause(&mut self) {
-            if !self.stream.is_null() {
+            if !self.stream.is_null() && !self.paused {
                 unsafe {
                     (self.fns.request_pause)(self.stream);
                 }
+                self.paused = true;
             }
         }
 
@@ -281,7 +283,14 @@ mod aaudio {
             if self.stream.is_null() || self.is_disconnected() {
                 return false;
             }
-            unsafe { (self.fns.request_start)(self.stream) == AAUDIO_OK }
+            if !self.paused {
+                return true;
+            }
+            let ok = unsafe { (self.fns.request_start)(self.stream) == AAUDIO_OK };
+            if ok {
+                self.paused = false;
+            }
+            ok
         }
 
         fn is_disconnected(&self) -> bool {
@@ -385,6 +394,7 @@ mod aaudio {
                 state: state_ptr,
                 sample_rate: actual_rate,
                 channels: actual_channels as usize,
+                paused: false,
             }))
         }
     }
