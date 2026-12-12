@@ -657,7 +657,9 @@ pub fn install_editor_fonts(ctx: &egui::Context) {
             0,
         ),
     ]);
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    let bold = load_first_system_font(&[("C:\\Windows\\Fonts\\segoeuib.ttf", 0)]);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let bold: Option<FontData> = None;
     let mut headings = fonts.families[&FontFamily::Proportional].clone();
     if let Some(face) = bold {

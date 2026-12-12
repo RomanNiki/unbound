@@ -317,11 +317,26 @@ fn detect_render_pipeline(dir: &Path) -> String {
     }
 }
 
-/// Scans standard Unity Hub locations and `~/.cache/unbound/editors` for available editor versions.
+/// Scans standard Unity Hub locations and the Unbound editor cache for available editor versions.
 pub fn detect_installed_editors() -> Vec<InstalledEditor> {
+    scan_installed_editors_in(
+        &unbound_project::install::hub_dirs(),
+        &unbound_project::cache_root().join("editors"),
+    )
+}
+
+fn scan_installed_editors_in(
+    hub_dirs: &[PathBuf],
+    cache_editors_dir: &Path,
+) -> Vec<InstalledEditor> {
     let mut found = Vec::new();
-    let mut scan_root = |root: PathBuf, source: &'static str| {
-        let Ok(entries) = std::fs::read_dir(&root) else {
+    let mut seen_roots = std::collections::HashSet::new();
+    let mut scan_root = |root: &Path, source: &'static str| {
+        let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if !seen_roots.insert(key) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
         for entry in entries.flatten() {
@@ -339,23 +354,12 @@ pub fn detect_installed_editors() -> Vec<InstalledEditor> {
         }
     };
 
-    #[cfg(target_os = "macos")]
-    scan_root(PathBuf::from("/Applications/Unity/Hub/Editor"), "Unity Hub");
-
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        let h = PathBuf::from(&home);
-        scan_root(h.join("Unity/Hub/Editor"), "Unity Hub");
-        let cache_base = std::env::var("XDG_CACHE_HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| h.join(".cache"));
-        scan_root(cache_base.join("unbound/editors"), "Unbound Cache");
+    for dir in hub_dirs {
+        scan_root(dir, "Unity Hub");
     }
+    scan_root(cache_editors_dir, "Unbound Cache");
 
-    found.sort_by(|a, b| b.version.cmp(&a.version));
+    found.sort_by(|a, b| b.version.cmp(&a.version).then_with(|| a.path.cmp(&b.path)));
     found
 }
 
@@ -3032,6 +3036,37 @@ mod tests {
             let entry = inspect_unity_project(&proj).unwrap();
             assert_eq!(entry.unity_version, "6000.0.0f1");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_installed_editors_scans_hub_and_cache_roots_without_duplicates() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-hub-editors-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hub_a = dir.join("hub-a");
+        let hub_b = dir.join("hub-b");
+        let cache = dir.join("cache-editors");
+        std::fs::create_dir_all(hub_a.join("6000.0.71f1")).unwrap();
+        std::fs::create_dir_all(hub_a.join(".hidden")).unwrap();
+        std::fs::create_dir_all(hub_b.join("6000.1.0f1")).unwrap();
+        std::fs::create_dir_all(cache.join("6000.0.50f1")).unwrap();
+
+        let editors =
+            scan_installed_editors_in(&[hub_a.clone(), hub_a.clone(), hub_b.clone()], &cache);
+        let versions: Vec<(&str, &str)> = editors
+            .iter()
+            .map(|e| (e.version.as_str(), e.source))
+            .collect();
+        assert_eq!(
+            versions,
+            vec![
+                ("6000.1.0f1", "Unity Hub"),
+                ("6000.0.71f1", "Unity Hub"),
+                ("6000.0.50f1", "Unbound Cache"),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

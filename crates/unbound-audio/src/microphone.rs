@@ -12,6 +12,7 @@
 //! mono float32 PCM at the requested frequency via AudioToolbox's `AudioQueueNewInput` (matches the
 //! macOS Unity 6000.0.71f1 Editor, `tests/projects/audiomic`).
 use crate::mixer::ClipStore;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Mutex;
