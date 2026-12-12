@@ -1,5 +1,5 @@
 using System;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 
 namespace UnityEngine.VFX
 {

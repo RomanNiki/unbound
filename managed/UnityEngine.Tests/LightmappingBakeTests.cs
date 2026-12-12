@@ -425,10 +425,10 @@ namespace UnityEngine.Tests
                     // images imported with the texture compression of the lightmap compression.
                     environment.lightmapCompression = LightmapCompression.NormalQuality;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
-                    Assert.Equal(UnityEditor.TextureImporterCompression.CompressedLQ, RealtimeGI.TextureCompressionOf(LightmapCompression.LowQuality));
-                    Assert.Equal(UnityEditor.TextureImporterCompression.Compressed, RealtimeGI.TextureCompressionOf(LightmapCompression.NormalQuality));
-                    Assert.Equal(UnityEditor.TextureImporterCompression.CompressedHQ, RealtimeGI.TextureCompressionOf(LightmapCompression.HighQuality));
-                    Assert.Equal(UnityEditor.TextureImporterCompression.Uncompressed, RealtimeGI.TextureCompressionOf(LightmapCompression.None));
+                    Assert.Equal(UnityEditor.TextureImporterCompression.CompressedLQ, UnityEditor.Lightmapping.TextureCompressionOf(LightmapCompression.LowQuality));
+                    Assert.Equal(UnityEditor.TextureImporterCompression.Compressed, UnityEditor.Lightmapping.TextureCompressionOf(LightmapCompression.NormalQuality));
+                    Assert.Equal(UnityEditor.TextureImporterCompression.CompressedHQ, UnityEditor.Lightmapping.TextureCompressionOf(LightmapCompression.HighQuality));
+                    Assert.Equal(UnityEditor.TextureImporterCompression.Uncompressed, UnityEditor.Lightmapping.TextureCompressionOf(LightmapCompression.None));
                     environment.bakedGI = false;
                     // An environment kept in part (several scenes, gamma, Custom sources, no device),
                     // an untitled scene, a scene of a package the project does not hold: not written.

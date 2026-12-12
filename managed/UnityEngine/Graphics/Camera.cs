@@ -217,8 +217,8 @@ namespace UnityEngine
 
         public CameraClearFlags clearFlags { get => m_ClearFlags; set => m_ClearFlags = value; }
         public Color backgroundColor { get => m_BackgroundColor; set => m_BackgroundColor = value; }
-        public float nearClipPlane { get => m_NearClipPlane; set { bool changed = m_NearClipPlane != value; m_NearClipPlane = value; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); } }
-        public float farClipPlane { get => m_FarClipPlane; set { bool changed = m_FarClipPlane != value; m_FarClipPlane = value; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+        public float nearClipPlane { get => m_NearClipPlane; set { bool changed = m_NearClipPlane != value; m_NearClipPlane = value; if (changed) EditorHooks.Current.MarkObjectDirty(this); } }
+        public float farClipPlane { get => m_FarClipPlane; set { bool changed = m_FarClipPlane != value; m_FarClipPlane = value; if (changed) EditorHooks.Current.MarkObjectDirty(this); } }
         /// <summary>The vertical field of view. A physical camera keeps it from its focal length
         /// and sensor height (setting it sets the focal length); otherwise the two are independent
         /// (measured on the 6000.0 Editor).</summary>
@@ -231,7 +231,7 @@ namespace UnityEngine
                 bool changed = m_FieldOfView != clamped;
                 m_FieldOfView = clamped;
                 if (m_UsePhysicalProperties) m_FocalLength = FieldOfViewToFocalLength(m_FieldOfView, m_SensorSize.y);
-                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (changed) EditorHooks.Current.MarkObjectDirty(this);
             }
         }
         public bool orthographic { get => m_Orthographic; set => m_Orthographic = value; }
@@ -256,8 +256,8 @@ namespace UnityEngine
             m_VelocityPosition = position;
             m_VelocityFrame = frame;
         }
-        public float orthographicSize { get => m_OrthographicSize; set { bool changed = m_OrthographicSize != value; m_OrthographicSize = value; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); } }
-        public float depth { get => m_Depth; set { bool changed = m_Depth != value; m_Depth = value; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+        public float orthographicSize { get => m_OrthographicSize; set { bool changed = m_OrthographicSize != value; m_OrthographicSize = value; if (changed) EditorHooks.Current.MarkObjectDirty(this); } }
+        public float depth { get => m_Depth; set { bool changed = m_Depth != value; m_Depth = value; if (changed) EditorHooks.Current.MarkObjectDirty(this); } }
         public int cullingMask { get => m_CullingMask; set => m_CullingMask = value; }
         public int eventMask { get => m_EventMask; set => m_EventMask = value; }
         /// <summary>The camera's render texture; setting one drops target buffers set before.</summary>

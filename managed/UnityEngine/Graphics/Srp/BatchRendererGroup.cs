@@ -250,7 +250,7 @@ namespace UnityEngine.Rendering
             // Until set, the Editor's default scene culling mask (Unity 6000.0.71f1;
             // tests/projects/defaultcontrols bfs.*; other releases unmeasured).
             get => m_isSceneCullingMaskSet != 0 ? m_sceneCullingMask
-                : Unbound.Runtime.Compat.DefaultConstructorStateMeasured ? UnityEditor.SceneManagement.SceneCullingMasks.DefaultSceneCullingMask : ulong.MaxValue;
+                : Unbound.Runtime.Compat.DefaultConstructorStateMeasured ? Unbound.Runtime.SceneConstants.DefaultSceneCullingMask : ulong.MaxValue;
             set { m_isSceneCullingMaskSet = 1; m_sceneCullingMask = value; }
         }
     }

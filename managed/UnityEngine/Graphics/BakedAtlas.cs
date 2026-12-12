@@ -299,7 +299,7 @@ namespace UnityEngine
         /// </summary>
         static object Indirect(string path, LightingSettings settings, List<(MeshRenderer renderer, long fileId)> placed, string layout, Native.BinaryBlobWriter blob)
         {
-            string blueNoise = Path.Combine(UnityEditor.EditorApplication.applicationContentsPath ?? "", BlueNoiseData);
+            string blueNoise = Path.Combine(EditorHooks.Current.ApplicationContentsPath ?? "", BlueNoiseData);
             if (!File.Exists(blueNoise))
             {
                 Approximated("bluenoise:" + path, $"{path}: the Unity installation has no {BlueNoiseData} ({blueNoise}); Unbound's bake (Lightmapping.Bake) makes no indirect light without it.");
@@ -905,10 +905,10 @@ namespace UnityEngine
         /// no renderer of it is lightmapped.</summary>
         internal static BakeResult Lay(LoadedFile file, LightingSettings settings, bool images = false)
         {
-            settings ??= UnityEditor.Lightmapping.lightingSettingsDefaults;
+            settings ??= EditorHooks.Current.GetDefaultLightingSettings();
             s_Approximated = false;
             string path = file.Path;
-            string guid = string.IsNullOrEmpty(file.Guid) && Native.IsReady ? UnityEditor.AssetDatabase.AssetPathToGUID(path) : file.Guid;
+            string guid = string.IsNullOrEmpty(file.Guid) && Native.IsReady ? EditorHooks.Current.AssetPathToGUID(path) : file.Guid;
             // The layout of an earlier bake is not this one's, whatever this one makes.
             if (!string.IsNullOrEmpty(guid)) Forget(path, guid);
             if (!settings.bakedGI) return null;
@@ -1026,8 +1026,8 @@ namespace UnityEngine
             }
             if (renderers.Count == 0) return null;
             bool fixedSize = settings.LightmapSizeFixed
-                || UnityEditor.PackageManager.PackageInfo.FindForPackageName("com.unity.entities.graphics") != null
-                || UnityEditor.PackageManager.PackageInfo.FindForPackageName("com.unity.rendering.hybrid") != null;
+                || EditorHooks.Current.HasPackage("com.unity.entities.graphics")
+                || EditorHooks.Current.HasPackage("com.unity.rendering.hybrid");
             var lightmaps = new List<int[]>();
             List<object> entries;
             BakeResult result = null;
@@ -1059,7 +1059,7 @@ namespace UnityEngine
                     layoutOnly,
                     indirect,
                     lightmapImages = images && !layoutOnly,
-                    shadowmaskStitching = images && !layoutOnly && UnityEditor.EditorSettings.shadowmaskStitching,
+                    shadowmaskStitching = images && !layoutOnly && EditorHooks.Current.ShadowmaskStitching,
                     filtering = RealtimeGI.Filtering(settings),
                     indirectScale = settings.indirectScale,
                     ambientOcclusion = RealtimeGI.AmbientOcclusion(settings),
@@ -1090,10 +1090,10 @@ namespace UnityEngine
                 bool prefabs = false;
                 if (images)
                 {
-                    foreach (var (renderer, _) in placed) prefabs |= UnityEditor.PrefabUtility.IsPartOfPrefabInstance(renderer);
+                    foreach (var (renderer, _) in placed) prefabs |= EditorHooks.Current.IsPartOfPrefabInstance(renderer);
                     foreach (var obj in file.Objects.Values)
                         if (obj is Light light && light != null && light.lightmapBakeType != LightmapBakeType.Realtime)
-                            prefabs |= UnityEditor.PrefabUtility.IsPartOfPrefabInstance(light);
+                            prefabs |= EditorHooks.Current.IsPartOfPrefabInstance(light);
                     var made = BakeResult.Of(answer, paths, outBlob);
                     string refused = ImagesRefused(prefabs, s_Approximated, indirect != null, made.LightsMeasured);
                     if (refused != null)

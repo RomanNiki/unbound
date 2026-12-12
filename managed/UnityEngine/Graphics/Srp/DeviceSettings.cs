@@ -12,7 +12,7 @@ namespace UnityEngine
     public partial class Graphics
     {
         /// <summary>Player Settings' "Preserve framebuffer alpha" (off by default).</summary>
-        public static bool preserveFramebufferAlpha => UnityEditor.ProjectSettingsText.Int("preserveFramebufferAlpha", 0) != 0;
+        public static bool preserveFramebufferAlpha => Unbound.Runtime.EditorHooks.Current.GetProjectSettingsInt("preserveFramebufferAlpha", 0) != 0;
     }
 
     /// <summary>The frame debugger: Unbound has none.</summary>

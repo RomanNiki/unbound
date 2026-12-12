@@ -70,7 +70,7 @@ namespace UnityEngine.U2D
         static readonly HashSet<string> s_FailedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<Atlas>> s_RegisteredByTag = new Dictionary<string, List<Atlas>>(StringComparer.Ordinal);
         /// <summary>The build target each atlas in <see cref="s_Atlases"/> was last packed for.</summary>
-        static readonly Dictionary<string, UnityEditor.BuildTarget> s_PackedTargets = new Dictionary<string, UnityEditor.BuildTarget>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, int> s_PackedTargets = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         /// <summary>Atlases already packed by Play-mode startup packing.</summary>
         static readonly HashSet<string> s_PlayModePacked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         /// <summary>A sprite larger than its atlas's page cancelled the packing: every atlas is
@@ -250,7 +250,7 @@ namespace UnityEngine.U2D
                 return;
             }
             bool addedAny = false;
-            var activeTarget = UnityEditor.EditorUserBuildSettings.activeBuildTarget;
+            var activeTarget = EditorHooks.Current.ActiveBuildTarget;
             if (json?.Atlases != null)
             {
                 foreach (var a in json.Atlases)
@@ -304,7 +304,7 @@ namespace UnityEngine.U2D
             // too, on their own textures (matches the Unity 6000.0.71f1 Editor,
             // tests/projects/spriteatlaspack afterPack.lateLoadedSprite). The mode is read when the
             // tables are built.
-            bool playModePacking = UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive;
+            bool playModePacking = EditorHooks.Current.IsPlayModeAtlasPackingActive;
             foreach (var atlas in s_Atlases.Values)
             {
                 if (!playModePacking && !s_PlayModePacked.Contains(atlas.Guid)) continue;
@@ -339,7 +339,7 @@ namespace UnityEngine.U2D
         /// 32-bit word order, falling back to ordinal case-insensitive comparison for non-GUID strings.</summary>
         internal static int CompareUnityGuid(string a, string b)
         {
-            if (UnityEditor.GUID.TryParseWords(a, out var ga) && UnityEditor.GUID.TryParseWords(b, out var gb))
+            if (AssetGuid.TryParseWords(a, out var ga) && AssetGuid.TryParseWords(b, out var gb))
                 return ga.CompareTo(gb);
             return StringComparer.OrdinalIgnoreCase.Compare(a, b);
         }
@@ -534,7 +534,7 @@ namespace UnityEngine.U2D
             (string Texture, long FileId) key;
             if (sprite.m_AtlasBinding is (string boundTex, long boundId))
                 key = (boundTex, boundId);
-            else if (UnityEditor.AssetDatabase.TryGetGUIDAndLocalFileIdentifier(sprite, out var guid, out var fileId) && !string.IsNullOrEmpty(guid))
+            else if (EditorHooks.Current.TryGetGUIDAndLocalFileIdentifier(sprite, out var guid, out var fileId) && !string.IsNullOrEmpty(guid))
                 key = (guid.ToLowerInvariant(), fileId);
             else
                 return copy;
@@ -544,18 +544,18 @@ namespace UnityEngine.U2D
             // packing modes the clone binds its texture to the packed page while `packed` stays false
             // and `spriteAtlasTextureScale` stays 1, tests/projects/spriteatlaspack).
             if (atlas != null && atlas.ByKey.TryGetValue(key, out var binding))
-                Bind(copy, binding, reportAsPacked: UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive);
+                Bind(copy, binding, reportAsPacked: EditorHooks.Current.IsPlayModeAtlasPackingActive);
             return copy;
         }
 
         /// <summary>Packs persistent V1 <see cref="SpriteAtlas"/> assets through the native sprite
         /// atlas packer, refreshes in-memory packed atlas state, and persists updated V1 packed
         /// sprite lists to disk (matches the Unity 6000.0.71f1 Editor, tests/projects/spriteatlaspack).</summary>
-        internal static void PackV1(IReadOnlyList<SpriteAtlas> requestedOrder, UnityEditor.BuildTarget target)
+        internal static void PackV1(IReadOnlyList<SpriteAtlas> requestedOrder, int target)
         {
             if (requestedOrder == null || requestedOrder.Count == 0 || !Native.IsReady) return;
             EnsureIndex();
-            if (UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive)
+            if (EditorHooks.Current.IsPlayModeAtlasPackingActive)
             {
                 var toEnsure = new List<string>(requestedOrder.Count);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -590,7 +590,7 @@ namespace UnityEngine.U2D
                 if (entriesByGuid.ContainsKey(guid)) continue;
                 var path = AssetDatabaseRuntime.PathOf(guid);
                 if (string.IsNullOrEmpty(path)) continue;
-                bool wasDirty = UnityEditor.EditorUtility.IsDirty(sa);
+                bool wasDirty = EditorHooks.Current.IsDirty(sa);
                 bool hadPlayModePack = s_PlayModePacked.Contains(guid);
                 List<(string, long)> prevKeys = null;
                 if (s_Atlases.TryGetValue(guid, out var existing))
@@ -608,7 +608,7 @@ namespace UnityEngine.U2D
             // the target reconciles their packed sprites (masters first, then variants, without
             // deduplicating the input array), resetting and re-resolving sprites against built-in
             // atlases and warning when a sprite matches more than one built-in atlas.
-            if (UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive)
+            if (EditorHooks.Current.IsPlayModeAtlasPackingActive)
             {
                 var resetSprites = new HashSet<(string, long)>();
                 for (int pass = 0; pass < 2; pass++)
@@ -642,7 +642,7 @@ namespace UnityEngine.U2D
             // their updated packables and settings.
             foreach (var entry in entriesByGuid.Values)
                 if (entry.WasDirty)
-                    using (UnityEditor.SessionImports.Muted()) AssetFiles.SaveDirty(entry.Atlas);
+                    EditorHooks.Current.SaveDirtyAsset(entry.Atlas, unchangedStays: false, muted: true);
 
             var payload = JsonSerializer.Serialize(new { paths = uniquePaths }, s_Options);
             var json = JsonSerializer.Deserialize<Json>(Native.Call("sprite-atlases-pack", payload), s_Options);
@@ -667,12 +667,12 @@ namespace UnityEngine.U2D
                 entry.Atlas.ApplyPackedSprites(packedRefs, packedNames, markModified: needWrite);
                 if (needWrite)
                 {
-                    UnityEditor.EditorUtility.SetDirty(entry.Atlas);
-                    using (UnityEditor.SessionImports.Muted()) AssetFiles.SaveDirty(entry.Atlas);
+                    EditorHooks.Current.SetDirty(entry.Atlas);
+                    EditorHooks.Current.SaveDirtyAsset(entry.Atlas, unchangedStays: false, muted: true);
                 }
                 else
                 {
-                    UnityEditor.EditorUtility.ClearDirty(entry.Atlas);
+                    EditorHooks.Current.ClearDirty(entry.Atlas);
                 }
                 entry.Atlas.InvalidateCachedSprites();
             }
@@ -739,12 +739,12 @@ namespace UnityEngine.U2D
         /// v1wholewritedisabled, v1wholewritev2build).</summary>
         internal static void PackV1ForPlayMode()
         {
-            if (!UnityEditor.EditorSettings.IsPlayModeAtlasPackingActive || !Native.IsReady) return;
+            if (!EditorHooks.Current.IsPlayModeAtlasPackingActive || !Native.IsReady) return;
             // The V1 atlases an earlier pack holds (in mode 5 V2 atlases stay unpacked until used).
             int? earlierV1 = !s_PlayModeV1Packed && (s_Atlases == null || s_Atlases.Count == 0)
                 ? null
                 : s_Atlases.Values.Count(a =>
-                    UnityEditor.AssetDatabase.GUIDToAssetPath(a.Guid).EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase));
+                    EditorHooks.Current.GUIDToAssetPath(a.Guid).EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase));
             if (!FirstPlayModePack(earlierV1, s_Cancelled)) return;
             s_PlayModeV1Packed = true;
             EnsureIndex();
@@ -754,8 +754,8 @@ namespace UnityEngine.U2D
             var variants = new List<SpriteAtlas>();
             foreach (var packed in new List<Atlas>(s_Atlases.Values))
             {
-                var path = UnityEditor.AssetDatabase.GUIDToAssetPath(packed.Guid);
-                var atlas = string.IsNullOrEmpty(path) ? null : UnityEditor.AssetDatabase.LoadAssetAtPath<SpriteAtlas>(path);
+                var path = EditorHooks.Current.GUIDToAssetPath(packed.Guid);
+                var atlas = string.IsNullOrEmpty(path) ? null : EditorHooks.Current.LoadAssetAtPath(path, typeof(SpriteAtlas)) as SpriteAtlas;
                 if (atlas == null || atlas.IsFromImporter) continue;
                 // Every variant's scale is clamped once the packs are stored, also a variant whose
                 // pack is not stored (one without a master: tests/projects/spriteatlaseditor
@@ -769,16 +769,16 @@ namespace UnityEngine.U2D
                 else atlas.ClampVariantScale();
                 var (_, refs, names) = PackedSpriteLists(packed);
                 atlas.ApplyPackedSprites(refs, names, markModified: true);
-                UnityEditor.EditorUtility.SetDirty(atlas);
-                using (UnityEditor.SessionImports.Muted()) AssetFiles.SaveDirty(atlas, unchangedStays: true);
-                UnityEditor.EditorUtility.ClearDirty(atlas);
+                EditorHooks.Current.SetDirty(atlas);
+                EditorHooks.Current.SaveDirtyAsset(atlas, unchangedStays: true, muted: true);
+                EditorHooks.Current.ClearDirty(atlas);
                 atlas.InvalidateCachedSprites();
             }
             foreach (var variant in variants)
-                if (variant.ClampVariantScale()) UnityEditor.EditorUtility.SetDirty(variant);
+                if (variant.ClampVariantScale()) EditorHooks.Current.SetDirty(variant);
         }
 
-        static bool HasUnsavedChanges(SpriteAtlas atlas) => UnityEditor.EditorUtility.IsDirty(atlas);
+        static bool HasUnsavedChanges(SpriteAtlas atlas) => EditorHooks.Current.IsDirty(atlas);
 
         static int CountBuiltInAtlasesContaining((string, long) key)
         {

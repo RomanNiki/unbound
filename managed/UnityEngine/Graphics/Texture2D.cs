@@ -1472,7 +1472,7 @@ namespace UnityEngine
         }
 
         /// <summary>A generated texture's (TextureGenerator): its texels are the native side's only copy.</summary>
-        internal bool IsGenerated => m_ImportedFrom != null && m_ImportedFrom.StartsWith(UnityEditor.AssetImporters.TextureGenerator.KeyPrefix, StringComparison.Ordinal);
+        internal bool IsGenerated => EditorHooks.Current.IsGeneratedTextureKey(m_ImportedFrom);
 
         /// <summary>Takes <paramref name="fresh"/>, a new import of the same asset (destroyed next):
         /// one made under this texture's renderer handle (an asset texture read again in place, with
@@ -1636,7 +1636,7 @@ namespace UnityEngine
             Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
             // A generated texture's texels exist nowhere else.
-            if (IsGenerated) UnityEditor.AssetImporters.TextureGenerator.Release(m_ImportedFrom);
+            if (IsGenerated) EditorHooks.Current.ReleaseGeneratedTexture(m_ImportedFrom);
         }
     }
 }

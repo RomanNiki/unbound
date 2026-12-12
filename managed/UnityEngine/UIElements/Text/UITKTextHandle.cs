@@ -200,7 +200,7 @@ namespace UnityEngine.UIElements
         {
             if (ve.panel is RuntimePanel runtime)
                 return (runtime.ownerObject as PanelSettings)?.textSettings ?? PanelTextSettings.defaultPanelTextSettings;
-            return UnityEditor.EditorTextSettings.defaultTextSettings;
+            return Unbound.Runtime.EditorHooks.Current.DefaultEditorTextSettings;
         }
     }
 }

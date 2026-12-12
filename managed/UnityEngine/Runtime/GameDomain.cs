@@ -1551,6 +1551,7 @@ namespace Unbound.Runtime
             {
                 var name = assemblyName.Name;
                 if (name == s_Engine.GetName().Name) return s_Engine;
+                if (EditorHooks.Current.EditorAssembly is { } editorAsm && name == editorAsm.GetName().Name) return editorAsm;
                 if (GeneratedAssemblies.TryGetValue(name, out var generate))
                     return LoadGeneratedAssembly(name, generate);
                 if (m_FacadeDir != null)
@@ -1661,6 +1662,7 @@ namespace Unbound.Runtime
             {
                 var name = assemblyName.Name;
                 if (name == s_Engine.GetName().Name) return s_Engine;
+                if (EditorHooks.Current.EditorAssembly is { } editorAsm && name == editorAsm.GetName().Name) return editorAsm;
                 if (m_ByName.TryGetValue(name, out var game))
                     return LoadGameAssembly(game);
                 if (m_Facades?.TryResolveForGame(assemblyName) is { } shared)
@@ -2128,13 +2130,13 @@ namespace Unbound.Runtime
             if (!string.Equals(guid, DefaultResourcesGuid, StringComparison.OrdinalIgnoreCase)) return null;
             if (IsBuiltinUiToolkitFileId(fileId) && !Compat.UiToolkitScriptedImportersMeasured) return null;
             if (!s_DefaultResources.TryGetValue(fileId, out var name)) return null;
-            return typeof(EngineScripts).Assembly.GetType(name);
+            return typeof(EngineScripts).Assembly.GetType(name) ?? EditorHooks.Current.EditorAssembly?.GetType(name);
         }
 
         /// <summary>The built-in default-resources script reference for an engine class, or null.</summary>
         internal static (string Guid, long FileId)? ScriptOf(Type type)
         {
-            if (type == null || type.Assembly != typeof(EngineScripts).Assembly) return null;
+            if (type == null || (type.Assembly != typeof(EngineScripts).Assembly && type.Assembly != EditorHooks.Current.EditorAssembly)) return null;
             var fullName = type.FullName;
             foreach (var pair in s_DefaultResources)
                 if (pair.Value == fullName)

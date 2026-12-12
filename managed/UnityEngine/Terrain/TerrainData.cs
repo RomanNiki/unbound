@@ -156,7 +156,7 @@ namespace UnityEngine
             {
                 m_Scale = new Vector3(value.x / (m_Resolution - 1), value.y, value.z / (m_Resolution - 1));
                 HeightsChanged();
-                if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -714,7 +714,7 @@ namespace UnityEngine
             {
                 HeightsChanged();
             }
-            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
         }
 
         /// <summary>The holes render texture (<c>TerrainHolesMap</c>, <c>R8_UNorm</c>, point,
@@ -1182,7 +1182,7 @@ namespace UnityEngine
             foreach (var prototype in m_TreePrototypes)
                 if (prototype?.m_Prefab is GameObject prefab && !IsPersistentPrefab(prefab))
                     Debug.LogError($"Tree '{prefab.name}' couldn't be selected because it is not persistent.", this);
-            m_TreePrototypeBoundsCache = UnityEditor.TerrainInspectorUtil.SnapshotPrototypeBounds(m_TreePrototypes);
+            m_TreePrototypeBoundsCache = EditorHooks.Current.SnapshotTerrainPrototypeBounds(m_TreePrototypes);
             TreesChanged();
         }
 
@@ -1194,7 +1194,7 @@ namespace UnityEngine
                 return false;
             }
             if (m_TreePrototypeBoundsCache == null || m_TreePrototypeBoundsCache.Length != m_TreePrototypes.Length)
-                m_TreePrototypeBoundsCache = UnityEditor.TerrainInspectorUtil.SnapshotPrototypeBounds(m_TreePrototypes);
+                m_TreePrototypeBoundsCache = EditorHooks.Current.SnapshotTerrainPrototypeBounds(m_TreePrototypes);
             var entry = m_TreePrototypeBoundsCache[prototypeIndex];
             extent = entry.Extent;
             return entry.Renderable;
@@ -1229,7 +1229,7 @@ namespace UnityEngine
                 if (m_DetailLayers.Length > m_DetailPrototypes.Length) Array.Resize(ref m_DetailLayers, m_DetailPrototypes.Length);
                 TruncatePatchLayers(m_DetailPrototypes.Length);
                 m_DetailsVersion++;
-                if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -1246,7 +1246,7 @@ namespace UnityEngine
             }
             RemovePatchLayer(index);
             m_DetailsVersion++;
-            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
         }
 
         public int detailWidth => m_DetailResolution;
@@ -1281,7 +1281,7 @@ namespace UnityEngine
             m_DetailLayers = new byte[m_DetailPrototypes.Length][];
             ResetPatchLayers();
             m_DetailsVersion++;
-            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
         }
 
         public float wavingGrassStrength { get => m_WavingGrassStrength; set => m_WavingGrassStrength = value; }

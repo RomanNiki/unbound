@@ -312,14 +312,14 @@ namespace UnityEngine
             // tests/projects/scenesave engine-assets richEdit, native-saves mesh.dirty,
             // model.dirtyVertices). Reading the mesh or loading a model's geometry is no edit.
             if (IsPersistentAsset && !m_Reading && !m_LoadingModel
-                && (Compat.ReadAssetSavesMeasured || UnityEditor.AssetDatabase.CreatedThisSession(this)))
-                UnityEditor.EditorUtility.SetDirty(this);
+                && (Compat.ReadAssetSavesMeasured || EditorHooks.Current.CreatedThisSession(this)))
+                EditorHooks.Current.SetDirty(this);
         }
 
         public bool isReadable => m_IsReadable;
 
-        /// <summary>The compression an asset saved from the mesh uses (MeshUtility.SetMeshCompression).</summary>
-        internal UnityEditor.ModelImporterMeshCompression m_MeshCompression;
+        /// <summary>The compression an asset saved from the mesh uses (MeshUtility.SetMeshCompression; 0 = Off).</summary>
+        internal int m_MeshCompression;
 
         /// <summary>A script's read of a mesh that is not readable: an error naming
         /// <paramref name="what"/>, and nothing read (matches the Unity 6000.0.71f1 Editor,

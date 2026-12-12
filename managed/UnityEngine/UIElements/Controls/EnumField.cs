@@ -198,7 +198,7 @@ namespace UnityEngine.UIElements
             m_Entries.Clear();
             var data = EnumDataUtility.GetCachedEnumData(enumType,
                 m_IncludeObsoleteValues ? EnumDataUtility.CachedType.IncludeObsoleteExceptErrors : EnumDataUtility.CachedType.ExcludeObsolete,
-                UnityEditor.ObjectNames.NicifyVariableName);
+                Unbound.Runtime.EditorHooks.Current.NicifyVariableName);
             for (int i = 0; i < data.values.Length; i++)
                 m_Entries.Add(new Entry(data.values[i], data.displayNames[i]));
         }

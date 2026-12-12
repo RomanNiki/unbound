@@ -251,10 +251,24 @@ namespace Unbound.Runtime
         /// (ISerializationCallbackReceiver, ...) are not messages and are never listed. The listed
         /// ones are the AssetPostprocessor callbacks <see cref="UnityEditor.AssetPostprocessing.Unsupported"/>
         /// names.</summary>
-        static readonly (Type Host, string Name)[] s_NotSent =
-            Array.ConvertAll(UnityEditor.AssetPostprocessing.Unsupported, name => (typeof(UnityEditor.AssetPostprocessor), name));
+        static (Type Host, string Name)[] s_NotSent;
+        static IEditorHooks s_NotSentHooks;
 
-        internal static System.Collections.Generic.IReadOnlyList<(Type Host, string Name)> NotSent => s_NotSent;
+        static (Type Host, string Name)[] ResolveNotSent()
+        {
+            var hooks = EditorHooks.Current;
+            if (s_NotSent != null && ReferenceEquals(s_NotSentHooks, hooks)) return s_NotSent;
+            var host = hooks.AssetPostprocessorType;
+            var names = hooks.UnsupportedAssetPostprocessorMessages;
+            var result = host == null || names == null || names.Length == 0
+                ? Array.Empty<(Type, string)>()
+                : Array.ConvertAll(names, name => (host, name));
+            s_NotSentHooks = hooks;
+            s_NotSent = result;
+            return result;
+        }
+
+        internal static System.Collections.Generic.IReadOnlyList<(Type Host, string Name)> NotSent => ResolveNotSent();
 
         /// <summary>Warns once per declaring script class and message (Stubs semantics) for each
         /// not-sent message <paramref name="type"/> declares or inherits from a script base class.
@@ -265,7 +279,7 @@ namespace Unbound.Runtime
         /// caller knows nothing would get.</summary>
         internal static void WarnNotSent(Type type, string[] skipped)
         {
-            foreach (var (host, name) in s_NotSent)
+            foreach (var (host, name) in ResolveNotSent())
             {
                 if (type == null || !host.IsAssignableFrom(type)) continue;
                 if (skipped != null && Array.IndexOf(skipped, name) >= 0) continue;

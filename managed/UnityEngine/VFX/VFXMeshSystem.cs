@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using UnityEngine;
 using UnityEngine.VFX;
 

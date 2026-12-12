@@ -48,10 +48,7 @@
     <type fullname="UnityEngine.Audio.AudioMixer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Audio.AudioMixerGroup" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Audio.AudioMixerSnapshot" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Audio.AudioMixerController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Audio.AudioMixerGroupController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Audio.AudioMixerSnapshotController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Audio.AudioMixerEffectController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="Unbound.Runtime.RuntimeAudioMixerEffect" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
     <type fullname="Unbound.Runtime.ProjectAudioSettings" preserve="all" />
     <type fullname="Unbound.Runtime.NativeAudioBackend/SettingsJson" preserve="all" />
     <type fullname="Unbound.Runtime.NativeAudioBackend/ConfigurationJson" preserve="all" />
@@ -60,15 +57,10 @@
     <type fullname="UnityEngine.AnimationClip" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.RuntimeAnimatorController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.AnimatorOverrideController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Animations.AnimatorController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Animations.AnimatorStateMachine" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Animations.AnimatorState" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Animations.AnimatorStateTransition" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Animations.BlendTree" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.Animations.AnimatorControllerLayer" preserve="fields"><method name=".ctor" /></type>
-    <type fullname="UnityEditor.Animations.ChildAnimatorState" preserve="fields"><method name=".ctor" /></type>
-    <type fullname="UnityEditor.Animations.ChildAnimatorStateMachine" preserve="fields"><method name=".ctor" /></type>
-    <type fullname="UnityEditor.Animations.ChildMotion" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="Unbound.Runtime.RuntimeAnimatorStateMachine" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
+    <type fullname="Unbound.Runtime.RuntimeAnimatorState" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
+    <type fullname="Unbound.Runtime.RuntimeAnimatorTransitionBase" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
+    <type fullname="Unbound.Runtime.RuntimeBlendTree" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /></type>
     <type fullname="UnityEngine.AnimatorControllerParameter" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Animator" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Avatar" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
@@ -113,7 +105,6 @@
     <type fullname="UnityEngine.TextCore.Text.Character" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.TextElement" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.TextCore.Text.TextSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
-    <type fullname="UnityEditor.EditorTextSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Networking.PlayerConnection.PlayerConnection" preserve="all" />
     <type fullname="UnityEngine.UIElements.UIDocument" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.UIElements.PanelSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>

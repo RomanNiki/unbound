@@ -598,7 +598,7 @@ namespace UnityEngine.UIElements
 
         static TimeMsFunction s_TimeSinceStartup = Application.isEditor ? EditorTimeSinceStartupMs : null;
 
-        static long EditorTimeSinceStartupMs() => (long)(UnityEditor.EditorApplication.timeSinceStartup * 1000.0);
+        static long EditorTimeSinceStartupMs() => (long)(Unbound.Runtime.EditorHooks.Current.EditorTimeSinceStartup * 1000.0);
 
         internal static TimeMsFunction TimeSinceStartup { private get => s_TimeSinceStartup; set => s_TimeSinceStartup = value; }
 

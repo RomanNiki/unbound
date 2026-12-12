@@ -526,7 +526,7 @@ namespace UnityEngine
             static bool IsDomainObject(Object obj, System.Runtime.Loader.AssemblyLoadContext ctx) =>
                 obj is not null
                 && (GameDomain.BelongsTo(obj.GetType(), ctx)
-                    || (obj is UnityEditor.MonoScript ms && ms.HoldsDomainType(ctx)));
+                    || EditorHooks.Current.MonoScriptHoldsDomainType(obj, ctx));
             if (HasBinding(m_State.m_Curves, oldContext) || HasBinding(m_State.m_EditorCurves, oldContext))
                 return true;
             if (m_State.m_HumanCurves != null)
@@ -567,7 +567,7 @@ namespace UnityEngine
         /// is named); one the engine loads or copies wakes once it is read or named.</summary>
         public AnimationClip()
         {
-            if (!ObjectConstruction.Loading) UnityEditor.AnimationUtility.ClipAwake(this);
+            if (!ObjectConstruction.Loading) EditorHooks.Current.ClipAwake(this);
         }
 
         /// <summary>An engine copy, which wakes when named (Instantiate).</summary>

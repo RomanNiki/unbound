@@ -39,7 +39,7 @@ namespace UnityEngine
 
         internal static bool isHumanControllingUs
         {
-            get { MainThreadCheck.Check("get_isHumanControllingUs"); return UnityEditorInternal.InternalEditorUtility.isHumanControllingUs; }
+            get { MainThreadCheck.Check("get_isHumanControllingUs"); return EditorHooks.Current.IsHumanControllingUs; }
         }
 
         public static event LogCallback logMessageReceived
@@ -201,7 +201,7 @@ namespace UnityEngine
                 {
                     s_RunInBackgroundProject = ProjectInfo.ProjectPath;
                     s_RunInBackgroundLoaded = true;
-                    s_RunInBackground = Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings")?.Get("runInBackground") is { } node
+                    s_RunInBackground = Unbound.Runtime.EditorHooks.Current.ReadSettingsAssetBody("ProjectSettings")?.Get("runInBackground") is { } node
                         ? node.Text.Trim() != "0" : true;
                 }
                 return s_RunInBackground;
@@ -218,12 +218,12 @@ namespace UnityEngine
                 {
                     s_RunInBackgroundLoaded = true;
                     s_RunInBackgroundProject = ProjectInfo.ProjectPath;
-                    var body = Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings");
+                    var body = Unbound.Runtime.EditorHooks.Current.ReadSettingsAssetBody("ProjectSettings");
                     if (body != null)
                     {
                         string desired = value ? "1" : "0";
                         if (body.Get("runInBackground")?.Text.Trim() != desired)
-                            Unbound.Runtime.SettingsAssets.Edit("ProjectSettings",
+                            Unbound.Runtime.EditorHooks.Current.EditSettingsAsset("ProjectSettings",
                                 b => b.Set("runInBackground", Unbound.Runtime.YText.Scalar(desired)));
                     }
                 }

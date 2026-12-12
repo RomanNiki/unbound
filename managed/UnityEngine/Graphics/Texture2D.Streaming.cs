@@ -31,10 +31,10 @@ namespace UnityEngine
         internal void ReadStreaming()
         {
             if (m_StreamingRead) return;
-            if (!Native.IsReady && !UnityEditor.AssetDatabase.HasListing) return;
-            string path = UnityEditor.AssetDatabase.GetAssetPath(this);
+            if (!Native.IsReady && !EditorHooks.Current.AssetDatabaseHasListing) return;
+            string path = EditorHooks.Current.GetAssetPath(this);
             if (string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(m_AssetGuid))
-                path = UnityEditor.AssetDatabase.GUIDToAssetPath(m_AssetGuid);
+                path = EditorHooks.Current.GUIDToAssetPath(m_AssetGuid);
             if (string.IsNullOrEmpty(path))
             {
                 if (!string.IsNullOrEmpty(m_AssetGuid)) return;
@@ -42,8 +42,8 @@ namespace UnityEngine
                 return;
             }
             m_StreamingRead = true;
-            if (UnityEditor.AssetImporter.GetAtPath(path) is UnityEditor.TextureImporter importer)
-                SetStreaming(importer.streamingMipmaps, importer.streamingMipmapsPriority);
+            if (EditorHooks.Current.TryGetTextureStreamingMipMaps(path, out var streamingMipmaps, out var streamingMipmapsPriority))
+                SetStreaming(streamingMipmaps, streamingMipmapsPriority);
         }
 
         /// <summary>The streaming settings an imported or deserialized texture starts with.</summary>

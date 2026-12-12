@@ -2,8 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Unbound.Runtime;
-using UnityEditor;
-using UnityEditor.U2D;
 using Object = UnityEngine.Object;
 
 namespace UnityEngine.U2D
@@ -57,11 +55,9 @@ namespace UnityEngine.U2D
         bool m_PackablesModified;
         bool m_IsVariant;
         bool m_IsVariantModified;
-        // The Editor settings: a V1 atlas reads them from its editor data; a V2 atlas from its
-        // SpriteAtlasImporter .meta when it is imported (Import).
-        SpriteAtlasEditorSettings m_Settings = new SpriteAtlasEditorSettings();
-        /// <summary>The packing settings as the atlas was imported (before later changes in memory).</summary>
-        SpriteAtlasPackingSettings m_ImportedPacking = SpriteAtlasPackingSettings.Default;
+        // The Editor settings: opaque slots owned by UnityEditor.CoreModule (SpriteAtlasEditorData).
+        internal object m_EditorSettings;
+        internal object m_ImportedPacking;
         bool m_FromImporter;
         ObjectRef m_MasterRef;
         SpriteAtlas m_Master;
@@ -75,7 +71,7 @@ namespace UnityEngine.U2D
 
         public SpriteAtlas()
         {
-            EditorUtility.SetDirty(this);
+            EditorHooks.Current.SetDirty(this);
         }
 
         public bool isVariant => m_IsVariant;
@@ -161,7 +157,7 @@ namespace UnityEngine.U2D
         {
             var seq = YText.Seq(flow: m_SerializedPackedSprites.Count == 0);
             for (int i = 0; i < m_SerializedPackedSprites.Count; i++)
-                seq.Items.Add(SceneFiles.FlowValue(UnityYamlWriter.Writer.ReferenceText(m_SerializedPackedSprites[i])));
+                seq.Items.Add(EditorHooks.Current.FlowValue(UnityYamlWriter.Writer.ReferenceText(m_SerializedPackedSprites[i])));
             return seq;
         }
 
@@ -187,7 +183,7 @@ namespace UnityEngine.U2D
         {
             if (AddPackableItems(m_Packables, objects, "Sprite Atlas")) m_Sprites = null;
             m_PackablesModified = true;
-            EditorUtility.SetDirty(this);
+            EditorHooks.Current.SetDirty(this);
         }
 
         internal static bool AddPackableItems(List<PackableEntry> list, Object[] objects, string targetLabel)
@@ -203,10 +199,10 @@ namespace UnityEngine.U2D
                     continue;
                 }
                 bool valid = obj is Texture2D || obj is Sprite;
-                if (!valid && obj is DefaultAsset)
+                if (!valid && EditorHooks.Current.IsDefaultAsset(obj))
                 {
-                    var path = AssetDatabase.GetAssetPath(obj);
-                    valid = !string.IsNullOrEmpty(path) && AssetDatabase.IsValidFolder(path);
+                    var path = EditorHooks.Current.GetAssetPath(obj);
+                    valid = !string.IsNullOrEmpty(path) && EditorHooks.Current.IsValidFolder(path);
                 }
                 if (!valid)
                 {
@@ -228,7 +224,7 @@ namespace UnityEngine.U2D
         {
             if (RemovePackableItems(m_Packables, objects, this)) m_Sprites = null;
             m_PackablesModified = true;
-            EditorUtility.SetDirty(this);
+            EditorHooks.Current.SetDirty(this);
         }
 
         internal static bool RemovePackableItems(List<PackableEntry> list, Object[] objects, Object dirtyTarget)
@@ -243,7 +239,7 @@ namespace UnityEngine.U2D
                     string targetGuid = null;
                     long targetFileId = 0;
                     bool hasAssetRef = target != null
-                        && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(target, out targetGuid, out targetFileId)
+                        && EditorHooks.Current.TryGetGUIDAndLocalFileIdentifier(target, out targetGuid, out targetFileId)
                         && !string.IsNullOrEmpty(targetGuid);
 
                     int j = 0;
@@ -268,15 +264,15 @@ namespace UnityEngine.U2D
                         }
                     }
                 }
-                EditorUtility.SetDirty(dirtyTarget);
+                EditorHooks.Current.SetDirty(dirtyTarget);
             }
             return removed;
         }
 
         internal static ObjectRef ResolvePackableRef(Object obj)
         {
-            if (obj != null && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(obj, out string guid, out long localId) && !string.IsNullOrEmpty(guid))
-                return new ObjectRef(localId, guid, UnityYamlWriter.Writer.IsBuiltinGuid(guid) ? 0 : AssetDatabase.IsNativeAsset(obj) ? 2 : 3);
+            if (obj != null && EditorHooks.Current.TryGetGUIDAndLocalFileIdentifier(obj, out string guid, out long localId) && !string.IsNullOrEmpty(guid))
+                return new ObjectRef(localId, guid, UnityYamlWriter.Writer.IsBuiltinGuid(guid) ? 0 : EditorHooks.Current.IsNativeAsset(obj) ? 2 : 3);
             return default;
         }
 
@@ -284,7 +280,7 @@ namespace UnityEngine.U2D
         {
             var seq = YText.Seq(flow: m_Packables.Count == 0);
             foreach (var entry in m_Packables)
-                seq.Items.Add(SceneFiles.FlowValue(UnityYamlWriter.Writer.ReferenceText(entry.CurrentRef)));
+                seq.Items.Add(EditorHooks.Current.FlowValue(UnityYamlWriter.Writer.ReferenceText(entry.CurrentRef)));
             return seq;
         }
 
@@ -315,7 +311,7 @@ namespace UnityEngine.U2D
         internal static ObjectRef ResolveMasterRef(SpriteAtlas atlas)
         {
             if (atlas != null
-                && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(atlas, out string guid, out long localId)
+                && EditorHooks.Current.TryGetGUIDAndLocalFileIdentifier(atlas, out string guid, out long localId)
                 && !string.IsNullOrEmpty(guid))
                 return new ObjectRef(atlas.m_FromImporter ? ImportedFileId : localId, guid, atlas.m_FromImporter ? 3 : 2);
             return default;
@@ -359,7 +355,7 @@ namespace UnityEngine.U2D
             ClampVariantScale();
             m_MasterAtlasModified = true;
             m_Sprites = null;
-            EditorUtility.SetDirty(this);
+            EditorHooks.Current.SetDirty(this);
         }
 
         /// <summary>The serialized tag string.</summary>
@@ -389,14 +385,14 @@ namespace UnityEngine.U2D
                 m_TagModified = true;
             }
             m_Sprites = null;
-            EditorUtility.SetDirty(this);
+            EditorHooks.Current.SetDirty(this);
         }
 
         /// <summary>The variant scale multiplier (default 1 when omitted or on a new atlas).</summary>
-        internal float VariantScale => Settings.VariantScale;
+        internal float VariantScale => EditorHooks.Current.GetSpriteAtlasVariantScale(this);
 
         /// <summary>A variant scale within [0.1, 1] (NaN stays NaN).</summary>
-        static float ClampVariantScale(float value) =>
+        internal static float ClampVariantScaleValue(float value) =>
             value < MinVariantScale ? MinVariantScale : value > MaxVariantScale ? MaxVariantScale : value;
 
         /// <summary>Takes a variant's master's tag (as packing a variant does); false when it had it.</summary>
@@ -410,113 +406,21 @@ namespace UnityEngine.U2D
         }
 
         /// <summary>Clamps the stored variant scale to [0.1, 1]; true when it changed.</summary>
-        internal bool ClampVariantScale()
-        {
-            float scale = m_Settings.VariantScale;
-            float clamped = ClampVariantScale(scale);
-            if (clamped == scale || float.IsNaN(scale)) return false;
-            m_Settings.VariantScale = clamped;
-            return true;
-        }
-
-        /// <summary>Clamps <paramref name="value"/> to [0.1, 1] (leaving NaN unchanged) and
-        /// unconditionally marks the atlas dirty (matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/spriteatlaseditor v1variantscale/v2variantscale).</summary>
-        internal void WriteVariantScale(float value)
-        {
-            Settings.VariantScale = ClampVariantScale(value);
-            EditorUtility.SetDirty(this);
-        }
+        internal bool ClampVariantScale() => EditorHooks.Current.ClampSpriteAtlasVariantScale(this);
 
         /// <summary>Whether the atlas was imported from a V2 `.spriteatlasv2` asset rather than a
         /// V1 native `.spriteatlas` file.</summary>
         internal bool IsFromImporter => m_FromImporter;
 
-        /// <summary>The atlas's Editor settings.</summary>
-        internal SpriteAtlasEditorSettings Settings => m_Settings;
-
         /// <summary>Whether builds include the atlas ("Include in Build").</summary>
-        internal bool IncludeInBuild => Settings.IncludeInBuild;
-
-        /// <summary>Sets whether builds include the atlas, marking it dirty only when the value
-        /// changes (matches the Unity 6000.0.71f1 Editor, tests/projects/spriteatlaseditor).</summary>
-        internal void WriteIncludeInBuild(bool value)
-        {
-            if (Settings.IncludeInBuild == value) return;
-            m_Settings.IncludeInBuild = value;
-            EditorUtility.SetDirty(this);
-        }
-
-        /// <summary>The atlas's packing settings (a V2 variant copies its non-variant master's
-        /// settings on import, and later SetPackingSettings calls update the atlas itself).</summary>
-        internal SpriteAtlasPackingSettings PackingSettings => Settings.Packing;
-
-        /// <summary>Replaces the atlas's packing settings verbatim and marks it dirty (matches the
-        /// Unity 6000.0.71f1 Editor, tests/projects/spriteatlaseditor v1packing/v2packing).</summary>
-        internal void WritePackingSettings(SpriteAtlasPackingSettings src)
-        {
-            Settings.Packing = src;
-            EditorUtility.SetDirty(this);
-        }
-
-        internal SpriteAtlasTextureSettings TextureSettings => Settings.Texture;
-
-        /// <summary>Replaces the atlas's texture settings verbatim and marks it dirty (matches the
-        /// Unity 6000.0.71f1 Editor, tests/projects/spriteatlaseditor v1texture/v2texture).</summary>
-        internal void WriteTextureSettings(SpriteAtlasTextureSettings src)
-        {
-            Settings.Texture = src;
-            EditorUtility.SetDirty(this);
-        }
-
-        /// <summary>A fresh copy of the atlas's platform settings for <paramref name="buildTarget"/>,
-        /// or fresh Editor defaults named after the normalized target when no entry matches.</summary>
-        internal TextureImporterPlatformSettings ReadPlatformSettings(string buildTarget) => Settings.PlatformSettings(buildTarget);
-
-        /// <summary>Replaces a matching platform entry in place, appends a new entry when overridden
-        /// or named DefaultTexturePlatform, and unconditionally marks the atlas dirty (matches the
-        /// Unity 6000.0.71f1 Editor, tests/projects/spriteatlaseditor v1platformset/v2platformset).</summary>
-        internal void WritePlatformSettings(TextureImporterPlatformSettings src)
-        {
-            Settings.SetPlatformSettings(src);
-            EditorUtility.SetDirty(this);
-        }
+        internal bool IncludeInBuild => EditorHooks.Current.GetSpriteAtlasIncludeInBuild(this);
 
         /// <summary>Set while SpriteAtlasImporter imports an atlas again (ImportAsset, a master's
         /// reimport), as opposed to its first load.</summary>
         [ThreadStatic] internal static bool s_Reimporting;
 
-        /// <summary>Takes a V2 atlas's settings from its importer's `.meta` as the atlas is imported.
-        /// A V2 variant takes its master's packing settings: as the master was imported when the
-        /// variant first loads (the Editor imports both when the project opens), the master's
-        /// current ones when the variant is imported again (matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/spriteatlaseditor v2packing and v2wholewrite LazyVariant).</summary>
-        internal void Import(string guid)
-        {
-            if (!m_FromImporter) return;
-            m_Settings = ReadImporterSettings(guid, name) ?? new SpriteAtlasEditorSettings();
-            var master = m_Master;
-            if (m_IsVariant && master != null && !ReferenceEquals(master, this) && !master.m_IsVariant)
-                m_Settings.Packing = s_Reimporting ? master.m_Settings.Packing : master.m_ImportedPacking;
-            m_ImportedPacking = m_Settings.Packing;
-        }
-
-        /// <summary>The settings in a V2 atlas's importer `.meta`; null (defaults) when it has none.</summary>
-        static SpriteAtlasEditorSettings ReadImporterSettings(string guid, string atlasName)
-        {
-            try
-            {
-                var docs = Native.LoadDocuments("meta:" + guid);
-                return docs.Count > 0 && docs[0].TypeName == "SpriteAtlasImporter"
-                    ? SpriteAtlasEditorSettings.Read(docs[0].Body, prefixed: false)
-                    : null;
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"Unbound: the import settings of sprite atlas {atlasName} could not be read ({e.Message}); it reports default settings");
-                return null;
-            }
-        }
+        /// <summary>Takes a V2 atlas's settings from its importer's `.meta` as the atlas is imported.</summary>
+        internal void Import(string guid) => EditorHooks.Current.ImportSpriteAtlasEditorSettings(this, guid);
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -526,8 +430,7 @@ namespace UnityEngine.U2D
                 m_Packables.Add(new PackableEntry(packable.AsRef(), null));
             m_PackablesModified = false;
             m_FromImporter = body.Get("m_ImporterData") != null;
-            // A V2 atlas's settings are its importer's, read when it is imported (Import).
-            m_Settings = m_FromImporter ? new SpriteAtlasEditorSettings() : SpriteAtlasEditorSettings.Read(data, prefixed: true);
+            EditorHooks.Current.ReadSpriteAtlasEditorSettings(this, data, m_FromImporter);
             m_IsVariant = body.Bool("m_IsVariant");
             m_IsVariantModified = false;
             m_Tag = body.Str("m_Tag", null);
@@ -538,7 +441,6 @@ namespace UnityEngine.U2D
             m_MasterAtlasModified = false;
             if (string.IsNullOrEmpty(m_Tag) && m_IsVariant && m_Master != null)
                 m_Tag = m_Master.tag;
-            m_ImportedPacking = m_Settings.Packing;
             m_SerializedPackedSprites.Clear();
             foreach (var packedSprite in body.Get("m_PackedSprites")?.Seq() ?? Array.Empty<YNode>())
                 m_SerializedPackedSprites.Add(packedSprite.AsRef());
@@ -547,7 +449,7 @@ namespace UnityEngine.U2D
                 m_SerializedPackedSpriteNames.Add(packedName.Scalar ?? "");
             m_PackedDataModified = false;
             m_Sprites = null;
-            EditorUtility.ClearDirty(this);
+            EditorHooks.Current.ClearDirty(this);
         }
     }
 }

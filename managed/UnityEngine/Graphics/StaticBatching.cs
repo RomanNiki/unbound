@@ -77,7 +77,7 @@ namespace UnityEngine
             s_LastSceneRendererCount = regCount;
             s_LastSceneEpoch = epoch;
             if (regCount < 2) return;
-            if (!UnityEditor.PlayerSettings.IsStaticBatchingEnabledSilent(UnityEditor.EditorUserBuildSettings.activeBuildTarget))
+            if (!EditorHooks.Current.IsStaticBatchingEnabled(EditorHooks.Current.ActiveBuildTarget))
                 return;
             s_SceneCandidates.Clear();
             var renderers = RenderRegistry.Renderers;

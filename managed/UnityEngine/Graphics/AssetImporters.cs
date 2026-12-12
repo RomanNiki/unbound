@@ -30,8 +30,6 @@ namespace Unbound.Runtime
                 return file;
             };
             AssetDatabaseRuntime.Importers["script"] = ImportScript;
-            AssetDatabaseRuntime.Importers["scripted"] = ScriptedImports.Import;
-            AssetDatabaseRuntime.Importers[Unbound.SpeedTree.SpeedTree8Imports.Kind] = Unbound.SpeedTree.SpeedTree8Imports.Import;
             AssetDatabaseRuntime.Importers["scene"] = ImportScene;
             FontImporter.Register();
             Unbound.UIElements.UiImporters.Register();
@@ -66,31 +64,31 @@ namespace Unbound.Runtime
             TextAsset asset;
             string name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
             long size = new System.IO.FileInfo(info.File).Length;
-            bool manifest = !ProjectInfo.IsAndroidPlayer && UnityEditor.AssetDatabase.ImporterOf(info.Path) == "PackageManifestImporter";
+            bool manifest = !ProjectInfo.IsAndroidPlayer && EditorHooks.Current.ImporterOf(info.Path) == "PackageManifestImporter";
             // Every import starts with OnPreprocessAsset (Editor only).
             if (!ProjectInfo.IsAndroidPlayer)
-                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "text", info.Guid);
+                EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "text", info.Guid);
             using (ObjectRegistry.AsAssets())
             {
-                asset = manifest ? new UnityEditorInternal.PackageManifest(info.File, name, size) : new TextAsset(info.File, name, size);
+                asset = manifest ? (TextAsset)EditorHooks.Current.CreatePackageManifest(info.File, name, size) : new TextAsset(info.File, name, size);
                 asset.IsPersistentAsset = true;
                 // Imported, so not editable (matches the Unity 6000.0.71f1 Editor, tests/projects/toolapis imported.text).
                 asset.hideFlags = HideFlags.NotEditable;
             }
             var file = new LoadedFile { MainObject = asset };
-            file.Objects[manifest ? UnityEditorInternal.PackageManifest.FileId : TextAssetFileId] = asset;
+            file.Objects[manifest ? SceneConstants.PackageManifestFileId : TextAssetFileId] = asset;
             return file;
         }
 
         /// <summary>A folder: its DefaultAsset, named after the full folder name (dots kept).</summary>
         static LoadedFile ImportFolder(AssetDatabaseRuntime.AssetInfo info) =>
-            Placeholder(UnityEditor.DefaultAsset.Create(System.IO.Path.GetFileName(info.Path.TrimEnd('/')), HideFlags.NotEditable));
+            Placeholder(EditorHooks.Current.CreateDefaultAsset(System.IO.Path.GetFileName(info.Path.TrimEnd('/')), HideFlags.NotEditable));
 
         /// <summary>A DefaultImporter file: its DefaultAsset, named after the file without its last
         /// extension, with HideFlags.NotEditable (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/defaultasset).</summary>
         static LoadedFile ImportDefault(AssetDatabaseRuntime.AssetInfo info) =>
-            Placeholder(UnityEditor.DefaultAsset.Create(System.IO.Path.GetFileNameWithoutExtension(info.Path), HideFlags.NotEditable));
+            Placeholder(EditorHooks.Current.CreateDefaultAsset(System.IO.Path.GetFileNameWithoutExtension(info.Path), HideFlags.NotEditable));
 
         /// <summary>A plug-in (file or folder): its DefaultAsset with HideFlags.None, named after it
         /// without its extension, except a managed assembly's, which has no name; a managed
@@ -101,10 +99,13 @@ namespace Unbound.Runtime
         {
             var scripts = GameDomain.PluginScriptAssets(info.Guid);
             bool managed = scripts != null || info.Managed;
-            var file = Placeholder(UnityEditor.DefaultAsset.Create(managed ? "" : System.IO.Path.GetFileNameWithoutExtension(info.Path.TrimEnd('/')), HideFlags.None));
+            var file = Placeholder(EditorHooks.Current.CreateDefaultAsset(managed ? "" : System.IO.Path.GetFileNameWithoutExtension(info.Path.TrimEnd('/')), HideFlags.None));
             if (scripts != null)
                 foreach (var (fileId, type) in scripts)
-                    file.Objects[fileId] = UnityEditor.MonoScript.ForPluginClass(type, info.Guid, fileId);
+                {
+                    var scriptObj = EditorHooks.Current.CreateMonoScriptForPluginClass(type, info.Guid, fileId);
+                    if (scriptObj != null) file.Objects[fileId] = scriptObj;
+                }
             // Measured with plug-ins the Editor loads; which scripts one it does not load has is not.
             file.ScriptsUnknown = scripts == null && info.Managed;
             return file;
@@ -112,29 +113,22 @@ namespace Unbound.Runtime
 
         /// <summary>A scene file as the Editor's asset database has it: a SceneAsset named after
         /// the file with HideFlags.NotEditable; its contents load through the scene manager.</summary>
-        static LoadedFile ImportScene(AssetDatabaseRuntime.AssetInfo info)
-        {
-            UnityEditor.SceneAsset scene;
-            using (ObjectRegistry.AsAssets())
-                scene = new UnityEditor.SceneAsset { name = System.IO.Path.GetFileNameWithoutExtension(info.Path), IsPersistentAsset = true, hideFlags = HideFlags.NotEditable };
-            return Placeholder(scene);
-        }
+        static LoadedFile ImportScene(AssetDatabaseRuntime.AssetInfo info) =>
+            Placeholder(EditorHooks.Current.CreateSceneAsset(System.IO.Path.GetFileNameWithoutExtension(info.Path), HideFlags.NotEditable));
 
         /// <summary>A file of one object standing in for the asset, at the file ID such objects have.</summary>
         static LoadedFile Placeholder(UnityEngine.Object main)
         {
             var file = new LoadedFile { MainObject = main };
-            file.Objects[UnityEditor.DefaultAsset.FileId] = main;
+            if (main != null) file.Objects[SceneConstants.DefaultAssetFileId] = main;
             return file;
         }
 
         static LoadedFile ImportScript(AssetDatabaseRuntime.AssetInfo info)
         {
-            UnityEditor.MonoScript script;
-            using (ObjectRegistry.AsAssets())
-                script = new UnityEditor.MonoScript(info.File, System.IO.Path.GetFileNameWithoutExtension(info.Path), new System.IO.FileInfo(info.File).Length, info.Guid) { IsPersistentAsset = true };
+            var script = EditorHooks.Current.CreateMonoScript(info.File, System.IO.Path.GetFileNameWithoutExtension(info.Path), new System.IO.FileInfo(info.File).Length, info.Guid, MonoScriptFileId);
             var file = new LoadedFile { MainObject = script };
-            file.Objects[MonoScriptFileId] = script;
+            if (script != null) file.Objects[MonoScriptFileId] = script;
             return file;
         }
 
@@ -145,7 +139,7 @@ namespace Unbound.Runtime
         static LoadedFile ImportShader(AssetDatabaseRuntime.AssetInfo info)
         {
             if (!ProjectInfo.IsAndroidPlayer && Compat.AssetPostprocessorParityMeasured)
-                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "shader", info.Guid);
+                EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "shader", info.Guid);
             Shader shader;
             using (ObjectRegistry.AsAssets())
                 shader = Shader.Create("", 2000);
@@ -320,7 +314,7 @@ namespace Unbound.Runtime
         {
             var name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
             if (!ProjectInfo.IsAndroidPlayer)
-                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "texture", info.Guid);
+                EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "texture", info.Guid);
             // Imported again in place: under the loaded texture's handle.
             ulong handle = AssetDatabaseRuntime.TextureImportHandle(info.Guid);
             if (!Native.ImportTexture(handle, info.Guid, out var imported))
@@ -350,7 +344,7 @@ namespace Unbound.Runtime
                 var cubeFile = new LoadedFile { MainObject = cube };
                 cubeFile.Objects[CubemapFileId] = cube;
                 if (!ProjectInfo.IsAndroidPlayer)
-                    UnityEditor.AssetPostprocessing.PostprocessCubemap(info.Path, cube);
+                    EditorHooks.Current.PostprocessCubemap(info.Path, cube);
                 return cubeFile;
             }
             if (imported.Dimension == 5 || imported.Dimension == 3)
@@ -363,9 +357,9 @@ namespace Unbound.Runtime
                 var layeredFile = new LoadedFile { MainObject = layered };
                 layeredFile.Objects[imported.Dimension == 5 ? Texture2DArrayFileId : Texture3DFileId] = layered;
                 if (layered is Texture2DArray array)
-                    UnityEditor.AssetPostprocessing.PostprocessTexture2DArray(info.Path, array);
+                    EditorHooks.Current.PostprocessTexture2DArray(info.Path, array);
                 else if (layered is Texture3D volume)
-                    UnityEditor.AssetPostprocessing.PostprocessTexture3D(info.Path, volume);
+                    EditorHooks.Current.PostprocessTexture3D(info.Path, volume);
                 return layeredFile;
             }
             var texture = Texture2D.FromImport(handle, info.Guid, name, imported);
@@ -382,7 +376,7 @@ namespace Unbound.Runtime
                         UnityEngine.U2D.SpriteAtlasPacking.Apply(sprite, info.Guid, fileId);
                 }
             if (!ProjectInfo.IsAndroidPlayer)
-                UnityEditor.AssetPostprocessing.PostprocessTexture(info.Path, texture, sprites.ToArray());
+                EditorHooks.Current.PostprocessTexture(info.Path, texture, sprites.ToArray());
             return file;
         }
 
@@ -404,7 +398,7 @@ namespace Unbound.Runtime
                     s.TextureRectBounds is { Length: 4 } t ? new Rect(t[0], t[1], t[2], t[3]) : (Rect?)null,
                     Paths(s.Physics));
                 ImportSkin(sprite, s);
-                if (!string.IsNullOrEmpty(s.SpriteId)) sprite.m_SpriteID = new UnityEditor.GUID(s.SpriteId);
+                if (!string.IsNullOrEmpty(s.SpriteId)) sprite.m_SpriteID = new AssetGuid(s.SpriteId);
                 sprite.m_IsPolygon = s.Polygon;
                 if (s.SecondaryTextures != null && s.SecondaryTextures.Count > 0)
                     sprite.SetImportedSecondaryTextures(s.SecondaryTextures.ConvertAll(t => (t.Name, t.Guid)).ToArray());
@@ -579,7 +573,7 @@ namespace Unbound.Runtime
                         break;
                     case EngineTypes.MonoScriptId:
                         // The engine's script objects: no text, the engine class they name.
-                        obj = new UnityEditor.MonoScript(Array.Empty<byte>(), name, guid) { m_FileId = fileId };
+                        obj = EditorHooks.Current.CreateMonoScriptFromBytes(Array.Empty<byte>(), name, guid, fileId);
                         break;
                     case 213:
                         // The built-in uGUI sprites: the install's records, with their own texture

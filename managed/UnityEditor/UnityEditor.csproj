@@ -1,0 +1,69 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Unbound's implementation of the Unity Editor API (`UnityEditor.*`, `UnityEditorInternal.*`,
+       `UnityEngine.LightTransport.*`). Depends unidirectionally on UnityEngine.CoreModule;
+       mobile and standalone players omit this assembly completely. -->
+  <PropertyGroup>
+    <AssemblyName>UnityEditor.CoreModule</AssemblyName>
+    <AssemblyVersion>0.0.0.0</AssemblyVersion>
+    <RootNamespace>UnityEditor</RootNamespace>
+    <Nullable>disable</Nullable>
+    <DefineConstants>$(DefineConstants);UNITY_ASSERTIONS;ENABLE_UNITY_COLLECTIONS_CHECKS;ENABLE_PROFILER</DefineConstants>
+    <NoWarn>$(NoWarn);CS0649;CS0169;CS0414;CS0108;CS0114;CS1591;CS0618</NoWarn>
+    <UnboundStubFamily Condition="'$(UnboundStubFamily)' == ''">6000.0</UnboundStubFamily>
+    <UnboundGeneratedStubsDir Condition="'$(UnboundGeneratedStubsDir)' == ''">$(UnboundTarget)generated-stubs/$(UnboundStubFamily)-editor</UnboundGeneratedStubsDir>
+    <UnboundNoStubsAssembly Condition="'$(UnboundNoStubsAssembly)' == ''">$(UnboundTarget)bin/UnityEditor-nostubs/Debug/$(TargetFramework)/UnityEditor.CoreModule.dll</UnboundNoStubsAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Generated/**" />
+    <!-- Settings classes' type trees, importer schemas, and editor icon tables (Editor only). -->
+    <EmbeddedResource Include="Editor/Data/*.json;Editor/Data/*.txt" LogicalName="Unbound.%(Filename)%(Extension)" />
+    <!-- The documents of new objects and scenes by release family (synced with tests/projects/scenesave/Reference). -->
+    <EmbeddedResource Include="../../data/profiles/default-documents-6000.0.unity" LogicalName="Unbound.default-documents-6000.0.unity" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Always compile against the full UnityEngine.CoreModule (with engine stubs) even during
+         UnityEditor's own UnboundNoStubs=true pass, so editor hand-written code can reference
+         generated UnityEngine types and Unbound.StubGen can resolve them. -->
+    <ProjectReference Include="../UnityEngine/UnityEngine.csproj"
+                      GlobalPropertiesToRemove="UnboundNoStubs;UnboundNoStubsDirName"
+                      AdditionalProperties="UnboundNoStubs=false" />
+    <ProjectReference Include="../Unbound.ReaderFields/Unbound.ReaderFields.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../Unbound.StubGen/Unbound.StubGen.csproj"
+                      ReferenceOutputAssembly="false"
+                      Private="false"
+                      ExcludeAssets="all"
+                      OutputItemType="UnboundStubGen"
+                      SetConfiguration="Configuration=Release"
+                      Condition="'$(UnboundNoStubs)' != 'true'" />
+  </ItemGroup>
+
+  <Target Name="UnboundGenerateStubs"
+          DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(UnboundNoStubs)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_UnboundDotnet Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_UnboundDotnet>
+      <_UnboundDotnet Condition="'$(_UnboundDotnet)' == ''">dotnet</_UnboundDotnet>
+      <_UnboundStubGenDll>@(UnboundStubGen)</_UnboundStubGenDll>
+      <_UnboundEngineRefDll>@(ReferencePathWithRefAssemblies->WithMetadataValue('Filename', 'UnityEngine.CoreModule'))</_UnboundEngineRefDll>
+    </PropertyGroup>
+    <Error Condition="'$(_UnboundStubGenDll)' == ''"
+           Text="Unbound.StubGen output assembly was not resolved before UnboundGenerateStubs." />
+    <Error Condition="'$(_UnboundEngineRefDll)' == ''"
+           Text="UnityEngine.CoreModule.dll was not resolved before UnityEditor UnboundGenerateStubs." />
+    <Exec Command="&quot;$(_UnboundDotnet)&quot; &quot;$(_UnboundStubGenDll)&quot; --scope editor --family &quot;$(UnboundStubFamily)&quot; --impl-project &quot;$(MSBuildProjectFullPath)&quot; --impl-source-dir &quot;$(MSBuildProjectDirectory)&quot; --extra-source-dir &quot;$(MSBuildProjectDirectory)/../UnityEngine&quot; --ref-impl &quot;$(_UnboundEngineRefDll)&quot; --nostubs-dir-name UnityEditor-nostubs --output-dir &quot;$(UnboundGeneratedStubsDir)&quot; --nostubs-dll &quot;$(UnboundNoStubsAssembly)&quot; --unbound-target &quot;$(UnboundTarget)&quot; --dotnet &quot;$(_UnboundDotnet)&quot;"
+          StandardOutputImportance="normal"
+          StandardErrorImportance="high" />
+  </Target>
+
+  <Target Name="UnboundIncludeGeneratedStubs"
+          DependsOnTargets="UnboundGenerateStubs"
+          BeforeTargets="_GenerateCompileInputs;BeforeCompile;CoreCompile"
+          Condition="'$(UnboundNoStubs)' != 'true'">
+    <ItemGroup>
+      <_UnboundGeneratedStubFiles Include="$(UnboundGeneratedStubsDir)/*.g.cs" />
+      <Compile Include="@(_UnboundGeneratedStubFiles)" />
+    </ItemGroup>
+    <Error Condition="'$(DesignTimeBuild)' != 'true' and '@(_UnboundGeneratedStubFiles)' == ''"
+           Text="Unbound stub generation produced no *.g.cs files in $(UnboundGeneratedStubsDir)." />
+  </Target>
+</Project>

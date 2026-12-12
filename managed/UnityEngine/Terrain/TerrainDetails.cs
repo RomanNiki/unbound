@@ -75,7 +75,7 @@ namespace UnityEngine
             m_DetailLayers = new byte[m_DetailPrototypes.Length][];
             ResetPatchLayers();
             m_DetailsVersion++;
-            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
         }
 
         byte[] DetailLayer(int layer, bool create)
@@ -135,7 +135,7 @@ namespace UnityEngine
             if (perPatch <= 0 || patches <= 0 || width <= 0 || height <= 0)
             {
                 m_DetailsVersion++;
-                if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
                 return;
             }
             if (m_PatchLayers.Length != patches * patches) ResetPatchLayers();
@@ -154,7 +154,7 @@ namespace UnityEngine
                     else if (!any && slot >= 0) list.RemoveAt(slot);
                 }
             m_DetailsVersion++;
-            if (Compat.EditorTerrainToolsStaticMeasured) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            if (Compat.EditorTerrainToolsStaticMeasured) EditorHooks.Current.MarkObjectDirty(this);
         }
 
         /// <summary>An instance count sample's largest value.</summary>

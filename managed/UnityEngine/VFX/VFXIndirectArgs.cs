@@ -21,7 +21,7 @@ namespace Unbound.Runtime
         /// the project has none, said once for each thing that goes undone (<paramref name="without"/>).</summary>
         internal static ComputeShader Load(string path, string without)
         {
-            var shader = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(path);
+            var shader = EditorHooks.Current.LoadAssetAtPath(path, typeof(ComputeShader)) as ComputeShader;
             if (shader != null) return UnityEngine.Object.Instantiate(shader);
             if (s_Missing.Add(path + without)) Debug.LogError($"Unbound: the Visual Effect Graph package's {path} was not found; {without}");
             return null;

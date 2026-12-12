@@ -96,7 +96,7 @@ namespace UnityEngine
             bool abortedInStarted = false;
             try
             {
-                UnityEditor.Lightmapping.RaiseBakeStarted();
+                EditorHooks.Current.RaiseBakeStarted();
                 if (Compat.LightmappingHooksMeasured && s_CancelRequested)
                 {
                     abortedInStarted = true;
@@ -143,24 +143,24 @@ namespace UnityEngine
                     var baked = BakedAtlas.Lay(file, settings, images: lightmaps);
                     pendingWrites.Add((scene, file, settings, environment, lightmaps ? baked : null, realtimeMade));
                     first = false;
-                    UnityEditor.SceneManagement.EditorSceneManager.Dirty(scene);
+                    EditorHooks.Current.DirtyEditorScene(new UnityEngine.SceneManagement.Scene(scene.Handle));
                 }
-                UnityEditor.Lightmapping.RaiseLightingDataUpdated();
+                EditorHooks.Current.RaiseLightingDataUpdated();
                 if (Compat.LightmappingHooksMeasured)
                 {
-                    bool customDelegate = !UnityEditor.Lightmapping.IsDefaultAdditionalBakeDelegate;
+                    bool customDelegate = EditorHooks.Current.HasCustomAdditionalBakeDelegate;
                     float progress = 0f;
                     bool done = false;
                     while (!done && !s_CancelRequested)
-                        UnityEditor.Lightmapping.AdditionalBake(ref progress, ref done);
+                        EditorHooks.Current.RunAdditionalBake(ref progress, ref done);
                     if (s_CancelRequested)
                     {
                         Baking = false;
-                        UnityEditor.Lightmapping.RaiseBakeCancelled();
+                        EditorHooks.Current.RaiseBakeCancelled();
                     }
                     else if (customDelegate)
                     {
-                        UnityEditor.Lightmapping.RaiseLightingDataUpdated();
+                        EditorHooks.Current.RaiseLightingDataUpdated();
                     }
                 }
                 if (!s_CancelRequested)
@@ -176,7 +176,7 @@ namespace UnityEngine
                 s_CancelRequested = false;
             }
             if (!abortedInStarted)
-                UnityEditor.Lightmapping.RaiseBakeCompleted();
+                EditorHooks.Current.RaiseBakeCompleted();
             return !abortedInStarted;
         }
 
@@ -338,7 +338,7 @@ namespace UnityEngine
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
             : !environmentMade ? "this bake did not make all of the environment lighting (said)"
-            : !(editable ?? UnityEditor.AssetDatabase.Editable)(folder) ? "the scene is not in the project's own assets"
+            : !(editable ?? EditorHooks.Current.IsAssetEditable)(folder) ? "the scene is not in the project's own assets"
             : settings.bakedGI && !lightmapsMade ? "this bake did not make all of its lightmaps' light (said)"
             : settings.realtimeGI && !realtimeMade ? "this bake did not make its realtime global illumination (said)"
             : null;
@@ -582,12 +582,12 @@ namespace UnityEngine
                 // As the Editor imports a bake's images (tests/projects/bakedbuffers
                 // written/*.meta): the light as a lightmap, the directions and the shadowmask
                 // linear, each compressed as the Lighting Settings' lightmap compression says.
-                string light = WriteLightmapImage(folder + "/" + LightmapImage(i, LightImage), baked.Images[i], UnityEditor.TextureImporterType.Lightmap, compression);
+                string light = WriteLightmapImage(folder + "/" + LightmapImage(i, LightImage), baked.Images[i], 1, compression);
                 string directions = i < baked.Directions.Length
-                    ? WriteLightmapImage(folder + "/" + LightmapImage(i, DirectionsImage), baked.Directions[i], UnityEditor.TextureImporterType.DirectionalLightmap, compression)
+                    ? WriteLightmapImage(folder + "/" + LightmapImage(i, DirectionsImage), baked.Directions[i], 2, compression)
                     : null;
                 string shadowmask = i < baked.Shadowmasks.Length
-                    ? WriteLightmapImage(folder + "/" + LightmapImage(i, ShadowmaskImage), baked.Shadowmasks[i], UnityEditor.TextureImporterType.Shadowmask, compression)
+                    ? WriteLightmapImage(folder + "/" + LightmapImage(i, ShadowmaskImage), baked.Shadowmasks[i], 3, compression)
                     : null;
                 lightmaps.Add(new { light, directions, shadowmask });
                 if (i < baked.AoTextures.Length)
@@ -603,9 +603,9 @@ namespace UnityEngine
                     foreach (var kind in new[] { LightImage, DirectionsImage, ShadowmaskImage, AoImageSuffix })
                     {
                         string path = folder + "/" + LightmapImage(i, kind);
-                        if (UnityEditor.AssetDatabase.AssetPathToGUID(path).Length == 0) continue;
+                        if (EditorHooks.Current.AssetPathToGUID(path).Length == 0) continue;
                         any = true;
-                        if (Stale(i, kind, count, baked.Directions.Length, baked.Shadowmasks.Length, baked.AoTextures.Length)) UnityEditor.AssetDatabase.DeleteAsset(path);
+                        if (Stale(i, kind, count, baked.Directions.Length, baked.Shadowmasks.Length, baked.AoTextures.Length)) EditorHooks.Current.DeleteAsset(path);
                     }
                     if (!any && i >= count) break;
                 }
@@ -638,20 +638,8 @@ namespace UnityEngine
         /// Lighting Settings' lightmap compression. Its GUID.</summary>
         static string WriteAoImage(string path, byte[] bytes, LightmapCompression compression)
         {
-            string guid = UnityEditor.AssetDatabase.WriteBakedFile(path, bytes);
-            if (UnityEditor.AssetImporter.GetAtPath(path) is UnityEditor.TextureImporter importer)
-            {
-                importer.textureType = UnityEditor.TextureImporterType.Default;
-                importer.streamingMipmaps = false;
-                importer.anisoLevel = 3;
-                importer.wrapMode = TextureWrapMode.Clamp;
-                importer.alphaSource = UnityEditor.TextureImporterAlphaSource.FromInput;
-                var platform = importer.GetDefaultPlatformTextureSettings();
-                platform.format = UnityEditor.TextureImporterFormat.Alpha8;
-                platform.textureCompression = TextureCompressionOf(compression);
-                importer.SetPlatformTextureSettings(platform);
-                importer.SaveAndReimport();
-            }
+            string guid = EditorHooks.Current.WriteBakedFile(path, bytes);
+            EditorHooks.Current.ConfigureLightmapTextureImporter(path, kind: 0, (int)compression);
             return guid;
         }
 
@@ -660,35 +648,12 @@ namespace UnityEngine
         /// low, normal and high quality: Uncompressed, CompressedLQ, Compressed, CompressedHQ;
         /// tests/projects/bakedbuffers Compress*); the directions and the shadowmask linear (the
         /// directions' alpha from the image). Its GUID.</summary>
-        static string WriteLightmapImage(string path, byte[] bytes, UnityEditor.TextureImporterType type, LightmapCompression compression)
+        static string WriteLightmapImage(string path, byte[] bytes, int kind, LightmapCompression compression)
         {
-            string guid = UnityEditor.AssetDatabase.WriteBakedFile(path, bytes);
-            if (UnityEditor.AssetImporter.GetAtPath(path) is UnityEditor.TextureImporter importer)
-            {
-                importer.textureType = type;
-                importer.streamingMipmaps = true;
-                importer.anisoLevel = 3;
-                importer.textureCompression = TextureCompressionOf(compression);
-                if (type != UnityEditor.TextureImporterType.Lightmap)
-                {
-                    importer.sRGBTexture = false;
-                    importer.alphaSource = type == UnityEditor.TextureImporterType.DirectionalLightmap
-                        ? UnityEditor.TextureImporterAlphaSource.FromInput : UnityEditor.TextureImporterAlphaSource.None;
-                }
-                importer.SaveAndReimport();
-            }
+            string guid = EditorHooks.Current.WriteBakedFile(path, bytes);
+            EditorHooks.Current.ConfigureLightmapTextureImporter(path, kind, (int)compression);
             return guid;
         }
-
-        /// <summary>The texture compression a lightmap image is imported with for the Lighting
-        /// Settings' lightmap compression.</summary>
-        internal static UnityEditor.TextureImporterCompression TextureCompressionOf(LightmapCompression compression) => compression switch
-        {
-            LightmapCompression.LowQuality => UnityEditor.TextureImporterCompression.CompressedLQ,
-            LightmapCompression.NormalQuality => UnityEditor.TextureImporterCompression.Compressed,
-            LightmapCompression.HighQuality => UnityEditor.TextureImporterCompression.CompressedHQ,
-            _ => UnityEditor.TextureImporterCompression.Uncompressed,
-        };
 
         /// <summary>What <see cref="BakeEnvironment"/> made: whether the whole environment
         /// lighting was made as measured (default: not made), and the skybox's faces its default
@@ -735,10 +700,10 @@ namespace UnityEngine
                 return;
             }
             var faces = environment.Drawn;
-            if (!UnityEditor.AssetDatabase.IsValidFolder(folder))
+            if (!EditorHooks.Current.IsValidFolder(folder))
             {
                 int slash = folder.LastIndexOf('/');
-                UnityEditor.AssetDatabase.CreateFolder(folder.Substring(0, slash), folder.Substring(slash + 1));
+                EditorHooks.Current.CreateFolder(folder.Substring(0, slash), folder.Substring(slash + 1));
             }
             var (probe, reflection) = RenderSettings.BakedEnvironment(file);
             var imagePath = folder + "/" + ReflectionImage;
@@ -761,25 +726,11 @@ namespace UnityEngine
                         JsonSerializer.Serialize(new { size = drawn.Size, faces = Convert.ToBase64String(faceSpan) })));
                     imageBytes = Convert.FromBase64String(doc.RootElement.GetProperty("image").GetString());
                 }
-                imageGuid = UnityEditor.AssetDatabase.WriteBakedFile(imagePath, imageBytes);
-                if (UnityEditor.AssetImporter.GetAtPath(imagePath) is UnityEditor.TextureImporter importer)
-                {
-                    var import = new UnityEditor.TextureImporterSettings();
-                    importer.ReadTextureSettings(import);
-                    import.textureShape = UnityEditor.TextureImporterShape.TextureCube;
-                    import.generateCubemap = UnityEditor.TextureImporterGenerateCubemap.AutoCubemap;
-                    import.cubemapConvolution = UnityEditor.TextureImporterCubemapConvolution.Specular;
-                    import.seamlessCubemap = true;
-                    import.wrapMode = TextureWrapMode.Clamp;
-                    import.filterMode = FilterMode.Trilinear;
-                    import.aniso = 0;
-                    importer.SetTextureSettings(import);
-                    importer.compressionQuality = 100;
-                    importer.SaveAndReimport();
-                }
+                imageGuid = EditorHooks.Current.WriteBakedFile(imagePath, imageBytes);
+                EditorHooks.Current.ConfigureReflectionProbeCubemapImporter(imagePath);
             }
-            else if (UnityEditor.AssetDatabase.AssetPathToGUID(imagePath).Length > 0)
-                UnityEditor.AssetDatabase.DeleteAsset(imagePath);
+            else if (EditorHooks.Current.AssetPathToGUID(imagePath).Length > 0)
+                EditorHooks.Current.DeleteAsset(imagePath);
             var (lightmaps, aoTextures, renderers, lights) = WriteLightmaps(folder, baked, settings.lightmapCompression);
             var coefficients = new float[27];
             if (probe is { } sh)
@@ -788,7 +739,7 @@ namespace UnityEngine
             string lightingDataReq = JsonSerializer.Serialize(new
             {
                 unityVersion = Application.unityVersion,
-                sceneGuid = UnityEditor.AssetDatabase.AssetPathToGUID(scene.Path),
+                sceneGuid = EditorHooks.Current.AssetPathToGUID(scene.Path),
                 lightmapsMode = (int)settings.directionalityMode,
                 ambientProbe = coefficients,
                 reflectionGuid = string.IsNullOrEmpty(imageGuid) ? null : imageGuid,
@@ -811,7 +762,7 @@ namespace UnityEngine
                 using var doc = JsonDocument.Parse(Native.Call("baked-gi-lighting-data", lightingDataReq));
                 lightingDataBytes = Convert.FromBase64String(doc.RootElement.GetProperty("data").GetString());
             }
-            var dataGuid = UnityEditor.AssetDatabase.WriteBakedFile(folder + "/" + LightingDataFile, lightingDataBytes, LightingDataFileId);
+            var dataGuid = EditorHooks.Current.WriteBakedFile(folder + "/" + LightingDataFile, lightingDataBytes, LightingDataFileId);
             if (string.IsNullOrEmpty(dataGuid)) return;
             scene.LightingDataRef = new ObjectRef(LightingDataFileId, dataGuid, 2);
             scene.LightingDataWritten = true;

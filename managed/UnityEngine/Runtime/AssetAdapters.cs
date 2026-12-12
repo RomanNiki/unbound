@@ -37,9 +37,9 @@ namespace Unbound.Runtime
         static readonly Dictionary<Type, SerializedReader> s_Readers = new Dictionary<Type, SerializedReader>();
         static readonly Dictionary<Type, Func<Object, Object>> s_Clones = new Dictionary<Type, Func<Object, Object>>();
 
-        static void Read<T>(Action<T, YNode, IReferenceResolver> read) where T : Object => s_Readers.Add(typeof(T), new SerializedReader<T>(read));
+        internal static void Read<T>(Action<T, YNode, IReferenceResolver> read) where T : Object => s_Readers[typeof(T)] = new SerializedReader<T>(read);
 
-        static void Clone<T>(Func<T, Object> clone) where T : Object => s_Clones.Add(typeof(T), asset => clone((T)asset));
+        internal static void Clone<T>(Func<T, Object> clone) where T : Object => s_Clones[typeof(T)] = asset => clone((T)asset);
 
         static AssetAdapters()
         {
@@ -59,15 +59,13 @@ namespace Unbound.Runtime
             Clone<AudioRandomContainer>(a => a.CloneObject());
             Read<Font>((a, b, r) => a.ReadSerialized(b, r));
             Clone<Font>(a => a.CloneObject());
-            Read<UnityEditor.VFX.VisualEffectResource>((a, b, r) => a.ReadSerialized(b, r));
             Read<UnityEngine.VFX.VisualEffectAsset>((a, b, r) => a.ReadSerialized(b, r));
-            Clone<UnityEditor.VFX.VisualEffectResource>(a => a.CloneObject());
 
             // Read and cloned.
             Read<AnimationClip>((a, b, r) =>
             {
                 a.ReadSerialized(b, r);
-                UnityEditor.AnimationUtility.ClipAwake(a);
+                EditorHooks.Current.ClipAwake(a);
             });
             Clone<AnimationClip>(a => a.CloneObject());
             Read<Cubemap>((a, b, r) => a.ReadSerialized(b, r));
@@ -96,7 +94,7 @@ namespace Unbound.Runtime
             Read<AudioMixer>((a, b, r) => a.ReadSerialized(b, r));
             Read<AudioMixerGroup>((a, b, r) => a.ReadSerialized(b, r));
             Clone<AudioMixerGroup>(a => a.CloneObject());
-            Read<UnityEditor.Audio.AudioMixerEffectController>((a, b, r) => a.ReadSerialized(b, r));
+            Read<RuntimeAudioMixerEffect>((a, b, r) => a.ReadSerialized(b, r));
             Read<AudioMixerSnapshot>((a, b, r) => a.ReadSerialized(b, r));
             Clone<AudioMixerSnapshot>(a => a.CloneObject());
             Read<Avatar>((a, b, r) => a.ReadSerialized(b, r));
@@ -109,11 +107,11 @@ namespace Unbound.Runtime
             Read<Texture2DArray>((a, b, r) => a.ReadSerialized(b, r));
             Read<Texture3D>((a, b, r) => a.ReadSerialized(b, r));
             Read<SpriteAtlas>((a, b, r) => a.ReadSerialized(b, r));
-            Read<UnityEditor.Animations.AnimatorStateMachine>((a, b, r) => a.ReadSerialized(b, r));
-            Read<UnityEditor.Animations.AnimatorState>((a, b, r) => a.ReadSerialized(b, r));
-            Read<UnityEditor.Animations.AnimatorTransitionBase>((a, b, r) => a.ReadSerialized(b, r));
-            Read<UnityEditor.Animations.BlendTree>((a, b, r) => a.ReadSerialized(b, r));
-            Read<UnityEditor.Presets.Preset>((a, b, r) => a.ReadSerialized(b, r));
+            Read<RuntimeAnimatorStateMachine>((a, b, r) => a.ReadSerialized(b, r));
+            Read<RuntimeAnimatorState>((a, b, r) => a.ReadSerialized(b, r));
+            Read<RuntimeAnimatorStateTransition>((a, b, r) => a.ReadSerialized(b, r));
+            Read<RuntimeAnimatorTransition>((a, b, r) => a.ReadSerialized(b, r));
+            Read<RuntimeBlendTree>((a, b, r) => a.ReadSerialized(b, r));
 
             // Cloned only: loaded from their compiled forms.
             Clone<ComputeShader>(a => a.CloneObject());

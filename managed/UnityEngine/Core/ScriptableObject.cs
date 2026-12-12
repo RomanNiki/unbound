@@ -33,7 +33,7 @@ namespace UnityEngine
         public void SetDirty()
         {
             if (this == null) throw new NullReferenceException();
-            UnityEditor.EditorUtility.SetDirty(this);
+            EditorHooks.Current.SetDirty(this);
         }
 
         public static ScriptableObject CreateInstance(string className)

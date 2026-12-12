@@ -2669,6 +2669,7 @@ fn build_managed_ios_aot(
             // facades, and framework assemblies provided by the NativeAOT runtime pack.
             if lower == "unityengine.coremodule.dll"
                 || lower.starts_with("unityeditor")
+                || lower.starts_with("unity.android.")
                 || lower == "mscorlib.dll"
                 || lower == "netstandard.dll"
                 || lower.starts_with("system.")

@@ -252,7 +252,7 @@ namespace UnityEngine.Tests
         public void WindConfigScalesAnchorAndDividesRollingBranchLightingAdjust()
         {
             var file = SpeedTree7File.Read(BuildSpm(windOptions: new[] { 0, 16 }));
-            var cfg = SpeedTreeWindConfig8.From(file.WindConfig, 0.5f);
+            var cfg = SpeedTreeWindConfig8Factory.From(file.WindConfig, 0.5f);
             Assert.Equal(14f, cfg.StrengthResponse);
             Assert.Equal(12f, cfg.DirectionResponse);
             Assert.Equal(0.25f, cfg.GustStrengthMin);
@@ -400,7 +400,7 @@ namespace UnityEngine.Tests
         public void BroadleafAndBeechWindAssetsMatchUnityEditorValues()
         {
             var broadleaf = SpeedTree7File.Read(SpeedTreeSamples.Read("v7/Broadleaf_Desktop_OptionsOn.spm"));
-            var blFeet = SpeedTreeWindConfig8.From(broadleaf.WindConfig, 0.3048f);
+            var blFeet = SpeedTreeWindConfig8Factory.From(broadleaf.WindConfig, 0.3048f);
             AssertBits(0x41600000u, blFeet.StrengthResponse);
             AssertBits(0x41600000u, blFeet.DirectionResponse);
             AssertBits(0x3fc00000u, blFeet.AnchorDistanceScale);
@@ -427,7 +427,7 @@ namespace UnityEngine.Tests
             AssertBits(0x4127cb6bu, blFeet.BranchWindAnchor.z);
             AssertBits(0x40c801a0u, blFeet.MaxBranchLevel1Length);
 
-            var blInches = SpeedTreeWindConfig8.From(broadleaf.WindConfig, 0.0254f);
+            var blInches = SpeedTreeWindConfig8Factory.From(broadleaf.WindConfig, 0.0254f);
             AssertBits(0x3fe7f8f4u, blInches.GlobalHeight);
             AssertBits(0x3d4dfefcu, blInches.GlobalDistance[9]);
             AssertBits(0x3e80bf5du, blInches.BranchLevels[0].Distance[9]);
@@ -438,7 +438,7 @@ namespace UnityEngine.Tests
             AssertBits(0x3f05566au, blInches.MaxBranchLevel1Length);
 
             var beech = SpeedTree7File.Read(SpeedTreeSamples.Read("v7/EU_Beech/EuropeanBeech_Desktop.spm"));
-            var beFeet = SpeedTreeWindConfig8.From(beech.WindConfig, 0.3048f);
+            var beFeet = SpeedTreeWindConfig8Factory.From(beech.WindConfig, 0.3048f);
             AssertBits(0x3f0e147bu, beFeet.Oscillation[0][9]);
             AssertBits(0x4013d70au, beFeet.Oscillation[3][9]);
             AssertBits(0x419b63d5u, beFeet.GlobalHeight);

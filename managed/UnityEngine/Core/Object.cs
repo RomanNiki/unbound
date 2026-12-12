@@ -214,12 +214,12 @@ namespace UnityEngine
                     if (this is GameObject go)
                     {
                         SceneRegistry.BumpHierarchyRevisionFor(go);
-                        UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+                        EditorHooks.Current.MarkHierarchyDirty(go);
                     }
                     else if (this is Component c)
                     {
                         SceneRegistry.BumpHierarchyRevisionFor(c.m_GameObject);
-                        UnityEditor.EditorApplication.MarkHierarchyDirty(c.m_GameObject);
+                        EditorHooks.Current.MarkHierarchyDirty(c.m_GameObject);
                     }
                 }
                 // A renamed asset is dirty (matches the Unity 6000.0.71f1 Editor, tests/projects/tmpatlas
@@ -484,15 +484,15 @@ namespace UnityEngine
         /// <summary>An asset of a native asset file, read or made this session: what a rename or a
         /// texture's sampler setting dirties (measured on such files: tests/projects/tmpatlas; an
         /// imported asset's, which engine code also sets as it imports, is unmeasured: left clean).</summary>
-        internal bool IsNativeAsset => IsPersistentAsset && (m_InNativeFile || UnityEditor.AssetDatabase.CreatedThisSession(this));
+        internal bool IsNativeAsset => IsPersistentAsset && (m_InNativeFile || EditorHooks.Current.CreatedThisSession(this));
 
         /// <summary>An edit of the object, when it is an asset, is an Editor change that
         /// AssetDatabase.SaveAssets and the Editor's exit save (tests/projects/scenesave: assets
         /// read from their files and made this session; an imported asset stays dirty, unwritten).</summary>
         internal void MarkAssetEdited()
         {
-            if (IsPersistentAsset && (Compat.ReadAssetSavesMeasured || UnityEditor.AssetDatabase.CreatedThisSession(this)))
-                UnityEditor.EditorUtility.SetDirty(this);
+            if (IsPersistentAsset && (Compat.ReadAssetSavesMeasured || EditorHooks.Current.CreatedThisSession(this)))
+                EditorHooks.Current.SetDirty(this);
         }
 
         internal static bool IsPersistent(Object obj) => obj != null && obj.IsPersistentAsset;
@@ -650,7 +650,7 @@ namespace UnityEngine
                 tr.ClearPendingDirty();
                 tr.ReleaseNativeSlotOnDestroy();
             }
-            UnityEditor.EditorUtility.ForgetDestroyed(m_InstanceID);
+            EditorHooks.Current.ForgetDestroyed(m_InstanceID);
             if (this is GameObject destroyedGo) SceneRegistry.BumpHierarchyRevisionFor(destroyedGo);
             else if (this is Component destroyedComp) SceneRegistry.BumpHierarchyRevisionFor(destroyedComp.m_GameObject);
             if (this is Texture) Texture.s_DestroyedEpoch++;

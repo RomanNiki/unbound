@@ -339,13 +339,13 @@ namespace Unbound.IosHost
 
         internal static void PreloadPlayerAssets()
         {
-            UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
-            UnityEditor.PlayerSettings.ClearPreloadedCache();
+            PreloadedAssets.Refs.Clear();
+            PreloadedAssets.ClearCache();
             s_PreloadedObjects.Clear();
             for (int i = 0; i < s_PreloadedAssets.Count; i++)
             {
                 var (guid, fileId) = s_PreloadedAssets[i];
-                UnityEditor.PlayerSettings.s_PreloadedRefs.Add((guid, fileId));
+                PreloadedAssets.Refs.Add((guid, fileId));
                 try
                 {
                     var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(Object));

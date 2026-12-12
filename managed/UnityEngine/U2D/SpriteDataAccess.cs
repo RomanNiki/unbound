@@ -352,7 +352,7 @@ namespace UnityEngine
         /// is m_UV).</summary>
         internal Vector2[][] m_TexCoords { get => m_State.m_TexCoords; set => m_State.m_TexCoords = value; }
         /// <summary>The GUID of the sprite's Sprite Editor rect.</summary>
-        internal UnityEditor.GUID m_SpriteID { get => m_State.m_SpriteID; set => m_State.m_SpriteID = value; }
+        internal Unbound.Runtime.AssetGuid m_SpriteID { get => m_State.m_SpriteID; set => m_State.m_SpriteID = value; }
         SpriteMeshData m_MeshData { get => m_State.m_MeshData; set => m_State.m_MeshData = value; }
 
         /// <summary>The authored mesh and skin of an imported sprite: vertices in pixels from the

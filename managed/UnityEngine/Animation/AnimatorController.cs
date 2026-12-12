@@ -11,6 +11,7 @@ namespace UnityEngine
     /// machines, states, transitions and blend trees are the file's other documents, compiled into a
     /// graph on first use.
     /// </summary>
+    [ClassId(91)]
     [ClassId(93)]
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class RuntimeAnimatorController : Object
     {
@@ -52,7 +53,7 @@ namespace UnityEngine
         internal void Edited()
         {
             m_EditStamp = ControllerEdits.Next();
-            ControllerObjects.Dirty(this);
+            EditorHooks.Current.OnAnimatorControllerEdited(this);
         }
 
         /// <summary>The compiled state machines (of the base controller, for an override
@@ -126,7 +127,7 @@ namespace UnityEngine
                 var layer = new ControllerLayerData
                 {
                     Name = l.Str("m_Name"),
-                    StateMachine = Resolve<UnityEditor.Animations.AnimatorStateMachine>(resolver, l.Ref("m_StateMachine")),
+                    StateMachine = AnimatorModelAdapters.ExtractStateMachine(Resolve<Object>(resolver, l.Ref("m_StateMachine"))),
                     Mask = Resolve<AvatarMask>(resolver, l.Ref("m_Mask")),
                     BlendingMode = l.Int("m_BlendingMode"),
                     SyncedLayerIndex = l.Int("m_SyncedLayerIndex", -1),
@@ -136,12 +137,12 @@ namespace UnityEngine
                 };
                 foreach (var pair in l.Get("m_Motions")?.Seq() ?? Array.Empty<YNode>())
                 {
-                    var state = Resolve<UnityEditor.Animations.AnimatorState>(resolver, pair.Ref("m_State"));
+                    var state = AnimatorModelAdapters.ExtractState(Resolve<Object>(resolver, pair.Ref("m_State")));
                     if (state != null) layer.SyncedMotions.Add((state, Resolve<Motion>(resolver, pair.Ref("m_Motion"))));
                 }
                 foreach (var pair in l.Get("m_Behaviours")?.Seq() ?? Array.Empty<YNode>())
                 {
-                    var state = Resolve<UnityEditor.Animations.AnimatorState>(resolver, pair.Ref("m_State"));
+                    var state = AnimatorModelAdapters.ExtractState(Resolve<Object>(resolver, pair.Ref("m_State")));
                     if (state == null) continue;
                     var list = new List<StateMachineBehaviour>();
                     foreach (var b in pair.Get("m_StateMachineBehaviours")?.Seq() ?? Array.Empty<YNode>())
@@ -154,12 +155,13 @@ namespace UnityEngine
         }
 
         /// <summary>Instantiate: a controller with the same layers and parameters (it compiles its own graph).</summary>
-        internal virtual RuntimeAnimatorController CloneController() => new UnityEditor.Animations.AnimatorController
-        {
-            m_Parameters = new List<AnimatorControllerParameter>(m_Parameters),
-            m_Layers = new List<ControllerLayerData>(m_Layers),
-            m_PlayerForm = m_PlayerForm,
-        };
+        internal virtual RuntimeAnimatorController CloneController() =>
+            EditorHooks.Current.CreateAnimatorControllerClone(this) ?? new RuntimeAnimatorController
+            {
+                m_Parameters = new List<AnimatorControllerParameter>(m_Parameters),
+                m_Layers = new List<ControllerLayerData>(m_Layers),
+                m_PlayerForm = m_PlayerForm,
+            };
 
         internal Object CloneObject() => CloneController();
 
@@ -423,7 +425,7 @@ namespace Unbound.Runtime
     internal sealed class ControllerLayerData
     {
         internal string Name;
-        internal UnityEditor.Animations.AnimatorStateMachine StateMachine;
+        internal AnimatorStateMachineData StateMachine;
         internal AvatarMask Mask;
         internal int BlendingMode;
         internal int SyncedLayerIndex = -1;
@@ -431,8 +433,8 @@ namespace Unbound.Runtime
         internal bool SyncedLayerAffectsTiming;
         /// <summary>The layer's "IK Pass": OnAnimatorIK and the IK solve run for it (humanoids).</summary>
         internal bool IKPass;
-        internal readonly List<(UnityEditor.Animations.AnimatorState State, Motion Motion)> SyncedMotions = new List<(UnityEditor.Animations.AnimatorState, Motion)>();
-        internal readonly List<(UnityEditor.Animations.AnimatorState State, List<StateMachineBehaviour> Behaviours)> SyncedBehaviours = new List<(UnityEditor.Animations.AnimatorState, List<StateMachineBehaviour>)>();
+        internal readonly List<(AnimatorStateData State, Motion Motion)> SyncedMotions = new List<(AnimatorStateData, Motion)>();
+        internal readonly List<(AnimatorStateData State, List<StateMachineBehaviour> Behaviours)> SyncedBehaviours = new List<(AnimatorStateData, List<StateMachineBehaviour>)>();
     }
 
     /// <summary>A motion a controller or Animation component names that could not be loaded (a clip

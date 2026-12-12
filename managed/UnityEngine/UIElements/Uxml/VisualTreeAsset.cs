@@ -1336,13 +1336,6 @@ namespace Unbound.UIElements
             (typeof(TextElement), "triple-click-selects-line", "tripleClickSelectsLine"),
             (typeof(TextElement), "selectLineByTripleClick", "tripleClickSelectsLine"),
             (typeof(TextElement), "select-line-by-triple-click", "tripleClickSelectsLine"),
-            // Properties the editor toolbar controls' UXML data does not declare
-            // (tests/projects/toolbarcontrols `uxml`).
-            (typeof(UnityEditor.UIElements.ToolbarMenu), "variant", null),
-            (typeof(UnityEditor.UIElements.ToolbarSpacer), "flex", null),
-            (typeof(UnityEditor.UIElements.SearchFieldBase<,>), "value", null),
-            // TagField's UXML "value" binds to internal overrideValue (tests/projects/uitkrest tag.uxml.deserEmpty).
-            (typeof(UnityEditor.UIElements.TagField), "value", "overrideValue"),
         };
 
         /// <summary>The property an attribute names on <paramref name="type"/>: its entry in
@@ -1357,6 +1350,8 @@ namespace Unbound.UIElements
                 for (var t = type; t != null; t = t.BaseType)
                     if (t == declaringType || t.IsGenericType && t.GetGenericTypeDefinition() == declaringType) return property;
             }
+            if (Unbound.Runtime.EditorHooks.Current.IsEditorUxmlExcludedAttribute(type, attribute, out var editorProperty))
+                return editorProperty;
             listed = false;
             return KebabToCamel(attribute);
         }

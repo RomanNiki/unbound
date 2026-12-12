@@ -50,7 +50,7 @@ namespace Unbound.Runtime
         /// task names it), and its alive count includes such particles (tests/projects/vfxstrips
         /// `trails alive`; a strip whose particles never die is never found empty, `trails alive
         /// keep`).</summary>
-        internal static string StripRefusal(in UnityEditor.VFX.VFXEditorSystemDesc system)
+        internal static string StripRefusal(in Unbound.Runtime.Vfx.VFXEditorSystemDesc system)
         {
             if ((system.flags & UnityEngine.VFX.VFXSystemFlag.SystemHasStrips) == 0) return null;
             if (Value(system.buffers, StripDataName) < 0 || Value(system.values, StripCountName) <= 0 || Value(system.values, ParticlePerStripName) <= 0)

@@ -210,7 +210,7 @@ namespace UnityEngine
         internal void AddBlendShapes(ReadOnlySpan<float> weights, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
             if (m_BlendShapes.Count == 0 || weights.Length == 0 || vertices.Length == 0) return;
-            bool clampWeights = Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
+            bool clampWeights = Compat.BlendShapeBuffersMeasured && EditorHooks.Current.LegacyClampBlendShapeWeightsFast;
             ManagedBlendShapeTerm[] terms = null;
             int termCount = ResolveBlendShapeTerms(weights, vertices.Length, clampWeights, ref terms);
             if (termCount == 0) return;

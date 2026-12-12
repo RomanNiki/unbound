@@ -321,7 +321,7 @@ namespace UnityEngine
         /// (measured: tests/projects/messages).</summary>
         public static void Break()
         {
-            if (Unbound.Runtime.EditorSession.IsPlaying) UnityEditor.EditorApplication.isPaused = true;
+            if (Unbound.Runtime.EditorSession.IsPlaying) Unbound.Runtime.EditorHooks.Current.IsPaused = true;
         }
 
         [Unbound.EditorFaithful("breaks only into an attached native debugger")]
@@ -412,7 +412,7 @@ namespace Unbound.Runtime
             // reporting) and Editor Console entries do not see them, only Unbound's console does.
             if (exception != null || message == null || !message.StartsWith(DiagnosticPrefix, StringComparison.Ordinal))
             {
-                UnityEditor.LogEntries.Record(type, message, stackTrace, context);
+                Unbound.Runtime.EditorHooks.Current.RecordLogEntry(type, message, stackTrace, context);
                 UnityEngine.Application.Internal_InvokeLogCallbacks(message, stackTrace, type);
             }
             Native.Log((int)type, text);

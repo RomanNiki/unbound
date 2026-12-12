@@ -105,7 +105,7 @@ namespace Unbound.Runtime
                     : (ClassReading.Ignored, "only the Editor's bake inputs, no baked data");
             var type = EngineTypes.ForClassId(classId, null, warn: false);
             if (type == null) return (ClassReading.Unknown, "no engine class: its objects are skipped");
-            if (type == typeof(UnityEditor.Audio.AudioMixerEffectController))
+            if (AudioMixerEffectAdapters.IsEffectType(type))
                 return (ClassReading.Read, type.FullName + " (Chorus, Flange, Distortion, Normalize and Pitch Shifter support only the Unity 6000.0 release family; Normalize only 1024-frame stereo at 48000/44100 Hz; Pitch Shifter supports FFT size 256/512/1024/2048/4096 with effective Overlap 4, Max channels 0 to 16 and mono, stereo, quad, 5.0, 5.1 and 7.1 256/512/1024/2048-frame output at 48000/44100 Hz, Prologic is unmeasured and fails; static wet mixing on those five effects supports 1024-frame stereo at 48000/44100 Hz through +30 dB with measured live parameter and wet-level changes; effect insertion, placement and bypass changes remain unmeasured; SFX Reverb wet mixing retains its 0 dB maximum; other slot wet mixing is unsupported; Send/Receive/Duck Volume require the Unity 6000.0 release family; sends to another mixer and unscaled timed sidechain snapshots are unmeasured and fail; scaled-time Send and Duck Volume snapshots support linear, Smoothstep, Squared, SquareRoot, BrickwallStart and BrickwallEnd transitions; weighted snapshot arrays use linear transitions; other sidechain transition overrides are unmeasured and fail)");
             // These registered Behaviour classes declare no serialized data beyond the
             // enabled flag that ReadComponent consumes for every Behaviour.

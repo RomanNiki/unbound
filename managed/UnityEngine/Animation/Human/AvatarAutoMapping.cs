@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using UnityEditor;
 using UnityEngine;
 
 namespace Unbound.Runtime.Humanoid
@@ -899,7 +898,7 @@ namespace Unbound.Runtime.Humanoid
                 string raw = bone.Name;
                 int colon = raw.LastIndexOf(':');
                 if (colon >= 0) raw = raw.Substring(colon + 1);
-                string nice = ObjectNames.NicifyVariableName(raw).ToLowerInvariant();
+                string nice = Unbound.Runtime.EditorHooks.Current.NicifyVariableName(raw).ToLowerInvariant();
                 m_LowerNiceNameCache[bone.Index] = nice;
                 return nice;
             }

@@ -118,7 +118,7 @@ namespace Unbound.Runtime
             s_Built.Clear();
         }
 
-        static readonly Dictionary<ControllerLayerData, List<UnityEditor.Animations.AnimatorState>> s_Built = new Dictionary<ControllerLayerData, List<UnityEditor.Animations.AnimatorState>>();
+        static readonly Dictionary<ControllerLayerData, List<AnimatorStateData>> s_Built = new Dictionary<ControllerLayerData, List<AnimatorStateData>>();
 
         /// <summary>State machine behaviours by the full path hash of their state or machine.</summary>
         static Dictionary<(uint, int), List<StateMachineBehaviour>> Behaviours(YNode body, IReferenceResolver resolver)
@@ -154,17 +154,17 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A layer's state machine with its sub-machines, rebuilt from the states' full paths.</summary>
-        static UnityEditor.Animations.AnimatorStateMachine BuildMachine(YNode machine, string layerName, int layerIndex, Context ctx,
-            Dictionary<(uint, int), List<StateMachineBehaviour>> behaviours, out List<UnityEditor.Animations.AnimatorState> states)
+        static AnimatorStateMachineData BuildMachine(YNode machine, string layerName, int layerIndex, Context ctx,
+            Dictionary<(uint, int), List<StateMachineBehaviour>> behaviours, out List<AnimatorStateData> states)
         {
-            var root = Make<UnityEditor.Animations.AnimatorStateMachine>(layerName);
-            var byPath = new Dictionary<string, UnityEditor.Animations.AnimatorStateMachine> { [layerName] = root };
-            UnityEditor.Animations.AnimatorStateMachine MachineAt(string path)
+            var root = Make<RuntimeAnimatorStateMachine>(layerName).Data;
+            var byPath = new Dictionary<string, AnimatorStateMachineData> { [layerName] = root };
+            AnimatorStateMachineData MachineAt(string path)
             {
                 if (byPath.TryGetValue(path, out var m)) return m;
                 int dot = path.LastIndexOf('.');
                 var parent = dot > 0 ? MachineAt(path.Substring(0, dot)) : root;
-                m = Make<UnityEditor.Animations.AnimatorStateMachine>(dot > 0 ? path.Substring(dot + 1) : path);
+                m = Make<RuntimeAnimatorStateMachine>(dot > 0 ? path.Substring(dot + 1) : path).Data;
                 parent.Machines.Add(m);
                 byPath[path] = m;
                 return m;
@@ -172,13 +172,13 @@ namespace Unbound.Runtime
 
             var constants = new List<YNode>();
             foreach (var s in Items(machine, "m_StateConstantArray")) constants.Add(Data(s));
-            var built = new List<UnityEditor.Animations.AnimatorState>();
+            var built = new List<AnimatorStateData>();
             states = built;
             foreach (var s in constants)
             {
                 var name = ctx.Name(U(s, "m_NameID")) ?? "State";
                 var full = ctx.Name(U(s, "m_FullPathID")) ?? layerName + "." + name;
-                var state = Make<UnityEditor.Animations.AnimatorState>(name);
+                var state = Make<RuntimeAnimatorState>(name).Data;
                 state.Speed = s.Float("m_Speed", 1f);
                 state.CycleOffset = s.Float("m_CycleOffset");
                 state.WriteDefaults = s.Bool("m_WriteDefaultValues", true);
@@ -199,14 +199,14 @@ namespace Unbound.Runtime
             // Selectors: a machine's entry (its entry transitions, its default) and exit.
             var selectors = new List<YNode>();
             foreach (var sel in Items(machine, "m_SelectorStateConstantArray")) selectors.Add(Data(sel));
-            UnityEditor.Animations.AnimatorStateMachine SelectorMachine(YNode sel)
+            AnimatorStateMachineData SelectorMachine(YNode sel)
             {
                 var path = ctx.Name(U(sel, "m_FullPathID"));
                 return path != null && byPath.TryGetValue(path, out var m) ? m : root;
             }
-            UnityEditor.Animations.AnimatorTransitionBase Transition(YNode t, bool state)
+            AnimatorTransitionData Transition(YNode t, bool state)
             {
-                UnityEditor.Animations.AnimatorTransitionBase asset = state ? Make<UnityEditor.Animations.AnimatorStateTransition>(ctx.Name(U(t, "m_ID")) ?? "") : Make<UnityEditor.Animations.AnimatorTransition>("");
+                AnimatorTransitionData asset = state ? Make<RuntimeAnimatorStateTransition>(ctx.Name(U(t, "m_ID")) ?? "").Data : Make<RuntimeAnimatorTransition>("").Data;
                 foreach (var c in Items(t, "m_ConditionConstantArray"))
                 {
                     var cond = Data(c);
@@ -249,7 +249,7 @@ namespace Unbound.Runtime
             foreach (var sel in selectors)
             {
                 var m = SelectorMachine(sel);
-                var transitions = new List<UnityEditor.Animations.AnimatorTransitionBase>();
+                var transitions = new List<AnimatorTransitionData>();
                 foreach (var t in Items(sel, "m_TransitionConstantArray")) transitions.Add(Transition(Data(t), state: false));
                 if (sel.Bool("m_IsEntry"))
                 {
@@ -276,7 +276,7 @@ namespace Unbound.Runtime
             return root;
         }
 
-        static UnityEditor.Animations.AnimatorStateMachine ParentOf(UnityEditor.Animations.AnimatorStateMachine node, UnityEditor.Animations.AnimatorStateMachine child)
+        static AnimatorStateMachineData ParentOf(AnimatorStateMachineData node, AnimatorStateMachineData child)
         {
             foreach (var m in node.Machines)
             {
@@ -313,7 +313,8 @@ namespace Unbound.Runtime
                 uint clip = U(node, "m_ClipID");
                 return clip != None && clip < ctx.Clips.Count ? ctx.Clips[(int)clip] : null;
             }
-            var tree = Make<UnityEditor.Animations.BlendTree>("Blend Tree");
+            var treeObj = Make<RuntimeBlendTree>("Blend Tree");
+            var tree = treeObj.Data;
             tree.BlendType = node.Int("m_BlendType");
             tree.NormalizedBlendValues = Data(node.Get("m_BlendDirectData"))?.Bool("m_NormalizedBlendValues") ?? false;
             tree.Parameter = ctx.Name(U(node, "m_BlendEventID")) ?? "";
@@ -327,7 +328,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < children.Count; i++)
             {
                 var child = nodes[children[i]];
-                tree.Children.Add(new UnityEditor.Animations.ChildMotion
+                tree.Children.Add(new ChildMotionData
                 {
                     motion = NodeMotion(nodes, children[i], ctx),
                     threshold = i < thresholds.Count ? thresholds[i] : 0f,
@@ -338,7 +339,7 @@ namespace Unbound.Runtime
                     directBlendParameter = i < direct.Count ? ctx.Name(direct[i]) : null,
                 });
             }
-            return tree;
+            return treeObj;
         }
     }
 }

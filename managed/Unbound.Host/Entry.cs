@@ -164,9 +164,9 @@ public static unsafe class Entry
                     ?? throw new ArgumentException("empty field-coverage request");
                 return JsonSerializer.Serialize(Unbound.Runtime.FieldCoverage.Report(fields), Json);
             case "mcp-exec":
-                return Unbound.Runtime.EditMcpBridge.Execute(body);
+                return Unbound.Mcp.EditMcpBridge.Execute(body);
             case "mcp-status":
-                return Unbound.Runtime.EditMcpBridge.StatusJson();
+                return Unbound.Mcp.EditMcpBridge.StatusJson();
             case "mcp-compile-reload":
             {
                 var req = JsonSerializer.Deserialize<EditCompileReloadRequest>(body, Json)

@@ -490,7 +490,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < removed.Count; i++)
             {
                 var obj = removed[i];
-                UnityEditor.EditorUtility.ClearDirty(obj);
+                EditorHooks.Current.ClearDirty(obj);
                 Gizmos.Untrack(obj);
             }
         }

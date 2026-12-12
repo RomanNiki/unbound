@@ -1,8 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
-using UnityEditor;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using UnityEngine.Rendering;
 
 namespace UnityEngine.VFX
@@ -50,7 +49,7 @@ namespace UnityEngine.VFX
             };
             var systems = Systems(body.Get("m_Systems"), resolver, out var built);
             var renderer = m_Settings.Renderer;
-            var data = VisualEffectResource.CompiledData(sheet, systems, Events(infos.Get("m_Events")), GpuBuffers(infos.Get("m_Buffers")),
+            var data = VFXExpressionHelper.CompiledData(sheet, systems, Events(infos.Get("m_Events")), GpuBuffers(infos.Get("m_Buffers")),
                 CpuBuffers(infos.Get("m_CPUBuffers")), TemporaryBuffers(infos.Get("m_TemporaryBuffers")),
                 renderer.shadowCastingMode, renderer.motionVectorGenerationMode, (VFXInstancingDisabledReason)infos.Int("m_InstancingDisabledReason"),
                 (uint)infos.Long("m_CompilationVersion"));
@@ -249,15 +248,7 @@ namespace UnityEngine.VFX
 
         /// <summary>The project's graph asset at a path, compared without case (a bundle keeps
         /// its paths in lower case); null without one.</summary>
-        static VisualEffectAsset ProjectGraphAt(string path)
-        {
-            foreach (var guid in AssetDatabase.FindAssets("t:VisualEffectAsset"))
-            {
-                string found = AssetDatabase.GUIDToAssetPath(guid);
-                if (string.Equals(found, path, StringComparison.OrdinalIgnoreCase)) return AssetDatabase.LoadAssetAtPath<VisualEffectAsset>(found);
-            }
-            return null;
-        }
+        static VisualEffectAsset ProjectGraphAt(string path) => EditorHooks.Current.FindProjectVisualEffectAsset(path);
 
         internal void TakeBuiltPrograms(string path, Func<string, VisualEffectAsset> graphAt)
         {

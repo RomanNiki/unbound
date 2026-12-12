@@ -267,7 +267,7 @@ namespace UnityEngine
                         Field("m_IsActive", go.activeSelf, typeof(bool), Shape.Bool);
                         break;
                     default:
-                        foreach (var field in SerializedTree.NativeFields(obj))
+                        foreach (var field in EditorHooks.Current.GetNativeFields(obj))
                         {
                             if (field.ElementType != null) continue;
                             if (field.Name == "m_Script" || field.Name == "m_ObjectHideFlags" || field.Name == "m_CorrespondingSourceObject"
@@ -282,7 +282,7 @@ namespace UnityEngine
                         }
                         break;
                 }
-                if (SerializedTree.IsScript(obj))
+                if (obj is MonoBehaviour || obj is ScriptableObject)
                 {
                     foreach (var member in SerializationRules.Members(obj.GetType()))
                     {
@@ -580,9 +580,9 @@ namespace UnityEngine
             /// serialized form.</summary>
             internal void ReadEngineObject(Object target, JsonNode node)
             {
-                using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
+                using (EditorHooks.BeginSuppressSetterDirty())
                 {
-                    foreach (var field in SerializedTree.NativeFields(target))
+                    foreach (var field in EditorHooks.Current.GetNativeFields(target))
                     {
                         // Hierarchy-link arrays remain the object graph loader's responsibility.
                         if (field.ReadOnly || field.Set == null || field.ElementType != null) continue;
@@ -594,7 +594,7 @@ namespace UnityEngine
                         catch (OverflowException) { }
                     }
                 }
-                if (SerializedTree.IsScript(target)) ReadFields(target, target.GetType(), node, 0);
+                if (target is MonoBehaviour || target is ScriptableObject) ReadFields(target, target.GetType(), node, 0);
                 else if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);
             }
 

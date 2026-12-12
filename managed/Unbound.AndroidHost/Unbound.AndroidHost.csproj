@@ -5,7 +5,7 @@
     <AssemblyName>Unbound.AndroidHost</AssemblyName>
     <RootNamespace>Unbound.AndroidHost</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <PublishTrimmed>false</PublishTrimmed>
+    <PublishTrimmed>true</PublishTrimmed>
     <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
     <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
     <DebuggerSupport>false</DebuggerSupport>

@@ -55,7 +55,7 @@ namespace UnityEngine
         static TextSettings ResolveTextSettings()
         {
             if (s_EditorTextSettings == null)
-                s_EditorTextSettings = GetEditorTextSettings != null ? GetEditorTextSettings() as TextSettings : UnityEditor.EditorTextSettings.defaultTextSettings;
+                s_EditorTextSettings = GetEditorTextSettings != null ? GetEditorTextSettings() as TextSettings : Unbound.Runtime.EditorHooks.Current.DefaultEditorTextSettings;
             return s_EditorTextSettings;
         }
 

@@ -181,7 +181,7 @@ namespace Unbound.Runtime
             var frame = UnityFrameOf(method);
             unity = frame != null;
             if (!unity) return default;
-            string data = UnityEditor.UnityInstallInfo.DataPath;
+            string data = EditorHooks.Current.UnityInstallDataPath;
             if (string.IsNullOrEmpty(data)) return default;
             string owner = null;
             int count = -1;

@@ -204,7 +204,7 @@ namespace UnityEngine.Tests
         public void TheWindAssetScalesHeightsAndDistancesOnly()
         {
             var wind = NumberedWind();
-            var config = SpeedTreeWindConfig8.From(wind, 2f);
+            var config = SpeedTreeWindConfig8Factory.From(wind, 2f);
             Assert.Equal(wind.StrengthResponse, config.StrengthResponse);
             Assert.Equal(wind.GlobalHeight * 2f, config.GlobalHeight);
             Assert.Equal(wind.MaxBranchLevel1Length * 2f, config.MaxBranchLevel1Length);
@@ -236,7 +236,7 @@ namespace UnityEngine.Tests
         public void TheCardTreesWindAssetHasTheEditorsValues()
         {
             var file = SpeedTree8File.Read(SpeedTreeSamples.Read("v8/Card_Tree_Sample/card-tree-sample.st"));
-            var config = SpeedTreeWindConfig8.From(file.WindConfig, 0.3048f);
+            var config = SpeedTreeWindConfig8Factory.From(file.WindConfig, 0.3048f);
             AssertBits(26.44241f, config.GlobalHeight);
             AssertBits(1.152f, config.GlobalHeightExponent);
             AssertBits(0.161947444f, config.GlobalDistance[1]);
@@ -258,7 +258,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ASpeedTree8TreeDrawsWithItsAssetsWind()
         {
-            var config = SpeedTreeWindConfig8.From(NumberedWind(), 1f);
+            var config = SpeedTreeWindConfig8Factory.From(NumberedWind(), 1f);
             var asset = new SpeedTreeWindAsset(config);
             Assert.Equal(0, asset.Version);
             Assert.True(asset.IsSpeedTree8);

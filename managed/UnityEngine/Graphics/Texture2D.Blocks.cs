@@ -314,7 +314,7 @@ namespace UnityEngine
             // Any compressed texture is left alone (an AssetBundle's ETC or ASTC texture too), as
             // the documentation says.
             if (m_SourceFormat != null || !m_IsReadable || m_Width % 4 != 0 || m_Height % 4 != 0) return;
-            bool etc = UnityEditor.EditorUserBuildSettingsInfo.ActiveGroup == UnityEditor.BuildTargetGroup.Android;
+            bool etc = EditorHooks.Current.ActiveBuildTargetGroup == 7; // BuildTargetGroup.Android
             if (BlockFormats.CompressTarget(m_Format, etc) is not TextureFormat target)
             {
                 Debug.LogWarning($"Unbound: Texture2D.Compress of a {m_Format} texture is not supported (unmeasured); the texture keeps its format.");

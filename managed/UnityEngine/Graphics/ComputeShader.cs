@@ -85,7 +85,7 @@ namespace UnityEngine
             internal readonly Dictionary<(int Kernel, int Name), ComputeBinding> m_Bound = new Dictionary<(int, int), ComputeBinding>();
             internal readonly HashSet<string> m_Keywords = new HashSet<string>();
             internal readonly Dictionary<(int, string), (uint, uint, uint)> m_Threads = new Dictionary<(int, string), (uint, uint, uint)>();
-            internal UnityEditor.ShaderMessage[] m_CachedMessages;
+            internal object m_CachedMessages;
             internal bool m_MessagesLoaded;
         }
         readonly ComputeShaderState m_State = new ComputeShaderState();
@@ -93,7 +93,7 @@ namespace UnityEngine
         /// <summary>The file, as the engine's working directory sees it.</summary>
         internal string m_File { get => m_State.m_File; set => m_State.m_File = value; }
         internal string[] m_Kernels { get => m_State.m_Kernels; set => m_State.m_Kernels = value; }
-        internal UnityEditor.ShaderMessage[] m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
+        internal object m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
         internal bool m_MessagesLoaded { get => m_State.m_MessagesLoaded; set => m_State.m_MessagesLoaded = value; }
 
         internal void ResetCachedMessages()
@@ -594,7 +594,7 @@ namespace Unbound.Runtime
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
             if (Compat.AssetPostprocessorParityMeasured)
-                UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "compute", info.Guid);
+                EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "compute", info.Guid);
             var source = System.IO.File.ReadAllText(info.File);
             var shader = UnityEngine.ComputeShader.FromFile(info.File, System.IO.Path.GetFileNameWithoutExtension(info.Path), source);
             var file = new LoadedFile { MainObject = shader };

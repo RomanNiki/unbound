@@ -2536,7 +2536,7 @@ namespace Unbound.Runtime
             // legacy Animation component and SampleAnimation keep the path below.
             if (offeredOnly && Unbound.Runtime.Compat.AnimatableBindingsMeasured && component is not MonoBehaviour && component is not Animator
                 && !attribute.Contains("Array.", StringComparison.Ordinal)
-                && UnityEditor.AnimationUtility.OffersEngineFloat(component.GetType(), attribute) == false
+                && Unbound.Runtime.EditorHooks.Current.OffersEngineFloat(component.GetType(), attribute) == false
                 && FieldChain(component.GetType(), attribute, false) is { } offeredChain
                 && !typeof(Object).IsAssignableFrom(offeredChain[offeredChain.Length - 1].FieldType))
                 return spec;

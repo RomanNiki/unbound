@@ -20,15 +20,11 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="Generated/**" />
-    <!-- Settings classes' type trees, by release family (tests/projects/settings/schema.py). -->
-    <EmbeddedResource Include="Editor/Data/*.json;Editor/Data/*.txt" LogicalName="Unbound.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Runtime/Data/*.json" LogicalName="Unbound.%(Filename)%(Extension)" />
     <!-- Unity's class table by release (synced with tests/projects/classids/Reference). -->
     <EmbeddedResource Include="../../data/profiles/class-ids-unity-*.jsonl" LogicalName="Unbound.%(Filename)%(Extension)" />
     <!-- The shader property names the engine gives ids at its start, by release family (synced with tests/projects/propertyids/Reference). -->
     <EmbeddedResource Include="../../data/profiles/property-ids-6000.0.txt" LogicalName="Unbound.property-ids-6000.0.txt" />
-    <!-- The documents of new objects and scenes by release family (synced with tests/projects/scenesave/Reference). -->
-    <EmbeddedResource Include="../../data/profiles/default-documents-6000.0.unity" LogicalName="Unbound.default-documents-6000.0.unity" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Unbound.ReaderFields/Unbound.ReaderFields.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
@@ -51,7 +47,7 @@
     </PropertyGroup>
     <Error Condition="'$(_UnboundStubGenDll)' == ''"
            Text="Unbound.StubGen output assembly was not resolved before UnboundGenerateStubs." />
-    <Exec Command="&quot;$(_UnboundDotnet)&quot; &quot;$(_UnboundStubGenDll)&quot; --family &quot;$(UnboundStubFamily)&quot; --impl-project &quot;$(MSBuildProjectFullPath)&quot; --impl-source-dir &quot;$(MSBuildProjectDirectory)&quot; --output-dir &quot;$(UnboundGeneratedStubsDir)&quot; --nostubs-dll &quot;$(UnboundNoStubsAssembly)&quot; --unbound-target &quot;$(UnboundTarget)&quot; --dotnet &quot;$(_UnboundDotnet)&quot;"
+    <Exec Command="&quot;$(_UnboundDotnet)&quot; &quot;$(_UnboundStubGenDll)&quot; --scope engine --family &quot;$(UnboundStubFamily)&quot; --impl-project &quot;$(MSBuildProjectFullPath)&quot; --impl-source-dir &quot;$(MSBuildProjectDirectory)&quot; --output-dir &quot;$(UnboundGeneratedStubsDir)&quot; --nostubs-dll &quot;$(UnboundNoStubsAssembly)&quot; --unbound-target &quot;$(UnboundTarget)&quot; --dotnet &quot;$(_UnboundDotnet)&quot;"
           StandardOutputImportance="normal"
           StandardErrorImportance="high" />
   </Target>

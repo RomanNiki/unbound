@@ -47,7 +47,7 @@ namespace UnityEngine
         /// <summary>The size EditorGUIUtility.SetIconSize gives images, when both of its components are set.</summary>
         static bool TryGetIconSize(out Vector2 size)
         {
-            size = UnityEditor.EditorGUIUtility.GetIconSize();
+            size = EditorHooks.Current.EditorIconSize;
             return size.x != 0f && size.y != 0f;
         }
 
@@ -86,7 +86,7 @@ namespace UnityEngine
         /// <paramref name="height"/>.</summary>
         static float WrapImageWidth(Vector2 image, float width, float height)
         {
-            float iconWidth = UnityEditor.EditorGUIUtility.GetIconSize().x;
+            float iconWidth = EditorHooks.Current.EditorIconSize.x;
             if (iconWidth != 0f) return iconWidth;
             float scale = Mathf.Clamp01(Mathf.Min(width / image.x, height / image.y));
             return Mathf.Floor(scale * image.x + 0.5f);
@@ -360,11 +360,10 @@ namespace UnityEngine
         {
             var state = StateFor(isHover, isActive, on, focus);
             var enabledAlpha = GUI.enabled ? 1f : 0.5f;
-            bool mixedCheckbox = m_Name == UnityEditor.InspectorTogglePaint.MixedStyleName;
-            bool inspectorCheckbox = (mixedCheckbox || m_Name == "toggle" || m_Name == "Toggle") && m_Normal.background == null
-                && Compat.InspectorGuiStylesMeasured && Native.IsReady;
-            if (inspectorCheckbox)
-                UnityEditor.InspectorTogglePaint.Draw(position, isHover, isActive, on, focus, mixedCheckbox, enabledAlpha);
+            if (m_Normal.background == null && Compat.InspectorGuiStylesMeasured && Native.IsReady
+                && EditorHooks.Current.TryDrawInspectorToggle(m_Name, position, isHover, isActive, on, focus, enabledAlpha))
+            {
+            }
             else if (state.background != null)
             {
                 var bg = GUI.color * GUI.backgroundColor;

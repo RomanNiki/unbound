@@ -226,7 +226,7 @@ namespace UnityEngine.UIElements.StyleSheets
         static bool LoadTable()
         {
             if (s_Syntaxes != null) return true;
-            var data = UnityEditor.UnityInstallInfo.DataPath;
+            var data = Unbound.Runtime.EditorHooks.Current.UnityInstallDataPath;
             var path = string.IsNullOrEmpty(data) ? null : Path.Combine(data, "Managed", "UnityEngine", "UnityEngine.UIElementsModule.dll");
             try
             {

@@ -68,7 +68,7 @@ namespace Unbound.Runtime
 
         /// <summary>Why a system's computed bounds are not run, null when they are (or it
         /// computes none): the graph compiler gives such a system a buffer for them.</summary>
-        internal static string BoundsRefusal(in UnityEditor.VFX.VFXEditorSystemDesc system)
+        internal static string BoundsRefusal(in Unbound.Runtime.Vfx.VFXEditorSystemDesc system)
         {
             const VFXSystemFlag Computed = VFXSystemFlag.SystemNeedsComputeBounds | VFXSystemFlag.SystemAutomaticBounds;
             if ((system.flags & Computed) == 0 || Value(system.buffers, BoundsBufferName) >= 0) return null;

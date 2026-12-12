@@ -73,7 +73,7 @@ namespace UnityEngine.Analytics
             if (!EditorServiceSettings.Configured) return;
             if (member == SessionServicesMember
                 && Compat.OfflineLegacyAnalyticsMeasured
-                && !UnityEditor.CloudProjectSettings.projectBound)
+                && !EditorHooks.Current.IsCloudProjectBound)
                 return;
             Stubs.NotImplemented(member);
         }
@@ -124,7 +124,7 @@ namespace UnityEngine.Analytics
                 Check("get_identityToken");
                 return Compat.OfflineLegacyAnalyticsMeasured
                     && EditorServiceSettings.Configured
-                    && !UnityEditor.CloudProjectSettings.projectBound
+                    && !EditorHooks.Current.IsCloudProjectBound
                     ? s_UserId
                     : "";
             }

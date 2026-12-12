@@ -126,7 +126,7 @@ namespace UnityEngine
                 bool changed = m_Volume != clamped;
                 m_Volume = clamped;
                 m_Dirty = true;
-                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (changed) EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -151,7 +151,7 @@ namespace UnityEngine
                 bool changed = m_Pitch != value;
                 m_Pitch = clamped;
                 m_Dirty = true;
-                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                if (changed) EditorHooks.Current.MarkObjectDirty(this);
                 if (m_ContainerRuntime != null && m_Resource is AudioRandomContainer)
                     m_ContainerRuntime.Notify(AudioRandomContainer.ChangeEventType.Pitch);
             }
@@ -162,7 +162,7 @@ namespace UnityEngine
             bool changed = m_Pitch != clamped;
             m_Pitch = clamped;
             m_Dirty = true;
-            if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            if (changed) EditorHooks.Current.MarkObjectDirty(this);
         }
 
         void LogNegativePitchIgnored() =>
@@ -356,7 +356,7 @@ namespace UnityEngine
         public bool loop
         {
             get { MainThreadCheck.Check("get_loop"); return m_Loop; }
-            set { MainThreadCheck.Check("set_loop"); bool changed = m_Loop != value; m_Loop = value; m_Dirty = true; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { MainThreadCheck.Check("set_loop"); bool changed = m_Loop != value; m_Loop = value; m_Dirty = true; if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         public bool ignoreListenerVolume
@@ -492,7 +492,7 @@ namespace UnityEngine
         public bool mute
         {
             get { MainThreadCheck.Check("get_mute"); return m_Mute; }
-            set { MainThreadCheck.Check("set_mute"); bool changed = m_Mute != value; m_Mute = value; m_Dirty = true; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { MainThreadCheck.Check("set_mute"); bool changed = m_Mute != value; m_Mute = value; m_Dirty = true; if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         public float minDistance

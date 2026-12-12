@@ -45,7 +45,7 @@ namespace Unbound.Runtime
             g.Parameters = parameters.ToArray();
 
             var layers = new List<LayerDef>();
-            var assetMaps = new List<Dictionary<UnityEditor.Animations.AnimatorState, StateDef>>();
+            var assetMaps = new List<Dictionary<AnimatorStateData, StateDef>>();
             for (int i = 0; i < controller.m_Layers.Count; i++)
             {
                 var data = controller.m_Layers[i];
@@ -59,7 +59,7 @@ namespace Unbound.Runtime
                     SyncedLayerIndex = data.SyncedLayerIndex,
                     IKPass = data.IKPass,
                 };
-                var map = new Dictionary<UnityEditor.Animations.AnimatorState, StateDef>();
+                var map = new Dictionary<AnimatorStateData, StateDef>();
                 if (data.SyncedLayerIndex < 0 && data.StateMachine != null)
                 {
                     var builder = new Builder(g, layer, map);
@@ -91,15 +91,14 @@ namespace Unbound.Runtime
 
         internal static void CollectClips(ControllerGraph g, Motion motion)
         {
-            switch (motion)
+            if (motion is AnimationClip clip)
             {
-                case AnimationClip clip:
-                    g.ClipReferences.Add(clip);
-                    if (!g.Clips.Contains(clip)) g.Clips.Add(clip);
-                    break;
-                case UnityEditor.Animations.BlendTree tree:
-                    foreach (var c in tree.Children) CollectClips(g, c.motion);
-                    break;
+                g.ClipReferences.Add(clip);
+                if (!g.Clips.Contains(clip)) g.Clips.Add(clip);
+            }
+            else if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
+            {
+                foreach (var c in tree.Children) CollectClips(g, c.motion);
             }
         }
 
@@ -107,24 +106,24 @@ namespace Unbound.Runtime
         {
             readonly ControllerGraph m_Graph;
             readonly LayerDef m_Layer;
-            readonly Dictionary<UnityEditor.Animations.AnimatorState, StateDef> m_States;
-            readonly Dictionary<UnityEditor.Animations.AnimatorStateMachine, MachineDef> m_Machines = new Dictionary<UnityEditor.Animations.AnimatorStateMachine, MachineDef>();
-            readonly List<(UnityEditor.Animations.AnimatorStateMachine Asset, MachineDef Def)> m_PendingMachines = new List<(UnityEditor.Animations.AnimatorStateMachine, MachineDef)>();
-            readonly List<(UnityEditor.Animations.AnimatorState Asset, StateDef Def)> m_PendingStates = new List<(UnityEditor.Animations.AnimatorState, StateDef)>();
+            readonly Dictionary<AnimatorStateData, StateDef> m_States;
+            readonly Dictionary<AnimatorStateMachineData, MachineDef> m_Machines = new Dictionary<AnimatorStateMachineData, MachineDef>();
+            readonly List<(AnimatorStateMachineData Asset, MachineDef Def)> m_PendingMachines = new List<(AnimatorStateMachineData, MachineDef)>();
+            readonly List<(AnimatorStateData Asset, StateDef Def)> m_PendingStates = new List<(AnimatorStateData, StateDef)>();
 
-            internal Builder(ControllerGraph graph, LayerDef layer, Dictionary<UnityEditor.Animations.AnimatorState, StateDef> states)
+            internal Builder(ControllerGraph graph, LayerDef layer, Dictionary<AnimatorStateData, StateDef> states)
             {
                 m_Graph = graph;
                 m_Layer = layer;
                 m_States = states;
             }
 
-            internal MachineDef BuildMachine(UnityEditor.Animations.AnimatorStateMachine asset, MachineDef parent, string path)
+            internal MachineDef BuildMachine(AnimatorStateMachineData asset, MachineDef parent, string path)
             {
                 if (m_Machines.TryGetValue(asset, out var existing)) return existing;
                 var m = new MachineDef
                 {
-                    Name = parent == null ? m_Layer.Name : asset.m_Name,
+                    Name = parent == null ? m_Layer.Name : asset.Name,
                     Path = path,
                     FullPathHash = Animator.StringToHash(path),
                     Parent = parent,
@@ -136,12 +135,12 @@ namespace Unbound.Runtime
                     if (s == null || m_States.ContainsKey(s)) continue;
                     var def = new StateDef
                     {
-                        Name = s.m_Name,
+                        Name = s.Name,
                         Machine = m,
                         Layer = m_Layer,
-                        NameHash = Animator.StringToHash(s.m_Name),
-                        FullPathHash = Animator.StringToHash(path + "." + s.m_Name),
-                        LayerPathHash = Animator.StringToHash(m_Layer.Name + "." + s.m_Name),
+                        NameHash = Animator.StringToHash(s.Name),
+                        FullPathHash = Animator.StringToHash(path + "." + s.Name),
+                        LayerPathHash = Animator.StringToHash(m_Layer.Name + "." + s.Name),
                         TagHash = Animator.StringToHash(s.Tag ?? ""),
                         Speed = s.Speed,
                         CycleOffset = s.CycleOffset,
@@ -166,7 +165,7 @@ namespace Unbound.Runtime
                     m_PendingStates.Add((s, def));
                 }
                 foreach (var child in asset.Machines)
-                    if (child != null) m.Children.Add(BuildMachine(child, m, path + "." + child.m_Name));
+                    if (child != null) m.Children.Add(BuildMachine(child, m, path + "." + child.Name));
                 m_PendingMachines.Add((asset, m));
                 return m;
             }
@@ -188,7 +187,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            TransitionDef[] Transitions(List<UnityEditor.Animations.AnimatorTransitionBase> assets, StateDef source, bool isAny)
+            TransitionDef[] Transitions(List<AnimatorTransitionData> assets, StateDef source, bool isAny)
             {
                 var result = new List<TransitionDef>();
                 bool solo = assets.Exists(t => t != null && t.Solo);
@@ -200,7 +199,7 @@ namespace Unbound.Runtime
                         conditions.Add(new ConditionDef { Mode = mode, Parameter = m_Graph.ParameterIndex(parameter), Threshold = threshold, Name = parameter });
                     var def = new TransitionDef
                     {
-                        Name = t.m_Name ?? "",
+                        Name = t.Name ?? "",
                         Conditions = conditions.ToArray(),
                         DstState = t.DstState != null && m_States.TryGetValue(t.DstState, out var ds) ? ds : null,
                         DstMachine = t.DstStateMachine != null && m_Machines.TryGetValue(t.DstStateMachine, out var dm) ? dm : null,

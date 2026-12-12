@@ -629,12 +629,12 @@ public static unsafe class AndroidEntry
             foreach (var s in cfg.BuildScenes)
                 ProjectInfo.BuildScenes.Add((s.Path, ""));
 
-            UnityEditor.PlayerSettings.ClearPreloadedCache();
-            UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
+            PreloadedAssets.ClearCache();
+            PreloadedAssets.Refs.Clear();
             foreach (var p in cfg.PreloadedAssets)
             {
                 if (!string.IsNullOrEmpty(p.Guid) && p.FileId != 0)
-                    UnityEditor.PlayerSettings.s_PreloadedRefs.Add((p.Guid, p.FileId));
+                    PreloadedAssets.Refs.Add((p.Guid, p.FileId));
             }
 
             var gameAssemblies = new List<GameAssembly>();

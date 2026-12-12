@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection.Metadata;
 using Unbound.Compiler;
 using Unbound.Runtime;
+using EditorSession = Unbound.Editor.EditorSession;
 using UnityEngine;
 
 namespace Unbound.Host;
@@ -207,7 +208,7 @@ internal static class HotReload
                 updated.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
 
             var snapshot = EditorSession.CaptureOpenScenesSnapshot("DomainReloadSnapshots");
-            EditMcpBridge.CloseAllPrefabEditSessions(save: false);
+            Unbound.Mcp.EditMcpBridge.CloseAllPrefabEditSessions(save: false);
             try
             {
                 UnityEditor.AssemblyReloadEvents.RaiseBefore();

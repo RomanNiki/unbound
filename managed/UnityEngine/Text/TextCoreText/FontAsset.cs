@@ -82,7 +82,7 @@ namespace UnityEngine.TextCore.Text
         internal static Action<FontAsset> RegisterResourceForUpdate;
         internal static Action<FontAsset> RegisterResourceForReimport;
         internal static Action<Texture2D, bool> SetAtlasTextureIsReadable =
-            UnityEditor.TextCore.LowLevel.FontEngineEditorUtilities.SetAtlasTextureIsReadable;
+            (tex, readable) => Unbound.Runtime.EditorHooks.Current.SetAtlasTextureIsReadable(tex, readable);
         internal static Func<string, Font> GetSourceFontRef;
         internal static Func<Font, string> SetSourceFontGUID;
         internal static Func<bool> EditorApplicationIsUpdating;

@@ -76,6 +76,21 @@ namespace Unbound.Runtime
 
         internal static void Register(int classId, Type type) => s_ByClassId[classId] = type;
 
+        internal static void RegisterClassIdOf(Type type, int classId) => s_ClassIdOf[type] = classId;
+
+        internal static void RegisterAssembly(System.Reflection.Assembly assembly)
+        {
+            if (assembly == null) return;
+            foreach (var type in assembly.GetTypes())
+            {
+                foreach (ClassIdAttribute attribute in type.GetCustomAttributes(typeof(ClassIdAttribute), false))
+                {
+                    s_ByClassId[attribute.Id] = type;
+                    s_ClassIdOf.TryAdd(type, attribute.Id);
+                }
+            }
+        }
+
         /// <summary>The class ids that have an engine class.</summary>
         internal static IEnumerable<int> RegisteredIds => s_ByClassId.Keys;
 
@@ -104,7 +119,6 @@ namespace Unbound.Runtime
         internal static int EngineClassIdOf(Type type)
         {
             if (typeof(MonoBehaviour).IsAssignableFrom(type) || typeof(ScriptableObject).IsAssignableFrom(type)) return MonoBehaviourId;
-            if (type == typeof(UnityEditor.MonoScript)) return MonoScriptId;
             return s_ClassIdOf.TryGetValue(type, out var id) ? id : -1;
         }
 
@@ -118,14 +132,7 @@ namespace Unbound.Runtime
             s_ClassIdOf[typeof(GameObject)] = GameObjectId;
             s_ClassIdOf[typeof(Transform)] = TransformId;
             s_ClassIdOf[typeof(RectTransform)] = RectTransformId;
-            foreach (var type in typeof(Object).Assembly.GetTypes())
-            {
-                foreach (ClassIdAttribute attribute in type.GetCustomAttributes(typeof(ClassIdAttribute), false))
-                {
-                    s_ByClassId[attribute.Id] = type;
-                    s_ClassIdOf.TryAdd(type, attribute.Id);
-                }
-            }
+            RegisterAssembly(typeof(Object).Assembly);
         }
     }
 
@@ -208,7 +215,7 @@ namespace Unbound.Runtime
                     }
                     if (doc.ClassId == 1120 && kind == Kind.Asset && !string.IsNullOrEmpty(guid))
                     {
-                        var lda = UnityEditor.LightingDataAsset.Of(new ObjectRef(doc.FileId, guid, 2));
+                        var lda = EditorHooks.Current.GetLightingDataAsset(new ObjectRef(doc.FileId, guid, 2));
                         if (lda != null)
                         {
                             file.Objects[doc.FileId] = lda;
@@ -409,7 +416,7 @@ namespace Unbound.Runtime
                         if (asset is ScriptableObject so && !so.m_Destroyed) so.RunCreationCallbacks();
                 }
                 // An asset's own load: what its Awake and OnEnable mark dirty in it is no change.
-                if (isAsset) UnityEditor.EditorUtility.LoadCallbacks(file.Objects.Values, Created);
+                if (isAsset) EditorHooks.Current.RunAssetLoadCallbacks(file.Objects.Values, Created);
                 else Created();
             }
             return file;
@@ -1502,7 +1509,7 @@ namespace Unbound.Runtime
             if (guid.StartsWith("0000000000000000", StringComparison.Ordinal))
             {
                 var builtin = BuiltinShaders.Resolve(guid, fileId);
-                if (builtin != null || !UnityEditor.AssetDatabase.Lists(guid)) return Builtin(builtin, guid, fileId);
+                if (builtin != null || !EditorHooks.Current.AssetDatabaseLists(guid)) return Builtin(builtin, guid, fileId);
             }
             if (s_Objects.TryGetValue((guid, fileId), out var cached) && !cached.m_Destroyed) return Reloaded(cached);
             var file = LoadFile(guid);
@@ -1732,8 +1739,8 @@ namespace Unbound.Runtime
 
         internal static LoadedFile LoadFile(string guid)
         {
-            if (ScriptedImporterArtifactCache.IsRecording && !string.IsNullOrEmpty(guid))
-                ScriptedImporterArtifactCache.RecordObservedAsset(guid);
+            if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
+                EditorHooks.Current.RecordObservedScriptedAsset(guid);
             if (s_Files.TryGetValue(guid, out var loaded)) return loaded;
             // An import's own postprocessors loading the asset: the Editor's first import has no
             // artifact to give yet (ShaderGraph's OnPreprocessAsset asks, expecting null), and the
@@ -1765,7 +1772,7 @@ namespace Unbound.Runtime
                 }
                 // A .meta naming a ScriptedImporter that does not import the file: the
                 // extension's own importer imports it (ScriptedImports.ImportsAsset).
-                if (info.Kind == "scripted" && !ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
+                if (info.Kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
                     info.Kind = info.ListedKind;
                 if (Application.isPlaying
                     && Native.IsReady
@@ -1808,11 +1815,11 @@ namespace Unbound.Runtime
                     using (info.Kind == "model" ? ImportMessages(guid) : null)
                     {
                         bool model = info.Kind == "model";
-                        if (model) UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "model", guid);
+                        if (model) EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "model", guid);
                         // A model is the prefab it imports to (the native side makes its documents).
                         // When postprocessors change this kind of import, they get the documents
                         // without their changes and run on the objects.
-                        bool postprocessed = model ? UnityEditor.HierarchyPostprocessing.Models : UnityEditor.HierarchyPostprocessing.Prefabs;
+                        bool postprocessed = EditorHooks.Current.HasHierarchyPostprocessors(model);
                         List<YDocument> documents;
                         // While its documents are read (the prefabs it nests imported on the way),
                         // the asset has no objects a reference could take.
@@ -1820,17 +1827,17 @@ namespace Unbound.Runtime
                         try { documents = Native.LoadDocuments(postprocessed ? "raw:" + guid : guid); }
                         finally { s_ReadingForPostprocessors.Remove(guid); }
                         if (model) LogModelImportErrors(guid);
-                        using (postprocessed && model ? ModelMaterialImport.Defer(info.Path) : null)
+                        using (postprocessed && model ? EditorHooks.Current.DeferModelMaterialImport(info.Path) : null)
                             file = ObjectGraphBuilder.Build(documents, info.Path, guid, ObjectGraphBuilder.Kind.PrefabAsset, null, Publish, deferScriptableCallbacks: !model);
-                        if (model) ModelMaterialImport.UsePipelineDefault(file);
+                        if (model) EditorHooks.Current.UsePipelineDefaultModelMaterial(file);
                         // A prefab's postprocessors are its import's too (a model's whole load is).
                         using (model ? null : ImportMessages(guid))
                         {
-                            if (postprocessed) UnityEditor.HierarchyPostprocessing.Run(file, model);
+                            if (postprocessed) EditorHooks.Current.RunHierarchyPostprocessors(file, model);
                             else
                             {
-                                if (!model) UnityEditor.AssetPostprocessing.EnsurePreprocessed(info.Path, "prefab", guid);
-                                UnityEditor.AssetPostprocessing.EndSession(info.Path);
+                                if (!model) EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "prefab", guid);
+                                EditorHooks.Current.EndAssetPostprocessSession(info.Path);
                             }
                         }
                         break;
@@ -1854,7 +1861,7 @@ namespace Unbound.Runtime
                         // A graph's models look their asset up while they load and compile.
                         try
                         {
-                            file = VisualEffectImports.Import(info, Publish);
+                            file = EditorHooks.Current.ImportVisualEffect(info, Publish);
                         }
                         catch (Exception e)
                         {
@@ -1890,7 +1897,7 @@ namespace Unbound.Runtime
                         RegisterObject(guid, pair.Key, pair.Value);
                         pair.Value.m_InNativeFile = native;
                         // A DefaultAsset is named by its importer (a managed plug-in's has no name).
-                        if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !(pair.Value is UnityEditor.DefaultAsset))
+                        if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !EditorHooks.Current.IsDefaultAsset(pair.Value))
                             pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
                     }
                     RecordFileRoles(file);
@@ -1922,7 +1929,7 @@ namespace Unbound.Runtime
             // As the Editor: the materials of a loaded material or prefab file are validated by
             // their shaders' editors (a model's, as it imports: ModelMaterialImport).
             if (kind == "prefab" || kind == "yaml")
-                MaterialValidation.ValidateLoaded(file);
+                EditorHooks.Current.ValidateLoadedMaterials(file);
             // As the Editor: a loaded asset's behaviours and scriptable objects get OnValidate
             // before each ScriptableObject's Awake/OnEnable (matches the Unity 6000.0.71f1 Editor,
             // tests/projects/scriptableloadorder); what they mark dirty in the file is no change
@@ -1930,7 +1937,7 @@ namespace Unbound.Runtime
             if (file != null && (kind == "prefab" || kind == "yaml"))
             {
                 var objects = new List<Object>(file.Objects.Values);
-                UnityEditor.EditorUtility.LoadCallbacks(objects, () =>
+                EditorHooks.Current.RunAssetLoadCallbacks(objects, () =>
                 {
                     foreach (var o in objects)
                     {
@@ -2200,7 +2207,7 @@ namespace Unbound.Runtime
             try
             {
                 saved.ReadSerialized(doc.Body, file);
-                MaterialValidation.ValidateSingle(saved);
+                EditorHooks.Current.ValidateSingleMaterial(saved);
                 material.RevertTo(saved);
                 return true;
             }
@@ -2311,14 +2318,14 @@ namespace Unbound.Runtime
             file.Objects[fileId] = obj;
             if (file.MainFileId == fileId) file.MainObject = obj;
             if (string.IsNullOrEmpty(obj.m_Name) && ReferenceEquals(obj, file.MainObject)
-                && !string.IsNullOrEmpty(file.Path) && !(obj is UnityEditor.DefaultAsset))
+                && !string.IsNullOrEmpty(file.Path) && !EditorHooks.Current.IsDefaultAsset(obj))
                 obj.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
             RegisterObject(file.Guid, fileId, obj);
             ObjectGraphBuilder.ReadAsset(obj, doc, file);
             RecordFileRoles(file);
             if (obj is ScriptableObject so)
             {
-                UnityEditor.EditorUtility.LoadCallbacks(new[] { obj }, () =>
+                EditorHooks.Current.RunAssetLoadCallbacks(new[] { obj }, () =>
                 {
                     ScriptMessages.Validate(so);
                     if (!so.m_Destroyed) so.RunCreationCallbacks();
@@ -2420,7 +2427,7 @@ namespace Unbound.Runtime
         /// bytes are read again at their next use; not a MonoScript or another TextAsset class
         /// (unloading those is not covered).</summary>
         static bool UnloadsLazily(TextAsset text) =>
-            text.GetType() == typeof(TextAsset) || text is UnityEditorInternal.PackageManifest;
+            text.GetType() == typeof(TextAsset) || EditorHooks.Current.IsPackageManifest(text);
 
         /// <summary>An asset obtained again is loaded again (an unloaded asset is listed once more).</summary>
         internal static Object Reloaded(Object asset)
@@ -2793,7 +2800,7 @@ namespace Unbound.Runtime
                 return false;
             }
             ImportedInSession(guid);
-            UnityEditor.AssetPostprocessing.ForgetPreprocessed(loaded.Path);
+            EditorHooks.Current.ForgetAssetPreprocessed(loaded.Path);
             // A loaded imported 2D (or layered) texture: the new import (its texels, what its
             // postprocessors set) is made under its renderer handle, which materials and sprites bind.
             var texture = ImportedTextureOf(loaded);
@@ -2802,8 +2809,7 @@ namespace Unbound.Runtime
             if (sharedTexture != null) s_ReimportTextureHandles[guid] = sharedTexture.m_NativeHandle;
             LoadedFile fresh;
             Dictionary<(string, long), Object> registered;
-            ScriptedImporterArtifactCache.InvalidateForReimport(guid);
-            VisualEffectCompiledCache.InvalidateForReimport(guid);
+            EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache: true);
             try
             {
                 (fresh, registered) = ReadFileAgain(guid);
@@ -2906,7 +2912,7 @@ namespace Unbound.Runtime
                 return;
             }
             ImportedInSession(guid);
-            UnityEditor.AssetPostprocessing.ForgetPreprocessed(loaded.Path);
+            EditorHooks.Current.ForgetAssetPreprocessed(loaded.Path);
             var (fresh, registered) = ReadFileAgain(guid);
             if (fresh == null
                 || loaded.MainObject is not GameObject oldRoot || oldRoot == null || oldRoot.m_Destroyed
@@ -2961,7 +2967,7 @@ namespace Unbound.Runtime
                         oldObj.m_Name = freshObj.m_Name;
                         if (oldObj is Mesh oldMesh && freshObj is Mesh freshMesh)
                         {
-                            using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
+                            using (EditorHooks.BeginSuppressSetterDirty())
                                 oldMesh.RevertTo(freshMesh);
                         }
                         else if (oldObj is Material oldMat && freshObj is Material freshMat)
@@ -2983,10 +2989,9 @@ namespace Unbound.Runtime
                 }
 
                 // Sync the model's GameObject and Component hierarchy in place, remapping references to kept objects.
-                var refs = new ValueReferences();
                 using (PrefabRecordTiming.QuietScope.Begin())
-                using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
-                    PrefabContents.Sync(freshRoot, oldRoot, map, refs);
+                using (EditorHooks.BeginSuppressSetterDirty())
+                    EditorHooks.Current.SyncPrefabContents(freshRoot, oldRoot, map);
 
                 Object Kept(Object o) => o != null && map.TryGetValue(o, out var mine) ? mine : o;
                 if (swappedSubAssets != null)
@@ -3025,7 +3030,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < removedSubAssets.Count; i++)
                     if (!removedSubAssets[i].m_Destroyed) Object.DestroyImmediate(removedSubAssets[i], true);
                 foreach (var o in loaded.Objects.Values)
-                    if (o != null && !o.m_Destroyed) UnityEditor.EditorUtility.ClearDirty(o);
+                    if (o != null && !o.m_Destroyed) EditorHooks.Current.ClearDirty(o);
             }
             finally
             {
@@ -3276,15 +3281,15 @@ namespace Unbound.Runtime
         /// The engine's other script objects (panel settings, ...) build state the serialized
         /// values do not hold: not kept (unmeasured).</summary>
         internal static bool TakesContentInPlace(Object o) =>
-            (o is ScriptableObject && o.GetType().Assembly != typeof(Object).Assembly)
+            (o is ScriptableObject && o.GetType().Assembly != typeof(Object).Assembly && o.GetType().Assembly != EditorHooks.Current.EditorAssembly)
             || o.GetType() == typeof(UnityEngine.UIElements.VisualTreeAsset)
             || (Compat.UiToolkitScriptedImportersMeasured && (o.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || o.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)))
-            || (o is TextAsset && o is not UnityEditor.MonoScript)
+            || (o is TextAsset && !EditorHooks.Current.IsMonoScript(o))
             || o.GetType() == typeof(Material)
             || o.GetType() == typeof(Texture2D) && ((Texture2D)o).IsImported
             || (Compat.AssetPostprocessorParityMeasured && ((o is Texture2DArray arr && arr.IsImported) || (o is Texture3D vol && vol.IsImported)))
             || o.GetType() == typeof(Sprite)
-            || o.GetType() == typeof(UnityEditor.DefaultAsset)
+            || EditorHooks.Current.IsDefaultAsset(o)
             || (Compat.ImporterReimportMeasured && (o.GetType() == typeof(Shader) || o.GetType() == typeof(ComputeShader)));
 
         /// <summary>The fields below Object of <paramref name="kept"/> (and the fields of any
@@ -3449,7 +3454,7 @@ namespace Unbound.Runtime
                     && ((file.Objects.TryGetValue(fileId, out var obj) && obj != null && !obj.m_Destroyed)
                         || (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId)));
             if (AssetExistsOverride != null) return AssetExistsOverride(guid);
-            return Native.IsReady && UnityEditor.AssetDatabase.Lists(guid);
+            return Native.IsReady && EditorHooks.Current.AssetDatabaseLists(guid);
         }
 
         internal static bool TryGetPersistentLocation(int instanceId, out string guid, out long fileId)
@@ -3537,28 +3542,17 @@ namespace Unbound.Runtime
         internal static long UnloadedMainFileId(AssetInfo info)
         {
             string kind = info.Kind;
-            if (kind == "scripted" && !ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
+            if (kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
                 kind = info.ListedKind;
             switch (kind)
             {
                 case "yaml":
                     return info.MainFileId;
                 case "texture":
-                    if (UnityEditor.AssetImporter.GetAtPath(info.Path) is UnityEditor.TextureImporter ti
-                        && ti.GetType() == typeof(UnityEditor.TextureImporter))
-                    {
-                        return ti.textureShape switch
-                        {
-                            UnityEditor.TextureImporterShape.TextureCube => AssetImporters.CubemapFileId,
-                            UnityEditor.TextureImporterShape.Texture3D => AssetImporters.Texture3DFileId,
-                            UnityEditor.TextureImporterShape.Texture2DArray => AssetImporters.Texture2DArrayFileId,
-                            _ => AssetImporters.Texture2DFileId,
-                        };
-                    }
-                    return 0;
+                    return EditorHooks.Current.GetTextureImporterMainFileId(info.Path) ?? 0;
                 case "text":
-                    return UnityEditor.AssetDatabase.ImporterOf(info.Path) == "PackageManifestImporter"
-                        ? UnityEditorInternal.PackageManifest.FileId
+                    return EditorHooks.Current.ImporterOf(info.Path) == "PackageManifestImporter"
+                        ? SceneConstants.PackageManifestFileId
                         : AssetImporters.TextAssetFileId;
                 case "shader":
                     return AssetImporters.ShaderFileId;
@@ -3568,7 +3562,7 @@ namespace Unbound.Runtime
                 case "scene":
                 case "unknown":
                 case "plugin":
-                    return UnityEditor.DefaultAsset.FileId;
+                    return SceneConstants.DefaultAssetFileId;
                 case "audio":
                     return AudioClipImporter.AudioClipFileId;
                 case "font":
@@ -3658,12 +3652,12 @@ namespace Unbound.Runtime
             {
                 RegisterObject(guid, pair.Key, pair.Value);
                 pair.Value.m_InNativeFile = true;
-                if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !(pair.Value is UnityEditor.DefaultAsset))
+                if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !EditorHooks.Current.IsDefaultAsset(pair.Value))
                     pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(path);
             }
             RecordFileRoles(file);
             s_Files[guid] = file;
-            MaterialValidation.ValidateLoaded(file);
+            EditorHooks.Current.ValidateLoadedMaterials(file);
             return file;
         }
 
@@ -3734,13 +3728,13 @@ namespace Unbound.Runtime
             foreach (var obj in file.Objects.Values)
             {
                 if (obj is null) continue;
-                UnityEditor.EditorUtility.ClearDirty(obj);
+                EditorHooks.Current.ClearDirty(obj);
                 obj.m_Destroyed = true;
             }
             bool separateMain = file.MainObject is not null && !file.Objects.ContainsValue(file.MainObject);
             if (separateMain)
             {
-                UnityEditor.EditorUtility.ClearDirty(file.MainObject);
+                EditorHooks.Current.ClearDirty(file.MainObject);
                 file.MainObject.m_Destroyed = true;
             }
             foreach (var obj in file.Objects.Values)
@@ -3808,15 +3802,8 @@ namespace Unbound.Runtime
         /// or compiled-VFX artifact cache entry so the next load re-executes the importer.</summary>
         internal static void Invalidate(string guid, bool invalidateArtifactCache = true)
         {
-            EditorSession.InvalidatePlayModeRamCache();
-            UnityEditor.Presets.Preset.ResetDefaultsCache();
-            UnityEditor.MonoScript.ResetMetaIconCache(guid);
+            EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache);
             ImportedInSession(guid);
-            if (invalidateArtifactCache && !string.IsNullOrEmpty(guid))
-            {
-                ScriptedImporterArtifactCache.InvalidateForReimport(guid);
-                VisualEffectCompiledCache.InvalidateForReimport(guid);
-            }
             if (s_Files.Remove(guid, out var file))
             {
                 if (file != null)

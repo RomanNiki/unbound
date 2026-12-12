@@ -17,7 +17,7 @@ namespace Unbound
         {
             if (s_CommandLine == null || s_CommandLine.Length == 0)
             {
-                var data = UnityEditor.UnityInstallInfo.DataPath ?? "";
+                var data = Unbound.Runtime.EditorHooks.Current.UnityInstallDataPath ?? "";
                 var unity = OperatingSystem.IsMacOS()
                     ? System.IO.Path.Combine(data, "MacOS", "Unity")
                     : System.IO.Path.Combine(data, "..", "Unity");

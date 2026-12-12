@@ -131,7 +131,7 @@ namespace Unbound
             if (type == null) return false;
             while (type.HasElementType) type = type.GetElementType();
             if (type.IsGenericType) type = type.GetGenericTypeDefinition();
-            if (type.Assembly == typeof(UnityEngine.Object).Assembly)
+            if (type.Assembly == typeof(UnityEngine.Object).Assembly || type.Assembly == Unbound.Runtime.EditorHooks.Current.EditorAssembly)
             {
                 var modules = Modules();
                 if (modules.TryGetValue(type.FullName, out fullName)) return true;
@@ -166,7 +166,7 @@ namespace Unbound
         {
             if (IsClassLibrary(type.Assembly))
                 return ClassLibrary().TryGetValue(type.FullName, out var mono) ? mono : null;
-            if (type.Assembly == typeof(UnityEngine.Object).Assembly)
+            if (type.Assembly == typeof(UnityEngine.Object).Assembly || type.Assembly == Unbound.Runtime.EditorHooks.Current.EditorAssembly)
                 return Modules().TryGetValue(type.FullName, out var module) ? module : null;
             return null;
         }
@@ -286,7 +286,7 @@ namespace Unbound
                 // The types Unity's UnityEngine and UnityEditor assemblies define themselves, read
                 // from the installation, before the modules' (a type Unbound's module facades
                 // forward too: tests/projects/enginetypemodules UnityEditor.AssetStatus).
-                var data = UnityEditor.UnityInstallInfo.DataPath;
+                var data = Unbound.Runtime.EditorHooks.Current.UnityInstallDataPath;
                 if (!string.IsNullOrEmpty(data))
                 {
                     foreach (var umbrella in new[] { "UnityEngine", "UnityEditor" })

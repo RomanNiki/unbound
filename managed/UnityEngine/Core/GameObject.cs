@@ -242,7 +242,7 @@ namespace UnityEngine
             var go = new GameObject(name, bare: true);
             go.CheckMainThreadCreation("Internal_CreateGameObjectWithHideFlags");
             go.hideFlags = flags;
-            if (Unbound.Runtime.ScriptedImports.Importing)
+            if (EditorHooks.Current.IsScriptedImporting)
             {
                 go.m_IsPrefabAsset = true;
                 return go;
@@ -258,7 +258,7 @@ namespace UnityEngine
             // A GameObject a project's importer makes is part of the asset it imports, as a loaded
             // prefab's are: in no scene, never awake (Unbound's model of the Editor's import, where
             // they never appear in a scene: tests/projects/svgsprites draws only its own copies).
-            if (scene == null && Unbound.Runtime.ScriptedImports.Importing)
+            if (scene == null && EditorHooks.Current.IsScriptedImporting)
             {
                 go.m_IsPrefabAsset = true;
                 go.AddTransform(typeof(Transform));
@@ -333,7 +333,7 @@ namespace UnityEngine
                 }
                 if (m_Layer == value) return;
                 m_Layer = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
                 // A renderer's layer is its own data (GPU-driven rendering and native RenderWorld filter by it).
                 for (int i = 0; i < m_Components.Count; i++)
                 {
@@ -372,7 +372,7 @@ namespace UnityEngine
                     m_TagIndex = index;
                     m_HasTagIndex = true;
                 }
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -425,7 +425,7 @@ namespace UnityEngine
             set
             {
                 m_StaticEditorFlags = value ? int.MaxValue : 0u;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -449,7 +449,7 @@ namespace UnityEngine
                 if (!Compat.DefaultConstructorStateMeasured) return ulong.MaxValue;
                 var data = SceneRegistry.Get(m_Scene);
                 if (data != null && data.IsPreview) return data.CullingMask;
-                return UnityEditor.SceneManagement.SceneCullingMasks.DefaultSceneCullingMask;
+                return SceneConstants.DefaultSceneCullingMask;
             }
         }
 
@@ -461,7 +461,7 @@ namespace UnityEngine
             bool wasActive = ActiveInHierarchyNoThrow;
             m_IsActive = value;
             SceneRegistry.BumpHierarchyRevisionFor(this);
-            UnityEditor.EditorUtility.MarkObjectDirty(this);
+            EditorHooks.Current.MarkObjectDirty(this);
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {
                 Debug.LogError("GameObject is already being activated or deactivated.", this);
@@ -520,7 +520,7 @@ namespace UnityEngine
             MainThreadCheck.Check("Internal_AddComponentWithType");
             ThrowIfDestroyed();
             var component = ComponentFactory.Add(this, componentType);
-            if (component != null && IsPersistentAsset && !Unbound.Runtime.ScriptedImports.Importing && InPrefabFile()) UnityEditor.EditorUtility.SetDirty(this);
+            if (component != null && IsPersistentAsset && !EditorHooks.Current.IsScriptedImporting && InPrefabFile()) EditorHooks.Current.SetDirty(this);
             return component;
         }
 

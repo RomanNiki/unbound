@@ -46,8 +46,8 @@ namespace UnityEngine
         {
             var vertexData = body.Get("m_VertexData");
             if (vertexData == null) return false;
-            m_MeshCompression = (UnityEditor.ModelImporterMeshCompression)body.Int("m_MeshCompression");
-            if (m_MeshCompression != UnityEditor.ModelImporterMeshCompression.Off)
+            m_MeshCompression = body.Int("m_MeshCompression");
+            if (m_MeshCompression != 0)
                 Debug.LogWarning($"Unbound: mesh '{m_Name}' is stored compressed (Mesh Compression), which is not supported yet; it stays empty.");
             int count = vertexData.Int("m_VertexCount");
             var data = Hex(vertexData.Str("_typelessdata"));

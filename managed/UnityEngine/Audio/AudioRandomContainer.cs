@@ -86,7 +86,7 @@ namespace UnityEngine.Audio
                 if (value == null) value = null;
                 if (ReferenceEquals(m_AudioClip, value)) return;
                 m_AudioClip = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -98,7 +98,7 @@ namespace UnityEngine.Audio
                 float clamped = ClampVolumeDb(value);
                 if (m_Volume == clamped) return;
                 m_Volume = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -109,7 +109,7 @@ namespace UnityEngine.Audio
             {
                 if (m_Enabled == value) return;
                 m_Enabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -214,7 +214,7 @@ namespace UnityEngine.Audio
                 float clamped = ClampFinite(value, MinVolumeDb, MaxVolumeDb);
                 if (m_Volume == clamped) return;
                 m_Volume = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
                 NotifyObservers(ChangeEventType.Volume);
             }
         }
@@ -229,7 +229,7 @@ namespace UnityEngine.Audio
                     ClampFinite(value.y, 0f, MaxVolumeRangeDb));
                 if (m_VolumeRandomizationRange == clamped) return;
                 m_VolumeRandomizationRange = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -240,7 +240,7 @@ namespace UnityEngine.Audio
             {
                 if (m_VolumeRandomizationEnabled == value) return;
                 m_VolumeRandomizationEnabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -252,7 +252,7 @@ namespace UnityEngine.Audio
                 float clamped = ClampFinite(value, MinPitchCents, MaxPitchCents);
                 if (m_Pitch == clamped) return;
                 m_Pitch = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
                 NotifyObservers(ChangeEventType.Pitch);
             }
         }
@@ -267,7 +267,7 @@ namespace UnityEngine.Audio
                     ClampFinite(value.y, 0f, MaxPitchCents));
                 if (m_PitchRandomizationRange == clamped) return;
                 m_PitchRandomizationRange = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -278,7 +278,7 @@ namespace UnityEngine.Audio
             {
                 if (m_PitchRandomizationEnabled == value) return;
                 m_PitchRandomizationEnabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -304,7 +304,7 @@ namespace UnityEngine.Audio
                 for (int i = 0; i < next.Length; i++)
                     m_Elements[i] = next[i] == null ? null : next[i];
                 m_AvoidRepeatingLast = ClampAvoidRepeatingLast(m_AvoidRepeatingLast);
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
                 NotifyObservers(ChangeEventType.List);
             }
         }
@@ -316,7 +316,7 @@ namespace UnityEngine.Audio
             {
                 if (m_TriggerMode == value) return;
                 m_TriggerMode = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -327,7 +327,7 @@ namespace UnityEngine.Audio
             {
                 if (m_PlaybackMode == value) return;
                 m_PlaybackMode = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -339,7 +339,7 @@ namespace UnityEngine.Audio
                 int clamped = ClampAvoidRepeatingLast(value);
                 if (m_AvoidRepeatingLast == clamped) return;
                 m_AvoidRepeatingLast = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -350,7 +350,7 @@ namespace UnityEngine.Audio
             {
                 if (m_AutomaticTriggerMode == value) return;
                 m_AutomaticTriggerMode = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -362,7 +362,7 @@ namespace UnityEngine.Audio
                 float clamped = ClampFinite(value, MinTriggerTime, MaxTriggerTime);
                 if (m_AutomaticTriggerTime == clamped) return;
                 m_AutomaticTriggerTime = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -376,7 +376,7 @@ namespace UnityEngine.Audio
                     ClampFinite(value.y, 0f, MaxTriggerTimeRange));
                 if (m_AutomaticTriggerTimeRandomizationRange == clamped) return;
                 m_AutomaticTriggerTimeRandomizationRange = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -387,7 +387,7 @@ namespace UnityEngine.Audio
             {
                 if (m_AutomaticTriggerTimeRandomizationEnabled == value) return;
                 m_AutomaticTriggerTimeRandomizationEnabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -398,7 +398,7 @@ namespace UnityEngine.Audio
             {
                 if (m_LoopMode == value) return;
                 m_LoopMode = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -410,7 +410,7 @@ namespace UnityEngine.Audio
                 int clamped = Mathf.Clamp(value, MinLoopCount, MaxLoopCount);
                 if (m_LoopCount == clamped) return;
                 m_LoopCount = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -424,7 +424,7 @@ namespace UnityEngine.Audio
                 var clamped = new Vector2(min, max);
                 if (m_LoopCountRandomizationRange == clamped) return;
                 m_LoopCountRandomizationRange = clamped;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -435,7 +435,7 @@ namespace UnityEngine.Audio
             {
                 if (m_LoopCountRandomizationEnabled == value) return;
                 m_LoopCountRandomizationEnabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Unbound.Runtime.EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 

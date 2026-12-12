@@ -220,14 +220,9 @@ namespace UnityEngine
         }
 
         static bool IsDisallowedUnloadAsset(Object asset) =>
-            asset is UnityEditor.MonoScript
-            || Unbound.Runtime.SettingsAssets.IsSettings(asset)
-            || asset is UnityEditor.EditorBuildSettings
-            || asset is UnityEditor.EditorSettings
-            || asset is UnityEditor.VersionControlSettings
+            EditorHooks.Current.IsEditorSettingsOrPersistentSystemAsset(asset)
             || asset is UnityEngine.Rendering.GraphicsSettings
-            || asset is UnityEngine.QualitySettings
-            || asset is UnityEditor.PlayerSettings;
+            || asset is UnityEngine.QualitySettings;
 
         /// <summary>
         /// Unloads the loaded assets the engine does not see in use

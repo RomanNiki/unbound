@@ -5,7 +5,6 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
-using UnityEditor.Audio;
 
 namespace UnityEngine.Audio
 {
@@ -17,6 +16,7 @@ namespace UnityEngine.Audio
     /// mixer. Lowpass, Highpass, Echo, SFX Reverb, Send, Receive, Duck Volume and native DSP
     /// plugins process the summed group signal in serialized effect order.
     /// </summary>
+    [ClassId(241)]
     [global::UnityEngine.@ExcludeFromPresetAttribute]
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class AudioMixer : Object
     {
@@ -39,7 +39,7 @@ namespace UnityEngine.Audio
         internal readonly Dictionary<string, float> m_Overrides = new Dictionary<string, float>();
         internal readonly Dictionary<string, float> m_Defaults = new Dictionary<string, float>();
         internal readonly List<AudioMixerGroup> m_Groups = new List<AudioMixerGroup>();
-        readonly Dictionary<AudioMixerEffectController, AudioMixerGroup> m_EffectGroups = new Dictionary<AudioMixerEffectController, AudioMixerGroup>();
+        readonly Dictionary<AudioMixerEffectData, AudioMixerGroup> m_EffectGroups = new Dictionary<AudioMixerEffectData, AudioMixerGroup>();
         volatile bool m_Built;
         internal readonly HashSet<string> m_PendingClears = new HashSet<string>(StringComparer.Ordinal);
         readonly Dictionary<string, float> m_SubmittedOverrides = new Dictionary<string, float>(StringComparer.Ordinal);
@@ -318,7 +318,7 @@ namespace UnityEngine.Audio
             return m_Defaults.TryGetValue(guid, out v) ? v : 0f;
         }
 
-        internal AudioMixerGroup FindEffectGroup(AudioMixerEffectController effect) =>
+        internal AudioMixerGroup FindEffectGroup(AudioMixerEffectData effect) =>
             m_EffectGroups.TryGetValue(effect, out var group) ? group : null;
 
         internal bool AnySolo
@@ -468,7 +468,7 @@ namespace UnityEngine.Audio
             foreach (var effect in group.m_Effects)
             {
                 m_EffectGroups[effect] = group;
-                if (effect.Parameter("Cutoff freq") is string cutoff) m_Defaults[cutoff] = AudioMixerEffectController.CutoffDefault(effect.m_EffectName);
+                if (effect.Parameter("Cutoff freq") is string cutoff) m_Defaults[cutoff] = AudioMixerEffectData.CutoffDefault(effect.m_EffectName);
                 if (effect.Parameter("Resonance") is string resonance) m_Defaults[resonance] = 1f;
                 if (effect.m_EffectName == "Echo")
                 {
@@ -478,18 +478,18 @@ namespace UnityEngine.Audio
                     if (effect.Parameter("Drymix") is string dry) m_Defaults[dry] = 1f;
                     if (effect.Parameter("Wetmix") is string wet) m_Defaults[wet] = 1f;
                 }
-                if (effect.m_EffectName == AudioMixerEffectController.SfxReverb)
-                    for (int i = 0; i < AudioMixerEffectController.SfxReverbParameters.Length; i++)
-                        if (effect.Parameter(AudioMixerEffectController.SfxReverbParameters[i]) is string guid)
-                            m_Defaults[guid] = AudioMixerEffectController.SfxReverbDefaults[i];
-                if (effect.m_EffectName == AudioMixerEffectController.DuckVolume)
-                    for (int i = 0; i < AudioMixerEffectController.DuckParameters.Length; i++)
-                        if (effect.Parameter(AudioMixerEffectController.DuckParameters[i]) is string guid)
-                            m_Defaults[guid] = AudioMixerEffectController.DuckDefaults[i];
-                var (names, defaults, _, _) = AudioMixerEffectController.Ranges(effect.m_EffectName);
+                if (effect.m_EffectName == AudioMixerEffectData.SfxReverb)
+                    for (int i = 0; i < AudioMixerEffectData.SfxReverbParameters.Length; i++)
+                        if (effect.Parameter(AudioMixerEffectData.SfxReverbParameters[i]) is string guid)
+                            m_Defaults[guid] = AudioMixerEffectData.SfxReverbDefaults[i];
+                if (effect.m_EffectName == AudioMixerEffectData.DuckVolume)
+                    for (int i = 0; i < AudioMixerEffectData.DuckParameters.Length; i++)
+                        if (effect.Parameter(AudioMixerEffectData.DuckParameters[i]) is string guid)
+                            m_Defaults[guid] = AudioMixerEffectData.DuckDefaults[i];
+                var (names, defaults, _, _) = AudioMixerEffectData.Ranges(effect.m_EffectName);
                 for (int i = 0; names != null && i < names.Length; i++)
                     if (effect.Parameter(names[i]) is string guid) m_Defaults[guid] = defaults[i];
-                if (Compat.AudioSpatializerPluginsMeasured && !AudioMixerEffectController.Rule(effect.m_EffectName).Supported)
+                if (Compat.AudioSpatializerPluginsMeasured && !AudioMixerEffectData.Rule(effect.m_EffectName).Supported)
                 {
                     var nativeParams = AudioBackend.Current.MixerEffectParams(effect.m_EffectName);
                     if (nativeParams != null)
@@ -506,6 +506,7 @@ namespace UnityEngine.Audio
     }
 
     /// <summary>A group of a mixer (AudioMixerGroupController in the asset).</summary>
+    [ClassId(243)]
     public partial class AudioMixerGroup : Object, UnityEngine.Internal.ISubAssetNotDuplicatable
     {
         internal AudioMixer m_Mixer;
@@ -518,7 +519,7 @@ namespace UnityEngine.Audio
         internal bool m_Solo;
         internal bool m_BypassEffects;
         internal readonly List<string> m_EffectParameters = new List<string>();
-        internal readonly List<AudioMixerEffectController> m_Effects = new List<AudioMixerEffectController>();
+        internal readonly List<AudioMixerEffectData> m_Effects = new List<AudioMixerEffectData>();
         internal ulong m_Handle;
         internal bool m_ObserveOutput;
 
@@ -609,7 +610,7 @@ namespace UnityEngine.Audio
             {
                 var effect = m_Effects[i];
                 if (effect == null) return false;
-                var rule = AudioMixerEffectController.Rule(effect.m_EffectName);
+                var rule = AudioMixerEffectData.Rule(effect.m_EffectName);
                 if (!rule.Supported) return false;
                 Mix(ref h1, ref h2, (uint)RuntimeHelpers.GetHashCode(effect));
                 Mix(ref h1, ref h2, HashString(effect.m_EffectId));
@@ -815,8 +816,8 @@ namespace UnityEngine.Audio
                 // Native ignores bypass on Send, Receive and Duck Volume (the Editor disallows it).
                 bool routed = effect.IsSidechain;
                 bool bypass = !routed && (m_BypassEffects || effect.m_Bypass);
-                bool reverb = effect.m_EffectName == AudioMixerEffectController.SfxReverb;
-                var rule = AudioMixerEffectController.Rule(effect.m_EffectName);
+                bool reverb = effect.m_EffectName == AudioMixerEffectData.SfxReverb;
+                var rule = AudioMixerEffectData.Rule(effect.m_EffectName);
                 var nativeParams = !rule.Supported && Compat.AudioSpatializerPluginsMeasured
                     ? AudioBackend.Current.MixerEffectParams(effect.m_EffectName)
                     : null;
@@ -824,11 +825,11 @@ namespace UnityEngine.Audio
                 bool measured = rule.Supported || isNativePlugin;
                 bool wetAllowed = rule.Wet || isNativePlugin;
                 bool staticWet = rule.StaticWet;
-                float maxWetDb = isNativePlugin ? AudioMixerEffectController.MaximumStaticWetDb : rule.MaxWetDb;
+                float maxWetDb = isNativePlugin ? AudioMixerEffectData.MaximumStaticWetDb : rule.MaxWetDb;
                 if (!bypass && !reverb && !routed && !measured)
                     throw new NotSupportedException("Unsupported AudioMixer effect '" + effect.m_EffectName + "' in group '" + Path + "'");
                 bool simple = effect.m_EffectName == "Lowpass Simple" || effect.m_EffectName == "Highpass Simple";
-                float simpleCutoff = effect.Parameter("Cutoff freq") is string simpleGuid ? m_Mixer.Value(simpleGuid) : AudioMixerEffectController.CutoffDefault(effect.m_EffectName);
+                float simpleCutoff = effect.Parameter("Cutoff freq") is string simpleGuid ? m_Mixer.Value(simpleGuid) : AudioMixerEffectData.CutoffDefault(effect.m_EffectName);
                 if (!bypass && simple && !(simpleCutoff >= 10f && simpleCutoff <= 22000f))
                     throw new NotSupportedException("AudioMixer " + effect.m_EffectName + " Cutoff freq " + simpleCutoff + " is outside the Editor's range 10 to 22000");
                 // A send's target registers its group, which may have no source of its own.
@@ -857,7 +858,7 @@ namespace UnityEngine.Audio
                 // A trailing attenuation is submitted directly; an interior one ramps per frame.
                 w.WriteBoolean("gainImmediate", Compat.MixerParameterGainMeasured && effectIndex + 1 == m_Effects.Count);
                 w.WriteBoolean("gainRampMeasured", Compat.MixerParameterGainMeasured && effectIndex + 1 < m_Effects.Count);
-                w.WriteNumber("cutoff", effect.Parameter("Cutoff freq") is string cutoff ? m_Mixer.Value(cutoff) : AudioMixerEffectController.CutoffDefault(effect.m_EffectName));
+                w.WriteNumber("cutoff", effect.Parameter("Cutoff freq") is string cutoff ? m_Mixer.Value(cutoff) : AudioMixerEffectData.CutoffDefault(effect.m_EffectName));
                 w.WriteNumber("resonance", effect.Parameter("Resonance") is string resonance ? m_Mixer.Value(resonance) : 1f);
                 w.WriteNumber("delay", effect.Parameter("Delay") is string delay ? m_Mixer.Value(delay) : 500f);
                 w.WriteNumber("decay", effect.Parameter("Decay") is string decay ? m_Mixer.Value(decay) : 0f);
@@ -878,29 +879,29 @@ namespace UnityEngine.Audio
                 w.WriteBoolean("slotWetTransitionsMeasured", Compat.MixerWetTransitionsMeasured);
                 w.WriteBoolean("mixAudible", wetDb > (Compat.MixerStaticWetMeasured ? AudioMixer.MeasuredWetAudibilityDb : AudioMixer.LegacyWetAudibilityDb));
                 w.WritePropertyName("duck");
-                if (effect.m_EffectName == AudioMixerEffectController.DuckVolume) effect.WriteDuckConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.DuckVolume) effect.WriteDuckConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
                 w.WritePropertyName("compressor");
-                if (effect.m_EffectName == AudioMixerEffectController.Compressor && !bypass) effect.WriteCompressorConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.Compressor && !bypass) effect.WriteCompressorConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
                 w.WritePropertyName("pitchShifter");
-                if (effect.m_EffectName == AudioMixerEffectController.PitchShifter && !bypass) effect.WritePitchShifterConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.PitchShifter && !bypass) effect.WritePitchShifterConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
                 w.WritePropertyName("normalize");
-                if (effect.m_EffectName == AudioMixerEffectController.Normalize && !bypass) effect.WriteNormalizeConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.Normalize && !bypass) effect.WriteNormalizeConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
                 w.WritePropertyName("flange");
-                if (effect.m_EffectName == AudioMixerEffectController.Flange && !bypass) effect.WriteFlangeConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.Flange && !bypass) effect.WriteFlangeConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
                 w.WritePropertyName("chorus");
-                if (effect.m_EffectName == AudioMixerEffectController.Chorus && !bypass) effect.WriteChorusConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.Chorus && !bypass) effect.WriteChorusConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
-                if (effect.m_EffectName == AudioMixerEffectController.Distortion && !bypass)
+                if (effect.m_EffectName == AudioMixerEffectData.Distortion && !bypass)
                     w.WriteNumber("distortion", effect.DistortionConfiguration(m_Mixer));
                 else
                     w.WriteNull("distortion");
                 w.WritePropertyName("eq");
-                if (effect.m_EffectName == AudioMixerEffectController.ParamEq && !bypass) effect.WriteParamEqConfiguration(w, m_Mixer);
+                if (effect.m_EffectName == AudioMixerEffectData.ParamEq && !bypass) effect.WriteParamEqConfiguration(w, m_Mixer);
                 else w.WriteNullValue();
                 w.WritePropertyName("nativePlugin");
                 if (isNativePlugin) effect.WriteNativePluginConfiguration(w, m_Mixer, nativeParams);
@@ -970,7 +971,7 @@ namespace UnityEngine.Audio
             m_EffectParameters.Clear();
             m_Effects.Clear();
             foreach (var item in body.Get("m_Effects")?.Seq() ?? Array.Empty<YNode>())
-                if (Resolve<AudioMixerEffectController>(item.AsRef()) is AudioMixerEffectController effect)
+                if (AudioMixerEffectAdapters.Extract(Resolve<Object>(item.AsRef())) is AudioMixerEffectData effect)
                 {
                     m_Effects.Add(effect);
                     m_EffectParameters.AddRange(effect.m_Parameters);
@@ -982,6 +983,7 @@ namespace UnityEngine.Audio
     }
 
     /// <summary>A snapshot: stored parameter values (and per-parameter transition types).</summary>
+    [ClassId(245)]
     public partial class AudioMixerSnapshot : Object, UnityEngine.Internal.ISubAssetNotDuplicatable
     {
         internal AudioMixer m_Mixer;

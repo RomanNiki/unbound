@@ -1028,7 +1028,7 @@ namespace UnityEngine
             FitWeights();
             var blendWeights = CollectionsMarshal.AsSpan(m_BlendShapeWeights);
             isSkinned = IsSkinned;
-            clampWeights = mesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
+            clampWeights = mesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && EditorHooks.Current.LegacyClampBlendShapeWeightsFast;
             maxBones = isSkinned ? MaxBones : 0;
 
             bool changed = freshMesh
@@ -1557,7 +1557,7 @@ namespace UnityEngine
             srcMesh.EnsureModelLoaded();
             FitWeights();
             var blendWeights = CollectionsMarshal.AsSpan(m_BlendShapeWeights);
-            bool clampWeights = srcMesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
+            bool clampWeights = srcMesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && EditorHooks.Current.LegacyClampBlendShapeWeightsFast;
             int maxBones = MaxBones;
 
             // Assemble bone matrices directly in the renderer's bake space (toLocal * boneWorld * bindpose),

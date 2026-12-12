@@ -445,7 +445,7 @@ namespace UnityEngine
             if (id != -1)
             {
                 GUI.ApplyNextControlName(id);
-                UnityEditor.EditorGUIControls.CompletePendingPrefixLabel(id);
+                EditorHooks.Current.CompletePendingPrefixLabel(id);
             }
             return id;
         }
@@ -513,15 +513,15 @@ namespace UnityEngine
         /// theme (matches the Unity 6000.0.71f1 Editor: tests/projects/editorskin gui/skin for a
         /// game OnGUI, tests/projects/imguicontainer auto.* for a container of the Editor context,
         /// measured with the dark theme).</summary>
-        internal static GUISkin GetDefaultSkin(int skinMode) => skinMode == 0 ? BuiltinGuiSkin.Skin : EditorGuiSkins.Current;
+        internal static GUISkin GetDefaultSkin(int skinMode) => skinMode == 0 ? BuiltinGuiSkin.Skin : (EditorHooks.Current.GetEditorSkin(0) ?? BuiltinGuiSkin.Skin);
 
         /// <summary>The built-in skins by index: the game's, then the Editor's light and dark
         /// ones (EditorGUIUtility.GetBuiltinSkin's Game, Inspector and Scene; matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/editorskin skin/*/name).</summary>
         internal static GUISkin GetBuiltinSkin(int skin) => skin switch
         {
-            1 => EditorGuiSkins.Light,
-            2 => EditorGuiSkins.Dark,
+            1 => EditorHooks.Current.GetEditorSkin(1) ?? BuiltinGuiSkin.Skin,
+            2 => EditorHooks.Current.GetEditorSkin(2) ?? BuiltinGuiSkin.Skin,
             _ => BuiltinGuiSkin.Skin,
         };
 
@@ -537,7 +537,7 @@ namespace UnityEngine
             GUIClip.Begin(new Rect(0, 0, Screen.width, Screen.height));
             // The Game view's GUI starts without an overridden view width (its host view resets
             // the editor GUI state): the root clip is 40000 wide, so the context width is the view's.
-            UnityEditor.EditorGUIUtility.s_CurrentViewWidth = 0f;
+            EditorHooks.Current.ResetCurrentViewWidth();
             if (useGUILayout != 0) GUILayoutUtility.Begin(instanceID);
         }
 

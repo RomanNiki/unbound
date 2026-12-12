@@ -703,7 +703,7 @@ namespace UnityEngine
         internal void QueuePendingDirty()
         {
             if (m_PendingDirty || m_Destroyed) return;
-            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || UnityEditor.EditorUtility.SuppressSetterDirty > 0 || ScriptedImports.Importing) return;
+            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || EditorHooks.SuppressSetterDirtyDepth > 0 || EditorHooks.Current.IsScriptedImporting) return;
             lock (s_PendingDirtyLock)
             {
                 if (m_PendingDirty || m_Destroyed) return;
@@ -754,7 +754,7 @@ namespace UnityEngine
                         CompactPendingDirtyLocked();
                 }
             }
-            if (flushed && !m_Destroyed) UnityEditor.EditorUtility.MarkObjectDirtyDirect(this);
+            if (flushed && !m_Destroyed) EditorHooks.Current.MarkObjectDirtyDirect(this);
         }
 
         internal static void FlushAllPendingDirty()
@@ -787,7 +787,7 @@ namespace UnityEngine
             if (pending != null)
                 for (int i = 0; i < pending.Count; i++)
                     if (!pending[i].m_Destroyed)
-                        UnityEditor.EditorUtility.MarkObjectDirtyDirect(pending[i]);
+                        EditorHooks.Current.MarkObjectDirtyDirect(pending[i]);
         }
 
         /// <summary>This transform changed: it and every descendant must recompute their world state.</summary>
@@ -1374,11 +1374,11 @@ namespace UnityEngine
             var previousParent = m_Parent;
             Hierarchy.SetParent(this, parent, worldPositionStays, -1);
             SceneRegistry.BumpHierarchyRevisionFor(m_GameObject);
-            UnityEditor.EditorApplication.MarkHierarchyDirty(m_GameObject);
+            EditorHooks.Current.MarkHierarchyDirty(m_GameObject);
             if (previousParent != null)
             {
                 SceneRegistry.BumpHierarchyRevisionFor(previousParent.m_GameObject);
-                UnityEditor.EditorApplication.MarkHierarchyDirty(previousParent.m_GameObject);
+                EditorHooks.Current.MarkHierarchyDirty(previousParent.m_GameObject);
             }
         }
 

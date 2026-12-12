@@ -94,7 +94,7 @@ namespace UnityEngine
             { MainThreadCheck.Check("set_enabled");
                 if (m_Enabled == value) return;
                 m_Enabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
                 if (!m_Active) return;
                 if (value) W.Add(this);
                 else W.Remove(this);
@@ -198,7 +198,7 @@ namespace UnityEngine
                 if (m_IsTrigger == value) return;
                 m_IsTrigger = value;
                 ShapeChanged(geometryChanged: false);
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
             }
         }
 
@@ -454,13 +454,13 @@ namespace UnityEngine
         public Vector3 center
         {
             get => m_Center;
-            set { bool changed = !m_Center.Equals(value); m_Center = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = !m_Center.Equals(value); m_Center = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         public Vector3 size
         {
             get => m_Size;
-            set { bool changed = !m_Size.Equals(value); m_Size = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = !m_Size.Equals(value); m_Size = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         [global::System.@ObsoleteAttribute("Use BoxCollider.size instead. (UnityUpgradable) -> size")] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)]
@@ -530,13 +530,13 @@ namespace UnityEngine
         public Vector3 center
         {
             get => m_Center;
-            set { bool changed = !m_Center.Equals(value); m_Center = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = !m_Center.Equals(value); m_Center = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         public float radius
         {
             get => m_Radius;
-            set { bool changed = m_Radius != value; m_Radius = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = m_Radius != value; m_Radius = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         internal override ulong CreateShape(ulong body, in B3.ShapeDef def, Matrix4x4 toBody, Rigidbody rigidbody)
@@ -597,26 +597,26 @@ namespace UnityEngine
         public Vector3 center
         {
             get => m_Center;
-            set { bool changed = !m_Center.Equals(value); m_Center = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = !m_Center.Equals(value); m_Center = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         public float radius
         {
             get => m_Radius;
-            set { bool changed = m_Radius != value; m_Radius = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = m_Radius != value; m_Radius = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         public float height
         {
             get => m_Height;
-            set { bool changed = m_Height != value; m_Height = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = m_Height != value; m_Height = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         /// <summary>The axis of the capsule: 0 X, 1 Y, 2 Z.</summary>
         public int direction
         {
             get => m_Direction;
-            set { bool changed = m_Direction != value; m_Direction = value; ShapeChanged(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
+            set { bool changed = m_Direction != value; m_Direction = value; ShapeChanged(); if (changed) EditorHooks.Current.MarkObjectDirty(this); }
         }
 
         /// <summary>The capsule's end centers and radius in a frame (see <see cref="Collider.CreateShape"/>).</summary>
@@ -924,7 +924,7 @@ namespace UnityEngine
         string ConcaveUnsupportedMessage(Mesh mesh, string prefix)
         {
             string hierarchyPath = BakedAtlas.HierarchyPath(transform);
-            string assetPath = UnityEditor.AssetDatabase.GetAssetPath(mesh) ?? "";
+            string assetPath = EditorHooks.Current.GetAssetPath(mesh) ?? "";
             return $"{prefix} Scene hierarchy path \"{hierarchyPath}\", Mesh asset path \"{assetPath}\", Mesh name \"{mesh.name}\"";
         }
 

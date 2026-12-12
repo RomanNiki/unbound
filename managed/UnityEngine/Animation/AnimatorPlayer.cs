@@ -1046,7 +1046,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Adds a tree's clips' lengths by their weights in the whole tree.</summary>
-        void AddLeafLengths(LayerRun layer, UnityEditor.Animations.BlendTree tree, float weight, int depth, ref float sum, ref float total)
+        void AddLeafLengths(LayerRun layer, BlendTreeData tree, float weight, int depth, ref float sum, ref float total)
         {
             if (depth > 16) return;
             int n = tree.Children.Count;
@@ -1061,7 +1061,7 @@ namespace Unbound.Runtime
                     if (weights[i] <= 0f) continue;
                     var child = tree.Children[i];
                     float w = weight * weights[i];
-                    if (child.motion is UnityEditor.Animations.BlendTree subtree)
+                    if (AnimatorModelAdapters.ExtractBlendTree(child.motion) is BlendTreeData subtree)
                     {
                         // A child tree's time scale applies to its clips.
                         float before = sum;
@@ -1098,24 +1098,20 @@ namespace Unbound.Runtime
         /// as before (unmeasured).</summary>
         internal float MotionLength(LayerRun layer, Motion motion)
         {
-            switch (motion)
+            if (motion is AnimationClip original)
             {
-                case AnimationClip original:
-                {
-                    var clip = Controller.MapClip(original);
-                    float length = clip != null ? clip.length : 0f;
-                    return length > 0f ? length : 1f;
-                }
-                case UnityEditor.Animations.BlendTree tree:
-                {
-                    float sum = 0f, total = 0f;
-                    AddLeafLengths(layer, tree, 1f, 0, ref sum, ref total);
-                    if (total > 0f) return total >= 1f ? sum : sum / total;
-                    return 1f;
-                }
-                default:
-                    return 1f;
+                var clip = Controller.MapClip(original);
+                float length = clip != null ? clip.length : 0f;
+                return length > 0f ? length : 1f;
             }
+            if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
+            {
+                float sum = 0f, total = 0f;
+                AddLeafLengths(layer, tree, 1f, 0, ref sum, ref total);
+                if (total > 0f) return total >= 1f ? sum : sum / total;
+                return 1f;
+            }
+            return 1f;
         }
 
         bool MotionLoops(Motion motion)
@@ -1131,31 +1127,26 @@ namespace Unbound.Runtime
         /// <summary>The clips of a motion and their weights (for clip infos).</summary>
         internal void ClipWeights(Motion motion, float weight, List<AnimatorClipInfo> into)
         {
-            switch (motion)
+            if (motion is AnimationClip original)
             {
-                case AnimationClip original:
+                var clip = Controller.MapClip(original);
+                if (clip != null) into.Add(new AnimatorClipInfo { m_Clip = clip, m_Weight = weight });
+            }
+            else if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
+            {
+                int n = tree.Children.Count;
+                if (n == 0) return;
+                float[] rented = null;
+                Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                try
                 {
-                    var clip = Controller.MapClip(original);
-                    if (clip != null) into.Add(new AnimatorClipInfo { m_Clip = clip, m_Weight = weight });
-                    break;
+                    ComputeBlendWeights(tree, weights);
+                    for (int i = 0; i < n; i++)
+                        if (weights[i] > 0f) ClipWeights(tree.Children[i].motion, weight * weights[i], into);
                 }
-                case UnityEditor.Animations.BlendTree tree:
+                finally
                 {
-                    int n = tree.Children.Count;
-                    if (n == 0) break;
-                    float[] rented = null;
-                    Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
-                    try
-                    {
-                        ComputeBlendWeights(tree, weights);
-                        for (int i = 0; i < n; i++)
-                            if (weights[i] > 0f) ClipWeights(tree.Children[i].motion, weight * weights[i], into);
-                    }
-                    finally
-                    {
-                        if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
-                    }
-                    break;
+                    if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
                 }
             }
         }
@@ -1713,7 +1704,7 @@ namespace Unbound.Runtime
             m_SamplingStateWeight = weight;
             // A blend tree's children may animate different channels: what a child does not
             // animate is left to the state's rule below with that child's share of the weight.
-            bool tree = motion is UnityEditor.Animations.BlendTree && !layer.Def.Additive;
+            bool tree = AnimatorModelAdapters.ExtractBlendTree(motion) != null && !layer.Def.Additive;
             if (tree)
             {
                 if (m_WeightBeforeState.Length < Bindings.FloatCount) m_WeightBeforeState = new float[pose.Weight.Length];
@@ -1915,34 +1906,35 @@ namespace Unbound.Runtime
                     m_Contributions.Add((layer, layerIndex, run, clip, weight, humanSample));
                     break;
                 }
-                case UnityEditor.Animations.BlendTree tree:
-                {
-                    if (tree.BlendType == 4) { SampleDirect(layer, layerIndex, run, tree, mirror, normalized, weight, pose, mask, objectMask); break; }
-                    int n = tree.Children.Count;
-                    bool any = false;
-                    if (n > 0)
+                default:
+                    if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
                     {
-                        float[] rented = null;
-                        Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
-                        try
+                        if (tree.BlendType == 4) { SampleDirect(layer, layerIndex, run, tree, mirror, normalized, weight, pose, mask, objectMask); break; }
+                        int n = tree.Children.Count;
+                        bool any = false;
+                        if (n > 0)
                         {
-                            ComputeBlendWeights(tree, weights);
-                            for (int i = 0; i < n; i++)
-                                if (weights[i] > 0f)
-                                {
-                                    any = true;
-                                    SampleMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror,
-                                        normalized + tree.Children[i].cycleOffset, weight * weights[i], pose, mask, objectMask);
-                                }
+                            float[] rented = null;
+                            Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                            try
+                            {
+                                ComputeBlendWeights(tree, weights);
+                                for (int i = 0; i < n; i++)
+                                    if (weights[i] > 0f)
+                                    {
+                                        any = true;
+                                        SampleMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror,
+                                            normalized + tree.Children[i].cycleOffset, weight * weights[i], pose, mask, objectMask);
+                                    }
+                            }
+                            finally
+                            {
+                                if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
+                            }
                         }
-                        finally
-                        {
-                            if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
-                        }
+                        if (!any && !layer.Def.Additive) SampleEmptyTree(tree, mirror, weight, pose, mask, objectMask);
                     }
-                    if (!any && !layer.Def.Additive) SampleEmptyTree(tree, mirror, weight, pose, mask, objectMask);
                     break;
-                }
             }
         }
 
@@ -2034,8 +2026,9 @@ namespace Unbound.Runtime
                         }
                     break;
                 }
-                case UnityEditor.Animations.BlendTree tree:
-                    foreach (var c in tree.Children) Collect(c.motion, mirror ^ c.mirror, floats, objects, depth + 1);
+                default:
+                    if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
+                        foreach (var c in tree.Children) Collect(c.motion, mirror ^ c.mirror, floats, objects, depth + 1);
                     break;
             }
         }

@@ -5,7 +5,6 @@ using System.Globalization;
 using System.Reflection;
 using System.Text;
 using System.Threading;
-using UnityEditor.UIElements;
 using UnityEngine;
 using UnityEngine.UIElements;
 using Unbound.Runtime;
@@ -260,8 +259,10 @@ namespace Unbound.UIElements
 
         static Type ConverterBase(Type type)
         {
+            var def = EditorHooks.Current.UxmlAttributeConverterGenericDefinition;
+            if (def == null) return null;
             for (var t = type.BaseType; t != null; t = t.BaseType)
-                if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(UxmlAttributeConverter<>)) return t;
+                if (t.IsGenericType && t.GetGenericTypeDefinition() == def) return t;
             return null;
         }
 
@@ -343,7 +344,7 @@ namespace Unbound.UIElements
                 if (!s_ConverterInstances.TryGetValue(converterType, out var instance))
                     s_ConverterInstances[converterType] = instance = Activator.CreateInstance(converterType, true);
                 constructing = false;
-                result = ((IUxmlAttributeConverter)instance).FromString(text, default);
+                result = EditorHooks.Current.InvokeUxmlAttributeConverterFromString(instance, text, default);
                 return true;
             }
             catch (Exception e)

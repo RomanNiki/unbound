@@ -62,7 +62,7 @@ namespace UnityEngine
             internal Vector4[] m_Tangents;
             internal Color32[] m_Colors;
             internal Vector2[][] m_TexCoords;
-            internal UnityEditor.GUID m_SpriteID;
+            internal AssetGuid m_SpriteID;
             internal UnityEngine.U2D.SpriteMeshData m_MeshData;
             internal bool m_TexCoordsWritten;
         }

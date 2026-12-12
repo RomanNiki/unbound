@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
-using UnityEditor;
 
 namespace UnityEngine.VFX
 {
@@ -101,7 +100,7 @@ namespace UnityEngine.VFX
         {
             if (s_Loaded) return;
             s_Loaded = true;
-            var body = SettingsAssets.AtPath("ProjectSettings/VFXManager.asset")?.Body?.ToNode();
+            var body = EditorHooks.Current.ReadSettingsAssetAtPath("ProjectSettings/VFXManager.asset")?.ToNode();
             if (body == null) return;
             s_FixedTimeStep = body.Float("m_FixedTimeStep", DefaultFixedTimeStep);
             s_MaxDeltaTime = body.Float("m_MaxDeltaTime", DefaultMaxDeltaTime);

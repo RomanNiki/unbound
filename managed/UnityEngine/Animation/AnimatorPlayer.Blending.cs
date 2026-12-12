@@ -8,7 +8,7 @@ namespace Unbound.Runtime
     {
         /// <summary>Child weights of a blend tree for the current parameters, written into
         /// <paramref name="w"/> without allocating.</summary>
-        internal void ComputeBlendWeights(UnityEditor.Animations.BlendTree tree, Span<float> w)
+        internal void ComputeBlendWeights(BlendTreeData tree, Span<float> w)
         {
             int n = tree.Children.Count;
             w.Clear();
@@ -103,7 +103,7 @@ namespace Unbound.Runtime
         static float Cross(Vector2 a, Vector2 b) => a.x * b.y - a.y * b.x;
         static float Angle(Vector2 a, Vector2 b) => (float)Math.Atan2(Cross(a, b), Vector2.Dot(a, b));
 
-        static void SimpleDirectional(UnityEditor.Animations.BlendTree tree, Vector2 p, Span<float> w)
+        static void SimpleDirectional(BlendTreeData tree, Vector2 p, Span<float> w)
         {
             int n = tree.Children.Count;
             tree.SimpleDirectionalCache(out int center, out var directions, out var angles);
@@ -141,7 +141,7 @@ namespace Unbound.Runtime
 
         /// <summary>Gradient bands in polar space (Johansen 2009, eq. 6.14-6.15). The Editor uses
         /// unit angular scale and assigns the query direction to a child at the origin.</summary>
-        static void PolarWeights(UnityEditor.Animations.BlendTree tree, Vector2 p, Span<float> w)
+        static void PolarWeights(BlendTreeData tree, Vector2 p, Span<float> w)
         {
             int n = tree.Children.Count;
             float radius = p.magnitude, total = 0f;
@@ -172,9 +172,9 @@ namespace Unbound.Runtime
         readonly List<AnimationPose> m_DirectScratch = new List<AnimationPose>();
         int m_DirectDepth;
 
-        void SampleEmptyTree(UnityEditor.Animations.BlendTree tree, bool mirror, float weight, AnimationPose pose, bool[] mask, bool[] objectMask)
+        void SampleEmptyTree(BlendTreeData tree, bool mirror, float weight, AnimationPose pose, bool[] mask, bool[] objectMask)
         {
-            var (animated, objects) = MotionMask(tree, mirror);
+            var (animated, objects) = MotionMask(tree.Owner, mirror);
             for (int c = 0; c < Bindings.FloatCount; c++)
             {
                 if (!animated[c] || (mask != null && !mask[c]) || StateCompletes(c)) continue;
@@ -199,7 +199,7 @@ namespace Unbound.Runtime
             return owner.HumanBody || Unbound.Runtime.Humanoid.HumanStateGoals.Slot(owner.HumanCurve) >= 0;
         }
 
-        void SampleDirect(LayerRun layer, int layerIndex, StateRun run, UnityEditor.Animations.BlendTree tree, bool mirror, double normalized,
+        void SampleDirect(LayerRun layer, int layerIndex, StateRun run, BlendTreeData tree, bool mirror, double normalized,
             float weight, AnimationPose pose, bool[] mask, bool[] objectMask)
         {
             if (m_DirectDepth == m_DirectScratch.Count) m_DirectScratch.Add(new AnimationPose());
@@ -222,7 +222,7 @@ namespace Unbound.Runtime
                 {
                     if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
                 }
-                var (animated, animatedObjects) = MotionMask(tree, mirror);
+                var (animated, animatedObjects) = MotionMask(tree.Owner, mirror);
                 pose.Total += weight;
                 for (int c = 0; c < Bindings.FloatCount; c++)
                 {

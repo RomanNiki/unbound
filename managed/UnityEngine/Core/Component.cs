@@ -215,7 +215,7 @@ namespace UnityEngine
                 if (this is CompositeCollider2D && Unbound.Runtime.Compat.Physics2DGeneratedGeometryMeasured) return;
                 if (m_Enabled == value) return;
                 m_Enabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
                 Lifecycle.OnBehaviourEnabledChanged(this, value);
             }
         }

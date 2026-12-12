@@ -65,7 +65,7 @@ namespace UnityEngine.SceneManagement
                 const string none = "00000000000000000000000000000000";
                 var data = PublicData;
                 if (data == null || SceneRegistry.IsDontDestroyOnLoad(data) || string.IsNullOrEmpty(data.Path)) return none;
-                var assetGuid = UnityEditor.AssetDatabase.AssetPathToGUID(data.Path);
+                var assetGuid = EditorHooks.Current.AssetPathToGUID(data.Path);
                 return string.IsNullOrEmpty(assetGuid) ? none : assetGuid;
             }
         }
@@ -184,7 +184,7 @@ namespace UnityEngine.SceneManagement
         /// 6000.0.71f1 Editor, tests/projects/scenesave build-index-edit and build-index-play
         /// *.count; <see cref="UnityEditor.EditorBuildSettings.BeginPlayModeList"/>).</summary>
         public static int sceneCountInBuildSettings =>
-            Application.IsPlayingRuntime ? ProjectInfo.BuildScenes.Count : UnityEditor.EditorBuildSettings.ListedCount;
+            Application.IsPlayingRuntime ? ProjectInfo.BuildScenes.Count : EditorHooks.Current.EditorBuildSettingsListedCount;
 
         [Obsolete("Use SceneManager.sceneCount and SceneManager.GetSceneAt(int index) to loop the all scenes instead.")]
         public static Scene[] GetAllScenes()
@@ -434,7 +434,7 @@ namespace UnityEngine.SceneManagement
         /// and build-index-play *.path).</summary>
         public static string GetScenePathByBuildIndex(int buildIndex)
         {
-            if (!Application.IsPlayingRuntime) return UnityEditor.EditorBuildSettings.ListedPath(buildIndex);
+            if (!Application.IsPlayingRuntime) return EditorHooks.Current.EditorBuildSettingsListedPath(buildIndex);
             return buildIndex >= 0 && buildIndex < ProjectInfo.BuildScenes.Count ? ProjectInfo.BuildScenes[buildIndex].Path : "";
         }
 
@@ -445,7 +445,7 @@ namespace UnityEngine.SceneManagement
         public static int GetBuildIndexByScenePath(string scenePath) =>
             Application.IsPlayingRuntime
                 ? SceneManagerInternal.FindBuildScene(scenePath)
-                : UnityEditor.EditorBuildSettings.EnabledIndexOf(scenePath);
+                : EditorHooks.Current.EditorBuildSettingsEnabledIndexOf(scenePath);
     }
 
     /// <summary>Scene loading. A load creates the scene, reads its objects through the native side
@@ -779,7 +779,7 @@ namespace UnityEngine.SceneManagement
             // a queued operation behind the load (measured: tests/projects/editorcallbacks
             // --queue-budget, the loads queued after it start once it completes).
             if (parameters.loadSceneMode == LoadSceneMode.Single && Compat.SceneAsyncPreparationMeasured
-                && UnityEditor.EditorSettings.forceAssetUnloadAndGCOnSceneLoad)
+                && EditorHooks.Current.ForceAssetUnloadAndGCOnSceneLoad)
                 s_Operations.EnqueueAfterLast(new AsyncOperation(), Resources.UnloadAfterSingleLoad,
                     SceneOperationQueue.Kind.UnloadUnused, Time.frameCount);
             return new LoadResult { Scene = new Scene(data.Handle), Operation = op };
@@ -859,7 +859,7 @@ namespace UnityEngine.SceneManagement
             Action beforeAwake = runPlayInitializers
                 ? () =>
                 {
-                    Unbound.Runtime.MaterialValidation.ValidateDrawnBeforePlay(data);
+                    Unbound.Runtime.EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(data);
                     Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
                 }
                 : null;
@@ -867,7 +867,7 @@ namespace UnityEngine.SceneManagement
             else SceneLoader.LoadInto(data, beforeAwake);
             // Play mode processes the loaded scene after its objects woke up (measured:
             // tests/projects/editorcallbacks); Edit mode opens scenes unprocessed.
-            if (Unbound.Runtime.EditorSession.IsPlaying) UnityEditor.EditorInitialization.ProcessScene(new Scene(data.Handle));
+            if (Unbound.Runtime.EditorSession.IsPlaying) EditorHooks.Current.ProcessLoadedPlayModeScene(new Scene(data.Handle));
             data.LoadingState = Scene.LoadingState.Loaded;
             if (parameters.loadSceneMode == LoadSceneMode.Single) Time.LevelLoaded();
             if (t_EditorOpen) return;
@@ -1040,7 +1040,7 @@ namespace UnityEngine.SceneManagement
             data.IsLoaded = true;
             data.LoadingState = Scene.LoadingState.Loaded;
             if (Compat.NewObjectDocumentsMeasured)
-                data.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
+                data.LightingDataRef = SceneConstants.BuiltinLightingDataDefault;
             SceneRegistry.Loaded.Add(data);
             SceneRegistry.Active = data;
             return data;
@@ -1099,9 +1099,9 @@ namespace UnityEngine.SceneManagement
             SceneData data = null;
             if (editor && additive && !string.IsNullOrEmpty(path))
             {
-                var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
+                var normalized = Unbound.Runtime.EditorHooks.Current.NormalizeSceneProjectRelative(path).Replace('\\', '/');
                 var existing = SceneRegistry.Loaded.Find(s => !string.IsNullOrEmpty(s.Path)
-                    && string.Equals(Unbound.Runtime.SceneFiles.ProjectRelative(s.Path).Replace('\\', '/'),
+                    && string.Equals(Unbound.Runtime.EditorHooks.Current.NormalizeSceneProjectRelative(s.Path).Replace('\\', '/'),
                         normalized, StringComparison.OrdinalIgnoreCase));
                 if (existing != null)
                 {
@@ -1123,7 +1123,7 @@ namespace UnityEngine.SceneManagement
         internal static bool SceneAssetExists(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
-            var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
+            var normalized = Unbound.Runtime.EditorHooks.Current.NormalizeSceneProjectRelative(path).Replace('\\', '/');
             if (!normalized.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                 return false;
             if (!string.IsNullOrEmpty(UnityEngine.ProjectInfo.ProjectPath))
@@ -1131,7 +1131,7 @@ namespace UnityEngine.SceneManagement
                 var inProject = System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, normalized);
                 if (System.IO.File.Exists(inProject)) return true;
             }
-            var physical = UnityEditor.FileUtil.GetPhysicalPath(normalized);
+            var physical = EditorHooks.Current.GetPhysicalPath(normalized);
             if (!string.IsNullOrEmpty(physical) && System.IO.Path.IsPathRooted(physical) && System.IO.File.Exists(physical))
                 return true;
             if (!Unbound.Runtime.Native.IsReady) return false;
@@ -1164,9 +1164,9 @@ namespace UnityEngine.SceneManagement
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenepropuitk).</summary>
         internal static Scene OpenPathWithoutLoading(string path)
         {
-            var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
+            var normalized = Unbound.Runtime.EditorHooks.Current.NormalizeSceneProjectRelative(path).Replace('\\', '/');
             var existing = SceneRegistry.Loaded.Find(s => !string.IsNullOrEmpty(s.Path)
-                && string.Equals(Unbound.Runtime.SceneFiles.ProjectRelative(s.Path).Replace('\\', '/'),
+                && string.Equals(Unbound.Runtime.EditorHooks.Current.NormalizeSceneProjectRelative(s.Path).Replace('\\', '/'),
                     normalized, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
                 return new Scene(existing.Handle);
@@ -1196,7 +1196,7 @@ namespace UnityEngine.SceneManagement
             data.IsLoaded = true;
             data.LoadingState = Scene.LoadingState.Loaded;
             if (Compat.NewObjectDocumentsMeasured)
-                data.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
+                data.LightingDataRef = SceneConstants.BuiltinLightingDataDefault;
             SceneRegistry.Loaded.Add(data);
             var previous = SceneRegistry.Active;
             if (!additive || previous == null || !previous.IsLoaded) SceneRegistry.Active = data;
@@ -1354,7 +1354,7 @@ namespace UnityEngine.SceneManagement
                 RealtimeGI.SceneUnloaded(data.Handle.Value);
                 // sceneUnloaded sees the scene with its name (measured: tests/projects/editorcallbacks);
                 // it is forgotten after.
-                if (t_EditorOpen) UnityEditor.SceneManagement.EditorSceneManager.Internal_SceneClosed(new Scene(data.Handle));
+                if (t_EditorOpen) EditorHooks.Current.NotifyEditorSceneClosed(new Scene(data.Handle));
                 else SceneManager.Internal_SceneUnloaded(new Scene(data.Handle));
             }
             finally

@@ -61,7 +61,7 @@ namespace UnityEngine
             internal int m_ProfilerLayoutVersion;
             internal string m_AssetFile;
             internal Unbound.Runtime.ShaderPassState m_PassState;
-            internal UnityEditor.ShaderMessage[] m_CachedMessages;
+            internal object m_CachedMessages;
             internal bool m_MessagesLoaded;
             internal bool m_MessagesCleared;
         }
@@ -124,7 +124,7 @@ namespace UnityEngine
         /// <summary>Physical path of the imported <c>.shader</c> source file on disk (null for built-in or in-memory shaders).</summary>
         internal string m_AssetFile { get => m_State.m_AssetFile; set => m_State.m_AssetFile = value; }
         /// <summary>Cached compiler messages for <see cref="UnityEditor.ShaderUtil"/> queries.</summary>
-        internal UnityEditor.ShaderMessage[] m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
+        internal object m_CachedMessages { get => m_State.m_CachedMessages; set => m_State.m_CachedMessages = value; }
         internal bool m_MessagesLoaded { get => m_State.m_MessagesLoaded; set => m_State.m_MessagesLoaded = value; }
         internal bool m_MessagesCleared { get => m_State.m_MessagesCleared; set => m_State.m_MessagesCleared = value; }
 

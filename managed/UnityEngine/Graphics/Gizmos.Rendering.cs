@@ -74,7 +74,7 @@ namespace UnityEngine
                     if (script == null || script.m_GameObject == null || script.m_GameObject.m_IsPrefabAsset || !script.m_GameObject.ActiveInHierarchyNoThrow) continue;
                     var messages = ScriptMessages.For(script.GetType());
                     Invoke(script, messages.OnDrawGizmos);
-                    if (UnityEditor.Selection.Contains(script.gameObject)) Invoke(script, messages.OnDrawGizmosSelected);
+                    if (EditorHooks.Current.IsSelectionContains(script.gameObject)) Invoke(script, messages.OnDrawGizmosSelected);
                 }
             }
             finally

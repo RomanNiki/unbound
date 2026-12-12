@@ -1,6 +1,6 @@
 using System;
 using System.Collections.Generic;
-using UnityEditor.VFX;
+using Unbound.Runtime.Vfx;
 using UnityEngine;
 using UnityEngine.VFX;
 using Object = UnityEngine.Object;
@@ -471,7 +471,7 @@ namespace Unbound.Runtime
 
             internal CustomCallback(VFXSpawnerSystem system, VFXMapping[] values, Object processor)
             {
-                var type = (processor as UnityEditor.MonoScript)?.GetClass();
+                var type = EditorHooks.Current.GetMonoScriptClass(processor);
                 if (type != null && typeof(VFXSpawnerCallbacks).IsAssignableFrom(type) && !type.IsAbstract)
                     m_Callbacks = (VFXSpawnerCallbacks)ScriptableObject.CreateInstance(type);
                 else

@@ -949,7 +949,7 @@ namespace UnityEngine
         internal void MarkDirty()
         {
             MarkChanged();
-            if (IsPersistentAsset) UnityEditor.EditorUtility.SetDirty(this);
+            if (IsPersistentAsset) EditorHooks.Current.SetDirty(this);
         }
 
         /// <summary>A change of the material's state that is no edit (reading it, inheriting from its parent).</summary>
@@ -970,7 +970,7 @@ namespace UnityEngine
             m_Version++;
             s_AnyVersion++;
             ObjectDispatch.Changed(this);
-            if (markAssetDirty && IsPersistentAsset) UnityEditor.EditorUtility.SetDirty(this);
+            if (markAssetDirty && IsPersistentAsset) EditorHooks.Current.SetDirty(this);
         }
 
         static bool SameMatrixBits(in Matrix4x4 a, in Matrix4x4 b) =>
@@ -1015,12 +1015,12 @@ namespace UnityEngine
                 if (changed) RecordProfilerShaderSwap(previousShader, value);
                 // A model's material owes the validation of the Editor's own editors only; a loaded
                 // asset is validated by the new shader's editor as the shader is set (below).
-                if (changed && PendingEditorValidation == PendingValidation.Imported && !MaterialValidation.UsesBuiltinEditor(value))
+                if (changed && PendingEditorValidation == PendingValidation.Imported && !EditorHooks.Current.MaterialUsesBuiltinEditor(value))
                     PendingEditorValidation = PendingValidation.None;
                 TouchSheet();
                 AddTextureNames();
                 MarkDirty();
-                if (changed && m_ValidateOnShaderChange) Unbound.Runtime.MaterialValidation.Validate(this, editorsOfTheEditor: false);
+                if (changed && m_ValidateOnShaderChange) EditorHooks.Current.ValidateMaterial(this, editorsOfTheEditor: false);
             }
         }
 
@@ -1042,7 +1042,7 @@ namespace UnityEngine
             if (m_ValidateOnPropertyAccess)
             {
                 m_ValidateOnPropertyAccess = false;
-                MaterialValidation.Validate(this, editorsOfTheEditor: false);
+                EditorHooks.Current.ValidateMaterial(this, editorsOfTheEditor: false);
             }
             if (validateDeferred) ValidateDeferredEditor();
         }
@@ -1053,7 +1053,7 @@ namespace UnityEngine
         {
             if (PendingEditorValidation == PendingValidation.None) return;
             PendingEditorValidation = PendingValidation.None;
-            MaterialValidation.Validate(this);
+            EditorHooks.Current.ValidateMaterial(this);
         }
 
         /// <summary>The validation a draw makes: a model's imported material's; a loaded material
@@ -3389,7 +3389,7 @@ namespace UnityEngine
             MarkChanged();
             // A material sub-asset of an imported model: made by its importer.
             if (body.Get("m_UnboundMaterialImport") is YNode import && import.Kind == YKind.Map)
-                ModelMaterialImport.Apply(this, import, resolver);
+                EditorHooks.Current.ApplyModelMaterialImport(this, import, resolver);
             else
                 StartMeasuringSerializedMaterial(yamlValidKeywords, yamlInvalidKeywords, hasLegacyKeywords);
         }

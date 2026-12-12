@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Unbound's MCP edit bridge and authoring command dispatcher (`EditMcpBridge*.cs`).
+       Loaded only by desktop/Editor hosts and tests; never included in mobile/standalone builds. -->
+  <PropertyGroup>
+    <AssemblyName>Unbound.Mcp</AssemblyName>
+    <RootNamespace>Unbound.Mcp</RootNamespace>
+    <Nullable>disable</Nullable>
+    <NoWarn>$(NoWarn);CS0649;CS0169;CS0414;CS0108;CS0114;CS1591;CS0618</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Unbound.Host" />
+    <InternalsVisibleTo Include="UnityEngine.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <ProjectReference Include="../UnityEditor/UnityEditor.csproj" />
+  </ItemGroup>
+</Project>

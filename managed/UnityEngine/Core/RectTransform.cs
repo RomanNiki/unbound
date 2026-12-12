@@ -52,13 +52,13 @@ namespace UnityEngine
         public Vector2 anchorMin
         {
             get { MainThreadCheck.Check("get_anchorMin"); SyncJobs(); return m_AnchorMin; }
-            set { MainThreadCheck.Check("set_anchorMin"); SyncJobs(); if (m_AnchorMin != value) { m_AnchorMin = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+            set { MainThreadCheck.Check("set_anchorMin"); SyncJobs(); if (m_AnchorMin != value) { m_AnchorMin = value; DimensionsChanged(); EditorHooks.Current.MarkObjectDirty(this); } }
         }
 
         public Vector2 anchorMax
         {
             get { MainThreadCheck.Check("get_anchorMax"); SyncJobs(); return m_AnchorMax; }
-            set { MainThreadCheck.Check("set_anchorMax"); SyncJobs(); if (m_AnchorMax != value) { m_AnchorMax = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+            set { MainThreadCheck.Check("set_anchorMax"); SyncJobs(); if (m_AnchorMax != value) { m_AnchorMax = value; DimensionsChanged(); EditorHooks.Current.MarkObjectDirty(this); } }
         }
 
         public Vector2 anchoredPosition
@@ -77,7 +77,7 @@ namespace UnityEngine
                     // tests/projects/prefabdirtyapi rect.anchoredPosition=+2,
                     // rect.anchoredPosition.consecutive=3, rect.anchoredPosition3D.xyz=2,
                     // offsetMin=+3, offsetMax=+3, setInsetAndSizeFromParentEdge=+5).
-                    UnityEditor.EditorUtility.MarkObjectDirty(this);
+                    EditorHooks.Current.MarkObjectDirty(this);
                 }
             }
         }
@@ -101,13 +101,13 @@ namespace UnityEngine
         public Vector2 sizeDelta
         {
             get { MainThreadCheck.Check("get_sizeDelta"); SyncJobs(); return m_SizeDelta; }
-            set { MainThreadCheck.Check("set_sizeDelta"); SyncJobs(); if (m_SizeDelta != value) { m_SizeDelta = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+            set { MainThreadCheck.Check("set_sizeDelta"); SyncJobs(); if (m_SizeDelta != value) { m_SizeDelta = value; DimensionsChanged(); EditorHooks.Current.MarkObjectDirty(this); } }
         }
 
         public Vector2 pivot
         {
             get { MainThreadCheck.Check("get_pivot"); SyncJobs(); return m_Pivot; }
-            set { MainThreadCheck.Check("set_pivot"); SyncJobs(); if (m_Pivot != value) { m_Pivot = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+            set { MainThreadCheck.Check("set_pivot"); SyncJobs(); if (m_Pivot != value) { m_Pivot = value; DimensionsChanged(); EditorHooks.Current.MarkObjectDirty(this); } }
         }
 
         public Vector2 offsetMin

@@ -81,7 +81,7 @@ namespace UnityEngine
             { MainThreadCheck.Check("set_enabled");
                 if (m_Enabled == value) return;
                 m_Enabled = value;
-                UnityEditor.EditorUtility.MarkObjectDirty(this);
+                EditorHooks.Current.MarkObjectDirty(this);
                 if (m_GameObject != null && m_GameObject.activeInHierarchy)
                 {
                     if (value) OnEngineEnable();
@@ -204,7 +204,7 @@ namespace UnityEngine
         public ShadowCastingMode shadowCastingMode
         { get { MainThreadCheck.Check("get_shadowCastingMode"); return m_CastShadows; } set { MainThreadCheck.Check("set_shadowCastingMode"); m_CastShadows = value; Dirty(); } }
         public bool receiveShadows
-        { get { MainThreadCheck.Check("get_receiveShadows"); return m_ReceiveShadows; } set { MainThreadCheck.Check("set_receiveShadows"); m_ReceiveShadows = value; Dirty(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+        { get { MainThreadCheck.Check("get_receiveShadows"); return m_ReceiveShadows; } set { MainThreadCheck.Check("set_receiveShadows"); m_ReceiveShadows = value; Dirty(); EditorHooks.Current.MarkObjectDirty(this); } }
         bool m_StaticShadowCaster;
         public bool staticShadowCaster
         {
@@ -1131,7 +1131,7 @@ namespace UnityEngine
             m_RendererPriority = source.m_RendererPriority;
             // Runtime clones start with empty blocks. Importer callbacks fall outside that
             // measurement, so their component snapshots retain the earlier behavior.
-            bool copyBlocks = !MeasuresMaterialReservations || !source.MeasuresMaterialReservations || ScriptedImports.Importing;
+            bool copyBlocks = !MeasuresMaterialReservations || !source.MeasuresMaterialReservations || EditorHooks.Current.IsScriptedImporting;
             m_PropertyBlock = copyBlocks ? source.m_PropertyBlock?.Copy() : null;
             m_OwnBlock = m_PropertyBlock;
             m_MaterialBlocks = null;

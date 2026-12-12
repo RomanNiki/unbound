@@ -468,7 +468,7 @@ namespace UnityEngine.VFX
                     case SheetKind.Vector2:
                     case SheetKind.Vector3:
                     case SheetKind.Vector4:
-                        entry.Vector = m_Values.GetVector(expression, UnityEditor.VFX.VFXExpressionHelper.GetSizeOfType(type));
+                        entry.Vector = m_Values.GetVector(expression, Unbound.Runtime.Vfx.VFXExpressionHelper.GetSizeOfType(type));
                         break;
                     case SheetKind.Matrix: entry.Matrix = m_Values.GetMatrix(expression); break;
                     case SheetKind.Uint:
@@ -683,7 +683,7 @@ namespace UnityEngine.VFX
             }
             else
             {
-                var wanted = UnityEditor.VFX.VFXExpressionHelper.GetTextureDimension(type);
+                var wanted = Unbound.Runtime.Vfx.VFXExpressionHelper.GetTextureDimension(type);
                 if (actual != wanted)
                 {
                     Debug.LogError($"Error assigning {DimensionName(actual)} texture to {DimensionName(wanted)} texture property '{Shader.IdToName(nameID)}': Dimensions must match", this);
@@ -886,7 +886,7 @@ namespace UnityEngine.VFX
         public TextureDimension GetTextureDimension(int nameID)
         {
             int index = m_Data.ExposedIndex(nameID);
-            return index < 0 ? TextureDimension.Unknown : UnityEditor.VFX.VFXExpressionHelper.GetTextureDimension(m_Data.ExposedType(index));
+            return index < 0 ? TextureDimension.Unknown : Unbound.Runtime.Vfx.VFXExpressionHelper.GetTextureDimension(m_Data.ExposedType(index));
         }
 
         // ---------------------------------------------------------------- systems

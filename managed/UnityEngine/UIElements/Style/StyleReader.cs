@@ -644,7 +644,7 @@ namespace Unbound.UIElements
         {
             if (s_WarningIcon != null) return s_WarningIcon;
             // The Editor's own icon object (a transparent placeholder).
-            return s_WarningIcon = UnityEditor.EditorIcons.LoadNamed(WarningIcon);
+            return s_WarningIcon = Unbound.Runtime.EditorHooks.Current.LoadEditorIcon(WarningIcon);
         }
 
         public Background ReadBackground(int index)

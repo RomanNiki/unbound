@@ -597,15 +597,15 @@ namespace Unbound.Runtime
             AssetImporters.EnsureRegistered();
             CanvasSystem.EnsureRegistered();
             GuiDispatch.EnsureRegistered();
-            UnityEditor.EditorApplication.EnsureRegistered();
+            EditorHooks.Current.EnsureEditorApplicationRegistered();
             EditorSession.StartedInEditMode = true;
             EditorSession.IsPlaying = false;
-            if (UnityEditor.VirtualPlayerActivation.SynchronizesPlayMode)
+            if (EditorHooks.Current.VirtualPlayerSynchronizesPlayMode)
             {
                 LoadNativePlugins();
                 PrepareEditorPipelineTag();
             }
-            UnityEditor.EditorInitialization.LoadEditorDomain();
+            EditorHooks.Current.OnBeforeEditModeBoot();
             if (!string.IsNullOrEmpty(firstScene))
             {
                 try
@@ -651,7 +651,7 @@ namespace Unbound.Runtime
         internal static SceneData PrepareStartupScene(string firstScene)
         {
             if (!ProjectInfo.IsAndroidPlayer)
-                UnityEditor.EditorBuildSettings.BeginPlayModeList(string.IsNullOrEmpty(firstScene) ? Array.Empty<string>() : new[] { firstScene });
+                EditorHooks.Current.BeginPlayModeBuildSceneList(string.IsNullOrEmpty(firstScene) ? Array.Empty<string>() : new[] { firstScene });
             return string.IsNullOrEmpty(firstScene) ? null : SceneManagerInternal.PreparePlayModeScene(firstScene);
         }
 
@@ -678,7 +678,7 @@ namespace Unbound.Runtime
             {
                 // Play mode runs inside the Editor: its editor code prepares Play mode first.
                 if (!ProjectInfo.IsStandalonePlayer)
-                    UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
+                    EditorHooks.Current.OnBeforePlayModeBoot(initialScene);
                 if (s_QuitRequested) return;
                 if (!Application.IsPlayingRuntime)
                 {
@@ -689,7 +689,7 @@ namespace Unbound.Runtime
                     return;
                 }
                 // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
-                UnityEditor.VirtualPlayerActivation.ActivateRequested();
+                EditorHooks.Current.ActivateRequestedVirtualPlayers();
             }
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
@@ -703,7 +703,7 @@ namespace Unbound.Runtime
             {
                 // Options that keep the scene: the one Edit mode opened plays, not loaded again;
                 // what its Edit mode drew was validated first, as for a loaded start scene.
-                MaterialValidation.ValidateDrawnBeforePlay(initialScene);
+                EditorHooks.Current.ValidateDrawnMaterialsBeforePlay(initialScene);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
                 EditorSession.PlayOpenScenes(reloaded: false);
             }
@@ -711,7 +711,7 @@ namespace Unbound.Runtime
             {
                 try
                 {
-                    UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(
+                    EditorHooks.Current.OpenPreparedSceneSetup(
                         directReload, playModeEntry: true, firstPrepared: directFirstScene ?? initialScene);
                 }
                 catch (Exception e)
@@ -733,7 +733,7 @@ namespace Unbound.Runtime
             else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
             SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
-            if (!ProjectInfo.IsAndroidPlayer) UnityEditor.ActiveEditorTracker.MarkAllDirtyForPlayMode();
+            if (!ProjectInfo.IsAndroidPlayer) EditorHooks.Current.MarkActiveEditorTrackersDirtyForPlayMode();
             s_Booted = true;
         }
 
@@ -749,7 +749,7 @@ namespace Unbound.Runtime
         /// stay live for Object.FindFirstObjectByType.</summary>
         internal static void PreloadPlayerAssets()
         {
-            var refs = UnityEditor.PlayerSettings.s_PreloadedRefs;
+            var refs = PreloadedAssets.Refs;
             if (refs == null || refs.Count == 0) return;
             var loaded = new List<UnityEngine.Object>(refs.Count);
             foreach (var (guid, fileId) in refs)
@@ -765,7 +765,7 @@ namespace Unbound.Runtime
                     Debug.LogWarning($"Unbound: failed preloading PlayerSettings asset {guid} ({fileId}): {e.Message}");
                 }
             }
-            UnityEditor.PlayerSettings.s_Preloaded = loaded.ToArray();
+            PreloadedAssets.Loaded = loaded.ToArray();
         }
 
         static void PrepareEditorPipelineTag()
@@ -819,8 +819,8 @@ namespace Unbound.Runtime
                 return;
             }
             if ((input->Focused != 0) != Application.isFocused) FocusChanged(input->Focused != 0);
-            if (PauseShortcut(input)) UnityEditor.EditorApplication.isPaused = !UnityEditor.EditorApplication.isPaused;
-            if (UnityEditor.EditorApplication.isPaused && !UnityEditor.EditorApplication.TakeStep())
+            if (PauseShortcut(input)) EditorHooks.Current.IsPaused = !EditorHooks.Current.IsPaused;
+            if (EditorHooks.Current.IsPaused && !EditorHooks.Current.TakeStep())
             {
                 PausedFrame(input);
                 return;
@@ -855,8 +855,8 @@ namespace Unbound.Runtime
                 s_EnteredPlayMode = true;
                 if (!ProjectInfo.IsStandalonePlayer)
                 {
-                    UnityEditor.EditorInitialization.AfterFirstFrame();
-                    UnityEditor.EditorApplication.RunEditorCallbacksNow();
+                    EditorHooks.Current.OnAfterFirstFrame();
+                    EditorHooks.Current.RunEditorCallbacksNow();
                 }
             }
             // The Editor runs its own input update after each frame of Play mode.
@@ -881,7 +881,7 @@ namespace Unbound.Runtime
             // Input System runs an Editor update before each Editor tick, including during a pause.
             if (Application.isEditor) NativeInput.EditorUpdate();
             MainThreadContext.Instance.RunPending();
-            UnityEditor.EditorApplication.RunEditorCallbacksNow();
+            EditorHooks.Current.RunEditorCallbacksNow();
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
@@ -917,7 +917,7 @@ namespace Unbound.Runtime
             if (!Application.IsPlayingRuntime)
             {
                 EditorSession.RunQueuedEditModeUpdate();
-                UnityEditor.EditorApplication.RunEditorCallbacksNow();
+                EditorHooks.Current.RunEditorCallbacksNow();
                 if (EditorSession.InteractiveEditMode)
                     EditModeView.RenderFrame();
             }
@@ -1232,7 +1232,7 @@ namespace Unbound.Runtime
             // A session that ends with Play mode ends it as the Editor leaves it, then the Editor quits.
             bool leavesPlayMode = !ProjectInfo.IsStandalonePlayer && EditorSession.IsPlaying && !s_EditorExit;
             try { RaiseQuitCallbacks(s_EditorExit); }
-            finally { FinishQuit(s_EditorExit, PlayerPrefs.SaveOnQuit, NativePlugins.Shutdown, () => ReportedExitSave(() => { using (VisualEffectImports.NoReimport()) AssetFiles.SaveDirty(willSave: true, callWhenNone: false, exit: true); }), leavesPlayMode); }
+            finally { FinishQuit(s_EditorExit, PlayerPrefs.SaveOnQuit, NativePlugins.Shutdown, () => ReportedExitSave(EditorHooks.Current.SaveDirtyAssetsOnQuit), leavesPlayMode); }
         }
 
         /// <summary>The callbacks of the session's end before the Editor quits. Leaving Play mode
@@ -1255,7 +1255,7 @@ namespace Unbound.Runtime
             }
             bool leavesPlayMode = EditorSession.IsPlaying && !editorExit;
             if (leavesPlayMode) EditorSession.BeginLeavingPlayMode();
-            if (leavesPlayMode && Compat.QuitCallbacksMeasured) UnityEditor.EditorApplication.Internal_PlayModeStateChanged(UnityEditor.PlayModeStateChange.ExitingPlayMode);
+            if (leavesPlayMode && Compat.QuitCallbacksMeasured) EditorHooks.Current.RaisePlayModeStateChanged(3); // PlayModeStateChange.ExitingPlayMode
             if (leavesPlayMode) Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
             if (!Compat.QuitCallbacksMeasured) Application.Internal_Quitting();
             else if (leavesPlayMode) Application.Internal_PlayModeQuitting();
@@ -1268,7 +1268,7 @@ namespace Unbound.Runtime
         /// after leaving Play mode).</summary>
         internal static void ReportedExitSave(Action save)
         {
-            using (UnityEditor.SessionImports.Write()) save();
+            EditorHooks.Current.OnQuitSaveAssets(save);
         }
 
         /// <param name="saveAssets">The Editor's exit writes the assets still dirty (measured:
@@ -1296,7 +1296,7 @@ namespace Unbound.Runtime
                     // OnDestroy come after the save and its report (matches the Unity 6000.0.71f1
                     // Editor, tests/projects/unchangedsaves leaving; an exit in Edit mode keeps the
                     // save after closing them, unmeasured).
-                    if (Compat.QuitCallbacksMeasured) UnityEditor.EditorApplication.Internal_Quitting();
+                    if (Compat.QuitCallbacksMeasured) EditorHooks.Current.RaiseEditorQuitting();
                     if (Compat.QuitCallbacksMeasured && Application.IsPlayingRuntime)
                     {
                         saved = true;
@@ -1307,14 +1307,14 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    if (Compat.QuitCallbacksMeasured && !leftPlayMode) UnityEditor.EditorApplication.Internal_Quitting();
+                    if (Compat.QuitCallbacksMeasured && !leftPlayMode) EditorHooks.Current.RaiseEditorQuitting();
                     EditorSession.DestroyPlayModeObjects(destroyDetached: true);
                     SceneRegistry.ResetToUntitled();
                     if (Compat.QuitCallbacksMeasured && leftPlayMode)
                     {
                         EditorSession.EndLeavingPlayMode();
-                        UnityEditor.EditorApplication.Internal_PlayModeStateChanged(UnityEditor.PlayModeStateChange.EnteredEditMode);
-                        UnityEditor.EditorApplication.Internal_Quitting();
+                        EditorHooks.Current.RaisePlayModeStateChanged(0); // PlayModeStateChange.EnteredEditMode
+                        EditorHooks.Current.RaiseEditorQuitting();
                     }
                 }
             }
@@ -1327,10 +1327,10 @@ namespace Unbound.Runtime
                 }
                 try
                 {
-                    if (!standalone) SettingsAssets.SaveOnQuit();
+                    if (!standalone) EditorHooks.Current.SaveSettingsAssetsOnQuit();
                     savePreferences();
                     // What the session wrote is not imported again at the next start.
-                    if (!standalone) UnityEditor.ProjectImports.Settle();
+                    if (!standalone) EditorHooks.Current.SettleProjectImports();
                 }
                 finally { shutdownPlugins(); }
             }

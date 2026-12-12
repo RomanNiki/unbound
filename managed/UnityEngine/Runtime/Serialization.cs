@@ -674,7 +674,7 @@ namespace Unbound.Runtime
             if (map == null || (map.Kind != YKind.Map && map.Kind != YKind.Null)) return;
             bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
             m_Nested = depth > 0;
-            m_EngineOwned |= type.Assembly == typeof(Object).Assembly;
+            m_EngineOwned |= type.Assembly == typeof(Object).Assembly || type.Assembly == EditorHooks.Current.EditorAssembly;
             try { ReadMembers(target, type, map, depth, guiStatePayload, modLayers); }
             finally
             {
@@ -1322,9 +1322,10 @@ namespace Unbound.Runtime
         {
             var shortName = name?.Name;
             if (string.IsNullOrEmpty(shortName)) return null;
-            if (shortName == "UnityEngine" || shortName.StartsWith("UnityEngine.", StringComparison.Ordinal)
-                || shortName == "UnityEditor" || shortName.StartsWith("UnityEditor.", StringComparison.Ordinal))
+            if (shortName == "UnityEngine" || shortName.StartsWith("UnityEngine.", StringComparison.Ordinal))
                 return typeof(UnityEngine.Object).Assembly;
+            if (shortName == "UnityEditor" || shortName.StartsWith("UnityEditor.", StringComparison.Ordinal))
+                return EditorHooks.Current.EditorAssembly ?? typeof(UnityEngine.Object).Assembly;
             foreach (var asm in GameDomain.Assemblies())
                 if (string.Equals(asm.GetName().Name, shortName, StringComparison.Ordinal)) return asm;
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())

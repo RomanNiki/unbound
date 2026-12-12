@@ -825,7 +825,7 @@ namespace Unbound.Runtime
         internal static UnityEngine.GUIStyle EditorControlRectStyle => s_EditorControlRectStyle ??= new UnityEngine.GUIStyle
         {
             margin = new UnityEngine.RectOffset(3, 3, 2, 2),
-            fixedHeight = UnityEditor.EditorGUIUtility.singleLineHeight,
+            fixedHeight = EditorHooks.Current.SingleLineHeight,
             stretchWidth = true,
         };
 
@@ -1047,8 +1047,8 @@ namespace Unbound.Runtime
         /// (uc.*) on Unity 6000.0.71f1. Other families are unmeasured.</summary>
         internal static bool EditorUnityConnectMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        internal static bool EditorAnalyticsBuildTargetMeasured(UnityEditor.BuildTarget target) =>
-            target is UnityEditor.BuildTarget.StandaloneLinux64 or UnityEditor.BuildTarget.Android or UnityEditor.BuildTarget.iOS;
+        internal static bool EditorAnalyticsBuildTargetMeasured(int target) =>
+            target is 24 or 13 or 9; // StandaloneLinux64, Android, iOS
 
         /// <summary>Offline unbound runtime Analytics (limits, toggles, URLs, registered events,
         /// obsolete user calls, lifecycle flags), PerformanceReporting, AnalyticsSessionInfo with

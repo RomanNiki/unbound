@@ -512,7 +512,7 @@ namespace Unbound.Runtime
 
         /// <summary>A transform of a prefab asset as loaded (not one an importer is building).</summary>
         internal static bool IsLoadedPrefabAsset(Transform t) =>
-            t.m_GameObject.m_IsPrefabAsset && !ScriptedImports.Importing && !UnityEditor.AssetImporter.AnyImporting;
+            t.m_GameObject.m_IsPrefabAsset && !EditorHooks.Current.IsScriptedImporting && !EditorHooks.Current.IsAnyAssetImporting;
 
         /// <summary>Scripts cannot change the hierarchy of a loaded prefab asset: a parent inside an
         /// asset is refused with one error, an asset's transform moved out of it (to the scene or to
@@ -581,9 +581,9 @@ namespace Unbound.Runtime
             else t.MarkChanged();
             if (!ReferenceEquals(oldParent, parent))
             {
-                UnityEditor.EditorUtility.MarkObjectDirty(t);
-                if (oldParent != null) UnityEditor.EditorUtility.MarkObjectDirty(oldParent);
-                if (parent != null) UnityEditor.EditorUtility.MarkObjectDirty(parent);
+                EditorHooks.Current.MarkObjectDirty(t);
+                if (oldParent != null) EditorHooks.Current.MarkObjectDirty(oldParent);
+                if (parent != null) EditorHooks.Current.MarkObjectDirty(parent);
             }
             // At its kept world pose, before its messages, its 2D bodies and colliders go to the new
             // scene's physics scene (the 3D ones move at the next physics access).
@@ -641,7 +641,7 @@ namespace Unbound.Runtime
                 index = Math.Clamp(index, 0, scene.Roots.Count);
                 scene.Roots.Insert(index, t.m_GameObject);
             }
-            UnityEditor.EditorApplication.MarkHierarchyDirty(t.m_GameObject);
+            EditorHooks.Current.MarkHierarchyDirty(t.m_GameObject);
             SceneRegistry.BumpHierarchyRevisionFor(t.m_GameObject);
             t.OnHierarchyChanged();
         }

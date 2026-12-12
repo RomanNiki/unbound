@@ -56,7 +56,16 @@ namespace Unbound.Runtime
             if (s_Api.JobsApi != null) Jobs.JobSystem.Install(s_Api.JobsApi());
             if (s_Api.WorldApi != null) TransformWorldNative.Install(s_Api.WorldApi());
             // Scene and prefab instances of ScriptedImporter prefabs expand from documents this writes.
-            if (s_Api.SetDocumentSource != null) s_Api.SetDocumentSource(&ImportedPrefabDocuments.Write);
+            if (s_Api.SetDocumentSource != null && s_DocumentSource != null) s_Api.SetDocumentSource(s_DocumentSource);
+        }
+
+        static delegate* unmanaged<byte*, int, void*, int> s_DocumentSource;
+
+        /// <summary>Registers the Editor-side document source callback used for ScriptedImporter prefab expansion.</summary>
+        internal static void RegisterDocumentSource(delegate* unmanaged<byte*, int, void*, int> fn)
+        {
+            s_DocumentSource = fn;
+            if (s_Ready && s_Api.SetDocumentSource != null && fn != null) s_Api.SetDocumentSource(fn);
         }
 
         /// <summary>Appends to the sink of a native call to <see cref="ImportedPrefabDocuments.Write"/>.</summary>

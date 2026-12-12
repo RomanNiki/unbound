@@ -11,6 +11,8 @@
     <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" />
     <ProjectReference Include="../Unbound.Compiler/Unbound.Compiler.csproj" />
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <ProjectReference Include="../UnityEditor/UnityEditor.csproj" />
+    <ProjectReference Include="../Unbound.Mcp/Unbound.Mcp.csproj" />
     <!-- The math structs' sources built without IL optimization: read as data by WideFloats.EngineMath.cs. -->
     <ProjectReference Include="../Unbound.ScriptMath/Unbound.ScriptMath.csproj" ReferenceOutputAssembly="false" OutputItemType="UnboundScriptMath" />
   </ItemGroup>

@@ -33,22 +33,25 @@ namespace UnityEngine
         {
             get
             {
-                var group = UnityEditor.EditorUserBuildSettingsInfo.ActiveGroup;
+                int group = Unbound.Runtime.EditorHooks.Current.ActiveBuildTargetGroup;
+                const int BuildTargetGroup_Standalone = 1;
+                const int BuildTargetGroup_iOS = 4;
+                const int BuildTargetGroup_Android = 7;
                 string target = group switch
                 {
-                    UnityEditor.BuildTargetGroup.Android => "AndroidPlayer",
-                    UnityEditor.BuildTargetGroup.iOS => "iOSSupport",
-                    UnityEditor.BuildTargetGroup.Standalone => OperatingSystem.IsMacOS() ? "MacStandaloneSupport" : "LinuxStandaloneSupport",
+                    BuildTargetGroup_Android => "AndroidPlayer",
+                    BuildTargetGroup_iOS => "iOSSupport",
+                    BuildTargetGroup_Standalone => OperatingSystem.IsMacOS() ? "MacStandaloneSupport" : "LinuxStandaloneSupport",
                     _ => null,
                 };
                 if (target == null) return OpenGLESVersion.None;
-                var apis = UnityEditor.ProjectSettingsText.GraphicsApis(target);
+                var apis = Unbound.Runtime.EditorHooks.Current.GetProjectSettingsGraphicsApis(target);
                 bool gles = apis != null ? Array.IndexOf(apis, (int)GraphicsDeviceType.OpenGLES3) >= 0
-                    : group == UnityEditor.BuildTargetGroup.Android;
+                    : group == BuildTargetGroup_Android;
                 if (!gles) return OpenGLESVersion.None;
-                if (UnityEditor.ProjectSettingsText.Int("openGLRequireES32", 0) != 0) return OpenGLESVersion.OpenGLES32;
-                if (UnityEditor.ProjectSettingsText.Int("openGLRequireES31AEP", 0) != 0) return OpenGLESVersion.OpenGLES31AEP;
-                if (UnityEditor.ProjectSettingsText.Int("openGLRequireES31", 0) != 0) return OpenGLESVersion.OpenGLES31;
+                if (Unbound.Runtime.EditorHooks.Current.GetProjectSettingsInt("openGLRequireES32", 0) != 0) return OpenGLESVersion.OpenGLES32;
+                if (Unbound.Runtime.EditorHooks.Current.GetProjectSettingsInt("openGLRequireES31AEP", 0) != 0) return OpenGLESVersion.OpenGLES31AEP;
+                if (Unbound.Runtime.EditorHooks.Current.GetProjectSettingsInt("openGLRequireES31", 0) != 0) return OpenGLESVersion.OpenGLES31;
                 return OpenGLESVersion.OpenGLES30;
             }
         }

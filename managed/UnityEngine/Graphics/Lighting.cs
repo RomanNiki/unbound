@@ -74,10 +74,10 @@ namespace UnityEngine
         }
 
         public LightType type { get => m_Type; set => m_Type = value; }
-        public Color color { get => m_Color; set { m_Color = value; UnityEditor.EditorUtility.MarkObjectDirty(this); } }
-        public float intensity { get => m_Intensity; set { m_Intensity = Mathf.Max(0f, value); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+        public Color color { get => m_Color; set { m_Color = value; EditorHooks.Current.MarkObjectDirty(this); } }
+        public float intensity { get => m_Intensity; set { m_Intensity = Mathf.Max(0f, value); EditorHooks.Current.MarkObjectDirty(this); } }
         public float bounceIntensity { get => m_BounceIntensity; set => m_BounceIntensity = value; }
-        public float range { get => m_Range; set { m_Range = value; UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+        public float range { get => m_Range; set { m_Range = value; EditorHooks.Current.MarkObjectDirty(this); } }
         /// <summary>The range within which an area light lights a point (Light.dilatedRange): a
         /// rectangle light's range plus half its diagonal, a disc light's plus half its
         /// areaSize.x; any other light's range (matches the Unity 6000.0.71f1 Editor,
@@ -676,7 +676,7 @@ namespace UnityEngine
                 return allowUnloadedBuiltinSkybox && !Native.IsReady
                     && docRef.FileId == 10304
                     && string.Equals(docRef.Guid, "0000000000000000f000000000000000", StringComparison.OrdinalIgnoreCase);
-            return UnityEditor.AssetDatabase.TryGetGUIDAndLocalFileIdentifier(current, out var guid, out long fileId)
+            return EditorHooks.Current.TryGetGUIDAndLocalFileIdentifier(current, out var guid, out long fileId)
                 && fileId == docRef.FileId
                 && string.Equals(guid, docRef.Guid, StringComparison.OrdinalIgnoreCase);
         }
@@ -1064,7 +1064,7 @@ namespace UnityEngine
                 if (!scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
                 ResetSceneBakedObjects(scene);
                 string guid = scene.File?.Guid
-                    ?? (Native.IsReady && !string.IsNullOrEmpty(scene.Path) ? UnityEditor.AssetDatabase.AssetPathToGUID(scene.Path) : null);
+                    ?? (Native.IsReady && !string.IsNullOrEmpty(scene.Path) ? EditorHooks.Current.AssetPathToGUID(scene.Path) : null);
                 loaded.Add((scene, ParseGuidWords(guid), order++));
             }
             loaded.Sort((a, b) =>
@@ -1254,7 +1254,7 @@ namespace UnityEngine
 
         /// <summary>The built-in lighting data (the default sky's ambient probe and reflection)
         /// that scenes made in this release point at.</summary>
-        static readonly ObjectRef s_BuiltinLightingData = UnityEditor.LightingDataAsset.BuiltinDefault;
+        static readonly ObjectRef s_BuiltinLightingData = SceneConstants.BuiltinLightingDataDefault;
         const string BuiltinExtra = "0000000000000000f000000000000000";
         /// <summary>The built-in default skybox material.</summary>
         const long DefaultSkyboxFileId = 10304;

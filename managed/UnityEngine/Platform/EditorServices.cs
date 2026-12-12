@@ -445,7 +445,7 @@ namespace UnityEngine.Analytics
         {
             EditorServiceSettings.Ensure();
             if (!EditorServiceSettings.Configured) return false;
-            if (Compat.OfflineLegacyAnalyticsMeasured && !UnityEditor.CloudProjectSettings.projectBound) return true;
+            if (Compat.OfflineLegacyAnalyticsMeasured && !EditorHooks.Current.IsCloudProjectBound) return true;
             Stubs.NotImplemented("Analytics with Unity services enabled in project settings");
             return false;
         }

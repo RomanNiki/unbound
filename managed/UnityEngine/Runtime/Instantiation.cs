@@ -42,7 +42,7 @@ namespace Unbound.Runtime
             }
             clone.m_Name = original is Shader ? original.m_Name : original.m_Name + "(Clone)";
             // A clip copy wakes once named (Unity 6000.0.71f1, tests/projects/animatorapi stream.instantiateClip).
-            if (clone is AnimationClip clip) UnityEditor.AnimationUtility.ClipAwake(clip);
+            if (clone is AnimationClip clip) EditorHooks.Current.ClipAwake(clip);
             return clone;
         }
 
@@ -187,13 +187,13 @@ namespace Unbound.Runtime
                             ? targetSiblingIndex
                             : data.Roots.Count;
                         data.Roots.Insert(insertAt, cloneGo);
-                        UnityEditor.EditorApplication.MarkHierarchyDirty(cloneGo);
+                        EditorHooks.Current.MarkHierarchyDirty(cloneGo);
                         SceneRegistry.BumpHierarchyRevisionFor(cloneGo);
                     }
                     cloneRoot.InitializePoseSnapshot();
                     cloneRoot.MarkChanged(deferDirty: false);
-                    UnityEditor.GameObjectUtility.EnsureUniqueNameForSibling(cloneGo);
-                    UnityEditor.Undo.RegisterCreatedObjectUndo(cloneGo, undoName);
+                    EditorHooks.Current.EnsureUniqueNameForSibling(cloneGo);
+                    EditorHooks.Current.RegisterCreatedObjectUndo(cloneGo, undoName);
                     result[i] = cloneGo;
                 }
             }
@@ -318,7 +318,7 @@ namespace Unbound.Runtime
             var rootClone = clone.Root;
             // A copy a project's importer makes (on its own or under one of the importer's GameObjects)
             // is part of the asset, as GameObjects the importer creates are: in no scene, never awake.
-            bool asset = ScriptedImports.Importing && (parent == null || parent.m_GameObject.m_IsPrefabAsset);
+            bool asset = EditorHooks.Current.IsScriptedImporting && (parent == null || parent.m_GameObject.m_IsPrefabAsset);
             if (asset) scene = default;
             foreach (var (_, dst) in clone.Pairs)
                 if (dst is Transform moved)
@@ -341,7 +341,7 @@ namespace Unbound.Runtime
                             if (targetScene != null)
                             {
                                 targetScene.Roots.Add(clone.RootGo);
-                                UnityEditor.EditorApplication.MarkHierarchyDirty(clone.RootGo);
+                                EditorHooks.Current.MarkHierarchyDirty(clone.RootGo);
                                 SceneRegistry.BumpHierarchyRevisionFor(clone.RootGo);
                             }
                         }
@@ -380,7 +380,7 @@ namespace Unbound.Runtime
             root.RecordHierarchyParentChange(null, parent);
             if (!parent.m_GameObject.m_IsPrefabAsset && !SceneRegistry.IsDetached(parent.m_GameObject.m_Scene))
             {
-                UnityEditor.EditorApplication.MarkHierarchyDirty(root.m_GameObject);
+                EditorHooks.Current.MarkHierarchyDirty(root.m_GameObject);
                 SceneRegistry.BumpHierarchyRevisionFor(root.m_GameObject);
             }
         }
@@ -798,7 +798,7 @@ namespace Unbound.Runtime
                 parent.m_Children.Remove(root.m_Transform);
                 root.m_Transform.m_Parent = null;
                 root.m_Transform.RecordHierarchyParentChange(parent, null, destroying: true);
-                UnityEditor.EditorApplication.MarkHierarchyDirty(root);
+                EditorHooks.Current.MarkHierarchyDirty(root);
                 SceneRegistry.BumpHierarchyRevisionFor(root);
                 // The notification can still see and move the removed wrappers. Each one has
                 // already lost its packed hierarchy, independently of the links it retains.

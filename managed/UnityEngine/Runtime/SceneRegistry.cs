@@ -45,7 +45,7 @@ namespace Unbound.Runtime
         /// <summary>Snapshot of the scene's serialized Edit-mode hierarchy and component
         /// state when opened or last saved, so <see cref="EditorSession"/> detects unmarked
         /// in-memory Edit-mode mutations before reloading from disk.</summary>
-        internal EditorSession.EditModeSnapshot EditModeSnapshot;
+        internal object EditModeSnapshot;
         /// <summary>The scene's Lighting Settings (its LightmapSettings' m_LightingSettings, or
         /// what UnityEditor.Lightmapping assigned since); null: none.</summary>
         internal LightingSettings LightingSettings;
@@ -68,7 +68,7 @@ namespace Unbound.Runtime
         internal bool IsPreview;
         /// <summary>The scene's culling mask (DefaultSceneCullingMask for normal scenes; an allocated
         /// bit in 0..59 for preview scenes when allocated).</summary>
-        internal ulong CullingMask = UnityEditor.SceneManagement.SceneCullingMasks.DefaultSceneCullingMask;
+        internal ulong CullingMask = SceneConstants.DefaultSceneCullingMask;
         /// <summary>A scene EditorSceneManager.CreateSceneAsset builds to write a new scene file:
         /// its render settings name no skybox material (tests/projects/projectwindowutil
         /// create.scene).</summary>
@@ -250,7 +250,7 @@ namespace Unbound.Runtime
                 ObjectDispatch.Destroyed(c);
                 c.OnEngineDestroy();
                 ObjectRegistry.Unregister(c);
-                UnityEditor.EditorUtility.ForgetDestroyed(c.m_InstanceID);
+                EditorHooks.Current.ForgetDestroyed(c.m_InstanceID);
                 DestroyEmptyHelperGameObject(go);
             }
 
@@ -450,7 +450,7 @@ namespace Unbound.Runtime
                 if (!Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured)
                     RenderSettings.RefreshBaseline(Active);
                 if (Compat.NewObjectDocumentsMeasured)
-                    Active.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
+                    Active.LightingDataRef = SceneConstants.BuiltinLightingDataDefault;
             }
             return Active;
         }
@@ -570,7 +570,7 @@ namespace Unbound.Runtime
             {
                 scene.Roots.Add(go);
                 BumpHierarchyRevisionFor(go);
-                UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+                EditorHooks.Current.MarkHierarchyDirty(go);
             }
         }
 
@@ -580,7 +580,7 @@ namespace Unbound.Runtime
             if (scene?.Roots.Remove(go) == true)
             {
                 BumpHierarchyRevisionFor(go);
-                UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+                EditorHooks.Current.MarkHierarchyDirty(go);
             }
         }
 
@@ -590,7 +590,7 @@ namespace Unbound.Runtime
             SetSceneRecursive(go.m_Transform, scene.Handle);
             scene.Roots.Add(go);
             BumpHierarchyRevisionFor(go);
-            UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+            EditorHooks.Current.MarkHierarchyDirty(go);
         }
 
         // Measured root ownership combination, tests/projects/hiddenflags on 6000.0.71f1.
