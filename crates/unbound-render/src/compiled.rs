@@ -2,18 +2,29 @@
 //! block, filled by name with Unity's built-in variables, the material's properties and global
 //! shader properties.
 use super::dots::ByteWriter;
-use super::pipelines::{
+use crate::pipelines::{
     DRAW_SLOT, OutputKind, PipelineKey, create_pipeline, create_pipeline_native_stages,
+};
+use crate::protocol::{
+    PropName,
+    owned::{Material, PropertyValue},
 };
 use crate::shaderlab::{PropertyDefault, ShaderLab};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
-use unbound_assets::color::gamma_to_linear;
-use unbound_runtime::render_protocol::{
-    PropName,
-    owned::{Material, PropertyValue},
-};
-use unbound_shaders::{Compiled, Program, Scalar, Settings, ShaderCompiler, TextureDim};
+#[cfg(feature = "runtime-shader-compile")]
+use unbound_shaders::ShaderCompiler;
+use unbound_shaders::bundle::PrecompiledShaderIndex;
+use unbound_shaders::{Compiled, Program, Scalar, Settings, TextureDim};
+
+#[inline]
+fn gamma_to_linear(s: f32) -> f32 {
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 /// Per-binding metadata precomputed once per compiled program for packing draw uniforms and
 /// sharing both standalone bound constant buffers and pass-wide/global bindings across draws.
@@ -556,7 +567,7 @@ impl GpuInstancingLayout {
         if self.has_unsupported_field || count == 0 || count > self.max_count {
             return false;
         }
-        if flags & unbound_runtime::render_commands::INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0 {
+        if flags & crate::commands::INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0 {
             self.has_terrain_patch_data
         } else {
             self.has_object_to_world
@@ -1295,7 +1306,9 @@ pub(crate) fn shader_runtime_checks() -> wgpu::ShaderRuntimeChecks {
 
 /// Compiled programs and this frame's uniform blocks.
 pub struct CompiledPrograms {
+    #[cfg(feature = "runtime-shader-compile")]
     compiler: Option<ShaderCompiler>,
+    precompiled: Option<Arc<PrecompiledShaderIndex>>,
     programs: Vec<ProgramGpu>,
     ids: HashMap<usize, u32>,
     /// Variants that failed (program, keywords, linear, uav texture formats).
@@ -1324,7 +1337,7 @@ pub struct CompiledPrograms {
     /// when calling `create_render_pipeline_native_stages`.
     native_placeholder: Option<wgpu::ShaderModule>,
     /// Persistent Vulkan pipeline cache shared with the active device.
-    pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
+    pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
 }
 
 /// What a draw's uniform block is filled from.
@@ -1369,7 +1382,7 @@ pub struct DrawValues<'a, 'buffers> {
     /// Global shader properties (`Shader.SetGlobal*`, lights, ambient).
     pub globals: &'a [(PropName, PropertyValue)],
     /// Where each global property is in `globals`.
-    pub globals_index: &'a unbound_runtime::render_protocol::owned::NameIndex,
+    pub globals_index: &'a crate::protocol::owned::NameIndex,
     /// Monotonic revision incremented whenever `globals` changes.
     pub globals_revision: u64,
     /// Monotonic revision incremented whenever any GPU texture is created, resized or removed.
@@ -1481,7 +1494,7 @@ fn program_output_kinds(program: &Compiled, wgsl: &str) -> [Option<OutputKind>; 
         }
         return kinds;
     }
-    super::pipelines::fragment_output_kinds(wgsl)
+    crate::pipelines::fragment_output_kinds(wgsl)
 }
 
 fn dynamic_uniform() -> wgpu::BindingType {
@@ -1494,6 +1507,7 @@ fn dynamic_uniform() -> wgpu::BindingType {
 
 impl CompiledPrograms {
     pub fn new(settings: Option<Settings>) -> CompiledPrograms {
+        #[cfg(feature = "runtime-shader-compile")]
         let compiler = settings.and_then(|s| match ShaderCompiler::new(s) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -1501,8 +1515,12 @@ impl CompiledPrograms {
                 None
             }
         });
+        #[cfg(not(feature = "runtime-shader-compile"))]
+        let _ = settings;
         CompiledPrograms {
+            #[cfg(feature = "runtime-shader-compile")]
             compiler,
+            precompiled: None,
             programs: Vec::new(),
             ids: HashMap::default(),
             failed: HashSet::default(),
@@ -1524,10 +1542,21 @@ impl CompiledPrograms {
 
     pub fn with_pipeline_cache(
         mut self,
-        pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
+        pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
     ) -> Self {
         self.pipeline_cache = pipeline_cache;
         self
+    }
+
+    /// Attaches a host-precompiled shader bundle (`shaders.ushader`) for zero-compiler mobile
+    /// lookups (checked before any runtime compiler).
+    pub fn with_precompiled(mut self, precompiled: Arc<PrecompiledShaderIndex>) -> Self {
+        self.precompiled = Some(precompiled);
+        self
+    }
+
+    pub fn precompiled(&self) -> Option<&Arc<PrecompiledShaderIndex>> {
+        self.precompiled.as_ref()
     }
 
     /// Enumerate source keyword choices through the same compiler used for ordinary draws.
@@ -1536,14 +1565,22 @@ impl CompiledPrograms {
         program: &Program,
         linear: bool,
     ) -> Result<unbound_shaders::KeywordVariants, String> {
-        let compiler = self
-            .compiler
-            .as_mut()
-            .ok_or("shader compiler is unavailable")?;
-        compiler
-            .pragmas(program, linear)
-            .map(|p| p.variants())
-            .map_err(|e| format!("{e:#}"))
+        #[cfg(feature = "runtime-shader-compile")]
+        {
+            let compiler = self
+                .compiler
+                .as_mut()
+                .ok_or("shader compiler is unavailable")?;
+            compiler
+                .pragmas(program, linear)
+                .map(|p| p.variants())
+                .map_err(|e| format!("{e:#}"))
+        }
+        #[cfg(not(feature = "runtime-shader-compile"))]
+        {
+            let _ = (program, linear);
+            Err("shader compiler is unavailable in precompiled-only builds".to_string())
+        }
     }
 
     /// Diagnostic counts, queried explicitly by the cold shader warm-up probe.
@@ -1591,7 +1628,6 @@ impl CompiledPrograms {
         main_texture_layout: &wgpu::BindGroupLayout,
         uav_texture_formats: &[(u32, String)],
     ) -> Option<u32> {
-        let compiler = self.compiler.as_mut()?;
         let mut uav_formats = uav_texture_formats.to_vec();
         uav_formats.sort();
         let failure = (
@@ -1603,23 +1639,71 @@ impl CompiledPrograms {
         if self.failed.contains(&failure) {
             return None;
         }
-        let program = match compiler.compile_with_uav_formats(
-            source,
-            keywords,
-            linear,
-            &uav_formats,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(
-                    "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {e:#}",
-                    if keywords.is_empty() {
-                        "none".to_string()
-                    } else {
-                        keywords.join(" ")
+        let program = if let Some(bundle) = self.precompiled.as_ref() {
+            match bundle.lookup_graphics(shader, source, keywords, linear, &uav_formats) {
+                Some(p) => p,
+                None => {
+                    #[cfg(feature = "runtime-shader-compile")]
+                    {
+                        let compiler = self.compiler.as_mut()?;
+                        match compiler.compile_with_uav_formats(
+                            source,
+                            keywords,
+                            linear,
+                            &uav_formats,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {e:#}",
+                                    if keywords.is_empty() {
+                                        "none".to_string()
+                                    } else {
+                                        keywords.join(" ")
+                                    }
+                                );
+                                self.failed.insert(failure);
+                                return None;
+                            }
+                        }
                     }
-                );
-                self.failed.insert(failure);
+                    #[cfg(not(feature = "runtime-shader-compile"))]
+                    {
+                        tracing::warn!(
+                            "shader `{shader}` (keywords: {}): no precompiled variant in bundle, so it draws with the error shader",
+                            if keywords.is_empty() {
+                                "none".to_string()
+                            } else {
+                                keywords.join(" ")
+                            }
+                        );
+                        self.failed.insert(failure);
+                        return None;
+                    }
+                }
+            }
+        } else {
+            #[cfg(feature = "runtime-shader-compile")]
+            {
+                let compiler = self.compiler.as_mut()?;
+                match compiler.compile_with_uav_formats(source, keywords, linear, &uav_formats) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(
+                            "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {e:#}",
+                            if keywords.is_empty() {
+                                "none".to_string()
+                            } else {
+                                keywords.join(" ")
+                            }
+                        );
+                        self.failed.insert(failure);
+                        return None;
+                    }
+                }
+            }
+            #[cfg(not(feature = "runtime-shader-compile"))]
+            {
                 return None;
             }
         };
@@ -1832,7 +1916,7 @@ impl CompiledPrograms {
                 None,
             )
         };
-        let vertex_stream_mask = super::pipelines::vertex_stream_mask(
+        let vertex_stream_mask = crate::pipelines::vertex_stream_mask(
             &program.vertex,
             program.vertex_inputs,
             program.extra_vertex_inputs,
@@ -1955,6 +2039,7 @@ impl CompiledPrograms {
 
     /// The shader compiler (compute kernels compile through it too); none when shaders cannot
     /// compile on this machine.
+    #[cfg(feature = "runtime-shader-compile")]
     pub fn compiler(&mut self) -> Option<&mut ShaderCompiler> {
         self.compiler.as_mut()
     }
@@ -2022,7 +2107,7 @@ impl CompiledPrograms {
         extra: &[Option<wgpu::TextureFormat>; 7],
     ) -> bool {
         let program = &self.programs[id as usize].program;
-        super::pipelines::output_mismatch(
+        crate::pipelines::output_mismatch(
             first,
             extra,
             program_output_kinds(program, &program.fragment),
@@ -2059,7 +2144,7 @@ impl CompiledPrograms {
         if let Some(native) = &gpu.native_stages {
             let kinds = program_output_kinds(&gpu.program, &gpu.program.fragment);
             if let Some((location, kind, format)) =
-                super::pipelines::output_mismatch(key.format, &key.extra, kinds)
+                crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
             {
                 return Err(format!(
                     "its output {location} ({kind:?}) cannot be written into a {format:?} target"
@@ -2089,28 +2174,41 @@ impl CompiledPrograms {
         // drawn with the program's colors alone, or not at all on a device that refuses it.
         if key.depth.is_none()
             && gpu.depthless.is_none()
-            && super::pipelines::writes_depth(&gpu.program.fragment)
+            && crate::pipelines::writes_depth(&gpu.program.fragment)
         {
-            let device_type = unbound_runtime::graphics_device::get();
+            let device_type = unbound_graphics::current_device();
             gpu.depthless = Some(if device_type.draws_depth_output_without_depth_buffer() {
-                unbound_shaders::without_depth_output(&gpu.program.fragment)
-                    .map_err(|e| format!("its depth output cannot be left out: {e:#}"))
-                    .and_then(|found| found.ok_or_else(|| "it has no depth output".to_string()))
-                    .map(|(wgsl, entry)| Depthless {
-                        // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
-                        // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
-                        module: unsafe {
-                            device.create_shader_module_trusted(
-                                wgpu::ShaderModuleDescriptor {
-                                    label: Some(&format!("{} (fragment, no depth)", gpu.shader)),
-                                    source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                                },
-                                shader_runtime_checks(),
-                            )
-                        },
-                        entry,
-                        wgsl,
-                    })
+                let stripped = if let Some((wgsl, entry)) = &gpu.program.fragment_without_depth {
+                    Ok((wgsl.clone(), entry.clone()))
+                } else {
+                    #[cfg(feature = "runtime-shader-compile")]
+                    {
+                        unbound_shaders::without_depth_output(&gpu.program.fragment)
+                            .map_err(|e| format!("its depth output cannot be left out: {e:#}"))
+                            .and_then(|found| {
+                                found.ok_or_else(|| "it has no depth output".to_string())
+                            })
+                    }
+                    #[cfg(not(feature = "runtime-shader-compile"))]
+                    {
+                        Err("depth-stripped fragment variant was not precompiled".to_string())
+                    }
+                };
+                stripped.map(|(wgsl, entry)| Depthless {
+                    // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
+                    // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
+                    module: unsafe {
+                        device.create_shader_module_trusted(
+                            wgpu::ShaderModuleDescriptor {
+                                label: Some(&format!("{} (fragment, no depth)", gpu.shader)),
+                                source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                            },
+                            shader_runtime_checks(),
+                        )
+                    },
+                    entry,
+                    wgsl,
+                })
             } else {
                 Err(format!(
                     "it writes depth into a target without a depth buffer, for which the {device_type} device makes no pipeline"
@@ -2129,9 +2227,9 @@ impl CompiledPrograms {
             ),
         };
         // Each output a target takes must be of its scalar type (an integer target integers).
-        let kinds = super::pipelines::fragment_output_kinds(wgsl);
+        let kinds = crate::pipelines::fragment_output_kinds(wgsl);
         if let Some((location, kind, format)) =
-            super::pipelines::output_mismatch(key.format, &key.extra, kinds)
+            crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
         {
             return Err(format!(
                 "its output {location} ({kind:?}) cannot be written into a {format:?} target"
@@ -2144,8 +2242,8 @@ impl CompiledPrograms {
             (fragment, entry),
             key,
             vertex_stream_mask,
-            super::pipelines::fragment_outputs(wgsl),
-            super::pipelines::can_omit_fragment_for_depth_only(wgsl),
+            crate::pipelines::fragment_outputs(wgsl),
+            crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
             self.pipeline_cache.as_deref(),
         );
         gpu.pipelines.insert(key, pipeline.clone());
@@ -2238,7 +2336,7 @@ impl CompiledPrograms {
         &mut self,
         id: u32,
         offsets: &DrawOffsets,
-        batch: &unbound_runtime::render_commands::InstancedBatch,
+        batch: &crate::commands::InstancedBatch,
         floats: &[f32],
         values: &DrawValues,
     ) {
@@ -2380,7 +2478,7 @@ impl CompiledPrograms {
         &mut self,
         id: u32,
         offsets: &DrawOffsets,
-        draw: &unbound_runtime::render_commands::DotsDraw,
+        draw: &crate::commands::DotsDraw,
         visible: &[u32],
         overrides: &[(PropName, PropertyValue)],
         buffer_size: u64,
@@ -3264,7 +3362,7 @@ impl GlobalSlot {
     fn find<'g>(
         &self,
         globals: &'g [(PropName, PropertyValue)],
-        index: &unbound_runtime::render_protocol::owned::NameIndex,
+        index: &crate::protocol::owned::NameIndex,
         name: PropName,
     ) -> Option<&'g PropertyValue> {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3527,13 +3625,13 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
     plan: &[Source],
     bindings: &ProgramBindings,
     layout: &GpuInstancingLayout,
-    batch: &unbound_runtime::render_commands::InstancedBatch,
+    batch: &crate::commands::InstancedBatch,
     floats: &[f32],
     values: &DrawValues,
     out: &mut W,
     map: impl Fn(u32) -> Option<usize>,
 ) {
-    use unbound_runtime::render_commands::{
+    use crate::commands::{
         INSTANCED_BATCH_HAS_LIGHTMAP_ST, INSTANCED_BATCH_HAS_LOD_FADE,
         INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA,
     };
@@ -5140,6 +5238,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let desktop = wgpu::Limits {
             max_uniform_buffer_binding_size: 65536,
@@ -5401,6 +5500,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         fill_over_block_matches(&program, "Bound", &BOUND);
     }
@@ -5462,6 +5562,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let tiles: Vec<u8> = (0..24)
             .flat_map(|i| (i as f32 + 0.5).to_le_bytes())
@@ -5750,7 +5851,7 @@ mod tests {
     /// where it is as it is set again (and as other globals are added).
     #[test]
     fn a_global_slot_follows_the_globals_as_they_are_added_and_set() {
-        use unbound_runtime::render_protocol::owned::NameIndex;
+        use crate::protocol::owned::NameIndex;
         let slot = GlobalSlot::default();
         let mut globals: Vec<(PropName, PropertyValue)> = Vec::new();
         let mut index = NameIndex::default();
@@ -5834,6 +5935,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let size = |name: PropName| (name == "_MainTex").then_some((64, 32));
         let globals_index = Default::default();
@@ -6136,6 +6238,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -6448,6 +6551,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -6466,7 +6570,7 @@ mod tests {
             PropName::from("_G"),
             PropertyValue::Vector([4.0, 3.0, 2.0, 1.0]),
         )];
-        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index = crate::protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
         let small = |name: PropName| match name.as_str() {
             "_Detail" => Some((64, 32)),
@@ -6726,6 +6830,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
 
         let plan: Vec<Source> = program
@@ -6779,7 +6884,7 @@ mod tests {
                 },
             ),
         ];
-        let mut globals_index1 = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index1 = crate::protocol::owned::NameIndex::default();
         globals_index1.refresh(&globals1);
         let size = |_: PropName| None;
         let none_cb = |_: PropName| None;
@@ -6955,7 +7060,7 @@ mod tests {
                 },
             ),
         ];
-        let mut globals_index2 = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index2 = crate::protocol::owned::NameIndex::default();
         globals_index2.refresh(&globals2);
         let v4 = DrawValues {
             globals: &globals2,
@@ -7110,6 +7215,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -7159,7 +7265,7 @@ mod tests {
             ),
         ];
         let globals: Vec<(PropName, PropertyValue)> = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals_index = crate::protocol::owned::NameIndex::default();
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
         let values = DrawValues {
@@ -7243,7 +7349,7 @@ mod tests {
         };
         let lab = ShaderLab::default();
         let globals = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals_index = crate::protocol::owned::NameIndex::default();
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
         let base = DrawValues {
@@ -7460,6 +7566,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -7477,7 +7584,7 @@ mod tests {
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
         let globals = vec![(PropName::from("_Glob"), PropertyValue::Float(7.5))];
-        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index = crate::protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
@@ -7691,6 +7798,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -7702,7 +7810,7 @@ mod tests {
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
         let globals = vec![(PropName::from("_Glob"), PropertyValue::Float(3.25))];
-        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index = crate::protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
@@ -7808,6 +7916,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -7835,7 +7944,7 @@ mod tests {
                 data: vec![20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0].into(),
             },
         )];
-        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index = crate::protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
@@ -8054,6 +8163,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -8084,7 +8194,7 @@ mod tests {
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
         let globals = vec![(PropName::from("_Gain"), PropertyValue::Float(2.0))];
-        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let mut globals_index = crate::protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
@@ -8174,7 +8284,7 @@ mod tests {
         let material = Material::default();
         let lab = ShaderLab::default();
         let globals = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals_index = crate::protocol::owned::NameIndex::default();
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
         let ident = [
@@ -8228,7 +8338,7 @@ mod tests {
 
     #[test]
     fn gpu_instancing_layout_writes_matrices_lightmaps_terrain_and_custom_props() {
-        use unbound_runtime::render_commands::{
+        use crate::commands::{
             ArenaRange, INSTANCED_BATCH_HAS_LIGHTMAP_ST, INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA,
             InstancedBatch,
         };
@@ -8361,6 +8471,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
 
         let layout = GpuInstancingLayout::of(&program);
@@ -8402,7 +8513,7 @@ mod tests {
         ));
         let lab = ShaderLab::default();
         let globals = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals_index = crate::protocol::owned::NameIndex::default();
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
         let ident = [
@@ -8546,6 +8657,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -8558,7 +8670,7 @@ mod tests {
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, true);
         let globals = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals_index = crate::protocol::owned::NameIndex::default();
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
         let ident = [
@@ -8688,7 +8800,7 @@ mod tests {
 
         // Control 4: allow_identity_cache=false (used by GPU-instanced draws that mutate
         // uniform slots in place after push) must allocate distinct slots even for identical inputs.
-        let empty_dots = crate::render::dots::DotsLayout::default();
+        let empty_dots = crate::dots::DotsLayout::default();
         let (o_no_id_1, _) = push_program_uniforms_with_hints(
             0,
             &program,
@@ -8806,6 +8918,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -8813,7 +8926,7 @@ mod tests {
             .map(|u| Source::of(&u.name))
             .collect();
         let layout = ProgramBindings::of(&program, &plan);
-        let dots = crate::render::dots::DotsLayout::of(&program);
+        let dots = crate::dots::DotsLayout::of(&program);
         assert!(layout.bindings[0].has_dots_metadata);
         assert!(!layout.bindings[0].has_per_draw_dots);
         assert!(layout.bindings[1].is_standalone_dots_visibility);
@@ -8823,7 +8936,7 @@ mod tests {
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, true);
         let globals = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals_index = crate::protocol::owned::NameIndex::default();
         let tex_size = |_: PropName| None;
         let cb = |_: PropName| None;
         let ident = [
@@ -9007,6 +9120,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
 
         let instanced = GpuInstancingLayout::of(&make(vec![o2w.clone(), prev_array]));

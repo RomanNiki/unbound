@@ -5,15 +5,14 @@ use std::sync::mpsc;
 
 fn new_gpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter =
-        crate::render::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .ok()?;
-    crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    let adapter = crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .ok()?;
+    crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
 }
 
 fn read_u32_buffer(
@@ -95,7 +94,7 @@ fn read_rgba8_pixel(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Text
 
 #[test]
 fn coalesced_compute_passes_preserve_chained_buffer_hazards() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -195,7 +194,7 @@ fn coalesced_compute_passes_preserve_chained_buffer_hazards() {
 
 #[test]
 fn discarded_attachment_triggers_zero_init_fixup_before_sampling() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -416,7 +415,7 @@ fn discarded_attachment_triggers_zero_init_fixup_before_sampling() {
 
 #[test]
 fn rebinding_group0_dynamic_offset_preserves_higher_bind_groups() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -660,7 +659,7 @@ fn rebinding_group0_dynamic_offset_preserves_higher_bind_groups() {
 
 #[test]
 fn indirect_draw_and_neighboring_passes_preserve_ordering() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -823,7 +822,7 @@ fn indirect_draw_and_neighboring_passes_preserve_ordering() {
 
 #[test]
 fn coalesced_compute_passes_flush_storage_texture_before_sampling() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -948,10 +947,10 @@ fn coalesced_compute_passes_flush_storage_texture_before_sampling() {
 
 #[test]
 fn coalesced_compute_pass_followed_by_timestamp_pass_transitions_cleanly() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let Ok(adapter) =
-        crate::render::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
@@ -964,7 +963,7 @@ fn coalesced_compute_pass_followed_by_timestamp_pass_transitions_cleanly() {
         return;
     }
     let Ok((device, queue)) =
-        crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: wgpu::Features::TIMESTAMP_QUERY,
             ..Default::default()
         }))
@@ -1056,7 +1055,7 @@ fn coalesced_compute_pass_followed_by_timestamp_pass_transitions_cleanly() {
 
 #[test]
 fn multi_slice_3d_discard_and_load_in_same_render_pass_does_not_panic() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -1137,7 +1136,7 @@ fn multi_slice_3d_discard_and_load_in_same_render_pass_does_not_panic() {
 
 #[test]
 fn concurrent_compute_interleaved_raw_waw_war_hazards_preserve_order() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -1264,7 +1263,7 @@ fn concurrent_compute_interleaved_raw_waw_war_hazards_preserve_order() {
 
 #[test]
 fn concurrent_compute_indirect_dispatch_observes_written_args() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -1353,7 +1352,7 @@ fn concurrent_compute_indirect_dispatch_observes_written_args() {
 
 #[test]
 fn render_pass_cached_dynamic_offset_rebind_updates_each_draw() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -1528,7 +1527,7 @@ fn render_pass_cached_dynamic_offset_rebind_updates_each_draw() {
 
 #[test]
 fn metal_stage_in_and_unaligned_fallback_render_exact_vertices() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -1809,7 +1808,7 @@ fn fs() -> @location(0) vec4<f32> {
 
 #[test]
 fn sizes_slot_invalidated_when_other_pipeline_overwrites_buffer_slot() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };
@@ -2169,7 +2168,7 @@ fn fs() -> @location(0) vec4<f32> {
 
 #[test]
 fn concurrent_compute_storage_texture_rebind_and_same_group_barriers() {
-    let _guard = crate::render::gpu_test_lock();
+    let _guard = crate::gpu_test_lock();
     let Some((device, queue)) = new_gpu_device() else {
         return;
     };

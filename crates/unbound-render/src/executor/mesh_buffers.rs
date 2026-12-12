@@ -1,7 +1,7 @@
 //! Translate mesh-owned GPU streams into the renderer's interleaved layout after a write.
 //! Layouts, pipelines and bindings live with the mesh; unchanged draws do no conversion work.
 use super::{Op, UnityRenderer, compute::DispatchOp};
-use unbound_runtime::render_protocol::commands::MeshBuffers;
+use crate::protocol::commands::MeshBuffers;
 
 struct Conversion {
     source: u64,
@@ -227,7 +227,7 @@ impl UnityRenderer {
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
                     cache: self.pipeline_cache.as_deref().map(
-                        crate::render::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+                        crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
                     ),
                 });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

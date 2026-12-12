@@ -1,7 +1,7 @@
 //! Shared staging storage and non-blocking asynchronous GPU readbacks.
 use super::*;
+use crate::protocol::{AsyncReadbackPoll, TextureReadOptions};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use unbound_runtime::render_protocol::{AsyncReadbackPoll, TextureReadOptions};
 
 // Reuse staging storage across nearby reads, then release its high-water allocation after a
 // short idle span so occasional screenshots do not retain peak download memory indefinitely.

@@ -2,7 +2,7 @@
 //! are shared with `managed/UnityEngine/Graphics/RenderProtocol.cs`.
 #![allow(missing_docs)]
 
-pub use crate::render_commands as commands;
+pub use crate::commands;
 pub use unbound_shaders::materials::PropName;
 
 /// TexturePacket.depth_bits tag for 32-bit floating depth with an 8-bit stencil.

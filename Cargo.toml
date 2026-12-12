@@ -33,6 +33,7 @@ unbound-host = { path = "crates/unbound-host" }
 unbound-runtime = { path = "crates/unbound-runtime" }
 unbound-scene = { path = "crates/unbound-scene" }
 unbound-app = { path = "crates/unbound-app" }
+unbound-render = { path = "crates/unbound-render" }
 unbound-shaders = { path = "crates/unbound-shaders" }
 unbound-remote = { path = "crates/unbound-remote" }
 unbound-gi = { path = "crates/unbound-gi" }

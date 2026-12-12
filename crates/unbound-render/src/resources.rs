@@ -1,8 +1,8 @@
 //! GPU copies of the protocol's meshes and textures.
+use crate::protocol::{owned, texture_format};
 use bytemuck::{Pod, Zeroable};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
-use unbound_runtime::render_protocol::{owned, texture_format};
 
 /// Compact split vertex streams stored in 4 contiguous 16-byte-aligned sections inside a single
 /// mesh vertex buffer so depth-only, shadow, and motion-vector passes fetch only the attributes
@@ -214,10 +214,7 @@ pub struct GpuMesh {
 /// Packs a mesh's vertices into 4 contiguous SoA attribute sections inside `out_bytes`
 /// (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`) and rewrites its submeshes' indices.
 /// Packs `positions` into Section 0 (`PositionVertex`, 12 B/vert) of `out`.
-pub fn write_positions_section(
-    positions: &[unbound_runtime::render_protocol::Vector3],
-    out: &mut [u8],
-) {
+pub fn write_positions_section(positions: &[crate::protocol::Vector3], out: &mut [u8]) {
     let pos_dst: &mut [PositionVertex] = bytemuck::cast_slice_mut(out);
     for (dst, p) in pos_dst.iter_mut().zip(positions) {
         dst.position = [p.x, p.y, p.z];
@@ -227,8 +224,8 @@ pub fn write_positions_section(
 /// Packs `normals` and `tangents` into Section 2 (`NormalTangentVertex`, 28 B/vert) of `out`.
 pub fn write_normal_tangent_section(
     n: usize,
-    normals: &[unbound_runtime::render_protocol::Vector3],
-    tangents: &[unbound_runtime::render_protocol::Vector4],
+    normals: &[crate::protocol::Vector3],
+    tangents: &[crate::protocol::Vector4],
     out: &mut [u8],
 ) {
     let nt_dst: &mut [NormalTangentVertex] = bytemuck::cast_slice_mut(out);
@@ -323,8 +320,8 @@ fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
     let mut indices = Vec::with_capacity(mesh.indices.len());
     let mut submeshes = Vec::new();
     let all;
-    let packets: &[unbound_runtime::render_protocol::SubMeshPacket] = if mesh.submeshes.is_empty() {
-        all = [unbound_runtime::render_protocol::SubMeshPacket {
+    let packets: &[crate::protocol::SubMeshPacket] = if mesh.submeshes.is_empty() {
+        all = [crate::protocol::SubMeshPacket {
             index_start: 0,
             index_count: mesh.indices.len() as i32,
             topology: 0,
@@ -623,7 +620,7 @@ pub fn compare_function(f: i32) -> Option<wgpu::CompareFunction> {
 /// graphics device (`GraphicsDevice::depth_sample_fills_color`). The copy's own channels give
 /// it, since wgpu views have no channel swizzle.
 pub fn depth_copy_fills_color() -> bool {
-    unbound_runtime::graphics_device::get().depth_sample_fills_color()
+    unbound_graphics::current_device().depth_sample_fills_color()
 }
 
 /// Whether a depth copy has the four channels of a [`depth_copy_fills_color`] copy.
@@ -733,7 +730,7 @@ pub(crate) fn depth_texture_usage(samples: u32) -> wgpu::TextureUsages {
 }
 
 pub fn depth_format(device: &wgpu::Device, bits: i32) -> wgpu::TextureFormat {
-    use unbound_runtime::render_protocol::{DEPTH24_BITS, DEPTH32_STENCIL_BITS};
+    use crate::protocol::{DEPTH24_BITS, DEPTH32_STENCIL_BITS};
     match bits {
         16 => wgpu::TextureFormat::Depth16Unorm,
         DEPTH24_BITS => wgpu::TextureFormat::Depth24Plus,
@@ -1597,6 +1594,7 @@ pub fn texture_storage(t: &owned::Texture, samples: u32, caps: &NormFormatCaps) 
 /// A block-compressed packet as RGBA8, decoded as a GPU samples it (BC3 colour always in
 /// four-colour mode; colour codes sampled through an sRGB view in linear projects, the others
 /// linear; BC6H clamped to 0..1).
+#[cfg(feature = "desktop")]
 fn decode_blocks(t: &owned::Texture) -> owned::Texture {
     use unbound_assets::texture::{BlockFormat, decode_level_as_gpu};
     let format = match t.format {
@@ -1661,6 +1659,146 @@ fn decode_blocks(t: &owned::Texture) -> owned::Texture {
         format: if format.is_astc_hdr() {
             texture_format::RGBA_HALF
         } else if texture_format::block_color(t.format) {
+            texture_format::SRGB_RGBA8
+        } else {
+            texture_format::LINEAR_RGBA8
+        },
+        data,
+        ..t.clone()
+    }
+}
+
+/// Lightweight mobile block-compressed texture fallback using `texture2ddecoder` directly (no
+/// `unbound-assets` dependency). Handles ASTC, ETC1/ETC2/EAC, and BC1/BC3/BC4/BC5/BC7.
+#[cfg(not(feature = "desktop"))]
+fn decode_blocks(t: &owned::Texture) -> owned::Texture {
+    fn block_dims_bytes(code: i32) -> (u32, u32, usize) {
+        if let Some(u) = texture_format::astc_unity(code) {
+            let (bw, bh) = match u {
+                48 | 54 | 66 => (4, 4),
+                49 | 55 | 67 => (5, 5),
+                50 | 56 | 68 => (6, 6),
+                51 | 57 | 69 => (8, 8),
+                52 | 58 | 70 => (10, 10),
+                _ => (12, 12),
+            };
+            return (bw, bh, 16);
+        }
+        if let Some(u) = texture_format::etc_unity(code) {
+            let bytes = match u {
+                34 | 45 | 46 | 41 | 42 => 8,
+                _ => 16,
+            };
+            return (4, 4, bytes);
+        }
+        match code {
+            texture_format::BC1_COLOR | texture_format::BC1_DATA | texture_format::BC4 => (4, 4, 8),
+            _ => (4, 4, 16),
+        }
+    }
+
+    let (bw, bh, bpb) = block_dims_bytes(t.format);
+    let (width, height) = (t.width.max(1) as u32, t.height.max(1) as u32);
+    let mut data = Vec::new();
+    let mut offset = 0usize;
+    'faces: for _ in 0..packet_images(t) {
+        for level in 0..t.mip_count.max(1) as u32 {
+            let (w, h) = ((width >> level).max(1), (height >> level).max(1));
+            let depth = if t.dimension == 3 {
+                (t.layers.max(1) as u32 >> level).max(1)
+            } else {
+                1
+            };
+            let len = w.div_ceil(bw) as usize * h.div_ceil(bh) as usize * bpb;
+            for _ in 0..depth {
+                let Some(blocks) = t.data.get(offset..offset + len) else {
+                    break 'faces;
+                };
+                offset += len;
+                let mut bgra = vec![0u32; (w * h) as usize];
+                let ok = if texture_format::astc_unity(t.format).is_some() {
+                    texture2ddecoder::decode_astc(
+                        blocks,
+                        w as usize,
+                        h as usize,
+                        bw as usize,
+                        bh as usize,
+                        &mut bgra,
+                    )
+                    .is_ok()
+                } else if let Some(u) = texture_format::etc_unity(t.format) {
+                    match u {
+                        34 => {
+                            texture2ddecoder::decode_etc1(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                        45 => texture2ddecoder::decode_etc2_rgb(
+                            blocks, w as usize, h as usize, &mut bgra,
+                        )
+                        .is_ok(),
+                        46 => texture2ddecoder::decode_etc2_rgba1(
+                            blocks, w as usize, h as usize, &mut bgra,
+                        )
+                        .is_ok(),
+                        47 => texture2ddecoder::decode_etc2_rgba8(
+                            blocks, w as usize, h as usize, &mut bgra,
+                        )
+                        .is_ok(),
+                        41 => {
+                            texture2ddecoder::decode_eacr(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                        42 => texture2ddecoder::decode_eacr_signed(
+                            blocks, w as usize, h as usize, &mut bgra,
+                        )
+                        .is_ok(),
+                        43 => texture2ddecoder::decode_eacrg(
+                            blocks, w as usize, h as usize, &mut bgra,
+                        )
+                        .is_ok(),
+                        _ => texture2ddecoder::decode_eacrg_signed(
+                            blocks, w as usize, h as usize, &mut bgra,
+                        )
+                        .is_ok(),
+                    }
+                } else {
+                    match t.format {
+                        texture_format::BC1_COLOR | texture_format::BC1_DATA => {
+                            texture2ddecoder::decode_bc1(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                        texture_format::BC3_COLOR | texture_format::BC3_DATA => {
+                            texture2ddecoder::decode_bc3(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                        texture_format::BC4 => {
+                            texture2ddecoder::decode_bc4(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                        texture_format::BC5 => {
+                            texture2ddecoder::decode_bc5(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                        _ => {
+                            texture2ddecoder::decode_bc7(blocks, w as usize, h as usize, &mut bgra)
+                                .is_ok()
+                        }
+                    }
+                };
+                if ok {
+                    data.reserve((w * h * 4) as usize);
+                    for px in bgra {
+                        let [b, g, r, a] = px.to_le_bytes();
+                        data.extend_from_slice(&[r, g, b, a]);
+                    }
+                } else {
+                    data.resize(data.len() + (w * h * 4) as usize, 0);
+                }
+            }
+        }
+    }
+    owned::Texture {
+        format: if texture_format::block_color(t.format) {
             texture_format::SRGB_RGBA8
         } else {
             texture_format::LINEAR_RGBA8
@@ -1768,21 +1906,21 @@ fn resolve_block_packet(t: &owned::Texture, features: wgpu::Features) -> Option<
             && (t.dimension != 3 || volume_blocks(code, features))
     };
     if texture_format::etc_bc7_fallback(t.format) {
-        use unbound_assets::texture::BlockFormat;
-        let format =
-            BlockFormat::from_unity_format(texture_format::etc_unity(t.format).unwrap()).unwrap();
-        let size = |format: BlockFormat| {
+        let etc_bpb = match texture_format::etc_unity(t.format).unwrap_or(47) {
+            34 | 45 | 46 | 41 | 42 => 8usize,
+            _ => 16usize,
+        };
+        let size = |bpb: usize| {
             packet_images(t) as usize
                 * (0..t.mip_count.max(1) as u32)
                     .map(|level| {
-                        format.level_size(
-                            (t.width.max(1) as u32 >> level).max(1),
-                            (t.height.max(1) as u32 >> level).max(1),
-                        )
+                        let w = (t.width.max(1) as u32 >> level).max(1);
+                        let h = (t.height.max(1) as u32 >> level).max(1);
+                        w.div_ceil(4) as usize * h.div_ceil(4) as usize * bpb
                     })
                     .sum::<usize>()
         };
-        let native_size = size(format);
+        let native_size = size(etc_bpb);
         if upload(t.format) {
             let mut packet = t.clone();
             packet.format -= texture_format::ETC_BC7_OFFSET;
@@ -1795,7 +1933,7 @@ fn resolve_block_packet(t: &owned::Texture, features: wgpu::Features) -> Option<
             texture_format::BC7_DATA
         };
         if let Some(fallback) = t.data.get(native_size..)
-            && fallback.len() == size(BlockFormat::Bc7)
+            && fallback.len() == size(16)
             && upload(bc7)
         {
             return Some(owned::Texture {
@@ -2820,7 +2958,7 @@ mod tests {
     /// size, which their views, bindings and resolves need.
     #[test]
     fn only_plain_depth_targets_drop_their_color_image() {
-        let t = |format, depth_bits| unbound_runtime::render_protocol::owned::Texture {
+        let t = |format, depth_bits| crate::protocol::owned::Texture {
             format,
             depth_bits,
             ..Default::default()
@@ -2852,18 +2990,18 @@ mod tests {
     }
 
     use super::*;
-    use unbound_runtime::render_protocol::{SubMeshPacket, Vector3, Vector4};
+    use crate::protocol::{SubMeshPacket, Vector3, Vector4};
 
     #[cfg(target_os = "linux")]
     #[test]
     fn vulkan_multisample_color_has_only_requested_shader_access() {
-        let _gpu_lock = crate::render::gpu_test_lock();
+        let _gpu_lock = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .next()
         else {
@@ -2871,7 +3009,7 @@ mod tests {
             return;
         };
         let (device, _) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: adapter.features()
                     & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
                 required_limits: adapter.limits(),
@@ -3706,20 +3844,20 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_sampler_permits_anisotropic_nearest_mip_without_lod_bias() {
-        let _gpu_lock = crate::render::gpu_test_lock();
+        let _gpu_lock = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+            crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
                 .into_iter()
                 .next()
         else {
             return;
         };
         let (device, _queue) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("metal sampler nearest-mip test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: adapter.limits(),
@@ -3744,7 +3882,7 @@ mod tests {
         };
         let _sampler = create_sampler(&device, key, true, false);
         assert!(
-            crate::render::device::block_on(guard.pop()).is_none(),
+            crate::device::block_on(guard.pop()).is_none(),
             "Metal should allow Nearest mipmap filter with anisotropy_clamp > 1 at zero LOD bias"
         );
 
@@ -3759,7 +3897,7 @@ mod tests {
         };
         let _biased = device.create_sampler_with_texture_comparison(&desc, 1.0, [false; 3], false);
         assert!(
-            crate::render::device::block_on(guard.pop()).is_some(),
+            crate::device::block_on(guard.pop()).is_some(),
             "Metal must still reject nonzero sampler LOD bias"
         );
     }
@@ -4285,13 +4423,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_packed_wgpu_validation_rejects_mismatched_copies_resolves_and_pipelines() {
-        let _gpu_lock = crate::render::gpu_test_lock();
+        let _gpu_lock = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+            crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
                 .into_iter()
                 .next()
         else {
@@ -4299,7 +4437,7 @@ mod tests {
             return;
         };
         let (device, queue) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
             }))
@@ -4393,7 +4531,7 @@ mod tests {
             enc.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
             let _ = enc.finish();
             assert!(
-                crate::render::device::block_on(scope.pop()).is_some(),
+                crate::device::block_on(scope.pop()).is_some(),
                 "expected validation error for mismatched packed copy"
             );
         }
@@ -4424,7 +4562,7 @@ mod tests {
             }
             let _ = enc.finish();
             assert!(
-                crate::render::device::block_on(scope.pop()).is_some(),
+                crate::device::block_on(scope.pop()).is_some(),
                 "expected validation error for mismatched packed MSAA resolve"
             );
         }
@@ -4456,7 +4594,7 @@ mod tests {
             }
             let _ = enc.finish();
             assert!(
-                crate::render::device::block_on(scope.pop()).is_some(),
+                crate::device::block_on(scope.pop()).is_some(),
                 "expected validation error for mismatched packed pipeline"
             );
         }
@@ -4515,7 +4653,7 @@ mod tests {
             queue.submit([enc.finish()]);
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             assert!(
-                crate::render::device::block_on(scope.pop()).is_none(),
+                crate::device::block_on(scope.pop()).is_none(),
                 "expected valid matching packed draw, MSAA resolve, and copy to succeed"
             );
         }
@@ -4527,7 +4665,7 @@ mod tests {
             ColorUv123Vertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
             build_mesh_soa,
         };
-        use unbound_runtime::render_protocol::{SubMeshPacket, Vector3, Vector4, owned};
+        use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
 
         let v3 = |x, y, z| Vector3 { x, y, z };
         let v4 = |x, y, z, w| Vector4 { x, y, z, w };

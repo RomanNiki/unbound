@@ -1,0 +1,81 @@
+[package]
+name = "unbound-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared wgpu + CommandStream (RenderProtocol) Unity renderer for Desktop, Android, and iOS"
+
+[features]
+default = ["gpu", "runtime-shader-compile", "desktop"]
+gpu = ["dep:wgpu"]
+runtime-shader-compile = ["unbound-shaders/compile"]
+desktop = [
+    "gpu",
+    "dep:image",
+    "dep:unbound-assets",
+    "dep:unbound-project",
+]
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "equivalent"] }
+rustc-hash = "2"
+serde.workspace = true
+serde_json.workspace = true
+texture2ddecoder = "0.1"
+tracing.workspace = true
+unbound-audio.workspace = true
+unbound-compat.workspace = true
+unbound-graphics.workspace = true
+unbound-plugin-api.workspace = true
+unbound-shaders = { path = "../unbound-shaders", default-features = false }
+
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+unbound-assets = { path = "../unbound-assets", optional = true }
+unbound-project = { path = "../unbound-project", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "gles"], optional = true }
+ash = "0.38"
+khronos-egl = { version = "6", features = ["dynamic"] }
+libloading = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "dx12"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSGeometry", "NSProcessInfo", "NSRange", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLEvent",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-core-foundation",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan", "gles"], optional = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+tracing-subscriber.workspace = true

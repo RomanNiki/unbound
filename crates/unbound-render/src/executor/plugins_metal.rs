@@ -26,7 +26,7 @@
 //! a multisampled render texture's color and depth pointers are its samples. The screen's color
 //! texture is the renderer's 8-bit RGBA one; the macOS Editor's is BGRA (`format=80`).
 use super::UnityRenderer;
-use crate::render::resources::GpuTexture;
+use crate::resources::GpuTexture;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -40,7 +40,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use unbound_runtime::plugin_api;
+use unbound_plugin_api as plugin_api;
 use wgpu::hal::api::Metal;
 
 use plugin_api::metal::{
@@ -642,6 +642,15 @@ extern "C" fn render_buffer_from_handle(handle: Object) -> Object {
     handle
 }
 
+static RENDER_BUFFER_TEXTURE_RESOLVER: std::sync::OnceLock<fn(u64, u8) -> u64> =
+    std::sync::OnceLock::new();
+
+/// Installs the host callback used by Metal native plugins asking for a render buffer's texture
+/// outside an active plugin scope.
+pub fn set_render_buffer_texture_resolver(resolver: fn(u64, u8) -> u64) {
+    let _ = RENDER_BUFFER_TEXTURE_RESOLVER.set(resolver);
+}
+
 /// A render buffer's image: inside a callback from its scope (the renderer is busy running
 /// it), elsewhere from the renderer.
 fn render_buffer_image(buffer: Object, resolved: bool) -> Object {
@@ -664,7 +673,9 @@ fn render_buffer_image(buffer: Object, resolved: bool) -> Object {
         }
         return std::ptr::null_mut();
     }
-    unbound_runtime::state::backend().render_buffer_texture(handle, which as u8) as Object
+    RENDER_BUFFER_TEXTURE_RESOLVER
+        .get()
+        .map_or(std::ptr::null_mut(), |f| f(handle, which as u8) as Object)
 }
 
 extern "C" fn texture_from_render_buffer(buffer: Object) -> Object {
@@ -1071,10 +1082,10 @@ impl UnityRenderer {
         &mut self,
         handle: u64,
         native: u64,
-        info: &unbound_runtime::render_protocol::ExternalTextureInfo,
+        info: &crate::protocol::ExternalTextureInfo,
     ) -> Result<(), String> {
         use super::plugins::descriptor;
-        use unbound_runtime::render_protocol::owned;
+        use crate::protocol::owned;
         if native == 0 {
             return Err("the external Metal texture pointer is null".into());
         }
@@ -1143,7 +1154,7 @@ impl UnityRenderer {
         };
         let device = self.device.clone();
         self.generation += 1;
-        let gpu = crate::render::resources::upload_texture_with(
+        let gpu = crate::resources::upload_texture_with(
             &device,
             &self.queue,
             None,
@@ -1166,7 +1177,7 @@ impl UnityRenderer {
 /// formats shaders sample as floats (as `plugins::external_format` has OpenGL's). Others are
 /// refused.
 fn external_format(format: MTLPixelFormat) -> Option<(wgpu::TextureFormat, i32)> {
-    use unbound_runtime::render_protocol::texture_format as code;
+    use crate::protocol::texture_format as code;
     use wgpu::TextureFormat as F;
     Some(match format {
         MTLPixelFormat::RGBA8Unorm => (F::Rgba8Unorm, code::LINEAR_RGBA8),

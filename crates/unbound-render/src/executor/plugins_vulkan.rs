@@ -25,12 +25,13 @@
 //! skipped), swapchain configuration, `Recreate` access, and a render pass over the screen or
 //! several colors (EnsureInside events are then skipped).
 use super::UnityRenderer;
+use crate::commands::PluginCall;
 use ash::vk;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex};
-use unbound_runtime::plugin_api;
-use unbound_runtime::plugin_api::vulkan::{
+use unbound_plugin_api as plugin_api;
+use unbound_plugin_api::vulkan::{
     EventConfig, IUnityGraphicsVulkan, IUnityGraphicsVulkanV2, InitCallback, QueueCallback,
     UnityVulkanBuffer, UnityVulkanImage, UnityVulkanInstance, UnityVulkanRecordingState,
     render_pass_precondition::{DONT_CARE, ENSURE_INSIDE},
@@ -38,7 +39,6 @@ use unbound_runtime::plugin_api::vulkan::{
         OBSERVE_ONLY as ACCESS_OBSERVE_ONLY, PIPELINE_BARRIER as ACCESS_PIPELINE_BARRIER,
     },
 };
-use unbound_runtime::render_commands::PluginCall;
 use wgpu::hal::api::Vulkan;
 
 const V1_FUNCTIONS: IUnityGraphicsVulkan = IUnityGraphicsVulkan {
@@ -1436,7 +1436,7 @@ const TEXTURE_FORMAT_RGB9E5_FLOAT: i32 = 22;
 /// The packet's sampling kind for matching foreign storage. Borrowing never expands channels,
 /// decodes blocks or substitutes a fallback image; the descriptor keeps physical storage.
 fn foreign_texture_format(format: i32, linear: bool) -> Option<i32> {
-    use unbound_runtime::render_protocol::texture_format as F;
+    use crate::protocol::texture_format as F;
     Some(match format {
         4 | TEXTURE_FORMAT_BGRA32 => {
             if linear {
@@ -1488,7 +1488,7 @@ fn foreign_texture_storage_format(
     packet_format: i32,
     native_format: i32,
 ) -> wgpu::TextureFormat {
-    use unbound_runtime::render_protocol::texture_format as F;
+    use crate::protocol::texture_format as F;
     let physical = match native_format {
         TEXTURE_FORMAT_BGRA32 => wgpu::TextureFormat::Bgra8Unorm,
         TEXTURE_FORMAT_RGB9E5_FLOAT => wgpu::TextureFormat::Rgb9e5Ufloat,
@@ -1535,11 +1535,11 @@ fn validate_foreign_physical_storage(
 
 /// Borrowing cannot decode or expand storage when a device lacks an exact format.
 fn validate_foreign_texture_storage(
-    packet: &unbound_runtime::render_protocol::owned::Texture,
+    packet: &crate::protocol::owned::Texture,
     features: wgpu::Features,
-    caps: &crate::render::resources::NormFormatCaps,
+    caps: &crate::resources::NormFormatCaps,
 ) -> Result<(), String> {
-    use crate::render::resources::{block_format, can_upload_blocks, texture_storage};
+    use crate::resources::{block_format, can_upload_blocks, texture_storage};
     let storage = texture_storage(packet, 1, caps);
     if let Some(fallback) = storage.fallback {
         return Err(format!(
@@ -1608,10 +1608,10 @@ impl UnityRenderer {
         &mut self,
         handle: u64,
         native: u64,
-        info: &unbound_runtime::render_protocol::ExternalTextureInfo,
+        info: &crate::protocol::ExternalTextureInfo,
     ) -> Result<(), String> {
         use super::plugins::descriptor;
-        use unbound_runtime::render_protocol::owned;
+        use crate::protocol::owned;
         if native == 0 {
             return Err("the external Vulkan image pointer is null".into());
         }
@@ -1688,13 +1688,10 @@ impl UnityRenderer {
         validate_foreign_texture_storage(
             &packet,
             self.device.features(),
-            &crate::render::resources::norm_format_caps(),
+            &crate::resources::norm_format_caps(),
         )?;
-        let storage = crate::render::resources::texture_storage(
-            &packet,
-            1,
-            &crate::render::resources::norm_format_caps(),
-        );
+        let storage =
+            crate::resources::texture_storage(&packet, 1, &crate::resources::norm_format_caps());
         let physical = foreign_texture_storage_format(storage.format, format, info.format);
         validate_foreign_physical_storage(
             physical,
@@ -1703,7 +1700,7 @@ impl UnityRenderer {
         )?;
         let device = self.device.clone();
         self.generation += 1;
-        let gpu = crate::render::resources::upload_texture_with(
+        let gpu = crate::resources::upload_texture_with(
             &device,
             &self.queue,
             None,
@@ -2617,7 +2614,7 @@ mod tests {
 
     #[test]
     fn foreign_srgb_views_need_no_mutable_format_permission() {
-        use unbound_runtime::render_protocol::texture_format as F;
+        use crate::protocol::texture_format as F;
         let original = wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -2674,7 +2671,7 @@ mod tests {
 
     #[test]
     fn borrowed_channel_order_and_packing_keep_exact_views() {
-        use unbound_runtime::render_protocol::texture_format as F;
+        use crate::protocol::texture_format as F;
         for (native, code, base, expected) in [
             (
                 14,
@@ -2742,8 +2739,8 @@ mod tests {
 
     #[test]
     fn foreign_storage_rejects_conversion_and_missing_block_support() {
-        use crate::render::resources::NormFormatCaps;
-        use unbound_runtime::render_protocol::{owned, texture_format as F};
+        use crate::protocol::{owned, texture_format as F};
+        use crate::resources::NormFormatCaps;
         let packet = |format| owned::Texture {
             format,
             width: 8,
@@ -2811,7 +2808,7 @@ mod tests {
 
     #[test]
     fn foreign_formats_preserve_channels_precision_and_color_space() {
-        use unbound_runtime::render_protocol::texture_format as F;
+        use crate::protocol::texture_format as F;
         let cases = [
             (4, F::LINEAR_RGBA8),
             (14, F::LINEAR_RGBA8),
@@ -2880,7 +2877,7 @@ mod tests {
         }
     }
     use std::mem::{offset_of, size_of};
-    use unbound_runtime::plugin_api::vulkan::UnityVulkanMemory;
+    use unbound_plugin_api::vulkan::UnityVulkanMemory;
 
     /// The structs are laid out as IUnityGraphicsVulkan.h's on LP64 (x86-64, arm64).
     #[test]
@@ -2994,20 +2991,20 @@ mod tests {
     }
     #[test]
     fn depth_stencil_publication_copies_stencil_and_retires_in_flight_views() {
-        let _gpu_lock = crate::render::gpu_test_lock();
+        let _gpu_lock = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .next()
         else {
             return;
         };
         let (device, queue) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: adapter.features()
                     & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                         | wgpu::Features::DEPTH32FLOAT_STENCIL8),
@@ -3137,13 +3134,13 @@ mod tests {
 
     #[test]
     fn owned_image_capabilities_preserve_import_and_initialization_contracts() {
-        let _gpu_lock = crate::render::gpu_test_lock();
+        let _gpu_lock = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            crate::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .next()
         else {
@@ -3151,7 +3148,7 @@ mod tests {
             return;
         };
         let (device, _) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: adapter.features()
                     & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
                 required_limits: adapter.limits(),

@@ -190,8 +190,8 @@ pub fn flush_device(device: &wgpu::Device) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::device::block_on;
-    use crate::render::gpu_test_lock;
+    use crate::device::block_on;
+    use crate::gpu_test_lock;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);

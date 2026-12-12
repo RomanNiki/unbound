@@ -60,7 +60,7 @@ pub struct RenderResources {
     pub adapter_info: wgpu::AdapterInfo,
     pub adapter: wgpu::Adapter,
     pub instance: wgpu::Instance,
-    pub pipeline_cache: Option<std::sync::Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
+    pub pipeline_cache: Option<std::sync::Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
 }
 
 /// The renderer's GPU device, made once by [`start`] before the game boots.
@@ -176,10 +176,10 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         }
     };
 
-    #[cfg(target_os = "macos")]
-    super::metal_pso_cache::configure_device(&device);
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    crate::metal_pso_cache::configure_device(&device);
     let pipeline_cache =
-        super::vulkan_pipeline_cache::VulkanPipelineCache::open(&device, &adapter_info);
+        crate::vulkan_pipeline_cache::VulkanPipelineCache::open(&device, &adapter_info);
 
     tracing::debug!("configured wgpu adapter limits: {:#?}", device.limits());
     tracing::debug!("configured wgpu adapter features: {:#?}", device.features());
@@ -192,6 +192,132 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         instance,
         pipeline_cache,
     })
+}
+
+/// Optional GPU features safe to request on mobile adapters (Android Vulkan/GLES and iOS Metal)
+/// when advertised by the adapter. Excludes desktop-only or driver-sensitive experimental features
+/// such as `MAPPABLE_PRIMARY_BUFFERS`, ray tracing, and mesh shaders.
+pub fn safe_mobile_features(advertised: wgpu::Features) -> wgpu::Features {
+    let wanted = wgpu::Features::TEXTURE_COMPRESSION_ASTC
+        | wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR
+        | wgpu::Features::TEXTURE_COMPRESSION_ASTC_SLICED_3D
+        | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+        | wgpu::Features::TEXTURE_COMPRESSION_BC
+        | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
+        | wgpu::Features::FLOAT32_FILTERABLE
+        | wgpu::Features::DEPTH32FLOAT_STENCIL8
+        | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+        | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        | wgpu::Features::DEPTH_CLIP_CONTROL
+        | wgpu::Features::POLYGON_MODE_LINE
+        | wgpu::Features::POLYGON_MODE_POINT
+        | wgpu::Features::CONSERVATIVE_RASTERIZATION
+        | wgpu::Features::PIPELINE_CACHE
+        | wgpu::Features::CLEAR_TEXTURE
+        | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+        | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+        | wgpu::Features::BGRA8UNORM_STORAGE
+        | wgpu::Features::DUAL_SOURCE_BLENDING
+        | wgpu::Features::TEXTURE_BINDING_ARRAY;
+    advertised & wanted
+}
+
+/// Creates a `wgpu::Instance`, platform surface (`make_surface`), and mobile-safe GPU device/queue
+/// for Android (`ANativeWindow`) or iOS (`CAMetalLayer`).
+///
+/// Queries the actual mobile adapter's limits and safe optional features (falling back cleanly to
+/// minimal `wgpu::Features::empty()` if a mobile driver refuses an advertised feature) so absent
+/// desktop features (`POLYGON_MODE_LINE`, `TEXTURE_COMPRESSION_BC`, `FLOAT32_FILTERABLE`, etc.)
+/// never prevent startup.
+pub fn initialize_mobile_surface_renderer<F>(
+    backends: wgpu::Backends,
+    make_surface: F,
+    pipeline_cache_dir: Option<&std::path::Path>,
+) -> anyhow::Result<(RenderResources, wgpu::Surface<'static>)>
+where
+    F: FnOnce(&wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>,
+{
+    let mut flags = wgpu::InstanceFlags::empty();
+    if cfg!(debug_assertions) {
+        flags |= wgpu::InstanceFlags::VALIDATION;
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        flags,
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+        backend_options: wgpu::BackendOptions {
+            gl: wgpu::GlBackendOptions {
+                gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
+                fence_behavior: wgpu::GlFenceBehavior::Normal,
+                debug_fns: wgpu::GlDebugFns::Auto,
+            },
+            ..Default::default()
+        },
+    });
+    let surface = make_surface(&instance)?;
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| anyhow::anyhow!("no compatible mobile GPU adapter for {backends:?}: {e}"))?;
+
+    let adapter_info = adapter.get_info();
+    tracing::info!("mobile wgpu adapter: {adapter_info:?}");
+
+    let limits = adapter.limits();
+    let features = safe_mobile_features(adapter.features());
+    let (device, queue) = match block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("unbound mobile device"),
+        required_features: features,
+        required_limits: limits.clone(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        trace: wgpu::Trace::Off,
+    })) {
+        Ok(pair) => pair,
+        Err(first_err) => {
+            tracing::warn!(
+                "mobile request_device with safe features failed ({first_err}); retrying with empty features"
+            );
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("unbound mobile device (fallback)"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+            }))
+            .map_err(|e| anyhow::anyhow!("mobile request_device failed: {e}"))?
+        }
+    };
+
+    let pipeline_cache = pipeline_cache_dir.and_then(|dir| {
+        if adapter_info.backend == wgpu::Backend::Vulkan
+            && device.features().contains(wgpu::Features::PIPELINE_CACHE)
+        {
+            let path = dir.join("unbound-vulkan-pipeline.cache");
+            Some(crate::vulkan_pipeline_cache::VulkanPipelineCache::open_at(
+                &device,
+                &adapter_info,
+                path,
+            ))
+        } else {
+            None
+        }
+    });
+
+    let resources = RenderResources {
+        device,
+        queue,
+        adapter_info,
+        adapter,
+        instance,
+        pipeline_cache,
+    };
+    Ok((resources, surface))
 }
 
 /// Candidate wgpu backends to try for `device` on `os`.
@@ -278,7 +404,7 @@ pub fn start_with_forced(device: GraphicsDevice, forced: bool) -> bool {
             std::env::remove_var("WAYLAND_SOCKET");
         }
     }
-    super::gl_interop::set_renderer(&resources.device);
+    crate::gl_interop::set_renderer(&resources.device);
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(resources);
     true
 }

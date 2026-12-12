@@ -4,7 +4,7 @@ use super::*;
 
 // The render stream accepts at most eight color attachments.
 const MAX_COLOR_ATTACHMENTS: usize = 8;
-use crate::render::resources::TEX2D_ARRAY;
+use crate::resources::TEX2D_ARRAY;
 pub(super) type ResolveTargets = [Option<wgpu::Texture>; MAX_COLOR_ATTACHMENTS];
 
 pub(super) struct ResolveHistory {

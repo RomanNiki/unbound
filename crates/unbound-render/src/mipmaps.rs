@@ -1,5 +1,5 @@
 //! GPU mip filtering, independent of a project's shaders and render pipeline.
-use crate::render::vulkan_pipeline_cache::VulkanPipelineCache;
+use crate::vulkan_pipeline_cache::VulkanPipelineCache;
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
 

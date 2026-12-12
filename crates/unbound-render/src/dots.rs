@@ -19,8 +19,8 @@
 //!   what scripts set; on the others `unity_DOTSInstanceData` is a byte address buffer, bound by
 //!   name to the whole buffer.
 
-use unbound_runtime::render_commands::{DOTS_HEADER_WORDS, DotsDraw};
-use unbound_runtime::render_protocol::{PropName, owned::PropertyValue};
+use crate::commands::{DOTS_HEADER_WORDS, DotsDraw};
+use crate::protocol::{PropName, owned::PropertyValue};
 use unbound_shaders::Compiled;
 
 /// The buffer an indirect command's visible instances are read from. A direct command leaves it

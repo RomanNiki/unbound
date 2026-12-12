@@ -177,7 +177,7 @@ static PENDING_FORGETS: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::n
 /// the plugins' OpenGL context), or queues for the next [`with`] call when invoked from the
 /// dedicated render thread.
 pub fn forget(name: u32, owned: bool) {
-    if unbound_runtime::graphics_device::get() != unbound_compat::GraphicsDevice::OpenGLCore {
+    if unbound_graphics::current_device() != unbound_compat::GraphicsDevice::OpenGLCore {
         return;
     }
     let deferred = DEFERRED.with(|deferred| {
@@ -248,7 +248,7 @@ pub fn deferring_forgets<R>(pinned: impl FnOnce() -> R) -> R {
 /// renderer's (a plugin first called from a worker) it is released afterwards, since a context
 /// is current on one thread at a time.
 pub fn with<R>(work: impl FnOnce(&mut Interop) -> R) -> Result<R, String> {
-    let device = unbound_runtime::graphics_device::get();
+    let device = unbound_graphics::current_device();
     if device != unbound_compat::GraphicsDevice::OpenGLCore {
         return Err(format!(
             "native rendering plugins on the {device} device get no OpenGL context (they use \
@@ -957,7 +957,7 @@ mod deferring_tests {
     /// nested region leaves that to the outermost one.
     #[test]
     fn forgets_inside_a_pinned_region_wait_until_it_ends() {
-        if unbound_runtime::graphics_device::get() != unbound_compat::GraphicsDevice::OpenGLCore {
+        if unbound_graphics::current_device() != unbound_compat::GraphicsDevice::OpenGLCore {
             return;
         }
         let _pending = PENDING_TESTS

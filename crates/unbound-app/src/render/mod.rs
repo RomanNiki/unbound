@@ -1,26 +1,17 @@
-//! The renderer. The managed engine's rendering commands execute on the GPU as they are submitted
-//! (`executor`, on the render thread through `GpuBackend`); [`Presenter`] shows the latest
-//! complete frame on the `wgpu::Surface` owned by the `winit` window.
-pub mod compiled;
-pub mod device;
-pub mod dots;
-pub mod executor;
-#[cfg(all(test, target_os = "linux"))]
-mod gl_backend_tests;
-pub mod gl_interop;
-#[cfg(test)]
-mod layout_gpu_tests;
-#[cfg(test)]
-mod metal_cb_tests;
+//! Desktop windowed presentation shell over [`unbound_render`]. The shared `wgpu` renderer
+//! lives in `crates/unbound-render`; this module adds desktop `winit::Window` presentation,
+//! [`EditorOverlay`] compositing, and offscreen [`WindowCaptures`].
 #[cfg(target_os = "macos")]
-pub mod metal_pso_cache;
-pub mod pipelines;
-pub mod resources;
-pub mod vulkan_pipeline_cache;
+pub use unbound_render::metal_pso_cache;
+pub use unbound_render::surface::PresentMode;
+pub use unbound_render::{
+    compiled, device, dots, executor, gl_interop, mipmaps, pipelines, resources,
+    vulkan_pipeline_cache,
+};
 
 use crate::backend::GpuBackend;
 use anyhow::Context;
-use executor::{Presented, UnityRenderer};
+use executor::Presented;
 use pipelines::Pipelines;
 use std::{
     path::PathBuf,
@@ -30,17 +21,8 @@ use std::{
 
 #[cfg(test)]
 pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    // Serialize real GPU device creation and teardown across unit test threads so NVIDIA's
-    // Vulkan and OpenGL/EGL drivers are never initialized concurrently in the same process.
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Vertical sync presentation policy for the window surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresentMode {
-    AutoVsync,
-    AutoNoVsync,
 }
 
 enum CaptureTarget {
@@ -117,8 +99,8 @@ impl WindowCaptures {
     }
 }
 
-/// Installs [`UnityRenderer`] on `backend` using `resources`, publishing GPU capabilities and
-/// returning the shared latest-frame handle and [`WindowCaptures`] queue for [`Presenter`].
+/// Installs [`executor::UnityRenderer`] on `backend` using `resources`, publishing GPU capabilities
+/// and returning the shared latest-frame handle and [`WindowCaptures`] queue for [`Presenter`].
 pub fn install_renderer(
     resources: &device::RenderResources,
     backend: &Arc<GpuBackend>,
@@ -127,47 +109,29 @@ pub fn install_renderer(
     metal_packed_measured: bool,
 ) -> WindowCaptures {
     let captures = WindowCaptures::new(backend.clone());
-    let resolver = backend.take_resolver(shader_roots);
-    unbound_runtime::state::set_gpu_bc7(
-        resources
-            .device
-            .features()
-            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+    unbound_render::backend::set_forced_multithreading(
+        unbound_runtime::graphics_device::forced_threading()
+            == Some(unbound_runtime::graphics_device::RenderingThreadingMode::MultiThreaded),
     );
-    unbound_runtime::state::set_gpu_shader_caps(
-        resources.device.supports_native_geometry_shaders(),
-        resources.device.supports_native_tessellation_shaders(),
-        resources
-            .device
-            .features()
-            .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
-    );
-    resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(
-        &resources.adapter,
-        resources.device.features(),
-        resources.device.supports_texture_view_swizzle(),
-    ));
-    let gfx_device = unbound_runtime::graphics_device::get();
-    let conventions = device::DeviceConventions::of(gfx_device).with_metal_measured(
-        gfx_device,
+    #[cfg(target_os = "macos")]
+    executor::set_render_buffer_texture_resolver(|handle, which| {
+        unbound_runtime::state::backend().render_buffer_texture(handle, which)
+    });
+    let caps = unbound_render::install_unity_renderer(
+        resources,
+        backend,
+        shader_roots,
+        shader_compiler,
+        None,
+        captures.latest.clone(),
+        Some((captures.latest_scene.clone(), captures.latest_game.clone())),
         metal_packed_measured,
-        resources.device.supports_metal_packed_formats(),
     );
-    let rendering_measured = backend.rendering_measured();
-    backend.install(
-        UnityRenderer::new(
-            resources.adapter.clone(),
-            resources.device.clone(),
-            resources.queue.clone(),
-            resolver,
-            compiled::CompiledPrograms::new(shader_compiler)
-                .with_pipeline_cache(resources.pipeline_cache.clone()),
-            captures.latest.clone(),
-            conventions,
-            rendering_measured,
-            resources.pipeline_cache.clone(),
-        )
-        .with_viewport_slots(captures.latest_scene.clone(), captures.latest_game.clone()),
+    unbound_runtime::state::set_gpu_bc7(caps.bc7);
+    unbound_runtime::state::set_gpu_shader_caps(
+        caps.geometry_shaders,
+        caps.tessellation_shaders,
+        caps.conservative_raster,
     );
     captures
 }

@@ -16,14 +16,14 @@ fn devices() -> Vec<(&'static str, wgpu::Device, wgpu::Queue)> {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Some(adapter) = crate::render::device::block_on(instance.enumerate_adapters(backends))
+        let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .next()
         else {
             continue;
         };
         if let Ok((device, queue)) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("layout test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: adapter.limits(),
@@ -104,7 +104,7 @@ const SHADER: &str = r#"
 /// nothing fails validation.
 #[test]
 fn a_layout_without_the_main_group_draws_beside_one_with_it() {
-    let _gpu_lock = crate::render::gpu_test_lock();
+    let _gpu_lock = crate::gpu_test_lock();
     let devices = devices();
     if devices.is_empty() {
         eprintln!("skipped: no GPU adapter");
@@ -324,7 +324,7 @@ fn draw_beside(device: &wgpu::Device, queue: &wgpu::Queue) -> [u8; 4] {
         .slice(..)
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    if let Some(error) = crate::render::device::block_on(scope.pop()) {
+    if let Some(error) = crate::device::block_on(scope.pop()) {
         panic!("{error}");
     }
     let data = readback.slice(..).get_mapped_range().unwrap();
@@ -336,7 +336,7 @@ fn draw_beside(device: &wgpu::Device, queue: &wgpu::Queue) -> [u8; 4] {
 
 #[test]
 fn native_tessellation_runs_on_vulkan_and_opengl() {
-    let _gpu_lock = crate::render::gpu_test_lock();
+    let _gpu_lock = crate::gpu_test_lock();
     let hlsl = r#"
 #pragma target 4.6
 #pragma vertex vert
@@ -511,7 +511,7 @@ float4 frag(d2f i) : SV_Target { return i.col; }
             .slice(..)
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        if let Some(error) = crate::render::device::block_on(scope.pop()) {
+        if let Some(error) = crate::device::block_on(scope.pop()) {
             panic!("{name}: {error}");
         }
         let data = readback.slice(..).get_mapped_range().unwrap();
@@ -529,7 +529,7 @@ float4 frag(d2f i) : SV_Target { return i.col; }
 /// `Hidden/ProbeVolume/VoxelizeScene` and `tests/projects/uavtextures` channel widening).
 #[test]
 fn native_geometry_stage_specializes_uav_storage_textures_and_widens_channels() {
-    let _gpu_lock = crate::render::gpu_test_lock();
+    let _gpu_lock = crate::gpu_test_lock();
     let hlsl = r#"
 #pragma vertex vert
 #pragma geometry geom
@@ -586,7 +586,7 @@ float4 frag(g2f i) : SV_Target {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Some(adapter) = crate::render::device::block_on(instance.enumerate_adapters(backends))
+        let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .next()
         else {
@@ -595,7 +595,7 @@ float4 frag(g2f i) : SV_Target {
         let optional =
             wgpu::Features::CONSERVATIVE_RASTERIZATION | wgpu::Features::DEPTH_CLIP_CONTROL;
         let Ok((device, queue)) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("geom uav test"),
                 required_features: adapter.features() & optional,
                 required_limits: adapter.limits(),
@@ -867,7 +867,7 @@ float4 frag(g2f i) : SV_Target {
 
         queue.submit([encoder.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        if let Some(error) = crate::render::device::block_on(scope.pop()) {
+        if let Some(error) = crate::device::block_on(scope.pop()) {
             panic!("{name}: {error}");
         }
 
