@@ -2137,10 +2137,10 @@ pub fn norm_texel_to_f32(
 
 /// Multisample color storage is sampled only when bindTextureMS exposes the samples.
 /// GL retains texture storage because native plugins access its texture name.
-fn multisample_color_usage(device: &wgpu::Device, bind_ms: bool) -> wgpu::TextureUsages {
+fn multisample_color_usage(_device: &wgpu::Device, _bind_ms: bool) -> wgpu::TextureUsages {
     // SAFETY: only the backend identity is inspected while the device is alive.
     #[cfg(target_os = "linux")]
-    if !bind_ms && unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some() {
+    if !_bind_ms && unsafe { _device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some() {
         return wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
     // Copied whole (a framebuffer fetch's copy of a multisampled target, its samples kept).

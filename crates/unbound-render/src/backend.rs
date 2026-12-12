@@ -1471,7 +1471,7 @@ impl RenderBackend for GpuBackend {
                 }
                 BackendState::Stopped => return Err("the renderer has stopped".to_string()),
                 BackendState::Pending => {
-                    if inner.shader_roots.is_empty() {
+                    if inner.shader_roots.is_empty() && inner.resolver.is_none() {
                         return Err("the renderer is not up yet".into());
                     }
                     // The pipeline the waiting commands leave active, as the renderer will see it.

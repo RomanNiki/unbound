@@ -18,13 +18,19 @@ use unbound_shaders::bundle::PrecompiledShaderIndex;
 use unbound_shaders::{Compiled, Program, Scalar, Settings, TextureDim};
 
 #[inline]
-fn gamma_to_linear(s: f32) -> f32 {
-    if s <= 0.04045 {
-        s / 12.92
+#[cfg(not(feature = "desktop"))]
+fn gamma_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else if c < 1.0 {
+        ((c + 0.055) / 1.055).powf(2.4)
     } else {
-        ((s + 0.055) / 1.055).powf(2.4)
+        c.powf(2.2)
     }
 }
+
+#[cfg(feature = "desktop")]
+use unbound_assets::color::gamma_to_linear;
 
 /// Per-binding metadata precomputed once per compiled program for packing draw uniforms and
 /// sharing both standalone bound constant buffers and pass-wide/global bindings across draws.

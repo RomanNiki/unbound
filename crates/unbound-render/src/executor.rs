@@ -1914,6 +1914,7 @@ struct FullResolution {
 
 pub struct UnityRenderer {
     /// The adapter the device was opened on (its formats as the backend stores them).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     adapter: wgpu::Adapter,
     /// Native plugins' shared textures and callbacks (`plugins`).
     plugins: plugins::PluginState,
@@ -1951,6 +1952,7 @@ pub struct UnityRenderer {
     #[cfg(target_os = "macos")]
     plugin_redirect: plugins_metal::Redirect,
     /// The last frame (counted from 1) whose GPU work is done: plugins' `safeFrameNumber`.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     frames_completed: Arc<std::sync::atomic::AtomicU64>,
     /// The current target's pass was drawing at a plugin event, or a plugin event ran inside it
     /// (until another command): where a Vulkan plugin event that does not care runs.

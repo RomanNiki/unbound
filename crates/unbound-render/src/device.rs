@@ -3,7 +3,7 @@
 use unbound_compat::GraphicsDevice;
 
 /// Runs a `wgpu` future to completion on the current thread without a runtime dependency.
-pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::pin::pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
@@ -763,5 +763,30 @@ mod tests {
         );
         assert!(!vk.native_metal_packed);
         assert!(!vk.integer_clear_truncates_float);
+    }
+
+    #[test]
+    fn safe_mobile_features_keeps_mobile_caps_and_excludes_desktop_experimental() {
+        let advertised = wgpu::Features::TEXTURE_COMPRESSION_ASTC
+            | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+            | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+            | wgpu::Features::EXPERIMENTAL_RAY_QUERY
+            | wgpu::Features::EXPERIMENTAL_MESH_SHADER;
+        let selected = safe_mobile_features(advertised);
+        assert!(selected.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC));
+        assert!(selected.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2));
+        assert!(selected.contains(wgpu::Features::FLOAT32_FILTERABLE));
+        assert!(selected.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8));
+        // Desktop-only / experimental features must never be requested on mobile adapters.
+        assert!(!selected.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
+        assert!(!selected.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY));
+        assert!(!selected.contains(wgpu::Features::EXPERIMENTAL_MESH_SHADER));
+        // Control: empty adapter features stay empty.
+        assert_eq!(
+            safe_mobile_features(wgpu::Features::empty()),
+            wgpu::Features::empty()
+        );
     }
 }

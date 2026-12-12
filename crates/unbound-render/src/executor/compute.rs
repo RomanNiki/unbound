@@ -9,9 +9,11 @@ use crate::protocol::{
 };
 use rustc_hash::FxHashMap;
 use std::{collections::BTreeMap, sync::Arc};
+#[cfg(feature = "runtime-shader-compile")]
+use unbound_shaders::compute::ComputeProgram;
 use unbound_shaders::{
     TextureDim, Uniform,
-    compute::{CompiledKernel, ComputeProgram, ResourceKind},
+    compute::{CompiledKernel, ResourceKind},
 };
 use wgpu::util::DeviceExt;
 
