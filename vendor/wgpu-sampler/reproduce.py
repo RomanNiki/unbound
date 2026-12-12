@@ -73,5 +73,7 @@ PATCHES.append('native-vulkan-cb-coalesce.patch')
 PATCHES.append('native-vulkan-fb-and-validation-opt.patch')
 
 PATCHES.append('gl-float-targets.patch')
+# Disk-persisted Metal MTLLibrary (.mlib) cache under the per-device binary archive directory.
+PATCHES.append('native-metal-lib-disk-cache.patch')
 
 if __name__ == '__main__': main()
