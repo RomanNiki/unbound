@@ -666,6 +666,10 @@ struct Backend<R: Rendering> {
     fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
     readback_hub: std::sync::OnceLock<Arc<AsyncReadbackHub>>,
+    /// When true (headless runs without swapchain/VSync pacing), `poll_async_readbacks` flushes
+    /// queued readbacks and waits for mapped staging copies so frame-to-frame readback timing is
+    /// deterministic. Interactive windowed runs leave this false for non-blocking polling.
+    deterministic_readback_poll: std::sync::atomic::AtomicBool,
 }
 
 impl<R: Rendering> Default for Backend<R> {
@@ -684,6 +688,7 @@ impl<R: Rendering> Default for Backend<R> {
             vulkan_timing: std::sync::OnceLock::new(),
             fence_completed: std::sync::OnceLock::new(),
             readback_hub: std::sync::OnceLock::new(),
+            deterministic_readback_poll: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -805,6 +810,14 @@ impl GpuBackend {
                 timeout: None,
             });
         }));
+    }
+
+    /// Configures whether `poll_async_readbacks` deterministically flushes and waits for mapped
+    /// readbacks (enabled for headless runs with no swapchain pacing; disabled in interactive mode).
+    pub fn set_deterministic_readback_poll(&self, enabled: bool) {
+        self.0
+            .deterministic_readback_poll
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     /// Hands the backend its renderer, drains what waited for it, and starts the render thread.
@@ -1421,6 +1434,17 @@ impl RenderBackend for GpuBackend {
         let Some(hub) = self.0.readback_hub.get() else {
             return;
         };
+        if self
+            .0
+            .deterministic_readback_poll
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if hub.has_queued() {
+                self.0.flush();
+            }
+            hub.poll_wait_mapped();
+            return;
+        }
         if hub.has_queued() {
             self.0.flush_deferred_async();
         }

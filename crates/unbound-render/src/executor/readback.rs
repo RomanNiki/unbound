@@ -513,6 +513,15 @@ impl AsyncReadbackHub {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
+    /// Waits for all currently mapped GPU staging readbacks to finish their `map_async`
+    /// callbacks (used in headless mode where there is no swapchain pacing between frames).
+    pub(crate) fn poll_wait_mapped(&self) {
+        if self.mapped_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     fn finish_mapped(
         &self,
         staging: wgpu::Buffer,

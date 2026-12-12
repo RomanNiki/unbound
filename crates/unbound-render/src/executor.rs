@@ -2152,6 +2152,8 @@ pub struct UnityRenderer {
     /// `SetTarget` commands to the same target skip re-resolution and `camera_revision` churn.
     target_resolved_generation: u64,
     target_resolved_color_space: i32,
+    target_resolved_no_srgb_write: bool,
+    target_resolved_gamma_framebuffer_srgb: bool,
     target_resolved_screen_slot: usize,
     target_resolved_screen_size: (u32, u32),
     target_resolved_stand_in: u64,
@@ -2498,6 +2500,8 @@ impl UnityRenderer {
             target_generation: 1,
             target_resolved_generation: 0,
             target_resolved_color_space: -1,
+            target_resolved_no_srgb_write: false,
+            target_resolved_gamma_framebuffer_srgb: false,
             target_resolved_screen_slot: usize::MAX,
             target_resolved_screen_size: (0, 0),
             target_resolved_stand_in: u64::MAX,
@@ -6764,6 +6768,9 @@ impl UnityRenderer {
                             && self.state.target.is_some()
                             && self.target_resolved_generation == self.generation
                             && self.target_resolved_color_space == self.color_space
+                            && self.target_resolved_no_srgb_write == self.state.no_srgb_write
+                            && self.target_resolved_gamma_framebuffer_srgb
+                                == self.state.gamma_framebuffer_srgb
                             && self.target_resolved_screen_slot == self.screen_slot
                             && self.target_resolved_screen_size == self.screen_size
                             && self.target_resolved_stand_in == self.screen_stand_in;
@@ -6864,6 +6871,9 @@ impl UnityRenderer {
                         self.state.target = resolved_target.map(Arc::new);
                         self.target_resolved_generation = self.generation;
                         self.target_resolved_color_space = self.color_space;
+                        self.target_resolved_no_srgb_write = self.state.no_srgb_write;
+                        self.target_resolved_gamma_framebuffer_srgb =
+                            self.state.gamma_framebuffer_srgb;
                         self.target_resolved_screen_slot = self.screen_slot;
                         self.target_resolved_screen_size = self.screen_size;
                         self.target_resolved_stand_in = self.screen_stand_in;
@@ -15097,6 +15107,156 @@ mod tests {
             }
         }
         assert_eq!(got2.as_deref(), Some(&[99u8, 98, 97, 96][..]));
+    }
+
+    #[test]
+    fn gpu_backend_deterministic_readback_poll_completes_on_first_poll() {
+        use crate::protocol::{AsyncReadbackPoll, RenderBackend};
+        let Some((renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let backend = crate::backend::GpuBackend::new();
+        backend.set_deterministic_readback_poll(true);
+        backend.install(renderer);
+
+        let mut batch = CommandBatch::new();
+        batch.push(Command::CreateBuffer {
+            handle: 311,
+            size: 16,
+            usage: 0,
+        });
+        let payload = batch.push_bytes(&[7, 0, 0, 0, 12, 0, 0, 0]);
+        batch.push(Command::BufferData {
+            handle: 311,
+            offset: 0,
+            data: payload,
+        });
+        backend.submit_commands(batch);
+        let id = backend.read_buffer_async(311, 0, 8);
+        assert_ne!(id, 0);
+
+        // In deterministic (headless) mode, a single poll flushes queued copies and waits for
+        // mapped staging buffers without needing retries or swapchain pacing.
+        backend.poll_async_readbacks();
+        match backend.try_take_async_readback(id) {
+            AsyncReadbackPoll::Ready(bytes) => {
+                assert_eq!(bytes, vec![7, 0, 0, 0, 12, 0, 0, 0]);
+            }
+            AsyncReadbackPoll::Pending => {
+                panic!("expected immediate Ready in deterministic poll mode, got Pending")
+            }
+            AsyncReadbackPoll::Error => {
+                panic!("expected immediate Ready in deterministic poll mode, got Error")
+            }
+        }
+    }
+
+    #[test]
+    fn set_target_fast_path_re_resolves_when_srgb_write_flags_change() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let set_screen = Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        };
+        let camera_with_flags = |flags: u32| Command::Camera {
+            view: IDENTITY,
+            projection: IDENTITY,
+            clip_planes: Some([0.1, 100.0]),
+            flags,
+        };
+
+        // Linear project: screen target starts sRGB; NO_SRGB_WRITE + RebindTarget must switch
+        // to non-sRGB even though the target handle (0) did not change.
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                camera_with_flags(0),
+                set_screen.clone(),
+            ]
+            .into(),
+        );
+        let srgb_fmt = renderer
+            .state
+            .target
+            .as_ref()
+            .and_then(|t| t.format)
+            .expect("linear screen target format");
+        assert!(
+            srgb_fmt.is_srgb(),
+            "expected sRGB screen format in linear mode, got {srgb_fmt:?}"
+        );
+
+        renderer.execute(
+            vec![
+                camera_with_flags(commands::camera::NO_SRGB_WRITE),
+                set_screen.clone(),
+            ]
+            .into(),
+        );
+        let non_srgb_fmt = renderer
+            .state
+            .target
+            .as_ref()
+            .and_then(|t| t.format)
+            .expect("no_srgb_write target format");
+        assert!(
+            !non_srgb_fmt.is_srgb(),
+            "expected non-sRGB screen format after NO_SRGB_WRITE + SetTarget, got {non_srgb_fmt:?}"
+        );
+
+        // Control: Gamma project with GAMMA_FRAMEBUFFER_SRGB toggled on must re-resolve to sRGB.
+        renderer.execute(
+            vec![
+                Command::EndFrame,
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                camera_with_flags(0),
+                set_screen.clone(),
+            ]
+            .into(),
+        );
+        let gamma_fmt = renderer
+            .state
+            .target
+            .as_ref()
+            .and_then(|t| t.format)
+            .expect("gamma screen target format");
+        assert!(
+            !gamma_fmt.is_srgb(),
+            "expected non-sRGB screen format in gamma mode, got {gamma_fmt:?}"
+        );
+
+        renderer.execute(
+            vec![
+                camera_with_flags(commands::camera::GAMMA_FRAMEBUFFER_SRGB),
+                set_screen,
+            ]
+            .into(),
+        );
+        let gamma_srgb_fmt = renderer
+            .state
+            .target
+            .as_ref()
+            .and_then(|t| t.format)
+            .expect("gamma_framebuffer_srgb target format");
+        assert!(
+            gamma_srgb_fmt.is_srgb(),
+            "expected sRGB screen format after GAMMA_FRAMEBUFFER_SRGB + SetTarget, got {gamma_srgb_fmt:?}"
+        );
     }
 
     #[test]

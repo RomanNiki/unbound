@@ -531,6 +531,7 @@ pub fn init_headless_renderer(
         resources.queue.clone(),
         resources.adapter_info.backend,
     );
+    backend.set_deterministic_readback_poll(true);
     let captures = render::install_renderer(
         &resources,
         backend,
