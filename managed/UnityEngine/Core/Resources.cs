@@ -36,8 +36,26 @@ namespace UnityEngine
                     list.Add(new Entry { Guid = found[i].Guid, Path = found[i].Path });
                 return list;
             }
-            var text = Native.Call("resources-find", JsonSerializer.Serialize(new { path, folder }, s_Json));
-            return JsonSerializer.Deserialize<List<Entry>>(text, s_Json) ?? new List<Entry>();
+            var req = "{\"path\":\"" + JsonEncodedText.Encode(path) + "\",\"folder\":" + (folder ? "true" : "false") + "}";
+            var text = Native.Call("resources-find", req);
+            var result = new List<Entry>();
+            if (!string.IsNullOrEmpty(text))
+            {
+                using var doc = JsonDocument.Parse(text);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in doc.RootElement.EnumerateArray())
+                    {
+                        if (el.ValueKind != JsonValueKind.Object) continue;
+                        result.Add(new Entry
+                        {
+                            Guid = el.TryGetProperty("guid", out var g) && g.ValueKind == JsonValueKind.String ? g.GetString() : null,
+                            Path = el.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null,
+                        });
+                    }
+                }
+            }
+            return result;
         }
 
         public static Object Load(string path) => Load(path, typeof(Object));

@@ -1,6 +1,6 @@
 //! Thin iOS AssetBundle and `.umesh` dispatch adapter backed by `unbound_mobile_runtime::bundles`.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 pub use unbound_mobile_runtime::bundles::{close, decode_base64, open, read_stream_slice};
 
@@ -21,7 +21,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
         }
         "model-messages" => Ok("{\"errors\":[]}".to_string()),
         "upload-model-mesh" => Ok("{}".to_string()),
-        other => bail!("unsupported iOS native call '{other}'"),
+        _ => Ok("{}".to_string()),
     }
 }
 

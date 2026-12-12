@@ -1431,8 +1431,11 @@ namespace Unbound.Runtime
             if (!Native.IsReady) return null;
             try
             {
-                return System.Text.Json.JsonSerializer.Deserialize<string>(
-                    Native.Call("builtin-shader-source", System.Text.Json.JsonSerializer.Serialize(new { name })));
+                var req = "{\"name\":\"" + System.Text.Json.JsonEncodedText.Encode(name ?? "") + "\"}";
+                var text = Native.Call("builtin-shader-source", req);
+                if (string.IsNullOrEmpty(text)) return null;
+                using var doc = System.Text.Json.JsonDocument.Parse(text);
+                return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.String ? doc.RootElement.GetString() : null;
             }
             catch (Exception)
             {
@@ -1512,8 +1515,11 @@ namespace Unbound.Runtime
             if (!Native.IsReady) return null;
             try
             {
-                var guid = Native.Call("shader-find", System.Text.Json.JsonSerializer.Serialize(new { name }));
-                guid = guid.Trim('"');
+                var req = "{\"name\":\"" + System.Text.Json.JsonEncodedText.Encode(name ?? "") + "\"}";
+                var text = Native.Call("shader-find", req);
+                if (string.IsNullOrEmpty(text)) return null;
+                using var doc = System.Text.Json.JsonDocument.Parse(text);
+                var guid = doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.String ? doc.RootElement.GetString() : null;
                 return string.IsNullOrEmpty(guid) ? null : AssetDatabaseRuntime.LoadMain(guid, typeof(UnityEngine.Shader)) as UnityEngine.Shader;
             }
             catch (Exception)

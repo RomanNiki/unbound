@@ -178,9 +178,8 @@ namespace UnityEngine
         {
             if (m_NativeHandle == 0 || !Unbound.Runtime.Native.IsReady) return;
             Unbound.Runtime.GfxStream.FlushForTexture(m_NativeHandle);
-            Unbound.Runtime.Native.Call("texture-sampling-properties", System.Text.Json.JsonSerializer.Serialize(
-                new { handle = m_NativeHandle, filterMode = (int)m_FilterMode,
-                    wrapU = (int)m_WrapModeU, wrapV = (int)m_WrapModeV, wrapW = (int)m_WrapModeW, anisoLevel = SamplerAnisoLevel }));
+            Unbound.Runtime.Native.Call("texture-sampling-properties",
+                $"{{\"handle\":{m_NativeHandle},\"filterMode\":{(int)m_FilterMode},\"wrapU\":{(int)m_WrapModeU},\"wrapV\":{(int)m_WrapModeV},\"wrapW\":{(int)m_WrapModeW},\"anisoLevel\":{SamplerAnisoLevel}}}");
         }
 
         // The mip bias uses the JSON control channel, outside the texture packet. Initial quiet

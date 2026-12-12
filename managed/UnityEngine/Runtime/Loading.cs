@@ -1437,14 +1437,35 @@ namespace Unbound.Runtime
         internal static AssetInfo Info(string guid)
         {
             if (InfoOverride != null) return InfoOverride(guid);
-            var text = Native.Call("asset-info", JsonSerializer.Serialize(new { guid }, s_Json));
-            return JsonSerializer.Deserialize<AssetInfo>(text, s_Json);
+            var req = "{\"guid\":\"" + JsonEncodedText.Encode(guid ?? "") + "\"}";
+            return ParseAssetInfo(Native.Call("asset-info", req));
         }
 
         internal static AssetInfo InfoByPath(string path)
         {
-            var text = Native.Call("asset-info", JsonSerializer.Serialize(new { path }, s_Json));
-            return JsonSerializer.Deserialize<AssetInfo>(text, s_Json);
+            var req = "{\"path\":\"" + JsonEncodedText.Encode(path ?? "") + "\"}";
+            return ParseAssetInfo(Native.Call("asset-info", req));
+        }
+
+        static AssetInfo ParseAssetInfo(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            return new AssetInfo
+            {
+                Guid = root.TryGetProperty("guid", out var g) && g.ValueKind == JsonValueKind.String ? g.GetString() : null,
+                Path = root.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null,
+                File = root.TryGetProperty("file", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null,
+                Kind = root.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null,
+                MainFileId = root.TryGetProperty("mainFileId", out var m) && m.TryGetInt64(out var mv) ? mv : 0,
+                Importer = root.TryGetProperty("importer", out var imp) && imp.ValueKind == JsonValueKind.String ? imp.GetString() : null,
+                ImporterFileId = root.TryGetProperty("importerFileId", out var ifid) && ifid.TryGetInt64(out var ifv) ? ifv : 0,
+                Managed = root.TryGetProperty("managed", out var mg) && mg.ValueKind == JsonValueKind.True,
+                ListedKind = root.TryGetProperty("listedKind", out var lk) && lk.ValueKind == JsonValueKind.String ? lk.GetString() : null,
+                ImporterOverride = root.TryGetProperty("importerOverride", out var io) && io.ValueKind == JsonValueKind.True,
+            };
         }
 
         internal static string DescribeGuid(string guid)

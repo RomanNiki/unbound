@@ -879,7 +879,8 @@ namespace Unbound.Runtime
         {
             if (!s_Ready || s_Api.Call == null) return false;
             GfxStream.FlushForMesh(handle);
-            Call("upload-model-mesh", System.Text.Json.JsonSerializer.Serialize(new { handle, guid, index }));
+            Call("upload-model-mesh",
+                "{\"handle\":" + handle + ",\"guid\":\"" + System.Text.Json.JsonEncodedText.Encode(guid ?? "") + "\",\"index\":" + index + "}");
             return true;
         }
 
