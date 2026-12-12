@@ -108,6 +108,28 @@ fn doc(class_id: i32, file_id: i64, type_name: &str, body: Value) -> Document {
 /// The documents of a model's prefab. `path` is the model's asset path; `db` finds the textures
 /// and external materials its materials name.
 pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) -> Vec<Document> {
+    documents_inner(guid, path, model, db, false)
+}
+
+/// Like [`documents`], but emits lightweight metadata stubs for model `AnimationClip` sub-assets
+/// (`m_UnboundModel` + `m_UnboundClip`) so the runtime loads keyframe curves lazily through the
+/// compact binary `model-clip-curves` bridge instead of expanding every keyframe into YAML nodes.
+pub fn documents_for_runtime(
+    guid: Guid,
+    path: &str,
+    model: &ImportedModel,
+    db: &AssetDb,
+) -> Vec<Document> {
+    documents_inner(guid, path, model, db, true)
+}
+
+fn documents_inner(
+    guid: Guid,
+    path: &str,
+    model: &ImportedModel,
+    db: &AssetDb,
+    defer_clips: bool,
+) -> Vec<Document> {
     let mut docs = Vec::new();
     let guid_text = guid.to_string();
     let settings = &model.settings;
@@ -206,9 +228,9 @@ pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) ->
             })
         })
         .flatten();
-    for clip in &model.clips {
+    for (clip_index, clip) in model.clips.iter().enumerate() {
         let mask = match &clip.mask {
-            ClipMask::Asset { guid, .. } => Some(mask_asset(db, path, &clip.name, guid)),
+            ClipMask::Asset { guid, .. } => Some(mask_asset(db, path, &clip.name, guid, true)),
             _ => None,
         };
         // A Humanoid clip's asset mask is measured with every transform on
@@ -222,7 +244,11 @@ pub fn documents(guid: Guid, path: &str, model: &ImportedModel, db: &AssetDb) ->
                 clip.name
             );
         }
-        let mut document = clip_document(clip, mask.as_deref());
+        let mut document = if defer_clips {
+            clip_document_inner(clip, mask.as_deref(), Some((&guid_text, clip_index)))
+        } else {
+            clip_document(clip, mask.as_deref())
+        };
         if let (Some(avatar), false, Value::Map(map)) =
             (&human_avatar, clip.legacy, &mut document.body)
         {
@@ -815,7 +841,7 @@ fn find_material(
 /// The transform list of the AvatarMask a clip copies its mask from (`maskSource`). The Editor
 /// reads the asset when it imports, not the copy in the clip's `transformMask`. A missing or
 /// unreadable mask keeps every curve, with a warning.
-fn mask_asset(db: &AssetDb, model: &str, clip: &str, guid: &str) -> Vec<(String, f32)> {
+fn mask_asset(db: &AssetDb, model: &str, clip: &str, guid: &str, warn: bool) -> Vec<(String, f32)> {
     let read = || -> Option<Vec<(String, f32)>> {
         let asset = db.by_guid(Guid::parse(guid)?)?;
         let text = std::fs::read_to_string(&asset.file).ok()?;
@@ -840,9 +866,181 @@ fn mask_asset(db: &AssetDb, model: &str, clip: &str, guid: &str) -> Vec<(String,
         )
     };
     read().unwrap_or_else(|| {
-        tracing::warn!("{model}: clip '{clip}' copies its mask from a missing AvatarMask ({guid}); masking nothing");
+        if warn {
+            tracing::warn!("{model}: clip '{clip}' copies its mask from a missing AvatarMask ({guid}); masking nothing");
+        }
         Vec::new()
     })
+}
+
+/// Magic bytes of the binary model animation clip curve payload (`UMC1`).
+pub const CLIP_CURVES_MAGIC: &[u8; 4] = b"UMC1";
+
+const CLIP_CURVE_KIND_POSITION: u8 = 0;
+const CLIP_CURVE_KIND_ROTATION: u8 = 1;
+const CLIP_CURVE_KIND_SCALE: u8 = 2;
+const CLIP_CURVE_KIND_FLOAT: u8 = 3;
+const CLIP_CURVE_KIND_PARAMETER: u8 = 4;
+
+fn clip_keeps_node(clip: &ModelClip, mask: Option<&[(String, f32)]>, path: &str) -> bool {
+    clip.human_transforms.is_some() || mask.is_none_or(|m| mask_keeps(m, path))
+}
+
+/// Encodes a model clip's curves into the compact `UMC1` binary buffer consumed by managed
+/// `AnimationClip` hydration (identical filtering, curve ordering, and tangents to [`clip_document`]).
+pub fn encode_clip_curves_binary(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Vec<u8> {
+    let mut curve_count: u32 = 0;
+    let mut estimated_bytes: usize = 8;
+    for node in &clip.curves {
+        if !clip_keeps_node(clip, mask, &node.path) {
+            continue;
+        }
+        if !node.positions.is_empty() {
+            curve_count += 1;
+            estimated_bytes += 9 + node.path.len() + node.positions.len() * 40;
+        }
+        if !node.rotations.is_empty() {
+            curve_count += 1;
+            estimated_bytes += 9 + node.path.len() + node.rotations.len() * 52;
+        }
+        if !node.scales.is_empty() {
+            curve_count += 1;
+            estimated_bytes += 9 + node.path.len() + node.scales.len() * 40;
+        }
+    }
+    for f in &clip.floats {
+        curve_count += 1;
+        estimated_bytes += 17 + f.path.len() + f.attribute.len() + f.keys.len() * 16;
+    }
+    for p in &clip.parameters {
+        curve_count += 1;
+        estimated_bytes += 25 + p.name.len() + p.keys.len() * 32;
+    }
+
+    let mut out = Vec::with_capacity(estimated_bytes);
+    out.extend_from_slice(CLIP_CURVES_MAGIC);
+    out.extend_from_slice(&curve_count.to_le_bytes());
+
+    fn write_str(out: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    fn write_vec_curve<const N: usize>(
+        out: &mut Vec<u8>,
+        kind: u8,
+        path: &str,
+        keys: &[Key<N>],
+        slopes: curves::Slopes<N>,
+    ) {
+        out.push(kind);
+        write_str(out, path);
+        out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+        for (key, (incoming, outgoing)) in keys.iter().zip(slopes) {
+            out.extend_from_slice(&key.time.to_le_bytes());
+            for v in key.value {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for s in incoming {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            for s in outgoing {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+    }
+
+    // Preserve exact ClipReader.Read ordering: positions, rotations, scales, floats, parameters.
+    for node in &clip.curves {
+        if !clip_keeps_node(clip, mask, &node.path) || node.positions.is_empty() {
+            continue;
+        }
+        write_vec_curve(
+            &mut out,
+            CLIP_CURVE_KIND_POSITION,
+            &node.path,
+            &node.positions,
+            node.positions_slopes(),
+        );
+    }
+    for node in &clip.curves {
+        if !clip_keeps_node(clip, mask, &node.path) || node.rotations.is_empty() {
+            continue;
+        }
+        let (keys, slopes) = node.rotation_track(clip.smooth);
+        write_vec_curve(
+            &mut out,
+            CLIP_CURVE_KIND_ROTATION,
+            &node.path,
+            &keys,
+            slopes,
+        );
+    }
+    for node in &clip.curves {
+        if !clip_keeps_node(clip, mask, &node.path) || node.scales.is_empty() {
+            continue;
+        }
+        write_vec_curve(
+            &mut out,
+            CLIP_CURVE_KIND_SCALE,
+            &node.path,
+            &node.scales,
+            node.scales_slopes(clip.smooth),
+        );
+    }
+    for f in &clip.floats {
+        out.push(CLIP_CURVE_KIND_FLOAT);
+        write_str(&mut out, &f.path);
+        write_str(&mut out, &f.attribute);
+        out.extend_from_slice(&f.class_id.to_le_bytes());
+        out.extend_from_slice(&(f.keys.len() as u32).to_le_bytes());
+        for (key, (incoming, outgoing)) in f.keys.iter().zip(f.key_slopes()) {
+            out.extend_from_slice(&key.time.to_le_bytes());
+            out.extend_from_slice(&key.value[0].to_le_bytes());
+            out.extend_from_slice(&incoming[0].to_le_bytes());
+            out.extend_from_slice(&outgoing[0].to_le_bytes());
+        }
+    }
+    for p in &clip.parameters {
+        out.push(CLIP_CURVE_KIND_PARAMETER);
+        write_str(&mut out, "");
+        write_str(&mut out, &p.name);
+        out.extend_from_slice(&ANIMATOR.to_le_bytes());
+        out.extend_from_slice(&p.pre_infinity.to_le_bytes());
+        out.extend_from_slice(&p.post_infinity.to_le_bytes());
+        out.extend_from_slice(&(p.keys.len() as u32).to_le_bytes());
+        for k in &p.keys {
+            out.extend_from_slice(&k.time.to_le_bytes());
+            out.extend_from_slice(&k.value.to_le_bytes());
+            out.extend_from_slice(&k.in_slope.to_le_bytes());
+            out.extend_from_slice(&k.out_slope.to_le_bytes());
+            out.extend_from_slice(&k.tangent_mode.to_le_bytes());
+            out.extend_from_slice(&k.weighted_mode.to_le_bytes());
+            out.extend_from_slice(&k.in_weight.to_le_bytes());
+            out.extend_from_slice(&k.out_weight.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Encodes one clip of `model` for the binary `model-clip-curves` bridge.
+pub fn model_clip_curves_binary(
+    model: &ImportedModel,
+    clip_index: usize,
+    path: &str,
+    db: &AssetDb,
+) -> anyhow::Result<Vec<u8>> {
+    let clip = model
+        .clips
+        .get(clip_index)
+        .ok_or_else(|| anyhow::anyhow!("no such clip {clip_index}"))?;
+    let mask = match &clip.mask {
+        ClipMask::Asset { guid, .. } if clip.human_transforms.is_none() => {
+            Some(mask_asset(db, path, &clip.name, guid, false))
+        }
+        _ => None,
+    };
+    Ok(encode_clip_curves_binary(clip, mask.as_deref()))
 }
 
 /// A clip as Unity serializes an AnimationClip, so the managed clip reader takes it as it is:
@@ -850,6 +1048,14 @@ fn mask_asset(db: &AssetDb, model: &str, clip: &str, guid: &str) -> Vec<(String,
 /// curves of transforms an asset `mask` leaves out are not there. A Humanoid clip keeps every
 /// node's curves for its conversion, and the mask applies to the paths it lists as kept.
 fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
+    clip_document_inner(clip, mask, None)
+}
+
+fn clip_document_inner(
+    clip: &ModelClip,
+    mask: Option<&[(String, f32)]>,
+    deferred: Option<(&str, usize)>,
+) -> Document {
     fn axes<const N: usize>(names: &[&'static str; N], v: [f32; N]) -> Value {
         // A float curve's values are plain numbers.
         if N == 1 && names[0].is_empty() {
@@ -923,190 +1129,278 @@ fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
             })
             .collect()
     });
-    for node in &clip.curves {
-        if human_transforms.is_none() && mask.is_some_and(|m| !mask_keeps(m, &node.path)) {
-            continue;
-        }
-        if !node.positions.is_empty() {
-            positions.push(curve(
-                &node.path,
-                &node.positions,
-                node.positions_slopes(),
-                &XYZ,
-            ));
-        }
-        if !node.rotations.is_empty() {
-            let (keys, slopes) = node.rotation_track(clip.smooth);
-            rotations.push(curve(&node.path, &keys, slopes, &XYZW));
-        }
-        if !node.scales.is_empty() {
-            scales.push(curve(
-                &node.path,
-                &node.scales,
-                node.scales_slopes(clip.smooth),
-                &XYZ,
-            ));
-        }
-    }
-    let float_curve = |curve: Value, attribute: &str, class_id: i32| {
-        let Value::Map(curve_map) = curve else {
-            unreachable!()
-        };
-        let mut entries = curve_map.0;
-        entries.push(("attribute".to_string(), scalar(attribute)));
-        entries.push(("classID".to_string(), scalar(class_id)));
-        entries.push(("script".to_string(), map(vec![("fileID", scalar(0))])));
-        Value::Map(Map::from(entries))
-    };
-    let mut floats: Vec<Value> = clip
-        .floats
-        .iter()
-        .map(|f| {
-            float_curve(
-                curve(&f.path, &f.keys, f.key_slopes(), &[""]),
-                &f.attribute,
-                f.class_id,
-            )
-        })
-        .collect();
-    // Parameter curves: on the root's Animator, keys with their own tangents.
-    for parameter in &clip.parameters {
-        let key = |k: &CurveKey| {
-            map(vec![
-                ("serializedVersion", scalar(3)),
-                ("time", scalar(k.time)),
-                ("value", scalar(k.value)),
-                ("inSlope", scalar(k.in_slope)),
-                ("outSlope", scalar(k.out_slope)),
-                ("tangentMode", scalar(k.tangent_mode)),
-                ("weightedMode", scalar(k.weighted_mode)),
-                ("inWeight", scalar(k.in_weight)),
-                ("outWeight", scalar(k.out_weight)),
-            ])
-        };
-        let curve = map(vec![
+    let (rotations, positions, scales, floats, deferred_meta) =
+        if let Some((model_guid, clip_index)) = deferred {
+            let mut has_any_curve = !clip.floats.is_empty() || !clip.parameters.is_empty();
+            let mut has_root_transform = clip.floats.iter().any(|f| {
+                f.path.is_empty()
+                    && f.class_id == TRANSFORM
+                    && (f.attribute.starts_with("m_LocalPosition")
+                        || f.attribute.starts_with("m_LocalRotation")
+                        || f.attribute.starts_with("localEulerAngles")
+                        || f.attribute.starts_with("m_LocalEulerAngles"))
+            });
+            let mut has_keys_after_start = clip
+                .floats
+                .iter()
+                .any(|f| f.keys.last().is_some_and(|k| k.time > 0.0))
+                || clip
+                    .parameters
+                    .iter()
+                    .any(|p| p.keys.last().is_some_and(|k| k.time > 0.0));
+            for node in &clip.curves {
+                if !clip_keeps_node(clip, mask, &node.path) {
+                    continue;
+                }
+                let has_pos = !node.positions.is_empty();
+                let has_rot = !node.rotations.is_empty();
+                let has_scale = !node.scales.is_empty();
+                if has_pos || has_rot || has_scale {
+                    has_any_curve = true;
+                }
+                if node.path.is_empty() && (has_pos || has_rot) {
+                    has_root_transform = true;
+                }
+                if !has_keys_after_start
+                    && (node.positions.last().is_some_and(|k| k.time > 0.0)
+                        || node.rotations.last().is_some_and(|k| k.time > 0.0)
+                        || node.scales.last().is_some_and(|k| k.time > 0.0))
+                {
+                    has_keys_after_start = true;
+                }
+            }
+            let has_parameter_curves = !clip.parameters.is_empty()
+                || clip
+                    .floats
+                    .iter()
+                    .any(|f| f.path.is_empty() && f.class_id == ANIMATOR);
             (
-                "curve",
-                map(vec![
-                    ("serializedVersion", scalar(2)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Some((
+                    model_guid,
+                    clip_index,
+                    !has_any_curve,
+                    has_keys_after_start,
+                    has_root_transform,
+                    has_parameter_curves,
+                )),
+            )
+        } else {
+            for node in &clip.curves {
+                if !clip_keeps_node(clip, mask, &node.path) {
+                    continue;
+                }
+                if !node.positions.is_empty() {
+                    positions.push(curve(
+                        &node.path,
+                        &node.positions,
+                        node.positions_slopes(),
+                        &XYZ,
+                    ));
+                }
+                if !node.rotations.is_empty() {
+                    let (keys, slopes) = node.rotation_track(clip.smooth);
+                    rotations.push(curve(&node.path, &keys, slopes, &XYZW));
+                }
+                if !node.scales.is_empty() {
+                    scales.push(curve(
+                        &node.path,
+                        &node.scales,
+                        node.scales_slopes(clip.smooth),
+                        &XYZ,
+                    ));
+                }
+            }
+            let float_curve = |curve: Value, attribute: &str, class_id: i32| {
+                let Value::Map(curve_map) = curve else {
+                    unreachable!()
+                };
+                let mut entries = curve_map.0;
+                entries.push(("attribute".to_string(), scalar(attribute)));
+                entries.push(("classID".to_string(), scalar(class_id)));
+                entries.push(("script".to_string(), map(vec![("fileID", scalar(0))])));
+                Value::Map(Map::from(entries))
+            };
+            let mut floats: Vec<Value> = clip
+                .floats
+                .iter()
+                .map(|f| {
+                    float_curve(
+                        curve(&f.path, &f.keys, f.key_slopes(), &[""]),
+                        &f.attribute,
+                        f.class_id,
+                    )
+                })
+                .collect();
+            // Parameter curves: on the root's Animator, keys with their own tangents.
+            for parameter in &clip.parameters {
+                let key = |k: &CurveKey| {
+                    map(vec![
+                        ("serializedVersion", scalar(3)),
+                        ("time", scalar(k.time)),
+                        ("value", scalar(k.value)),
+                        ("inSlope", scalar(k.in_slope)),
+                        ("outSlope", scalar(k.out_slope)),
+                        ("tangentMode", scalar(k.tangent_mode)),
+                        ("weightedMode", scalar(k.weighted_mode)),
+                        ("inWeight", scalar(k.in_weight)),
+                        ("outWeight", scalar(k.out_weight)),
+                    ])
+                };
+                let curve = map(vec![
                     (
-                        "m_Curve",
-                        Value::Seq(parameter.keys.iter().map(key).collect()),
+                        "curve",
+                        map(vec![
+                            ("serializedVersion", scalar(2)),
+                            (
+                                "m_Curve",
+                                Value::Seq(parameter.keys.iter().map(key).collect()),
+                            ),
+                            ("m_PreInfinity", scalar(parameter.pre_infinity)),
+                            ("m_PostInfinity", scalar(parameter.post_infinity)),
+                            ("m_RotationOrder", scalar(4)),
+                        ]),
                     ),
-                    ("m_PreInfinity", scalar(parameter.pre_infinity)),
-                    ("m_PostInfinity", scalar(parameter.post_infinity)),
-                    ("m_RotationOrder", scalar(4)),
-                ]),
-            ),
-            ("path", scalar("")),
-        ]);
-        floats.push(float_curve(curve, &parameter.name, ANIMATOR));
-    }
+                    ("path", scalar("")),
+                ]);
+                floats.push(float_curve(curve, &parameter.name, ANIMATOR));
+            }
+            (rotations, positions, scales, floats, None)
+        };
     let settings = &clip.settings;
     let reference = &clip.additive_reference;
+    let mut fields = vec![
+        // Imported clips are NotEditable; a take's preview clip is also HideInHierarchy.
+        (
+            "m_ObjectHideFlags",
+            scalar(if clip.preview { 9 } else { 8 }),
+        ),
+        ("m_Name", scalar(&clip.name)),
+        ("serializedVersion", scalar(7)),
+        ("m_Legacy", scalar(clip.legacy as i32)),
+        ("m_RotationCurves", Value::Seq(rotations)),
+        ("m_PositionCurves", Value::Seq(positions)),
+        ("m_ScaleCurves", Value::Seq(scales)),
+        ("m_FloatCurves", Value::Seq(floats)),
+        ("m_SampleRate", scalar(clip.sample_rate)),
+        ("m_WrapMode", scalar(clip.wrap_mode)),
+        (
+            "m_UnboundHumanKeyReduction",
+            scalar(clip.human_key_reduction.unwrap_or(0.0)),
+        ),
+        (
+            "m_UnboundHumanTransformPaths",
+            human_transforms.map_or(Value::Null, Value::Seq),
+        ),
+        (
+            "m_UnboundHumanTransformChannels",
+            human_transform_channels.map_or(Value::Null, Value::Seq),
+        ),
+        ("m_UnboundHumanPartsOff", scalar(clip.human_parts_off)),
+        ("m_UnboundTakeStart", scalar(clip.take_start)),
+        (
+            "m_AnimationClipSettings",
+            map(vec![
+                ("m_StartTime", scalar(0)),
+                ("m_StopTime", scalar(clip.length)),
+                ("m_LoopTime", scalar(clip.loop_time as i32)),
+                ("m_LoopBlend", scalar(clip.loop_blend as i32)),
+                ("m_CycleOffset", scalar(clip.cycle_offset)),
+                (
+                    "m_HasAdditiveReferencePose",
+                    scalar(reference.enabled as i32),
+                ),
+                (
+                    "m_AdditiveReferencePoseClip",
+                    local(reference.clip.unwrap_or(0)),
+                ),
+                ("m_AdditiveReferencePoseTime", scalar(reference.time)),
+                (
+                    "m_OrientationOffsetY",
+                    scalar(settings.orientation_offset_y),
+                ),
+                ("m_Level", scalar(settings.level)),
+                (
+                    "m_LoopBlendOrientation",
+                    scalar(settings.loop_blend_orientation as i32),
+                ),
+                (
+                    "m_LoopBlendPositionY",
+                    scalar(settings.loop_blend_position_y as i32),
+                ),
+                (
+                    "m_LoopBlendPositionXZ",
+                    scalar(settings.loop_blend_position_xz as i32),
+                ),
+                (
+                    "m_KeepOriginalOrientation",
+                    scalar(settings.keep_original_orientation as i32),
+                ),
+                (
+                    "m_KeepOriginalPositionY",
+                    scalar(settings.keep_original_position_y as i32),
+                ),
+                (
+                    "m_KeepOriginalPositionXZ",
+                    scalar(settings.keep_original_position_xz as i32),
+                ),
+                ("m_HeightFromFeet", scalar(settings.height_from_feet as i32)),
+                ("m_Mirror", scalar(settings.mirror as i32)),
+            ]),
+        ),
+        (
+            "m_Events",
+            Value::Seq(
+                clip.events
+                    .iter()
+                    .map(|e| {
+                        map(vec![
+                            ("time", scalar(e.time)),
+                            ("functionName", scalar(&e.function_name)),
+                            ("data", scalar(&e.data)),
+                            ("objectReferenceParameter", map(vec![("fileID", scalar(0))])),
+                            ("floatParameter", scalar(e.float_parameter)),
+                            ("intParameter", scalar(e.int_parameter)),
+                            ("messageOptions", scalar(e.message_options)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ];
+    if let Some((
+        model_guid,
+        clip_index,
+        is_empty,
+        has_keys_after_start,
+        has_root_transform,
+        has_parameter_curves,
+    )) = deferred_meta
+    {
+        fields.push(("m_UnboundModel", scalar(model_guid)));
+        fields.push(("m_UnboundClip", scalar(clip_index)));
+        fields.push(("m_UnboundEmpty", scalar(is_empty as i32)));
+        fields.push((
+            "m_UnboundHasKeysAfterStart",
+            scalar(has_keys_after_start as i32),
+        ));
+        fields.push((
+            "m_UnboundHasRootTransformCurves",
+            scalar(has_root_transform as i32),
+        ));
+        fields.push((
+            "m_UnboundHasParameterCurves",
+            scalar(has_parameter_curves as i32),
+        ));
+    }
     doc(
         ANIMATION_CLIP,
         clip.file_id.id,
         "AnimationClip",
-        map(vec![
-            // Imported clips are NotEditable; a take's preview clip is also HideInHierarchy.
-            (
-                "m_ObjectHideFlags",
-                scalar(if clip.preview { 9 } else { 8 }),
-            ),
-            ("m_Name", scalar(&clip.name)),
-            ("serializedVersion", scalar(7)),
-            ("m_Legacy", scalar(clip.legacy as i32)),
-            ("m_RotationCurves", Value::Seq(rotations)),
-            ("m_PositionCurves", Value::Seq(positions)),
-            ("m_ScaleCurves", Value::Seq(scales)),
-            ("m_FloatCurves", Value::Seq(floats)),
-            ("m_SampleRate", scalar(clip.sample_rate)),
-            ("m_WrapMode", scalar(clip.wrap_mode)),
-            (
-                "m_UnboundHumanKeyReduction",
-                scalar(clip.human_key_reduction.unwrap_or(0.0)),
-            ),
-            (
-                "m_UnboundHumanTransformPaths",
-                human_transforms.map_or(Value::Null, Value::Seq),
-            ),
-            (
-                "m_UnboundHumanTransformChannels",
-                human_transform_channels.map_or(Value::Null, Value::Seq),
-            ),
-            ("m_UnboundHumanPartsOff", scalar(clip.human_parts_off)),
-            ("m_UnboundTakeStart", scalar(clip.take_start)),
-            (
-                "m_AnimationClipSettings",
-                map(vec![
-                    ("m_StartTime", scalar(0)),
-                    ("m_StopTime", scalar(clip.length)),
-                    ("m_LoopTime", scalar(clip.loop_time as i32)),
-                    ("m_LoopBlend", scalar(clip.loop_blend as i32)),
-                    ("m_CycleOffset", scalar(clip.cycle_offset)),
-                    (
-                        "m_HasAdditiveReferencePose",
-                        scalar(reference.enabled as i32),
-                    ),
-                    (
-                        "m_AdditiveReferencePoseClip",
-                        local(reference.clip.unwrap_or(0)),
-                    ),
-                    ("m_AdditiveReferencePoseTime", scalar(reference.time)),
-                    (
-                        "m_OrientationOffsetY",
-                        scalar(settings.orientation_offset_y),
-                    ),
-                    ("m_Level", scalar(settings.level)),
-                    (
-                        "m_LoopBlendOrientation",
-                        scalar(settings.loop_blend_orientation as i32),
-                    ),
-                    (
-                        "m_LoopBlendPositionY",
-                        scalar(settings.loop_blend_position_y as i32),
-                    ),
-                    (
-                        "m_LoopBlendPositionXZ",
-                        scalar(settings.loop_blend_position_xz as i32),
-                    ),
-                    (
-                        "m_KeepOriginalOrientation",
-                        scalar(settings.keep_original_orientation as i32),
-                    ),
-                    (
-                        "m_KeepOriginalPositionY",
-                        scalar(settings.keep_original_position_y as i32),
-                    ),
-                    (
-                        "m_KeepOriginalPositionXZ",
-                        scalar(settings.keep_original_position_xz as i32),
-                    ),
-                    ("m_HeightFromFeet", scalar(settings.height_from_feet as i32)),
-                    ("m_Mirror", scalar(settings.mirror as i32)),
-                ]),
-            ),
-            (
-                "m_Events",
-                Value::Seq(
-                    clip.events
-                        .iter()
-                        .map(|e| {
-                            map(vec![
-                                ("time", scalar(e.time)),
-                                ("functionName", scalar(&e.function_name)),
-                                ("data", scalar(&e.data)),
-                                ("objectReferenceParameter", map(vec![("fileID", scalar(0))])),
-                                ("floatParameter", scalar(e.float_parameter)),
-                                ("intParameter", scalar(e.int_parameter)),
-                                ("messageOptions", scalar(e.message_options)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-        ]),
+        map(fields),
     )
 }
 
@@ -1737,5 +2031,299 @@ mod tests {
             "{} is stale: run `UNBOUND_BLESS=1 cargo test -p unbound-runtime model_mesh_upload`",
             path.display()
         );
+    }
+
+    #[test]
+    fn runtime_documents_defer_clip_curves_and_binary_payload_matches_yaml() {
+        use unbound_assets::ImportedModel;
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            AdditiveReference, ClipMask, ClipSettings, CurveKey, FileId, FloatCurve, Key,
+            ModelClip, ModelSettings, NodeCurves, ParameterCurve,
+        };
+        use unbound_project::AssetDb;
+        use unbound_yaml::Guid;
+
+        let clip = ModelClip {
+            name: "Walk".into(),
+            file_id: FileId {
+                id: 7400000,
+                source: FileIdSource::Fixed,
+            },
+            legacy: false,
+            sample_rate: 30.0,
+            take_start: 0.0,
+            length: 1.0,
+            wrap_mode: 0,
+            loop_time: true,
+            loop_blend: false,
+            cycle_offset: 0.0,
+            curves: vec![
+                NodeCurves {
+                    path: "".into(),
+                    positions: vec![
+                        Key {
+                            time: 0.0,
+                            value: [0.0, 1.0, 2.0],
+                        },
+                        Key {
+                            time: 1.0,
+                            value: [3.0, 4.0, 5.0],
+                        },
+                    ],
+                    rotations: vec![
+                        Key {
+                            time: 0.0,
+                            value: [0.0, 0.0, 0.0, 1.0],
+                        },
+                        Key {
+                            time: 1.0,
+                            value: [0.0, 0.70710677, 0.0, 0.70710677],
+                        },
+                    ],
+                    scales: vec![Key {
+                        time: 0.0,
+                        value: [1.0, 1.0, 1.0],
+                    }],
+                    position_slopes: Vec::new(),
+                    rotation_slopes: Vec::new(),
+                    scale_slopes: Vec::new(),
+                },
+                NodeCurves {
+                    path: "MaskedOut".into(),
+                    positions: vec![Key {
+                        time: 0.5,
+                        value: [9.0, 9.0, 9.0],
+                    }],
+                    rotations: Vec::new(),
+                    scales: Vec::new(),
+                    position_slopes: Vec::new(),
+                    rotation_slopes: Vec::new(),
+                    scale_slopes: Vec::new(),
+                },
+            ],
+            floats: vec![FloatCurve {
+                path: "Body".into(),
+                attribute: "blendShape.Smile".into(),
+                class_id: 137,
+                keys: vec![
+                    Key {
+                        time: 0.0,
+                        value: [0.0],
+                    },
+                    Key {
+                        time: 0.5,
+                        value: [100.0],
+                    },
+                ],
+                slopes: Vec::new(),
+            }],
+            events: Vec::new(),
+            parameters: vec![ParameterCurve {
+                name: "Speed".into(),
+                pre_infinity: 1,
+                post_infinity: 0,
+                keys: vec![CurveKey {
+                    time: 0.25,
+                    value: 2.5,
+                    in_slope: 0.5,
+                    out_slope: -0.5,
+                    tangent_mode: 34,
+                    weighted_mode: 3,
+                    in_weight: 0.2,
+                    out_weight: 0.8,
+                }],
+            }],
+            mask: ClipMask::None,
+            additive_reference: AdditiveReference::default(),
+            settings: ClipSettings::default(),
+            preview: false,
+            smooth: true,
+            human_key_reduction: None,
+            human_transforms: None,
+            human_transform_channels: Vec::new(),
+            human_parts_off: 0,
+        };
+        let empty_clip = ModelClip {
+            name: "IdleEmpty".into(),
+            file_id: FileId {
+                id: 7400002,
+                source: FileIdSource::Fixed,
+            },
+            curves: Vec::new(),
+            floats: Vec::new(),
+            parameters: Vec::new(),
+            ..clip.clone()
+        };
+
+        let model = ImportedModel {
+            name: "Char".to_string(),
+            settings: ModelSettings::read(&Value::Null),
+            nodes: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            clips: vec![clip.clone(), empty_clip],
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+
+        let guid = Guid::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let db = AssetDb::default();
+        let eager_docs = super::documents(guid, "Assets/Char.fbx", &model, &db);
+        let runtime_docs = super::documents_for_runtime(guid, "Assets/Char.fbx", &model, &db);
+
+        let eager_clip = eager_docs
+            .iter()
+            .find(|d| d.file_id == 7400000)
+            .expect("eager clip document");
+        let rt_clip = runtime_docs
+            .iter()
+            .find(|d| d.file_id == 7400000)
+            .expect("runtime clip document");
+        let rt_empty = runtime_docs
+            .iter()
+            .find(|d| d.file_id == 7400002)
+            .expect("runtime empty clip document");
+
+        // Eager documents (used by standalone asset packers) keep YAML curves; runtime documents
+        // defer them to `UMC1` binary payloads while preserving metadata flags.
+        assert!(
+            !eager_clip
+                .body
+                .get("m_PositionCurves")
+                .and_then(|v| v.as_seq())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            rt_clip
+                .body
+                .get("m_PositionCurves")
+                .and_then(|v| v.as_seq())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            rt_clip
+                .body
+                .get("m_RotationCurves")
+                .and_then(|v| v.as_seq())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rt_clip.body.get("m_UnboundModel").and_then(|v| v.as_str()),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            rt_clip.body.get("m_UnboundClip").and_then(|v| v.as_str()),
+            Some("0")
+        );
+        assert_eq!(
+            rt_clip.body.get("m_UnboundEmpty").and_then(|v| v.as_str()),
+            Some("0")
+        );
+        assert_eq!(
+            rt_clip
+                .body
+                .get("m_UnboundHasKeysAfterStart")
+                .and_then(|v| v.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            rt_clip
+                .body
+                .get("m_UnboundHasRootTransformCurves")
+                .and_then(|v| v.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            rt_clip
+                .body
+                .get("m_UnboundHasParameterCurves")
+                .and_then(|v| v.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            rt_empty.body.get("m_UnboundEmpty").and_then(|v| v.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            rt_empty
+                .body
+                .get("m_UnboundHasRootTransformCurves")
+                .and_then(|v| v.as_str()),
+            Some("0")
+        );
+
+        // Binary payload with AvatarMask keeping "" and filtering out "MaskedOut" keeps 5 records
+        // in exact order: position(""), rotation(""), scale(""), float("Body"/"blendShape.Smile"), param("Speed").
+        let mask = vec![("".to_string(), 1.0f32), ("MaskedOut".to_string(), 0.0f32)];
+        let bytes = super::encode_clip_curves_binary(&clip, Some(&mask));
+        assert_eq!(&bytes[0..4], b"UMC1");
+        let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        assert_eq!(count, 5);
+
+        // Verify record kinds and paths in order.
+        let mut off = 8usize;
+        let read_u32 = |buf: &[u8], p: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(buf[*p..*p + 4].try_into().unwrap());
+            *p += 4;
+            v
+        };
+        let read_str = |buf: &[u8], p: &mut usize| -> String {
+            let len = read_u32(buf, p) as usize;
+            let s = std::str::from_utf8(&buf[*p..*p + len]).unwrap().to_string();
+            *p += len;
+            s
+        };
+
+        assert_eq!(bytes[off], super::CLIP_CURVE_KIND_POSITION);
+        off += 1;
+        assert_eq!(read_str(&bytes, &mut off), "");
+        assert_eq!(read_u32(&bytes, &mut off), 2);
+        off += 2 * 40;
+
+        assert_eq!(bytes[off], super::CLIP_CURVE_KIND_ROTATION);
+        off += 1;
+        assert_eq!(read_str(&bytes, &mut off), "");
+        assert_eq!(read_u32(&bytes, &mut off), 2);
+        off += 2 * 52;
+
+        assert_eq!(bytes[off], super::CLIP_CURVE_KIND_SCALE);
+        off += 1;
+        assert_eq!(read_str(&bytes, &mut off), "");
+        assert_eq!(read_u32(&bytes, &mut off), 1);
+        off += 40;
+
+        assert_eq!(bytes[off], super::CLIP_CURVE_KIND_FLOAT);
+        off += 1;
+        assert_eq!(read_str(&bytes, &mut off), "Body");
+        assert_eq!(read_str(&bytes, &mut off), "blendShape.Smile");
+        assert_eq!(read_u32(&bytes, &mut off), 137);
+        assert_eq!(read_u32(&bytes, &mut off), 2);
+        off += 2 * 16;
+
+        assert_eq!(bytes[off], super::CLIP_CURVE_KIND_PARAMETER);
+        off += 1;
+        assert_eq!(read_str(&bytes, &mut off), "");
+        assert_eq!(read_str(&bytes, &mut off), "Speed");
+        assert_eq!(read_u32(&bytes, &mut off), super::ANIMATOR as u32);
+        assert_eq!(read_u32(&bytes, &mut off), 1);
+        assert_eq!(read_u32(&bytes, &mut off), 0);
+        assert_eq!(read_u32(&bytes, &mut off), 1);
+        off += 32;
+        assert_eq!(off, bytes.len());
     }
 }

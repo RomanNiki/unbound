@@ -1,7 +1,9 @@
 using System;
+using System.Buffers.Binary;
 using System.Linq;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -73,6 +75,12 @@ namespace UnityEngine
         sealed class ClipState : Unbound.Runtime.ISharedAssetState
         {
             internal List<ClipCurve> m_Curves = new List<ClipCurve>();
+            internal string m_DeferredModelGuid;
+            internal int m_DeferredClipIndex;
+            internal bool m_DeferredEmpty;
+            internal bool m_DeferredHasKeysAfterStart;
+            internal bool m_DeferredHasRootTransformCurves;
+            internal bool m_DeferredHasParameterCurves;
             internal List<ClipCurve> m_EditorCurves;
             internal List<ClipObjectCurve> m_ObjectCurves = new List<ClipObjectCurve>();
             internal List<AnimationEvent> m_Events = new List<AnimationEvent>();
@@ -155,7 +163,219 @@ namespace UnityEngine
         }
         readonly ClipState m_State = new ClipState();
 
-        internal List<ClipCurve> m_Curves { get => m_State.m_Curves; set => m_State.m_Curves = value; }
+        internal List<ClipCurve> m_Curves
+        {
+            get
+            {
+                if (m_State.m_DeferredModelGuid != null) HydrateDeferredModelCurves();
+                return m_State.m_Curves;
+            }
+            set
+            {
+                m_State.m_DeferredModelGuid = null;
+                m_State.m_Curves = value;
+            }
+        }
+
+        internal bool HasDeferredModelCurves => m_State.m_DeferredModelGuid != null;
+
+        internal void SetDeferredModelClip(string guid, int clipIndex, bool isEmpty, bool hasKeysAfterStart,
+            bool hasRootTransformCurves, bool hasParameterCurves)
+        {
+            m_State.m_DeferredModelGuid = guid;
+            m_State.m_DeferredClipIndex = clipIndex;
+            m_State.m_DeferredEmpty = isEmpty;
+            m_State.m_DeferredHasKeysAfterStart = hasKeysAfterStart;
+            m_State.m_DeferredHasRootTransformCurves = hasRootTransformCurves;
+            m_State.m_DeferredHasParameterCurves = hasParameterCurves;
+        }
+
+        internal void ClearCurvesRaw()
+        {
+            m_State.m_DeferredModelGuid = null;
+            m_State.m_Curves.Clear();
+        }
+
+        internal bool DeferredHasKeysAfterStart => m_State.m_DeferredHasKeysAfterStart;
+
+        void HydrateDeferredModelCurves()
+        {
+            var guid = m_State.m_DeferredModelGuid;
+            int index = m_State.m_DeferredClipIndex;
+            m_State.m_DeferredModelGuid = null;
+            if (string.IsNullOrEmpty(guid)) return;
+            try
+            {
+                var req = string.Concat("{\"guid\":\"", guid, "\",\"index\":",
+                    index.ToString(System.Globalization.CultureInfo.InvariantCulture), "}");
+                Native.CallBinary("model-clip-curves", req, ReadOnlySpan<byte>.Empty, out var blob);
+                if (blob != null && blob.Length > 0)
+                    DecodeBinaryCurves(blob, m_State.m_Curves);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: loading curves of clip '{name}' ({guid}[{index}]): {e.Message}");
+            }
+        }
+
+        const byte BinaryCurvePosition = 0;
+        const byte BinaryCurveRotation = 1;
+        const byte BinaryCurveScale = 2;
+        const byte BinaryCurveFloat = 3;
+        const byte BinaryCurveParameter = 4;
+
+        /// <summary>Decodes a native `UMC1` binary model clip curve payload into <paramref name="target"/>
+        /// without intermediate YAML maps or string parsing.</summary>
+        internal static void DecodeBinaryCurves(ReadOnlySpan<byte> data, List<ClipCurve> target)
+        {
+            if (data.Length < 8 || data[0] != (byte)'U' || data[1] != (byte)'M'
+                || data[2] != (byte)'C' || data[3] != (byte)'1')
+                throw new InvalidOperationException("invalid UMC1 model clip curves header");
+            int pos = 4;
+            uint recordCount = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4));
+            pos += 4;
+            const float OneThird = 1f / 3f;
+
+            static string ReadUtf8(ReadOnlySpan<byte> src, ref int offset)
+            {
+                int len = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(offset, 4)));
+                offset += 4;
+                if (len == 0) return "";
+                string s = Encoding.UTF8.GetString(src.Slice(offset, len));
+                offset += len;
+                return s;
+            }
+
+            static WrapMode InfinityOf(int infinity) =>
+                infinity == 0 ? WrapMode.PingPong : infinity == 1 ? WrapMode.Loop : WrapMode.ClampForever;
+
+            for (uint r = 0; r < recordCount; r++)
+            {
+                byte kind = data[pos++];
+                string path = ReadUtf8(data, ref pos);
+                if (kind == BinaryCurvePosition || kind == BinaryCurveScale)
+                {
+                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
+                    pos += 4;
+                    var kx = new Keyframe[keyCount];
+                    var ky = new Keyframe[keyCount];
+                    var kz = new Keyframe[keyCount];
+                    for (int i = 0; i < keyCount; i++)
+                    {
+                        float t = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos, 4));
+                        float vx = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 4, 4));
+                        float vy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 8, 4));
+                        float vz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 12, 4));
+                        float ix = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 16, 4));
+                        float iy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 20, 4));
+                        float iz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 24, 4));
+                        float ox = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 28, 4));
+                        float oy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 32, 4));
+                        float oz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 36, 4));
+                        pos += 40;
+                        kx[i] = new Keyframe(t, vx, ix, ox, OneThird, OneThird);
+                        ky[i] = new Keyframe(t, vy, iy, oy, OneThird, OneThird);
+                        kz[i] = new Keyframe(t, vz, iz, oz, OneThird, OneThird);
+                    }
+                    string attrBase = kind == BinaryCurvePosition ? "m_LocalPosition." : "m_LocalScale.";
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = attrBase + "x", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kx) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = attrBase + "y", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(ky) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = attrBase + "z", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kz) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
+                }
+                else if (kind == BinaryCurveRotation)
+                {
+                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
+                    pos += 4;
+                    var kx = new Keyframe[keyCount];
+                    var ky = new Keyframe[keyCount];
+                    var kz = new Keyframe[keyCount];
+                    var kw = new Keyframe[keyCount];
+                    for (int i = 0; i < keyCount; i++)
+                    {
+                        float t = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos, 4));
+                        float vx = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 4, 4));
+                        float vy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 8, 4));
+                        float vz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 12, 4));
+                        float vw = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 16, 4));
+                        float ix = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 20, 4));
+                        float iy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 24, 4));
+                        float iz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 28, 4));
+                        float iw = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 32, 4));
+                        float ox = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 36, 4));
+                        float oy = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 40, 4));
+                        float oz = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 44, 4));
+                        float ow = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 48, 4));
+                        pos += 52;
+                        kx[i] = new Keyframe(t, vx, ix, ox, OneThird, OneThird);
+                        ky[i] = new Keyframe(t, vy, iy, oy, OneThird, OneThird);
+                        kz[i] = new Keyframe(t, vz, iz, oz, OneThird, OneThird);
+                        kw[i] = new Keyframe(t, vw, iw, ow, OneThird, OneThird);
+                    }
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = "m_LocalRotation.x", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kx) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever }, QuaternionStart = true });
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = "m_LocalRotation.y", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(ky) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = "m_LocalRotation.z", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kz) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
+                    target.Add(new ClipCurve { Binding = new CurveBinding { Path = path, Attribute = "m_LocalRotation.w", ClassId = EngineTypes.TransformId }, Curve = new AnimationCurve(kw) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever } });
+                }
+                else if (kind == BinaryCurveFloat)
+                {
+                    string attribute = ReadUtf8(data, ref pos);
+                    int classId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos, 4));
+                    pos += 4;
+                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)));
+                    pos += 4;
+                    var keys = new Keyframe[keyCount];
+                    for (int i = 0; i < keyCount; i++)
+                    {
+                        float t = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos, 4));
+                        float v = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 4, 4));
+                        float ins = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 8, 4));
+                        float outs = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 12, 4));
+                        pos += 16;
+                        keys[i] = new Keyframe(t, v, ins, outs, OneThird, OneThird);
+                    }
+                    target.Add(new ClipCurve
+                    {
+                        Binding = new CurveBinding { Path = path, Attribute = attribute, ClassId = classId },
+                        Curve = new AnimationCurve(keys) { preWrapMode = WrapMode.ClampForever, postWrapMode = WrapMode.ClampForever },
+                    });
+                }
+                else if (kind == BinaryCurveParameter)
+                {
+                    string attribute = ReadUtf8(data, ref pos);
+                    int classId = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos, 4));
+                    int pre = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos + 4, 4));
+                    int post = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos + 8, 4));
+                    int keyCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos + 12, 4)));
+                    pos += 16;
+                    var keys = new Keyframe[keyCount];
+                    for (int i = 0; i < keyCount; i++)
+                    {
+                        float t = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos, 4));
+                        float v = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 4, 4));
+                        float ins = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 8, 4));
+                        float outs = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 12, 4));
+                        int tangentMode = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos + 16, 4));
+                        int weightedMode = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(pos + 20, 4));
+                        float inW = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 24, 4));
+                        float outW = BinaryPrimitives.ReadSingleLittleEndian(data.Slice(pos + 28, 4));
+                        pos += 32;
+                        var key = new Keyframe(t, v, ins, outs, inW, outW);
+                        key.weightedMode = (WeightedMode)weightedMode;
+                        key.tangentModeInternal = tangentMode;
+                        keys[i] = key;
+                    }
+                    target.Add(new ClipCurve
+                    {
+                        Binding = new CurveBinding { Path = path, Attribute = attribute, ClassId = classId },
+                        Curve = new AnimationCurve(keys) { preWrapMode = InfinityOf(pre), postWrapMode = InfinityOf(post) },
+                    });
+                }
+                else
+                {
+                    throw new InvalidOperationException($"unknown UMC1 curve kind {kind}");
+                }
+            }
+        }
         /// <summary>Authored editor curves in their own order (e.g. a single Euler axis from
         /// <c>m_EditorCurves</c> or <c>AnimationUtility.SetEditorCurve</c>). Null when the clip has
         /// no separate editor curve list.</summary>
@@ -502,7 +722,7 @@ namespace UnityEngine
             set => m_Legacy = value;
         }
 
-        public bool empty => m_Curves.Count == 0 && m_ObjectCurves.Count == 0;
+        public bool empty => (m_State.m_DeferredModelGuid != null ? m_State.m_DeferredEmpty : m_Curves.Count == 0) && m_ObjectCurves.Count == 0;
 
         /// <summary>Whether the clip animates the root's position or rotation (a generic root
         /// transform: Timeline then adds its offset and root motion playables). On 6000.0 a clip
@@ -520,6 +740,7 @@ namespace UnityEngine
 
         internal bool HasRootTransformCurves()
         {
+            if (m_State.m_DeferredModelGuid != null) return m_State.m_DeferredHasRootTransformCurves;
             foreach (var c in m_Curves)
             {
                 var b = c.Binding;
@@ -550,6 +771,7 @@ namespace UnityEngine
         internal bool HasAnimatorParameterCurve(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
+            if (m_State.m_DeferredModelGuid != null && !m_State.m_DeferredHasParameterCurves) return false;
             if (m_ParamCurvesVersion != m_Version) BuildAnimatorParameterCurveCache();
             if (m_ParamCurveNames != null && m_ParamCurveNames.Contains(name)) return true;
             if (m_ParamCurveHashes != null && m_ParamCurveHashes.Contains(HashedBindings.Crc32(name))) return true;
@@ -1243,7 +1465,8 @@ namespace UnityEngine
 
         public void ClearCurves()
         {
-            m_Curves.Clear();
+            m_State.m_DeferredModelGuid = null;
+            m_State.m_Curves.Clear();
             m_EditorCurves = null;
             m_EditorCurvesSynced = false;
             m_BindingsBuilt = false;
@@ -1283,7 +1506,6 @@ namespace UnityEngine
         {
             var clip = new AnimationClip(copy: true)
             {
-                m_Curves = new List<ClipCurve>(m_Curves),
                 m_EditorCurves = m_EditorCurves != null ? new List<ClipCurve>(m_EditorCurves) : null,
                 m_ObjectCurves = new List<ClipObjectCurve>(m_ObjectCurves),
                 m_EditorCurvesSynced = m_EditorCurvesSynced,
@@ -1322,6 +1544,16 @@ namespace UnityEngine
                 m_UnwritableLoadedReason = m_UnwritableLoadedReason,
                 m_UnwritableLoadedCurveOnly = m_UnwritableLoadedCurveOnly,
             };
+            if (m_State.m_DeferredModelGuid != null)
+            {
+                clip.SetDeferredModelClip(m_State.m_DeferredModelGuid, m_State.m_DeferredClipIndex,
+                    m_State.m_DeferredEmpty, m_State.m_DeferredHasKeysAfterStart,
+                    m_State.m_DeferredHasRootTransformCurves, m_State.m_DeferredHasParameterCurves);
+            }
+            else
+            {
+                clip.m_State.m_Curves = new List<ClipCurve>(m_State.m_Curves);
+            }
             foreach (var e in m_Events) clip.m_Events.Add(e.Copy());
             clip.m_Name = m_Name;
             if (m_KeptSettingsRange is { } kept && kept.Version == m_Version)
@@ -2044,31 +2276,45 @@ namespace Unbound.Runtime
             var bounds = body.Get("m_Bounds");
             if (bounds != null) clip.m_Bounds = new Bounds(bounds.Vector3("m_Center"), bounds.Vector3("m_Extent") * 2f);
 
-            clip.m_Curves.Clear();
+            clip.ClearCurvesRaw();
             clip.m_EditorCurves = null;
             clip.m_EditorCurvesSynced = false;
             clip.m_BindingsBuilt = (body.Get("m_ClipBindingConstant")?.Get("genericBindings")?.Count ?? 0) > 0;
             clip.m_GenericRoot = null;
             clip.m_SerializedGenericRoot = false;
             clip.m_ObjectCurves.Clear();
-            foreach (var item in Items(body, "m_PositionCurves"))
-                AddVectorCurves(clip, item, "m_LocalPosition", s_Xyz, quaternion: false);
-            foreach (var item in Items(body, "m_RotationCurves"))
-                AddVectorCurves(clip, item, "m_LocalRotation", s_Xyzw, quaternion: true);
-            foreach (var item in Items(body, "m_EulerCurves"))
-                AddVectorCurves(clip, item, "localEulerAnglesRaw", s_Xyz, quaternion: false);
-            foreach (var item in Items(body, "m_ScaleCurves"))
-                AddVectorCurves(clip, item, "m_LocalScale", s_Xyz, quaternion: false);
-            foreach (var item in Items(body, "m_FloatCurves"))
+            var deferredModel = body.Str("m_UnboundModel");
+            if (!string.IsNullOrEmpty(deferredModel) && body.Get("m_UnboundClip") != null)
             {
-                var curveNode = item.Get("curve");
-                if (curveNode == null) continue;
-                clip.m_Curves.Add(new ClipCurve
+                clip.SetDeferredModelClip(
+                    deferredModel,
+                    body.Int("m_UnboundClip"),
+                    body.Bool("m_UnboundEmpty"),
+                    body.Bool("m_UnboundHasKeysAfterStart"),
+                    body.Bool("m_UnboundHasRootTransformCurves"),
+                    body.Bool("m_UnboundHasParameterCurves"));
+            }
+            else
+            {
+                foreach (var item in Items(body, "m_PositionCurves"))
+                    AddVectorCurves(clip, item, "m_LocalPosition", s_Xyz, quaternion: false);
+                foreach (var item in Items(body, "m_RotationCurves"))
+                    AddVectorCurves(clip, item, "m_LocalRotation", s_Xyzw, quaternion: true);
+                foreach (var item in Items(body, "m_EulerCurves"))
+                    AddVectorCurves(clip, item, "localEulerAnglesRaw", s_Xyz, quaternion: false);
+                foreach (var item in Items(body, "m_ScaleCurves"))
+                    AddVectorCurves(clip, item, "m_LocalScale", s_Xyz, quaternion: false);
+                foreach (var item in Items(body, "m_FloatCurves"))
                 {
-                    Binding = BindingOf(item, item.Str("attribute")),
-                    Curve = BuiltinReaders.AnimationCurve(curveNode),
-                    Flags = item.Int("flags"),
-                });
+                    var curveNode = item.Get("curve");
+                    if (curveNode == null) continue;
+                    clip.m_Curves.Add(new ClipCurve
+                    {
+                        Binding = BindingOf(item, item.Str("attribute")),
+                        Curve = BuiltinReaders.AnimationCurve(curveNode),
+                        Flags = item.Int("flags"),
+                    });
+                }
             }
             var editorItems = Items(body, "m_EditorCurves");
             List<ClipCurve> editorCurves = null;
@@ -2166,6 +2412,7 @@ namespace Unbound.Runtime
 
         static bool HasKeysAfter(AnimationClip clip, float time)
         {
+            if (clip.HasDeferredModelCurves && time == 0f) return clip.DeferredHasKeysAfterStart;
             foreach (var c in clip.m_Curves)
                 if (c.LastKeyTime > time) return true;
             return false;

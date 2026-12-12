@@ -1465,6 +1465,21 @@ pub(crate) fn dispatch_binary(
             let json = crate::light_transport::populate_binary(r, blob)?;
             Ok((json.to_string(), Vec::new()))
         }
+        "model-clip-curves" => {
+            #[derive(Deserialize)]
+            struct Request {
+                guid: String,
+                index: usize,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let guid = Guid::parse(&r.guid).context("bad guid")?;
+            let model = imported_model(guid)?;
+            let s = state();
+            let db = s.db();
+            let path = db.by_guid(guid).map_or("", |a| a.path.as_str());
+            let curves = crate::models::model_clip_curves_binary(&model, r.index, path, &db)?;
+            Ok(("{}".to_string(), curves))
+        }
         other => anyhow::bail!("unknown binary method `{other}`"),
     }
 }
@@ -2042,6 +2057,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         }
         "asset-script" => {
             // The script GUID of a YAML asset's first MonoBehaviour (a ScriptableObject's class).
+            // Stream line-by-line so multi-MB YAML or binary `.asset` files stop on the header
+            // line without reading the entire file into RAM.
             #[derive(Deserialize)]
             struct Request {
                 guid: String,
@@ -2051,13 +2068,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let asset = db
                 .by_guid(Guid::parse(&r.guid).context("bad guid")?)
                 .context("no such asset")?;
-            let text = std::fs::read_to_string(&asset.file).unwrap_or_default();
-            let script = text
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("m_Script:"))
-                .and_then(|r| r.split("guid:").nth(1))
-                .map(|g| g.split([',', '}']).next().unwrap_or("").trim().to_string())
-                .unwrap_or_default();
+            let script = read_asset_script_guid(&asset.file).unwrap_or_default();
             Ok(json!({ "script": script }).to_string())
         }
         "asset-main-type" => {
@@ -3498,7 +3509,7 @@ const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
 /// and fresh processes always run first-load postprocessors.
 const YAML_DOCS_SESSION_CACHE_KIND: &str = "yaml-docs-session";
 /// Bump whenever [`CachedYamlMeta`] layout, flattening output, or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 8;
+const YAML_DOCS_FORMAT_VERSION: u32 = 9;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 
@@ -4882,13 +4893,43 @@ fn model_mesh_json(
     Ok(answer)
 }
 
+/// Reads the first `m_Script:` GUID from a YAML asset file by streaming lines instead of reading
+/// the whole file into memory, returning `None` on binary (non-UTF-8 or NUL-containing) files.
+fn read_asset_script_guid(file: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(file).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(8 * 1024, f);
+    if reader.fill_buf().ok()?.contains(&0) {
+        return None;
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        if line.as_bytes().contains(&0) {
+            return None;
+        }
+        if let Some(rest) = line.trim().strip_prefix("m_Script:") {
+            return rest
+                .split("guid:")
+                .nth(1)
+                .map(|g| g.split([',', '}']).next().unwrap_or("").trim().to_string());
+        }
+    }
+}
+
 /// The documents of a model's prefab.
 fn model_documents(guid: Guid) -> Result<Vec<unbound_yaml::Document>> {
     let model = imported_model(guid)?;
     let s = state();
     let db = s.db();
     let path = db.by_guid(guid).map_or("", |a| a.path.as_str());
-    Ok(crate::models::documents(guid, path, &model, &s.db()))
+    Ok(crate::models::documents_for_runtime(
+        guid, path, &model, &db,
+    ))
 }
 
 fn file_stamp(path: &Path) -> Option<(u128, u64, u64)> {
@@ -9577,6 +9618,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(invalid_reply["valid"], json!(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_asset_script_guid_streams_yaml_and_rejects_binary() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-read-asset-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let yaml = dir.join("scriptable.asset");
+        let mut content = String::from(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Test\n  m_Script: {fileID: 11500000, guid: a1b2c3d4e5f60718293a4b5c6d7e8f90, type: 3}\n",
+        );
+        // Trailing invalid bytes after m_Script are never reached by the streaming scan.
+        content.push_str(&"x".repeat(64 * 1024));
+        std::fs::write(&yaml, content.as_bytes()).unwrap();
+        assert_eq!(
+            super::read_asset_script_guid(&yaml).as_deref(),
+            Some("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+        );
+
+        let no_guid = dir.join("no_guid.asset");
+        std::fs::write(&no_guid, "MonoBehaviour:\n  m_Script: {fileID: 0}\n").unwrap();
+        assert_eq!(super::read_asset_script_guid(&no_guid), None);
+
+        // Binary asset without newlines must bail out on the initial buffer check.
+        let binary_no_nl = dir.join("binary.asset");
+        let mut bin = vec![0x00u8; 32 * 1024];
+        bin[0..4].copy_from_slice(b"BIN\0");
+        std::fs::write(&binary_no_nl, &bin).unwrap();
+        assert_eq!(super::read_asset_script_guid(&binary_no_nl), None);
+
+        // Invalid UTF-8 binary file without NUL bytes also returns None.
+        let bad_utf8 = dir.join("bad_utf8.asset");
+        std::fs::write(&bad_utf8, [0xFFu8, 0xFE, 0xFD, b'\n']).unwrap();
+        assert_eq!(super::read_asset_script_guid(&bad_utf8), None);
+
+        assert_eq!(
+            super::read_asset_script_guid(&dir.join("missing.asset")),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
