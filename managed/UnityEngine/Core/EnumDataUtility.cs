@@ -71,8 +71,8 @@ namespace UnityEngine
             try
             {
                 string location = Unbound.Runtime.GameDomain.LoadedFile(fields[0].Module.Assembly) ?? "";
-                if (!string.IsNullOrEmpty(location))
-                    fields.Sort((a, b) => Unbound.FrameworkCompat.get_MetadataToken(a).CompareTo(Unbound.FrameworkCompat.get_MetadataToken(b)));
+                if (!string.IsNullOrEmpty(location) && fields.Count > 1 && fields[0].HasMetadataToken())
+                    fields.Sort((a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
             }
             catch
             {

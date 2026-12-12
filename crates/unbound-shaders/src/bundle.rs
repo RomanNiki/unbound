@@ -164,6 +164,26 @@ impl PrecompiledShaderBundle {
         Ok(bundle)
     }
 
+    /// Lists all shader names in this bundle plus base-name aliases for generated `#<hex16>`
+    /// shaders when no unhashed shader with that exact name exists.
+    pub fn shader_names_with_aliases(&self) -> Vec<String> {
+        let mut seen: HashSet<String> = HashSet::with_capacity(self.shaders.len());
+        let mut names: Vec<String> = Vec::with_capacity(self.shaders.len());
+        for s in &self.shaders {
+            if seen.insert(s.name.clone()) {
+                names.push(s.name.clone());
+            }
+        }
+        for s in &self.shaders {
+            if let Some(base) = strip_content_key_suffix(&s.name)
+                && seen.insert(base.to_string())
+            {
+                names.push(base.to_string());
+            }
+        }
+        names
+    }
+
     /// Builds an in-memory [`shaderlab::ShaderIndex`] from the stripped ShaderLab entries in this
     /// bundle so `Resolver`, `Shader.Find`, and `shader-passes` work without filesystem scanning.
     pub fn build_shader_index(
@@ -664,6 +684,10 @@ mod tests {
             }],
             compute_kernels: vec![],
         };
+
+        let names = bundle.shader_names_with_aliases();
+        assert!(names.contains(&"Shader Graphs/Example#0123456789abcdef".to_string()));
+        assert!(names.contains(&"Shader Graphs/Example".to_string()));
 
         let mut shader_idx =
             bundle.build_shader_index(Some(shaderlab::SelectionRules::Unity6000_0));

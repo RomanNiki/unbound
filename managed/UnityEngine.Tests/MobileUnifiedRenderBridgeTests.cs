@@ -132,6 +132,11 @@ namespace UnityEngine.Tests
             Assert.Throws<NullReferenceException>(() => Unbound.FrameworkCompat.get_MetadataToken(null));
         }
 
+        sealed class StubRenderPipelineAsset : UnityEngine.Rendering.RenderPipelineAsset
+        {
+            protected override UnityEngine.Rendering.RenderPipeline CreatePipeline() => null;
+        }
+
         [Fact]
         public void LoadProjectRenderPipelinesFromSettingsReadsGraphicsAndQualityAssets()
         {
@@ -141,7 +146,9 @@ namespace UnityEngine.Tests
             string settingsDir = System.IO.Path.Combine(tempRoot, "ProjectSettings");
             System.IO.Directory.CreateDirectory(settingsDir);
             string gfxAsset = System.IO.Path.Combine(settingsDir, "GraphicsSettings.asset");
+            string qualityAsset = System.IO.Path.Combine(settingsDir, "QualitySettings.asset");
             System.IO.File.WriteAllText(gfxAsset, "%YAML 1.1\n");
+            System.IO.File.WriteAllText(qualityAsset, "%YAML 1.1\n");
 
             string prevProjectPath = ProjectInfo.ProjectPath;
             var prevLoader = Native.DocumentLoaderOverride;
@@ -149,47 +156,103 @@ namespace UnityEngine.Tests
             bool prevLinear = UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity;
             bool prevColorTemp = UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature;
             var prevSortMode = UnityEngine.Rendering.GraphicsSettings.transparencySortMode;
+            string[] prevQualityNames = QualitySettings.names;
+            int prevQualityLevel = QualitySettings.GetQualityLevel();
+            const string rpGuid = "1234567890abcdef1234567890abcdef";
+            const string qualityRpGuid = "fedcba0987654321fedcba0987654321";
+            var qualityRp = ScriptableObject.CreateInstance<StubRenderPipelineAsset>();
+            int qualityChangedEvents = 0;
+            Action<int, int> onQualityChanged = (_, _) => qualityChangedEvents++;
+            QualitySettings.activeQualityLevelChanged += onQualityChanged;
             try
             {
-                const string rpGuid = "1234567890abcdef1234567890abcdef";
+                AssetDatabaseRuntime.SetCachedObjectForTests(qualityRpGuid, 11400000L, qualityRp);
                 ProjectInfo.ProjectPath = tempRoot;
                 Native.DocumentLoaderOverride = path =>
                 {
-                    if (!string.Equals(path, gfxAsset, StringComparison.Ordinal))
-                        return new System.Collections.Generic.List<YDocument>();
-                    var rpRef = new YNode
+                    if (string.Equals(path, gfxAsset, StringComparison.Ordinal))
                     {
-                        Kind = YKind.Map,
-                        Keys = new[] { "fileID", "guid", "type" },
-                        Values = new[]
+                        var rpRef = new YNode
                         {
-                            new YNode { Kind = YKind.Scalar, Scalar = "11400000" },
-                            new YNode { Kind = YKind.Scalar, Scalar = rpGuid },
-                            new YNode { Kind = YKind.Scalar, Scalar = "2" },
-                        },
-                    };
-                    var body = new YNode
+                            Kind = YKind.Map,
+                            Keys = new[] { "fileID", "guid", "type" },
+                            Values = new[]
+                            {
+                                new YNode { Kind = YKind.Scalar, Scalar = "11400000" },
+                                new YNode { Kind = YKind.Scalar, Scalar = rpGuid },
+                                new YNode { Kind = YKind.Scalar, Scalar = "2" },
+                            },
+                        };
+                        var body = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[]
+                            {
+                                "m_CustomRenderPipeline",
+                                "m_LightsUseLinearIntensity",
+                                "m_LightsUseColorTemperature",
+                                "m_TransparencySortMode",
+                            },
+                            Values = new[]
+                            {
+                                rpRef,
+                                new YNode { Kind = YKind.Scalar, Scalar = "1" },
+                                new YNode { Kind = YKind.Scalar, Scalar = "1" },
+                                new YNode { Kind = YKind.Scalar, Scalar = "2" },
+                            },
+                        };
+                        return new System.Collections.Generic.List<YDocument>
+                        {
+                            new YDocument { ClassId = 30, FileId = 1, TypeName = "GraphicsSettings", Body = body },
+                        };
+                    }
+                    if (string.Equals(path, qualityAsset, StringComparison.Ordinal))
                     {
-                        Kind = YKind.Map,
-                        Keys = new[]
+                        var nullRef = new YNode
                         {
-                            "m_CustomRenderPipeline",
-                            "m_LightsUseLinearIntensity",
-                            "m_LightsUseColorTemperature",
-                            "m_TransparencySortMode",
-                        },
-                        Values = new[]
+                            Kind = YKind.Map,
+                            Keys = new[] { "fileID" },
+                            Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "0" } },
+                        };
+                        var qlRpRef = new YNode
                         {
-                            rpRef,
-                            new YNode { Kind = YKind.Scalar, Scalar = "1" },
-                            new YNode { Kind = YKind.Scalar, Scalar = "1" },
-                            new YNode { Kind = YKind.Scalar, Scalar = "2" },
-                        },
-                    };
-                    return new System.Collections.Generic.List<YDocument>
-                    {
-                        new YDocument { ClassId = 30, FileId = 1, TypeName = "GraphicsSettings", Body = body },
-                    };
+                            Kind = YKind.Map,
+                            Keys = new[] { "fileID", "guid", "type" },
+                            Values = new[]
+                            {
+                                new YNode { Kind = YKind.Scalar, Scalar = "11400000" },
+                                new YNode { Kind = YKind.Scalar, Scalar = qualityRpGuid },
+                                new YNode { Kind = YKind.Scalar, Scalar = "2" },
+                            },
+                        };
+                        var low = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "name", "customRenderPipeline" },
+                            Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "Low" }, nullRef },
+                        };
+                        var high = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "name", "customRenderPipeline" },
+                            Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "High" }, qlRpRef },
+                        };
+                        var body = new YNode
+                        {
+                            Kind = YKind.Map,
+                            Keys = new[] { "m_CurrentQuality", "m_QualitySettings" },
+                            Values = new[]
+                            {
+                                new YNode { Kind = YKind.Scalar, Scalar = "1" },
+                                new YNode { Kind = YKind.Seq, Items = new[] { low, high } },
+                            },
+                        };
+                        return new System.Collections.Generic.List<YDocument>
+                        {
+                            new YDocument { ClassId = 47, FileId = 1, TypeName = "QualitySettings", Body = body },
+                        };
+                    }
+                    return new System.Collections.Generic.List<YDocument>();
                 };
 
                 UnityEngine.Rendering.GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
@@ -200,13 +263,25 @@ namespace UnityEngine.Tests
                 Assert.True(UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity);
                 Assert.True(UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature);
                 Assert.Equal(TransparencySortMode.Orthographic, UnityEngine.Rendering.GraphicsSettings.transparencySortMode);
+                // Per-quality-level customRenderPipeline must resolve non-null (not poisoned by an early SetQualityLevel)
+                // and must not fire activeQualityLevelChanged during initial boot.
+                Assert.Equal(1, QualitySettings.GetQualityLevel());
+                Assert.Same(qualityRp, QualitySettings.renderPipeline);
+                Assert.Same(qualityRp, UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline);
+                Assert.Equal(0, qualityChangedEvents);
             }
             finally
             {
+                QualitySettings.activeQualityLevelChanged -= onQualityChanged;
+                AssetDatabaseRuntime.SetCachedObjectForTests(qualityRpGuid, 11400000L, null);
+                Object.DestroyImmediate(qualityRp);
                 UnityEngine.Rendering.GraphicsSettings.Project = prevProject;
                 UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = prevLinear;
                 UnityEngine.Rendering.GraphicsSettings.lightsUseColorTemperature = prevColorTemp;
                 UnityEngine.Rendering.GraphicsSettings.transparencySortMode = prevSortMode;
+                QualitySettings.Internal_SetNames(prevQualityNames);
+                QualitySettings.ClearPipelineCache();
+                QualitySettings.Internal_SetInitialQualityLevel(prevQualityLevel);
                 Native.DocumentLoaderOverride = prevLoader;
                 ProjectInfo.ProjectPath = prevProjectPath;
                 if (System.IO.Directory.Exists(tempRoot))

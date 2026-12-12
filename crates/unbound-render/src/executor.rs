@@ -6839,7 +6839,9 @@ impl UnityRenderer {
                                     self.warn_once(WarnKey::One(WarnKind::MrtSize, *e), || {
                                         format!("render target {e} ({format:?}) would use {next_bytes} bytes/sample exceeding device limit {max_bytes}: not bound")
                                     });
-                                    continue;
+                                    // Stop binding further color targets rather than skipping this
+                                    // slot, which would shift later attachments to lower @location indices.
+                                    break;
                                 }
                                 used_bytes = next_bytes;
                                 further.push(ExtraColor {

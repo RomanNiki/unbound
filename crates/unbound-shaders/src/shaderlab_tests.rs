@@ -1745,3 +1745,32 @@ fn subshader_states_apply_in_declaration_order_per_pass() {
         Some(Value::Word("On".into()))
     );
 }
+
+#[test]
+fn strip_shaderlab_preserves_utf8_and_pragma_after_line_comment_slash_star() {
+    let src = r#"Shader "Custom/Тест — 日本語" {
+            Properties {
+                _Color ("Цвет — カラー", Color) = (1,1,1,1)
+            }
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    // comment containing /* should not swallow following pragmas
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+    let stripped = strip_shaderlab_for_bundle(src);
+    assert!(stripped.contains("Custom/Тест — 日本語"));
+    assert!(stripped.contains("Цвет — カラー"));
+    assert!(stripped.contains("#pragma vertex vert"));
+    assert!(stripped.contains("#pragma fragment frag"));
+    let parsed =
+        ShaderLab::parse_file(&stripped, Path::new("Utf8.shader")).expect("parse stripped");
+    assert_eq!(parsed.name, "Custom/Тест — 日本語");
+    assert_eq!(parsed.passes.len(), 1);
+}

@@ -231,10 +231,22 @@ fn pragma_lines_only(code: &str) -> String {
                 continue;
             }
         }
-        if let Some(start) = s.find("/*") {
+        // Strip `//` line comments before inspecting `/*` when `//` occurs earlier on the line,
+        // so a comment like `// /*` does not enter block-comment mode and drop later pragmas.
+        let line_comment = s.find("//");
+        let block_start = s.find("/*");
+        if let Some(lc) = line_comment
+            && block_start.is_none_or(|bs| lc < bs)
+        {
+            s = &s[..lc];
+        } else if let Some(start) = block_start {
             if let Some(end) = s[start + 2..].find("*/") {
                 let before = s[..start].trim();
-                let after = s[start + 2 + end + 2..].trim();
+                let after = s[start + 2 + end + 2..]
+                    .split("//")
+                    .next()
+                    .unwrap_or("")
+                    .trim();
                 if before.starts_with('#') || after.starts_with('#') {
                     let combined = format!("{before} {after}");
                     if let Some(rest) = combined.trim_start().strip_prefix('#')
@@ -279,12 +291,12 @@ pub(crate) fn strip_shaderlab_for_bundle(source: &str) -> String {
 
     while i < bytes.len() {
         if in_string {
-            let b = bytes[i];
-            out.push(b as char);
-            if b == b'"' {
+            let ch = stripped[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '"' {
                 in_string = false;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
         if bytes[i] == b'"' {

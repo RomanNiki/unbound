@@ -689,6 +689,8 @@ namespace UnityEngine.Rendering
             }
 
             var qualityPath = ResolveProjectSettingFile("QualitySettings.asset");
+            string[] qualityLevelNames = null;
+            int initialQuality = -1;
             try
             {
                 if (qualityPath != null)
@@ -706,10 +708,10 @@ namespace UnityEngine.Rendering
                                 levelNames.Add(lvl.Get("name")?.AsString() ?? "");
                                 project.QualityLevels.Add(ReadAssetRef(lvl.Get("customRenderPipeline")));
                             }
-                            QualitySettings.Internal_SetNames(levelNames.ToArray());
+                            qualityLevelNames = levelNames.ToArray();
                             int current = body.Get("m_CurrentQuality")?.AsInt() ?? 0;
                             if (current >= 0 && current < levelNames.Count)
-                                QualitySettings.SetQualityLevel(current, false);
+                                initialQuality = current;
                         }
                         break;
                     }
@@ -725,6 +727,14 @@ namespace UnityEngine.Rendering
             s_DefaultRenderPipeline = null;
             s_GlobalSettings.Clear();
             s_CurrentGlobalSettings = null;
+            QualitySettings.ClearPipelineCache();
+            if (qualityLevelNames != null && qualityLevelNames.Length > 0)
+            {
+                QualitySettings.Internal_SetNames(qualityLevelNames);
+                if (initialQuality >= 0)
+                    QualitySettings.Internal_SetInitialQualityLevel(initialQuality);
+            }
+            GfxStream.SyncDefaultRenderingLayer();
         }
 
         public static RenderPipelineAsset defaultRenderPipeline
