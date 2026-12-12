@@ -533,9 +533,12 @@ impl UnityRenderer {
             flags |= wgpu::BufferUsages::VERTEX;
         }
         // Any buffer can be read as indices (RenderPrimitivesIndexed's documented example binds a
-        // Structured one) or hold indirect arguments; the managed side checks what Unity allows.
+        // Structured one) or hold indirect arguments when the adapter supports INDIRECT_EXECUTION;
+        // the managed side checks what Unity allows.
         flags |= wgpu::BufferUsages::INDEX;
-        flags |= wgpu::BufferUsages::INDIRECT;
+        if self.indirect_execution {
+            flags |= wgpu::BufferUsages::INDIRECT;
+        }
         if usage & buffer::CONSTANT != 0 {
             flags |= wgpu::BufferUsages::UNIFORM;
         }
@@ -1824,6 +1827,16 @@ fn main() {
             let indirect = match d.indirect {
                 None => None,
                 Some((args, offset)) => {
+                    if !self.indirect_execution {
+                        self.warn_once(
+                            super::WarnKey::One(super::WarnKind::IndirectUnsupported, 1),
+                            || {
+                                "indirect compute dispatch skipped: adapter lacks INDIRECT_EXECUTION support"
+                                    .to_string()
+                            },
+                        );
+                        return None;
+                    }
                     let fits = self
                         .buffers
                         .get(&args)

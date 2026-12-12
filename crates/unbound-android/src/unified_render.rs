@@ -1,7 +1,10 @@
 //! Unified Android rendering runtime backed by `unbound-render` (`GpuBackend` + `UnityRenderer` +
 //! `SurfacePresenter`) and host-precompiled `shaders.ushader` bundles on Vulkan / OpenGL ES 3.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static GPU_SHADER_CAPS: AtomicU32 = AtomicU32::new(0);
 
 use anyhow::Result;
 use unbound_render::protocol::{MaterialPacket, MeshPacket, TexturePacket, owned};
@@ -232,19 +235,14 @@ impl AndroidUnifiedRenderer {
             last_err.unwrap_or_else(|| anyhow::anyhow!("no compatible Android GPU backend"))
         })?;
 
-        let (gfx_dev, renderer_id, device_type_name) = match resources.adapter_info.backend {
-            wgpu::Backend::Vulkan => (
-                unbound_graphics::GraphicsDevice::Vulkan,
-                unbound_plugin_api::RENDERER_VULKAN,
-                "Vulkan",
-            ),
-            _ => (
-                unbound_graphics::GraphicsDevice::OpenGLCore,
-                unbound_plugin_api::RENDERER_OPENGLES30,
-                "OpenGLES3",
-            ),
+        let (renderer_id, device_type_name) = match resources.adapter_info.backend {
+            wgpu::Backend::Vulkan => (unbound_plugin_api::RENDERER_VULKAN, "Vulkan"),
+            _ => (unbound_plugin_api::RENDERER_OPENGLES30, "OpenGLES3"),
         };
-        unbound_graphics::set_current_device(gfx_dev);
+        // Android's host-precompiled `shaders.ushader` bundle is compiled with Vulkan conventions
+        // (reversed-Z and top-down wgpu NDC, which wgpu's GL backend translates automatically),
+        // so both Vulkan and GLES3 runtime paths must use `GraphicsDevice::Vulkan` conventions.
+        unbound_graphics::set_current_device(unbound_graphics::GraphicsDevice::Vulkan);
         plugins::init_graphics_interface(renderer_id);
         if resources.adapter_info.backend == wgpu::Backend::Vulkan {
             expose_vulkan_handles(&resources.device, &resources.queue);
@@ -261,7 +259,7 @@ impl AndroidUnifiedRenderer {
                     .precompiled
                     .clone();
                 global.backend.enable_direct_mode();
-                let _caps = unbound_render::install_unity_renderer(
+                let mut caps = unbound_render::install_unity_renderer(
                     &resources,
                     &global.backend,
                     &[],
@@ -271,6 +269,27 @@ impl AndroidUnifiedRenderer {
                     None,
                     false,
                 );
+                // When the adapter cannot render to signed-normalized GBuffer normal targets
+                // (`Rgba8Snorm`), cap `max_color_targets` to 4 so URP uses Forward rendering
+                // instead of corrupting signed normals in a 5-MRT Deferred GBuffer.
+                let snorm_renderable = resources
+                    .adapter
+                    .get_texture_format_features(wgpu::TextureFormat::Rgba8Snorm)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+                if !snorm_renderable {
+                    caps.max_color_targets = caps.max_color_targets.min(4);
+                }
+                GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
+                crate::android_log_info(&format!(
+                    "Unbound: installed unified Android renderer (max_color_targets={}, limits_bytes_per_sample={}, snorm_renderable={})",
+                    caps.max_color_targets,
+                    resources
+                        .device
+                        .limits()
+                        .max_color_attachment_bytes_per_sample,
+                    snorm_renderable,
+                ));
                 global.installed = true;
             }
         }
@@ -595,4 +614,9 @@ pub unsafe extern "C" fn unbound_android_read_buffer(
     #[cfg(not(target_os = "android"))]
     let _ = (buffer, offset, size);
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_gpu_shader_caps() -> u32 {
+    GPU_SHADER_CAPS.load(Ordering::Relaxed)
 }

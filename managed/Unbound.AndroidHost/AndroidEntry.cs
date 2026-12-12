@@ -298,6 +298,9 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_release_mesh", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeReleaseMesh(ulong handle);
 
+    [DllImport(Lib, EntryPoint = "unbound_android_gpu_shader_caps", CallingConvention = CallingConvention.Cdecl)]
+    static extern uint NativeGpuShaderCaps();
+
     [DllImport(Lib, EntryPoint = "unbound_android_update_material", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeUpdateMaterial(ulong handle, MaterialPacket* material);
 
@@ -376,6 +379,9 @@ public static unsafe class AndroidEntry
     [UnmanagedCallersOnly]
     static int ReadBufferTrampoline(ulong buffer, long offset, long size, NativeBuffer* outBuf) =>
         NativeReadBuffer(buffer, offset, size, outBuf);
+
+    [UnmanagedCallersOnly]
+    static uint GpuShaderCapsTrampoline() => NativeGpuShaderCaps();
 
     [UnmanagedCallersOnly]
     static int ImageDecodeTrampoline(byte* bytes, int length, int* width, int* height, int* isJpeg, NativeBuffer* outBuf) =>
@@ -524,6 +530,7 @@ public static unsafe class AndroidEntry
                 ReadPixels = &ReadPixelsTrampoline,
                 ReadTexture = &ReadTextureTrampoline,
                 ReadBuffer = &ReadBufferTrampoline,
+                GpuShaderCaps = &GpuShaderCapsTrampoline,
                 ImageDecode = &ImageDecodeTrampoline,
                 FontGlyph = &FontGlyphTrampoline,
                 FontGlyphIndex = &FontGlyphIndexTrampoline,
@@ -580,9 +587,9 @@ public static unsafe class AndroidEntry
             }
             MachineIdentity.SetAndroidOs(cfg.OperatingSystem, cfg.DeviceModel);
 
-            GraphicsDeviceProfile.Select(
-                string.IsNullOrEmpty(cfg.GraphicsDevice) ? "Vulkan" : cfg.GraphicsDevice,
-                "Direct");
+            // Match the Vulkan conventions baked into Android's precompiled `shaders.ushader`
+            // bundle (reversed-Z and top-down wgpu NDC) on both Vulkan and GLES3 backends.
+            GraphicsDeviceProfile.Select("Vulkan", "Direct");
 
             AndroidBridge.EnsureInitialized();
             Handheld.VibrateOverride = () => NativeVibrate();
@@ -647,6 +654,7 @@ public static unsafe class AndroidEntry
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
 
+            GraphicsSettings.LoadProjectRenderPipelinesFromSettings();
             EditorSession.IsPlaying = false;
             PlayerLoopDriver.Boot(cfg.FirstScene);
 
