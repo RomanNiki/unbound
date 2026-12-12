@@ -53,14 +53,16 @@ namespace Unbound.IosHost
             // via Native.Call("builtin-resources", "{}") matching desktop and Android.
             SeedBuiltinResources();
 
-            LoadResourcesIndex(dataDir ?? "");
-
+            // Register packed importers before loading resources.json so shader header lookups
+            // resolve through ImportPackedShader cleanly.
             AssetImporters.EnsureRegistered();
             AssetDatabaseRuntime.Importers["texture"] = ImportPackedTexture;
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["font"] = ImportPackedFont;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
             AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+
+            LoadResourcesIndex(dataDir ?? "");
 
             // Seed standard Unity default InputManager axes so uGUI StandaloneInputModule does not
             // throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset is absent.

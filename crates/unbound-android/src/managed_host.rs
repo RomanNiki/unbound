@@ -1706,6 +1706,10 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(b"\"\"".to_vec()) };
             0
         }
+        "lighting-data" | "realtime-gi-load" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"null".to_vec()) };
+            0
+        }
         _ => {
             unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
             0
