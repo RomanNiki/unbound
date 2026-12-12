@@ -577,49 +577,49 @@
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "<dynamic attribute>",
-    "Message": "UnityEngine/Editor/TypeCache.cs MethodsWith: m.IsDefined(attribute, false): inherit is False, reference AttributeUsage is not statically known",
+    "Message": "UnityEditor/Editor/TypeCache.cs MethodsWith: m.IsDefined(attribute, false): inherit is False, reference AttributeUsage is not statically known",
     "Reason": "Q410-measured-lookup-policies: TypeCache indexes declared method annotations. The overriding-method control is absent from the Native method cache while its base declaration is present, tests/projects/attributeinheritance."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "<dynamic attribute>",
-    "Message": "UnityEngine/Editor/TypeCache.cs WithAttribute: t.IsDefined(attribute, false): inherit is False, reference AttributeUsage is not statically known",
+    "Message": "UnityEditor/Editor/TypeCache.cs WithAttribute: t.IsDefined(attribute, false): inherit is False, reference AttributeUsage is not statically known",
     "Reason": "Q410-measured-lookup-policies: TypeCache indexes annotations declared on each type, independently of CLR inheritance. Native controls AttributeInheritanceControls.InheritedMarker.cache-derived and attribute-subclass.derived are false in tests/projects/attributeinheritance."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "T",
-    "Message": "UnityEngine/Editor/EditorAssemblies.cs GetAllMethodsWithAttribute: m.IsDefined(typeof(T), false): inherit is False, reference AttributeUsage is not statically known",
+    "Message": "UnityEditor/Editor/EditorAssemblies.cs GetAllMethodsWithAttribute: m.IsDefined(typeof(T), false): inherit is False, reference AttributeUsage is not statically known",
     "Reason": "Q410-measured-lookup-policies: This discovery enumerates DeclaredOnly methods. Native callback and menu controls run the marked base method once and omit its unmarked hiding method, tests/projects/attributeinheritance."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "T",
-    "Message": "UnityEngine/Editor/EditorInitialization.cs TryGetAttribute: method.GetCustomAttribute<T>(false): inherit is False, reference AttributeUsage is not statically known",
+    "Message": "UnityEditor/Editor/EditorInitialization.cs TryGetAttribute: method.GetCustomAttribute<T>(false): inherit is False, reference AttributeUsage is not statically known",
     "Reason": "Q410-measured-lookup-policies: Static callback discovery uses the selected declaration. Native load, enter-play, reload and scene controls run the marked base method once and omit the hiding method, tests/projects/attributeinheritance."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "UnityEditor.CanEditMultipleObjects",
-    "Message": "UnityEngine/Editor/CustomEditorAttributes.cs Initialize: type.IsDefined(typeof(CanEditMultipleObjects), false): inherit is False, reference AttributeUsage is True",
+    "Message": "UnityEditor/Editor/CustomEditorAttributes.cs Initialize: type.IsDefined(typeof(CanEditMultipleObjects), false): inherit is False, reference AttributeUsage is True",
     "Reason": "Q410-measured-lookup-policies: Multi-object editor registration requires the marker on the selected editor class. Native inherited-multi is false even though CLR inherited reflection is true, tests/projects/attributeinheritance."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "UnityEditor.CustomEditor",
-    "Message": "UnityEngine/Editor/CustomEditorAttributes.cs Initialize: type.GetCustomAttribute<CustomEditor>(false): inherit is False, reference AttributeUsage is True",
+    "Message": "UnityEditor/Editor/CustomEditorAttributes.cs Initialize: type.GetCustomAttribute<CustomEditor>(false): inherit is False, reference AttributeUsage is True",
     "Reason": "Q410-measured-lookup-policies: CustomEditor registration uses the editor class declaration; editorForChildClasses separately controls target inheritance. Native base, no-children and children controls and the unmarked editor subclass are recorded in tests/projects/attributeinheritance."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "UnityEditor.CanEditMultipleObjects",
-    "Message": "UnityEngine/Editor/Editors.cs canEditMultipleObjects: Attribute.IsDefined(GetType(), typeof(CanEditMultipleObjects), false): inherit is False, reference AttributeUsage is True",
+    "Message": "UnityEditor/Editor/Editors.cs canEditMultipleObjects: Attribute.IsDefined(GetType(), typeof(CanEditMultipleObjects), false): inherit is False, reference AttributeUsage is True",
     "Reason": "Q818-measured-lookup-policies: Unity 6000.0 Editor.canEditMultipleObjects passes inherit: false to Attribute.IsDefined so subclasses must declare [CanEditMultipleObjects] explicitly rather than inheriting it from a base Editor (measured in tests/projects/editortoolsutils ed.canMulti.*)."
   },
   {
@@ -689,14 +689,14 @@
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "UnityEngine.Rendering.SupportedOnRenderPipelineAttribute",
-    "Message": "UnityEngine/Editor/CustomEditorAttributes.cs Initialize: type.GetCustomAttribute<SupportedOnRenderPipelineAttribute>(false): inherit is False, reference AttributeUsage is True",
+    "Message": "UnityEditor/Editor/CustomEditorAttributes.cs Initialize: type.GetCustomAttribute<SupportedOnRenderPipelineAttribute>(false): inherit is False, reference AttributeUsage is True",
     "Reason": "Custom-editor registration reads pipeline restrictions declared on the selected inspector class. tests/projects/editorapi registry.pipelineAttributeNotInherited contrasts a restricted base inspector with its independently registered derived inspector under the built-in pipeline."
   },
   {
     "Release": "6000.0.71f1",
     "Category": "lookup",
     "Type": "UnityEngine.AddComponentMenu",
-    "Message": "UnityEngine/Editor/ObjectNames.cs TryGetMenuTitle: Attribute.GetCustomAttribute(type, typeof(AddComponentMenu), false): inherit is False, reference AttributeUsage is True",
+    "Message": "UnityEditor/Editor/ObjectNames.cs TryGetMenuTitle: Attribute.GetCustomAttribute(type, typeof(AddComponentMenu), false): inherit is False, reference AttributeUsage is True",
     "Reason": "An object's Inspector title uses the menu path declared on its own class. tests/projects/editorpreview names.derivedMenu: a class derived from one with a menu path is titled by its own name."
   },
   {
