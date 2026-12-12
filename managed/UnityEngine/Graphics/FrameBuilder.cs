@@ -2284,6 +2284,7 @@ namespace Unbound.Runtime
                 var overrideMaterial = drawing.overrideMaterial;
                 if (overrideMaterial != null && drawing.overrideShader != null)
                     Debug.LogError("overrideMaterial and overrideShader can't both be used in the same DrawRenderers call.");
+                if (overrideMaterial != null) ScriptableRenderContext.ObserveQueuedProfilerMaterial(overrideMaterial);
                 if (count == 0) return;
                 var order = scratch.Order.AsSpan(0, count);
                 var overrideShader = overrideMaterial == null ? drawing.overrideShader : null;
@@ -2303,7 +2304,6 @@ namespace Unbound.Runtime
                 if (scratch.MaterialHandles.Length < count) Array.Resize(ref scratch.MaterialHandles, Math.Max(count, scratch.MaterialHandles.Length * 2));
                 var materialHandles = scratch.MaterialHandles;
                 ulong overrideHandle = overrideMaterial != null ? overrideMaterial.Sync(profileDraw: false) : 0;
-                if (overrideMaterial != null) ScriptableRenderContext.ObserveQueuedProfilerMaterial(overrideMaterial);
                 Material lastSyncedMat = null;
                 ulong lastSyncedHandle = 0;
                 var syncItems = CollectionsMarshal.AsSpan(listItems);

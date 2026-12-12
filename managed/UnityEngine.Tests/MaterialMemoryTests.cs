@@ -575,6 +575,58 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void FilteredOverrideMaterialInSrpDrawRenderersRealizesStorageOnSubmit()
+        {
+            GraphicsDeviceProfile.Select("OpenGLCore");
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var shader = CreateShader(PlainShader);
+            var source = new Material(shader);
+            var overrideMat = Object.Instantiate(source);
+            var owner = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            var cameraObject = new GameObject("Camera", typeof(Camera));
+            var target = new RenderTexture(8, 8, 16);
+            try
+            {
+                owner.layer = 28;
+                owner.GetComponent<MeshRenderer>().sharedMaterial = source;
+                var camera = cameraObject.GetComponent<Camera>();
+                camera.enabled = false;
+                cameraObject.transform.position = new Vector3(0f, 0f, -5f);
+                camera.targetTexture = target;
+                camera.cullingMask = 1 << owner.layer;
+
+                Assert.Equal(1656, Profiler.GetRuntimeMemorySizeLong(overrideMat));
+                var context = ScriptableRenderContext.Begin();
+                using (context.TrackProfilerDraws())
+                {
+                    Assert.True(camera.TryGetCullingParameters(out var cullParams));
+                    var visible = context.Cull(ref cullParams);
+                    var sorting = new SortingSettings(camera) { criteria = SortingCriteria.CommonOpaque };
+                    var drawing = new DrawingSettings(new ShaderTagId("SRPDefaultUnlit"), sorting)
+                    {
+                        overrideMaterial = overrideMat,
+                        overrideMaterialPassIndex = 0,
+                    };
+                    // Layer mask 0 filters out every renderer (count == 0).
+                    var filtering = new FilteringSettings(RenderQueueRange.all, 0);
+                    context.DrawRenderers(visible, ref drawing, ref filtering);
+                    Assert.Equal(1656, Profiler.GetRuntimeMemorySizeLong(overrideMat));
+                    context.Submit();
+                }
+                Assert.Equal(2104, Profiler.GetRuntimeMemorySizeLong(overrideMat));
+            }
+            finally
+            {
+                Object.DestroyImmediate(cameraObject);
+                Object.DestroyImmediate(target);
+                Object.DestroyImmediate(owner);
+                Object.DestroyImmediate(overrideMat);
+                Object.DestroyImmediate(source);
+                Object.DestroyImmediate(shader);
+            }
+        }
+
         [Theory]
         [InlineData("Metal")]
         [InlineData("OpenGLCore")]
