@@ -162,13 +162,16 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ state
 
-        public static bool isPlaying { get { MainThreadCheck.Check("get_isPlaying"); return Unbound.Runtime.EditorSession.IsPlaying; } }
+        /// <summary>True in standalone players and during Editor Play mode; false in Editor Edit mode.</summary>
+        internal static bool IsPlayingRuntime => ProjectInfo.IsStandalonePlayer || Unbound.Runtime.EditorSession.IsPlaying;
+
+        public static bool isPlaying { get { MainThreadCheck.Check("get_isPlaying"); return IsPlayingRuntime; } }
         [Unbound.EditorFaithful("Unbound plays as the Editor on desktop and as a standalone player on mobile")]
-        public static bool isEditor => !ProjectInfo.IsAndroidPlayer && !OperatingSystem.IsIOS();
+        public static bool isEditor => !ProjectInfo.IsStandalonePlayer;
         [Unbound.EditorFaithful("Unbound plays as the interactive Editor (-batchmode is not emulated)")]
         public static bool isBatchMode => false;
         [Unbound.EditorFaithful("the desktop Editor; measured: tests/projects/platform")]
-        public static bool isMobilePlatform => ProjectInfo.IsAndroidPlayer || OperatingSystem.IsIOS();
+        public static bool isMobilePlatform => ProjectInfo.IsStandalonePlayer;
         [Unbound.EditorFaithful("the desktop Editor is no console")]
         public static bool isConsolePlatform => false;
         static bool s_IsFocused = true;
@@ -236,7 +239,7 @@ namespace UnityEngine
         /// <summary>IPhonePlayer on iOS standalone builds; otherwise the Editor of the machine's OS.</summary>
         public static RuntimePlatform platform =>
             ProjectInfo.IsAndroidPlayer ? RuntimePlatform.Android :
-            OperatingSystem.IsIOS() ? RuntimePlatform.IPhonePlayer :
+            (ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS()) ? RuntimePlatform.IPhonePlayer :
             OperatingSystem.IsMacOS() ? RuntimePlatform.OSXEditor :
             OperatingSystem.IsWindows() ? RuntimePlatform.WindowsEditor : RuntimePlatform.LinuxEditor;
         public static string unityVersion => ProjectInfo.UnityVersion;
@@ -341,7 +344,7 @@ namespace UnityEngine
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave build-index-edit and
         /// build-index-play *.canLoadName; after Play mode has ended unmeasured).</summary>
         public static bool CanStreamedLevelBeLoaded(string levelName) =>
-            Unbound.Runtime.EditorSession.IsPlaying && SceneManagement.SceneManagerInternal.FindBuildScene(levelName) >= 0;
+            IsPlayingRuntime && SceneManagement.SceneManagerInternal.FindBuildScene(levelName) >= 0;
 
         [global::System.@ObsoleteAttribute("Streaming was a Unity Web Player feature, and is removed. This function is deprecated and always returns 1.0 for valid level indices.")] public static float GetStreamProgressForLevel(int levelIndex) => CanStreamedLevelBeLoaded(levelIndex) ? 1f : 0f;
 
@@ -407,6 +410,8 @@ namespace UnityEngine
 
         /// <summary>True when running inside the standalone Android player (`libunbound.so`).</summary>
         internal static bool IsAndroidPlayer;
+        internal static bool IsIosPlayer;
+        internal static bool IsStandalonePlayer => IsAndroidPlayer || IsIosPlayer || OperatingSystem.IsIOS();
 
         /// <summary>Opened with <c>-readonly</c> (e.g. a Multiplayer Play Mode virtual project
         /// clone): never write back into <c>Assets/</c>, <c>Packages/</c>, or

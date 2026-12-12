@@ -1,13 +1,12 @@
-using System;
 using System.Runtime.InteropServices;
 using Unbound.Runtime;
 
 namespace Unbound.IosHost
 {
     /// <summary>
-    /// Connects `UnityEngine.AudioSource`, `AudioClip`, `AudioListener`, `AudioSettings`, and
-    /// `AudioMixerGroup` to `crates/unbound-ios/src/audio.rs` (`AudioToolbox` `AudioQueue` +
-    /// lazy FSB5/Symphonia decoding) via `Native.InstallStandaloneAudio`.
+    /// Populates the 15 <see cref="NativeApi"/> audio function pointers backed by
+    /// <c>crates/unbound-ios/src/audio.rs</c> (CoreAudio <c>AudioQueue</c> <c>DeviceOpener</c>
+    /// driving the unified <c>f32</c> <c>unbound-audio</c> engine).
     /// </summary>
     internal static unsafe class IosAudioBridge
     {
@@ -116,27 +115,23 @@ namespace Unbound.IosHost
         static void SetCallbackTrampoline(delegate* unmanaged<int, ulong, float*, int, int, long, void> cb) =>
             unbound_ios_audio_set_callback(cb);
 
-        internal static void Install()
+        internal static void PopulateApi(ref NativeApi api)
         {
-            var api = new NativeApi
-            {
-                AudioImportClip = &ImportClipTrampoline,
-                AudioDecodeClip = &DecodeClipTrampoline,
-                AudioCreateClip = &CreateClipTrampoline,
-                AudioClipData = &ClipDataTrampoline,
-                AudioReleaseClip = &ReleaseClipTrampoline,
-                AudioUpdateSource = &UpdateSourceTrampoline,
-                AudioSourceCommand = &SourceCommandTrampoline,
-                AudioSourceState = &SourceStateTrampoline,
-                AudioReleaseSource = &ReleaseSourceTrampoline,
-                AudioUpdateGroup = &UpdateGroupTrampoline,
-                AudioFrame = &FrameTrampoline,
-                AudioDspTime = &DspTimeTrampoline,
-                AudioAdvance = &AdvanceTrampoline,
-                AudioOutputData = &OutputDataTrampoline,
-                AudioSetCallback = &SetCallbackTrampoline,
-            };
-            Native.InstallStandaloneAudio(in api);
+            api.AudioImportClip = &ImportClipTrampoline;
+            api.AudioDecodeClip = &DecodeClipTrampoline;
+            api.AudioCreateClip = &CreateClipTrampoline;
+            api.AudioClipData = &ClipDataTrampoline;
+            api.AudioReleaseClip = &ReleaseClipTrampoline;
+            api.AudioUpdateSource = &UpdateSourceTrampoline;
+            api.AudioSourceCommand = &SourceCommandTrampoline;
+            api.AudioSourceState = &SourceStateTrampoline;
+            api.AudioReleaseSource = &ReleaseSourceTrampoline;
+            api.AudioUpdateGroup = &UpdateGroupTrampoline;
+            api.AudioFrame = &FrameTrampoline;
+            api.AudioDspTime = &DspTimeTrampoline;
+            api.AudioAdvance = &AdvanceTrampoline;
+            api.AudioOutputData = &OutputDataTrampoline;
+            api.AudioSetCallback = &SetCallbackTrampoline;
         }
     }
 }

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -107,7 +106,11 @@ namespace Unbound.IosHost
         {
             if (type == null) return;
             GameDomain.RegisterStandaloneAssembly(type.Assembly);
-            if (!string.IsNullOrEmpty(guid)) ByGuid[guid] = type;
+            if (!string.IsNullOrEmpty(guid))
+            {
+                ByGuid[guid] = type;
+                GameDomain.RegisterStandaloneScript(guid, type);
+            }
             if (!string.IsNullOrEmpty(fullName)) ByFullName[fullName] = type;
             if (!string.IsNullOrEmpty(type.FullName)) ByFullName[type.FullName] = type;
             if (executionOrder != 0) ScriptMessages.SetExecutionOrder(type, executionOrder);
@@ -168,6 +171,24 @@ namespace Unbound.IosHost
         static extern void unbound_ios_managed_log(int level, byte* utf8, int length);
 
         [DllImport("__Internal")]
+        static extern void unbound_ios_free_buffer(NativeBuffer buffer);
+
+        [DllImport("__Internal")]
+        static extern NativeBuffer unbound_ios_alloc_buffer(byte* src, int length);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_call(byte* method, int methodLen, byte* req, int reqLen, NativeBuffer* outBuf);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_load_documents(byte* key, int keyLen, NativeBuffer* outBuf);
+
+        [DllImport("__Internal")]
+        static extern void* unbound_ios_jobs_api();
+
+        [DllImport("__Internal")]
+        static extern void* unbound_ios_world_api();
+
+        [DllImport("__Internal")]
         static extern int unbound_ios_decode_image(
             byte* data,
             int dataLen,
@@ -183,27 +204,45 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern void unbound_ios_vibrate();
 
-        static bool DecodeIosImage(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels)
+        static bool s_Booted;
+        static string s_DataDir = "";
+        static readonly Rect[] s_CutoutScratch = new Rect[4];
+        static readonly Touch[] s_TouchScratch = new Touch[16];
+
+        [UnmanagedCallersOnly]
+        static void ForwardLog(int level, byte* utf8, int length) =>
+            unbound_ios_managed_log(level, utf8, length);
+
+        [UnmanagedCallersOnly]
+        static void FreeBufferTrampoline(NativeBuffer buffer) =>
+            unbound_ios_free_buffer(buffer);
+
+        [UnmanagedCallersOnly]
+        static int CallTrampoline(byte* method, int methodLen, byte* req, int reqLen, NativeBuffer* outBuf) =>
+            unbound_ios_call(method, methodLen, req, reqLen, outBuf);
+
+        [UnmanagedCallersOnly]
+        static int LoadDocumentsTrampoline(byte* key, int keyLen, NativeBuffer* outBuf) =>
+            unbound_ios_load_documents(key, keyLen, outBuf);
+
+        [UnmanagedCallersOnly]
+        static int ImageDecodeTrampoline(byte* bytes, int length, int* width, int* height, int* isJpeg, NativeBuffer* outBuf)
         {
-            width = height = 0;
-            jpeg = false;
-            pixels = null;
-            if (bytes.Length == 0) return false;
+            if (outBuf == null) return 0;
+            *outBuf = default;
+            if (bytes == null || length <= 0) return 0;
             byte* raw = null;
             int w = 0, h = 0, j = 0, len = 0;
-            int ok;
-            fixed (byte* src = bytes)
-                ok = unbound_ios_decode_image(src, bytes.Length, &w, &h, &j, &raw, &len);
+            int ok = unbound_ios_decode_image(bytes, length, &w, &h, &j, &raw, &len);
             try
             {
                 if (ok == 0 || raw == null || w <= 0 || h <= 0 || len != w * h * 4)
-                    return false;
-                pixels = new Color32[w * h];
-                new ReadOnlySpan<byte>(raw, len).CopyTo(MemoryMarshal.AsBytes(pixels.AsSpan()));
-                width = w;
-                height = h;
-                jpeg = j != 0;
-                return true;
+                    return 0;
+                *outBuf = unbound_ios_alloc_buffer(raw, len);
+                if (width != null) *width = w;
+                if (height != null) *height = h;
+                if (isJpeg != null) *isJpeg = j;
+                return outBuf->Data != null && outBuf->Length == len ? 1 : 0;
             }
             finally
             {
@@ -211,16 +250,11 @@ namespace Unbound.IosHost
             }
         }
 
-        static bool s_Booted;
-        static string s_DataDir = "";
-        static readonly Rect[] s_CutoutScratch = new Rect[4];
-        static readonly Touch[] s_TouchScratch = new Touch[16];
+        [UnmanagedCallersOnly]
+        static void* JobsApiTrampoline() => unbound_ios_jobs_api();
 
         [UnmanagedCallersOnly]
-        static void ForwardLog(int level, byte* utf8, int length)
-        {
-            unbound_ios_managed_log(level, utf8, length);
-        }
+        static void* WorldApiTrampoline() => unbound_ios_world_api();
 
         static string ReadUtf8(byte* ptr)
         {
@@ -247,10 +281,29 @@ namespace Unbound.IosHost
             {
                 PlayerLoopDriver.s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
                 SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
-                Native.SetLogCallback(&ForwardLog);
-                Native.DecodeImageOverride = DecodeIosImage;
+
+                // Initialize the unified NativeApi table (logging, RPC, document loading, image
+                // decoding, unified f32 audio, unbound-jobs, and unbound-world SIMD).
+                var api = new NativeApi
+                {
+                    Version = NativeApi.CurrentVersion,
+                    Log = &ForwardLog,
+                    Call = &CallTrampoline,
+                    FreeBuffer = &FreeBufferTrampoline,
+                    LoadDocuments = &LoadDocumentsTrampoline,
+                    ImageDecode = &ImageDecodeTrampoline,
+                    JobsApi = &JobsApiTrampoline,
+                    WorldApi = &WorldApiTrampoline,
+                };
+                IosAudioBridge.PopulateApi(ref api);
+                Native.Initialize(&api);
+
                 Handheld.VibrateOverride = () => unbound_ios_vibrate();
-                EditorSession.IsPlaying = true;
+                ProjectInfo.IsIosPlayer = true;
+                ProjectInfo.ReadOnly = true;
+                // Standalone iOS player is not an Editor session; Application.isPlaying is true
+                // via ProjectInfo.IsStandalonePlayer while EditorSession.IsPlaying remains false.
+                EditorSession.IsPlaying = false;
                 Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
                 Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.None);
 
@@ -261,7 +314,7 @@ namespace Unbound.IosHost
                 string unboundDir = Path.Combine(s_DataDir, "unbound");
                 ProjectInfo.UnboundDirectoryPath = cacheDir;
                 ProjectInfo.ProjectPath = Directory.Exists(Path.Combine(unboundDir, "ProjectSettings")) ? unboundDir : "";
-                ProjectInfo.UnityVersion = "6000.0.71f1";
+                ProjectInfo.UnityVersion = Compat.Measured6000_0;
                 ProjectInfo.AssetsPath = s_DataDir;
                 ProjectInfo.StreamingAssetsPathOverride = Path.Combine(s_DataDir, "Raw");
                 ProjectInfo.PersistentDataPath = docsDir;
@@ -314,7 +367,6 @@ namespace Unbound.IosHost
 
                 IosRenderBridge.LoadAssetIndex(s_DataDir);
                 IosResourceLoader.Initialize(s_DataDir, scriptMap, pluginDllMap);
-                IosAudioBridge.Install();
                 if (IosResourceLoader.Scenes.Count > 0)
                 {
                     ProjectInfo.BuildScenes.Clear();
@@ -342,6 +394,7 @@ namespace Unbound.IosHost
 
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterSceneLoad);
                 s_Booted = true;
+                LogDirect(LogType.Log, $"Unbound.IosHost: booted (unityVersion={ProjectInfo.UnityVersion}, audio={Native.HasAudio}, world={TransformWorldNative.HasNative}, jobs={Unbound.Runtime.Jobs.JobSystem.HasNative}, isEditor={Application.isEditor}, isPlaying={Application.isPlaying}, editorSession={EditorSession.IsPlaying})");
                 return 0;
             }
             catch (Exception e)
@@ -534,6 +587,12 @@ namespace Unbound.IosHost
                 ProjectInfo.Identifier = bid.GetString() ?? "";
             if (root.TryGetProperty("version_name", out var ver) && ver.ValueKind == JsonValueKind.String)
                 ProjectInfo.BundleVersion = ver.GetString() ?? "1.0";
+            if (root.TryGetProperty("unity_version", out var uver) && uver.ValueKind == JsonValueKind.String)
+            {
+                string uv = uver.GetString() ?? "";
+                if (!string.IsNullOrEmpty(uv))
+                    ProjectInfo.UnityVersion = uv;
+            }
 
             if (root.TryGetProperty("script_map", out var sm) && sm.ValueKind == JsonValueKind.Object)
             {

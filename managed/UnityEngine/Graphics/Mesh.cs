@@ -270,7 +270,7 @@ namespace UnityEngine
         /// "Access is always allowed in the Unity Editor outside of the game and rendering loop";
         /// the refusals are measured in Play mode only, tests/projects/meshreadable; Edit mode's
         /// [ExecuteAlways] updates are unmeasured and allowed).</summary>
-        internal bool ScriptsCanRead => m_IsReadable || s_EngineReads > 0 || !Unbound.Runtime.EditorSession.IsPlaying;
+        internal bool ScriptsCanRead => m_IsReadable || s_EngineReads > 0 || !Application.IsPlayingRuntime;
 
         /// <summary>A script's call of a method that computes from the data (RecalculateNormals,
         /// RecalculateBounds, RecalculateTangents) on a mesh it cannot read: the Editor's error, and

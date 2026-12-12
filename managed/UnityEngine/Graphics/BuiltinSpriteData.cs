@@ -29,33 +29,29 @@ namespace Unbound.Runtime
         /// Texture2D loader, with the sampler of its record (`m_TextureSettings`: filter mode,
         /// anisotropic level, mip bias, wrap modes). Null, with an error naming it, when its record
         /// or its pixels cannot be read or it is not the texture the profile's table names.</summary>
-        static Texture2D s_AndroidWhiteTexture;
+        static Texture2D s_StandaloneWhiteTexture;
 
-        static Texture2D AndroidWhiteTexture(string name)
+        static Texture2D StandaloneWhiteTexture(string name)
         {
-            if (s_AndroidWhiteTexture != null) return s_AndroidWhiteTexture;
+            if (s_StandaloneWhiteTexture != null) return s_StandaloneWhiteTexture;
             var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false) { name = string.IsNullOrEmpty(name) ? "UnityWhite" : name };
             var px = new Color32[16];
             for (int i = 0; i < px.Length; i++) px[i] = new Color32(255, 255, 255, 255);
             tex.SetPixels32(px);
             tex.Apply(false, false);
             tex.IsPersistentAsset = true;
-            s_AndroidWhiteTexture = tex;
+            s_StandaloneWhiteTexture = tex;
             return tex;
         }
 
-        /// <summary>Optional offline texture resolver for standalone players (such as iOS
-        /// NativeAOT) where no desktop Editor host is connected.</summary>
-        internal static Func<string, long, string, Texture2D> TextureOverride;
-
         internal static Texture2D LoadTexture(string guid, long fileId, string name)
         {
-            if (TextureOverride != null)
+            if (ProjectInfo.IsStandalonePlayer)
             {
-                var overridden = TextureOverride(guid, fileId, name);
-                if (overridden != null) return overridden;
+                if (name == "Default-Particle" || name == "Default-ParticleSystem")
+                    return StandaloneDefaultParticleTexture();
+                return StandaloneWhiteTexture(name);
             }
-            if (ProjectInfo.IsAndroidPlayer) return AndroidWhiteTexture(name);
             var identity = Identity("Texture2D", guid, fileId, name);
             if (!Native.IsReady)
             {
@@ -154,11 +150,11 @@ namespace Unbound.Runtime
         /// Material.rawRenderQueue, 6000.0). Null, with an error naming the material, when the
         /// record cannot be read: another name or class, no built-in shader, no 32-bit integer
         /// queue (none is guessed), malformed data, or no host.</summary>
-        static Texture2D s_AndroidDefaultParticleTexture;
+        static Texture2D s_StandaloneDefaultParticleTexture;
 
-        static Texture2D AndroidDefaultParticleTexture()
+        static Texture2D StandaloneDefaultParticleTexture()
         {
-            if (s_AndroidDefaultParticleTexture != null) return s_AndroidDefaultParticleTexture;
+            if (s_StandaloneDefaultParticleTexture != null) return s_StandaloneDefaultParticleTexture;
             const int size = 64;
             var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
             {
@@ -185,40 +181,40 @@ namespace Unbound.Runtime
             }
             tex.SetPixels32(pixels);
             tex.Apply(false, false);
-            s_AndroidDefaultParticleTexture = tex;
+            s_StandaloneDefaultParticleTexture = tex;
             return tex;
         }
 
-        /// <summary>Optional offline material resolver for standalone players (such as iOS
-        /// NativeAOT) where no desktop Editor host is connected.</summary>
-        internal static Func<string, long, string, Material> MaterialOverride;
+        static readonly Dictionary<(string Guid, long FileId), Material> s_StandaloneMaterials = new();
 
         internal static Material LoadMaterial(string guid, long fileId, string name)
         {
-            if (MaterialOverride != null)
+            if (ProjectInfo.IsStandalonePlayer)
             {
-                var mat = MaterialOverride(guid, fileId, name);
-                if (mat != null) return mat;
-            }
-            if (ProjectInfo.IsAndroidPlayer)
-            {
+                var key = (guid ?? "", fileId);
+                if (s_StandaloneMaterials.TryGetValue(key, out var cached) && cached != null)
+                    return cached;
                 bool isDefaultParticle = name == "Default-Particle" || name == "Default-ParticleSystem";
                 string shaderName = name switch
                 {
                     "Sprites-Default" or "Default-Line" => "Sprites/Default",
                     "Sprites-Mask" => "Sprites/Mask",
                     "Default-Particle" or "Default-ParticleSystem" => "Mobile/Particles/Alpha Blended",
+                    "Default-Diffuse" => "Legacy Shaders/Diffuse",
                     "Default-UI-Material" or "UI-Default" => "UI/Default",
-                    _ => "Standard",
+                    _ => fileId == 10754 ? "Sprites/Default" : "Standard",
                 };
                 var shader = Shader.Find(shaderName)
                     ?? (isDefaultParticle ? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default") : null)
                     ?? Shader.Find("UI/Default")
+                    ?? Shader.Find("Sprites/Default")
                     ?? Shader.Find("Standard");
-                var mat = shader != null ? new Material(shader) { name = name } : new Material { name = name };
+                var mat = shader != null ? new Material(shader) { name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name } : new Material { name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name };
+                mat.SetColor("_Color", Color.white);
                 if (isDefaultParticle)
-                    mat.mainTexture = AndroidDefaultParticleTexture();
+                    mat.mainTexture = StandaloneDefaultParticleTexture();
                 mat.IsPersistentAsset = true;
+                s_StandaloneMaterials[key] = mat;
                 return mat;
             }
             var identity = Identity("Material", guid, fileId, name);
@@ -269,20 +265,11 @@ namespace Unbound.Runtime
         /// texture (the record's reference, shared with every other reference to it), rect,
         /// pivot, pixels per unit, border, mesh, texture rect and physics shapes. Null, with an
         /// error naming it, when the record cannot be read or is not supported.</summary>
-        /// <summary>Optional offline sprite resolver for standalone players (such as iOS
-        /// NativeAOT) where no desktop Editor host is connected.</summary>
-        internal static Func<string, long, string, Sprite> SpriteOverride;
-
         internal static Sprite LoadSprite(string guid, long fileId, string name)
         {
-            if (SpriteOverride != null)
+            if (ProjectInfo.IsStandalonePlayer)
             {
-                var overridden = SpriteOverride(guid, fileId, name);
-                if (overridden != null) return overridden;
-            }
-            if (ProjectInfo.IsAndroidPlayer)
-            {
-                var tex = AndroidWhiteTexture("UISprite");
+                var tex = StandaloneWhiteTexture("UISprite");
                 var sprite = Sprite.FromImport(
                     tex,
                     string.IsNullOrEmpty(name) ? "UISprite" : name,

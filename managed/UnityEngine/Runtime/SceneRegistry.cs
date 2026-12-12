@@ -432,7 +432,7 @@ namespace Unbound.Runtime
                 Active.IsLoaded = true;
                 Active.LoadingState = Scene.LoadingState.Loaded;
                 Loaded.Add(Active);
-                if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+                if (!Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured)
                     RenderSettings.RefreshBaseline(Active);
                 if (Compat.NewObjectDocumentsMeasured)
                     Active.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;

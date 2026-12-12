@@ -184,7 +184,7 @@ namespace UnityEngine.SceneManagement
         /// 6000.0.71f1 Editor, tests/projects/scenesave build-index-edit and build-index-play
         /// *.count; <see cref="UnityEditor.EditorBuildSettings.BeginPlayModeList"/>).</summary>
         public static int sceneCountInBuildSettings =>
-            Unbound.Runtime.EditorSession.IsPlaying ? ProjectInfo.BuildScenes.Count : UnityEditor.EditorBuildSettings.ListedCount;
+            Application.IsPlayingRuntime ? ProjectInfo.BuildScenes.Count : UnityEditor.EditorBuildSettings.ListedCount;
 
         [Obsolete("Use SceneManager.sceneCount and SceneManager.GetSceneAt(int index) to loop the all scenes instead.")]
         public static Scene[] GetAllScenes()
@@ -434,7 +434,7 @@ namespace UnityEngine.SceneManagement
         /// and build-index-play *.path).</summary>
         public static string GetScenePathByBuildIndex(int buildIndex)
         {
-            if (!Unbound.Runtime.EditorSession.IsPlaying) return UnityEditor.EditorBuildSettings.ListedPath(buildIndex);
+            if (!Application.IsPlayingRuntime) return UnityEditor.EditorBuildSettings.ListedPath(buildIndex);
             return buildIndex >= 0 && buildIndex < ProjectInfo.BuildScenes.Count ? ProjectInfo.BuildScenes[buildIndex].Path : "";
         }
 
@@ -443,7 +443,7 @@ namespace UnityEngine.SceneManagement
         /// takes (<see cref="SceneManagerInternal.FindBuildScene"/>; matches the Unity 6000.0.71f1
         /// Editor, tests/projects/scenesave build-index-edit and build-index-play *.index).</summary>
         public static int GetBuildIndexByScenePath(string scenePath) =>
-            Unbound.Runtime.EditorSession.IsPlaying
+            Application.IsPlayingRuntime
                 ? SceneManagerInternal.FindBuildScene(scenePath)
                 : UnityEditor.EditorBuildSettings.EnabledIndexOf(scenePath);
     }
@@ -773,7 +773,7 @@ namespace UnityEngine.SceneManagement
         /// Measured: tests/projects/sceneunload `queue.*`.</summary>
         internal static bool QueueAssetLoad(AsyncOperation operation)
         {
-            if (!Compat.SceneAsyncPreparationMeasured || !Unbound.Runtime.EditorSession.IsPlaying || !s_Operations.HasWork) return false;
+            if (!Compat.SceneAsyncPreparationMeasured || !Application.IsPlayingRuntime || !s_Operations.HasWork) return false;
             s_Operations.EnqueueAfterLast(operation, () => { }, SceneOperationQueue.Kind.Asset, Time.frameCount);
             return true;
         }
@@ -1072,7 +1072,7 @@ namespace UnityEngine.SceneManagement
             // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave build-index-play
             // byName.open).
             int buildIndex = opened ? SceneUtility.GetBuildIndexByScenePath(path) : -1;
-            bool editor = opened && !Unbound.Runtime.EditorSession.IsPlaying;
+            bool editor = opened && !Application.IsPlayingRuntime;
             // Measured (Unity 6000.0.71f1 Editor, tests/projects/mppmclones editor-lifecycle-controls.txt):
             // EditorSceneManager.OpenScene(..., OpenSceneMode.Additive) on a scene already open and
             // loaded in Edit mode returns the existing handle without opening a duplicate scene
@@ -1127,7 +1127,7 @@ namespace UnityEngine.SceneManagement
         internal static void ClearLoadedForSetup()
         {
             bool outer = t_EditorOpen;
-            t_EditorOpen |= !EditorSession.IsPlaying;
+            t_EditorOpen |= !Application.IsPlayingRuntime;
             try
             {
                 foreach (var other in SceneRegistry.Loaded.ToArray())
@@ -1181,7 +1181,7 @@ namespace UnityEngine.SceneManagement
             SceneRegistry.Loaded.Add(data);
             var previous = SceneRegistry.Active;
             if (!additive || previous == null || !previous.IsLoaded) SceneRegistry.Active = data;
-            if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+            if (!Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured)
                 RenderSettings.RefreshBaseline(data);
             return new Scene(data.Handle);
         }

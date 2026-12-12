@@ -181,7 +181,7 @@ namespace Unbound.Runtime
 
         internal static int MainThreadId => s_MainThreadId;
 
-        internal static bool IsPlayModeEntryFrame => s_Booted && EditorSession.IsPlaying && !s_EnteredPlayMode;
+        internal static bool IsPlayModeEntryFrame => s_Booted && Application.IsPlayingRuntime && !s_EnteredPlayMode;
 
         /// <summary>Runs an action on the main thread: now when called there, otherwise in the frame.</summary>
         internal static void RunOnMainThread(Action action)
@@ -660,9 +660,10 @@ namespace Unbound.Runtime
             if (!ProjectInfo.IsAndroidPlayer)
             {
                 // Play mode runs inside the Editor: its editor code prepares Play mode first.
-                UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
+                if (!ProjectInfo.IsStandalonePlayer)
+                    UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
                 if (s_QuitRequested) return;
-                if (!EditorSession.IsPlaying)
+                if (!Application.IsPlayingRuntime)
                 {
                     // Direct Play refused entry (for example unsaved edits with scene reload enabled);
                     // preserve the open Edit-mode scene and stay in Edit mode without launching clones.
@@ -784,7 +785,7 @@ namespace Unbound.Runtime
                 s_QuitRequested = true;
             s_Input = input;
             EditorSession.ApplyRequest();
-            if (!EditorSession.IsPlaying)
+            if (!Application.IsPlayingRuntime)
             {
                 EditModeFrame(input);
                 return;
@@ -896,7 +897,7 @@ namespace Unbound.Runtime
             if (EditorSession.InteractiveEditMode)
                 EditModeView.ProcessInput(input);
             MainThreadContext.Instance.RunPending();
-            if (!EditorSession.IsPlaying)
+            if (!Application.IsPlayingRuntime)
             {
                 EditorSession.RunQueuedEditModeUpdate();
                 UnityEditor.EditorApplication.RunEditorCallbacksNow();
@@ -1265,7 +1266,7 @@ namespace Unbound.Runtime
                     // Editor, tests/projects/unchangedsaves leaving; an exit in Edit mode keeps the
                     // save after closing them, unmeasured).
                     if (Compat.QuitCallbacksMeasured) UnityEditor.EditorApplication.Internal_Quitting();
-                    if (Compat.QuitCallbacksMeasured && EditorSession.IsPlaying)
+                    if (Compat.QuitCallbacksMeasured && Application.IsPlayingRuntime)
                     {
                         saved = true;
                         try { saveAssets?.Invoke(); }

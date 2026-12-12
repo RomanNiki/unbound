@@ -134,7 +134,7 @@ namespace UnityEngine.Events
             if (m_CallState == UnityEventCallState.Off || owner == null || !IsValid())
                 return null;
             if (m_CallState == UnityEventCallState.RuntimeOnly
-                && (!Unbound.Runtime.EditorSession.IsPlaying || (m_Target != null && !Application.IsPlaying(m_Target)))) return null;
+                && (!Application.IsPlayingRuntime || (m_Target != null && !Application.IsPlaying(m_Target)))) return null;
             var method = owner.FindMethod(this);
             if (method == null)
                 return null;

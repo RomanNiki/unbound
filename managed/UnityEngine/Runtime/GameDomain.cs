@@ -914,17 +914,42 @@ namespace Unbound.Runtime
             return null;
         }
 
-        /// <summary>Optional script resolver installed by standalone/mobile hosts (e.g. Unbound.IosHost)
-        /// where game assemblies are statically linked via NativeAOT instead of loaded into a dynamic
-        /// AssemblyLoadContext.</summary>
-        internal static Func<string, long, Type> ResolveScriptOverride;
-
         /// <summary>Registers a statically linked assembly with GameDomain so legacy GUID remapping
         /// (such as UnityEngine.UI) and assembly lookups find it on standalone mobile hosts.</summary>
         internal static void RegisterStandaloneAssembly(Assembly assembly)
         {
             if (assembly != null && !s_Assemblies.Contains(assembly))
                 s_Assemblies.Add(assembly);
+        }
+
+        /// <summary>Registers a statically linked script GUID -> Type mapping on standalone mobile
+        /// hosts (such as iOS NativeAOT) directly into GameDomain's script table.</summary>
+        internal static void RegisterStandaloneScript(string guid, Type type)
+        {
+            if (string.IsNullOrEmpty(guid) || type == null) return;
+            RegisterStandaloneAssembly(type.Assembly);
+            s_ScriptsByGuid[guid] = type;
+        }
+
+        /// <summary>Indexes all MonoBehaviour/ScriptableObject types of a statically linked plugin
+        /// assembly by their Unity MD4 plugin script fileID for standalone mobile hosts.</summary>
+        internal static void RegisterStandalonePluginAssembly(string dllGuid, Assembly assembly)
+        {
+            if (string.IsNullOrEmpty(dllGuid) || assembly == null) return;
+            RegisterStandaloneAssembly(assembly);
+            string normalizedGuid = dllGuid.ToLowerInvariant();
+            Type[] types;
+            try { types = assembly.GetTypes(); }
+            catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t != null); }
+            for (int i = 0; i < types.Length; i++)
+            {
+                var t = types[i];
+                if (t == null || t.IsAbstract || t.IsGenericTypeDefinition) continue;
+                if (!typeof(MonoBehaviour).IsAssignableFrom(t) && !typeof(ScriptableObject).IsAssignableFrom(t))
+                    continue;
+                long fid = PluginScriptFileId(t);
+                s_PluginScripts[(normalizedGuid, fid)] = t;
+            }
         }
 
         /// <summary>The class a serialized `m_Script` reference names.</summary>
@@ -934,8 +959,6 @@ namespace Unbound.Runtime
             if (fileId == 11500000 && s_ScriptsByGuid.TryGetValue(guid, out var type)) return type;
             if (s_PluginScripts.TryGetValue((guid.ToLowerInvariant(), fileId), out type)) return type;
             if (s_ScriptsByGuid.TryGetValue(guid, out type)) return type;
-            if (ResolveScriptOverride != null && ResolveScriptOverride(guid, fileId) is { } overridden)
-                return overridden;
             return ResolveLegacy(guid, fileId) ?? EngineScripts.Resolve(guid, fileId);
         }
 

@@ -657,7 +657,7 @@ public static unsafe class AndroidEntry
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
 
-            EditorSession.IsPlaying = true;
+            EditorSession.IsPlaying = false;
             PlayerLoopDriver.Boot(cfg.FirstScene);
 
             s_Initialized = true;

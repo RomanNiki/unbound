@@ -1282,7 +1282,7 @@ namespace UnityEngine
 
         internal override void OnEngineEnable()
         {
-            bool allowPlayOnAwake = !EditorSession.InteractiveEditMode || EditorSession.IsPlaying;
+            bool allowPlayOnAwake = !EditorSession.InteractiveEditMode || Application.IsPlayingRuntime;
             m_PendingPlayOnAwake = allowPlayOnAwake && Compat.MainThreadContextsMeasured && m_PlayOnAwake && m_Resource == null;
             m_HasAudioFrame = false;
             m_HasSentPacket = false;

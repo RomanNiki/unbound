@@ -45,36 +45,6 @@ namespace Unbound.Runtime
     {
         static NativeApi s_Api;
         static bool s_Ready;
-        static bool s_HasStandaloneAudio;
-        static delegate* unmanaged<int, byte*, int, void> s_LogOverride;
-
-        internal static void SetLogCallback(delegate* unmanaged<int, byte*, int, void> callback)
-        {
-            s_LogOverride = callback;
-        }
-
-        /// <summary>Installs native audio function pointers for standalone mobile hosts (e.g. iOS
-        /// NativeAOT) without marking the desktop IPC host connected.</summary>
-        internal static void InstallStandaloneAudio(in NativeApi audioApi)
-        {
-            s_Api.AudioImportClip = audioApi.AudioImportClip;
-            s_Api.AudioDecodeClip = audioApi.AudioDecodeClip;
-            s_Api.AudioCreateClip = audioApi.AudioCreateClip;
-            s_Api.AudioClipData = audioApi.AudioClipData;
-            s_Api.AudioReleaseClip = audioApi.AudioReleaseClip;
-            s_Api.AudioUpdateSource = audioApi.AudioUpdateSource;
-            s_Api.AudioSourceCommand = audioApi.AudioSourceCommand;
-            s_Api.AudioSourceState = audioApi.AudioSourceState;
-            s_Api.AudioReleaseSource = audioApi.AudioReleaseSource;
-            s_Api.AudioUpdateGroup = audioApi.AudioUpdateGroup;
-            s_Api.AudioFrame = audioApi.AudioFrame;
-            s_Api.AudioDspTime = audioApi.AudioDspTime;
-            s_Api.AudioAdvance = audioApi.AudioAdvance;
-            s_Api.AudioOutputData = audioApi.AudioOutputData;
-            s_Api.AudioSetCallback = audioApi.AudioSetCallback;
-            s_HasStandaloneAudio = s_Api.AudioFrame != null;
-            AudioBackend.Use(null);
-        }
 
         internal static void Initialize(NativeApi* api)
         {
@@ -98,9 +68,7 @@ namespace Unbound.Runtime
 
         internal static bool IsReady => s_Ready;
 
-        internal static bool HasAudioApi => s_Ready || s_HasStandaloneAudio;
-
-        internal static bool HasAudio => HasAudioApi && s_Api.AudioFrame != null;
+        internal static bool HasAudio => s_Ready && s_Api.AudioFrame != null;
 
         internal static bool DecodeBlockTexel(int format, byte* block, uint index, UnityEngine.Color* pixel)
         {
@@ -110,7 +78,7 @@ namespace Unbound.Runtime
 
         internal static void Log(int level, string text)
         {
-            var fn = s_LogOverride != null ? s_LogOverride : (s_Ready ? s_Api.Log : null);
+            var fn = s_Ready ? s_Api.Log : null;
             if (fn == null)
             {
                 Console.Error.WriteLine(text);
@@ -1046,17 +1014,8 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Decodes image file bytes (PNG, JPG, TGA, ...) to RGBA8, rows bottom first.</summary>
-        internal delegate bool DecodeImageHandler(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels);
-
-        /// <summary>Optional offline image decoder installed by standalone/mobile hosts (e.g.
-        /// UIKit/CoreGraphics on iOS) so Texture2D.LoadImage works without a desktop native bridge.</summary>
-        internal static DecodeImageHandler DecodeImageOverride;
-
         internal static bool DecodeImage(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels)
         {
-            var decoder = DecodeImageOverride;
-            if (decoder != null)
-                return decoder(bytes, out width, out height, out jpeg, out pixels);
             width = height = 0;
             jpeg = false;
             pixels = null;

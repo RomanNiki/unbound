@@ -1063,7 +1063,7 @@ namespace UnityEngine
         internal void ValidateDeferredEditorForDraw()
         {
             var pending = PendingEditorValidation;
-            if (pending == PendingValidation.Imported || (pending == PendingValidation.Loaded && !Unbound.Runtime.EditorSession.IsPlaying))
+            if (pending == PendingValidation.Imported || (pending == PendingValidation.Loaded && !Application.IsPlayingRuntime))
                 ValidateDeferredEditor();
         }
 

@@ -184,41 +184,36 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void OfflineBuiltinMaterialAndProjectShaderOverridesWorkWithoutNativeConnection()
+        public void StandaloneIosPlayerResolvesBuiltinResourcesAndKeepsEditorSessionFalse()
         {
-            var prevMatOverride = Unbound.Runtime.BuiltinSpriteData.MaterialOverride;
-            var prevShaderOverride = Unbound.Runtime.ProjectShaders.FindOverride;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevEditorPlaying = EditorSession.IsPlaying;
             try
             {
-                Shader customShader = null;
-                Unbound.Runtime.ProjectShaders.FindOverride = name =>
-                {
-                    if (name == "Custom/TestIosOfflineShader")
-                    {
-                        customShader ??= Shader.Create(name, 3000);
-                        return customShader;
-                    }
-                    return null;
-                };
-                var found = Shader.Find("Custom/TestIosOfflineShader");
-                Assert.NotNull(found);
-                Assert.Same(customShader, found);
+                ProjectInfo.IsIosPlayer = true;
+                EditorSession.IsPlaying = false;
 
-                Material fallbackMat = null;
-                Unbound.Runtime.BuiltinSpriteData.MaterialOverride = (guid, fileId, name) =>
-                {
-                    fallbackMat = new Material(found) { name = name };
-                    return fallbackMat;
-                };
-                var loaded = Unbound.Runtime.BuiltinSpriteData.LoadMaterial("0000000000000000f000000000000000", 10754, "Sprites-Default");
+                Assert.False(Application.isEditor);
+                Assert.True(Application.isMobilePlatform);
+                Assert.True(Application.isPlaying);
+                Assert.False(EditorSession.IsPlaying);
+
+                var loaded = BuiltinSpriteData.LoadMaterial("0000000000000000f000000000000000", 10754, "Sprites-Default");
                 Assert.NotNull(loaded);
-                Assert.Same(fallbackMat, loaded);
                 Assert.Equal("Sprites-Default", loaded.name);
+
+                var particleTex = BuiltinSpriteData.LoadTexture("0000000000000000e000000000000000", 10300, "Default-Particle");
+                Assert.NotNull(particleTex);
+                Assert.Equal(64, particleTex.width);
+
+                var sprite = BuiltinSpriteData.LoadSprite("0000000000000000f000000000000000", 10905, "UISprite");
+                Assert.NotNull(sprite);
+                Assert.Equal("UISprite", sprite.name);
             }
             finally
             {
-                Unbound.Runtime.BuiltinSpriteData.MaterialOverride = prevMatOverride;
-                Unbound.Runtime.ProjectShaders.FindOverride = prevShaderOverride;
+                ProjectInfo.IsIosPlayer = prevIos;
+                EditorSession.IsPlaying = prevEditorPlaying;
             }
         }
 

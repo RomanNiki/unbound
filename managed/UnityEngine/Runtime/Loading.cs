@@ -164,12 +164,12 @@ namespace Unbound.Runtime
             Dictionary<long, List<long>> orderedComponents = null;
             // A built bundle keeps no prefab instances; nor do the scenes Play mode loads, whose
             // objects are plain objects (measured: tests/projects/editorcallbacks).
-            var instances = kind == Kind.Bundle || kind == Kind.Scene && EditorSession.IsPlaying ? null : PrefabLinks.Instances(documents, isAsset);
+            var instances = kind == Kind.Bundle || kind == Kind.Scene && Application.IsPlayingRuntime ? null : PrefabLinks.Instances(documents, isAsset);
 
             // Play mode copies a scene's prefab instances (runtime ids, made after the file's own
             // objects); the lists below keep document order whatever the order objects are made in.
             HashSet<YDocument> copies = null;
-            var creation = kind == Kind.Scene && EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
+            var creation = kind == Kind.Scene && Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured
                 ? CreationOrder(documents, out copies) : documents;
             using (isAsset || Compat.SceneFileInstanceIdsMeasured ? ObjectRegistry.AsAssets() : default)
             {
@@ -235,7 +235,7 @@ namespace Unbound.Runtime
                                 entry.Go.m_MissingScriptCount++;
                             continue;
                         }
-                        if (kind == Kind.Scene && EditorSession.IsPlaying && DisabledModules.Contains(type))
+                        if (kind == Kind.Scene && Application.IsPlayingRuntime && DisabledModules.Contains(type))
                         {
                             deleted[doc.FileId] = type;
                             continue;
@@ -681,7 +681,7 @@ namespace Unbound.Runtime
             }
             if (targets == null) return (null, null);
 
-            bool checkDisabled = kind == Kind.Scene && EditorSession.IsPlaying;
+            bool checkDisabled = kind == Kind.Scene && Application.IsPlayingRuntime;
             var typesByOwner = new Dictionary<long, Dictionary<long, Type>>();
             var docsByOwner = new Dictionary<long, List<long>>();
             foreach (var doc in documents)
@@ -836,7 +836,7 @@ namespace Unbound.Runtime
                         // one Unbound does not resolve though it exists is named, loudly.
                         if (!MissingScripts.NamesNoAsset(script.Guid)) MissingScripts.Report(script, doc);
                         else if (kind == Kind.PrefabAsset) MissingScripts.WarnUnknown();
-                        else if (!(kind == Kind.Scene && EditorSession.IsPlaying)) MissingScripts.Report(script, doc);
+                        else if (!(kind == Kind.Scene && Application.IsPlayingRuntime)) MissingScripts.Report(script, doc);
                     }
                     return null;
                 }
@@ -1206,7 +1206,7 @@ namespace Unbound.Runtime
             ActivateRoots(file.Roots, beforeAwake);
             // Capture the post-activation Edit-mode state so [ExecuteAlways]/[ExecuteInEditMode]
             // scripts that initialize fields in Awake/OnEnable on open do not look like user edits.
-            if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+            if (!Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured)
             {
                 RenderSettings.RefreshBaseline(scene);
                 scene.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(scene);
@@ -1280,7 +1280,7 @@ namespace Unbound.Runtime
             // Measured for Play-mode loads, whose prefab instances are copies (CreationOrder); an
             // Edit-mode open keeps its instances linked, with ids after the file's own, and keeps
             // the hierarchy order (unmeasured).
-            Lifecycle.Activate(active, EditorSession.IsPlaying ? Lifecycle.ScriptOrder.InstanceIdAscending : Lifecycle.ScriptOrder.Listed);
+            Lifecycle.Activate(active, Application.IsPlayingRuntime ? Lifecycle.ScriptOrder.InstanceIdAscending : Lifecycle.ScriptOrder.Listed);
         }
 
         static void CollectActive(Transform t, List<Component> into)

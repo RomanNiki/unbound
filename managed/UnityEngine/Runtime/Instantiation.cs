@@ -502,7 +502,7 @@ namespace Unbound.Runtime
             s_EndOfFrame.Add(obj);
             NotifyEngineDestroyRequested(obj);
             bool script = DisablesBehavioursOnRequest(obj);
-            if (!script && !(Compat.DestroyPhasesMeasured && EditorSession.IsPlaying)) return;
+            if (!script && !(Compat.DestroyPhasesMeasured && Application.IsPlayingRuntime)) return;
             obj.m_DestroyAtScriptingPoint = true;
             // Accounted before any callback: Destroy of the same object from its OnDisable returns
             // above, and destructions requested by the callbacks queue after this one.
@@ -535,7 +535,7 @@ namespace Unbound.Runtime
         /// release, while required components remain enabled until validation at delivery.</summary>
         static bool DisablesBehavioursOnRequest(Object obj)
         {
-            if (!EditorSession.IsPlaying) return false;
+            if (!Application.IsPlayingRuntime) return false;
             switch (obj)
             {
                 case GameObject go:
@@ -615,7 +615,7 @@ namespace Unbound.Runtime
                 target.m_PendingDestroy = true;
                 s_EndOfFrame.Add(target);
                 NotifyEngineDestroyRequested(target);
-                if (Compat.DestroyPhasesMeasured && EditorSession.IsPlaying)
+                if (Compat.DestroyPhasesMeasured && Application.IsPlayingRuntime)
                 {
                     target.m_DestroyAtScriptingPoint = true;
                     s_Requested.Add(target);

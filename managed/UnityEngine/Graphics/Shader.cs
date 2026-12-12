@@ -1507,17 +1507,8 @@ namespace Unbound.Runtime
     /// <summary>The project's own `.shader` files, found by their declared names.</summary>
     internal static class ProjectShaders
     {
-        /// <summary>Optional offline shader resolver for standalone players (such as iOS
-        /// NativeAOT) where no desktop Editor host is connected.</summary>
-        internal static Func<string, UnityEngine.Shader> FindOverride;
-
         internal static UnityEngine.Shader Find(string name)
         {
-            if (FindOverride != null)
-            {
-                var found = FindOverride(name);
-                if (found != null) return found;
-            }
             if (!Native.IsReady) return null;
             try
             {

@@ -205,7 +205,7 @@ namespace UnityEngine
         /// </summary>
         public static AsyncOperation UnloadUnusedAssets()
         {
-            if (Compat.SceneAsyncPreparationMeasured && Unbound.Runtime.EditorSession.IsPlaying)
+            if (Compat.SceneAsyncPreparationMeasured && Application.IsPlayingRuntime)
                 return UnityEngine.SceneManagement.SceneManagerInternal.QueueUnloadUnused();
             UnloadUnusedAssetsNow();
             return AsyncOperation.Completed();

@@ -35,6 +35,8 @@ namespace Unbound.Runtime.Jobs
     {
         static JobsApi* s_Api;
 
+        internal static bool HasNative => s_Api != null;
+
         static JobsApi* Api => s_Api != null ? s_Api : throw new InvalidOperationException("Unbound: the job system is not installed (no native JobsApi)");
 
         /// <summary>Uses the native job system's table (static native data): the engine's, or in the
