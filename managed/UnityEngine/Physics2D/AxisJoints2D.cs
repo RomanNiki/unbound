@@ -8,19 +8,19 @@ namespace UnityEngine
 {
     public partial struct JointSuspension2D
     {
-        float m_Value_dampingRatio;
-        public float dampingRatio { get => m_Value_dampingRatio; set => m_Value_dampingRatio = value; }
-        float m_Value_frequency;
-        public float frequency { get => m_Value_frequency; set => m_Value_frequency = value; }
-        float m_Value_angle;
-        public float angle { get => m_Value_angle; set => m_Value_angle = value; }
+        float m_DampingRatio;
+        float m_Frequency;
+        float m_Angle;
+        public float dampingRatio { get => m_DampingRatio; set => m_DampingRatio = value; }
+        public float frequency { get => m_Frequency; set => m_Frequency = value; }
+        public float angle { get => m_Angle; set => m_Angle = value; }
     }
     public partial struct JointTranslationLimits2D
     {
-        float m_Value_min;
-        public float min { get => m_Value_min; set => m_Value_min = value; }
-        float m_Value_max;
-        public float max { get => m_Value_max; set => m_Value_max = value; }
+        float m_LowerTranslation;
+        float m_UpperTranslation;
+        public float min { get => m_LowerTranslation; set => m_LowerTranslation = value; }
+        public float max { get => m_UpperTranslation; set => m_UpperTranslation = value; }
     }
 
     [ClassId(235)]

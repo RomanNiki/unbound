@@ -8,17 +8,17 @@ namespace UnityEngine
 {
     public partial struct JointMotor2D
     {
-        float m_Value_motorSpeed;
-        public float motorSpeed { get => m_Value_motorSpeed; set => m_Value_motorSpeed = value; }
-        float m_Value_maxMotorTorque;
-        public float maxMotorTorque { get => m_Value_maxMotorTorque; set => m_Value_maxMotorTorque = value; }
+        float m_MotorSpeed;
+        float m_MaximumMotorTorque;
+        public float motorSpeed { get => m_MotorSpeed; set => m_MotorSpeed = value; }
+        public float maxMotorTorque { get => m_MaximumMotorTorque; set => m_MaximumMotorTorque = value; }
     }
     public partial struct JointAngleLimits2D
     {
-        float m_Value_min;
-        public float min { get => m_Value_min; set => m_Value_min = value; }
-        float m_Value_max;
-        public float max { get => m_Value_max; set => m_Value_max = value; }
+        float m_LowerAngle;
+        float m_UpperAngle;
+        public float min { get => m_LowerAngle; set => m_LowerAngle = value; }
+        public float max { get => m_UpperAngle; set => m_UpperAngle = value; }
     }
 
     [ClassId(233)]

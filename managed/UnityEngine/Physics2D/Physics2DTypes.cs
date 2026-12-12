@@ -79,29 +79,29 @@ namespace UnityEngine
     /// <summary>The result of a 2D ray or shape cast.</summary>
     public partial struct RaycastHit2D
     {
-        Vector2 m_HitCentroid;
-        Vector2 m_HitPoint;
-        Vector2 m_HitNormal;
-        float m_HitDistance;
-        float m_HitFraction;
-        Collider2D m_HitCollider;
+        Vector2 m_Centroid;
+        Vector2 m_Point;
+        Vector2 m_Normal;
+        float m_Distance;
+        float m_Fraction;
+        Collider2D m_Collider;
 
         internal RaycastHit2D(Collider2D collider, Vector2 point, Vector2 normal, float distance, float fraction, Vector2 centroid)
         {
-            m_HitCollider = collider;
-            m_HitPoint = point;
-            m_HitNormal = normal;
-            m_HitDistance = distance;
-            m_HitFraction = fraction;
-            m_HitCentroid = centroid;
+            m_Collider = collider;
+            m_Point = point;
+            m_Normal = normal;
+            m_Distance = distance;
+            m_Fraction = fraction;
+            m_Centroid = centroid;
         }
 
-        public Vector2 centroid { get => m_HitCentroid; set => m_HitCentroid = value; }
-        public Vector2 point { get => m_HitPoint; set => m_HitPoint = value; }
-        public Vector2 normal { get => m_HitNormal; set => m_HitNormal = value; }
-        public float distance { get => m_HitDistance; set => m_HitDistance = value; }
-        public float fraction { get => m_HitFraction; set => m_HitFraction = value; }
-        public Collider2D collider => m_HitCollider;
+        public Vector2 centroid { get => m_Centroid; set => m_Centroid = value; }
+        public Vector2 point { get => m_Point; set => m_Point = value; }
+        public Vector2 normal { get => m_Normal; set => m_Normal = value; }
+        public float distance { get => m_Distance; set => m_Distance = value; }
+        public float fraction { get => m_Fraction; set => m_Fraction = value; }
+        public Collider2D collider => m_Collider;
         public Rigidbody2D rigidbody => collider != null ? collider.attachedRigidbody : null;
 
         public Transform transform
@@ -127,51 +127,51 @@ namespace UnityEngine
     /// <summary>A contact point between two 2D colliders, seen from <see cref="otherCollider"/>.</summary>
     public partial struct ContactPoint2D
     {
-        Vector2 m_ContactPoint;
-        Vector2 m_ContactNormal;
-        Vector2 m_ContactRelativeVelocity;
-        float m_ContactFriction;
-        float m_ContactBounciness;
-        float m_ContactSeparation;
-        float m_ContactNormalImpulse;
-        float m_ContactTangentImpulse;
-        Collider2D m_ContactCollider;
-        Collider2D m_ContactOtherCollider;
-        Rigidbody2D m_ContactRigidbody;
-        Rigidbody2D m_ContactOtherRigidbody;
-        bool m_ContactEnabled;
+        Vector2 m_Point;
+        Vector2 m_Normal;
+        Vector2 m_RelativeVelocity;
+        float m_Friction;
+        float m_Bounciness;
+        float m_Separation;
+        float m_NormalImpulse;
+        float m_TangentImpulse;
+        Collider2D m_Collider;
+        Collider2D m_OtherCollider;
+        Rigidbody2D m_Rigidbody;
+        Rigidbody2D m_OtherRigidbody;
+        int m_Enabled;
 
         internal ContactPoint2D(Vector2 point, Vector2 normal, Vector2 relativeVelocity, float friction, float bounciness, float separation,
             float normalImpulse, float tangentImpulse, Collider2D collider, Collider2D otherCollider, bool enabled)
         {
-            m_ContactPoint = point;
-            m_ContactNormal = normal;
-            m_ContactRelativeVelocity = relativeVelocity;
-            m_ContactFriction = friction;
-            m_ContactBounciness = bounciness;
-            m_ContactSeparation = separation;
-            m_ContactNormalImpulse = normalImpulse;
-            m_ContactTangentImpulse = tangentImpulse;
-            m_ContactCollider = collider;
-            m_ContactOtherCollider = otherCollider;
-            m_ContactRigidbody = collider != null ? collider.m_AttachedBody : null;
-            m_ContactOtherRigidbody = otherCollider != null ? otherCollider.m_AttachedBody : null;
-            m_ContactEnabled = enabled;
+            m_Point = point;
+            m_Normal = normal;
+            m_RelativeVelocity = relativeVelocity;
+            m_Friction = friction;
+            m_Bounciness = bounciness;
+            m_Separation = separation;
+            m_NormalImpulse = normalImpulse;
+            m_TangentImpulse = tangentImpulse;
+            m_Collider = collider;
+            m_OtherCollider = otherCollider;
+            m_Rigidbody = collider != null ? collider.m_AttachedBody : null;
+            m_OtherRigidbody = otherCollider != null ? otherCollider.m_AttachedBody : null;
+            m_Enabled = enabled ? 1 : 0;
         }
 
-        public Vector2 point => m_ContactPoint;
-        public Vector2 normal => m_ContactNormal;
-        public float separation => m_ContactSeparation;
-        public float normalImpulse => m_ContactNormalImpulse;
-        public float tangentImpulse => m_ContactTangentImpulse;
-        public Vector2 relativeVelocity => m_ContactRelativeVelocity;
-        public float friction => m_ContactFriction;
-        public float bounciness => m_ContactBounciness;
-        public Collider2D collider => m_ContactCollider;
-        public Collider2D otherCollider => m_ContactOtherCollider;
-        public Rigidbody2D rigidbody => m_ContactRigidbody;
-        public Rigidbody2D otherRigidbody => m_ContactOtherRigidbody;
-        public bool enabled => m_ContactEnabled;
+        public Vector2 point => m_Point;
+        public Vector2 normal => m_Normal;
+        public float separation => m_Separation;
+        public float normalImpulse => m_NormalImpulse;
+        public float tangentImpulse => m_TangentImpulse;
+        public Vector2 relativeVelocity => m_RelativeVelocity;
+        public float friction => m_Friction;
+        public float bounciness => m_Bounciness;
+        public Collider2D collider => m_Collider;
+        public Collider2D otherCollider => m_OtherCollider;
+        public Rigidbody2D rigidbody => m_Rigidbody;
+        public Rigidbody2D otherRigidbody => m_OtherRigidbody;
+        public bool enabled => m_Enabled != 0;
     }
 
     /// <summary>The details a collision message passes: <see cref="collider"/> is the other object's

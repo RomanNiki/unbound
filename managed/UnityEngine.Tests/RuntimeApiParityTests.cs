@@ -471,18 +471,32 @@ namespace UnityEngine.Tests
             Assert.True(AtomicSafetyHandle.IsDefaultValue(in defaultHandle));
 
             // Default handle: CheckDeallocateAndThrow throws ObjectDisposedException; Release is a safe no-op.
+            Assert.False(AtomicSafetyHandle.IsValidNonDefaultHandle(in defaultHandle));
             Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckDeallocateAndThrow(defaultHandle));
+            Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckGetSecondaryDataPointerAndThrow(defaultHandle));
             AtomicSafetyHandle.Release(defaultHandle);
             Assert.Equal(
                 EnforceJobResult.HandleWasAlreadyDeallocated,
                 AtomicSafetyHandle.EnforceAllBufferJobsHaveCompletedAndRelease(defaultHandle));
 
-            // Live handle: CheckDeallocateAndThrow succeeds, Release invalidates it; second check throws, second release is a no-op.
+            // Live handle: checks succeed, Release invalidates it; post-release checks throw (genuine use-after-free control), second release is a no-op.
             var handle = AtomicSafetyHandle.Create();
             Assert.False(AtomicSafetyHandle.IsDefaultValue(in handle));
+            Assert.True(AtomicSafetyHandle.IsHandleValid(in handle));
+            Assert.True(AtomicSafetyHandle.IsValidNonDefaultHandle(in handle));
+            AtomicSafetyHandle.CheckReadAndThrow(handle);
+            AtomicSafetyHandle.CheckWriteAndThrow(handle);
+            AtomicSafetyHandle.CheckExistsAndThrow(in handle);
+            AtomicSafetyHandle.CheckGetSecondaryDataPointerAndThrow(handle);
             AtomicSafetyHandle.CheckDeallocateAndThrow(handle);
             AtomicSafetyHandle.Release(handle);
 
+            Assert.False(AtomicSafetyHandle.IsHandleValid(in handle));
+            Assert.False(AtomicSafetyHandle.IsValidNonDefaultHandle(in handle));
+            Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckReadAndThrow(handle));
+            Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckWriteAndThrow(handle));
+            Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckExistsAndThrow(in handle));
+            Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckGetSecondaryDataPointerAndThrow(handle));
             Assert.Throws<ObjectDisposedException>(() => AtomicSafetyHandle.CheckDeallocateAndThrow(handle));
             AtomicSafetyHandle.Release(handle);
             Assert.Equal(
@@ -539,6 +553,115 @@ namespace UnityEngine.Tests
             instance.isValid = false;
             Assert.Equal(0, (int)fIsValid.GetValue(instance));
             Assert.False(instance.isValid);
+        }
+
+        [Fact]
+        public void NeighboringPhysics2DStructs_PrivateFieldsMatchUnity6000_0NamesAndRoundTrip()
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+
+            static FieldInfo RequireField(Type type, string name, Type expectedType = null)
+            {
+                var field = type.GetField(name, flags);
+                Assert.NotNull(field);
+                if (expectedType != null) Assert.Equal(expectedType, field.FieldType);
+                return field;
+            }
+
+            // JointMotor2D
+            var motor = new JointMotor2D();
+            var motorRef = __makeref(motor);
+            RequireField(typeof(JointMotor2D), "m_MotorSpeed", typeof(float)).SetValueDirect(motorRef, 12.5f);
+            RequireField(typeof(JointMotor2D), "m_MaximumMotorTorque", typeof(float)).SetValueDirect(motorRef, 250f);
+            Assert.Equal(12.5f, motor.motorSpeed);
+            Assert.Equal(250f, motor.maxMotorTorque);
+
+            // JointAngleLimits2D
+            var angleLimits = new JointAngleLimits2D();
+            var angleRef = __makeref(angleLimits);
+            RequireField(typeof(JointAngleLimits2D), "m_LowerAngle", typeof(float)).SetValueDirect(angleRef, -45f);
+            RequireField(typeof(JointAngleLimits2D), "m_UpperAngle", typeof(float)).SetValueDirect(angleRef, 90f);
+            Assert.Equal(-45f, angleLimits.min);
+            Assert.Equal(90f, angleLimits.max);
+
+            // JointSuspension2D
+            var suspension = new JointSuspension2D();
+            var suspRef = __makeref(suspension);
+            RequireField(typeof(JointSuspension2D), "m_DampingRatio", typeof(float)).SetValueDirect(suspRef, 0.7f);
+            RequireField(typeof(JointSuspension2D), "m_Frequency", typeof(float)).SetValueDirect(suspRef, 3.5f);
+            RequireField(typeof(JointSuspension2D), "m_Angle", typeof(float)).SetValueDirect(suspRef, 90f);
+            Assert.Equal(0.7f, suspension.dampingRatio);
+            Assert.Equal(3.5f, suspension.frequency);
+            Assert.Equal(90f, suspension.angle);
+
+            // JointTranslationLimits2D
+            var transLimits = new JointTranslationLimits2D();
+            var transRef = __makeref(transLimits);
+            RequireField(typeof(JointTranslationLimits2D), "m_LowerTranslation", typeof(float)).SetValueDirect(transRef, -2f);
+            RequireField(typeof(JointTranslationLimits2D), "m_UpperTranslation", typeof(float)).SetValueDirect(transRef, 5f);
+            Assert.Equal(-2f, transLimits.min);
+            Assert.Equal(5f, transLimits.max);
+
+            // RaycastHit2D
+            var hit = new RaycastHit2D();
+            var hitRef = __makeref(hit);
+            RequireField(typeof(RaycastHit2D), "m_Centroid", typeof(Vector2)).SetValueDirect(hitRef, new Vector2(1f, 2f));
+            RequireField(typeof(RaycastHit2D), "m_Point", typeof(Vector2)).SetValueDirect(hitRef, new Vector2(3f, 4f));
+            RequireField(typeof(RaycastHit2D), "m_Normal", typeof(Vector2)).SetValueDirect(hitRef, new Vector2(0f, 1f));
+            RequireField(typeof(RaycastHit2D), "m_Distance", typeof(float)).SetValueDirect(hitRef, 7.25f);
+            RequireField(typeof(RaycastHit2D), "m_Fraction", typeof(float)).SetValueDirect(hitRef, 0.5f);
+            RequireField(typeof(RaycastHit2D), "m_Collider");
+            Assert.Equal(new Vector2(1f, 2f), hit.centroid);
+            Assert.Equal(new Vector2(3f, 4f), hit.point);
+            Assert.Equal(new Vector2(0f, 1f), hit.normal);
+            Assert.Equal(7.25f, hit.distance);
+            Assert.Equal(0.5f, hit.fraction);
+
+            // ContactPoint2D
+            var contact = new ContactPoint2D();
+            Assert.False(contact.enabled); // Control: default m_Enabled == 0 reads false.
+            var contactRef = __makeref(contact);
+            RequireField(typeof(ContactPoint2D), "m_Point", typeof(Vector2)).SetValueDirect(contactRef, new Vector2(5f, 6f));
+            RequireField(typeof(ContactPoint2D), "m_Normal", typeof(Vector2)).SetValueDirect(contactRef, new Vector2(-1f, 0f));
+            RequireField(typeof(ContactPoint2D), "m_RelativeVelocity", typeof(Vector2)).SetValueDirect(contactRef, new Vector2(2f, -3f));
+            RequireField(typeof(ContactPoint2D), "m_Friction", typeof(float)).SetValueDirect(contactRef, 0.4f);
+            RequireField(typeof(ContactPoint2D), "m_Bounciness", typeof(float)).SetValueDirect(contactRef, 0.2f);
+            RequireField(typeof(ContactPoint2D), "m_Separation", typeof(float)).SetValueDirect(contactRef, -0.05f);
+            RequireField(typeof(ContactPoint2D), "m_NormalImpulse", typeof(float)).SetValueDirect(contactRef, 1.5f);
+            RequireField(typeof(ContactPoint2D), "m_TangentImpulse", typeof(float)).SetValueDirect(contactRef, 0.25f);
+            RequireField(typeof(ContactPoint2D), "m_Collider");
+            RequireField(typeof(ContactPoint2D), "m_OtherCollider");
+            RequireField(typeof(ContactPoint2D), "m_Rigidbody");
+            RequireField(typeof(ContactPoint2D), "m_OtherRigidbody");
+            var fEnabled = RequireField(typeof(ContactPoint2D), "m_Enabled", typeof(int));
+            fEnabled.SetValueDirect(contactRef, 1);
+            Assert.Equal(new Vector2(5f, 6f), contact.point);
+            Assert.Equal(new Vector2(-1f, 0f), contact.normal);
+            Assert.Equal(new Vector2(2f, -3f), contact.relativeVelocity);
+            Assert.Equal(0.4f, contact.friction);
+            Assert.Equal(0.2f, contact.bounciness);
+            Assert.Equal(-0.05f, contact.separation);
+            Assert.Equal(1.5f, contact.normalImpulse);
+            Assert.Equal(0.25f, contact.tangentImpulse);
+            Assert.True(contact.enabled);
+            fEnabled.SetValueDirect(contactRef, 0);
+            Assert.False(contact.enabled);
+
+            // PhysicsScene2D & PhysicsShape2D
+            var scene2d = new PhysicsScene2D();
+            var sceneRef = __makeref(scene2d);
+            RequireField(typeof(PhysicsScene2D), "m_Handle", typeof(int)).SetValueDirect(sceneRef, 42);
+            Assert.Equal(42, scene2d.GetHashCode());
+            Assert.Equal("(42)", scene2d.ToString());
+
+            RequireField(typeof(PhysicsShape2D), "m_ShapeType", typeof(PhysicsShapeType2D));
+            RequireField(typeof(PhysicsShape2D), "m_Radius", typeof(float));
+            RequireField(typeof(PhysicsShape2D), "m_VertexStartIndex", typeof(int));
+            RequireField(typeof(PhysicsShape2D), "m_VertexCount", typeof(int));
+            RequireField(typeof(PhysicsShape2D), "m_UseAdjacentStart", typeof(int));
+            RequireField(typeof(PhysicsShape2D), "m_UseAdjacentEnd", typeof(int));
+            RequireField(typeof(PhysicsShape2D), "m_AdjacentStart", typeof(Vector2));
+            RequireField(typeof(PhysicsShape2D), "m_AdjacentEnd", typeof(Vector2));
         }
     }
 }

@@ -803,26 +803,26 @@ namespace UnityEngine
     /// </summary>
     public partial struct PhysicsScene2D : IEquatable<PhysicsScene2D>
     {
-        int m_SceneHandle;
+        int m_Handle;
 
-        internal PhysicsScene2D(int handle) { m_SceneHandle = handle; }
+        internal PhysicsScene2D(int handle) { m_Handle = handle; }
 
         /// <summary>The live physics scene this one names; null once it is gone.</summary>
-        W.Space Live() => W.Find(m_SceneHandle);
+        W.Space Live() => W.Find(m_Handle);
 
         Q.Target Searching() => Q.In(Live() ?? W.NoSpace);
 
-        public override string ToString() => $"({m_SceneHandle})";
+        public override string ToString() => $"({m_Handle})";
 
-        public static bool operator ==(PhysicsScene2D lhs, PhysicsScene2D rhs) => lhs.m_SceneHandle == rhs.m_SceneHandle;
+        public static bool operator ==(PhysicsScene2D lhs, PhysicsScene2D rhs) => lhs.m_Handle == rhs.m_Handle;
 
-        public static bool operator !=(PhysicsScene2D lhs, PhysicsScene2D rhs) => lhs.m_SceneHandle != rhs.m_SceneHandle;
+        public static bool operator !=(PhysicsScene2D lhs, PhysicsScene2D rhs) => lhs.m_Handle != rhs.m_Handle;
 
-        public override int GetHashCode() => m_SceneHandle;
+        public override int GetHashCode() => m_Handle;
 
-        public override bool Equals(object other) => other is PhysicsScene2D scene && scene.m_SceneHandle == m_SceneHandle;
+        public override bool Equals(object other) => other is PhysicsScene2D scene && scene.m_Handle == m_Handle;
 
-        public bool Equals(PhysicsScene2D other) => other.m_SceneHandle == m_SceneHandle;
+        public bool Equals(PhysicsScene2D other) => other.m_Handle == m_Handle;
 
         public bool IsValid() => Live() != null;
 
