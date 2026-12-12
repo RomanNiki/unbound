@@ -20,20 +20,23 @@ namespace Unbound.ApiTools;
 /// </summary>
 public static class StubGenerationCache
 {
-    public const string StampVersion = "unbound-stub-cache-v2";
+    public const string StampVersion = "unbound-stub-cache-v3";
     public const string StampFileName = ".stubgen.stamp";
 
     public sealed class EnsureOptions
     {
-        public string ReleaseFamily { get; set; } = "6000.0";
+        public string ReleaseFamily { get; set; } = UnityInstallationLocator.DefaultFamily;
         public string UnityManagedEngineDir { get; set; } = "";
         public IReadOnlyList<string> PlatformModules { get; set; } = Array.Empty<string>();
         public string ImplSourceDir { get; set; } = "";
+        public IReadOnlyList<string> ExtraSourceDirs { get; set; } = Array.Empty<string>();
         public string ImplProjectPath { get; set; } = "";
         public string OutputDir { get; set; } = "";
+        public StubScope Scope { get; set; } = StubScope.All;
+        public IReadOnlyList<string> ReferenceImplAssemblies { get; set; } = Array.Empty<string>();
         public string? ExtraGeneratorAssemblyPath { get; set; }
         /// <summary>Builds <see cref="ImplProjectPath"/> with <c>-p:UnboundNoStubs=true</c> and
-        /// returns the resulting <c>UnityEngine.CoreModule.dll</c> path.</summary>
+        /// returns the resulting implementation assembly path.</summary>
         public Func<string>? BuildNoStubsAssembly { get; set; }
         public TimeSpan LockTimeout { get; set; } = TimeSpan.FromMinutes(10);
         public Action<string>? Log { get; set; }
@@ -94,7 +97,9 @@ public static class StubGenerationCache
         string unityManagedEngineDir,
         IEnumerable<string>? platformModules,
         string implSourceDir,
-        string? extraGeneratorAssemblyPath = null)
+        string? extraGeneratorAssemblyPath = null,
+        StubScope scope = StubScope.All,
+        IEnumerable<string>? extraSourceDirs = null)
     {
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
@@ -145,6 +150,7 @@ public static class StubGenerationCache
         FeedString("stamp-version", StampVersion);
         FeedString("stub-format", StubGenerator.FormatVersion);
         FeedString("family", releaseFamily);
+        FeedString("scope", scope.ToString());
         FeedString("framework-ref", StubBuilder.ResolveFrameworkRefDir(implementation: false));
 
         // Generator implementation (Deterministic=true): hashes StubGenerator, StubEmitter, StubDefaults, etc.
@@ -234,6 +240,48 @@ public static class StubGenerationCache
                     FeedString("impl-api", csFiles[i].Rel);
                     FeedInt(hashes[i].Length);
                     hasher.AppendData(hashes[i]);
+                }
+            }
+        }
+
+        if (extraSourceDirs != null)
+        {
+            foreach (var extraDir in extraSourceDirs.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d))
+                         .Select(Path.GetFullPath)
+                         .Distinct(StringComparer.Ordinal)
+                         .OrderBy(d => d, StringComparer.Ordinal))
+            {
+                var extraFiles = EnumerateSourceFiles(extraDir, new[] { ".cs", ".csproj" }).ToList();
+                var extraProjectFiles = new List<string>();
+                var extraCs = new List<(string Rel, string FullPath)>();
+                var dirTag = Path.GetFileName(extraDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                foreach (var file in extraFiles)
+                {
+                    var rel = dirTag + "/" + Path.GetRelativePath(extraDir, file).Replace(Path.DirectorySeparatorChar, '/');
+                    if (string.Equals(Path.GetExtension(file), ".csproj", StringComparison.OrdinalIgnoreCase))
+                    {
+                        FeedFileContent("extra-project", rel, file);
+                        extraProjectFiles.Add(file);
+                    }
+                    else
+                    {
+                        extraCs.Add((rel, file));
+                    }
+                }
+                if (extraCs.Count > 0)
+                {
+                    var parseOptions = ApiSurfaceHasher.CreateParseOptions(extraProjectFiles);
+                    var hashes = new byte[extraCs.Count][];
+                    if (extraCs.Count == 1)
+                        hashes[0] = ApiSurfaceHasher.HashFile(extraCs[0].FullPath, parseOptions);
+                    else
+                        Parallel.For(0, extraCs.Count, i => { hashes[i] = ApiSurfaceHasher.HashFile(extraCs[i].FullPath, parseOptions); });
+                    for (int i = 0; i < extraCs.Count; i++)
+                    {
+                        FeedString("extra-api", extraCs[i].Rel);
+                        FeedInt(hashes[i].Length);
+                        hasher.AppendData(hashes[i]);
+                    }
                 }
             }
         }
@@ -366,7 +414,9 @@ public static class StubGenerationCache
             options.UnityManagedEngineDir,
             options.PlatformModules,
             options.ImplSourceDir,
-            options.ExtraGeneratorAssemblyPath);
+            options.ExtraGeneratorAssemblyPath,
+            options.Scope,
+            options.ExtraSourceDirs);
 
         if (IsUpToDate(options.OutputDir, key, out var existingCount))
         {
@@ -392,7 +442,9 @@ public static class StubGenerationCache
             options.OutputDir,
             options.ImplSourceDir,
             options.PlatformModules,
-            releaseFamily: options.ReleaseFamily);
+            releaseFamily: options.ReleaseFamily,
+            scope: options.Scope,
+            referenceImplAssemblies: options.ReferenceImplAssemblies);
 
         if (report.Errors.Count > 0)
         {

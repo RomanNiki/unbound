@@ -311,7 +311,9 @@ public class FacadeGeneratorTests
             var report = FacadeGenerator.Generate(unity, facades);
             Assert.True(report.Assemblies > 100);
             Assert.Contains(report.Facades, f => f.Name == "UnityEngine" && f.Types > 1000);
-            Assert.Contains(report.Facades, f => f.Name == "UnityEditor.CoreModule");
+            Assert.Contains(report.Facades, f => f.Name == "UnityEditor" && f.Types > 1000);
+            Assert.DoesNotContain(report.Facades, f => f.Name == "UnityEngine.CoreModule");
+            Assert.DoesNotContain(report.Facades, f => f.Name == "UnityEditor.CoreModule");
 
             var implementation = TestAssemblies.Compile(Path.Combine(root, "impl"), "UnityEngine.CoreModule",
                 "namespace UnityEngine { public class Rigidbody {} }");

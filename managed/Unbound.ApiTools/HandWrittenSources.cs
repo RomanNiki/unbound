@@ -34,6 +34,7 @@ sealed class HandWrittenSources
     }
 
     public string? DirectoryPath { get; }
+    public IReadOnlyList<string> DirectoryPaths { get; }
 
     readonly Dictionary<string, TypeInfo> _types = new(StringComparer.Ordinal);
 
@@ -42,29 +43,49 @@ sealed class HandWrittenSources
 
     /// <summary>Scans <paramref name="dir"/>'s C# files, except the generated stubs.</summary>
     public HandWrittenSources(string? dir)
+        : this(dir == null ? null : new[] { dir })
     {
-        if (dir == null || !Directory.Exists(dir))
-            return;
-        DirectoryPath = Path.GetFullPath(dir);
-        var generated = Path.Combine(Path.GetFullPath(dir), "Generated") + Path.DirectorySeparatorChar;
-        foreach (var file in Directory.GetFiles(dir, "*.cs", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
+    }
+
+    /// <summary>Scans every existing directory in <paramref name="dirs"/> for C# files, except generated stubs.</summary>
+    public HandWrittenSources(IEnumerable<string>? dirs)
+    {
+        var list = new List<string>();
+        if (dirs != null)
         {
-            if (Path.GetFullPath(file).StartsWith(generated, StringComparison.Ordinal))
-                continue;
-            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file);
-            var root = tree.GetRoot();
-            var relative = Path.GetRelativePath(dir, file);
-            foreach (var type in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
+            foreach (var dir in dirs)
             {
-                FindSilent(type, relative);
-                var name = MetadataName(type);
-                if (!_types.TryGetValue(name, out var info))
-                    _types[name] = info = new TypeInfo();
-                if (!type.Modifiers.Any(SyntaxKind.PartialKeyword))
-                    info.Partial = false;
-                if (type.Members.OfType<ConstructorDeclarationSyntax>().Any(c => !c.Modifiers.Any(SyntaxKind.StaticKeyword))
-                    || type.ParameterList != null) // a primary constructor
-                    info.DeclaresConstructor = true;
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                    continue;
+                var full = Path.GetFullPath(dir);
+                if (!list.Contains(full, StringComparer.Ordinal))
+                    list.Add(full);
+            }
+        }
+        DirectoryPaths = list;
+        DirectoryPath = list.Count > 0 ? list[0] : null;
+        foreach (var dir in list)
+        {
+            var generated = Path.Combine(dir, "Generated") + Path.DirectorySeparatorChar;
+            foreach (var file in Directory.GetFiles(dir, "*.cs", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
+            {
+                if (Path.GetFullPath(file).StartsWith(generated, StringComparison.Ordinal))
+                    continue;
+                var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file);
+                var root = tree.GetRoot();
+                var relative = Path.GetRelativePath(dir, file);
+                foreach (var type in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
+                {
+                    FindSilent(type, relative);
+                    var name = MetadataName(type);
+                    if (!_types.TryGetValue(name, out var info))
+                        _types[name] = info = new TypeInfo();
+                    if (!type.Modifiers.Any(SyntaxKind.PartialKeyword))
+                        info.Partial = false;
+                    if (type.Members.OfType<ConstructorDeclarationSyntax>().Any(c => !c.Modifiers.Any(SyntaxKind.StaticKeyword))
+                        || type.ParameterList != null) // a primary constructor
+                        info.DeclaresConstructor = true;
+                }
             }
         }
     }

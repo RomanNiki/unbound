@@ -33,10 +33,15 @@ namespace Unbound.ApiTools;
 public static class ApiChecker
 {
     public static ApiCheckReport Check(string unityManagedEngineDir, string implAssembly, IEnumerable<string>? platformModules = null,
-        string? implSourceDir = null, string? release = null)
+        string? implSourceDir = null, string? release = null,
+        IEnumerable<string>? additionalImplAssemblies = null, IEnumerable<string>? additionalImplSourceDirs = null)
     {
         var watch = Stopwatch.StartNew();
-        var builder = new StubBuilder(unityManagedEngineDir, platformModules, implAssembly, new HandWrittenSources(implSourceDir));
+        var sourceDirs = new List<string>();
+        if (!string.IsNullOrWhiteSpace(implSourceDir)) sourceDirs.Add(implSourceDir);
+        if (additionalImplSourceDirs != null) sourceDirs.AddRange(additionalImplSourceDirs.Where(d => !string.IsNullOrWhiteSpace(d)));
+        var builder = new StubBuilder(unityManagedEngineDir, platformModules, implAssembly, new HandWrittenSources(sourceDirs),
+            additionalImplAssemblies: additionalImplAssemblies);
         var report = builder.Check();
         report.Counts = report.Errors.GroupBy(e => e.Category).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         if (implSourceDir != null && release != null)
@@ -99,7 +104,8 @@ sealed partial class StubBuilder
                     list.Add(MetadataName(t));
                 }
 
-        foreach (var impl in SelfAndNested(TopLevelTypes(_implAssembly.GlobalNamespace)))
+        foreach (var (implAsm, _) in _checkedImplAssemblies)
+        foreach (var impl in SelfAndNested(TopLevelTypes(implAsm.GlobalNamespace)))
         {
             if (impl.IsImplicitlyDeclared || !SyntaxFacts.IsValidIdentifier(impl.Name))
                 continue;
@@ -124,7 +130,7 @@ sealed partial class StubBuilder
 
         foreach (var silent in _sources.Silent)
         {
-            var impl = _implAssembly.GetTypeByMetadataName(silent.Type);
+            var impl = FindImplTypeByMetadataName(silent.Type);
             var unity = impl != null ? FindUnity(impl) : null;
             if (unity == null || !unity.GetMembers(silent.Member).Any(m => m.DeclaredAccessibility is Accessibility.Public
                     or Accessibility.Protected or Accessibility.ProtectedOrInternal))
@@ -178,7 +184,8 @@ sealed partial class StubBuilder
     void ValidateHandWrittenStubs()
     {
         static bool Marked(ISymbol candidate) => candidate.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "Unbound.StubAttribute");
-        foreach (var impl in SelfAndNested(TopLevelTypes(_implAssembly.GlobalNamespace)))
+        foreach (var (implAsm, _) in _checkedImplAssemblies)
+        foreach (var impl in SelfAndNested(TopLevelTypes(implAsm.GlobalNamespace)))
         {
             var members = impl.GetMembers().Where(m => !m.IsImplicitlyDeclared && !IsAccessor(m)
                 && m is not INamedTypeSymbol && Marked(m)).ToList();

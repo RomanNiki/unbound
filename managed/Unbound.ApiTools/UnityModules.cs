@@ -18,8 +18,37 @@ namespace Unbound.ApiTools;
 /// </summary>
 public static class UnityModules
 {
-    /// <summary>The one assembly Unbound implements; every other module forwards to it.</summary>
+    /// <summary>The runtime assembly Unbound implements; runtime modules forward to it.</summary>
     public const string ImplAssemblyName = "UnityEngine.CoreModule";
+
+    /// <summary>The editor assembly Unbound implements; editor modules forward to it.</summary>
+    public const string EditorImplAssemblyName = "UnityEditor.CoreModule";
+
+    /// <summary>Whether an assembly name is one of Unbound's own implementation assemblies.</summary>
+    public static bool IsImplAssembly(string assemblyName) =>
+        assemblyName == ImplAssemblyName || assemblyName == EditorImplAssemblyName;
+
+    /// <summary>Whether an assembly name is a runtime UnityEngine module.</summary>
+    public static bool IsRuntimeModule(string assemblyName) =>
+        assemblyName == "UnityEngine" || assemblyName.StartsWith("UnityEngine.", StringComparison.Ordinal);
+
+    /// <summary>Whether an assembly name is an editor or platform-extension module.</summary>
+    public static bool IsEditorModule(string assemblyName) => !IsRuntimeModule(assemblyName);
+
+    /// <summary>Whether a namespace belongs to UnityEditor APIs.</summary>
+    public static bool IsEditorNamespace(string? ns) =>
+        !string.IsNullOrEmpty(ns) && (
+            ns == "UnityEditor" || ns.StartsWith("UnityEditor.", StringComparison.Ordinal) ||
+            ns == "UnityEditorInternal" || ns.StartsWith("UnityEditorInternal.", StringComparison.Ordinal));
+
+    /// <summary>Whether a type owned by <paramref name="moduleName"/> in <paramref name="typeNamespace"/>
+    /// belongs in <see cref="EditorImplAssemblyName"/> rather than <see cref="ImplAssemblyName"/>.</summary>
+    public static bool IsEditorType(string moduleName, string? typeNamespace) =>
+        IsEditorModule(moduleName) || IsEditorNamespace(typeNamespace);
+
+    /// <summary>The Unbound implementation assembly that owns a type from <paramref name="moduleName"/>.</summary>
+    public static string TargetAssemblyFor(string moduleName, string? typeNamespace) =>
+        IsEditorType(moduleName, typeNamespace) ? EditorImplAssemblyName : ImplAssemblyName;
 
     /// <summary>Whether an assembly name is in Unity's engine/editor module namespace.</summary>
     public static bool HasModuleName(string assemblyName) =>

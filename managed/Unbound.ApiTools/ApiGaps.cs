@@ -28,11 +28,14 @@ namespace Unbound.ApiTools;
 public static class ApiGaps
 {
     public static GapReport Analyze(IEnumerable<string> gameAssemblies, string implAssembly, string unityManagedEngineDir,
-        IEnumerable<string>? platformModules = null, string? releaseFamily = null)
+        IEnumerable<string>? platformModules = null, string? releaseFamily = null, IEnumerable<string>? additionalImplAssemblies = null)
     {
         var watch = Stopwatch.StartNew();
         var report = new GapReport();
-        var impl = ApiIndex.Load(new[] { implAssembly }, releaseFamily);
+        var implPaths = new List<string> { implAssembly };
+        if (additionalImplAssemblies != null)
+            implPaths.AddRange(additionalImplAssemblies.Where(p => !string.IsNullOrWhiteSpace(p)));
+        var impl = ApiIndex.Load(implPaths, releaseFamily);
         var unityFiles = UnityModules.Files(unityManagedEngineDir, platformModules);
         var unity = ApiIndex.Load(unityFiles);
 

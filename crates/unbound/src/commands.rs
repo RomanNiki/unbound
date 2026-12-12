@@ -812,6 +812,10 @@ struct NoStubsBuild {
     source: PathBuf,
     /// Its `UnityEngine.CoreModule.dll` built with `-p:UnboundNoStubs=true`.
     dll: PathBuf,
+    /// `managed/UnityEditor`, when split out.
+    editor_source: Option<PathBuf>,
+    /// Its `UnityEditor.CoreModule.dll` built with `-p:UnboundNoStubs=true`.
+    editor_dll: Option<PathBuf>,
 }
 
 /// Build products belong to the source checkout, independently of the loaded runtime bundle.
@@ -827,8 +831,9 @@ fn api_build_target(source: &Path, configured: Option<PathBuf>) -> Result<PathBu
     })
 }
 
-/// Builds `managed/UnityEngine` without stubs (`-p:UnboundNoStubs=true`, own intermediate
-/// directory so the normal build stays incremental) into `target/managed-nostubs`.
+/// Builds `managed/UnityEngine` (and `managed/UnityEditor` when present) without stubs
+/// (`-p:UnboundNoStubs=true`, own intermediate directories so normal builds stay incremental)
+/// into `target/managed-nostubs`.
 fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../managed/UnityEngine")
@@ -840,9 +845,11 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from),
     )?;
+    let dotnet = unbound_host::dotnet_sdk_root()?.join(unbound_host::DOTNET_EXE);
+    let managed_build = target.join("managed-build");
     let no_stubs = target.join("managed-nostubs");
-    let output =
-        std::process::Command::new(unbound_host::dotnet_sdk_root()?.join(unbound_host::DOTNET_EXE))
+    let build_one = |csproj: &Path, dir_name: &str, out_dir: &Path| -> Result<()> {
+        let output = std::process::Command::new(&dotnet)
             .env_remove("Platform")
             .args([
                 "build",
@@ -854,29 +861,59 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
                 "-clp:ErrorsOnly",
             ])
             .arg("-p:UnboundNoStubs=true")
-            .arg("-p:UnboundNoStubsDirName=UnityEngine-nostubs-cli")
+            .arg(format!("-p:UnboundNoStubsDirName={dir_name}"))
             .arg(format!("-p:UnboundStubFamily={family}"))
             // Its own managed-build target + obj dir so the normal build and Unbound.StubGen stay isolated.
-            .arg(format!(
-                "-p:UnboundTarget={}/",
-                target.join("managed-build").display()
-            ))
+            .arg(format!("-p:UnboundTarget={}/", managed_build.display()))
             .arg("-o")
-            .arg(&no_stubs)
-            .arg(source.join("UnityEngine.csproj"))
+            .arg(out_dir)
+            .arg(csproj)
             .output()
             .context("running dotnet build")?;
-    eprint!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if !output.status.success() {
-        anyhow::bail!("building the implementation without stubs failed");
-    }
+        eprint!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() {
+            anyhow::bail!(
+                "building {} without stubs failed",
+                csproj.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        Ok(())
+    };
+
+    build_one(
+        &source.join("UnityEngine.csproj"),
+        "UnityEngine-nostubs-cli",
+        &no_stubs,
+    )?;
+
+    let editor_dir = source
+        .parent()
+        .map(|managed| managed.join("UnityEditor"))
+        .filter(|dir| dir.join("UnityEditor.csproj").is_file());
+    let (editor_source, editor_dll) = if let Some(ed) = editor_dir {
+        let editor_no_stubs = target.join("managed-nostubs-editor");
+        build_one(
+            &ed.join("UnityEditor.csproj"),
+            "UnityEditor-nostubs-cli",
+            &editor_no_stubs,
+        )?;
+        (
+            Some(ed),
+            Some(editor_no_stubs.join("UnityEditor.CoreModule.dll")),
+        )
+    } else {
+        (None, None)
+    };
+
     Ok(NoStubsBuild {
         dll: no_stubs.join("UnityEngine.CoreModule.dll"),
         source,
+        editor_source,
+        editor_dll,
     })
 }
 
@@ -891,18 +928,24 @@ pub fn gen_stubs(args: &ProjectArgs) -> Result<()> {
     let family = project.profile.data.family.clone();
     let reference = project.install.api_reference()?;
     let build_start = Instant::now();
-    let NoStubsBuild { source, dll } = build_without_stubs(&family)?;
+    let NoStubsBuild {
+        source,
+        dll,
+        editor_source,
+        editor_dll,
+    } = build_without_stubs(&family)?;
     let built = build_start.elapsed();
     let checkout = source
         .parent()
         .and_then(Path::parent)
         .context("the managed implementation has no checkout root")?;
+    let split = editor_source.is_some() && editor_dll.is_some();
     let output_dir = checkout
         .join("target/managed-build/generated-stubs")
         .join(&family);
 
     let runtime = unbound_host::ManagedRuntime::start()?;
-    let report: StubReport = runtime.call(
+    let mut report: StubReport = runtime.call(
         "gen-stubs",
         &json!({
             "unityManagedEngineDir": reference.managed_engine_dir,
@@ -911,9 +954,44 @@ pub fn gen_stubs(args: &ProjectArgs) -> Result<()> {
             "outputDir": output_dir,
             "releaseFamily": family,
             "implSourceDir": source,
+            "scope": if split { "engine" } else { "all" },
         }),
     )?;
     report.ensure_complete()?;
+    if let (Some(ed_src), Some(ed_dll)) = (editor_source, editor_dll) {
+        let editor_output_dir = checkout
+            .join("target/managed-build/generated-stubs-editor")
+            .join(&family);
+        let engine_with_stubs = unbound_host::managed_dir()?.join("UnityEngine.CoreModule.dll");
+        let ref_impl = if engine_with_stubs.is_file() {
+            vec![engine_with_stubs]
+        } else {
+            vec![dll.clone()]
+        };
+        let editor_report: StubReport = runtime.call(
+            "gen-stubs",
+            &json!({
+                "unityManagedEngineDir": reference.managed_engine_dir,
+                "platformModules": reference.platform_modules,
+                "implAssembly": ed_dll,
+                "referenceImplAssemblies": ref_impl,
+                "outputDir": editor_output_dir,
+                "releaseFamily": family,
+                "implSourceDir": ed_src,
+                "extraSourceDirs": [&source],
+                "scope": "editor",
+            }),
+        )?;
+        editor_report.ensure_complete()?;
+        report.modules.extend(editor_report.modules);
+        report.new_types += editor_report.new_types;
+        report.extended_types += editor_report.extended_types;
+        report.members += editor_report.members;
+        report.changed_files += editor_report.changed_files;
+        report.skipped.extend(editor_report.skipped);
+        report.conflicts.extend(editor_report.conflicts);
+        report.milliseconds += editor_report.milliseconds;
+    }
     println!(
         "{:<48} {:>6} {:>8} {:>8}",
         "module", "types", "extended", "members"
@@ -982,7 +1060,14 @@ pub fn api_check(args: &ProjectArgs, json_output: bool) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
     let reference = project.install.api_reference()?;
-    let NoStubsBuild { dll, source } = build_without_stubs(&project.profile.data.family)?;
+    let NoStubsBuild {
+        dll,
+        source,
+        editor_dll,
+        editor_source,
+    } = build_without_stubs(&project.profile.data.family)?;
+    let additional_impls: Vec<PathBuf> = editor_dll.into_iter().collect();
+    let additional_sources: Vec<PathBuf> = editor_source.into_iter().collect();
     let runtime = unbound_host::ManagedRuntime::start()?;
     let report: ApiCheckReport = runtime.call(
         "api-check",
@@ -990,7 +1075,9 @@ pub fn api_check(args: &ProjectArgs, json_output: bool) -> Result<()> {
             "unityManagedEngineDir": reference.managed_engine_dir,
             "platformModules": reference.platform_modules,
             "implAssembly": dll,
+            "additionalImplAssemblies": additional_impls,
             "implSourceDir": source,
+            "additionalImplSourceDirs": additional_sources,
             "release": project.version.to_string(),
         }),
     )?;
@@ -1045,7 +1132,10 @@ pub fn api_check(args: &ProjectArgs, json_output: bool) -> Result<()> {
 pub fn api_defaults(args: &ProjectArgs) -> Result<()> {
     let project = open(args)?;
     let reference = project.install.api_reference()?;
-    let NoStubsBuild { dll, .. } = build_without_stubs(&project.profile.data.family)?;
+    let NoStubsBuild {
+        dll, editor_dll, ..
+    } = build_without_stubs(&project.profile.data.family)?;
+    let additional_impls: Vec<PathBuf> = editor_dll.into_iter().collect();
     let runtime = unbound_host::ManagedRuntime::start()?;
     let mut report: serde_json::Value = runtime.call(
         "api-defaults",
@@ -1053,6 +1143,7 @@ pub fn api_defaults(args: &ProjectArgs) -> Result<()> {
             "unityManagedEngineDir": reference.managed_engine_dir,
             "platformModules": reference.platform_modules,
             "implAssembly": dll,
+            "additionalImplAssemblies": additional_impls,
         }),
     )?;
     report["release"] = json!(project.version.to_string());
@@ -1186,11 +1277,15 @@ pub fn api_gaps(args: &ProjectArgs, top: usize, as_json: bool) -> Result<()> {
     for assembly in &request.assemblies {
         game.extend(assembly.plugins.iter().cloned());
     }
-    let implementation = unbound_host::managed_dir()?.join("UnityEngine.CoreModule.dll");
+    let managed_dir = unbound_host::managed_dir()?;
+    let implementation = managed_dir.join("UnityEngine.CoreModule.dll");
+    let editor_impl = managed_dir.join("UnityEditor.CoreModule.dll");
+    let additional_impls: Vec<PathBuf> = editor_impl.is_file().then_some(editor_impl).into_iter().collect();
     let (major, minor) = project.version.family();
     let gaps_request = json!({
         "gameAssemblies": game,
         "implAssembly": implementation,
+        "additionalImplAssemblies": additional_impls,
         "unityManagedEngineDir": project.install.managed_engine_dir(),
         "platformModules": project.install.platform_modules(),
         "releaseFamily": format!("{major}.{minor}"),

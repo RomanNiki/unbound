@@ -9,14 +9,16 @@ namespace Unbound.ApiTools;
 public static class DefaultState
 {
     public static DefaultStateReport Inspect(string unityManagedEngineDir, string implAssembly,
-        IEnumerable<string>? platformModules = null)
+        IEnumerable<string>? platformModules = null, IEnumerable<string>? additionalImplAssemblies = null)
     {
         var platforms = platformModules?.ToArray();
-        var builder = new StubBuilder(unityManagedEngineDir, platforms, implAssembly, new HandWrittenSources(null));
+        var extras = additionalImplAssemblies?.Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+        var builder = new StubBuilder(unityManagedEngineDir, platforms, implAssembly, new HandWrittenSources((string?)null),
+            additionalImplAssemblies: extras);
         return new DefaultStateReport
         {
             Types = builder.DefaultStateTypes(),
-            ConstructorStores = ConstructorStores.Compare(UnityModules.Files(unityManagedEngineDir, platforms), implAssembly)
+            ConstructorStores = ConstructorStores.Compare(UnityModules.Files(unityManagedEngineDir, platforms), implAssembly, extras)
         };
     }
 }
@@ -41,7 +43,8 @@ sealed partial class StubBuilder
     {
         IndexOwners();
         var result = new List<DefaultStateType>();
-        foreach (var implementation in SelfAndNested(TopLevelTypes(_implAssembly.GlobalNamespace)))
+        foreach (var (implAsm, _) in _checkedImplAssemblies)
+        foreach (var implementation in SelfAndNested(TopLevelTypes(implAsm.GlobalNamespace)))
         {
             var type = FindUnity(implementation);
             if (type == null || type.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;

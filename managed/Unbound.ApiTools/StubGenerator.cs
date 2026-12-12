@@ -26,10 +26,23 @@ namespace Unbound.ApiTools;
 /// gap report can tell them from real implementations. Output is deterministic and files are only
 /// rewritten when their content changes.
 /// </summary>
+public enum StubScope
+{
+    All,
+    Engine,
+    Editor,
+}
+
 public static class StubGenerator
 {
     /// <summary>Bump when the output for the same inputs would differ.</summary>
-    public const string FormatVersion = "unbound-stubs-14";
+    public const string FormatVersion = "unbound-stubs-15";
+
+    public static StubScope ParseScope(string? scope) =>
+        string.IsNullOrWhiteSpace(scope) || scope.Equals("all", StringComparison.OrdinalIgnoreCase) ? StubScope.All
+        : scope.Equals("engine", StringComparison.OrdinalIgnoreCase) ? StubScope.Engine
+        : scope.Equals("editor", StringComparison.OrdinalIgnoreCase) ? StubScope.Editor
+        : throw new ArgumentException($"Unknown stub scope '{scope}' (expected all, engine, or editor).", nameof(scope));
 
     /// <param name="implSourceDir">The implementation's sources (<c>managed/UnityEngine</c>): the
     /// generator reads which hand-written types are partial and declare constructors.</param>
@@ -38,12 +51,18 @@ public static class StubGenerator
     /// <param name="returns">What value-returning stubs return instead of the type's default, by
     /// member id (see <see cref="StubDefaults"/>).</param>
     /// <param name="releaseFamily">The compatibility profile selected by the CLI, independent of the output path.</param>
+    /// <param name="scope">Which slice of Unity modules to emit stubs for (<see cref="StubScope.All"/>,
+    /// <see cref="StubScope.Engine"/>, or <see cref="StubScope.Editor"/>).</param>
+    /// <param name="referenceImplAssemblies">Additional already-built implementation assemblies referenced
+    /// by <paramref name="implAssembly"/> (e.g. <c>UnityEngine.CoreModule.dll</c> when generating Editor stubs).</param>
     public static StubReport Generate(string unityManagedEngineDir, string implAssembly, string outputDir, string? implSourceDir = null,
-        IEnumerable<string>? platformModules = null, IReadOnlyDictionary<string, StubDefault>? returns = null, string releaseFamily = "")
+        IEnumerable<string>? platformModules = null, IReadOnlyDictionary<string, StubDefault>? returns = null, string releaseFamily = "",
+        StubScope scope = StubScope.All, IEnumerable<string>? referenceImplAssemblies = null)
     {
         var watch = Stopwatch.StartNew();
         returns ??= StubDefaults.For(releaseFamily);
-        var builder = new StubBuilder(unityManagedEngineDir, platformModules, implAssembly, new HandWrittenSources(implSourceDir), returns);
+        var builder = new StubBuilder(unityManagedEngineDir, platformModules, implAssembly, new HandWrittenSources(implSourceDir), returns,
+            scope: scope, referenceImplAssemblies: referenceImplAssemblies);
         var files = builder.Build();
 
         var report = builder.Report;
@@ -127,6 +146,11 @@ sealed partial class StubBuilder
     readonly CSharpCompilation _impl;
     readonly IAssemblySymbol _implAssembly;
     readonly MetadataReader _implMetadata;
+    readonly StubScope _scope;
+    readonly List<(IAssemblySymbol Assembly, MetadataReader Reader)> _checkedImplAssemblies = new();
+    readonly List<IAssemblySymbol> _referenceImplAssemblies = new();
+    readonly HashSet<IAssemblySymbol> _allImplAssemblies = new(SymbolEqualityComparer.Default);
+    readonly List<PEReader> _implImages = new();
     /// <summary>Unity's modules in ownership order: real modules first, then the monolithic
     /// UnityEngine.dll/UnityEditor.dll, whose own types are only legacy leftovers.</summary>
     readonly List<(string Name, IAssemblySymbol Assembly, MetadataReader Reader)> _modules = new();
@@ -148,10 +172,12 @@ sealed partial class StubBuilder
     List<string> _generationErrors => Report.Errors;
 
     public StubBuilder(string unityManagedEngineDir, IEnumerable<string>? platformModules, string implAssembly, HandWrittenSources sources,
-        IReadOnlyDictionary<string, StubDefault>? returns = null)
+        IReadOnlyDictionary<string, StubDefault>? returns = null, StubScope scope = StubScope.All,
+        IEnumerable<string>? referenceImplAssemblies = null, IEnumerable<string>? additionalImplAssemblies = null)
     {
         _sources = sources;
         _returns = returns ?? new Dictionary<string, StubDefault>();
+        _scope = scope;
         var moduleFiles = UnityModules.Files(unityManagedEngineDir, platformModules)
             .OrderBy(f => Path.GetFileNameWithoutExtension(f) is "UnityEngine" or "UnityEditor" ? 1 : 0)
             .ThenBy(f => Path.GetFileName(f), StringComparer.Ordinal)
@@ -181,15 +207,94 @@ sealed partial class StubBuilder
             _unityModules.Add(assembly);
         }
 
-        var implPe = new PEReader(File.ReadAllBytes(implAssembly).ToImmutableArrayUnsafe());
-        _implMetadata = implPe.GetMetadataReader();
-        var implReference = MetadataReference.CreateFromFile(implAssembly);
+        var checkedPaths = new List<string> { Path.GetFullPath(implAssembly) };
+        if (additionalImplAssemblies != null)
+        {
+            foreach (var extra in additionalImplAssemblies)
+            {
+                if (string.IsNullOrWhiteSpace(extra)) continue;
+                var full = Path.GetFullPath(extra);
+                if (!checkedPaths.Contains(full, StringComparer.Ordinal))
+                    checkedPaths.Add(full);
+            }
+        }
+        var refPaths = new List<string>();
+        if (referenceImplAssemblies != null)
+        {
+            foreach (var r in referenceImplAssemblies)
+            {
+                if (string.IsNullOrWhiteSpace(r)) continue;
+                var full = Path.GetFullPath(r);
+                if (!checkedPaths.Contains(full, StringComparer.Ordinal) && !refPaths.Contains(full, StringComparer.Ordinal))
+                    refPaths.Add(full);
+            }
+        }
+
+        var checkedRefs = checkedPaths.Select(p => MetadataReference.CreateFromFile(p)).ToList();
+        var refImplRefs = refPaths.Select(p => MetadataReference.CreateFromFile(p)).ToList();
+        bool usesCoreLib = checkedPaths.Any(ReferencesCoreLib) || refPaths.Any(ReferencesCoreLib);
         _impl = CSharpCompilation.Create(
             "impl",
-            references: FrameworkReferences(implementation: ReferencesCoreLib(implAssembly)).Append(implReference),
+            references: FrameworkReferences(implementation: usesCoreLib).Concat(checkedRefs).Concat(refImplRefs),
             options: Options);
-        _implAssembly = (IAssemblySymbol)_impl.GetAssemblyOrModuleSymbol(implReference)!;
+
+        for (int i = 0; i < checkedPaths.Count; i++)
+        {
+            var pe = new PEReader(File.ReadAllBytes(checkedPaths[i]).ToImmutableArrayUnsafe());
+            _implImages.Add(pe);
+            var reader = pe.GetMetadataReader();
+            var sym = (IAssemblySymbol)_impl.GetAssemblyOrModuleSymbol(checkedRefs[i])!;
+            _checkedImplAssemblies.Add((sym, reader));
+            _allImplAssemblies.Add(sym);
+        }
+        foreach (var r in refImplRefs)
+        {
+            var sym = (IAssemblySymbol)_impl.GetAssemblyOrModuleSymbol(r)!;
+            _referenceImplAssemblies.Add(sym);
+            _allImplAssemblies.Add(sym);
+        }
+        _implAssembly = _checkedImplAssemblies[0].Assembly;
+        _implMetadata = _checkedImplAssemblies[0].Reader;
     }
+
+    INamedTypeSymbol? FindImplTypeByMetadataName(string metadataName)
+    {
+        foreach (var (asm, _) in _checkedImplAssemblies)
+        {
+            var found = asm.GetTypeByMetadataName(metadataName);
+            if (found != null) return found;
+        }
+        foreach (var asm in _referenceImplAssemblies)
+        {
+            var found = asm.GetTypeByMetadataName(metadataName);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    bool IsTypeInScope(string moduleName, INamedTypeSymbol type)
+    {
+        if (_scope == StubScope.All) return true;
+        var root = type;
+        while (root.ContainingType != null) root = root.ContainingType;
+        var ns = root.ContainingNamespace.IsGlobalNamespace ? "" : root.ContainingNamespace.ToDisplayString();
+        bool isEditor = UnityModules.IsEditorType(moduleName, ns);
+        return _scope == StubScope.Editor ? isEditor : !isEditor;
+    }
+
+    bool IsModuleInScope(string moduleName) => _scope switch
+    {
+        StubScope.Engine => UnityModules.IsRuntimeModule(moduleName),
+        StubScope.Editor => UnityModules.IsEditorModule(moduleName),
+        _ => true,
+    };
+
+    bool IsReturnIdInScope(string id) => _scope switch
+    {
+        StubScope.Engine => !id.StartsWith("UnityEditor.", StringComparison.Ordinal) && !id.StartsWith("UnityEditorInternal.", StringComparison.Ordinal),
+        StubScope.Editor => id.StartsWith("UnityEditor.", StringComparison.Ordinal) || id.StartsWith("UnityEditorInternal.", StringComparison.Ordinal),
+        _ => true,
+    };
 
     static readonly CSharpCompilationOptions Options = new(
         OutputKind.DynamicallyLinkedLibrary,
@@ -267,7 +372,7 @@ sealed partial class StubBuilder
         foreach (var (module, assembly, _) in _modules)
         {
             var types = _owners.Values
-                .Where(o => o.Module == module)
+                .Where(o => o.Module == module && IsTypeInScope(o.Module, o.Type))
                 .Select(o => o.Type)
                 .OrderBy(MetadataName, StringComparer.Ordinal)
                 .ToList();
@@ -305,6 +410,8 @@ sealed partial class StubBuilder
         files.Add(("Unbound.Assembly.g.cs", Header("assembly-level attributes of the modules") + Inputs() + AssemblyAttributes()));
         foreach (var (id, entry) in _returns.OrderBy(r => r.Key, StringComparer.Ordinal))
         {
+            if (!IsReturnIdInScope(id))
+                continue;
             if (!_usedReturns.Contains(id))
                 _generationErrors.Add($"stub default {id}: no generated stub returns it (implemented by hand or absent from the reference assemblies)");
             if (entry.SetExpression != null && !_usedSetters.Contains(id))
@@ -352,23 +459,29 @@ sealed partial class StubBuilder
             .OfType<string>()
             .ToHashSet(StringComparer.Ordinal);
         var friends = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (_, assembly, _) in _modules)
+        foreach (var (moduleName, assembly, _) in _modules)
+        {
+            if (!IsModuleInScope(moduleName))
+                continue;
             foreach (var attribute in assembly.GetAttributes())
                 if (attribute.AttributeClass?.ToDisplayString() == "System.Runtime.CompilerServices.InternalsVisibleToAttribute"
                     && attribute.ConstructorArguments.FirstOrDefault().Value is string friend
                     && !existing.Contains(friend))
                     friends.Add(friend);
+        }
 
         var forwards = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (_, assembly, _) in _modules)
+        foreach (var (moduleName, assembly, _) in _modules)
         {
+            if (!IsModuleInScope(moduleName))
+                continue;
             foreach (var type in TopLevelTypes(assembly.GlobalNamespace))
             {
                 var name = MetadataName(type);
                 if (!IsClassLibraryNamespace(type) || type.IsGenericType)
                     continue;
                 if (_impl.GetTypesByMetadataName(name).FirstOrDefault(t => t.DeclaredAccessibility == Accessibility.Public
-                        && !SymbolEqualityComparer.Default.Equals(t.ContainingAssembly, _implAssembly)) is { } bcl)
+                        && !_allImplAssemblies.Contains(t.ContainingAssembly)) is { } bcl)
                     forwards.Add(bcl.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
             }
         }

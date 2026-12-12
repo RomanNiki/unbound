@@ -41,9 +41,12 @@ public static class UnityInstallationLocator
         "iOSSupport",
     };
 
+    /// <summary>Default release family for build-time API tooling when none is specified.</summary>
+    public const string DefaultFamily = "6000.0";
+
     static readonly Dictionary<string, string> MeasuredReleases = new(StringComparer.Ordinal)
     {
-        ["6000.0"] = "6000.0.71f1",
+        [DefaultFamily] = "6000.0.71f1",
     };
 
     static readonly Regex CacheVersionDirPattern = new(@"^v(\d+)$", RegexOptions.Compiled);

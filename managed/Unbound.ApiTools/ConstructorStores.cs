@@ -43,7 +43,8 @@ public static class ConstructorStores
         public int Branching;
     }
 
-    public static ConstructorStoreReport Compare(IEnumerable<string> referenceAssemblies, string implementation)
+    public static ConstructorStoreReport Compare(IEnumerable<string> referenceAssemblies, string implementation,
+        IEnumerable<string>? additionalImplementations = null)
     {
         var reference = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         var report = new ConstructorStoreReport();
@@ -53,9 +54,17 @@ public static class ConstructorStores
             report.BranchingConstructors += stores.Branching;
             foreach (var pair in stores.Constructors) reference.TryAdd(pair.Key, pair.Value);
         }
-        var actual = Read(implementation);
-        report.BranchingConstructors += actual.Branching;
-        foreach (var constructor in actual.Constructors.OrderBy(p => p.Key, StringComparer.Ordinal))
+        var actualConstructors = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        var implPaths = new List<string> { implementation };
+        if (additionalImplementations != null)
+            implPaths.AddRange(additionalImplementations.Where(p => !string.IsNullOrWhiteSpace(p)));
+        foreach (var implPath in implPaths)
+        {
+            var actual = Read(implPath);
+            report.BranchingConstructors += actual.Branching;
+            foreach (var pair in actual.Constructors) actualConstructors.TryAdd(pair.Key, pair.Value);
+        }
+        foreach (var constructor in actualConstructors.OrderBy(p => p.Key, StringComparer.Ordinal))
         {
             if (!reference.TryGetValue(constructor.Key, out var expected)) { report.UnmatchedConstructors++; continue; }
             foreach (var field in expected.Keys.Union(constructor.Value.Keys).OrderBy(k => k, StringComparer.Ordinal))

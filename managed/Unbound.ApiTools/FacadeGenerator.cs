@@ -27,7 +27,7 @@ namespace Unbound.ApiTools;
 public static class FacadeGenerator
 {
     /// <summary>Bump when the facades generated from the same inputs would differ.</summary>
-    public const string FormatVersion = "unbound-facades-4";
+    public const string FormatVersion = "unbound-facades-5";
 
     const string StampFile = "facades.stamp.json";
 
@@ -39,9 +39,10 @@ public static class FacadeGenerator
         var all = UnityModules.Files(unityManagedEngineDir, platformModules)
             .Select(path => (Path: path, Bytes: File.ReadAllBytes(path))).ToList();
         // Read each input once: the cache key and generated image must describe the same bytes.
-        // Unbound implements UnityEngine.CoreModule itself (no facade), but its members are read
-        // for the checked-member list like the other modules'.
-        var sources = all.Where(f => Path.GetFileNameWithoutExtension(f.Path) != UnityModules.ImplAssemblyName).ToList();
+        // Unbound implements UnityEngine.CoreModule and UnityEditor.CoreModule itself (no facades),
+        // but all modules are read for type ownership and the checked-member list.
+        var sources = all.Where(f => !UnityModules.IsImplAssembly(Path.GetFileNameWithoutExtension(f.Path))).ToList();
+        var typeTargets = CollectTypeTargets(all);
         var stamp = new FacadeStamp
         {
             Version = FormatVersion,
@@ -66,7 +67,7 @@ public static class FacadeGenerator
         try
         {
             foreach (var source in sources)
-                stamp.Facades.Add(WriteFacade(source.Bytes, source.Path, Path.Combine(staging, Path.GetFileName(source.Path))));
+                stamp.Facades.Add(WriteFacade(source.Bytes, source.Path, Path.Combine(staging, Path.GetFileName(source.Path)), typeTargets));
             File.WriteAllText(Path.Combine(staging, CheckedMembers.FileName), CheckedMembers.Compute(all.Select(f => f.Bytes)));
             File.WriteAllText(Path.Combine(staging, StampFile), JsonSerializer.Serialize(stamp, StampJson));
             try
@@ -128,15 +129,45 @@ public static class FacadeGenerator
         Milliseconds = watch.ElapsedMilliseconds,
     };
 
-    /// <summary>One type to forward: its name, its ExportedType flags, and the index of its enclosing
-    /// type in the list (-1 for a top-level type, forwarded to the implementation assembly).</summary>
-    readonly record struct Forward(string Namespace, string Name, TypeAttributes Attributes, int Parent);
+    /// <summary>Maps each top-level Unity type's metadata name to the Unbound implementation
+    /// assembly (<c>UnityEngine.CoreModule</c> or <c>UnityEditor.CoreModule</c>) that owns it.</summary>
+    static Dictionary<string, string> CollectTypeTargets(List<(string Path, byte[] Bytes)> all)
+    {
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+        // Real modules first, then monolithic UnityEngine/UnityEditor legacy leftovers (matches StubBuilder).
+        var ordered = all
+            .OrderBy(f => Path.GetFileNameWithoutExtension(f.Path) is "UnityEngine" or "UnityEditor" ? 1 : 0)
+            .ThenBy(f => Path.GetFileName(f.Path), StringComparer.Ordinal);
+        foreach (var (_, bytes) in ordered)
+        {
+            using var pe = new PEReader(new MemoryStream(bytes, writable: false));
+            var md = pe.GetMetadataReader();
+            var moduleName = md.GetString(md.GetAssemblyDefinition().Name);
+            foreach (var handle in md.TypeDefinitions)
+            {
+                var type = md.GetTypeDefinition(handle);
+                if (!type.GetDeclaringType().IsNil)
+                    continue;
+                var typeName = md.GetString(type.Name);
+                if (typeName == "<Module>")
+                    continue;
+                var fullName = MetadataNames.TypeDefinition(md, handle);
+                var ns = md.GetString(type.Namespace);
+                targets.TryAdd(fullName, UnityModules.TargetAssemblyFor(moduleName, ns));
+            }
+        }
+        return targets;
+    }
+
+    /// <summary>One type to forward: its name, its ExportedType flags, the index of its enclosing
+    /// type in the list (-1 for a top-level type), and its target implementation assembly.</summary>
+    readonly record struct Forward(string Namespace, string Name, TypeAttributes Attributes, int Parent, string TargetAssembly);
 
     /// <summary>Writes the facade of one Unity module and returns what it forwards.</summary>
     public static FacadeInfo WriteFacade(string input, string output)
-        => WriteFacade(File.ReadAllBytes(input), input, output);
+        => WriteFacade(File.ReadAllBytes(input), input, output, typeTargets: null);
 
-    static FacadeInfo WriteFacade(byte[] bytes, string input, string output)
+    static FacadeInfo WriteFacade(byte[] bytes, string input, string output, IReadOnlyDictionary<string, string>? typeTargets)
     {
         using var pe = new PEReader(new MemoryStream(bytes, writable: false));
         var md = pe.GetMetadataReader();
@@ -156,7 +187,9 @@ public static class FacadeGenerator
             var attributes = parent < 0
                 ? TypeForwarder
                 : type.Attributes & TypeAttributes.VisibilityMask;
-            forwards.Add(new Forward(parent < 0 ? md.GetString(type.Namespace) : "", md.GetString(type.Name), attributes, parent));
+            var ns = parent < 0 ? md.GetString(type.Namespace) : "";
+            var target = parent < 0 ? UnityModules.TargetAssemblyFor(name, ns) : "";
+            forwards.Add(new Forward(ns, md.GetString(type.Name), attributes, parent, target));
             var index = forwards.Count - 1;
             foreach (var nested in type.GetNestedTypes())
                 AddDefinition(nested, index);
@@ -185,10 +218,17 @@ public static class FacadeGenerator
         void AddExport(ExportedTypeHandle handle, int parent)
         {
             var type = md.GetExportedType(handle);
-            if (!seen.Add(MetadataNames.ExportedType(md, handle)))
+            var fullName = MetadataNames.ExportedType(md, handle);
+            if (!seen.Add(fullName))
                 return;
             var attributes = parent < 0 ? TypeForwarder : type.Attributes & TypeAttributes.VisibilityMask;
-            forwards.Add(new Forward(parent < 0 ? md.GetString(type.Namespace) : "", md.GetString(type.Name), attributes, parent));
+            var ns = parent < 0 ? md.GetString(type.Namespace) : "";
+            var target = parent < 0
+                ? (typeTargets != null && typeTargets.TryGetValue(fullName, out var resolved)
+                    ? resolved
+                    : UnityModules.TargetAssemblyFor(name, ns))
+                : "";
+            forwards.Add(new Forward(ns, md.GetString(type.Name), attributes, parent, target));
             var index = forwards.Count - 1;
             if (nestedExports.TryGetValue(handle, out var nested))
                 foreach (var inner in nested)
@@ -225,16 +265,25 @@ public static class FacadeGenerator
         // A deterministic module version id: a function of everything the facade contains.
         var identity = new StringBuilder(FormatVersion).Append('\n').Append(name).Append(' ').Append(assembly.Version);
         foreach (var f in forwards)
-            identity.Append('\n').Append(f.Namespace).Append('.').Append(f.Name).Append(' ').Append(f.Parent);
+            identity.Append('\n').Append(f.Namespace).Append('.').Append(f.Name).Append(' ').Append(f.Parent).Append(' ').Append(f.TargetAssembly);
         var mvid = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(identity.ToString())).AsSpan(0, 16));
         mb.AddModule(0, mb.GetOrAddString(name + ".dll"), mb.GetOrAddGuid(mvid), default, default);
         mb.AddTypeDefinition(
             default, default, mb.GetOrAddString("<Module>"), default,
             MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
 
-        var implementation = mb.AddAssemblyReference(
-            mb.GetOrAddString(UnityModules.ImplAssemblyName), new Version(0, 0, 0, 0),
-            default, default, default, default);
+        var assemblyRefs = new Dictionary<string, AssemblyReferenceHandle>(StringComparer.Ordinal);
+        AssemblyReferenceHandle GetTargetRef(string targetName)
+        {
+            if (!assemblyRefs.TryGetValue(targetName, out var handle))
+            {
+                handle = mb.AddAssemblyReference(
+                    mb.GetOrAddString(targetName), new Version(0, 0, 0, 0),
+                    default, default, default, default);
+                assemblyRefs[targetName] = handle;
+            }
+            return handle;
+        }
         var handles = new ExportedTypeHandle[forwards.Count];
         for (int i = 0; i < forwards.Count; i++)
         {
@@ -243,7 +292,7 @@ public static class FacadeGenerator
                 f.Attributes,
                 mb.GetOrAddString(f.Namespace),
                 mb.GetOrAddString(f.Name),
-                f.Parent < 0 ? implementation : handles[f.Parent],
+                f.Parent < 0 ? GetTargetRef(f.TargetAssembly) : handles[f.Parent],
                 0);
         }
 

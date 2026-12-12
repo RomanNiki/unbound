@@ -3,8 +3,8 @@
     <!-- Build output lives under the cargo target directory, outside the sources, so that the
          sources directory changes only when the sources do (cargo watches it). -->
     <UnboundTarget>$(MSBuildThisFileDirectory)../target/managed-build/</UnboundTarget>
-    <UnboundNoStubsDirName Condition="'$(UnboundNoStubsDirName)' == ''">UnityEngine-nostubs</UnboundNoStubsDirName>
-    <UnboundProjectDirName Condition="'$(MSBuildProjectName)' == 'UnityEngine' and '$(UnboundNoStubs)' == 'true'">$(UnboundNoStubsDirName)</UnboundProjectDirName>
+    <UnboundNoStubsDirName Condition="'$(UnboundNoStubsDirName)' == ''">$(MSBuildProjectName)-nostubs</UnboundNoStubsDirName>
+    <UnboundProjectDirName Condition="('$(MSBuildProjectName)' == 'UnityEngine' or '$(MSBuildProjectName)' == 'UnityEditor') and '$(UnboundNoStubs)' == 'true'">$(UnboundNoStubsDirName)</UnboundProjectDirName>
     <UnboundProjectDirName Condition="'$(UnboundProjectDirName)' == ''">$(MSBuildProjectName)</UnboundProjectDirName>
     <BaseIntermediateOutputPath>$(UnboundTarget)obj/$(UnboundProjectDirName)/</BaseIntermediateOutputPath>
     <BaseOutputPath>$(UnboundTarget)bin/$(UnboundProjectDirName)/</BaseOutputPath>

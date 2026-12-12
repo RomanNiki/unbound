@@ -55,6 +55,8 @@ sealed partial class StubBuilder
         if (IsFiltered(type))
             return;
         var impl = FindImpl(type);
+        if (impl != null && !SymbolEqualityComparer.Default.Equals(impl.ContainingAssembly, _implAssembly))
+            return;
         if (impl == null && !Generatable(type, out var reason))
         {
             Report.Skipped.Add($"type {MetadataName(type)}: {reason}");
@@ -82,7 +84,7 @@ sealed partial class StubBuilder
         if (unity.ContainingType != null)
             impl = FindImpl(unity.ContainingType)?.GetTypeMembers(unity.Name, unity.Arity).FirstOrDefault();
         else
-            impl = _implAssembly.GetTypeByMetadataName(MetadataName(unity));
+            impl = FindImplTypeByMetadataName(MetadataName(unity));
         _implTypes[unity] = impl;
         return impl;
     }
@@ -97,8 +99,21 @@ sealed partial class StubBuilder
         return _owners.TryGetValue(MetadataName(type), out var owner) ? owner.Type : type;
     }
 
+    bool IsAvailableInCurrentScope(INamedTypeSymbol type)
+    {
+        if (_scope != StubScope.Engine) return true;
+        var root = Canonical(type);
+        while (root.ContainingType != null) root = root.ContainingType;
+        if (_owners.TryGetValue(MetadataName(root), out var owner))
+            return IsTypeInScope(owner.Module, owner.Type);
+        var ns = root.ContainingNamespace.IsGlobalNamespace ? "" : root.ContainingNamespace.ToDisplayString();
+        return !UnityModules.IsEditorType(root.ContainingAssembly?.Name ?? "", ns);
+    }
+
     /// <summary>Whether a Unity type exists once stubs are built: hand-written, or generatable.</summary>
-    bool Available(INamedTypeSymbol type) => FindImpl(type) != null || Generatable(type, out _);
+    bool Available(INamedTypeSymbol type) =>
+        (FindImpl(type) is { } impl && IsAvailableInCurrentScope(type))
+        || (IsAvailableInCurrentScope(type) && Generatable(type, out _));
 
     /// <summary>Whether a Unity type can be generated: everything its declaration names (base type,
     /// constraints, delegate signature) is available.</summary>
@@ -106,6 +121,11 @@ sealed partial class StubBuilder
     {
         type = Canonical(type);
         reason = null;
+        if (!IsAvailableInCurrentScope(type))
+        {
+            reason = "belongs to UnityEditor (excluded from engine stub scope)";
+            return false;
+        }
         if (_generatable.TryGetValue(type, out var known))
         {
             if (!known)
@@ -747,7 +767,7 @@ sealed partial class StubBuilder
     {
         for (var current = type; current != null; current = current.BaseType)
             if (current.ToDisplayString() == "UnityEditor.AssetImporter")
-                return _implAssembly.GetTypeByMetadataName("UnityEditor.AssetImporter")?
+                return FindImplTypeByMetadataName("UnityEditor.AssetImporter")?
                     .GetMembers("CheckImporterState").OfType<IMethodSymbol>().Any(m => !m.IsStatic
                         && m.Parameters.Length == 1 && m.Parameters[0].Type.SpecialType == SpecialType.System_String) == true;
         return false;
@@ -1057,7 +1077,7 @@ sealed partial class StubBuilder
     Accessibility OverrideAccess(ISymbol member, ISymbol overridden)
     {
         if (overridden.DeclaredAccessibility == Accessibility.ProtectedOrInternal
-            && !SymbolEqualityComparer.Default.Equals(overridden.ContainingAssembly, _implAssembly)
+            && !_allImplAssemblies.Contains(overridden.ContainingAssembly)
             && !_unityModules.Contains(overridden.ContainingAssembly))
             return Accessibility.Protected;
         return overridden.DeclaredAccessibility;
@@ -1350,7 +1370,7 @@ sealed partial class StubBuilder
     void CheckAvailable(INamedTypeSymbol definition)
     {
         var assembly = definition.ContainingAssembly;
-        if (assembly == null || SymbolEqualityComparer.Default.Equals(assembly, _implAssembly))
+        if (assembly == null || _allImplAssemblies.Contains(assembly))
             return;
         if (_unityModules.Contains(assembly))
         {

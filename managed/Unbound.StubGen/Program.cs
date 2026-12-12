@@ -24,7 +24,7 @@ static class Program
 
     static int Run(string[] args)
     {
-        string family = "6000.0";
+        string family = UnityInstallationLocator.DefaultFamily;
         string implProject = "";
         string implSourceDir = "";
         string outputDir = "";
@@ -32,6 +32,10 @@ static class Program
         string? unboundTarget = null;
         string dotnetExe = "dotnet";
         string? unityPath = null;
+        string? scopeArg = null;
+        string? noStubsDirName = null;
+        var referenceImpls = new System.Collections.Generic.List<string>();
+        var extraSourceDirs = new System.Collections.Generic.List<string>();
         bool requireApiReference = IsTruthy(Environment.GetEnvironmentVariable("UNBOUND_REQUIRE_API_REFERENCE"));
         bool verbose = IsTruthy(Environment.GetEnvironmentVariable("UNBOUND_STUBGEN_VERBOSE"));
 
@@ -47,9 +51,13 @@ static class Program
                 case "--impl-source-dir": implSourceDir = Next("--impl-source-dir"); break;
                 case "--output-dir": outputDir = Next("--output-dir"); break;
                 case "--nostubs-dll": noStubsDll = Next("--nostubs-dll"); break;
+                case "--nostubs-dir-name": noStubsDirName = Next("--nostubs-dir-name"); break;
                 case "--unbound-target": unboundTarget = Next("--unbound-target"); break;
                 case "--dotnet": dotnetExe = Next("--dotnet"); break;
                 case "--unity": unityPath = Next("--unity"); break;
+                case "--scope": scopeArg = Next("--scope"); break;
+                case "--ref-impl": referenceImpls.Add(Next("--ref-impl")); break;
+                case "--extra-source-dir": extraSourceDirs.Add(Next("--extra-source-dir")); break;
                 case "--require-api-reference": requireApiReference = true; break;
                 case "--verbose": verbose = true; break;
                 default: throw new ArgumentException($"Unknown argument: {args[i]}");
@@ -65,6 +73,7 @@ static class Program
         if (string.IsNullOrWhiteSpace(noStubsDll))
             throw new ArgumentException("--nostubs-dll is required");
 
+        var scope = StubGenerator.ParseScope(scopeArg);
         var reference = UnityInstallationLocator.Locate(family, unityPath, requireApiReference);
 
         var result = StubGenerationCache.EnsureGenerated(new StubGenerationCache.EnsureOptions
@@ -73,10 +82,13 @@ static class Program
             UnityManagedEngineDir = reference.ManagedEngineDir,
             PlatformModules = reference.PlatformModules,
             ImplSourceDir = implSourceDir,
+            ExtraSourceDirs = extraSourceDirs,
             ImplProjectPath = implProject,
             OutputDir = outputDir,
+            Scope = scope,
+            ReferenceImplAssemblies = referenceImpls,
             Log = message => Console.Error.WriteLine($"Unbound.StubGen: {message}"),
-            BuildNoStubsAssembly = () => BuildNoStubs(dotnetExe, implProject, family, noStubsDll, unboundTarget),
+            BuildNoStubsAssembly = () => BuildNoStubs(dotnetExe, implProject, family, noStubsDll, unboundTarget, noStubsDirName),
         });
 
         if (verbose)
@@ -89,7 +101,7 @@ static class Program
         return 0;
     }
 
-    static string BuildNoStubs(string dotnetExe, string implProject, string family, string expectedDll, string? unboundTarget)
+    static string BuildNoStubs(string dotnetExe, string implProject, string family, string expectedDll, string? unboundTarget, string? noStubsDirName)
     {
         var psi = new ProcessStartInfo
         {
@@ -107,6 +119,8 @@ static class Program
         psi.ArgumentList.Add("-clp:ErrorsOnly");
         psi.ArgumentList.Add("-nr:false");
         psi.ArgumentList.Add("-p:UnboundNoStubs=true");
+        if (!string.IsNullOrWhiteSpace(noStubsDirName))
+            psi.ArgumentList.Add($"-p:UnboundNoStubsDirName={noStubsDirName}");
         psi.ArgumentList.Add($"-p:UnboundStubFamily={family}");
         if (!string.IsNullOrWhiteSpace(unboundTarget))
         {

@@ -81,32 +81,40 @@ public static unsafe class Entry
                 var gaps = JsonSerializer.Deserialize<ApiGapsRequest>(body, Json)
                     ?? throw new ArgumentException("empty api-gaps request");
                 return JsonSerializer.Serialize(ApiGaps.Analyze(gaps.GameAssemblies, gaps.ImplAssembly,
-                    gaps.UnityManagedEngineDir, gaps.PlatformModules, gaps.ReleaseFamily), Json);
+                    gaps.UnityManagedEngineDir, gaps.PlatformModules, gaps.ReleaseFamily, gaps.AdditionalImplAssemblies), Json);
             case "api-check":
                 var check = JsonSerializer.Deserialize<ApiCheckRequest>(body, Json)
                     ?? throw new ArgumentException("empty api-check request");
-                return JsonSerializer.Serialize(ApiChecker.Check(check.UnityManagedEngineDir, check.ImplAssembly, check.PlatformModules, check.ImplSourceDir, check.Release), Json);
+                return JsonSerializer.Serialize(ApiChecker.Check(check.UnityManagedEngineDir, check.ImplAssembly,
+                    check.PlatformModules, check.ImplSourceDir, check.Release,
+                    check.AdditionalImplAssemblies, check.AdditionalImplSourceDirs), Json);
             case "api-defaults":
                 var defaults = JsonSerializer.Deserialize<ApiCheckRequest>(body, Json)
                     ?? throw new ArgumentException("empty api-defaults request");
-                return JsonSerializer.Serialize(DefaultState.Inspect(defaults.UnityManagedEngineDir, defaults.ImplAssembly, defaults.PlatformModules), Json);
+                return JsonSerializer.Serialize(DefaultState.Inspect(defaults.UnityManagedEngineDir, defaults.ImplAssembly,
+                    defaults.PlatformModules, defaults.AdditionalImplAssemblies), Json);
             case "gen-stubs":
             {
                 var stubs = JsonSerializer.Deserialize<StubsRequest>(body, Json)
                     ?? throw new ArgumentException("empty gen-stubs request");
+                var scope = StubGenerator.ParseScope(stubs.Scope);
                 using var _ = StubGenerationCache.AcquireLock(stubs.OutputDir, TimeSpan.FromMinutes(10));
                 StubGenerationCache.InvalidateStamp(stubs.OutputDir);
                 string? keyBefore = !string.IsNullOrEmpty(stubs.ImplSourceDir)
-                    ? StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules, stubs.ImplSourceDir)
+                    ? StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules,
+                        stubs.ImplSourceDir, scope: scope, extraSourceDirs: stubs.ExtraSourceDirs)
                     : null;
-                var report = StubGenerator.Generate(stubs.UnityManagedEngineDir, stubs.ImplAssembly, stubs.OutputDir, stubs.ImplSourceDir, stubs.PlatformModules, releaseFamily: stubs.ReleaseFamily);
+                var report = StubGenerator.Generate(stubs.UnityManagedEngineDir, stubs.ImplAssembly, stubs.OutputDir,
+                    stubs.ImplSourceDir, stubs.PlatformModules, releaseFamily: stubs.ReleaseFamily,
+                    scope: scope, referenceImplAssemblies: stubs.ReferenceImplAssemblies);
                 if (report.Errors.Count == 0
                     && keyBefore != null
                     && !string.IsNullOrEmpty(stubs.ImplSourceDir)
                     && System.IO.File.Exists(stubs.ImplAssembly)
                     && StubGenerationCache.SourcesUnchangedSince(stubs.ImplSourceDir, System.IO.File.GetLastWriteTimeUtc(stubs.ImplAssembly)))
                 {
-                    var keyAfter = StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules, stubs.ImplSourceDir);
+                    var keyAfter = StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules,
+                        stubs.ImplSourceDir, scope: scope, extraSourceDirs: stubs.ExtraSourceDirs);
                     if (string.Equals(keyBefore, keyAfter, StringComparison.Ordinal))
                         StubGenerationCache.WriteStamp(stubs.OutputDir, keyAfter);
                 }

@@ -18,12 +18,13 @@ sealed partial class StubBuilder
         foreach (var (_, _, reader) in _modules)
             foreach (var handle in reader.TypeDefinitions)
                 reference.TryAdd(MetadataNames.TypeDefinition(reader, handle).Replace('/', '+'), (reader, reader.GetTypeDefinition(handle)));
-        foreach (var handle in _implMetadata.TypeDefinitions)
+        foreach (var (implAsm, implMetadata) in _checkedImplAssemblies)
+        foreach (var handle in implMetadata.TypeDefinitions)
         {
-            var name = MetadataNames.TypeDefinition(_implMetadata, handle).Replace('/', '+');
-            var owner = _implAssembly.GetTypeByMetadataName(name);
+            var name = MetadataNames.TypeDefinition(implMetadata, handle).Replace('/', '+');
+            var owner = implAsm.GetTypeByMetadataName(name);
             if (owner == null || FindUnity(owner) == null || !reference.TryGetValue(name, out var unity)) continue;
-            var impl = _implMetadata.GetTypeDefinition(handle);
+            var impl = implMetadata.GetTypeDefinition(handle);
             static string Layout(TypeDefinition type)
             {
                 var layout = type.GetLayout();
@@ -35,8 +36,8 @@ sealed partial class StubBuilder
                 .ToDictionary(f => unity.Reader.GetString(f.Name), StringComparer.Ordinal);
             foreach (var fieldHandle in impl.GetFields())
             {
-                var field = _implMetadata.GetFieldDefinition(fieldHandle);
-                var fieldName = _implMetadata.GetString(field.Name);
+                var field = implMetadata.GetFieldDefinition(fieldHandle);
+                var fieldName = implMetadata.GetString(field.Name);
                 if (!fields.TryGetValue(fieldName, out var other)) continue;
                 // Public fields are handled by CheckMembers; shared private serialized state also
                 // carries observable annotations, even though it is not exposed to game code.
@@ -51,8 +52,8 @@ sealed partial class StubBuilder
                 const FieldAttributes NotSerialized = (FieldAttributes)0x80;
                 if ((field.Attributes & NotSerialized) != (other.Attributes & NotSerialized))
                     Error("attributes", owner, $"field {fieldName} NonSerialized is {(field.Attributes & NotSerialized) != 0}, Unity's is {(other.Attributes & NotSerialized) != 0}");
-                if (Marshal(_implMetadata, field.GetMarshallingDescriptor()) != Marshal(unity.Reader, other.GetMarshallingDescriptor()))
-                    Error("attributes", owner, $"field {fieldName} marshal is {Marshal(_implMetadata, field.GetMarshallingDescriptor())}, Unity's is {Marshal(unity.Reader, other.GetMarshallingDescriptor())}");
+                if (Marshal(implMetadata, field.GetMarshallingDescriptor()) != Marshal(unity.Reader, other.GetMarshallingDescriptor()))
+                    Error("attributes", owner, $"field {fieldName} marshal is {Marshal(implMetadata, field.GetMarshallingDescriptor())}, Unity's is {Marshal(unity.Reader, other.GetMarshallingDescriptor())}");
                 if (field.GetOffset() != other.GetOffset())
                     Error("layout", owner, $"field {fieldName} offset is {field.GetOffset()}, Unity's is {other.GetOffset()}");
             }
@@ -60,12 +61,12 @@ sealed partial class StubBuilder
                 + ":" + CanonicalSignatures.MethodOf(unity.Reader, h));
             foreach (var methodHandle in impl.GetMethods())
             {
-                var method = _implMetadata.GetMethodDefinition(methodHandle);
-                var key = _implMetadata.GetString(method.Name) + ":" + CanonicalSignatures.MethodOf(_implMetadata, methodHandle);
+                var method = implMetadata.GetMethodDefinition(methodHandle);
+                var key = implMetadata.GetString(method.Name) + ":" + CanonicalSignatures.MethodOf(implMetadata, methodHandle);
                 if (!methods.TryGetValue(key, out var otherHandle)) continue;
                 var parameters = unity.Reader.GetMethodDefinition(otherHandle).GetParameters()
                     .Select(h => unity.Reader.GetParameter(h)).ToDictionary(p => p.SequenceNumber);
-                var mine = method.GetParameters().Select(h => _implMetadata.GetParameter(h)).ToDictionary(p => p.SequenceNumber);
+                var mine = method.GetParameters().Select(h => implMetadata.GetParameter(h)).ToDictionary(p => p.SequenceNumber);
                 foreach (var sequence in mine.Keys.Union(parameters.Keys))
                 {
                     var hasMine = mine.TryGetValue(sequence, out var parameter);
@@ -75,7 +76,7 @@ sealed partial class StubBuilder
                     var otherFlags = hasOther ? other.Attributes & flags : 0;
                     if (myFlags != otherFlags)
                         Error("parameters", owner, $"{key} metadata parameter[{sequence}] in/out flags are {myFlags}, Unity's are {otherFlags}");
-                    var myMarshal = hasMine ? Marshal(_implMetadata, parameter.GetMarshallingDescriptor()) : "absent";
+                    var myMarshal = hasMine ? Marshal(implMetadata, parameter.GetMarshallingDescriptor()) : "absent";
                     var otherMarshal = hasOther ? Marshal(unity.Reader, other.GetMarshallingDescriptor()) : "absent";
                     if (myMarshal != otherMarshal)
                         Error("attributes", owner, $"{key} metadata parameter[{sequence}] marshal is {myMarshal}, Unity's is {otherMarshal}");
