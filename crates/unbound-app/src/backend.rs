@@ -37,11 +37,58 @@ enum Pending {
     Warmup(ShaderWarmupRequest),
 }
 
+/// Cumulative staged texture/mesh upload byte budget before committing pending `wgpu::Queue`
+/// staging writes and reclaiming staging buffers. Without periodic flushes during bulk startup or
+/// scene-load uploads, `wgpu::Queue::write_texture` accumulates gigabytes of host-visible Vulkan
+/// staging buffers before the first `EndFrame` submit.
+const UPLOAD_STAGING_FLUSH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Estimates the host-visible GPU staging bytes queued by one [`Upload`], accounting for RGBA8
+/// software expansion when mobile-compressed textures upload on desktop GPUs.
+fn upload_staging_bytes(upload: &Upload) -> usize {
+    match upload {
+        Upload::UploadTexture(_, t) => {
+            if t.render_target || t.data.is_empty() {
+                return 0;
+            }
+            let base_rgba = (t.width.max(0) as usize)
+                .saturating_mul(t.height.max(0) as usize)
+                .saturating_mul(4)
+                .saturating_mul(t.layers.max(1) as usize);
+            let with_mips = if t.mip_count > 1 {
+                base_rgba.saturating_add(base_rgba / 3)
+            } else {
+                base_rgba
+            };
+            t.data.len().max(with_mips)
+        }
+        Upload::UploadMesh(_, m) => m
+            .positions
+            .len()
+            .saturating_mul(112)
+            .saturating_add(m.indices.len().saturating_mul(4)),
+        Upload::UploadMeshDeformed {
+            positions,
+            normals,
+            tangents,
+            ..
+        } => positions
+            .len()
+            .saturating_mul(12)
+            .saturating_add(normals.len().saturating_mul(12))
+            .saturating_add(tangents.len().saturating_mul(16)),
+        _ => 0,
+    }
+}
+
 /// What the render thread drives: the renderer (a stand-in in tests).
 trait Rendering: Send + 'static {
     fn apply(&mut self, upload: Upload);
     fn execute(&mut self, commands: CommandBatch);
     fn flush_deferred(&mut self) {}
+    /// Commits queued `wgpu` staging writes and waits for transfer completion so host-visible
+    /// staging buffers are reclaimed during bulk uploads between frames.
+    fn flush_upload_staging(&mut self) {}
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String>;
     #[cfg(target_os = "macos")]
     fn metal_timing_ring(
@@ -299,7 +346,7 @@ struct Worker<R = UnityRenderer> {
 }
 
 impl<R: Rendering> Worker<R> {
-    fn spawn(renderer: R) -> Arc<Self> {
+    fn spawn(renderer: R, staging_flusher: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         let queue = RenderQueue::new();
         let worker_queue = Arc::clone(&queue);
         let handle = std::thread::Builder::new()
@@ -308,7 +355,9 @@ impl<R: Rendering> Worker<R> {
                 let _close_on_exit = CloseOnDrop(Arc::clone(&worker_queue));
                 // A renderer that panics leaves nothing drawn from then on: stop the process
                 // loudly, as a panic on the game thread did before the render thread existed.
-                let run = std::panic::AssertUnwindSafe(|| Self::serve(&worker_queue, renderer));
+                let run = std::panic::AssertUnwindSafe(|| {
+                    Self::serve(&worker_queue, renderer, staging_flusher.as_deref())
+                });
                 if let Err(panic) = std::panic::catch_unwind(run) {
                     let message = panic
                         .downcast_ref::<&str>()
@@ -328,16 +377,35 @@ impl<R: Rendering> Worker<R> {
     }
 
     /// The render thread's loop: the queue's messages in order until it closes or shuts down.
-    fn serve(worker_queue: &RenderQueue<R>, mut renderer: R) {
+    fn serve(
+        worker_queue: &RenderQueue<R>,
+        mut renderer: R,
+        staging_flusher: Option<&(dyn Fn() + Send + Sync)>,
+    ) {
+        let mut staged_bytes: usize = 0;
         while let Some(msg) = worker_queue.pop() {
             match msg {
-                RenderMsg::Upload(u) => renderer.apply(u),
+                RenderMsg::Upload(u) => {
+                    let bytes = upload_staging_bytes(&u);
+                    renderer.apply(u);
+                    staged_bytes = staged_bytes.saturating_add(bytes);
+                    if staged_bytes >= UPLOAD_STAGING_FLUSH_BYTES {
+                        renderer.flush_upload_staging();
+                        if let Some(flush) = staging_flusher {
+                            flush();
+                        }
+                        staged_bytes = 0;
+                    }
+                }
                 RenderMsg::Commands {
                     commands,
                     end_frames,
                 } => {
                     // Plugin callbacks among them (multithreaded rendering) log after the batch.
                     unbound_runtime::plugin_api::while_rendering(|| renderer.execute(commands));
+                    if end_frames > 0 {
+                        staged_bytes = 0;
+                    }
                     worker_queue.complete_frames(end_frames);
                 }
                 RenderMsg::RawCommands { bytes, end_frames } => {
@@ -353,10 +421,16 @@ impl<R: Rendering> Worker<R> {
                             tracing::error!("a rendering command stream is malformed: {error}");
                         }
                     }
+                    if end_frames > 0 {
+                        staged_bytes = 0;
+                    }
                     worker_queue.complete_frames(end_frames);
                 }
                 RenderMsg::AsyncReadback(request) => renderer.enqueue_async_readback(request),
-                RenderMsg::FlushDeferred => renderer.flush_deferred(),
+                RenderMsg::FlushDeferred => {
+                    renderer.flush_deferred();
+                    staged_bytes = 0;
+                }
                 RenderMsg::Call(op) => {
                     op(&mut renderer);
                 }
@@ -376,6 +450,7 @@ impl<R: Rendering> Worker<R> {
                 }
                 RenderMsg::Flush(reply) => {
                     renderer.flush_deferred();
+                    staged_bytes = 0;
                     let _ = reply.send(());
                 }
                 RenderMsg::Shutdown(reply) => {
@@ -565,6 +640,12 @@ struct Backend<R: Rendering> {
     multithreaded: std::sync::OnceLock<bool>,
     /// Monotonic count of `Command::EndFrame` submissions accepted by `submit`.
     submitted_gpu_frames: std::sync::atomic::AtomicU64,
+    /// Cumulative staged upload bytes accumulated on the direct-mode path since the last submit
+    /// or staging flush.
+    direct_staged_bytes: std::sync::atomic::AtomicUsize,
+    /// Optional GPU staging flusher (`queue.submit([])` + `device.poll(Wait)`) installed from
+    /// [`crate::render::device::RenderResources`] for explicit-staging backends (Vulkan/Metal/DX12).
+    staging_flusher: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Lock-free Metal GPU frame timing ring shared with `UnityRenderer` on macOS.
     #[cfg(target_os = "macos")]
     metal_timing:
@@ -587,6 +668,8 @@ impl<R: Rendering> Default for Backend<R> {
             going_direct: Mutex::new(()),
             multithreaded: std::sync::OnceLock::new(),
             submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
+            direct_staged_bytes: std::sync::atomic::AtomicUsize::new(0),
+            staging_flusher: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             metal_timing: std::sync::OnceLock::new(),
             vulkan_timing: std::sync::OnceLock::new(),
@@ -667,6 +750,27 @@ impl GpuBackend {
         resolver
     }
 
+    /// Registers the GPU `(device, queue)` handles so bulk upload drains can commit and reclaim
+    /// host-visible `wgpu` staging buffers before the first `EndFrame` submit. Skipped for OpenGL,
+    /// which uploads directly without a Vulkan/Metal/DX12 staging belt.
+    pub(crate) fn set_gpu_upload_flusher(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        backend: wgpu::Backend,
+    ) {
+        if backend == wgpu::Backend::Gl {
+            return;
+        }
+        let _ = self.0.staging_flusher.set(Arc::new(move || {
+            let idx = queue.submit(std::iter::empty());
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(idx),
+                timeout: None,
+            });
+        }));
+    }
+
     /// Hands the backend its renderer, drains what waited for it, and starts the render thread.
     pub fn install(&self, renderer: UnityRenderer) {
         unbound_runtime::plugin_api::while_rendering(|| self.0.install(renderer));
@@ -698,16 +802,41 @@ impl<R: Rendering> Backend<R> {
             let _ = self.readback_hub.set(hub);
         }
         let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
+        let staging_flusher = self.staging_flusher.get().cloned();
         let mut inner = self.inner.lock().unwrap();
+        let mut staged_bytes: usize = 0;
         for pending in std::mem::take(&mut inner.pending) {
             match pending {
-                Pending::Upload(u) => renderer.apply(u),
-                Pending::Commands(c) => renderer.execute(c),
+                Pending::Upload(u) => {
+                    let bytes = upload_staging_bytes(&u);
+                    renderer.apply(u);
+                    staged_bytes = staged_bytes.saturating_add(bytes);
+                    if staged_bytes >= UPLOAD_STAGING_FLUSH_BYTES {
+                        renderer.flush_upload_staging();
+                        if let Some(flush) = staging_flusher.as_deref() {
+                            flush();
+                        }
+                        staged_bytes = 0;
+                    }
+                }
+                Pending::Commands(c) => {
+                    let has_end_frame = c.iter().any(|cmd| matches!(cmd, Command::EndFrame));
+                    renderer.execute(c);
+                    if has_end_frame {
+                        staged_bytes = 0;
+                    }
+                }
                 Pending::Warmup(request) => {
                     renderer
                         .shader_warmup(request)
                         .unwrap_or_else(|why| panic!("startup shader warm-up failed: {why}"));
                 }
+            }
+        }
+        if staged_bytes > 0 {
+            renderer.flush_upload_staging();
+            if let Some(flush) = staging_flusher.as_deref() {
+                flush();
             }
         }
         if self.is_direct() {
@@ -719,7 +848,7 @@ impl<R: Rendering> Backend<R> {
             self.mode
                 .store(MODE_DIRECT_ACTIVE, std::sync::atomic::Ordering::Release);
         } else {
-            inner.state = BackendState::Threaded(Worker::spawn(renderer));
+            inner.state = BackendState::Threaded(Worker::spawn(renderer, staging_flusher));
         }
     }
 
@@ -791,9 +920,27 @@ impl<R: Rendering> Backend<R> {
         }
     }
 
+    fn apply_direct_upload(&self, r: &mut R, upload: Upload) {
+        let bytes = upload_staging_bytes(&upload);
+        r.apply(upload);
+        if bytes > 0 {
+            let prev = self
+                .direct_staged_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+            if prev.saturating_add(bytes) >= UPLOAD_STAGING_FLUSH_BYTES {
+                r.flush_upload_staging();
+                if let Some(flush) = self.staging_flusher.get() {
+                    flush();
+                }
+                self.direct_staged_bytes
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     fn upload(&self, upload: Upload) {
         if self.is_direct_active() {
-            let _ = self.with_direct(|r| r.apply(upload));
+            let _ = self.with_direct(|r| self.apply_direct_upload(r, upload));
             return;
         }
         let worker = {
@@ -802,7 +949,7 @@ impl<R: Rendering> Backend<R> {
                 BackendState::Threaded(worker) => Arc::clone(worker),
                 BackendState::Direct => {
                     drop(inner);
-                    let _ = self.with_direct(|r| r.apply(upload));
+                    let _ = self.with_direct(|r| self.apply_direct_upload(r, upload));
                     return;
                 }
                 BackendState::Pending => {
@@ -813,7 +960,7 @@ impl<R: Rendering> Backend<R> {
             }
         };
         if let Err(RenderMsg::Upload(upload)) = worker.queue.push(RenderMsg::Upload(upload)) {
-            let _ = self.fallback_direct_after_closed(|r| r.apply(upload));
+            let _ = self.fallback_direct_after_closed(|r| self.apply_direct_upload(r, upload));
         }
     }
 
@@ -837,6 +984,10 @@ impl<R: Rendering> Backend<R> {
             unbound_runtime::plugin_api::while_rendering(|| {
                 let _ = self.with_direct(|r| r.execute(commands));
             });
+            if end_frames > 0 {
+                self.direct_staged_bytes
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
             return;
         }
         let worker = {
@@ -1858,7 +2009,7 @@ SubShader {
     #[test]
     fn a_lent_renderer_runs_on_the_caller_after_what_was_queued() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let worker = Worker::spawn(Recorder(Arc::clone(&log)));
+        let worker = Worker::spawn(Recorder(Arc::clone(&log)), None);
         assert!(
             worker
                 .queue
@@ -1968,7 +2119,7 @@ SubShader {
     fn a_render_thread_panic_aborts_the_process() {
         const CHILD: &str = "UNBOUND_RENDER_PANIC_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let worker = Worker::spawn(Recorder(Arc::new(Mutex::new(Vec::new()))));
+            let worker = Worker::spawn(Recorder(Arc::new(Mutex::new(Vec::new()))), None);
             let _ = worker
                 .queue
                 .push_commands(vec![Command::ColorSpace(99)].into(), 0);
@@ -1996,5 +2147,110 @@ SubShader {
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(status.signal(), Some(6), "{status:?}");
         }
+    }
+
+    struct FlushCountingRenderer(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Rendering for FlushCountingRenderer {
+        fn apply(&mut self, _upload: Upload) {}
+        fn execute(&mut self, _commands: CommandBatch) {}
+        fn flush_upload_staging(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        fn shader_warmup(&mut self, _request: ShaderWarmupRequest) -> Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    fn dummy_texture_upload(
+        id: u64,
+        width: i32,
+        height: i32,
+        mip_count: i32,
+        data_len: usize,
+    ) -> Upload {
+        Upload::UploadTexture(
+            id,
+            owned::Texture {
+                width,
+                height,
+                mip_count,
+                layers: 1,
+                data: vec![1u8; data_len],
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn upload_staging_bytes_estimates_compressed_expansion_and_mips() {
+        // 2048x2048 compressed texture (small compressed payload) expands to 16 MiB base + ~5.33 MiB mips.
+        let compressed = dummy_texture_upload(1, 2048, 2048, 12, 1024 * 1024);
+        let expected_rgba = 2048 * 2048 * 4;
+        assert_eq!(
+            upload_staging_bytes(&compressed),
+            expected_rgba + expected_rgba / 3
+        );
+        // Render targets and release commands stage zero upload bytes.
+        let rt = Upload::UploadTexture(
+            2,
+            owned::Texture {
+                width: 2048,
+                height: 2048,
+                render_target: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(upload_staging_bytes(&rt), 0);
+        assert_eq!(upload_staging_bytes(&Upload::ReleaseTexture(2)), 0);
+    }
+
+    #[test]
+    fn upload_staging_flushes_at_threshold_and_resets_on_end_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) Queued pre-install uploads > 64 MiB flush mid-install and once more at end of install.
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let backend = Backend::default();
+        // Each 2048x2048x1 mip=1 texture stages 16 MiB; 5 textures = 80 MiB (1 mid-flush at 64 + 1 tail flush at 16).
+        for id in 1..=5 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        backend.install(FlushCountingRenderer(Arc::clone(&flushes)));
+        assert_eq!(flushes.load(Ordering::Acquire), 2);
+
+        // 2) Control: 3 textures (48 MiB) -> EndFrame resets accumulator -> 3 more textures (48 MiB)
+        // must trigger zero mid-stream staging flushes.
+        flushes.store(0, Ordering::Release);
+        for id in 10..13 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        backend.submit(vec![Command::EndFrame].into());
+        for id in 13..16 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        backend.flush();
+        assert_eq!(flushes.load(Ordering::Acquire), 0);
+
+        // 3) 4 textures (64 MiB) without an intervening EndFrame triggers a worker staging flush.
+        for id in 20..24 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        backend.flush();
+        assert_eq!(flushes.load(Ordering::Acquire), 1);
+
+        // 4) Direct mode applies the same budget and resets on EndFrame.
+        backend.go_direct();
+        flushes.store(0, Ordering::Release);
+        for id in 30..33 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        backend.submit(vec![Command::EndFrame].into());
+        for id in 33..36 {
+            backend.upload(dummy_texture_upload(id, 2048, 2048, 1, 16));
+        }
+        assert_eq!(flushes.load(Ordering::Acquire), 0);
+        backend.upload(dummy_texture_upload(36, 2048, 2048, 1, 16));
+        assert_eq!(flushes.load(Ordering::Acquire), 1);
     }
 }

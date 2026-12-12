@@ -458,6 +458,11 @@ pub fn init_headless_renderer(
 ) -> Result<HeadlessRenderer> {
     let resources = render::device::try_take_started(unbound_runtime::graphics_device::get())
         .context("no graphics device available for headless rendering")?;
+    backend.set_gpu_upload_flusher(
+        resources.device.clone(),
+        resources.queue.clone(),
+        resources.adapter_info.backend,
+    );
     let captures = render::install_renderer(
         &resources,
         backend,
@@ -501,6 +506,11 @@ fn run_internal(
     #[cfg(target_os = "macos")]
     let _activity = macos_activity::AppNapGuard::begin();
     let resources = render::device::take_started(unbound_runtime::graphics_device::get());
+    backend.set_gpu_upload_flusher(
+        resources.device.clone(),
+        resources.queue.clone(),
+        resources.adapter_info.backend,
+    );
     let captures = render::install_renderer(
         &resources,
         &backend,
