@@ -2,9 +2,13 @@
 //! programs. The same pipeline as draw programs (Unity preprocessing, glslang, naga); resources
 //! keep their names and are bound in group 0 one after another, so the renderer binds a
 //! dispatch's buffers, textures and uniforms by name, as `ComputeShader.SetBuffer` names them.
+use super::{
+    CompiledKernel, ComputePragmas, ComputeProgram, Kernel, KernelResource, ResourceKind,
+    UniformBlock,
+};
 use crate::targets::Variant;
 use crate::{
-    Program, ShaderCompiler, TextureDim, Uniform,
+    Program, ShaderCompiler, TextureDim,
     fit::{
         Stage, align_uniform_members, pad_array_elements, parse, scan, strip_relaxed_precision,
         texture_dim, uniform, unify_int_signedness,
@@ -12,15 +16,9 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use naga::{AddressSpace, Expression, ImageClass, Module, ResourceBinding, TypeInner};
-use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
-
-/// A `.compute` file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ComputeProgram {
-    pub file: PathBuf,
-    pub source: String,
-}
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{collections::HashSet, sync::Arc};
 
 impl ComputeProgram {
     fn as_program(&self) -> Program {
@@ -31,74 +29,6 @@ impl ComputeProgram {
             light_mode: None,
         }
     }
-}
-
-/// A kernel a `#pragma kernel` declares, with the defines it adds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Kernel {
-    pub name: String,
-    pub defines: Vec<(String, String)>,
-}
-
-/// What a compute file declares: its kernels in order and its keyword sets.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ComputePragmas {
-    pub kernels: Vec<Kernel>,
-    pub keyword_sets: Vec<(Vec<String>, bool)>,
-}
-
-/// A uniform block (a `cbuffer`, or `$Globals` for loose uniforms), filled by member name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UniformBlock {
-    pub name: String,
-    pub binding: u32,
-    pub size: u32,
-    pub uniforms: Vec<Uniform>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum ResourceKind {
-    /// A structured or byte-address buffer.
-    Buffer { read_only: bool },
-    /// A sampled texture: `sample` is `float`, `sint`, `uint` or `depth`.
-    Texture {
-        dim: TextureDim,
-        sample: String,
-        multisampled: bool,
-    },
-    /// A RW texture: its format (naga's name, e.g. `Rgba8Unorm`) and whether it is only written.
-    StorageTexture {
-        dim: TextureDim,
-        format: String,
-        write_only: bool,
-    },
-    /// A sampler: of the texture `sampler_<name>` pairs with, or an inline state its name spells
-    /// (`linear`/`point`/`trilinear`, `clamp`/`repeat`/`mirror`/`mirroronce`). `unfiltered`: it
-    /// samples (gathers) an integer texture, which no filtering sampler may.
-    Sampler {
-        texture: Option<String>,
-        comparison: bool,
-        unfiltered: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KernelResource {
-    pub name: String,
-    pub binding: u32,
-    pub kind: ResourceKind,
-}
-
-/// A kernel compiled for the renderer: group 0 holds its uniform blocks and resources at the
-/// bindings listed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CompiledKernel {
-    pub wgsl: String,
-    pub entry: String,
-    pub workgroup_size: [u32; 3],
-    pub blocks: Vec<UniformBlock>,
-    pub resources: Vec<KernelResource>,
-    pub keywords: Vec<String>,
 }
 
 impl ComputePragmas {
@@ -874,5 +804,5 @@ fn kernel_cache_key(
 }
 
 #[cfg(test)]
-#[path = "compute_tests.rs"]
+#[path = "../compute_tests.rs"]
 mod tests;

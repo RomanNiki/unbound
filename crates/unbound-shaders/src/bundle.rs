@@ -1,0 +1,562 @@
+//! Versioned precompiled shader bundle (`shaders.ushader`) produced at host build time by
+//! `unbound-build` and loaded at runtime by mobile builds (`unbound-render` without the
+//! `runtime-shader-compile` feature, so no `shaderc` or `naga` compiler ships on device).
+
+use crate::{Compiled, Program, compute, shaderlab};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+/// File header magic for `shaders.ushader`.
+pub const BUNDLE_MAGIC: &[u8; 8] = b"USHDR001";
+
+/// Binary envelope format version. Bumped whenever the `shaders.ushader` envelope changes.
+pub const BUNDLE_FORMAT_VERSION: u32 = 1;
+
+/// Line prefix injected into stripped ShaderLab program blocks to identify the precompiled pass.
+pub const PRECOMPILED_MARKER: &str = "// __UNBOUND_PRECOMPILED__:";
+
+/// One ShaderLab asset packed into a precompiled shader bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackedShaderEntry {
+    /// ShaderLab name (`Shader "<name>"`).
+    pub name: String,
+    /// Optional Unity `.shader.meta` / `.shadergraph.meta` GUID.
+    #[serde(default)]
+    pub guid: Option<String>,
+    /// Virtual path used inside [`shaderlab::ShaderIndex`] (e.g. `precompiled/Standard.shader`).
+    pub virtual_path: String,
+    /// Stripped ShaderLab source preserving SubShaders, Passes, Properties, Tags, render states,
+    /// `#pragma` directives, and [`PRECOMPILED_MARKER`] keys in place of full HLSL/CG bodies.
+    pub stripped_shaderlab: String,
+}
+
+/// One precompiled graphics shader pass variant stored in a bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrecompiledVariant {
+    pub shader_name: String,
+    pub program_key: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub linear: bool,
+    #[serde(default)]
+    pub uav_formats: Vec<(u32, String)>,
+    pub compiled: Compiled,
+}
+
+/// One precompiled compute shader kernel variant stored in a bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrecompiledComputeKernel {
+    pub file: String,
+    pub kernel: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub compiled: compute::CompiledKernel,
+}
+
+/// Serializable payload of a `shaders.ushader` bundle.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PrecompiledShaderBundle {
+    pub device: String,
+    pub unity_version: String,
+    #[serde(default)]
+    pub shaders: Vec<PackedShaderEntry>,
+    #[serde(default)]
+    pub variants: Vec<PrecompiledVariant>,
+    #[serde(default)]
+    pub compute_kernels: Vec<PrecompiledComputeKernel>,
+}
+
+/// Computes the deterministic content key for a ShaderLab pass program (`cg` + combined code).
+pub fn program_key(cg: bool, combined_source: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(cg)]);
+    for line in combined_source.lines() {
+        h.update(line.trim_end_matches('\r').as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Extracts the [`PRECOMPILED_MARKER`] key from a stripped pass program source, if present.
+pub fn extract_precompiled_key(source: &str) -> Option<&str> {
+    let idx = source.rfind(PRECOMPILED_MARKER)?;
+    let rest = &source[idx + PRECOMPILED_MARKER.len()..];
+    let key = rest.lines().next()?.trim();
+    if key.is_empty() { None } else { Some(key) }
+}
+
+/// Resolves the bundle lookup key for `program`: uses its embedded [`PRECOMPILED_MARKER`] when
+/// present (stripped ShaderLab), otherwise hashes `(program.cg, program.source)` (e.g. synthesized
+/// fixed-function pass programs).
+pub fn lookup_key_for_program(program: &Program) -> String {
+    if let Some(key) = extract_precompiled_key(&program.source) {
+        key.to_string()
+    } else {
+        program_key(program.cg, &program.source)
+    }
+}
+
+/// Strips HLSL/CG program bodies from a `.shader` source while keeping all ShaderLab structure,
+/// properties, tags, render states, `#pragma` directives, and injecting [`PRECOMPILED_MARKER`]
+/// keys matching [`program_key`] of each pass's full combined code.
+pub fn strip_shaderlab_for_bundle(source: &str) -> String {
+    shaderlab::strip_shaderlab_for_bundle(source)
+}
+
+impl PrecompiledShaderBundle {
+    /// Encodes this bundle into the versioned LZ4-compressed `shaders.ushader` binary format.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let json = serde_json::to_vec(self).context("serializing precompiled shader bundle")?;
+        let compressed = lz4_flex::compress_prepend_size(&json);
+        let mut out = Vec::with_capacity(8 + 4 + 4 + compressed.len());
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out.extend_from_slice(&BUNDLE_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&crate::FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+
+    /// Decodes a `shaders.ushader` binary bundle, validating magic and format versions.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 16 {
+            bail!(
+                "precompiled shader bundle truncated ({} bytes)",
+                bytes.len()
+            );
+        }
+        if &bytes[..8] != BUNDLE_MAGIC {
+            bail!("invalid precompiled shader bundle magic");
+        }
+        let bundle_ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if bundle_ver != BUNDLE_FORMAT_VERSION {
+            bail!(
+                "unsupported precompiled shader bundle format version {bundle_ver} (expected {BUNDLE_FORMAT_VERSION})"
+            );
+        }
+        let shader_ver = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        if shader_ver != crate::FORMAT_VERSION {
+            bail!(
+                "precompiled shader bundle shader format version {shader_ver} does not match runtime {}",
+                crate::FORMAT_VERSION
+            );
+        }
+        let json = lz4_flex::decompress_size_prepended(&bytes[16..])
+            .context("decompressing precompiled shader bundle")?;
+        let bundle: Self =
+            serde_json::from_slice(&json).context("deserializing precompiled shader bundle")?;
+        Ok(bundle)
+    }
+
+    /// Builds an in-memory [`shaderlab::ShaderIndex`] from the stripped ShaderLab entries in this
+    /// bundle so `Resolver`, `Shader.Find`, and `shader-passes` work without filesystem scanning.
+    pub fn build_shader_index(
+        &self,
+        rules: Option<shaderlab::SelectionRules>,
+    ) -> shaderlab::ShaderIndex {
+        let entries: Vec<(String, PathBuf, String)> = self
+            .shaders
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    PathBuf::from(&s.virtual_path),
+                    s.stripped_shaderlab.clone(),
+                )
+            })
+            .collect();
+        shaderlab::ShaderIndex::from_in_memory(entries, rules)
+    }
+}
+
+type ExactVariantKey = (String, Vec<String>, bool, Vec<(u32, String)>);
+
+struct IndexedVariant {
+    keywords: Vec<String>,
+    linear: bool,
+    uav_formats: Vec<(u32, String)>,
+    compiled: Arc<Compiled>,
+}
+
+struct IndexedCompute {
+    keywords: Vec<String>,
+    compiled: Arc<compute::CompiledKernel>,
+}
+
+/// Fast runtime lookup table constructed from a [`PrecompiledShaderBundle`].
+pub struct PrecompiledShaderIndex {
+    exact: HashMap<ExactVariantKey, Arc<Compiled>>,
+    by_program: HashMap<String, Vec<IndexedVariant>>,
+    by_shader_name: HashMap<String, Vec<IndexedVariant>>,
+    compute_exact: HashMap<(String, String, Vec<String>), Arc<compute::CompiledKernel>>,
+    compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>>,
+    shader_guid_by_name: HashMap<String, String>,
+    shader_name_by_guid: HashMap<String, String>,
+    warned_fallbacks: Mutex<HashSet<(String, Vec<String>, bool)>>,
+}
+
+impl PrecompiledShaderIndex {
+    /// Indexes all precompiled variants and compute kernels in `bundle` for O(1) exact lookups.
+    pub fn from_bundle(bundle: PrecompiledShaderBundle) -> Self {
+        let mut exact = HashMap::with_capacity(bundle.variants.len());
+        let mut by_program: HashMap<String, Vec<IndexedVariant>> = HashMap::new();
+        let mut by_shader_name: HashMap<String, Vec<IndexedVariant>> = HashMap::new();
+
+        for mut v in bundle.variants {
+            v.keywords.sort();
+            v.keywords.dedup();
+            v.uav_formats.sort();
+            let compiled = Arc::new(v.compiled);
+            let key = (
+                v.program_key.clone(),
+                v.keywords.clone(),
+                v.linear,
+                v.uav_formats.clone(),
+            );
+            exact.entry(key).or_insert_with(|| compiled.clone());
+            by_program
+                .entry(v.program_key)
+                .or_default()
+                .push(IndexedVariant {
+                    keywords: v.keywords.clone(),
+                    linear: v.linear,
+                    uav_formats: v.uav_formats.clone(),
+                    compiled: compiled.clone(),
+                });
+            by_shader_name
+                .entry(v.shader_name)
+                .or_default()
+                .push(IndexedVariant {
+                    keywords: v.keywords,
+                    linear: v.linear,
+                    uav_formats: v.uav_formats,
+                    compiled,
+                });
+        }
+
+        let mut compute_exact = HashMap::with_capacity(bundle.compute_kernels.len());
+        let mut compute_by_kernel: HashMap<(String, String), Vec<IndexedCompute>> = HashMap::new();
+        for mut k in bundle.compute_kernels {
+            k.keywords.sort();
+            k.keywords.dedup();
+            let compiled = Arc::new(k.compiled);
+            compute_exact
+                .entry((k.file.clone(), k.kernel.clone(), k.keywords.clone()))
+                .or_insert_with(|| compiled.clone());
+            compute_by_kernel
+                .entry((k.file, k.kernel))
+                .or_default()
+                .push(IndexedCompute {
+                    keywords: k.keywords,
+                    compiled,
+                });
+        }
+
+        let mut shader_guid_by_name = HashMap::new();
+        let mut shader_name_by_guid = HashMap::new();
+        for s in &bundle.shaders {
+            if let Some(guid) = &s.guid {
+                let g = guid.to_ascii_lowercase();
+                shader_guid_by_name.insert(s.name.clone(), g.clone());
+                shader_name_by_guid.insert(g, s.name.clone());
+            }
+        }
+
+        Self {
+            exact,
+            by_program,
+            by_shader_name,
+            compute_exact,
+            compute_by_kernel,
+            shader_guid_by_name,
+            shader_name_by_guid,
+            warned_fallbacks: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn variant_count(&self) -> usize {
+        self.exact.len()
+    }
+
+    pub fn compute_kernel_count(&self) -> usize {
+        self.compute_exact.len()
+    }
+
+    pub fn shader_guid(&self, name: &str) -> Option<&str> {
+        self.shader_guid_by_name.get(name).map(String::as_str)
+    }
+
+    pub fn shader_name_by_guid(&self, guid: &str) -> Option<&str> {
+        self.shader_name_by_guid
+            .get(&guid.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Looks up a precompiled graphics shader pass variant.
+    ///
+    /// First tries an exact match on `(program_key, sorted_keywords, linear, uav_formats)`.
+    /// If the exact variant was not precompiled, selects the closest compatible variant of the
+    /// same pass (preferring a keyword subset with maximum overlap and matching color space, or
+    /// the base variant) and logs a single warning per missed key.
+    pub fn lookup_graphics(
+        &self,
+        shader_name: &str,
+        program: &Program,
+        keywords: &[String],
+        linear: bool,
+        uav_formats: &[(u32, String)],
+    ) -> Option<Arc<Compiled>> {
+        let program_key = lookup_key_for_program(program);
+        let mut norm_kw: Vec<String> = keywords.to_vec();
+        norm_kw.sort();
+        norm_kw.dedup();
+        let mut norm_uav: Vec<(u32, String)> = uav_formats.to_vec();
+        norm_uav.sort();
+
+        let exact_key = (
+            program_key.clone(),
+            norm_kw.clone(),
+            linear,
+            norm_uav.clone(),
+        );
+        if let Some(hit) = self.exact.get(&exact_key) {
+            return Some(hit.clone());
+        }
+
+        let candidates = self
+            .by_program
+            .get(&program_key)
+            .or_else(|| self.by_shader_name.get(shader_name))?;
+        let best = pick_best_variant(candidates, &norm_kw, linear, &norm_uav)?;
+
+        if self
+            .warned_fallbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((program_key, norm_kw.clone(), linear))
+        {
+            tracing::warn!(
+                "precompiled shader `{shader_name}`: variant (keywords=[{}], linear={linear}) not in bundle; falling back to (keywords=[{}], linear={})",
+                norm_kw.join(" "),
+                best.keywords.join(" "),
+                best.linear,
+            );
+        }
+        Some(best.compiled.clone())
+    }
+
+    /// Looks up a precompiled compute kernel variant, falling back to the nearest compatible
+    /// keyword subset for `(file, kernel)` when the exact keyword set is absent.
+    pub fn lookup_compute(
+        &self,
+        file: &str,
+        kernel: &str,
+        keywords: &[String],
+    ) -> Option<Arc<compute::CompiledKernel>> {
+        let mut norm_kw: Vec<String> = keywords.to_vec();
+        norm_kw.sort();
+        norm_kw.dedup();
+        if let Some(hit) =
+            self.compute_exact
+                .get(&(file.to_string(), kernel.to_string(), norm_kw.clone()))
+        {
+            return Some(hit.clone());
+        }
+        let candidates = self
+            .compute_by_kernel
+            .get(&(file.to_string(), kernel.to_string()))?;
+        let best = candidates
+            .iter()
+            .max_by_key(|c| keyword_match_score(&c.keywords, &norm_kw))?;
+        Some(best.compiled.clone())
+    }
+}
+
+fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32) {
+    let mut matched = 0i32;
+    let mut extra = 0i32;
+    for k in candidate {
+        if requested.binary_search(k).is_ok() {
+            matched += 1;
+        } else {
+            extra += 1;
+        }
+    }
+    let is_subset = i32::from(extra == 0);
+    // Prefer subset of requested keywords, then maximum matched keywords, then fewest extra.
+    (is_subset, matched - extra * 2, -(candidate.len() as i32))
+}
+
+fn pick_best_variant<'a>(
+    candidates: &'a [IndexedVariant],
+    requested_kw: &[String],
+    linear: bool,
+    uav_formats: &[(u32, String)],
+) -> Option<&'a IndexedVariant> {
+    candidates.iter().max_by_key(|c| {
+        let uav_match = i32::from(c.uav_formats == uav_formats);
+        let linear_match = i32::from(c.linear == linear);
+        let kw_score = keyword_match_score(&c.keywords, requested_kw);
+        (uav_match, linear_match, kw_score)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_compiled(tag: &str, keywords: &[&str]) -> Compiled {
+        Compiled {
+            vertex: format!("// vs {tag}"),
+            fragment: format!("// fs {tag}"),
+            vertex_entry: "vs_main".to_string(),
+            fragment_entry: "fs_main".to_string(),
+            uniforms: Vec::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: Some(0),
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 0,
+            uniform_bindings: Vec::new(),
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: keywords.iter().map(|s| (*s).to_string()).collect(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            blocks: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: true,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
+        }
+    }
+
+    #[test]
+    fn bundle_round_trip_and_fallback_selection() {
+        let src = r#"Shader "Test/Simple" {
+            Properties { _Color ("Color", Color) = (1,1,1,1) }
+            SubShader {
+                Tags { "RenderType"="Opaque" }
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let stripped = strip_shaderlab_for_bundle(src);
+        let orig = shaderlab::ShaderLab::parse_file(src, std::path::Path::new("Simple.shader"))
+            .expect("orig parse");
+        let parsed_stripped = shaderlab::ShaderLab::parse_file(
+            &stripped,
+            std::path::Path::new("precompiled/Simple.shader"),
+        )
+        .expect("stripped parse");
+        assert_eq!(orig.passes.len(), parsed_stripped.passes.len());
+        let orig_prog = orig.passes[0].program.as_ref().unwrap();
+        let stripped_prog = parsed_stripped.passes[0].program.as_ref().unwrap();
+        let expected_key = program_key(orig_prog.cg, &orig_prog.code);
+        assert_eq!(
+            extract_precompiled_key(&stripped_prog.code),
+            Some(expected_key.as_str())
+        );
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Metal".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/Simple".to_string(),
+                guid: Some("abcd1234".to_string()),
+                virtual_path: "precompiled/Simple.shader".to_string(),
+                stripped_shaderlab: stripped,
+            }],
+            variants: vec![
+                PrecompiledVariant {
+                    shader_name: "Test/Simple".to_string(),
+                    program_key: expected_key.clone(),
+                    keywords: vec![],
+                    linear: true,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("base_linear", &[]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/Simple".to_string(),
+                    program_key: expected_key.clone(),
+                    keywords: vec!["_NORMALMAP".to_string()],
+                    linear: true,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("normal_linear", &["_NORMALMAP"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/Simple".to_string(),
+                    program_key: expected_key,
+                    keywords: vec!["_EMISSION".to_string(), "_NORMALMAP".to_string()],
+                    linear: true,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("both_linear", &["_EMISSION", "_NORMALMAP"]),
+                },
+            ],
+            compute_kernels: vec![],
+        };
+
+        let bytes = bundle.encode().expect("encode");
+        let decoded = PrecompiledShaderBundle::decode(&bytes).expect("decode");
+        assert_eq!(bundle, decoded);
+
+        let mut shader_idx =
+            decoded.build_shader_index(Some(shaderlab::SelectionRules::Unity6000_0));
+        let loaded = shader_idx
+            .get("Test/Simple")
+            .expect("loaded from in-memory index");
+        assert_eq!(loaded.passes.len(), 1);
+        let prog = Program {
+            file: PathBuf::from("precompiled/Simple.shader"),
+            source: loaded.passes[0].program.as_ref().unwrap().code.clone(),
+            cg: loaded.passes[0].program.as_ref().unwrap().cg,
+            light_mode: Some("ForwardBase".to_string()),
+        };
+
+        let index = PrecompiledShaderIndex::from_bundle(decoded);
+        // Exact match:
+        let hit = index
+            .lookup_graphics("Test/Simple", &prog, &["_NORMALMAP".into()], true, &[])
+            .unwrap();
+        assert_eq!(hit.vertex, "// vs normal_linear");
+        // Missing extra keyword falls back to maximal subset (_NORMALMAP), not unrelated (_EMISSION + _NORMALMAP):
+        let fallback = index
+            .lookup_graphics(
+                "Test/Simple",
+                &prog,
+                &["_NORMALMAP".into(), "_FOG_EXP".into()],
+                true,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(fallback.vertex, "// vs normal_linear");
+        // Missing unrelated keyword falls back to base variant ([]):
+        let base_fb = index
+            .lookup_graphics("Test/Simple", &prog, &["_UNKNOWN_KW".into()], true, &[])
+            .unwrap();
+        assert_eq!(base_fb.vertex, "// vs base_linear");
+        // Gamma fallback to linear when only linear exists:
+        let gamma_fb = index
+            .lookup_graphics("Test/Simple", &prog, &[], false, &[])
+            .unwrap();
+        assert_eq!(gamma_fb.vertex, "// vs base_linear");
+    }
+}

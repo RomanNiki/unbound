@@ -191,6 +191,7 @@ impl Features {
             .map(|k| Features(bit(k)))
     }
 
+    #[cfg(feature = "compile")]
     pub(crate) fn bits(self) -> u64 {
         self.0
     }
