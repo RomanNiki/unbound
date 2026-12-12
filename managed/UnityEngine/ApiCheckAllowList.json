@@ -107,13 +107,6 @@
   {
     "Release": "6000.0.71f1",
     "Category": "interfaces",
-    "Type": "UnityEditor.GUIView",
-    "Message": "type interfaces is , Unity's is UnityEditor.IWindowModel",
-    "Reason": "Q410-Editor-interfaces: UnityEditor.GUIView needs window-model owner/backend lifetime and focus routing. Selected interface members must use that state and receive divergent-state controls rather than empty implementations."
-  },
-  {
-    "Release": "6000.0.71f1",
-    "Category": "interfaces",
     "Type": "UnityEditor.GameView",
     "Message": "type interfaces is , Unity's is UnityEditor.IGameViewSizeMenuUser,UnityEditor.IHasCustomMenu",
     "Reason": "Q410-Editor-interfaces: UnityEditor.GameView needs game-size menu state and custom-menu routing. Selected interface members must use that state and receive divergent-state controls rather than empty implementations."

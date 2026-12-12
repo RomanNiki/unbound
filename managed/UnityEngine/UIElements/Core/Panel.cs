@@ -204,8 +204,8 @@ namespace UnityEngine.UIElements
 
         public float referenceSpritePixelsPerUnit { get; set; } = 100f;
 
-        public virtual EventInterests IMGUIEventInterests { get; set; }
-        public virtual IMGUIContainer rootIMGUIContainer { get; set; }
+        public abstract EventInterests IMGUIEventInterests { get; set; }
+        public abstract IMGUIContainer rootIMGUIContainer { get; set; }
 
         public abstract VisualElement Pick(Vector2 point);
         public abstract VisualElement PickAll(Vector2 point, List<VisualElement> picked);
