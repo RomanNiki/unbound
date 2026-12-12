@@ -9,10 +9,15 @@
 //! handoffs or thread wakeups (see [`GpuBackend`]). A panic on the render thread stops the
 //! process. Calls made before the renderer exists wait in order until [`GpuBackend::install`];
 //! shader queries before then are answered by the backend's own resolver.
-use crate::materials::Resolver;
-use crate::render::executor::{
+use crate::executor::{
     UnityRenderer, Upload,
     readback::{AsyncReadbackHub, AsyncReadbackRequest},
+};
+use crate::materials::Resolver;
+use crate::protocol::{
+    AsyncReadbackPoll, RenderBackend, ShaderWarmupRequest, TextureReadOptions,
+    commands::{Command, CommandBatch},
+    owned,
 };
 use crate::shaderlab::ShaderIndex;
 use std::collections::VecDeque;
@@ -20,11 +25,6 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use unbound_runtime::render_protocol::{
-    AsyncReadbackPoll, RenderBackend, ShaderWarmupRequest, TextureReadOptions,
-    commands::{Command, CommandBatch},
-    owned,
-};
 
 /// Maximum completed frames (`Command::EndFrame`) allowed to be queued ahead of the render thread.
 /// One frame in flight overlaps managed frame building with GPU command encoding/submission
@@ -44,14 +44,12 @@ trait Rendering: Send + 'static {
     fn flush_deferred(&mut self) {}
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String>;
     #[cfg(target_os = "macos")]
-    fn metal_timing_ring(
-        &self,
-    ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
+    fn metal_timing_ring(&self) -> Option<Arc<crate::executor::metal_timing::MetalGpuTimingRing>> {
         None
     }
     fn vulkan_timing_ring(
         &self,
-    ) -> Option<Arc<crate::render::executor::vulkan_timing::VulkanGpuTimingRing>> {
+    ) -> Option<Arc<crate::executor::vulkan_timing::VulkanGpuTimingRing>> {
         None
     }
     fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
@@ -81,15 +79,13 @@ impl Rendering for UnityRenderer {
     }
 
     #[cfg(target_os = "macos")]
-    fn metal_timing_ring(
-        &self,
-    ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
+    fn metal_timing_ring(&self) -> Option<Arc<crate::executor::metal_timing::MetalGpuTimingRing>> {
         UnityRenderer::metal_timing_ring(self)
     }
 
     fn vulkan_timing_ring(
         &self,
-    ) -> Option<Arc<crate::render::executor::vulkan_timing::VulkanGpuTimingRing>> {
+    ) -> Option<Arc<crate::executor::vulkan_timing::VulkanGpuTimingRing>> {
         UnityRenderer::vulkan_timing_ring(self)
     }
 
@@ -337,17 +333,15 @@ impl<R: Rendering> Worker<R> {
                     end_frames,
                 } => {
                     // Plugin callbacks among them (multithreaded rendering) log after the batch.
-                    unbound_runtime::plugin_api::while_rendering(|| renderer.execute(commands));
+                    unbound_plugin_api::while_rendering(|| renderer.execute(commands));
                     worker_queue.complete_frames(end_frames);
                 }
                 RenderMsg::RawCommands { bytes, end_frames } => {
-                    let parsed = unbound_runtime::render_commands::parse_session(&bytes, false);
+                    let parsed = crate::commands::parse_session(&bytes, false);
                     recycle_raw_command_buffer(bytes);
                     match parsed {
                         Ok(commands) => {
-                            unbound_runtime::plugin_api::while_rendering(|| {
-                                renderer.execute(commands)
-                            });
+                            unbound_plugin_api::while_rendering(|| renderer.execute(commands));
                         }
                         Err(error) => {
                             tracing::error!("a rendering command stream is malformed: {error}");
@@ -515,16 +509,35 @@ impl<R> Default for Inner<R> {
     }
 }
 
+static FORCED_MULTITHREADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether `-force-gfx-mt` forced multithreaded rendering for this process.
+pub fn set_forced_multithreading(enabled: bool) {
+    FORCED_MULTITHREADED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn selection_rules(
+    rules: Option<unbound_compat::ShaderKeywordRules>,
+) -> Option<crate::shaderlab::SelectionRules> {
+    rules.map(|r| match r {
+        unbound_compat::ShaderKeywordRules::Unity6000_0 => {
+            crate::shaderlab::SelectionRules::Unity6000_0
+        }
+    })
+}
+
 impl<R> Inner<R> {
     fn resolver(&mut self) -> &mut Resolver {
         let roots = &self.shader_roots;
         let rules = self.shader_rules;
         self.resolver.get_or_insert_with(|| {
-            let index = ShaderIndex::scan_with(
-                roots,
-                unbound_runtime::shader_declarations::selection_rules(rules),
-                Some(unbound_project::is_unbound_dir),
-            );
+            #[cfg(feature = "desktop")]
+            let is_unbound_dir: Option<fn(&std::path::Path) -> bool> =
+                Some(unbound_project::is_unbound_dir);
+            #[cfg(not(feature = "desktop"))]
+            let is_unbound_dir: Option<fn(&std::path::Path) -> bool> = None;
+            let index = ShaderIndex::scan_with(roots, selection_rules(rules), is_unbound_dir);
             if !roots.is_empty() {
                 tracing::info!("indexed {} shaders", index.len());
             }
@@ -567,11 +580,9 @@ struct Backend<R: Rendering> {
     submitted_gpu_frames: std::sync::atomic::AtomicU64,
     /// Lock-free Metal GPU frame timing ring shared with `UnityRenderer` on macOS.
     #[cfg(target_os = "macos")]
-    metal_timing:
-        std::sync::OnceLock<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>>,
+    metal_timing: std::sync::OnceLock<Arc<crate::executor::metal_timing::MetalGpuTimingRing>>,
     /// Lock-free Vulkan GPU frame timing ring shared with `UnityRenderer`.
-    vulkan_timing:
-        std::sync::OnceLock<Arc<crate::render::executor::vulkan_timing::VulkanGpuTimingRing>>,
+    vulkan_timing: std::sync::OnceLock<Arc<crate::executor::vulkan_timing::VulkanGpuTimingRing>>,
     /// Lock-free GPU graphics fence completion sequence shared with `UnityRenderer`.
     fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
@@ -647,6 +658,33 @@ impl GpuBackend {
         backend
     }
 
+    /// Creates a backend seeded with an explicit [`Resolver`] (e.g. built from a precompiled
+    /// `shaders.ushader` bundle on mobile).
+    pub fn with_resolver(
+        resolver: Resolver,
+        rules: Option<unbound_compat::ShaderKeywordRules>,
+    ) -> Self {
+        let backend = Self::default();
+        let mut inner = backend.0.inner.lock().unwrap();
+        inner.shader_rules = rules;
+        inner.resolver = Some(resolver);
+        drop(inner);
+        backend
+    }
+
+    /// Installs or replaces the pre-renderer [`Resolver`] (useful when a mobile bundle loads after
+    /// `GpuBackend::new()`).
+    pub fn set_resolver(&self, resolver: Resolver) {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.resolver = Some(resolver);
+    }
+
+    /// Permanently moves rendering onto the calling thread (zero render-thread spawn; ideal for
+    /// single-threaded mobile CADisplayLink / Android NativeActivity render loops).
+    pub fn enable_direct_mode(&self) {
+        self.0.go_direct();
+    }
+
     /// Whether the project's Unity release belongs to the measured `6000.0` family.
     pub fn rendering_measured(&self) -> bool {
         self.0.inner.lock().unwrap().shader_rules
@@ -669,7 +707,7 @@ impl GpuBackend {
 
     /// Hands the backend its renderer, drains what waited for it, and starts the render thread.
     pub fn install(&self, renderer: UnityRenderer) {
-        unbound_runtime::plugin_api::while_rendering(|| self.0.install(renderer));
+        unbound_plugin_api::while_rendering(|| self.0.install(renderer));
     }
 
     /// Waits until every upload and command submitted before this call has finished executing on
@@ -834,7 +872,7 @@ impl<R: Rendering> Backend<R> {
             self.go_direct();
         }
         if self.is_direct_active() {
-            unbound_runtime::plugin_api::while_rendering(|| {
+            unbound_plugin_api::while_rendering(|| {
                 let _ = self.with_direct(|r| r.execute(commands));
             });
             return;
@@ -845,7 +883,7 @@ impl<R: Rendering> Backend<R> {
                 BackendState::Threaded(w) => Arc::clone(w),
                 BackendState::Direct => {
                     drop(inner);
-                    unbound_runtime::plugin_api::while_rendering(|| {
+                    unbound_plugin_api::while_rendering(|| {
                         let _ = self.with_direct(|r| r.execute(commands));
                     });
                     return;
@@ -858,7 +896,7 @@ impl<R: Rendering> Backend<R> {
             }
         };
         if let Err(commands) = worker.queue.push_commands(commands, end_frames) {
-            unbound_runtime::plugin_api::while_rendering(|| {
+            unbound_plugin_api::while_rendering(|| {
                 let _ = self.fallback_direct_after_closed(|r| r.execute(commands));
             });
         }
@@ -1035,14 +1073,14 @@ impl<R: Rendering> Backend<R> {
         }
         // Only OpenGL Core has a context of the plugins' to make current (the other devices'
         // plugins use the device's own interface): the work alone elsewhere.
-        if unbound_runtime::graphics_device::get() != unbound_compat::GraphicsDevice::OpenGLCore {
+        if unbound_graphics::current_device() != unbound_compat::GraphicsDevice::OpenGLCore {
             return work();
         }
         // Flush any queued texture/target uploads before the plugin inspects the GL share group.
         self.flush();
         // The renderer is not held meanwhile: the plugin may call back into the engine.
         let mut ran = false;
-        let _ = crate::render::gl_interop::with(|_| {
+        let _ = crate::gl_interop::with(|_| {
             ran = true;
             work();
         });
@@ -1052,10 +1090,9 @@ impl<R: Rendering> Backend<R> {
     }
 
     fn multithreaded(&self) -> bool {
-        *self.multithreaded.get_or_init(|| {
-            unbound_runtime::graphics_device::forced_threading()
-                == Some(unbound_runtime::graphics_device::RenderingThreadingMode::MultiThreaded)
-        })
+        *self
+            .multithreaded
+            .get_or_init(|| FORCED_MULTITHREADED.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Permanently moves rendering onto the calling game thread: drains every previously queued
@@ -1108,9 +1145,9 @@ impl RenderBackend for GpuBackend {
     fn upload_mesh_deformed(
         &self,
         handle: u64,
-        positions: Vec<unbound_runtime::render_protocol::Vector3>,
-        normals: Vec<unbound_runtime::render_protocol::Vector3>,
-        tangents: Vec<unbound_runtime::render_protocol::Vector4>,
+        positions: Vec<crate::protocol::Vector3>,
+        normals: Vec<crate::protocol::Vector3>,
+        tangents: Vec<crate::protocol::Vector4>,
     ) {
         self.0.upload(Upload::UploadMeshDeformed {
             handle,
@@ -1155,12 +1192,12 @@ impl RenderBackend for GpuBackend {
 
     fn submit_commands(&self, commands: CommandBatch) {
         // The game thread keeps the plugins' OpenGL context current between script calls.
-        crate::render::gl_interop::mark_render_thread();
+        crate::gl_interop::mark_render_thread();
         self.0.submit(commands);
     }
 
     fn submit_raw_commands(&self, bytes: &[u8], end_frames: usize) -> bool {
-        crate::render::gl_interop::mark_render_thread();
+        crate::gl_interop::mark_render_thread();
         self.0.submit_raw(bytes, end_frames)
     }
 
@@ -1396,7 +1433,7 @@ impl RenderBackend for GpuBackend {
         &self,
         texture: u64,
         native: u64,
-        info: &unbound_runtime::render_protocol::ExternalTextureInfo,
+        info: &crate::protocol::ExternalTextureInfo,
     ) -> Result<(), String> {
         if !self.0.is_installed() {
             return Err("the renderer is not up yet".to_string());
@@ -1656,7 +1693,7 @@ SubShader {
     }
 
     fn plugin_event() -> Command {
-        Command::Plugin(unbound_runtime::render_commands::PluginCall::Event { callback: 0, id: 0 })
+        Command::Plugin(crate::commands::PluginCall::Event { callback: 0, id: 0 })
     }
 
     /// What ran, in order, and whether on the calling thread (else on the render thread).
@@ -1726,7 +1763,7 @@ SubShader {
         // The plugin's work starts after what was queued before it has run.
         let mut seen = Vec::new();
         // On OpenGL Core the plugin context goes through gl_interop::with.
-        let pending = crate::render::gl_interop::PENDING_TESTS
+        let pending = crate::gl_interop::PENDING_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         backend.plugin_context(&mut || seen = ran(&log));
@@ -1771,7 +1808,7 @@ SubShader {
         backend.upload(Upload::ReleaseMesh(1));
         let mut seen = Vec::new();
         // On OpenGL Core the plugin context goes through gl_interop::with.
-        let pending = crate::render::gl_interop::PENDING_TESTS
+        let pending = crate::gl_interop::PENDING_TESTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         backend.plugin_context(&mut || seen = ran(&log));

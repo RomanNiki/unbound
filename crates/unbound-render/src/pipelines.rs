@@ -5,8 +5,8 @@ use super::resources::{
     VERTEX_STREAM_POS, VERTEX_STREAM_UV0, color_uv123_vertex_layout, extra_vertex_layout,
     nt_vertex_layout, pos_vertex_layout, uv0_vertex_layout,
 };
-use super::vulkan_pipeline_cache::VulkanPipelineCache;
 use crate::materials::RenderState;
+use crate::vulkan_pipeline_cache::VulkanPipelineCache;
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
 
@@ -678,9 +678,8 @@ fn create_pipeline_inner(
         && native.is_none()
         && !alpha_to_coverage
         && matches!(
-            unbound_runtime::graphics_device::get(),
-            unbound_runtime::graphics_device::GraphicsDevice::Vulkan
-                | unbound_runtime::graphics_device::GraphicsDevice::Metal
+            unbound_graphics::current_device(),
+            unbound_graphics::GraphicsDevice::Vulkan | unbound_graphics::GraphicsDevice::Metal
         );
     let desc = wgpu::RenderPipelineDescriptor {
         label: Some("unbound draw"),

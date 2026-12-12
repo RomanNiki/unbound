@@ -2,13 +2,13 @@
 //! their `.compute` files (unbound-shaders), and each dispatch's bindings found by name among its
 //! own properties, then the global ones.
 use super::{Op, UnityRenderer};
-use rustc_hash::FxHashMap;
-use std::{collections::BTreeMap, sync::Arc};
-use unbound_runtime::render_protocol::{
+use crate::protocol::{
     PropName,
     commands::{self, buffer},
     owned::PropertyValue,
 };
+use rustc_hash::FxHashMap;
+use std::{collections::BTreeMap, sync::Arc};
 use unbound_shaders::{
     TextureDim, Uniform,
     compute::{CompiledKernel, ComputeProgram, ResourceKind},
@@ -176,9 +176,9 @@ impl BindingCache {
         pre_stage_copies: &mut Vec<super::StageCopy>,
         gpu: &KernelGpu,
         bindings: &[(u32, Bound)],
-        properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
-        globals: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
-        globals_index: &unbound_runtime::render_protocol::owned::NameIndex,
+        properties: &[(crate::protocol::PropName, PropertyValue)],
+        globals: &[(crate::protocol::PropName, PropertyValue)],
+        globals_index: &crate::protocol::owned::NameIndex,
         reversed_z: bool,
         vulkan_strict_shadow_compare: bool,
     ) -> wgpu::BindGroup {
@@ -318,9 +318,9 @@ pub(super) struct KernelKey {
 struct KernelLookup<'a> {
     file: &'a str,
     kernel: &'a str,
-    keywords: &'a [unbound_runtime::render_protocol::PropName],
+    keywords: &'a [crate::protocol::PropName],
     formats: &'a [(usize, &'static str)],
-    properties: &'a [(unbound_runtime::render_protocol::PropName, PropertyValue)],
+    properties: &'a [(crate::protocol::PropName, PropertyValue)],
 }
 
 impl std::hash::Hash for KernelLookup<'_> {
@@ -841,18 +841,18 @@ fn main() {
                 label: Some("unbound unaligned count"),
                 source: wgpu::ShaderSource::Wgsl(SOURCE.into()),
             });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("unbound unaligned count"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: self.pipeline_cache.as_deref().map(
-                crate::render::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
-            ),
-        });
+        let pipeline =
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("unbound unaligned count"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: self.pipeline_cache.as_deref().map(
+                        crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+                    ),
+                });
         self.unaligned_count = Some((pipeline.clone(), layout.clone()));
         (pipeline, layout)
     }
@@ -1067,9 +1067,9 @@ fn main() {
         kernel: &str,
         keywords: &[String],
     ) -> Result<[u32; 3], String> {
-        let interned: Vec<unbound_runtime::render_protocol::PropName> = keywords
+        let interned: Vec<crate::protocol::PropName> = keywords
             .iter()
-            .map(|k| unbound_runtime::render_protocol::PropName::intern(k))
+            .map(|k| crate::protocol::PropName::intern(k))
             .collect();
         Ok(self
             .kernel(file, kernel, &interned, &[], &[])?
@@ -1081,9 +1081,9 @@ fn main() {
         &mut self,
         file: &str,
         kernel: &str,
-        keywords: &[unbound_runtime::render_protocol::PropName],
+        keywords: &[crate::protocol::PropName],
         formats: &[(usize, &'static str)],
-        properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
+        properties: &[(crate::protocol::PropName, PropertyValue)],
     ) -> Result<Arc<KernelGpu>, String> {
         let lookup = KernelLookup {
             file,
@@ -1122,18 +1122,35 @@ fn main() {
         keywords: &[String],
         formats: &[(String, String)],
     ) -> Result<Arc<KernelGpu>, String> {
-        let source = std::fs::read_to_string(file).map_err(|e| format!("reading {file}: {e}"))?;
-        let program = ComputeProgram {
-            file: file.into(),
-            source,
+        let compiled = if let Some(bundle) = self.compiled.precompiled()
+            && let Some(hit) = bundle.lookup_compute(file, kernel, keywords)
+        {
+            hit
+        } else {
+            #[cfg(feature = "runtime-shader-compile")]
+            {
+                let source =
+                    std::fs::read_to_string(file).map_err(|e| format!("reading {file}: {e}"))?;
+                let program = ComputeProgram {
+                    file: file.into(),
+                    source,
+                };
+                let compiler = self
+                    .compiled
+                    .compiler()
+                    .ok_or("shaders cannot be compiled on this machine")?;
+                compiler
+                    .compile_kernel(&program, kernel, keywords, formats)
+                    .map_err(|e| format!("{e:#}"))?
+            }
+            #[cfg(not(feature = "runtime-shader-compile"))]
+            {
+                let _ = formats;
+                return Err(format!(
+                    "precompiled compute kernel `{file}`::{kernel} not found in bundle"
+                ));
+            }
         };
-        let compiler = self
-            .compiled
-            .compiler()
-            .ok_or("shaders cannot be compiled on this machine")?;
-        let compiled = compiler
-            .compile_kernel(&program, kernel, keywords, formats)
-            .map_err(|e| format!("{e:#}"))?;
         let mut entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
         let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1225,21 +1242,21 @@ fn main() {
                     label: Some(kernel),
                     source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
                 },
-                crate::render::compiled::shader_runtime_checks(),
+                crate::compiled::shader_runtime_checks(),
             )
         };
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(kernel),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(&compiled.entry),
-            compilation_options: Default::default(),
-            cache: self.pipeline_cache.as_deref().map(
-                crate::render::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
-            ),
-        });
+        let pipeline =
+            self.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(kernel),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some(&compiled.entry),
+                    compilation_options: Default::default(),
+                    cache: self.pipeline_cache.as_deref().map(
+                        crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+                    ),
+                });
         tracing::info!(
             "compute kernel `{kernel}` of {file}: compiled ({})",
             if compiled.keywords.is_empty() {
@@ -1342,7 +1359,7 @@ fn main() {
     fn dispatch_value<'a>(
         properties: &'a [(PropName, PropertyValue)],
         globals: &'a [(PropName, PropertyValue)],
-        globals_index: &unbound_runtime::render_protocol::owned::NameIndex,
+        globals_index: &crate::protocol::owned::NameIndex,
         name: PropName,
     ) -> Option<&'a PropertyValue> {
         if let Some((_, v)) = properties.iter().find(|(n, _)| *n == name) {
@@ -1355,8 +1372,8 @@ fn main() {
     pub(super) fn plan_dispatch(
         &mut self,
         d: &commands::Dispatch,
-        keywords: &[unbound_runtime::render_protocol::PropName],
-        properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
+        keywords: &[crate::protocol::PropName],
+        properties: &[(crate::protocol::PropName, PropertyValue)],
     ) -> Option<Op> {
         if self.globals_index_revision != self.globals_revision {
             self.globals_index.refresh(&self.globals);
@@ -1979,24 +1996,24 @@ mod tests {
             },
             17,
         );
-        let keywords = vec![unbound_runtime::render_protocol::PropName::from("QUALITY")];
+        let keywords = vec![crate::protocol::PropName::from("QUALITY")];
         let first = vec![
             (
-                unbound_runtime::render_protocol::PropName::from("Bias"),
+                crate::protocol::PropName::from("Bias"),
                 PropertyValue::Float(1.0),
             ),
             (
-                unbound_runtime::render_protocol::PropName::from("Target"),
+                crate::protocol::PropName::from("Target"),
                 PropertyValue::Image { handle: 3, mip: 0 },
             ),
         ];
         let second = vec![
             (
-                unbound_runtime::render_protocol::PropName::from("Target"),
+                crate::protocol::PropName::from("Target"),
                 PropertyValue::Image { handle: 9, mip: 1 },
             ),
             (
-                unbound_runtime::render_protocol::PropName::from("Bias"),
+                crate::protocol::PropName::from("Bias"),
                 PropertyValue::Float(2.0),
             ),
         ];

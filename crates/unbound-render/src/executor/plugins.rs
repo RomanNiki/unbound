@@ -16,13 +16,13 @@
 //! while it is the target finds a framebuffer without attachments (logged once).
 //! Nothing here runs, and nothing is allocated, while no plugin calls the renderer.
 use super::{UnityRenderer, clamp_viewport, depth_owner};
-use crate::render::gl_interop;
-use crate::render::resources::{self, GpuTexture};
+use crate::commands::PluginCall;
+use crate::gl_interop;
+use crate::protocol::{owned, texture_format};
+use crate::resources::{self, GpuTexture};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ffi::c_void;
-use unbound_runtime::plugin_api;
-use unbound_runtime::render_commands::PluginCall;
-use unbound_runtime::render_protocol::{owned, texture_format};
+use unbound_plugin_api as plugin_api;
 
 /// `UnityRenderingExtEventType` of the events Unity sends with these calls.
 mod ext_event {
@@ -202,8 +202,8 @@ impl Shape {
 /// colors; formats the packet has no code for: DXT3, 16-bit signed normalized ones, the
 /// signed blocks).
 fn external_format(format: gl_interop::InternalFormat) -> Option<i32> {
+    use crate::protocol::texture_format as code;
     use gl_interop::format as gl;
-    use unbound_runtime::render_protocol::texture_format as code;
     Some(match format {
         gl::RGBA8 | gl::SRGB8_ALPHA8 | gl::RGB8 | gl::SRGB8 => code::LINEAR_RGBA8,
         gl::RGBA | gl::SRGB_ALPHA | gl::RGB | gl::SRGB => code::LINEAR_RGBA8,
@@ -509,7 +509,7 @@ impl UnityRenderer {
         &mut self,
         handle: u64,
         native: u64,
-        info: &unbound_runtime::render_protocol::ExternalTextureInfo,
+        info: &crate::protocol::ExternalTextureInfo,
     ) -> Result<(), String> {
         info.validate()?;
         #[cfg(target_os = "linux")]
@@ -520,8 +520,7 @@ impl UnityRenderer {
         if self.metal_plugins.is_some() {
             return self.external_texture_metal(handle, native, info);
         }
-        let basic_copy_layout = info.flags
-            & unbound_runtime::render_protocol::ExternalTextureInfo::MEASURED_LAYOUT
+        let basic_copy_layout = info.flags & crate::protocol::ExternalTextureInfo::MEASURED_LAYOUT
             != 0
             && info.dimension != 3;
         let name = u32::try_from(native)
@@ -1103,12 +1102,10 @@ pub(super) fn descriptor(gpu: &GpuTexture) -> owned::Texture {
         samples: gpu.samples,
         depth_bits: match gpu.depth_format() {
             Some(wgpu::TextureFormat::Depth16Unorm) => 16,
-            Some(wgpu::TextureFormat::Depth24Plus) => {
-                unbound_runtime::render_protocol::DEPTH24_BITS
-            }
+            Some(wgpu::TextureFormat::Depth24Plus) => crate::protocol::DEPTH24_BITS,
             Some(wgpu::TextureFormat::Depth32Float) => 32,
             Some(wgpu::TextureFormat::Depth32FloatStencil8) => {
-                unbound_runtime::render_protocol::DEPTH32_STENCIL_BITS
+                crate::protocol::DEPTH32_STENCIL_BITS
             }
             Some(_) => 24,
             None => 0,
@@ -1267,7 +1264,7 @@ mod tests {
 
     #[test]
     fn plugins_see_srgb_color_textures_as_the_device_stores_them() {
-        use crate::render::gl_interop::format as gl;
+        use crate::gl_interop::format as gl;
         // sRGB color textures are sRGB on the device in a Linear project (measured); a Gamma
         // project's stay as stored (Unbound's choice, unmeasured).
         assert_eq!(device_format(gl::RGBA8, true, 1), Some(gl::SRGB8_ALPHA8));

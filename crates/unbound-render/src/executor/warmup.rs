@@ -5,7 +5,7 @@ impl UnityRenderer {
     /// As with an ordinary draw, a different later render state can require another pipeline.
     pub fn shader_warmup(
         &mut self,
-        request: unbound_runtime::render_protocol::ShaderWarmupRequest,
+        request: crate::protocol::ShaderWarmupRequest,
     ) -> Result<String, String> {
         if request.stats {
             let (programs, pipelines) = self.compiled.prepared_counts(&request.shader);

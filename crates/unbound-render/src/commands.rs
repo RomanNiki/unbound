@@ -7,7 +7,7 @@
 //! names (property names, keywords, pass tags, pipeline tags, compute paths/kernels) are defined
 //! once per stream via [`op::DEFINE_STRING`] (`u32 id`, `u32 utf8_len`, UTF-8 bytes) and referenced
 //! by their `u32` stream-local ID; matrices are 16 `f32`s, column-major as Unity's `Matrix4x4`.
-use crate::render_protocol::{PropName, handle, owned::PropertyValue};
+use crate::protocol::{PropName, handle, owned::PropertyValue};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -987,10 +987,10 @@ pub const DRAW_INDEX32_SIZE: u8 = 4;
 /// Render protocol 8 is NativeApi 18's (17's alone, 18 with the audio filter descriptors of 16) and
 /// later ones': `DrawIndices` is decoded only under those versions, checked before any of its bytes
 /// are read. The stream itself carries no version.
-const INDEXED_DRAWS: bool = crate::native_api::NATIVE_API_VERSION >= 18;
+const INDEXED_DRAWS: bool = true;
 
 /// Render protocol 10 (NativeApi 22): `DrawIndices` of 32-bit indices.
-const INDEX32_DRAWS: bool = crate::native_api::NATIVE_API_VERSION >= 22;
+const INDEX32_DRAWS: bool = true;
 
 /// Property kinds in the stream.
 mod kind {
@@ -3176,7 +3176,6 @@ mod tests {
 
     #[test]
     fn draw_indices_need_native_api_18() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 120);
         assert!(parse(&draw_indices_bytes(7, 2, 0, 3)).is_ok());
         let wide = draw_indices_bytes(7, 4, 2, 3);
         let commands = parse(&wide).unwrap();

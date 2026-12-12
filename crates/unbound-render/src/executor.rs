@@ -14,7 +14,7 @@ mod plugins;
 #[cfg(target_os = "macos")]
 mod plugins_metal;
 #[cfg(target_os = "macos")]
-pub use plugins_metal::provide_metal_plugin_interfaces;
+pub use plugins_metal::{provide_metal_plugin_interfaces, set_render_buffer_texture_resolver};
 #[cfg(target_os = "linux")]
 mod plugins_vulkan;
 #[cfg(target_os = "linux")]
@@ -76,6 +76,11 @@ fn same_property_value(a: &owned::PropertyValue, b: &owned::PropertyValue) -> bo
     }
 }
 use crate::materials::{ResolvedMaterial, Resolver};
+use crate::protocol::{
+    PropName, TextureReadOptions,
+    commands::{self, Command, CommandBatch},
+    handle, owned, texture_format,
+};
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::{
@@ -83,11 +88,6 @@ use std::{
     ops::Range,
     sync::{Arc, Mutex},
     time::Instant,
-};
-use unbound_runtime::render_protocol::{
-    PropName, TextureReadOptions,
-    commands::{self, Command, CommandBatch},
-    handle, owned, texture_format,
 };
 use unbound_shaders::SampleKind;
 
@@ -97,9 +97,9 @@ pub enum Upload {
     UploadMesh(u64, owned::Mesh),
     UploadMeshDeformed {
         handle: u64,
-        positions: Vec<unbound_runtime::render_protocol::Vector3>,
-        normals: Vec<unbound_runtime::render_protocol::Vector3>,
-        tangents: Vec<unbound_runtime::render_protocol::Vector4>,
+        positions: Vec<crate::protocol::Vector3>,
+        normals: Vec<crate::protocol::Vector3>,
+        tangents: Vec<crate::protocol::Vector4>,
     },
     ReleaseMesh(u64),
     UploadTexture(u64, owned::Texture),
@@ -909,7 +909,7 @@ pub struct Presented {
     /// True when the frame was rendered by the Editor Scene View camera; false for Game View.
     pub is_scene_view: bool,
     /// Per-frame native renderer counters collected during command encoding.
-    pub stats: crate::overlay::RenderStats,
+    pub stats: crate::RenderStats,
     /// Which target of the ring it is.
     pub slot: usize,
 }
@@ -1959,7 +1959,7 @@ pub struct UnityRenderer {
     fence_completed: Arc<std::sync::atomic::AtomicU64>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
+    pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
     resolver: Resolver,
     pipelines: Pipelines,
     mipmaps: mipmaps::Mipmaps,
@@ -2224,7 +2224,7 @@ pub struct UnityRenderer {
     presented_game: Option<Arc<Mutex<Option<Presented>>>>,
     fixed_game_view: bool,
     frame_is_scene_view: bool,
-    frame_stats: crate::overlay::RenderStats,
+    frame_stats: crate::RenderStats,
     frame_started: Instant,
     started: Instant,
     warned: rustc_hash::FxHashSet<WarnKey>,
@@ -2352,7 +2352,7 @@ impl UnityRenderer {
         presented: Arc<Mutex<Option<Presented>>>,
         conventions: DeviceConventions,
         rendering_measured: bool,
-        pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
+        pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
     ) -> Self {
         let adapter_info = adapter.get_info();
         let vulkan_timing = vulkan_timing::VulkanFrameTiming::new(&device, &queue, &adapter_info);
@@ -2362,7 +2362,7 @@ impl UnityRenderer {
         UnityRenderer {
             plugins: Default::default(),
             #[cfg(target_os = "linux")]
-            vulkan_plugins: (unbound_runtime::graphics_device::get()
+            vulkan_plugins: (unbound_graphics::current_device()
                 == unbound_compat::GraphicsDevice::Vulkan)
                 .then(|| plugins_vulkan::VulkanPlugins::new(&device, &queue))
                 .flatten(),
@@ -2371,12 +2371,12 @@ impl UnityRenderer {
             #[cfg(target_os = "macos")]
             plugin_redirect: Default::default(),
             #[cfg(target_os = "macos")]
-            metal_plugins: (unbound_runtime::graphics_device::get()
+            metal_plugins: (unbound_graphics::current_device()
                 == unbound_compat::GraphicsDevice::Metal)
                 .then(|| plugins_metal::MetalPlugins::new(&device, &queue))
                 .flatten(),
             #[cfg(target_os = "macos")]
-            metal_timing: (unbound_runtime::graphics_device::get()
+            metal_timing: (unbound_graphics::current_device()
                 == unbound_compat::GraphicsDevice::Metal)
                 .then(|| metal_timing::MetalFrameTiming::new(&device, &queue))
                 .flatten(),
@@ -2559,7 +2559,7 @@ impl UnityRenderer {
             presented_game: None,
             fixed_game_view: false,
             frame_is_scene_view: false,
-            frame_stats: crate::overlay::RenderStats::default(),
+            frame_stats: crate::RenderStats::default(),
             frame_started: Instant::now(),
             started: Instant::now(),
             warned: Default::default(),
@@ -2571,8 +2571,7 @@ impl UnityRenderer {
             grabbed: HashSet::default(),
             compiled,
             vulkan_strict_shadow_compare: rendering_measured
-                && unbound_runtime::graphics_device::get()
-                    == unbound_compat::GraphicsDevice::Vulkan,
+                && unbound_graphics::current_device() == unbound_compat::GraphicsDevice::Vulkan,
         }
     }
 
@@ -2908,7 +2907,7 @@ impl UnityRenderer {
         }
         if self.is_gles {
             let device = self.device.clone();
-            super::gl_interop::deferring_forgets(|| {
+            crate::gl_interop::deferring_forgets(|| {
                 device.with_gles_context_pinned(|| self.apply_inner(upload))
             });
         } else {
@@ -3107,7 +3106,7 @@ impl UnityRenderer {
                 if let Some((vertex_buf, sections)) = target {
                     if n > 0 {
                         const _: () = assert!(
-                            size_of::<unbound_runtime::render_protocol::Vector3>()
+                            size_of::<crate::protocol::Vector3>()
                                 == size_of::<resources::PositionVertex>()
                         );
                         let pos_bytes = n * size_of::<resources::PositionVertex>();
@@ -5475,7 +5474,7 @@ impl UnityRenderer {
         target_format: wgpu::TextureFormat,
         native_packed: wgpu::MetalPackedFormat,
         layouts: &[Option<&wgpu::BindGroupLayout>],
-        pipeline_cache: Option<&super::vulkan_pipeline_cache::VulkanPipelineCache>,
+        pipeline_cache: Option<&crate::vulkan_pipeline_cache::VulkanPipelineCache>,
     ) -> wgpu::RenderPipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("unbound texture copy"),
@@ -5510,7 +5509,7 @@ impl UnityRenderer {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: pipeline_cache
-                .map(super::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
+                .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
         };
         if native_packed != wgpu::MetalPackedFormat::None {
             device
@@ -5710,7 +5709,7 @@ impl UnityRenderer {
             cache: self
                 .pipeline_cache
                 .as_deref()
-                .map(super::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
+                .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
         });
         self.depth_blit_pipelines.insert(key, (pipeline, layout));
         self.depth_blit_pipelines[&key].clone()
@@ -6424,7 +6423,7 @@ impl UnityRenderer {
                         self.color_space = color_space.clamp(0, 1);
                         self.fixed_game_view = fixed_game_view;
                         self.frame_is_scene_view = false;
-                        self.frame_stats = crate::overlay::RenderStats::default();
+                        self.frame_stats = crate::RenderStats::default();
                         self.frame_started = Instant::now();
                         self.prev_screen_slot = Some(self.screen_slot);
                         let mut next_slot = (self.screen_slot + 1) % self.screens.len();
@@ -8216,7 +8215,7 @@ impl UnityRenderer {
             true
         };
         if pin_gles {
-            super::gl_interop::deferring_forgets(|| {
+            crate::gl_interop::deferring_forgets(|| {
                 loop {
                     let deadline = Some(std::time::Instant::now() + GL_PIN_BURST);
                     if device.with_gles_context_pinned(|| run_burst(deadline)) {
@@ -14077,7 +14076,7 @@ mod tests {
                 owned::PropertyValue::Buffer(7),
             ),
             (
-                crate::render::dots::INDIRECT_VISIBILITY_BUFFER.into(),
+                crate::dots::INDIRECT_VISIBILITY_BUFFER.into(),
                 owned::PropertyValue::Buffer(9),
             ),
         ];
@@ -14150,22 +14149,20 @@ mod tests {
     }
 
     fn test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'static, ()>)> {
-        let guard = crate::render::gpu_test_lock();
+        let guard = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let adapter = crate::render::device::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
+        let adapter =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            },
-        ))
-        .ok()?;
-        let (device, queue) = crate::render::device::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        )
-        .ok()?;
+            }))
+            .ok()?;
+        let (device, queue) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .ok()?;
         let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
         let compiled = compiled::CompiledPrograms::new(None);
         let presented = Arc::new(Mutex::new(None));
@@ -14353,7 +14350,7 @@ mod tests {
         let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
-        use unbound_runtime::render_protocol::{SubMeshPacket, Vector3};
+        use crate::protocol::{SubMeshPacket, Vector3};
         let quad = owned::Mesh {
             positions: vec![
                 Vector3 {
@@ -14741,7 +14738,7 @@ mod tests {
         );
         assert!(matches!(
             hub.try_take(id1),
-            unbound_runtime::render_protocol::AsyncReadbackPoll::Pending
+            crate::protocol::AsyncReadbackPoll::Pending
         ));
 
         // Overwrite buffer 101 (must stage-copy AFTER readback 1), enqueue readback 2, then release.
@@ -14804,14 +14801,14 @@ mod tests {
         for _ in 0..2000 {
             hub.poll_nonblocking();
             match hub.try_take(id3) {
-                unbound_runtime::render_protocol::AsyncReadbackPoll::Ready(bytes) => {
+                crate::protocol::AsyncReadbackPoll::Ready(bytes) => {
                     polled = Some(bytes);
                     break;
                 }
-                unbound_runtime::render_protocol::AsyncReadbackPoll::Pending => {
+                crate::protocol::AsyncReadbackPoll::Pending => {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                unbound_runtime::render_protocol::AsyncReadbackPoll::Error => {
+                crate::protocol::AsyncReadbackPoll::Error => {
                     panic!("unexpected async readback error");
                 }
             }
@@ -14842,7 +14839,7 @@ mod tests {
         });
         assert!(matches!(
             hub.try_take(bad_buf),
-            unbound_runtime::render_protocol::AsyncReadbackPoll::Error
+            crate::protocol::AsyncReadbackPoll::Error
         ));
 
         let bad_tex = hub.allocate_queued();
@@ -14856,7 +14853,7 @@ mod tests {
         });
         assert!(matches!(
             hub.try_take(bad_tex),
-            unbound_runtime::render_protocol::AsyncReadbackPoll::Error
+            crate::protocol::AsyncReadbackPoll::Error
         ));
 
         // Same-frame WaitForCompletion (before EndFrame) must flush deferred_passes and return data.
@@ -14898,7 +14895,7 @@ mod tests {
         renderer.execute(vec![Command::EndFrame].into());
         assert!(matches!(
             hub.try_take(cancel_queued),
-            unbound_runtime::render_protocol::AsyncReadbackPoll::Error
+            crate::protocol::AsyncReadbackPoll::Error
         ));
 
         let cancel_mapped = hub.allocate_queued();
@@ -14956,7 +14953,7 @@ mod tests {
 
     #[test]
     fn gpu_backend_async_readback_orders_with_commands_and_waits_without_deadlock() {
-        use unbound_runtime::render_protocol::{AsyncReadbackPoll, RenderBackend};
+        use crate::protocol::{AsyncReadbackPoll, RenderBackend};
         let Some((renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
@@ -15407,6 +15404,7 @@ mod tests {
             native_stages: None,
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
         };
         let pid = renderer
             .compiled
@@ -15920,17 +15918,17 @@ mod tests {
 
     #[test]
     fn vulkan_renderer_end_to_end_records_gpu_frame_time_and_populates_pipeline_cache() {
-        let _gpu_lock = crate::render::gpu_test_lock();
+        let _gpu_lock = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            },
-        )) else {
+            }))
+        else {
             return;
         };
         let info = adapter.get_info();
@@ -15941,7 +15939,7 @@ mod tests {
             return;
         }
         let Ok((device, queue)) =
-            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("vulkan-e2e-timing-cache-test"),
                 required_features: wanted,
                 required_limits: adapter.limits(),
@@ -15964,13 +15962,11 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&tmp_dir.0);
         let cache_path = tmp_dir.0.join("vk-e2e.bin");
-        let pipeline_cache = Some(
-            crate::render::vulkan_pipeline_cache::VulkanPipelineCache::open_at(
-                &device,
-                &info,
-                cache_path.clone(),
-            ),
-        );
+        let pipeline_cache = Some(crate::vulkan_pipeline_cache::VulkanPipelineCache::open_at(
+            &device,
+            &info,
+            cache_path.clone(),
+        ));
         let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
         let compiled =
             compiled::CompiledPrograms::new(None).with_pipeline_cache(pipeline_cache.clone());
@@ -16051,22 +16047,22 @@ mod tests {
 
     #[test]
     fn srp_cache_per_material_persists_across_interleaved_draws_and_same_format_targets() {
-        let _gpu = crate::render::gpu_test_lock();
+        let _gpu = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            },
-        )) else {
+            }))
+        else {
             return;
         };
-        let Ok((device, queue)) = crate::render::device::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        ) else {
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
             return;
         };
         let tmp_dir =
@@ -16129,7 +16125,7 @@ Shader "Tests/SrpCacheSolid" {
         let rt_1 = 9301u64;
         let rt_2 = 9302u64;
 
-        let v3 = |x, y, z| unbound_runtime::render_protocol::Vector3 { x, y, z };
+        let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
         renderer.apply(Upload::UploadMesh(
             mesh_h,
             owned::Mesh {
@@ -16139,7 +16135,7 @@ Shader "Tests/SrpCacheSolid" {
                 colors: Vec::new(),
                 uv: Default::default(),
                 indices: vec![0, 1, 2],
-                submeshes: vec![unbound_runtime::render_protocol::SubMeshPacket {
+                submeshes: vec![crate::protocol::SubMeshPacket {
                     index_start: 0,
                     index_count: 3,
                     topology: 0,
@@ -16278,22 +16274,22 @@ Shader "Tests/SrpCacheSolid" {
 
     #[test]
     fn srp_cache_invalidates_rt_and_ignores_stale_fast_texture_and_buffer_metadata() {
-        let _gpu = crate::render::gpu_test_lock();
+        let _gpu = crate::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            },
-        )) else {
+            }))
+        else {
             return;
         };
-        let Ok((device, queue)) = crate::render::device::block_on(
-            adapter.request_device(&wgpu::DeviceDescriptor::default()),
-        ) else {
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
             return;
         };
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -16385,8 +16381,8 @@ Shader "Tests/SrpCacheBuf" {
         let buf_1 = 9701u64;
         let buf_2 = 9702u64;
 
-        let v3 = |x, y, z| unbound_runtime::render_protocol::Vector3 { x, y, z };
-        let v4 = |x, y| unbound_runtime::render_protocol::Vector4 {
+        let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+        let v4 = |x, y| crate::protocol::Vector4 {
             x,
             y,
             z: 0.0,
@@ -16410,7 +16406,7 @@ Shader "Tests/SrpCacheBuf" {
                     Vec::new(),
                 ],
                 indices: vec![0, 1, 2],
-                submeshes: vec![unbound_runtime::render_protocol::SubMeshPacket {
+                submeshes: vec![crate::protocol::SubMeshPacket {
                     index_start: 0,
                     index_count: 3,
                     topology: 0,

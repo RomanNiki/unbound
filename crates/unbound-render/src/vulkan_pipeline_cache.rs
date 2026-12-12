@@ -214,22 +214,31 @@ impl VulkanPipelineCache {
             return None;
         }
         let key = CacheKey::from_adapter_info(adapter_info);
+        #[cfg(feature = "desktop")]
         let path = cache_file_for(&unbound_project::cache_root(), &key);
-        let cache = Self::open_at(device, adapter_info, path);
-        tracing::info!(
-            "Vulkan pipeline cache {} at {} (loaded_bytes={}, vendor=0x{:04x}, device=0x{:04x}, driver={})",
-            if cache.loaded_from_disk {
-                "loaded"
-            } else {
-                "initialized"
-            },
-            cache.path.display(),
-            cache.loaded_bytes,
-            key.vendor,
-            key.device,
-            key.driver,
-        );
-        Some(cache)
+        #[cfg(not(feature = "desktop"))]
+        {
+            let _ = key;
+            return None;
+        }
+        #[cfg(feature = "desktop")]
+        {
+            let cache = Self::open_at(device, adapter_info, path);
+            tracing::info!(
+                "Vulkan pipeline cache {} at {} (loaded_bytes={}, vendor=0x{:04x}, device=0x{:04x}, driver={})",
+                if cache.loaded_from_disk {
+                    "loaded"
+                } else {
+                    "initialized"
+                },
+                cache.path.display(),
+                cache.loaded_bytes,
+                key.vendor,
+                key.device,
+                key.driver,
+            );
+            Some(cache)
+        }
     }
 
     /// Opens or initializes a Vulkan pipeline cache at an explicit file `path`.
@@ -518,7 +527,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::gpu_test_lock;
+    use crate::gpu_test_lock;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 

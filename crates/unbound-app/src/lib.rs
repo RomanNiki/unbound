@@ -8,7 +8,7 @@
 //! FrameDriver::frame ─calls─▶ GpuBackend ─▶ UnityRenderer   Presenter: shows the latest frame
 //!                              (encodes and queues on the GPU)
 //! ```
-pub mod backend;
+pub use unbound_render::backend;
 pub mod input;
 pub mod overlay;
 pub mod remote;

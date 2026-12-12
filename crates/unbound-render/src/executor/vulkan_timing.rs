@@ -474,8 +474,8 @@ impl VulkanFrameTiming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::device::block_on;
-    use crate::render::gpu_test_lock;
+    use crate::device::block_on;
+    use crate::gpu_test_lock;
 
     fn new_vulkan_device(
         required_features: wgpu::Features,
