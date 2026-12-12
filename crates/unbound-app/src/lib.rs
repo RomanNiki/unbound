@@ -1546,11 +1546,13 @@ impl App {
         let mut eff_key_event_count = self.driver.key_events.len() as i32;
 
         let mut pass_pointer_for_overlay = true;
+        let mut scene_view_input_for_overlay = false;
         let overlay_cursor_locked =
             self.window_state.grab_mode == CursorGrabMode::Locked && !self.driver.cursor_released;
 
         if let Some(overlay) = self.overlay.as_mut() {
             let routing = overlay.viewport_routing(&window);
+            scene_view_input_for_overlay = routing.scene_view_input && !overlay_cursor_locked;
             if routing.quit_requested {
                 self.driver.quit_requested = true;
             }
@@ -1651,6 +1653,11 @@ impl App {
             warp_y: applied_warp.map_or(0.0, |p| p.y),
             pen_events: eff_pen_ptr,
             pen_event_count: eff_pen_count,
+            editor_flags: if scene_view_input_for_overlay {
+                FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT
+            } else {
+                0
+            },
             fixed_step: 0.0,
         };
         let frame_start = Instant::now();

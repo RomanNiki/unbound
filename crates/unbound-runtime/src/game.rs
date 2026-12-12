@@ -341,11 +341,18 @@ pub struct FrameInput {
     /// macOS Cocoa tablet proximity and point events sampled since the last frame.
     pub pen_events: *const PenEvent,
     pub pen_event_count: i32,
+    /// Editor host routing flags (e.g. [`FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT`]); fits in the
+    /// struct's tail padding so `size_of::<FrameInput>()` remains 152 bytes.
+    pub editor_flags: u32,
 }
 
 impl FrameInput {
     /// Marks measured Linux X11 locked-cursor motion (`tests/projects/inputplatform` `linux_warp.py`).
     pub const RAW_MOTION_LINUX_X11_LOCKED: i32 = 2;
+    /// Set by the Editor host when the Scene View owns pointer/scroll/keyboard input on this frame
+    /// (including during Play Mode and Paused Play Mode), so Scene View navigation/picking/gizmos
+    /// run without leaking input to the playing Game's `Input` / `InputSystem`.
+    pub const EDITOR_FLAG_SCENE_VIEW_INPUT: u32 = 1 << 0;
 }
 
 /// A macOS Cocoa tablet proximity or point event; the layout matches `PenEvent` in the managed
@@ -966,6 +973,7 @@ impl Game {
             warp_y: 0.0,
             pen_events: std::ptr::null(),
             pen_event_count: 0,
+            editor_flags: 0,
             fixed_step,
         };
         self.frame(&input)
@@ -1172,6 +1180,7 @@ impl Game {
                 warp_y: 0.0,
                 pen_events: std::ptr::null(),
                 pen_event_count: 0,
+                editor_flags: 0,
                 fixed_step: 0.0,
             };
             self.apply_changes();
@@ -1213,6 +1222,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FrameInput, warp_y), 132);
         assert_eq!(std::mem::offset_of!(FrameInput, pen_events), 136);
         assert_eq!(std::mem::offset_of!(FrameInput, pen_event_count), 144);
+        assert_eq!(std::mem::offset_of!(FrameInput, editor_flags), 148);
         assert_eq!(std::mem::size_of::<PenEvent>(), 44);
     }
 

@@ -2292,8 +2292,13 @@ impl unbound_app::FrameDriver for EditSession {
         }
 
         // Keep GUI camera orientation gizmo, Scene View picking, and Inspector Transform in sync
-        // with interactive Edit-mode viewport navigation & 3D gizmo drags — zero overhead when idle.
-        if self.gui_bridge.is_some() && self.mcp.shared().phase() == SessionPhase::Edit {
+        // with interactive Scene View navigation & 3D gizmo drags (both Edit Mode and Play Mode
+        // when the Scene View owns input) — zero overhead when idle.
+        let phase = self.mcp.shared().phase();
+        let scene_nav_active = phase == SessionPhase::Edit
+            || (phase == SessionPhase::Play
+                && (input.editor_flags & FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT) != 0);
+        if self.gui_bridge.is_some() && scene_nav_active {
             let buttons = input.mouse_buttons;
             let released = self.last_edit_mouse_buttons != 0 && buttons == 0;
             let active_nav =

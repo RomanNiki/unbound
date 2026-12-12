@@ -17,7 +17,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TheVersionIncludesCachedDisplayAndImeFrameVersions()
         {
-            Assert.Equal(121u, NativeApi.CurrentVersion);
+            Assert.Equal(122u, NativeApi.CurrentVersion);
             Assert.Equal(36, System.Runtime.InteropServices.Marshal.SizeOf<AudioClipInfo>());
             Assert.Equal(32, (int)System.Runtime.InteropServices.Marshal.OffsetOf<AudioClipInfo>("IsTracker"));
             Assert.Equal(5, AudioCallbackKind.PrepareRenderBuffer);
@@ -34,6 +34,7 @@ namespace UnityEngine.Tests
             Assert.Equal(132, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("WarpY"));
             Assert.Equal(136, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("PenEvents"));
             Assert.Equal(144, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("PenEventCount"));
+            Assert.Equal(148, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("EditorFlags"));
             Assert.Equal(44, System.Runtime.InteropServices.Marshal.SizeOf<PenEvent>());
             Assert.Equal(112, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("FixedStep"));
             Assert.Equal(96, (int)System.Runtime.InteropServices.Marshal.OffsetOf<FrameInput>("DisplayVersion"));

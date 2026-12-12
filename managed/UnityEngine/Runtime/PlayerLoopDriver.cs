@@ -63,6 +63,11 @@ namespace Unbound.Runtime
         /// <summary>macOS Cocoa tablet proximity and point events sampled since the last frame.</summary>
         internal PenEvent* PenEvents;
         internal int PenEventCount;
+        /// <summary>Bit 0: Editor Scene View owns pointer, scroll, and keyboard input on this frame
+        /// (including during Play Mode and Paused Play Mode), so Scene View navigation/picking/gizmos
+        /// run without leaking input to the playing Game's Input / InputSystem.</summary>
+        internal const uint EditorFlagSceneViewInput = 1u << 0;
+        internal uint EditorFlags;
     }
 
     /// <summary>A macOS Cocoa tablet proximity or point event; matches Rust <c>PenEvent</c>.</summary>
@@ -824,6 +829,19 @@ namespace Unbound.Runtime
                 PausedFrame(input);
                 return;
             }
+            if (EditorSession.InteractiveEditMode)
+            {
+                if (IsSceneViewInputOwned(input))
+                {
+                    if (input->ScreenWidth > 0 && input->ScreenHeight > 0)
+                        Screen.Update(input->ScreenWidth, input->ScreenHeight);
+                    EditModeView.ProcessPlayModeInput(input);
+                }
+                else
+                {
+                    EditModeView.ResetPlayModeInputState();
+                }
+            }
             var loop = CurrentLoop;
             if (loop.subSystemList != null)
             {
@@ -876,11 +894,22 @@ namespace Unbound.Runtime
         static unsafe void PausedFrame(FrameInput* input)
         {
             Time.HostFrameOutsidePlay(input->FixedStep);
+            if (input->ScreenWidth > 0 && input->ScreenHeight > 0)
+                Screen.Update(input->ScreenWidth, input->ScreenHeight);
+            if (EditorSession.InteractiveEditMode)
+            {
+                if (IsSceneViewInputOwned(input))
+                    EditModeView.ProcessPlayModeInput(input);
+                else
+                    EditModeView.ResetPlayModeInputState();
+            }
             NativeInput.QueuePausedKeyboardConfiguration(input);
             // Input System runs an Editor update before each Editor tick, including during a pause.
             if (Application.isEditor) NativeInput.EditorUpdate();
             MainThreadContext.Instance.RunPending();
             EditorHooks.Current.RunEditorCallbacksNow();
+            if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
+                EditModeView.RenderSceneViewOnly();
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
@@ -1210,6 +1239,9 @@ namespace Unbound.Runtime
             SceneManagerInternal.PreparePending();
         }
 
+        internal static unsafe bool IsSceneViewInputOwned(FrameInput* input) =>
+            input != null && (input->EditorFlags & FrameInput.EditorFlagSceneViewInput) != 0;
+
         static unsafe void UpdateInput()
         {
             if (s_Input == null) return;
@@ -1217,6 +1249,30 @@ namespace Unbound.Runtime
             Screen.UpdateDisplayVersion(s_Input->DisplayVersion);
             Input.UpdateImeVersion(s_Input->ImeVersion);
             Gamepads.Poll();
+            if (Application.IsPlayingRuntime && EditorSession.InteractiveEditMode && IsSceneViewInputOwned(s_Input))
+            {
+                // Scene View owns this frame's input: keep Game's pointer position stationary and
+                // feed zeroed buttons/scroll/keys so Scene View navigation never leaks into the game.
+                byte* emptyKeys = stackalloc byte[64];
+                var preserved = NativeInput.PreservedWindowMouse;
+                var empty = new FrameInput
+                {
+                    RealDeltaTime = s_Input->RealDeltaTime,
+                    ScreenWidth = s_Input->ScreenWidth,
+                    ScreenHeight = s_Input->ScreenHeight,
+                    MouseX = preserved.x,
+                    MouseY = preserved.y,
+                    Focused = s_Input->Focused,
+                    Keys = emptyKeys,
+                    Paced = s_Input->Paced,
+                    DisplayVersion = s_Input->DisplayVersion,
+                    ImeVersion = s_Input->ImeVersion,
+                    FixedStep = s_Input->FixedStep,
+                };
+                Input.BeginFrame(&empty);
+                NativeInput.BeginFrame(&empty);
+                return;
+            }
             Input.BeginFrame(s_Input);
             NativeInput.BeginFrame(s_Input);
         }
