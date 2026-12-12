@@ -33,6 +33,7 @@
                       Private="false"
                       ExcludeAssets="all"
                       OutputItemType="UnboundStubGen"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishTrimmed;PublishSingleFile;PublishAot;PublishReadyToRun;TrimMode"
                       SetConfiguration="Configuration=Release"
                       Condition="'$(UnboundNoStubs)' != 'true'" />
   </ItemGroup>
