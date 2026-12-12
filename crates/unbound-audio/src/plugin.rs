@@ -868,7 +868,7 @@ mod tests {
             protocol::{AudioSourceCommand, command, source_flags},
             spatial::Listener,
         };
-        use crate::render_protocol::Vector3;
+        use crate::Vector3;
         use std::sync::atomic::{AtomicI32, Ordering};
 
         static RELEASES: AtomicI32 = AtomicI32::new(0);
@@ -1993,9 +1993,9 @@ mod tests {
             }
             1
         }
-        let make_echo = || crate::audio::protocol::AudioFilterDescriptor {
+        let make_echo = || crate::protocol::AudioFilterDescriptor {
             id: 1,
-            kind: crate::audio::protocol::filter_kind::ECHO,
+            kind: crate::protocol::filter_kind::ECHO,
             stage: 0,
             cutoff: 1000.0,
             resonance: 1.0,
@@ -2174,7 +2174,7 @@ mod tests {
                 static SPAT_FILTER_CALLS: Cell<usize> = const { Cell::new(0) };
             }
             extern "C" fn count_filter(kind: i32, _: u64, _: *mut f32, _: i32, _: i32, _: i64) {
-                if kind == crate::audio::protocol::callback::SOURCE_FILTER {
+                if kind == crate::protocol::callback::SOURCE_FILTER {
                     SPAT_FILTER_CALLS.with(|c| c.set(c.get() + 1));
                 }
             }
@@ -2533,7 +2533,7 @@ mod tests {
             protocol::{AudioSourceCommand, callback, command, source_flags},
             spatial::Listener,
         };
-        use crate::render_protocol::Vector3;
+        use crate::Vector3;
 
         unsafe extern "C" fn create_attn(s: *mut UnityAudioEffectState) -> i32 {
             unsafe {
@@ -3079,9 +3079,9 @@ mod tests {
     fn ambisonic_out_channels_follows_requested_speaker_mode_on_stereo_device() {
         use std::sync::atomic::{AtomicI32, Ordering};
 
-        use crate::audio::SourceParams;
-        use crate::audio::mixer::{Clip, Mixer, MixerConfig, speaker_mode};
-        use crate::audio::protocol::{AudioSourceCommand, command, source_flags};
+        use crate::SourceParams;
+        use crate::mixer::{Clip, Mixer, MixerConfig, speaker_mode};
+        use crate::protocol::{AudioSourceCommand, command, source_flags};
 
         static LAST_AMBI_OUT_CH: AtomicI32 = AtomicI32::new(0);
         static mut AMBI_DEF: UnityAudioEffectDefinition = UnityAudioEffectDefinition {

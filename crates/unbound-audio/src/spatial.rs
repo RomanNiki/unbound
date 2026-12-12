@@ -1,6 +1,6 @@
 //! Where a source is heard: Unity's distance rolloff, 2D/3D panning, spatial blend and doppler,
 //! reduced to a gain matrix from the clip's (left, right) to the output's (left, right).
-use crate::render_protocol::Vector3;
+use crate::Vector3;
 
 /// FMOD's (and so Unity's) speed of sound, m/s.
 pub const SPEED_OF_SOUND: f32 = 340.0;

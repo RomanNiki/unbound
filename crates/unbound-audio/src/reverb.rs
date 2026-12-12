@@ -608,7 +608,7 @@ fn damping(c1: f32, ratio: f32, w: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::effects::{Effect, EffectSpec};
+    use crate::effects::{Effect, EffectSpec};
 
     #[test]
     fn early_delays_scale_in_seconds_and_preserve_the_original_rate_controls() {

@@ -21,6 +21,7 @@ unbound-scene.workspace = true
 unbound-source-identity.workspace = true
 unbound-host.workspace = true
 unbound-assets = { path = "../unbound-assets" }
+unbound-audio.workspace = true
 unbound-gi.workspace = true
 half = "2"
 notify.workspace = true

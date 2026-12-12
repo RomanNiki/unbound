@@ -11,7 +11,7 @@
 //! default input device first (no synthetic `"Default Input Device"` entry), and recordings capture
 //! mono float32 PCM at the requested frequency via AudioToolbox's `AudioQueueNewInput` (matches the
 //! macOS Unity 6000.0.71f1 Editor, `tests/projects/audiomic`).
-use crate::audio::mixer::ClipStore;
+use crate::mixer::ClipStore;
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::AtomicUsize;
@@ -301,7 +301,7 @@ impl QueryTable {
 #[cfg(target_os = "linux")]
 mod backend {
     use super::*;
-    use crate::audio::mixer::Clip;
+    use crate::mixer::Clip;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
     const PA_CONTEXT_READY: c_int = 4;
@@ -1147,7 +1147,7 @@ mod backend {
 #[cfg(target_os = "macos")]
 mod backend {
     use super::*;
-    use crate::audio::mixer::Clip;
+    use crate::mixer::Clip;
     use std::ffi::{CStr, CString, c_char, c_void};
 
     type OSStatus = i32;
@@ -2426,7 +2426,7 @@ mod tests {
                 // Holding PlatformRecorder.state simulates a main-thread control op (e.g. Start/End/devices)
                 // blocked on Mixer or PulseAudio; polling queries must read only the leaf QueryTable
                 // and perform zero heap allocations for both default and non-default device names.
-                crate::audio::tests::allocations::start();
+                crate::tests::allocations::start();
                 let rec_none = recorder.is_recording(None);
                 let rec_default = recorder.is_recording(Some("Default Input Device"));
                 let rec_usb = recorder.is_recording(Some("USB Mic"));
@@ -2438,7 +2438,7 @@ mod tests {
                 let pos_usb = recorder.position(Some("USB Mic"));
                 let pos_line = recorder.position(Some("Line In"));
                 let pos_missing = recorder.position(Some("Missing"));
-                let allocs = crate::audio::tests::allocations::finish();
+                let allocs = crate::tests::allocations::finish();
 
                 assert_eq!(allocs, 0, "microphone polling queries must not allocate");
                 assert!(rec_none);

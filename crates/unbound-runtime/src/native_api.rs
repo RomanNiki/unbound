@@ -2437,6 +2437,7 @@ extern "C" fn audio_update_group(handle: u64, gain: f32, pitch: f32) {
 
 extern "C" fn audio_frame(packet: *const AudioFramePacket, status: *mut AudioStatus) {
     ffi_guard!("audio_frame", (), {
+        state::maybe_trim_idle_models();
         if packet.is_null() {
             return;
         }

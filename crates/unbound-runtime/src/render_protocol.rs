@@ -12,13 +12,7 @@ pub const DEPTH32_STENCIL_BITS: i32 = -32;
 /// TexturePacket.depth_bits tag for 24-bit depth without stencil; positive 24 keeps stencil.
 pub const DEPTH24_BITS: i32 = -24;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Vector3 {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
+pub use unbound_audio::Vector3;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

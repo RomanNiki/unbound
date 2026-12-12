@@ -1,6 +1,6 @@
 //! The structures the managed engine's audio code hands the mixer; see docs/AUDIO.md. The layouts
 //! are shared with `managed/UnityEngine/Audio/AudioProtocol.cs`.
-use crate::render_protocol::Vector3;
+use crate::Vector3;
 
 /// What an imported clip is (`AudioClip.samples`, `channels`, `frequency` and import settings).
 #[repr(C)]
@@ -202,7 +202,7 @@ pub struct AudioFilterDescriptor {
     pub dry_mix: f32,
     pub wet_mix: f32,
     /// Reverb: the AudioMixer SFX Reverb parameters in the order of
-    /// [`crate::audio::reverb::SfxReverbSpec`]'s fields (mB, seconds, percent, Hz).
+    /// [`crate::reverb::SfxReverbSpec`]'s fields (mB, seconds, percent, Hz).
     pub reverb: [f32; 14],
 }
 
@@ -420,7 +420,6 @@ mod tests {
     /// The managed side pins the same version and refuses every other version.
     #[test]
     fn the_filter_descriptor_layout_is_native_api_61() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 120);
         assert_eq!(
             [
                 filter_kind::LOWPASS,
@@ -444,8 +443,8 @@ mod tests {
     /// [`filter_kind::supported`] here. Fails when a kind is added on one side only.
     #[test]
     fn managed_filter_kinds_match() {
-        let protocol = include_str!("../../../../managed/UnityEngine/Audio/AudioProtocol.cs");
-        let backend = include_str!("../../../../managed/UnityEngine/Audio/AudioBackend.cs");
+        let protocol = include_str!("../../../managed/UnityEngine/Audio/AudioProtocol.cs");
+        let backend = include_str!("../../../managed/UnityEngine/Audio/AudioBackend.cs");
         let class = &protocol[protocol.find("static class AudioFilterKind").unwrap()..];
         let class = &class[..class.find("\n    }").unwrap()];
         let constants: Vec<(&str, &str)> = class

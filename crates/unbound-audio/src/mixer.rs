@@ -21,7 +21,7 @@ use super::{
     reverb::{SfxReverb, SfxReverbSpec},
     spatial::{self, Listener, SourceSpatial, SpeakerLayout},
 };
-use crate::render_protocol::Vector3;
+use crate::Vector3;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -67,7 +67,7 @@ pub const BLOCK: usize = 256;
 /// spectrum, 8192 bins).
 const RING_FRAMES: usize = 16384;
 /// Frames a streamed clip's PCM reader is asked for at a time.
-pub(crate) const STREAM_CHUNK: usize = 4096;
+pub const STREAM_CHUNK: usize = 4096;
 /// Source gain changes accumulate for 64 samples, then reach the exact target.
 /// Measured by tests/projects/audiodistortion at both output rates.
 const VOICE_GAIN_RAMP_FRAMES: u32 = 64;
@@ -8592,7 +8592,7 @@ fn move_unheard_voice_with_dsp(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::protocol::AudioSourceCommand;
+    use crate::protocol::AudioSourceCommand;
 
     #[test]
     fn unmeasured_multichannel_voices_are_refused_with_a_diagnostic_code() {
@@ -8772,9 +8772,9 @@ mod tests {
                     params.flags = source_flags::SPATIAL_STEREO;
                     params.pan_stereo = 1.0;
                 });
-                crate::audio::tests::allocations::start();
+                crate::tests::allocations::start();
                 mixer.render(&mut output, 2);
-                let allocated = crate::audio::tests::allocations::finish();
+                let allocated = crate::tests::allocations::finish();
                 assert_eq!(allocated, 0);
                 let expected_left = if measured { 0.1875 } else { 0.0 };
                 assert_eq!(output[64 * 2], expected_left);
@@ -10555,9 +10555,9 @@ mod tests {
             for round in 0..2 {
                 play(&mut m, 7, command::PLAY, 0.0);
                 play(&mut m, 8, command::PLAY, 0.0);
-                crate::audio::tests::allocations::start();
+                crate::tests::allocations::start();
                 m.render(&mut out, channels);
-                let allocations = crate::audio::tests::allocations::finish();
+                let allocations = crate::tests::allocations::finish();
                 assert_eq!(allocations, 0, "mode {mode}, round {round}");
                 assert!(out.iter().any(|v| *v != 0.0));
                 play(&mut m, 7, command::STOP, 0.0);
@@ -12048,7 +12048,7 @@ mod tests {
     #[test]
     fn dry_voice_matches_the_complete_native_step_capture() {
         let reference = include_bytes!(
-            "../../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-48000/step_dry.master.f32"
+            "../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-48000/step_dry.master.f32"
         );
         for curve in [Vec::new(), vec![0.0; 65]] {
             let mut m = Mixer::new(MixerConfig::default());
@@ -12082,13 +12082,13 @@ mod tests {
             (
                 48000,
                 include_bytes!(
-                    "../../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-48000/step_lp.master.f32"
+                    "../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-48000/step_lp.master.f32"
                 ),
             ),
             (
                 44100,
                 include_bytes!(
-                    "../../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-44100/step_lp.master.f32"
+                    "../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-44100/step_lp.master.f32"
                 ),
             ),
         ];
@@ -12132,7 +12132,7 @@ mod tests {
     #[test]
     fn highpass_startup_matches_the_complete_native_tone_capture() {
         let reference = include_bytes!(
-            "../../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-48000/tone_hp.master.f32"
+            "../../../tests/projects/mixerfilters/Reference/unity-6000.0.71f1/rate-48000/tone_hp.master.f32"
         );
         let mut m = Mixer::new(MixerConfig::default());
         m.configure_group(filter_group(3, 0, "Highpass")).unwrap();
@@ -13116,7 +13116,7 @@ mod tests {
                         for (index, block) in output.chunks_mut(period * channels).enumerate() {
                             // First activation is warm before measuring the steady audio path.
                             if index > 0 {
-                                crate::audio::tests::allocations::start();
+                                crate::tests::allocations::start();
                             }
                             if capture {
                                 m.render_capture_block(block);
@@ -13124,7 +13124,7 @@ mod tests {
                                 m.render(block, channels);
                             }
                             if index > 0 {
-                                let allocations = crate::audio::tests::allocations::finish();
+                                let allocations = crate::tests::allocations::finish();
                                 assert_eq!(allocations, 0, "post-listener render allocated");
                             }
                         }
@@ -14335,11 +14335,11 @@ mod tests {
         m.advance_virtual(3072);
 
         let start = std::time::Instant::now();
-        crate::audio::tests::allocations::start();
+        crate::tests::allocations::start();
         for _ in 0..100 {
             m.advance_virtual(3072);
         }
-        let allocs = crate::audio::tests::allocations::finish();
+        let allocs = crate::tests::allocations::finish();
         let elapsed = start.elapsed();
 
         assert_eq!(allocs, 0, "advance_virtual must not allocate");
@@ -14369,11 +14369,11 @@ mod tests {
         m.advance_virtual(3072);
 
         let susp_start = std::time::Instant::now();
-        crate::audio::tests::allocations::start();
+        crate::tests::allocations::start();
         for _ in 0..100 {
             m.advance_virtual(3072);
         }
-        let susp_allocs = crate::audio::tests::allocations::finish();
+        let susp_allocs = crate::tests::allocations::finish();
         let susp_elapsed = susp_start.elapsed();
         assert_eq!(
             susp_allocs, 0,
@@ -14648,9 +14648,9 @@ mod tests {
             m.advance_virtual(2048);
         }
         f8.mixed_frames = 0;
-        crate::audio::tests::allocations::start();
+        crate::tests::allocations::start();
         f8.advance_virtual(8 * 1024);
-        let allocs = crate::audio::tests::allocations::finish();
+        let allocs = crate::tests::allocations::finish();
         r8.advance(8 * 1024);
         assert_eq!(allocs, 0);
         assert_eq!(f8.mixed_frames, 1024);

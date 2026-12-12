@@ -1,0 +1,17 @@
+[package]
+name = "unbound-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared lock-free f32 audio mixer, DSP effects, FFT analysis, spatialization, and DeviceOpener output engine for desktop and mobile"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+unbound-compat.workspace = true
+unbound-yaml.workspace = true
+
+[dev-dependencies]
+flate2 = "1"

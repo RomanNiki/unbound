@@ -52,6 +52,15 @@ use std::{
 };
 use unbound_yaml::Value;
 
+/// 3D vector in Unity's left-handed coordinate system, matching `UnityEngine.Vector3`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Vector3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
 /// `ProjectSettings/AudioManager.asset`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,6 +162,16 @@ pub trait AudioDevice: Send {
     /// The interleaved channels the device plays.
     fn channels(&self) -> usize;
     fn name(&self) -> String;
+    /// Pauses hardware output (mobile suspend / audio interruption).
+    fn pause(&mut self) {}
+    /// Resumes hardware output; returns `false` if the stream was disconnected and must be reopened.
+    fn resume(&mut self) -> bool {
+        true
+    }
+    /// True if the platform reported that the stream disconnected and must be reopened.
+    fn is_disconnected(&self) -> bool {
+        false
+    }
 }
 
 /// Renders interleaved frames for `channels` output channels; called on the device's thread.
@@ -654,13 +673,11 @@ impl ResetWorker {
                         let mut mixer = worker_mixer.lock().unwrap_or_else(|e| e.into_inner());
                         mixer.capture_buffer_scope(token, true);
                         #[cfg(test)]
-                        crate::audio::tests::allocations::start();
+                        crate::tests::allocations::start();
                         mixer.render_capture_block(&mut buffer);
                         #[cfg(test)]
-                        worker_allocations.store(
-                            crate::audio::tests::allocations::finish(),
-                            Ordering::Relaxed,
-                        );
+                        worker_allocations
+                            .store(crate::tests::allocations::finish(), Ordering::Relaxed);
                         mixer.capture_buffer_scope(token, false);
                         publish_after_mixer_update(
                             &mut mixer,
@@ -1030,6 +1047,119 @@ impl Engine {
         *self.device.lock().unwrap() = device;
         self.has_device_flag.store(has_device, Ordering::Release);
         Ok(())
+    }
+
+    /// Opens the hardware output device via the registered [`DeviceOpener`] if one is not already
+    /// open, preserving active voices unless the hardware sample rate or channel layout changed.
+    pub fn open_device_if_needed(&self) -> bool {
+        if self.has_device() {
+            return true;
+        }
+        if self.settings.disable_audio {
+            return false;
+        }
+        let opener = OPENER.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(opener) = opener else {
+            return false;
+        };
+        let requested = *self.configuration.lock().unwrap_or_else(|e| e.into_inner());
+        let buffer = self.output_rules.buffer_size(requested.dsp_buffer_size);
+        let wanted = (requested.sample_rate > 0).then_some(requested.sample_rate);
+        let render = self.build_render_fn();
+        match opener.open(wanted, buffer, render) {
+            Ok(opened) => {
+                let rate = opened.sample_rate();
+                let channels = opened.channels();
+                tracing::info!("audio output: {} at {rate} Hz", opened.name());
+                {
+                    let mut mixer = self.mixer();
+                    let next_cfg = self.mixer_config(requested, rate, Some(channels));
+                    if mixer.config.sample_rate != next_cfg.sample_rate
+                        || mixer.config.speaker_mode != next_cfg.speaker_mode
+                    {
+                        if let Err(err) = mixer.reconfigure(next_cfg) {
+                            tracing::warn!("audio reconfigure for opened device failed: {err:#}");
+                        }
+                    }
+                    mixer.requested_speaker_mode = requested.speaker_mode;
+                    mixer.discard_output = false;
+                    self.config_snapshot.store(&mixer);
+                    let mut scratch = DrainScratch::new();
+                    publish_after_mixer_update(
+                        &mut mixer,
+                        &self.published,
+                        &self.config_snapshot,
+                        &self.clock,
+                        &mut scratch,
+                        false,
+                        None,
+                        true,
+                    );
+                }
+                let prev = {
+                    let mut slot = self.device.lock().unwrap_or_else(|e| e.into_inner());
+                    slot.replace(opened)
+                };
+                self.has_device_flag.store(true, Ordering::Release);
+                // Drop any prior device outside all locks so callback joins cannot deadlock.
+                drop(prev);
+                true
+            }
+            Err(error) => {
+                if !self.warned.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        "no audio output device ({error:#}); audio runs on a virtual clock"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    /// Pauses the active hardware output device (e.g. mobile app backgrounded / interrupted).
+    pub fn pause_device(&self) {
+        if let Some(dev) = self
+            .device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            dev.pause();
+        }
+    }
+
+    /// Resumes the hardware output device, reopening it through [`DeviceOpener`] if the platform
+    /// stream was disconnected or failed to resume.
+    pub fn resume_device(&self) -> bool {
+        let needs_reopen = {
+            let mut slot = self.device.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(dev) = slot.as_mut() {
+                if !dev.is_disconnected() && dev.resume() {
+                    return true;
+                }
+                let old = slot.take();
+                self.has_device_flag.store(false, Ordering::Release);
+                drop(slot);
+                drop(old);
+                true
+            } else {
+                true
+            }
+        };
+        if needs_reopen {
+            self.open_device_if_needed()
+        } else {
+            true
+        }
+    }
+
+    /// Stops and closes the active hardware output device, falling back to virtual output.
+    pub fn shutdown_device(&self) {
+        let old = self.device.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.has_device_flag.store(false, Ordering::Release);
+        drop(old);
+        let mut mixer = self.mixer();
+        mixer.discard_output = true;
     }
 
     /// The output channels of the open device, else of the virtual device.
@@ -1977,7 +2107,6 @@ impl Engine {
 
     /// Once per frame: the listener (the virtual device's time is [`Engine::advance`]'s).
     pub fn frame(&self, packet: &AudioFramePacket) -> AudioStatus {
-        crate::state::maybe_trim_idle_models();
         let virtual_device = !self.has_device();
         // SAFETY: native_api passes a packet whose pointers are valid for this call.
         let listener_filters =
