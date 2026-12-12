@@ -1563,3 +1563,69 @@ fn editor_settings_play_mode_ram_cache_toggle_round_trip() {
     interact_at(&mut app, toggle_rect.center());
     assert!(app.bridge.pop_native_command().is_none());
 }
+
+#[test]
+fn hierarchy_click_selection_never_flickers_back_on_stale_status_snapshot() {
+    let mut app = fixture();
+    // Initial status snapshot agrees with item A ("Player").
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.phase = unbound_mcp::SessionPhase::Edit;
+        snap.selected_ids = vec!["Player".into()];
+        snap.active_selection_id = Some("Player".into());
+    });
+    let out = stable_frame(&mut app);
+    assert_eq!(app.state.selected_ids, vec!["Player"]);
+
+    // Click item B ("Main Camera") in Hierarchy.
+    let target_rect = label_rect(&out, "Main Camera");
+    interact_at(&mut app, target_rect.center());
+
+    let queued = app
+        .bridge
+        .pop_native_command()
+        .expect("Hierarchy click should enqueue EditorSelectionSet");
+    let seq = queued
+        .selection_seq
+        .expect("EditorSelectionSet must carry monotonic selection_seq");
+    assert_eq!(app.state.selected_ids, vec!["Main Camera"]);
+    assert_eq!(
+        app.state.active_selection_id.as_deref(),
+        Some("Main Camera")
+    );
+    assert!(app.bridge.has_pending_selection_command());
+
+    // Simulate next GUI frame BEFORE EditSession executes EditorSelectionSet:
+    // SharedState still carries stale item A ("Player").
+    app.sync_from_shared_and_bridge(false);
+    assert_eq!(
+        app.state.selected_ids,
+        vec!["Main Camera"],
+        "Stale ReadStatus snapshot must NEVER revert optimistic selection back to previous item"
+    );
+    assert_eq!(
+        app.state.active_selection_id.as_deref(),
+        Some("Main Camera")
+    );
+
+    // Now simulate EditSession finishing EditorSelectionSet, syncing status, and acking seq.
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.selected_ids = vec!["Main Camera".into()];
+        snap.active_selection_id = Some("Main Camera".into());
+    });
+    app.bridge.ack_selection_seq(seq);
+    assert!(!app.bridge.has_pending_selection_command());
+    app.sync_from_shared_and_bridge(false);
+    assert_eq!(app.state.selected_ids, vec!["Main Camera"]);
+
+    // Control: once acked, an external selection change (e.g. Scene View pick) applies immediately.
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.selected_ids = vec!["Follow Camera".into()];
+        snap.active_selection_id = Some("Follow Camera".into());
+    });
+    app.sync_from_shared_and_bridge(false);
+    assert_eq!(app.state.selected_ids, vec!["Follow Camera"]);
+    assert_eq!(
+        app.state.active_selection_id.as_deref(),
+        Some("Follow Camera")
+    );
+}

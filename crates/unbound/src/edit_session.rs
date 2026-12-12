@@ -252,6 +252,7 @@ impl EditSession {
             command,
             label,
             refresh,
+            selection_seq,
             ..
         } = queued;
 
@@ -409,6 +410,9 @@ impl EditSession {
             self.sync_status_from_managed();
         }
         if let Some(bridge) = self.gui_bridge.as_ref() {
+            if let Some(seq) = selection_seq {
+                bridge.ack_selection_seq(seq);
+            }
             if is_structural {
                 bridge.bump_mutation_revision();
             } else if is_inspector_only {

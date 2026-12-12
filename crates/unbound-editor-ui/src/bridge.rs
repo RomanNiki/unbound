@@ -478,6 +478,9 @@ pub struct QueuedGuiCommand {
     pub label: String,
     pub refresh: RefreshFlags,
     pub coalesce_key: Option<String>,
+    /// Monotonic sequence assigned when queuing `EditorSelectionSet` so `EditorApp` never
+    /// overwrites an optimistic local selection with a stale `ReadStatus` snapshot in flight.
+    pub selection_seq: Option<u64>,
 }
 
 /// Strongly typed native-FFI response returned directly to `EditorApp` (zero JSON / zero `ToolOutput`).
@@ -590,6 +593,8 @@ pub struct EditorBridge {
     inspector_revision: AtomicU64,
     asset_revision: AtomicU64,
     hierarchy_revision: AtomicU64,
+    selection_sent_seq: AtomicU64,
+    selection_applied_seq: AtomicU64,
     has_custom_windows: AtomicBool,
     settings_changed: AtomicBool,
     animator_changed: AtomicBool,
@@ -606,6 +611,8 @@ impl EditorBridge {
             inspector_revision: AtomicU64::new(1),
             asset_revision: AtomicU64::new(1),
             hierarchy_revision: AtomicU64::new(1),
+            selection_sent_seq: AtomicU64::new(0),
+            selection_applied_seq: AtomicU64::new(0),
             has_custom_windows: AtomicBool::new(false),
             settings_changed: AtomicBool::new(false),
             animator_changed: AtomicBool::new(false),
@@ -669,6 +676,23 @@ impl EditorBridge {
         self.has_custom_windows.store(open, Ordering::Release);
     }
 
+    /// True while at least one local `EditorSelectionSet` command has been queued by the GUI
+    /// and has not yet been applied and reflected in `SharedState`.
+    pub fn has_pending_selection_command(&self) -> bool {
+        self.selection_applied_seq.load(Ordering::Acquire)
+            < self.selection_sent_seq.load(Ordering::Acquire)
+    }
+
+    /// Marks local selection commands up through `seq` as applied and synced into `SharedState`.
+    pub fn ack_selection_seq(&self, seq: u64) {
+        self.selection_applied_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    fn next_selection_seq(&self, command: &NativeGuiCommand) -> Option<u64> {
+        matches!(command, NativeGuiCommand::EditorSelectionSet { .. })
+            .then(|| self.selection_sent_seq.fetch_add(1, Ordering::AcqRel) + 1)
+    }
+
     /// Enqueues a direct typed/binary native panel read or custom-GUI event dispatch, deduplicating
     /// identical pending read-only polls while preserving every user interaction event.
     pub fn request_native(&self, req: NativeGuiRequest) {
@@ -702,6 +726,7 @@ impl EditorBridge {
         label: impl Into<String>,
         refresh: RefreshFlags,
     ) {
+        let selection_seq = self.next_selection_seq(&command);
         let mut q = self
             .pending_commands
             .lock()
@@ -711,6 +736,7 @@ impl EditorBridge {
             label: label.into(),
             refresh,
             coalesce_key: None,
+            selection_seq,
         });
     }
 
@@ -726,6 +752,7 @@ impl EditorBridge {
     ) {
         let key = coalesce_key.into();
         let kind = command.kind_key();
+        let selection_seq = self.next_selection_seq(&command);
         let mut q = self
             .pending_commands
             .lock()
@@ -739,6 +766,9 @@ impl EditorBridge {
             {
                 existing.command = command;
                 existing.refresh.merge(refresh);
+                if selection_seq.is_some() {
+                    existing.selection_seq = selection_seq;
+                }
                 return;
             }
         }
@@ -747,6 +777,7 @@ impl EditorBridge {
             label: label.into(),
             refresh,
             coalesce_key: Some(key),
+            selection_seq,
         });
     }
 

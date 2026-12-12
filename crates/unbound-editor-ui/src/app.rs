@@ -296,6 +296,10 @@ impl EditorApp {
         }
 
         // 1. Read live engine StatusSnapshot from SharedState (cheap RwLock clone).
+        //    Check selection ack BEFORE reading the snapshot (acquire-release ordering with
+        //    EditSession::exec_native_gui_command) so a stale snapshot never clobbers an
+        //    in-flight optimistic Hierarchy selection.
+        let selection_sync_pending = self.bridge.has_pending_selection_command();
         let was_playing = self.state.status.is_playing;
         let snap = self.bridge.shared().snapshot();
         let now_playing = snap.is_playing;
@@ -391,8 +395,9 @@ impl EditorApp {
                 self.state.pivot_mode = PivotMode::from_mcp_str(pm);
             }
         }
-        if snap.selected_ids != self.state.selected_ids
-            || snap.active_selection_id != self.state.active_selection_id
+        if !selection_sync_pending
+            && (snap.selected_ids != self.state.selected_ids
+                || snap.active_selection_id != self.state.active_selection_id)
         {
             let prev_active = self.state.active_selection_id.clone();
             self.state.selected_ids = snap.selected_ids.clone();
