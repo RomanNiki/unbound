@@ -11,9 +11,10 @@ namespace Unbound.Tests
 {
     /// <summary>
     /// Verifies that loading or reloading a serialized <see cref="ScriptableObject"/> asset runs
-    /// <c>OnValidate</c> before <c>Awake</c> and <c>OnEnable</c> (matching Unity 6000.0.71f1), so
-    /// <c>[NonSerialized]</c> runtime caches initialized in <c>OnEnable</c> from serialized entries
-    /// rebuilt by <c>OnValidate</c> survive the load intact.
+    /// <c>OnValidate</c> before <c>Awake</c> and <c>OnEnable</c> (matches the Unity 6000.0.71f1
+    /// Editor, tests/projects/scriptableloadorder), so <c>[NonSerialized]</c> runtime caches
+    /// initialized in <c>OnEnable</c> from serialized entries rebuilt by <c>OnValidate</c> survive
+    /// the load intact.
     /// </summary>
     [Collection("EditorState")]
     public sealed class ScriptableObjectLoadOrderTests
@@ -144,7 +145,7 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void MultiObjectYamlFileValidatesAllObjectsBeforeCreationCallbacks()
+        public void MultiObjectYamlFileValidatesAndEnablesEachScriptableObjectInOrder()
         {
             using var _ = RegisterScript(k_RegistryScriptGuid, typeof(ValidatedRegistryAsset));
             var guid = Guid.NewGuid().ToString("N");
@@ -192,9 +193,9 @@ MonoBehaviour:
                     new[]
                     {
                         "First:OnValidate",
-                        "Second:OnValidate",
                         "First:Awake",
                         "First:OnEnable",
+                        "Second:OnValidate",
                         "Second:Awake",
                         "Second:OnEnable",
                     },

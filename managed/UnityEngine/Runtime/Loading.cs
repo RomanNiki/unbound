@@ -1923,7 +1923,8 @@ namespace Unbound.Runtime
             if (kind == "prefab" || kind == "yaml")
                 MaterialValidation.ValidateLoaded(file);
             // As the Editor: a loaded asset's behaviours and scriptable objects get OnValidate
-            // before ScriptableObject Awake/OnEnable; what they mark dirty in the file is no change
+            // before each ScriptableObject's Awake/OnEnable (matches the Unity 6000.0.71f1 Editor,
+            // tests/projects/scriptableloadorder); what they mark dirty in the file is no change
             // (tests/projects/urprendererwrites, also a prefab's behaviour).
             if (file != null && (kind == "prefab" || kind == "yaml"))
             {
@@ -1931,10 +1932,12 @@ namespace Unbound.Runtime
                 UnityEditor.EditorUtility.LoadCallbacks(objects, () =>
                 {
                     foreach (var o in objects)
-                        if (o != null && !o.m_Destroyed) ScriptMessages.Validate(o);
-                    if (runDeferredScriptableCallbacks)
-                        foreach (var o in objects)
-                            if (o is ScriptableObject so && !so.m_Destroyed) so.RunCreationCallbacks();
+                    {
+                        if (o == null || o.m_Destroyed) continue;
+                        ScriptMessages.Validate(o);
+                        if (runDeferredScriptableCallbacks && o is ScriptableObject so && !so.m_Destroyed)
+                            so.RunCreationCallbacks();
+                    }
                 });
             }
         }

@@ -1,0 +1,13 @@
+{
+  "commands": [
+    "python3 tests/projects/scriptableloadorder/run.py gate"
+  ],
+  "summary": "scriptableloadorder: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Core/ScriptableObject.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "managed/UnityEngine/Runtime/Messages.cs",
+    "tests/projects/scriptableloadorder/",
+    "tests/projects/video/"
+  ]
+}
