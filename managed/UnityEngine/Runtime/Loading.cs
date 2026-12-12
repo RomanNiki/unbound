@@ -152,7 +152,7 @@ namespace Unbound.Runtime
 
         /// <param name="created">Called once every object exists, before any data is read: assets
         /// referencing each other in a cycle resolve to these objects, filled in afterwards.</param>
-        internal static LoadedFile Build(List<YDocument> documents, string path, string guid, Kind kind, SceneData scene, Action<LoadedFile> created = null)
+        internal static LoadedFile Build(List<YDocument> documents, string path, string guid, Kind kind, SceneData scene, Action<LoadedFile> created = null, bool deferScriptableCallbacks = false)
         {
             var file = new LoadedFile { Path = path, Guid = guid };
             var gameObjects = new Dictionary<long, (GameObject Go, YDocument Doc)>();
@@ -401,14 +401,17 @@ namespace Unbound.Runtime
                 if (c is Rigidbody rb) rb.CaptureInactivePose();
 
             SetMainObject(file, kind, assets);
-            void Created()
+            if (!deferScriptableCallbacks)
             {
-                foreach (var (asset, _) in assets)
-                    if (asset is ScriptableObject so) so.RunCreationCallbacks();
+                void Created()
+                {
+                    foreach (var (asset, _) in assets)
+                        if (asset is ScriptableObject so && !so.m_Destroyed) so.RunCreationCallbacks();
+                }
+                // An asset's own load: what its Awake and OnEnable mark dirty in it is no change.
+                if (isAsset) UnityEditor.EditorUtility.LoadCallbacks(file.Objects.Values, Created);
+                else Created();
             }
-            // An asset's own load: what its Awake and OnEnable mark dirty in it is no change.
-            if (isAsset) UnityEditor.EditorUtility.LoadCallbacks(file.Objects.Values, Created);
-            else Created();
             return file;
         }
 
@@ -1817,7 +1820,7 @@ namespace Unbound.Runtime
                         finally { s_ReadingForPostprocessors.Remove(guid); }
                         if (model) LogModelImportErrors(guid);
                         using (postprocessed && model ? ModelMaterialImport.Defer(info.Path) : null)
-                            file = ObjectGraphBuilder.Build(documents, info.Path, guid, ObjectGraphBuilder.Kind.PrefabAsset, null, Publish);
+                            file = ObjectGraphBuilder.Build(documents, info.Path, guid, ObjectGraphBuilder.Kind.PrefabAsset, null, Publish, deferScriptableCallbacks: !model);
                         if (model) ModelMaterialImport.UsePipelineDefault(file);
                         // A prefab's postprocessors are its import's too (a model's whole load is).
                         using (model ? null : ImportMessages(guid))
@@ -1832,7 +1835,7 @@ namespace Unbound.Runtime
                         break;
                     }
                     case "yaml":
-                        file = ObjectGraphBuilder.Build(Native.LoadDocuments(guid), info.Path, guid, ObjectGraphBuilder.Kind.Asset, null, Publish);
+                        file = ObjectGraphBuilder.Build(Native.LoadDocuments(guid), info.Path, guid, ObjectGraphBuilder.Kind.Asset, null, Publish, deferScriptableCallbacks: true);
                         if (info.MainFileId != 0 && file.Objects.TryGetValue(info.MainFileId, out var main)) file.MainObject = main;
                         // A sprite atlas v2 is referenced by the object its importer makes, named
                         // after the asset file even when SpriteAtlasAsset.m_Name differs.
@@ -1892,7 +1895,7 @@ namespace Unbound.Runtime
                     RecordFileRoles(file);
                 }
                 s_Files[guid] = file;
-                RunPostLoadCallbacks(file, info.Kind);
+                RunPostLoadCallbacks(file, info.Kind, runDeferredScriptableCallbacks: info.Kind == "prefab" || info.Kind == "yaml");
                 read = true;
                 return file;
             }
@@ -1912,22 +1915,26 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static void RunPostLoadCallbacks(LoadedFile file, string kind)
+        internal static void RunPostLoadCallbacks(LoadedFile file, string kind, bool runDeferredScriptableCallbacks = false)
         {
             if (file != null && IsSuppressingLoadCallbacks(file.Guid)) return;
             // As the Editor: the materials of a loaded material or prefab file are validated by
             // their shaders' editors (a model's, as it imports: ModelMaterialImport).
             if (kind == "prefab" || kind == "yaml")
                 MaterialValidation.ValidateLoaded(file);
-            // As the Editor: a loaded asset's behaviours and scriptable objects get OnValidate;
-            // what it marks dirty in the file is no change (tests/projects/urprendererwrites, also a prefab's
-            // behaviour).
+            // As the Editor: a loaded asset's behaviours and scriptable objects get OnValidate
+            // before ScriptableObject Awake/OnEnable; what they mark dirty in the file is no change
+            // (tests/projects/urprendererwrites, also a prefab's behaviour).
             if (file != null && (kind == "prefab" || kind == "yaml"))
             {
                 var objects = new List<Object>(file.Objects.Values);
                 UnityEditor.EditorUtility.LoadCallbacks(objects, () =>
                 {
-                    foreach (var o in objects) ScriptMessages.Validate(o);
+                    foreach (var o in objects)
+                        if (o != null && !o.m_Destroyed) ScriptMessages.Validate(o);
+                    if (runDeferredScriptableCallbacks)
+                        foreach (var o in objects)
+                            if (o is ScriptableObject so && !so.m_Destroyed) so.RunCreationCallbacks();
                 });
             }
         }
@@ -2309,8 +2316,8 @@ namespace Unbound.Runtime
             {
                 UnityEditor.EditorUtility.LoadCallbacks(new[] { obj }, () =>
                 {
-                    so.RunCreationCallbacks();
                     ScriptMessages.Validate(so);
+                    if (!so.m_Destroyed) so.RunCreationCallbacks();
                 });
             }
             return obj;
