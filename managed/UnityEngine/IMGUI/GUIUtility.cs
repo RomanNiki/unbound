@@ -647,7 +647,6 @@ namespace UnityEngine
         public static void ScaleAroundPivot(Vector2 scale, Vector2 pivotPoint)
         {
             var m = GUI.matrix;
-            GUI.matrix = Matrix4x4.identity;
             var point = GUIClip.Unclip(pivotPoint);
             var scaling = Matrix4x4.TRS(point, Quaternion.identity, new Vector3(scale.x, scale.y, 1f)) * Matrix4x4.TRS(-point, Quaternion.identity, Vector3.one);
             GUI.matrix = scaling * m;

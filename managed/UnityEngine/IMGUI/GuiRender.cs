@@ -38,6 +38,7 @@ namespace UnityEngine
         // for that root (EditorGUIUtility.CalcContextWidth). Drawing stays within s_DrawBounds.
         static readonly Rect k_RootClip = new Rect(-10000f, -10000f, 40000f, 40000f);
         static Rect s_DrawBounds;
+        static bool s_IsContainer;
 
         static void RecomputeEnabled()
         {
@@ -54,6 +55,7 @@ namespace UnityEngine
             s_Stack.Clear();
             s_Stack.Add(new Entry { Rect = k_RootClip, Visible = k_RootClip, Offset = Vector2.zero });
             s_DrawBounds = screen;
+            s_IsContainer = false;
             s_Matrix = Matrix4x4.identity;
             s_Inverse = Matrix4x4.identity;
             s_WindowMouse = Event.current != null ? Event.current.mousePosition : default;
@@ -89,6 +91,7 @@ namespace UnityEngine
             s_Stack.Clear();
             s_Stack.Add(new Entry { Rect = clip, Visible = clip, Offset = origin });
             s_DrawBounds = clip;
+            s_IsContainer = true;
             s_Matrix = Matrix4x4.identity;
             s_Inverse = Matrix4x4.identity;
             s_WindowMouse = Event.current != null ? Event.current.mousePosition + origin : default;
@@ -102,6 +105,7 @@ namespace UnityEngine
             internal Matrix4x4 Matrix, Inverse;
             internal Vector2 WindowMouse;
             internal Rect DrawBounds;
+            internal bool IsContainer;
             internal bool Enabled;
         }
 
@@ -112,6 +116,7 @@ namespace UnityEngine
             Inverse = s_Inverse,
             WindowMouse = s_WindowMouse,
             DrawBounds = s_DrawBounds,
+            IsContainer = s_IsContainer,
             Enabled = s_Enabled,
         };
 
@@ -123,6 +128,7 @@ namespace UnityEngine
             s_Inverse = state.Inverse;
             s_WindowMouse = state.WindowMouse;
             s_DrawBounds = state.DrawBounds;
+            s_IsContainer = state.IsContainer;
             s_Enabled = state.Enabled;
         }
 
@@ -163,7 +169,7 @@ namespace UnityEngine
         static void ApplyMouse()
         {
             var e = Event.current;
-            if (e != null) e.mousePosition = Clip((Vector2)s_Inverse.MultiplyPoint(s_WindowMouse));
+            if (e != null) e.mousePosition = Clip(s_WindowMouse);
         }
 
         static Rect Intersect(Rect a, Rect b)
@@ -181,6 +187,8 @@ namespace UnityEngine
             {
                 var top = Top;
                 if (top.Visible.width <= 0f || top.Visible.height <= 0f) return Rect.zero;
+                if (s_Stack.Count == 1 && !s_IsContainer && !s_Matrix.isIdentity && top.Visible == k_RootClip)
+                    return TransformBounds(s_Inverse, top.Visible);
                 return new Rect(top.Visible.position - top.Offset, top.Visible.size);
             }
         }
@@ -192,19 +200,39 @@ namespace UnityEngine
         /// <summary>The innermost group's rect in absolute coordinates.</summary>
         internal static Rect GetTopRect() => Top.Rect;
 
-        /// <summary>The part of the innermost group that draws: its visible part within the
-        /// screen (or the container) the pass began over.</summary>
-        internal static Rect AbsoluteDrawn => Intersect(Top.Visible, s_DrawBounds);
+        /// <summary>The part of the innermost group that draws on screen: its visible rect
+        /// transformed through <see cref="GUI.matrix"/>, then intersected with the screen (or
+        /// container) draw bounds so <see cref="GUI.matrix"/> is not applied to the viewport.</summary>
+        internal static Rect ScreenDrawn
+        {
+            get
+            {
+                if (s_Stack.Count == 1 && s_IsContainer) return s_DrawBounds;
+                var visible = Top.Visible;
+                if (visible.width <= 0f || visible.height <= 0f) return Rect.zero;
+                return Intersect(ToScreen(visible), s_DrawBounds);
+            }
+        }
 
         internal static Vector2 Offset => Top.Offset;
 
-        public static Vector2 Unclip(Vector2 pos) => pos + Top.Offset;
+        public static Vector2 Unclip(Vector2 pos) => (Vector2)s_Matrix.MultiplyPoint(pos) + Top.Offset;
 
-        public static Rect Unclip(Rect rect) => new Rect(rect.position + Top.Offset, rect.size);
+        public static Rect Unclip(Rect rect)
+        {
+            var min = Unclip(rect.min);
+            var max = Unclip(rect.max);
+            return new Rect(min.x, min.y, max.x - min.x, max.y - min.y);
+        }
 
-        public static Vector2 Clip(Vector2 absolutePos) => absolutePos - Top.Offset;
+        public static Vector2 Clip(Vector2 absolutePos) => (Vector2)s_Inverse.MultiplyPoint(absolutePos) - Top.Offset;
 
-        public static Rect Clip(Rect absoluteRect) => new Rect(absoluteRect.position - Top.Offset, absoluteRect.size);
+        public static Rect Clip(Rect absoluteRect)
+        {
+            var min = Clip(absoluteRect.min);
+            var max = Clip(absoluteRect.max);
+            return new Rect(min.x, min.y, max.x - min.x, max.y - min.y);
+        }
 
         internal static Matrix4x4 GetMatrix() => s_Matrix;
 
@@ -222,9 +250,9 @@ namespace UnityEngine
             ApplyMouse();
         }
 
-        internal static Vector2 GUIToScreen(Vector2 local) => s_Matrix.MultiplyPoint(Unclip(local));
+        internal static Vector2 GUIToScreen(Vector2 local) => s_Matrix.MultiplyPoint(local + Top.Offset);
 
-        internal static Vector2 ScreenToGUI(Vector2 screen) => Clip((Vector2)s_Inverse.MultiplyPoint(screen));
+        internal static Vector2 ScreenToGUI(Vector2 screen) => (Vector2)s_Inverse.MultiplyPoint(screen) - Top.Offset;
 
         /// <summary>How far past a device pixel a coordinate still rounds down to it.</summary>
         const float PixelSnapOffset = 0.48f;
@@ -259,13 +287,15 @@ namespace UnityEngine
         }
 
         /// <summary>An absolute rect through the matrix: its bounds on the screen.</summary>
-        internal static Rect ToScreen(Rect absolute)
+        internal static Rect ToScreen(Rect absolute) => TransformBounds(s_Matrix, absolute);
+
+        static Rect TransformBounds(Matrix4x4 matrix, Rect rect)
         {
-            if (s_Matrix.isIdentity) return absolute;
-            var a = (Vector2)s_Matrix.MultiplyPoint(new Vector2(absolute.xMin, absolute.yMin));
-            var b = (Vector2)s_Matrix.MultiplyPoint(new Vector2(absolute.xMax, absolute.yMin));
-            var c = (Vector2)s_Matrix.MultiplyPoint(new Vector2(absolute.xMax, absolute.yMax));
-            var d = (Vector2)s_Matrix.MultiplyPoint(new Vector2(absolute.xMin, absolute.yMax));
+            if (matrix.isIdentity) return rect;
+            var a = (Vector2)matrix.MultiplyPoint(new Vector2(rect.xMin, rect.yMin));
+            var b = (Vector2)matrix.MultiplyPoint(new Vector2(rect.xMax, rect.yMin));
+            var c = (Vector2)matrix.MultiplyPoint(new Vector2(rect.xMax, rect.yMax));
+            var d = (Vector2)matrix.MultiplyPoint(new Vector2(rect.xMin, rect.yMax));
             return Rect.MinMaxRect(
                 Math.Min(Math.Min(a.x, b.x), Math.Min(c.x, d.x)), Math.Min(Math.Min(a.y, b.y), Math.Min(c.y, d.y)),
                 Math.Max(Math.Max(a.x, b.x), Math.Max(c.x, d.x)), Math.Max(Math.Max(a.y, b.y), Math.Max(c.y, d.y)));
@@ -404,7 +434,7 @@ namespace Unbound.Runtime
         /// <summary>Clips further drawing to a rect (in the current coordinates) as well.</summary>
         internal static void PushClip(Rect local)
         {
-            var abs = GUIClip.Unclip(local);
+            var abs = new Rect(local.position + GUIClip.Offset, local.size);
             s_ExtraClips.Add(GUIClip.ToScreen(abs));
         }
 
@@ -418,7 +448,7 @@ namespace Unbound.Runtime
         /// <summary>The clip rect on the screen (top-left pixels).</summary>
         static Rect CurrentClip()
         {
-            var clip = GUIClip.ToScreen(GUIClip.AbsoluteDrawn);
+            var clip = GUIClip.ScreenDrawn;
             foreach (var extra in s_ExtraClips)
             {
                 float x0 = Math.Max(clip.xMin, extra.xMin), y0 = Math.Max(clip.yMin, extra.yMin);
@@ -430,9 +460,8 @@ namespace Unbound.Runtime
 
         /// <summary>The batch the next triangles go to: the last one when it has the same texture,
         /// clip and shader, else a new one after it (draw order is call order).</summary>
-        static List<int> BatchFor(Texture texture, Kind kind, Material material = null)
+        static List<int> BatchFor(Texture texture, Kind kind, Rect clip, Material material = null)
         {
-            var clip = CurrentClip();
             if (s_Batches.Count > 0)
             {
                 var last = s_Batches[s_Batches.Count - 1];
@@ -453,8 +482,9 @@ namespace Unbound.Runtime
             Vector2 uvTl, Vector2 uvTr, Vector2 uvBr, Vector2 uvBl, Color32 colorTl, Color32 colorTr, Color32 colorBr, Color32 colorBl,
             Vector2 uv2, Kind kind, Material material)
         {
-            if (CurrentClip().width <= 0f) return;
-            var indices = BatchFor(texture, kind, material);
+            var clip = CurrentClip();
+            if (clip.width <= 0f || clip.height <= 0f) return;
+            var indices = BatchFor(texture, kind, clip, material);
             int start = s_Positions.Count;
             s_Positions.Add(GUIClip.GUIToScreen(tl));
             s_Positions.Add(GUIClip.GUIToScreen(tr));
@@ -505,7 +535,7 @@ namespace Unbound.Runtime
         {
             if (texture == null || !(rect.width > 0f) || !(rect.height > 0f)) return;
             var clip = CurrentClip();
-            if (clip.width <= 0f) return;
+            if (clip.width <= 0f || clip.height <= 0f) return;
             if (s_RoundedUsed == s_RoundedProperties.Count)
                 s_RoundedProperties.Add(new Dictionary<int, object>
                 {
@@ -537,7 +567,7 @@ namespace Unbound.Runtime
             s_Batches.Add(new Batch
             {
                 Texture = texture, Clip = clip, Kind = Kind.Rounded, Indices = indices,
-                ToScreen = GUIClip.GetMatrix() * Matrix4x4.Translate(GUIClip.Unclip(Vector2.zero)),
+                ToScreen = GUIClip.GetMatrix() * Matrix4x4.Translate(GUIClip.Offset),
                 FirstVertex = start, VertexCount = 4, Properties = properties,
             });
         }
@@ -551,7 +581,7 @@ namespace Unbound.Runtime
         internal static void DrawMaterialTexture(Rect rect, Texture texture, Rect uv, Color color, Material material, bool clip)
         {
             var clipRect = CurrentClip();
-            if (clip && clipRect.width <= 0f) return;
+            if (clip && (clipRect.width <= 0f || clipRect.height <= 0f)) return;
             if (s_MaterialUsed == s_MaterialProperties.Count)
             {
                 s_MaterialProperties.Add(new Dictionary<int, object>());
