@@ -3606,38 +3606,91 @@ fn scan_dir(dir: &Path, files: &mut HashMap<String, PathBuf>) {
     scan_files(dir, files, true);
 }
 
-fn scan_files(dir: &Path, files: &mut HashMap<String, PathBuf>, content_keys: bool) {
+fn collect_shader_paths(dir: &Path) -> Vec<PathBuf> {
+    use rayon::prelude::*;
+
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    // In name order: of files that declare one name, the first by path keeps the plain name
-    // (deterministic; which one Unity takes there is not measured).
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
+    let mut items: Vec<(std::ffi::OsString, PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
         if kind.is_dir() {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let lossy = name.to_string_lossy();
             // Unity ignores hidden folders and `~` folders.
-            if name.starts_with('.') || name.ends_with('~') {
+            if lossy.starts_with('.') || lossy.ends_with('~') {
                 continue;
             }
-            scan_files(&path, files, content_keys);
-        } else if path.extension().is_some_and(|e| e == "shader")
-            && let Ok(bytes) = std::fs::read(&path)
-            && let Some(name) = shader_name(&String::from_utf8_lossy(&bytes))
-        {
-            if content_keys {
-                files
-                    .entry(content_key(&name, &bytes))
-                    .or_insert(path.clone());
+            items.push((name, entry.path(), true));
+        } else {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "shader") {
+                items.push((entry.file_name(), path, false));
             }
-            files.entry(name).or_insert(path);
         }
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    // In name order: of files that declare one name, the first by path keeps the plain name
+    // (deterministic; which one Unity takes there is not measured).
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let dir_count = items.iter().filter(|(_, _, is_dir)| *is_dir).count();
+    if dir_count >= 2 {
+        // Rayon `into_par_iter().flat_map()` preserves exact sorted item order.
+        items
+            .into_par_iter()
+            .flat_map(|(_, path, is_dir)| {
+                if is_dir {
+                    collect_shader_paths(&path)
+                } else {
+                    vec![path]
+                }
+            })
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for (_, path, is_dir) in items {
+            if is_dir {
+                out.extend(collect_shader_paths(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
+    }
+}
+
+fn scan_files(dir: &Path, files: &mut HashMap<String, PathBuf>, content_keys: bool) {
+    use rayon::prelude::*;
+
+    let paths = collect_shader_paths(dir);
+    if paths.is_empty() {
+        return;
+    }
+    let read_entry = |path: PathBuf| -> Option<(String, Option<String>, PathBuf)> {
+        let bytes = std::fs::read(&path).ok()?;
+        let name = match std::str::from_utf8(&bytes) {
+            Ok(text) => shader_name(text)?,
+            Err(_) => shader_name(&String::from_utf8_lossy(&bytes))?,
+        };
+        let key = content_keys.then(|| content_key(&name, &bytes));
+        Some((name, key, path))
+    };
+    let parsed: Vec<_> = if paths.len() >= 4 {
+        paths.into_par_iter().filter_map(read_entry).collect()
+    } else {
+        paths.into_iter().filter_map(read_entry).collect()
+    };
+    for (name, key, path) in parsed {
+        if let Some(key) = key {
+            files.entry(key).or_insert_with(|| path.clone());
+        }
+        files.entry(name).or_insert(path);
     }
 }
 

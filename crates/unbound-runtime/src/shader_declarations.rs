@@ -105,7 +105,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 4;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 5;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -347,7 +347,10 @@ fn stamp(files: &[PathBuf]) -> Option<Stamp> {
 
 const SOURCE_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const DECL_BLOB_MAGIC: &[u8; 4] = b"UBSD";
+const PASSES_BLOB_MAGIC: &[u8; 4] = b"UBSP";
+
+#[derive(Debug, Clone)]
 struct CachedShaderDeclaration {
     deps: Deps,
     project_lookups: Vec<(String, Option<PathBuf>)>,
@@ -355,11 +358,115 @@ struct CachedShaderDeclaration {
     reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
+struct CachedShaderDeclarationHeader<'a> {
+    deps: std::borrow::Cow<'a, Deps>,
+    project_lookups: std::borrow::Cow<'a, [(String, Option<PathBuf>)]>,
+    reason: std::borrow::Cow<'a, str>,
+}
+
+#[derive(Debug, Clone)]
 struct CachedShaderPasses {
     deps: Deps,
     lookups: Vec<(String, Option<PathBuf>)>,
     answer: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedShaderPassesHeader<'a> {
+    deps: std::borrow::Cow<'a, Deps>,
+    lookups: std::borrow::Cow<'a, [(String, Option<PathBuf>)]>,
+}
+
+fn write_framed_cache<H: Serialize>(
+    path: &Path,
+    magic: &[u8; 4],
+    header: &H,
+    answer: &str,
+) -> bool {
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(header_bytes) = serde_json::to_vec(header) else {
+        return false;
+    };
+    let Ok(header_len) = u32::try_from(header_bytes.len()) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(12 + header_bytes.len() + answer.len());
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&DECLARATIONS_CACHE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&header_len.to_le_bytes());
+    buf.extend_from_slice(&header_bytes);
+    buf.extend_from_slice(answer.as_bytes());
+    let seq = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    if std::fs::write(&temp, &buf).is_err() || std::fs::rename(&temp, path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return false;
+    }
+    true
+}
+
+fn read_framed_cache<H: for<'de> Deserialize<'de>>(
+    path: &Path,
+    magic: &[u8; 4],
+) -> Option<(H, String)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 12 || &bytes[0..4] != magic {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != DECLARATIONS_CACHE_VERSION {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let body_start = 12usize.checked_add(header_len)?;
+    if body_start > bytes.len() {
+        return None;
+    }
+    let header: H = serde_json::from_slice(&bytes[12..body_start]).ok()?;
+    let answer = String::from_utf8(bytes[body_start..].to_vec()).ok()?;
+    Some((header, answer))
+}
+
+fn read_cached_declaration(path: &Path) -> Option<CachedShaderDeclaration> {
+    let (header, answer): (CachedShaderDeclarationHeader<'static>, String) =
+        read_framed_cache(path, DECL_BLOB_MAGIC)?;
+    Some(CachedShaderDeclaration {
+        deps: header.deps.into_owned(),
+        project_lookups: header.project_lookups.into_owned(),
+        answer,
+        reason: header.reason.into_owned(),
+    })
+}
+
+fn write_cached_declaration(path: &Path, entry: &CachedShaderDeclaration) -> bool {
+    let header = CachedShaderDeclarationHeader {
+        deps: std::borrow::Cow::Borrowed(&entry.deps),
+        project_lookups: std::borrow::Cow::Borrowed(&entry.project_lookups),
+        reason: std::borrow::Cow::Borrowed(&entry.reason),
+    };
+    write_framed_cache(path, DECL_BLOB_MAGIC, &header, &entry.answer)
+}
+
+fn read_cached_passes(path: &Path) -> Option<CachedShaderPasses> {
+    let (header, answer): (CachedShaderPassesHeader<'static>, String) =
+        read_framed_cache(path, PASSES_BLOB_MAGIC)?;
+    Some(CachedShaderPasses {
+        deps: header.deps.into_owned(),
+        lookups: header.lookups.into_owned(),
+        answer,
+    })
+}
+
+fn write_cached_passes(path: &Path, entry: &CachedShaderPasses) -> bool {
+    let header = CachedShaderPassesHeader {
+        deps: std::borrow::Cow::Borrowed(&entry.deps),
+        lookups: std::borrow::Cow::Borrowed(&entry.lookups),
+    };
+    write_framed_cache(path, PASSES_BLOB_MAGIC, &header, &entry.answer)
 }
 
 struct EvalTracker {
@@ -384,8 +491,9 @@ impl EvalTracker {
     }
 
     fn record_file(&mut self, path: &Path, hashes: &mut FileHashCache) {
-        if let Some(hash) = hashes.hash_file(path) {
-            self.deps.record_resolved_hash(path.to_path_buf(), hash);
+        if let Some((hash, stamp)) = hashes.hash_file_with_stamp(path) {
+            self.deps
+                .record_resolved_hash_with_stamp(path.to_path_buf(), hash, stamp);
         } else {
             self.cacheable = false;
         }
@@ -482,6 +590,7 @@ struct State {
     sources_failed: Option<(Instant, Unknown)>,
     compiler: Option<unbound_shaders::ShaderCompiler>,
     file_hashes: FileHashCache,
+    declarations_cache_dir: Option<Option<PathBuf>>,
     shader_decl_mem: HashMap<String, CachedShaderDeclaration>,
     shader_passes_mem: HashMap<(String, String), CachedShaderPasses>,
     kernel_threads_mem: HashMap<(PathBuf, String, Vec<String>), ([u32; 3], Deps)>,
@@ -1247,36 +1356,67 @@ impl State {
         Value::Array(msgs)
     }
 
-    fn declaration_entry_valid(
-        &mut self,
+    fn cache_dir(&mut self, inputs: &Inputs) -> Option<PathBuf> {
+        self.declarations_cache_dir
+            .get_or_insert_with(|| declarations_cache_dir(inputs))
+            .clone()
+    }
+
+    fn declaration_entry_valid_parts(
+        file_hashes: &mut FileHashCache,
+        project: &mut Option<ShaderIndex>,
         inputs: &Inputs,
         entry: &CachedShaderDeclaration,
     ) -> bool {
-        if !self.file_hashes.deps_valid(&entry.deps) {
+        if !file_hashes.deps_valid(&entry.deps) {
             return false;
         }
-        for (shader_name, expected_path) in &entry.project_lookups {
-            let actual_path = self.project(inputs).path_of(shader_name);
-            if actual_path != expected_path.as_ref() {
-                return false;
+        if !entry.project_lookups.is_empty() {
+            let idx = project.get_or_insert_with(|| {
+                ShaderIndex::scan_with(
+                    &inputs.project_roots,
+                    selection_rules(inputs.rules),
+                    Some(unbound_project::is_unbound_dir),
+                )
+            });
+            for (shader_name, expected_path) in &entry.project_lookups {
+                let actual_path = idx.path_of(shader_name);
+                if actual_path != expected_path.as_ref() {
+                    return false;
+                }
             }
         }
         true
     }
 
+    fn declaration_entry_valid(
+        &mut self,
+        inputs: &Inputs,
+        entry: &CachedShaderDeclaration,
+    ) -> bool {
+        Self::declaration_entry_valid_parts(&mut self.file_hashes, &mut self.project, inputs, entry)
+    }
+
     fn describe_cached(&mut self, inputs: &Inputs, name: &str) -> String {
         if !name.is_empty() {
-            if let Some(cached) = self.shader_decl_mem.get(name).cloned()
-                && self.declaration_entry_valid(inputs, &cached)
+            if let Some(cached) = self.shader_decl_mem.get(name)
+                && Self::declaration_entry_valid_parts(
+                    &mut self.file_hashes,
+                    &mut self.project,
+                    inputs,
+                    cached,
+                )
             {
-                self.warn_reason(&cached.reason);
-                return cached.answer;
+                let answer = cached.answer.clone();
+                let reason = cached.reason.clone();
+                self.warn_reason(&reason);
+                return answer;
             }
-            let cache_path = declarations_cache_dir(inputs)
-                .map(|dir| dir.join(format!("sd-{}.json", shader_declaration_key(inputs, name))));
+            let cache_path = self
+                .cache_dir(inputs)
+                .map(|dir| dir.join(format!("sd-{}.bin", shader_declaration_key(inputs, name))));
             if let Some(path) = &cache_path
-                && let Some(cached) =
-                    unbound_shaders::precache::read_json::<CachedShaderDeclaration>(path)
+                && let Some(cached) = read_cached_declaration(path)
                 && self.declaration_entry_valid(inputs, &cached)
             {
                 self.warn_reason(&cached.reason);
@@ -1301,7 +1441,7 @@ impl State {
                     reason,
                 };
                 if let Some(path) = &cache_path {
-                    unbound_shaders::precache::write_json(path, &entry);
+                    write_cached_declaration(path, &entry);
                 }
                 self.shader_decl_mem.insert(name.to_string(), entry);
             }
@@ -1429,27 +1569,27 @@ impl State {
 
         let mut recorder = DepRecorder::default();
         for path in lookups.values().flatten() {
-            let hash = self.file_hashes.hash_file(path)?;
-            recorder.record_resolved_hash(path.clone(), hash);
+            let (hash, stamp) = self.file_hashes.hash_file_with_stamp(path)?;
+            recorder.record_resolved_hash_with_stamp(path.clone(), hash, stamp);
         }
         Some((recorder.into_deps(), lookups.into_iter().collect()))
     }
 
     fn shader_passes_cached(&mut self, inputs: &Inputs, shader: &str, pipeline: &str) -> String {
         let mem_key = (shader.to_string(), pipeline.to_string());
-        if let Some(cached) = self.shader_passes_mem.get(&mem_key).cloned()
+        if let Some(cached) = self.shader_passes_mem.get(&mem_key)
             && self.file_hashes.deps_valid(&cached.deps)
         {
-            return cached.answer;
+            return cached.answer.clone();
         }
-        let cache_path = declarations_cache_dir(inputs).map(|dir| {
+        let cache_path = self.cache_dir(inputs).map(|dir| {
             dir.join(format!(
-                "sp-{}.json",
+                "sp-{}.bin",
                 shader_passes_key(inputs, shader, pipeline)
             ))
         });
         if let Some(path) = &cache_path
-            && let Some(cached) = unbound_shaders::precache::read_json::<CachedShaderPasses>(path)
+            && let Some(cached) = read_cached_passes(path)
             && self.passes_entry_valid(inputs, pipeline, &cached)
         {
             let answer = cached.answer.clone();
@@ -1468,7 +1608,7 @@ impl State {
                 answer: answer.clone(),
             };
             if let Some(path) = &cache_path {
-                unbound_shaders::precache::write_json(path, &entry);
+                write_cached_passes(path, &entry);
             }
             self.shader_passes_mem.insert(mem_key, entry);
         }

@@ -27,10 +27,23 @@ use std::{
 /// coarse filesystem timestamp tick can never produce a stale hit.
 const STABLE_AGE: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified_secs: u64,
+    pub modified_nanos: u32,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub dev: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDep {
     pub path: PathBuf,
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,19 +56,39 @@ pub struct Deps {
 /// candidate path that was probed and not found during one or more preprocessing passes.
 #[derive(Default)]
 pub struct DepRecorder {
-    resolved: BTreeMap<PathBuf, String>,
+    resolved: BTreeMap<PathBuf, (String, Option<FileStamp>)>,
     absent: BTreeSet<PathBuf>,
 }
 
 impl DepRecorder {
     pub fn record_resolved(&mut self, path: PathBuf, content_bytes: &[u8]) {
-        self.resolved
-            .entry(path)
-            .or_insert_with(|| blake3::hash(content_bytes).to_hex().to_string());
+        self.resolved.entry(path.clone()).or_insert_with(|| {
+            let stamp = FileMeta::inspect(&path)
+                .flatten()
+                .filter(|m| m.len == content_bytes.len() as u64)
+                .and_then(FileMeta::to_stamp);
+            (blake3::hash(content_bytes).to_hex().to_string(), stamp)
+        });
     }
 
     pub fn record_resolved_hash(&mut self, path: PathBuf, hash: String) {
-        self.resolved.entry(path).or_insert(hash);
+        self.resolved.entry(path).or_insert((hash, None));
+    }
+
+    pub fn record_resolved_hash_with_stamp(
+        &mut self,
+        path: PathBuf,
+        hash: String,
+        stamp: Option<FileStamp>,
+    ) {
+        self.resolved
+            .entry(path)
+            .and_modify(|(_, existing_stamp)| {
+                if existing_stamp.is_none() {
+                    *existing_stamp = stamp;
+                }
+            })
+            .or_insert((hash, stamp));
     }
 
     pub fn record_absent(&mut self, path: PathBuf) {
@@ -64,7 +97,7 @@ impl DepRecorder {
 
     pub fn merge(&mut self, deps: &Deps) {
         for dep in &deps.files {
-            self.record_resolved_hash(dep.path.clone(), dep.hash.clone());
+            self.record_resolved_hash_with_stamp(dep.path.clone(), dep.hash.clone(), dep.stamp);
         }
         for path in &deps.absent {
             self.absent.insert(path.clone());
@@ -76,7 +109,7 @@ impl DepRecorder {
             files: self
                 .resolved
                 .into_iter()
-                .map(|(path, hash)| FileDep { path, hash })
+                .map(|(path, (hash, stamp))| FileDep { path, hash, stamp })
                 .collect(),
             absent: self.absent.into_iter().collect(),
         }
@@ -132,6 +165,19 @@ struct FileMeta {
 }
 
 impl FileMeta {
+    fn to_stamp(self) -> Option<FileStamp> {
+        let dur = self.modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        Some(FileStamp {
+            len: self.len,
+            modified_secs: dur.as_secs(),
+            modified_nanos: dur.subsec_nanos(),
+            #[cfg(unix)]
+            ino: self.ino,
+            #[cfg(unix)]
+            dev: self.dev,
+        })
+    }
+
     /// Reads file metadata if `path` is a regular file, returning `(stable_meta)` where `Some`
     /// means the file is at least [`STABLE_AGE`] old and eligible for metadata-only reuse.
     fn inspect(path: &Path) -> Option<Option<FileMeta>> {
@@ -194,30 +240,29 @@ impl FileHashCache {
     /// Computes (or reuses, when older than [`STABLE_AGE`] with matching metadata) the BLAKE3 hex
     /// hash of `path`, returning `None` if `path` is missing, not a regular file, or unreadable.
     pub fn hash_file(&mut self, path: &Path) -> Option<String> {
-        self.current_hash(path).map(std::borrow::Cow::into_owned)
+        self.hash_file_with_stamp(path).map(|(hash, _)| hash)
     }
 
-    fn current_hash(&mut self, path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    /// Computes (or reuses) the BLAKE3 hex hash of `path` together with its persisted [`FileStamp`]
+    /// when the file was already at least [`STABLE_AGE`] old at hash time.
+    pub fn hash_file_with_stamp(&mut self, path: &Path) -> Option<(String, Option<FileStamp>)> {
         let Some(stable_meta) = FileMeta::inspect(path) else {
             self.entries.remove(path);
             return None;
         };
         if let Some(meta) = stable_meta
-            && self
-                .entries
-                .get(path)
-                .is_some_and(|cached| cached.meta == meta)
+            && let Some(cached) = self.entries.get(path)
+            && cached.meta == meta
         {
-            return Some(std::borrow::Cow::Borrowed(
-                self.entries.get(path).unwrap().hash.as_str(),
-            ));
+            return Some((cached.hash.clone(), meta.to_stamp()));
         }
         let Ok(bytes) = std::fs::read(path) else {
             self.entries.remove(path);
             return None;
         };
         let hash = blake3::hash(&bytes).to_hex().to_string();
-        if let Some(meta) = stable_meta {
+        let confirmed_meta = stable_meta.filter(|m| m.len == bytes.len() as u64);
+        if let Some(meta) = confirmed_meta {
             self.entries.insert(
                 path.to_path_buf(),
                 CachedFileHash {
@@ -225,15 +270,54 @@ impl FileHashCache {
                     hash: hash.clone(),
                 },
             );
+            Some((hash, meta.to_stamp()))
         } else {
             self.entries.remove(path);
+            Some((hash, None))
         }
-        Some(std::borrow::Cow::Owned(hash))
     }
 
     fn matches(&mut self, dep: &FileDep) -> bool {
-        self.current_hash(&dep.path)
-            .is_some_and(|hash| hash.as_ref() == dep.hash)
+        let Some(stable_meta) = FileMeta::inspect(&dep.path) else {
+            self.entries.remove(&dep.path);
+            return false;
+        };
+        if let Some(meta) = stable_meta {
+            if let Some(cached) = self.entries.get(&dep.path)
+                && cached.meta == meta
+            {
+                return cached.hash == dep.hash;
+            }
+            if let Some(saved) = dep.stamp
+                && meta.to_stamp() == Some(saved)
+            {
+                self.entries.insert(
+                    dep.path.clone(),
+                    CachedFileHash {
+                        meta,
+                        hash: dep.hash.clone(),
+                    },
+                );
+                return true;
+            }
+        }
+        let Ok(bytes) = std::fs::read(&dep.path) else {
+            self.entries.remove(&dep.path);
+            return false;
+        };
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        if let Some(meta) = stable_meta.filter(|m| m.len == bytes.len() as u64) {
+            self.entries.insert(
+                dep.path.clone(),
+                CachedFileHash {
+                    meta,
+                    hash: hash.clone(),
+                },
+            );
+        } else {
+            self.entries.remove(&dep.path);
+        }
+        hash == dep.hash
     }
 }
 
