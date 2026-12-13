@@ -117,6 +117,8 @@ struct ManagedBridgeState {
     pending_touch_frames: VecDeque<TouchFrame>,
 }
 
+const MAX_PENDING_TOUCH_FRAMES: usize = 32;
+
 impl Default for ManagedBridgeState {
     fn default() -> Self {
         Self {
@@ -124,7 +126,7 @@ impl Default for ManagedBridgeState {
             booted: false,
             native_log_sink: None,
             snapshot: FrameSnapshot::default(),
-            pending_touch_frames: VecDeque::with_capacity(8),
+            pending_touch_frames: VecDeque::with_capacity(MAX_PENDING_TOUCH_FRAMES),
         }
     }
 }
@@ -342,7 +344,8 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 /// If UIKit delivers both `Began` (0) and `Ended`/`Canceled` (3/4) before the next `CADisplayLink`
 /// tick (common for fast taps), both snapshots are queued in order so Unity's `EventSystem` always
 /// observes `TouchPhase.Began` on one frame and `TouchPhase.Ended` on the next frame.
-/// Coalesced intermediate `Moved` snapshots accumulate `delta_x`/`delta_y` per `finger_id`.
+/// Coalesced intermediate `Moved`/`Stationary` snapshots accumulate `delta_x`/`delta_y` per
+/// `finger_id` without ever overwriting an edge snapshot (`Began`/`Ended`/`Canceled`).
 pub fn set_touches(touches: &[IosTouchPoint]) {
     let mut state = bridge()
         .lock()
@@ -352,16 +355,12 @@ pub fn set_touches(touches: &[IosTouchPoint]) {
         list.iter()
             .any(|t| t.phase == 0 || t.phase == 3 || t.phase == 4)
     };
-    let push_new = match state.pending_touch_frames.back() {
-        Some(last) => {
-            (has_edge(last.as_slice()) || has_edge(incoming.as_slice()))
-                && state.pending_touch_frames.len() < 8
-        }
-        None => true,
-    };
-    if push_new {
-        state.pending_touch_frames.push_back(incoming);
-    } else if let Some(last) = state.pending_touch_frames.back_mut() {
+    let incoming_has_edge = has_edge(incoming.as_slice());
+    let can_coalesce = state
+        .pending_touch_frames
+        .back()
+        .is_some_and(|last| !has_edge(last.as_slice()) && !incoming_has_edge);
+    if can_coalesce && let Some(last) = state.pending_touch_frames.back_mut() {
         let mut merged = incoming;
         for pt in &mut merged.points[..merged.count] {
             if let Some(prev) = last.as_slice().iter().find(|p| p.finger_id == pt.finger_id) {
@@ -374,7 +373,23 @@ pub fn set_touches(touches: &[IosTouchPoint]) {
             }
         }
         *last = merged;
+        return;
     }
+
+    if state.pending_touch_frames.len() >= MAX_PENDING_TOUCH_FRAMES {
+        // Evict the oldest non-edge intermediate frame first so Began/Ended/Canceled transitions
+        // are never overwritten or dropped under burst input during a slow frame.
+        if let Some(idx) = state
+            .pending_touch_frames
+            .iter()
+            .position(|f| !has_edge(f.as_slice()))
+        {
+            state.pending_touch_frames.remove(idx);
+        } else {
+            state.pending_touch_frames.pop_front();
+        }
+    }
+    state.pending_touch_frames.push_back(incoming);
 }
 
 /// Advances the managed runtime by one frame (`Start`, `FixedUpdate`, `Update`, `Coroutines`, `LateUpdate`).
@@ -807,6 +822,64 @@ mod tests {
         assert!((dt - 0.017).abs() < 1e-5);
 
         update_display_metrics_from_insets(1179, 2556, 3.0, 460.0, 0.0, 0.0, 0.0, 0.0, 1, 0);
+        shutdown_managed();
+    }
+
+    #[test]
+    fn burst_taps_beyond_eight_snapshots_never_overwrite_began_or_ended_edges() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        OBSERVED_PHASES.lock().unwrap().clear();
+
+        register_hooks(IosManagedHooks {
+            boot: Some(fake_boot),
+            tick: Some(record_touch_phase_tick),
+            send_message: None,
+            lifecycle: None,
+            shutdown: Some(fake_shutdown),
+        });
+        unsafe {
+            assert_eq!(
+                boot_managed(
+                    c"/tmp/Data".as_ptr(),
+                    c"/tmp/Docs".as_ptr(),
+                    c"/tmp/Cache".as_ptr(),
+                    std::ptr::null(),
+                ),
+                0
+            );
+        }
+
+        // Push 6 quick taps (12 edge snapshots: Began/Ended pairs) before any CADisplayLink tick.
+        // Previously the queue capped at 8 and overwrote the trailing edge frame, dropping taps.
+        for tap in 0..6 {
+            let x = 100.0 + tap as f32 * 50.0;
+            set_touches(&[IosTouchPoint {
+                finger_id: tap,
+                pos_x: x,
+                pos_y: 400.0,
+                raw_pos_x: x,
+                raw_pos_y: 400.0,
+                phase: 0, // Began
+                ..Default::default()
+            }]);
+            set_touches(&[IosTouchPoint {
+                finger_id: tap,
+                pos_x: x,
+                pos_y: 400.0,
+                raw_pos_x: x,
+                raw_pos_y: 400.0,
+                phase: 3, // Ended
+                ..Default::default()
+            }]);
+        }
+
+        for _ in 0..13 {
+            assert_eq!(tick_managed(1.0 / 60.0), 0);
+        }
+
+        let phases = OBSERVED_PHASES.lock().unwrap().clone();
+        assert_eq!(phases, vec![0, 3, 0, 3, 0, 3, 0, 3, 0, 3, 0, 3, -1]);
+
         shutdown_managed();
     }
 }

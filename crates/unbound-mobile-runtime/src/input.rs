@@ -1,7 +1,7 @@
 //! Shared mobile input queues (multi-touch, hardware keys), target frame rate, display cutout
 //! and `Screen.safeArea` coordinate transforms for Android and iOS.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const MAX_IOS_TOUCHES: usize = 16;
@@ -90,6 +90,8 @@ pub struct MobileKeyEvent {
 
 static TOUCH_QUEUE: OnceLock<Mutex<Vec<MobileTouchEvent>>> = OnceLock::new();
 static KEY_QUEUE: OnceLock<Mutex<Vec<MobileKeyEvent>>> = OnceLock::new();
+static TOUCH_PENDING: AtomicUsize = AtomicUsize::new(0);
+static KEY_PENDING: AtomicUsize = AtomicUsize::new(0);
 static TARGET_FRAME_RATE: AtomicI32 = AtomicI32::new(-1);
 static BACK_BUTTON_LEAVES_APP: AtomicBool = AtomicBool::new(false);
 
@@ -109,12 +111,13 @@ pub fn push_touch_event(finger_id: i32, phase: i32, x: f32, y: f32) {
             x,
             y,
         });
+        TOUCH_PENDING.store(q.len(), Ordering::Release);
     }
 }
 
 /// Drains up to `out.len()` queued touch events into `out`, returning the count written.
 pub fn poll_touch_events(out: &mut [MobileTouchEvent]) -> usize {
-    if out.is_empty() {
+    if out.is_empty() || TOUCH_PENDING.load(Ordering::Acquire) == 0 {
         return 0;
     }
     let Ok(mut q) = touch_queue().lock() else {
@@ -125,6 +128,7 @@ pub fn poll_touch_events(out: &mut [MobileTouchEvent]) -> usize {
         out[..n].copy_from_slice(&q[..n]);
         q.drain(..n);
     }
+    TOUCH_PENDING.store(q.len(), Ordering::Release);
     n
 }
 
@@ -137,12 +141,13 @@ pub fn push_key_event(key_code: i32, pressed: bool) {
             key_code,
             pressed: i32::from(pressed),
         });
+        KEY_PENDING.store(q.len(), Ordering::Release);
     }
 }
 
 /// Drains up to `out.len()` queued hardware key events into `out`, returning the count written.
 pub fn poll_key_events(out: &mut [MobileKeyEvent]) -> usize {
-    if out.is_empty() {
+    if out.is_empty() || KEY_PENDING.load(Ordering::Acquire) == 0 {
         return 0;
     }
     let Ok(mut q) = key_queue().lock() else {
@@ -153,6 +158,7 @@ pub fn poll_key_events(out: &mut [MobileKeyEvent]) -> usize {
         out[..n].copy_from_slice(&q[..n]);
         q.drain(..n);
     }
+    KEY_PENDING.store(q.len(), Ordering::Release);
     n
 }
 
@@ -337,9 +343,192 @@ pub fn compute_ios_safe_area_and_cutouts(
     (safe_area, cutouts, count)
 }
 
+/// Converts a top-left logical point `(logical_x, logical_y)` inside a view with bounds
+/// `(view_origin_x, view_origin_y, view_w_pt, view_h_pt)` into Unity bottom-left physical pixel
+/// coordinates for a drawable of size `(drawable_w_px, drawable_h_px)`.
+///
+/// When both view bounds and drawable size are valid, scales linearly by
+/// `(drawable_w_px / view_w_pt, drawable_h_px / view_h_pt)` so touch positions stay exact across
+/// 1x, 2x, 3x, and fractional Retina `nativeScale` factors (or scaled drawables); otherwise falls
+/// back to `fallback_scale`.
+#[allow(clippy::too_many_arguments)]
+pub fn logical_point_to_unity_pixels(
+    logical_x: f32,
+    logical_y: f32,
+    view_origin_x: f32,
+    view_origin_y: f32,
+    view_w_pt: f32,
+    view_h_pt: f32,
+    drawable_w_px: f32,
+    drawable_h_px: f32,
+    fallback_scale: f32,
+) -> (f32, f32) {
+    let lx = if logical_x.is_finite() {
+        logical_x
+    } else {
+        0.0
+    };
+    let ly = if logical_y.is_finite() {
+        logical_y
+    } else {
+        0.0
+    };
+    let ox = if view_origin_x.is_finite() {
+        view_origin_x
+    } else {
+        0.0
+    };
+    let oy = if view_origin_y.is_finite() {
+        view_origin_y
+    } else {
+        0.0
+    };
+    let safe_scale = if fallback_scale > 0.0 && fallback_scale.is_finite() {
+        fallback_scale
+    } else {
+        1.0
+    };
+    let (scale_x, scale_y, height_px): (f64, f64, f64) = if view_w_pt > 0.0
+        && view_w_pt.is_finite()
+        && view_h_pt > 0.0
+        && view_h_pt.is_finite()
+        && drawable_w_px > 0.0
+        && drawable_w_px.is_finite()
+        && drawable_h_px > 0.0
+        && drawable_h_px.is_finite()
+    {
+        (
+            f64::from(drawable_w_px) / f64::from(view_w_pt),
+            f64::from(drawable_h_px) / f64::from(view_h_pt),
+            f64::from(drawable_h_px),
+        )
+    } else {
+        let h = if view_h_pt > 0.0 && view_h_pt.is_finite() {
+            (f64::from(view_h_pt) * f64::from(safe_scale)).max(1.0)
+        } else if drawable_h_px > 0.0 && drawable_h_px.is_finite() {
+            f64::from(drawable_h_px)
+        } else {
+            1.0
+        };
+        (f64::from(safe_scale), f64::from(safe_scale), h)
+    };
+    let px = ((f64::from(lx) - f64::from(ox)) * scale_x) as f32;
+    let py = (height_px - (f64::from(ly) - f64::from(oy)) * scale_y) as f32;
+    (px, py)
+}
+
+/// Scales top-left platform view pixel coordinates `(raw_x, raw_y)` into swapchain surface pixel
+/// coordinates when `view_size != surface_size` (e.g. Android orientation transition or scaled
+/// surface). Identity when sizes match or view size is zero.
+pub fn scale_view_to_surface_pixels(
+    raw_x: f32,
+    raw_y: f32,
+    view_w: u32,
+    view_h: u32,
+    surface_w: u32,
+    surface_h: u32,
+) -> (f32, f32) {
+    let x = if raw_x.is_finite() { raw_x } else { 0.0 };
+    let y = if raw_y.is_finite() { raw_y } else { 0.0 };
+    if view_w == 0
+        || view_h == 0
+        || surface_w == 0
+        || surface_h == 0
+        || (view_w == surface_w && view_h == surface_h)
+    {
+        return (x, y);
+    }
+    let sx = surface_w as f32 / view_w as f32;
+    let sy = surface_h as f32 / view_h as f32;
+    (x * sx, y * sy)
+}
+
+/// Converts top-left physical pixel coordinates `(x, y)` to Unity bottom-left screen pixels.
+pub fn top_left_pixels_to_unity_bottom_left(x: f32, y: f32, screen_h: f32) -> (f32, f32) {
+    let sx = if x.is_finite() { x } else { 0.0 };
+    let sy = if y.is_finite() { y } else { 0.0 };
+    let sh = if screen_h > 0.0 && screen_h.is_finite() {
+        screen_h
+    } else {
+        1.0
+    };
+    (sx, sh - sy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_point_to_unity_pixels_handles_1x_2x_3x_and_fractional_scales() {
+        // 1x: 320x480 pt -> 320x480 px
+        let (x, y) =
+            logical_point_to_unity_pixels(160.0, 120.0, 0.0, 0.0, 320.0, 480.0, 320.0, 480.0, 1.0);
+        assert_eq!((x, y), (160.0, 360.0));
+
+        // 2x Retina: 375x667 pt -> 750x1334 px; top-left (0,0) -> (0,1334), bottom-right -> (750,0)
+        assert_eq!(
+            logical_point_to_unity_pixels(0.0, 0.0, 0.0, 0.0, 375.0, 667.0, 750.0, 1334.0, 2.0),
+            (0.0, 1334.0)
+        );
+        assert_eq!(
+            logical_point_to_unity_pixels(375.0, 667.0, 0.0, 0.0, 375.0, 667.0, 750.0, 1334.0, 2.0),
+            (750.0, 0.0)
+        );
+
+        // 3x Retina (iPhone 16 portrait 393x852 pt -> 1179x2556 px): center tap hits exact center
+        let (cx, cy) = logical_point_to_unity_pixels(
+            196.5, 426.0, 0.0, 0.0, 393.0, 852.0, 1179.0, 2556.0, 3.0,
+        );
+        assert!((cx - 589.5).abs() < 1e-4);
+        assert!((cy - 1278.0).abs() < 1e-4);
+
+        // Fractional nativeScale (e.g. 414x736 pt -> 1080x1920 px): bottom-right lands exactly on (1080, 0)
+        let (fx, fy) = logical_point_to_unity_pixels(
+            414.0, 736.0, 0.0, 0.0, 414.0, 736.0, 1080.0, 1920.0, 2.6087,
+        );
+        assert!((fx - 1080.0).abs() < 1e-4);
+        assert!(fy.abs() < 1e-4);
+
+        // Delta upward in UIKit (y decreases by 10pt at 3x) -> +30px in Unity bottom-left space
+        let (_, y0) = logical_point_to_unity_pixels(
+            100.0, 200.0, 0.0, 0.0, 393.0, 852.0, 1179.0, 2556.0, 3.0,
+        );
+        let (_, y1) = logical_point_to_unity_pixels(
+            100.0, 190.0, 0.0, 0.0, 393.0, 852.0, 1179.0, 2556.0, 3.0,
+        );
+        assert!(((y1 - y0) - 30.0).abs() < 1e-4);
+
+        // Non-finite guard
+        let (nx, ny) = logical_point_to_unity_pixels(
+            f32::NAN,
+            f32::INFINITY,
+            0.0,
+            0.0,
+            393.0,
+            852.0,
+            1179.0,
+            2556.0,
+            3.0,
+        );
+        assert!(nx.is_finite() && ny.is_finite());
+    }
+
+    #[test]
+    fn android_view_to_surface_scaling_and_y_flip() {
+        // Identity when view == surface
+        assert_eq!(
+            scale_view_to_surface_pixels(540.0, 480.0, 1080, 2400, 1080, 2400),
+            (540.0, 480.0)
+        );
+        // Scaled surface (e.g. 0.5x backbuffer 540x1200 for 1080x2400 view)
+        let (sx, sy) = scale_view_to_surface_pixels(540.0, 480.0, 1080, 2400, 540, 1200);
+        assert!((sx - 270.0).abs() < 1e-4);
+        assert!((sy - 240.0).abs() < 1e-4);
+        let (ux, uy) = top_left_pixels_to_unity_bottom_left(sx, sy, 1200.0);
+        assert!((ux - 270.0).abs() < 1e-4);
+        assert!((uy - 960.0).abs() < 1e-4);
+    }
 
     #[test]
     fn android_safe_area_and_cutout_flip_top_left_to_bottom_left() {

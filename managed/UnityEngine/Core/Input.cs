@@ -280,7 +280,7 @@ namespace UnityEngine
         public static ScreenOrientation orientation
         {
             get => s_OrientationOverride ?? ScreenOrientation.Portrait;
-            set { if (OperatingSystem.IsIOS() || ProjectInfo.IsAndroidPlayer) s_OrientationOverride = value; }
+            set { if (OperatingSystem.IsIOS() || ProjectInfo.IsIosPlayer || ProjectInfo.IsAndroidPlayer) s_OrientationOverride = value; }
         }
         public static bool autorotateToPortrait { get; set; } = true;
         public static bool autorotateToPortraitUpsideDown { get; set; } = true;
@@ -802,6 +802,13 @@ namespace UnityEngine
             int limit = multiTouchEnabled ? touches.Length : Math.Min(touches.Length, 1);
             for (int i = 0; i < limit; i++) s_AndroidTouches.Add(touches[i]);
         }
+
+        internal static void ResetAndroidTouchesForTests()
+        {
+            s_HasAndroidTouches = false;
+            s_AndroidTouches.Clear();
+            s_Touches.Clear();
+        }
         static Vector2 s_TouchStart;
         static bool s_SimulatedTouchDown;
 
@@ -893,6 +900,20 @@ namespace UnityEngine
                 ? new Vector3(input->WarpX, Screen.height - input->WarpY, 0f)
                 : s_PreviousMouse;
             s_MouseDelta = Time.frameCount <= 1 ? Vector2.zero : (Vector2)(s_MousePosition - deltaOrigin);
+            // On mobile touch-to-mouse simulation, tapping at a new location starts with zero
+            // pointer delta rather than jumping from the previous tap's position.
+            if (s_HasAndroidTouches && simulateMouseWithTouches && s_AndroidTouches.Count > 0)
+            {
+                for (int i = 0; i < s_AndroidTouches.Count; i++)
+                {
+                    var ph = s_AndroidTouches[i].phase;
+                    if (ph is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary)
+                    {
+                        if (ph == TouchPhase.Began) s_MouseDelta = Vector2.zero;
+                        break;
+                    }
+                }
+            }
             // A locked cursor stays put (or at the window's edge): the mouse's raw motion moves it.
             // On Linux X11 6000.0 (tests/projects/inputplatform linux_warp.py), legacy locked mouse
             // deltas scale raw pixel motion by 0.25 while Input System Mouse.delta keeps 1.0.
@@ -1233,7 +1254,7 @@ namespace UnityEngine
         [Unbound.EditorFaithful("measured: tests/projects/gamepad (the Editor always has a mouse)")]
         public static bool mousePresent => true;
         public static bool simulateMouseWithTouches { get; set; } = true;
-        public static bool touchSupported => ProjectInfo.IsAndroidPlayer || OperatingSystem.IsIOS() || SimulateTouchWithMouse;
+        public static bool touchSupported => ProjectInfo.IsAndroidPlayer || ProjectInfo.IsIosPlayer || OperatingSystem.IsIOS() || SimulateTouchWithMouse;
         public static bool multiTouchEnabled { get; set; } = true;
         [Unbound.EditorFaithful("measured: tests/projects/gamepad")]
         public static bool touchPressureSupported { get { if (Compat.MacPenMeasured) MainThreadCheck.Check("get_touchPressureSupported"); return false; } }
@@ -1327,6 +1348,7 @@ namespace UnityEngine
                 if (primaryIdx < 0) primaryIdx = 0;
                 var primary = s_Touches[primaryIdx];
                 var nextPos = new Vector3(primary.position.x, primary.position.y, 0f);
+                s_PreviousMouse = s_MousePosition;
                 if (anyDown)
                 {
                     if (primary.phase != TouchPhase.Began)
@@ -1339,6 +1361,7 @@ namespace UnityEngine
                         s_KeysDown[mouse0] = true;
                         s_AnyKeyDown = true;
                     }
+                    NativeInput.PushMobilePointer(primary.position, s_MouseDelta, leftPressed: true);
                 }
                 else
                 {
@@ -1346,6 +1369,7 @@ namespace UnityEngine
                     s_Keys[mouse0] = false;
                     s_Held[mouse0] = false;
                     s_KeysUp[mouse0] = wasDown;
+                    NativeInput.PushMobilePointer(primary.position, Vector2.zero, leftPressed: false);
                 }
             }
             else if (wasDown)
@@ -1353,6 +1377,7 @@ namespace UnityEngine
                 s_Keys[mouse0] = false;
                 s_Held[mouse0] = false;
                 s_KeysUp[mouse0] = true;
+                NativeInput.PushMobilePointer(new Vector2(s_MousePosition.x, s_MousePosition.y), Vector2.zero, leftPressed: false);
             }
         }
 
