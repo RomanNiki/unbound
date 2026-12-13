@@ -446,11 +446,13 @@ namespace UnityEngine.Tests
             var existingToolbar = Toolbar.get;
             mainField.SetValue(null, null);
             MainView openedMain = null;
+            Toolbar openedToolbar = null;
             HostView hostView = null;
             try
             {
                 MainView.Open();
                 openedMain = (MainView)mainField.GetValue(null);
+                openedToolbar = Toolbar.get;
 
                 // Mirror the reflection sequence toolbar extensions use to hook into the main toolbar's IMGUIContainer.
                 var editorAsm = typeof(UnityEditor.Editor).Assembly;
@@ -470,7 +472,10 @@ namespace UnityEngine.Tests
 
                 var toolbars = Resources.FindObjectsOfTypeAll(toolbarType);
                 Assert.NotEmpty(toolbars);
-                var currentToolbar = (ScriptableObject)toolbars[0];
+                // Select the toolbar opened under the pinned measured release (earlier unmeasured
+                // tests in the same process may have left a Toolbar alive in ObjectRegistry).
+                var currentToolbar = (ScriptableObject)Array.Find(toolbars, t => ReferenceEquals(t, openedToolbar));
+                Assert.NotNull(currentToolbar);
                 var backend = windowBackendProp.GetValue(currentToolbar);
                 Assert.NotNull(backend);
                 var tree = Assert.IsAssignableFrom<VisualElement>(visualTreeProp.GetValue(backend, null));
@@ -498,6 +503,8 @@ namespace UnityEngine.Tests
                 if (hostView != null) Object.DestroyImmediate(hostView);
                 mainField.SetValue(null, prevMain);
                 Toolbar.get = existingToolbar;
+                if (openedToolbar != null && !ReferenceEquals(openedToolbar, existingToolbar))
+                    Object.DestroyImmediate(openedToolbar, true);
                 if (openedMain != null) Object.DestroyImmediate(openedMain, true);
                 Debug.unityLogger.logHandler = prevHandler;
             }
