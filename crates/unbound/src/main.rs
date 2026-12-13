@@ -601,6 +601,24 @@ enum BuildCommand {
 /// Ends the process after a game ran, without the C library's exit handlers: NVIDIA's driver
 /// crashes in its own (status 139) while its threads still hold the device the renderer
 /// leaves to the operating system. Output is flushed first.
+fn validate_run_flags(
+    headless: Option<u32>,
+    screenshot: Option<&std::path::Path>,
+    snapshots: &[String],
+) -> anyhow::Result<()> {
+    if headless.is_some() {
+        if screenshot.is_some() {
+            anyhow::bail!(
+                "--screenshot needs a window; it cannot be used with --headless (use --frames N --screenshot PATH instead)"
+            );
+        }
+        if !snapshots.is_empty() {
+            anyhow::bail!("--snapshot needs a window; it cannot be used with --headless");
+        }
+    }
+    Ok(())
+}
+
 fn exit_after(result: anyhow::Result<()>) -> anyhow::Result<()> {
     use std::io::Write;
     let code = match &result {
@@ -711,47 +729,50 @@ fn main() -> anyhow::Result<()> {
             force_gfx_mt,
             virtual_players,
             editor_args,
-        } => exit_after(commands::run(
-            &project,
-            commands::RunArgs {
-                scene,
-                headless,
-                size,
-                simulate_touch,
-                player_prefs,
-                persistent_data_path,
-                screenshot,
-                frames,
-                snapshots,
-                fixed_fps,
-                watch: if no_watch {
-                    false
-                } else {
-                    watch || headless.is_none()
+        } => {
+            validate_run_flags(headless, screenshot.as_deref(), &snapshots)?;
+            exit_after(commands::run(
+                &project,
+                commands::RunArgs {
+                    scene,
+                    headless,
+                    size,
+                    simulate_touch,
+                    player_prefs,
+                    persistent_data_path,
+                    screenshot,
+                    frames,
+                    snapshots,
+                    fixed_fps,
+                    watch: if no_watch {
+                        false
+                    } else {
+                        watch || headless.is_none()
+                    },
+                    taps,
+                    typing,
+                    moves,
+                    presses,
+                    releases,
+                    keys,
+                    scrolls,
+                    motions,
+                    focus,
+                    remote,
+                    remote_transport,
+                    forced_device: if force_vulkan {
+                        Some(unbound_compat::GraphicsDevice::Vulkan)
+                    } else if force_glcore {
+                        Some(unbound_compat::GraphicsDevice::OpenGLCore)
+                    } else {
+                        None
+                    },
+                    force_gfx_mt,
+                    virtual_players,
+                    editor_args,
                 },
-                taps,
-                typing,
-                moves,
-                presses,
-                releases,
-                keys,
-                scrolls,
-                motions,
-                focus,
-                remote,
-                remote_transport,
-                forced_device: if force_vulkan {
-                    Some(unbound_compat::GraphicsDevice::Vulkan)
-                } else if force_glcore {
-                    Some(unbound_compat::GraphicsDevice::OpenGLCore)
-                } else {
-                    None
-                },
-                force_gfx_mt,
-                virtual_players,
-                editor_args,
-            },
-        )),
+            ))
+        }
         Command::Edit {
             project,
             scene,
@@ -1409,5 +1430,45 @@ mod cli_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn run_headless_with_screenshot_or_snapshot_returns_explicit_error() {
+        let cli = Cli::try_parse_from([
+            "unbound",
+            "run",
+            "-p",
+            "/tmp/sample",
+            "--headless",
+            "4",
+            "--screenshot",
+            "foo.png",
+        ])
+        .unwrap();
+        let Some(Command::Run {
+            headless,
+            screenshot,
+            snapshots,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected Run command");
+        };
+        let err = validate_run_flags(headless, screenshot.as_deref(), &snapshots).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--screenshot"), "unexpected error: {msg}");
+        assert!(msg.contains("--headless"), "unexpected error: {msg}");
+
+        let snapshot_err = validate_run_flags(Some(4), None, &["2:shot.png".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            snapshot_err.contains("--snapshot") && snapshot_err.contains("--headless"),
+            "unexpected error: {snapshot_err}"
+        );
+
+        // Controls: windowed --screenshot and plain --headless both validate cleanly.
+        assert!(validate_run_flags(None, Some(std::path::Path::new("foo.png")), &[]).is_ok());
+        assert!(validate_run_flags(Some(4), None, &[]).is_ok());
     }
 }
