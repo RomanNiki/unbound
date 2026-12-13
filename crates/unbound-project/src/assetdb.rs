@@ -2,7 +2,9 @@
 use rayon::prelude::*;
 use std::{
     collections::HashMap,
+    ffi::OsString,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use unbound_yaml::Guid;
 
@@ -59,6 +61,293 @@ pub struct AssetDb {
 /// Files whose mtime is within this window of the database snapshot are always re-read during
 /// [`changes`] so same-tick, same-length edits can never be missed.
 const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
+
+const ASSET_META_CACHE_MAGIC: &[u8; 4] = b"UAMC";
+/// Bump whenever [`MetaHeader`] or [`authored_meta_guid_from_text`] parsing semantics change.
+const ASSET_META_CACHE_VERSION: u32 = 1;
+const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v1.bin";
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedMetaHeader {
+    pub(crate) mtime_ns: u128,
+    pub(crate) len: u64,
+    pub(crate) ino: u64,
+    pub(crate) header: MetaHeader,
+    pub(crate) authored_guid: Option<Guid>,
+}
+
+/// Persistent versioned binary cache of parsed `.meta` headers keyed by `(path, mtime_ns, len, ino)`
+/// so warm boots avoid opening and parsing tens of thousands of unchanged `.meta` YAML files.
+pub(crate) struct MetaHeaderCache {
+    path: PathBuf,
+    recorded_at_ns: u128,
+    entries: HashMap<String, CachedMetaHeader>,
+    dirty: bool,
+}
+
+impl MetaHeaderCache {
+    pub(crate) fn load(unbound_dir: &Path) -> Self {
+        let path = unbound_dir.join(ASSET_META_CACHE_FILE);
+        let mut cache = Self {
+            path,
+            recorded_at_ns: 0,
+            entries: HashMap::new(),
+            dirty: false,
+        };
+        let Ok(bytes) = std::fs::read(&cache.path) else {
+            return cache;
+        };
+        if let Some((recorded_at_ns, entries)) = decode_meta_cache(&bytes) {
+            cache.recorded_at_ns = recorded_at_ns;
+            cache.entries = entries;
+        }
+        cache
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        meta_path_key: &str,
+        stamp: (u128, u64, u64),
+    ) -> Option<(&MetaHeader, Option<Guid>)> {
+        let entry = self.entries.get(meta_path_key)?;
+        if self.recorded_at_ns.saturating_sub(entry.mtime_ns) < RACY_MTIME_MARGIN_NS {
+            return None;
+        }
+        if entry.mtime_ns == stamp.0 && entry.len == stamp.1 && entry.ino == stamp.2 {
+            Some((&entry.header, entry.authored_guid))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, meta_path_key: String, entry: CachedMetaHeader) {
+        self.entries.insert(meta_path_key, entry);
+        self.dirty = true;
+    }
+
+    pub(crate) fn save(&mut self) -> std::io::Result<()> {
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let recorded_at_ns = now_unix_ns();
+        let bytes = encode_meta_cache(recorded_at_ns, &self.entries);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("bin.tmp.{}.{seq}", std::process::id()));
+        if let Err(err) =
+            std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &self.path))
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        self.recorded_at_ns = recorded_at_ns;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+fn push_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(s) => {
+            buf.push(1);
+            push_str(buf, s);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_opt_guid(buf: &mut Vec<u8>, g: Option<Guid>) {
+    match g {
+        Some(g) => {
+            buf.push(1);
+            buf.extend_from_slice(&g.0.to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn encode_meta_cache(recorded_at_ns: u128, entries: &HashMap<String, CachedMetaHeader>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28 + entries.len() * 140);
+    out.extend_from_slice(ASSET_META_CACHE_MAGIC);
+    out.extend_from_slice(&ASSET_META_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&recorded_at_ns.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (key, entry) in entries {
+        push_str(&mut out, key);
+        out.extend_from_slice(&entry.mtime_ns.to_le_bytes());
+        out.extend_from_slice(&entry.len.to_le_bytes());
+        out.extend_from_slice(&entry.ino.to_le_bytes());
+        push_opt_guid(&mut out, entry.header.guid);
+        out.extend_from_slice(&(entry.header.labels.len() as u32).to_le_bytes());
+        for label in &entry.header.labels {
+            push_str(&mut out, label);
+        }
+        push_opt_str(&mut out, entry.header.importer.as_deref());
+        push_str(&mut out, &entry.header.bundle.name);
+        push_str(&mut out, &entry.header.bundle.variant);
+        out.extend_from_slice(&entry.header.execution_order.to_le_bytes());
+        push_opt_guid(&mut out, entry.authored_guid);
+    }
+    out
+}
+
+fn read_bytes<'a>(slice: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    if slice.len() < n {
+        return None;
+    }
+    let (head, tail) = slice.split_at(n);
+    *slice = tail;
+    Some(head)
+}
+
+fn read_u8(slice: &mut &[u8]) -> Option<u8> {
+    Some(read_bytes(slice, 1)?[0])
+}
+
+fn read_u32(slice: &mut &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(read_bytes(slice, 4)?.try_into().ok()?))
+}
+
+fn read_u64(slice: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(read_bytes(slice, 8)?.try_into().ok()?))
+}
+
+fn read_i64(slice: &mut &[u8]) -> Option<i64> {
+    Some(i64::from_le_bytes(read_bytes(slice, 8)?.try_into().ok()?))
+}
+
+fn read_u128(slice: &mut &[u8]) -> Option<u128> {
+    Some(u128::from_le_bytes(read_bytes(slice, 16)?.try_into().ok()?))
+}
+
+fn read_str(slice: &mut &[u8]) -> Option<String> {
+    let len = read_u32(slice)? as usize;
+    let bytes = read_bytes(slice, len)?;
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+fn read_opt_str(slice: &mut &[u8]) -> Option<Option<String>> {
+    match read_u8(slice)? {
+        0 => Some(None),
+        1 => Some(Some(read_str(slice)?)),
+        _ => None,
+    }
+}
+
+fn read_opt_guid(slice: &mut &[u8]) -> Option<Option<Guid>> {
+    match read_u8(slice)? {
+        0 => Some(None),
+        1 => Some(Some(Guid(read_u128(slice)?))),
+        _ => None,
+    }
+}
+
+fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMetaHeader>)> {
+    if read_bytes(&mut bytes, 4)? != ASSET_META_CACHE_MAGIC {
+        return None;
+    }
+    if read_u32(&mut bytes)? != ASSET_META_CACHE_VERSION {
+        return None;
+    }
+    let recorded_at_ns = read_u128(&mut bytes)?;
+    let count = read_u32(&mut bytes)? as usize;
+    let mut entries = HashMap::with_capacity(count.min(1 << 20));
+    for _ in 0..count {
+        let key = read_str(&mut bytes)?;
+        let mtime_ns = read_u128(&mut bytes)?;
+        let len = read_u64(&mut bytes)?;
+        let ino = read_u64(&mut bytes)?;
+        let guid = read_opt_guid(&mut bytes)?;
+        let label_count = read_u32(&mut bytes)? as usize;
+        let mut labels = Vec::with_capacity(label_count.min(1024));
+        for _ in 0..label_count {
+            labels.push(read_str(&mut bytes)?);
+        }
+        let importer = read_opt_str(&mut bytes)?;
+        let bundle_name = read_str(&mut bytes)?;
+        let bundle_variant = read_str(&mut bytes)?;
+        let execution_order = read_i64(&mut bytes)?;
+        let authored_guid = read_opt_guid(&mut bytes)?;
+        entries.insert(
+            key,
+            CachedMetaHeader {
+                mtime_ns,
+                len,
+                ino,
+                header: MetaHeader {
+                    guid,
+                    labels,
+                    importer,
+                    bundle: Bundle {
+                        name: bundle_name,
+                        variant: bundle_variant,
+                    },
+                    execution_order,
+                },
+                authored_guid,
+            },
+        );
+    }
+    if !bytes.is_empty() {
+        return None;
+    }
+    Some((recorded_at_ns, entries))
+}
+
+/// Checks whether following symlink directory `link_path` (with target metadata `target_meta`)
+/// would cycle back to `root` or any intermediate ancestor directory.
+pub fn is_symlink_dir_cycle(
+    root: &Path,
+    link_path: &Path,
+    target_meta: &std::fs::Metadata,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target_id = (target_meta.dev(), target_meta.ino());
+        let mut cur = link_path.parent();
+        while let Some(ancestor) = cur {
+            if let Ok(meta) = std::fs::metadata(ancestor)
+                && (meta.dev(), meta.ino()) == target_id
+            {
+                return true;
+            }
+            if ancestor == root {
+                break;
+            }
+            cur = ancestor.parent();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target_meta;
+        let Ok(target_canon) = std::fs::canonicalize(link_path) else {
+            return true;
+        };
+        let mut cur = link_path.parent();
+        while let Some(ancestor) = cur {
+            if std::fs::canonicalize(ancestor).is_ok_and(|c| c == target_canon) {
+                return true;
+            }
+            if ancestor == root {
+                break;
+            }
+            cur = ancestor.parent();
+        }
+        false
+    }
+}
 
 pub(crate) fn now_unix_ns() -> u128 {
     std::time::SystemTime::now()
@@ -163,40 +452,149 @@ pub fn is_hidden(name: &str) -> bool {
         || name.ends_with(".tmp")
 }
 
+fn collect_metas_in_dir(
+    root_dir: &Path,
+    virtual_path: &str,
+    dir: &Path,
+) -> Vec<(PathBuf, PathBuf, String, Option<bool>)> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut siblings: HashMap<OsString, bool> = HashMap::new();
+    let mut raw_metas: Vec<(OsString, PathBuf)> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        if is_hidden(&name.to_string_lossy()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let (is_dir, is_file) = if ft.is_symlink() {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            if is_dir && is_symlink_dir_cycle(root_dir, &path, &meta) {
+                continue;
+            }
+            (is_dir, meta.is_file())
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+
+        if is_file && name.to_string_lossy().ends_with(".meta") {
+            raw_metas.push((name, path));
+            continue;
+        }
+        if is_dir {
+            subdirs.push(path);
+        }
+        siblings.insert(name, is_dir);
+    }
+
+    let mut out = Vec::with_capacity(raw_metas.len());
+    for (meta_name, meta_path) in raw_metas {
+        let file = meta_path.with_extension("");
+        let sibling_is_dir = file
+            .file_name()
+            .and_then(|asset_name| siblings.get(asset_name).copied());
+        let relative = file.strip_prefix(root_dir).unwrap_or(&file);
+        let asset_virtual = format!("{virtual_path}/{}", crate::unity_path(relative));
+        let _ = meta_name;
+        out.push((meta_path, file, asset_virtual, sibling_is_dir));
+    }
+
+    if subdirs.len() > 1 {
+        let nested: Vec<Vec<_>> = subdirs
+            .into_par_iter()
+            .map(|sub| collect_metas_in_dir(root_dir, virtual_path, &sub))
+            .collect();
+        for mut batch in nested {
+            out.append(&mut batch);
+        }
+    } else if let Some(sub) = subdirs.into_iter().next() {
+        let mut batch = collect_metas_in_dir(root_dir, virtual_path, &sub);
+        out.append(&mut batch);
+    }
+    out
+}
+
 impl AssetDb {
     pub fn scan(roots: &[Root<'_>]) -> Self {
+        Self::scan_with_cache(roots, None)
+    }
+
+    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v1.bin`
+    /// to skip re-reading unchanged `.meta` files across warm launches.
+    pub fn scan_with_cache(roots: &[Root<'_>], unbound_dir: Option<&Path>) -> Self {
         let recorded_at_ns = now_unix_ns();
+        let per_root: Vec<Vec<_>> = roots
+            .par_iter()
+            .map(|root| collect_metas_in_dir(root.dir, &root.virtual_path, root.dir))
+            .collect();
         let mut metas = Vec::new();
-        for root in roots {
-            let walker = walkdir::WalkDir::new(root.dir)
-                .follow_links(true)
-                .into_iter()
-                .filter_entry(|e| e.depth() == 0 || !is_hidden(&e.file_name().to_string_lossy()));
-            for entry in walker.flatten() {
-                let name = entry.file_name().to_string_lossy();
-                if entry.file_type().is_file() && name.ends_with(".meta") {
-                    let file = entry.path().with_extension("");
-                    let relative = file.strip_prefix(root.dir).unwrap_or(&file);
-                    let virtual_path =
-                        format!("{}/{}", root.virtual_path, crate::unity_path(relative));
-                    metas.push((entry.into_path(), file, virtual_path));
-                }
-            }
+        for mut batch in per_root {
+            metas.append(&mut batch);
         }
+        let mut cache = unbound_dir.map(MetaHeaderCache::load);
         let read: Vec<_> = metas
             .into_par_iter()
-            .map(|(meta, file, path)| {
+            .map(|(meta, file, path, sibling_is_dir)| {
                 let stamp = meta_file_stamp(&meta);
-                let header = read_meta_header(&meta);
-                let is_folder = header
-                    .guid
-                    .is_some()
-                    .then(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
-                    .flatten();
-                (header, stamp, is_folder, file, path)
+                let key = meta.to_string_lossy();
+                let cached = cache
+                    .as_ref()
+                    .zip(stamp)
+                    .and_then(|(c, st)| c.lookup(key.as_ref(), st).map(|(h, _)| h.clone()));
+                let (header, miss) = match cached {
+                    Some(header) => (header, None),
+                    None => {
+                        let text = std::fs::read_to_string(&meta).ok();
+                        let header = text
+                            .as_deref()
+                            .map(|t| read_meta_header_from_text(&meta, t))
+                            .unwrap_or_default();
+                        let authored = text.as_deref().and_then(authored_meta_guid_from_text);
+                        let update = stamp.map(|(mtime_ns, len, ino)| {
+                            (
+                                key.into_owned(),
+                                CachedMetaHeader {
+                                    mtime_ns,
+                                    len,
+                                    ino,
+                                    header: header.clone(),
+                                    authored_guid: authored,
+                                },
+                            )
+                        });
+                        (header, update)
+                    }
+                };
+                let is_folder = if header.guid.is_some() {
+                    sibling_is_dir.or_else(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
+                } else {
+                    None
+                };
+                (header, stamp, is_folder, file, path, miss)
             })
             .collect();
-        Self::from_scanned(roots, recorded_at_ns, read)
+        let mut entries = Vec::with_capacity(read.len());
+        for (header, stamp, is_folder, file, path, miss) in read {
+            if let (Some(cache), Some((key, cached_entry))) = (cache.as_mut(), miss) {
+                cache.insert(key, cached_entry);
+            }
+            entries.push((header, stamp, is_folder, file, path));
+        }
+        if let Some(mut cache) = cache
+            && let Err(err) = cache.save()
+        {
+            tracing::debug!("cannot save asset meta header cache: {err}");
+        }
+        Self::from_scanned(roots, recorded_at_ns, entries)
     }
 
     pub(crate) fn from_scanned(
@@ -1129,6 +1527,74 @@ mod db_tests {
                 .execution_order,
             2500
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_header_cache_persists_hits_on_warm_scan_and_invalidates_on_edit_or_corrupt_file() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-meta-header-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let cache_dir = dir.join("UnboundCache");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let script = assets.join("Hero.cs");
+        let meta = assets.join("Hero.cs.meta");
+        std::fs::write(&script, "class Hero {}").unwrap();
+        std::fs::write(
+            &meta,
+            "fileFormatVersion: 2\nguid: 000000000000000000000000000000cc\nlabels:\n- player\nMonoImporter:\n  executionOrder: -42\n  userData: \n",
+        )
+        .unwrap();
+
+        let roots = [Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }];
+        let first = AssetDb::scan_with_cache(&roots, Some(&cache_dir));
+        let hero = first.by_path("Assets/Hero.cs").unwrap();
+        assert_eq!(hero.execution_order, -42);
+        assert_eq!(hero.labels, ["player"]);
+        assert!(cache_dir.join(ASSET_META_CACHE_FILE).is_file());
+
+        // Advance cache's recorded_at_ns past the racy-mtime window and verify lookup hits.
+        let mut loaded = MetaHeaderCache::load(&cache_dir);
+        let stamp = meta_file_stamp(&meta).unwrap();
+        let key = meta.to_string_lossy().into_owned();
+        assert!(loaded.lookup(&key, stamp).is_none()); // freshly written -> racy window guard
+        loaded.recorded_at_ns = loaded
+            .recorded_at_ns
+            .saturating_add(RACY_MTIME_MARGIN_NS + 1_000_000_000);
+        let (cached_header, _) = loaded
+            .lookup(&key, stamp)
+            .expect("cache should hit after racy window");
+        assert_eq!(cached_header.execution_order, -42);
+        assert_eq!(cached_header.labels, ["player"]);
+
+        // Control: editing the .meta file invalidates the cached stamp immediately.
+        std::fs::write(
+            &meta,
+            "fileFormatVersion: 2\nguid: 000000000000000000000000000000cc\nlabels:\n- player\n- updated\nMonoImporter:\n  executionOrder: 99\n  userData: \n",
+        )
+        .unwrap();
+        let updated_stamp = meta_file_stamp(&meta).unwrap();
+        assert!(loaded.lookup(&key, updated_stamp).is_none());
+        let second = AssetDb::scan_with_cache(&roots, Some(&cache_dir));
+        let hero2 = second.by_path("Assets/Hero.cs").unwrap();
+        assert_eq!(hero2.execution_order, 99);
+        assert_eq!(hero2.labels, ["player", "updated"]);
+
+        // Control: wrong version / corrupt cache file is ignored cleanly and regenerated.
+        let mut bad_bytes = std::fs::read(cache_dir.join(ASSET_META_CACHE_FILE)).unwrap();
+        bad_bytes[4..8].copy_from_slice(&(ASSET_META_CACHE_VERSION + 1).to_le_bytes());
+        std::fs::write(cache_dir.join(ASSET_META_CACHE_FILE), &bad_bytes).unwrap();
+        assert!(MetaHeaderCache::load(&cache_dir).entries.is_empty());
+        let third = AssetDb::scan_with_cache(&roots, Some(&cache_dir));
+        assert_eq!(third.by_path("Assets/Hero.cs").unwrap().execution_order, 99);
+        assert!(!MetaHeaderCache::load(&cache_dir).entries.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

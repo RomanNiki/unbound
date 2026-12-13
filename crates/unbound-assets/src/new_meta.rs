@@ -16,7 +16,12 @@
 
 mod emit;
 
-use std::path::Path;
+use rayon::prelude::*;
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 use unbound_yaml::Guid;
 
 /// The importer the Editor gives a new asset, with what its `.meta` depends on.
@@ -581,34 +586,6 @@ pub fn write(
     write_with(asset, context, false, project, &|_| false)
 }
 
-/// Top-level `Assets/` trees whose files the Editor imports with `DefaultImporter`
-/// (`Assets/StreamingAssets/`, `Assets/WebGLTemplates/`, `Assets/WebPlayerTemplates/`).
-fn is_in_special_default_folder(root: &Path, path: &Path) -> bool {
-    if !root
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("Assets"))
-    {
-        return false;
-    }
-    let Ok(rel) = path.strip_prefix(root) else {
-        return false;
-    };
-    let mut components = rel.components();
-    let Some(std::path::Component::Normal(first)) = components.next() else {
-        return false;
-    };
-    // The folder itself (e.g. Assets/StreamingAssets) is a normal folder; only children inside it
-    // are forced to DefaultImporter.
-    if components.next().is_none() {
-        return false;
-    }
-    first.to_str().is_some_and(|name| {
-        name.eq_ignore_ascii_case("StreamingAssets")
-            || name.eq_ignore_ascii_case("WebGLTemplates")
-            || name.eq_ignore_ascii_case("WebPlayerTemplates")
-    })
-}
-
 fn write_with(
     asset: &Path,
     context: &MetaContext,
@@ -658,13 +635,138 @@ pub struct Imported {
     pub unsupported: Vec<String>,
 }
 
+/// Whether a direct child folder of `Assets/` forces its descendants to `DefaultImporter`.
+fn is_special_default_root_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.eq_ignore_ascii_case("StreamingAssets")
+            || name.eq_ignore_ascii_case("WebGLTemplates")
+            || name.eq_ignore_ascii_case("WebPlayerTemplates")
+    })
+}
+
+struct MissingMeta {
+    path: PathBuf,
+    special_default: bool,
+}
+
+/// Walks `dir` in parallel using `read_dir` + `d_type`, avoiding per-file `stat` calls when
+/// `<name>.meta` is already present in the same directory listing.
+fn collect_missing_metas_in_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    in_assets_root: bool,
+    special_default: bool,
+    hidden: &(impl Fn(&str) -> bool + Sync),
+) -> Vec<MissingMeta> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut meta_files: HashSet<OsString> = HashSet::new();
+    let mut candidates: Vec<(OsString, PathBuf, bool)> = Vec::new();
+    let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        if hidden(&name.to_string_lossy()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let (is_dir, is_file) = if ft.is_symlink() {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue; // dangling symlink, skipped just like WalkDir::follow_links(true)
+            };
+            let is_dir = meta.is_dir();
+            if is_dir && unbound_project::assetdb::is_symlink_dir_cycle(root, &path, &meta) {
+                continue;
+            }
+            (is_dir, meta.is_file())
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+
+        if is_file
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+        {
+            meta_files.insert(name);
+            continue;
+        }
+
+        if is_dir && !is_folder_plugin(&path) {
+            let child_special = special_default
+                || (in_assets_root && depth == 0 && is_special_default_root_name(&name));
+            subdirs.push((path.clone(), child_special));
+        }
+        candidates.push((name, path, is_dir));
+    }
+
+    let mut missing = Vec::new();
+    let mut expected_meta = OsString::new();
+    for (name, path, _is_dir) in candidates {
+        expected_meta.clear();
+        expected_meta.push(&name);
+        expected_meta.push(".meta");
+        if !meta_files.contains(&expected_meta) {
+            missing.push(MissingMeta {
+                path,
+                special_default,
+            });
+        }
+    }
+
+    if subdirs.len() > 1 {
+        let child_results: Vec<Vec<MissingMeta>> = subdirs
+            .into_par_iter()
+            .map(|(sub, child_special)| {
+                collect_missing_metas_in_dir(
+                    root,
+                    &sub,
+                    depth + 1,
+                    in_assets_root,
+                    child_special,
+                    hidden,
+                )
+            })
+            .collect();
+        for mut batch in child_results {
+            missing.append(&mut batch);
+        }
+    } else if let Some((sub, child_special)) = subdirs.into_iter().next() {
+        let mut batch = collect_missing_metas_in_dir(
+            root,
+            &sub,
+            depth + 1,
+            in_assets_root,
+            child_special,
+            hidden,
+        );
+        missing.append(&mut batch);
+    }
+
+    missing
+}
+
+fn collect_missing_metas(root: &Path, hidden: &(impl Fn(&str) -> bool + Sync)) -> Vec<MissingMeta> {
+    let in_assets_root = root
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Assets"));
+    let mut missing = collect_missing_metas_in_dir(root, root, 0, in_assets_root, false, hidden);
+    missing.sort_by(|a, b| a.path.cmp(&b.path));
+    missing
+}
+
 /// Writes the `.meta` of every file and folder under `root` that has none, as the Editor does
 /// when it opens or refreshes a project. Hidden names are skipped as the asset database skips
 /// them (`unbound_project::assetdb::is_hidden`); `root` itself is not an asset.
 pub fn import_new(
     root: &Path,
     context: &MetaContext,
-    hidden: impl Fn(&str) -> bool,
+    hidden: impl Fn(&str) -> bool + Sync,
     project: ProjectImporters,
 ) -> Imported {
     import_new_with(root, context, hidden, project, &|_| false)
@@ -675,36 +777,30 @@ pub fn import_new(
 pub fn import_new_with(
     root: &Path,
     context: &MetaContext,
-    hidden: impl Fn(&str) -> bool,
+    hidden: impl Fn(&str) -> bool + Sync,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+) -> Imported {
+    let missing = collect_missing_metas(root, &hidden);
+    write_missing_metas(missing, context, project, skip_builtin)
+}
+
+fn write_missing_metas(
+    missing: Vec<MissingMeta>,
+    context: &MetaContext,
     project: ProjectImporters,
     skip_builtin: &dyn Fn(&Path) -> bool,
 ) -> Imported {
     let mut imported = Imported::default();
-    let mut walker = walkdir::WalkDir::new(root)
-        .follow_links(true)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !hidden(&e.file_name().to_string_lossy()));
-    while let Some(entry) = walker.next() {
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
-        // A folder plug-in is one asset: what is inside it is not imported on its own.
-        if entry.file_type().is_dir() && is_folder_plugin(entry.path()) {
-            walker.skip_current_dir();
-        }
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
-            && entry.file_type().is_file()
-        {
-            continue;
-        }
-        let special_default = is_in_special_default_folder(root, path);
-        match write_with(path, context, special_default, project, skip_builtin) {
-            Ok(Some(_)) => imported.written.push(meta_path(path)),
+    for item in missing {
+        match write_with(
+            &item.path,
+            context,
+            item.special_default,
+            project,
+            skip_builtin,
+        ) {
+            Ok(Some(_)) => imported.written.push(meta_path(&item.path)),
             Ok(None) => {}
             Err(error) => imported.unsupported.push(error.to_string()),
         }
@@ -718,7 +814,7 @@ pub fn import_new_with(
 pub fn import_roots<P: AsRef<Path>>(
     roots: &[P],
     context: &MetaContext,
-    hidden: impl Fn(&str) -> bool + Copy,
+    hidden: impl Fn(&str) -> bool + Copy + Sync,
     project: ProjectImporters,
 ) -> Imported {
     import_roots_with(roots, context, hidden, project, &|_| false)
@@ -728,13 +824,22 @@ pub fn import_roots<P: AsRef<Path>>(
 pub fn import_roots_with<P: AsRef<Path>>(
     roots: &[P],
     context: &MetaContext,
-    hidden: impl Fn(&str) -> bool + Copy,
+    hidden: impl Fn(&str) -> bool + Copy + Sync,
     project: ProjectImporters,
     skip_builtin: &dyn Fn(&Path) -> bool,
 ) -> Imported {
+    let existing_roots: Vec<&Path> = roots
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|r| r.is_dir())
+        .collect();
+    let per_root: Vec<Vec<MissingMeta>> = existing_roots
+        .par_iter()
+        .map(|root| collect_missing_metas(root, &hidden))
+        .collect();
     let mut imported = Imported::default();
-    for root in roots.iter().map(AsRef::as_ref).filter(|r| r.is_dir()) {
-        let found = import_new_with(root, context, hidden, project, skip_builtin);
+    for missing in per_root {
+        let found = write_missing_metas(missing, context, project, skip_builtin);
         imported.written.extend(found.written);
         imported.unsupported.extend(found.unsupported);
     }
@@ -1359,6 +1464,101 @@ mod tests {
         assert!(!assets.join("Data/Rejected.uss.meta").exists());
         assert_eq!(imported.unsupported.len(), 1);
         assert!(imported.unsupported[0].contains("Rejected.uss"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parallel_import_roots_skips_warm_assets_and_imports_newly_added_files() {
+        let root = std::env::temp_dir().join(format!("unbound-parallel-meta-{}", new_guid()));
+        let assets = root.join("Assets");
+        let pkg = root.join("Packages/com.example.local");
+        std::fs::create_dir_all(assets.join("SubA/Deep")).unwrap();
+        std::fs::create_dir_all(assets.join("SubB/Native.bundle/Contents")).unwrap();
+        std::fs::create_dir_all(pkg.join("Runtime")).unwrap();
+
+        std::fs::write(assets.join("SubA/Deep/Hello.txt"), "hello").unwrap();
+        std::fs::write(assets.join("SubB/Native.bundle/Contents/Lib.txt"), "inner").unwrap();
+        std::fs::write(pkg.join("Runtime/PkgScript.cs"), "class PkgScript {}").unwrap();
+
+        let roots = [assets.as_path(), pkg.as_path()];
+        let first = import_roots(
+            &roots,
+            &MetaContext::default(),
+            |name| name.starts_with('.'),
+            &no_project_importers,
+        );
+        // Folder plugin gets its own .meta, nothing inside it gets one.
+        assert!(assets.join("SubB/Native.bundle.meta").is_file());
+        assert!(!assets.join("SubB/Native.bundle/Contents.meta").exists());
+        assert!(
+            !assets
+                .join("SubB/Native.bundle/Contents/Lib.txt.meta")
+                .exists()
+        );
+        assert!(assets.join("SubA/Deep/Hello.txt.meta").is_file());
+        assert!(pkg.join("Runtime/PkgScript.cs.meta").is_file());
+        assert!(!first.written.is_empty());
+
+        // Second pass (warm): zero writes, existing .meta contents untouched.
+        let existing_meta =
+            std::fs::read_to_string(assets.join("SubA/Deep/Hello.txt.meta")).unwrap();
+        let warm = import_roots(
+            &roots,
+            &MetaContext::default(),
+            |name| name.starts_with('.'),
+            &no_project_importers,
+        );
+        assert!(warm.written.is_empty());
+        assert!(warm.unsupported.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(assets.join("SubA/Deep/Hello.txt.meta")).unwrap(),
+            existing_meta
+        );
+
+        // Control: adding a brand-new asset without a .meta on a warm tree still creates its .meta.
+        std::fs::write(assets.join("SubA/Deep/NewlyAdded.txt"), "new").unwrap();
+        std::fs::write(pkg.join("Runtime/AddedInPkg.txt"), "pkg new").unwrap();
+        let after_add = import_roots(
+            &roots,
+            &MetaContext::default(),
+            |name| name.starts_with('.'),
+            &no_project_importers,
+        );
+        assert_eq!(after_add.written.len(), 2);
+        assert!(assets.join("SubA/Deep/NewlyAdded.txt.meta").is_file());
+        assert!(pkg.join("Runtime/AddedInPkg.txt.meta").is_file());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_import_new_handles_symlink_dir_and_prevents_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("unbound-symlink-meta-{}", new_guid()));
+        let assets = root.join("Assets");
+        let external = root.join("External");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("Linked.txt"), "via symlink").unwrap();
+        symlink(&external, assets.join("LinkedDir")).unwrap();
+        // Cycle back to Assets root must not recurse infinitely.
+        symlink(&assets, assets.join("SelfCycle")).unwrap();
+        // Dangling symlink must be skipped without panicking.
+        symlink(root.join("DoesNotExist"), assets.join("Broken")).unwrap();
+
+        let imported = import_new(
+            &assets,
+            &MetaContext::default(),
+            |_| false,
+            &no_project_importers,
+        );
+        assert!(assets.join("LinkedDir.meta").is_file());
+        assert!(external.join("Linked.txt.meta").is_file());
+        assert!(!assets.join("Broken.meta").exists());
+        assert!(imported.unsupported.is_empty());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

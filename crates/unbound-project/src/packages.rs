@@ -12,7 +12,7 @@ use crate::install::UnityInstall;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 use unbound_compat::{PackageResolutionRules, UnityVersion};
@@ -347,6 +347,7 @@ pub fn resolve(
         .context("Packages/packages-lock.json")?;
 
     // Every package the lock knows, else the manifest's direct dependencies.
+    let has_lock = lock.is_some();
     let mut wanted: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
     match lock {
         Some(lock) => {
@@ -378,22 +379,23 @@ pub fn resolve(
         }
     }
     // Embedded packages: any folder of `Packages/` with a package.json wins over the lock.
+    let mut embedded_roots: HashMap<String, PathBuf> = HashMap::new();
     for entry in std::fs::read_dir(&packages_dir)?.flatten() {
         let root = entry.path();
         if let Some(json) = read_package_json(&root) {
+            embedded_roots.entry(json.name.clone()).or_insert(root);
             wanted.insert(json.name, (json.version, "embedded".into(), None));
         }
     }
 
     let caches = package_caches(project);
     // The user's directories and the project's own cache, without the store.
-    let mut project_caches = user_package_dirs();
-    let user_dirs = project_caches.len();
-    project_caches.push(project.join("Library/PackageCache"));
+    let user_dirs = user_package_dirs().len();
+    let project_caches_len = caches.len().saturating_sub(1);
+    let mut cache_index = CacheDirIndex::scan(&caches);
     let builtin = install.builtin_packages_dir();
     let bundled = install.data.join("Resources/PackageManager/Editor");
     let store = crate::cache_root().join("packages");
-    let has_lock = std::fs::metadata(packages_dir.join("packages-lock.json")).is_ok();
     let editor_packages =
         if !has_lock && (rules.editor_minimum_versions || rules.builtin_feature_defaults) {
             editor_package_versions(&bundled)
@@ -492,10 +494,12 @@ pub fn resolve(
                 }
             }
             seen.insert(name.clone(), version.clone());
-            let locate = || {
+            let mut locate = || {
                 let mut inexact = false;
                 let found = match source.as_str() {
-                    "embedded" => find_embedded(&packages_dir, &name)
+                    "embedded" => embedded_roots
+                        .get(&name)
+                        .cloned()
                         .map(|root| (root, PackageSource::Embedded, version.clone())),
                     "local" => {
                         let root = local_path(&packages_dir, &version);
@@ -517,8 +521,12 @@ pub fn resolve(
                     // else that commit in the store, fetched when it is not there; a cached folder of
                     // another commit only when the commit cannot be fetched, with a warning.
                     "git" => {
-                        let (locked, other) =
-                            find_git(&project_caches, user_dirs, &name, hash.as_deref());
+                        let (locked, other) = cache_index.find_git(
+                            project_caches_len,
+                            user_dirs,
+                            &name,
+                            hash.as_deref(),
+                        );
                         let found = locked.or_else(|| {
                             let spec = crate::git_packages::parse_spec(&version);
                             match crate::git_packages::fetch(
@@ -549,7 +557,8 @@ pub fn resolve(
                     }
                     // The user's directories and the project's cache (the Editor copies built-in
                     // packages there) when they hold this version, else the release's own.
-                    "builtin" => find_exact(&project_caches, &name, &version)
+                    "builtin" => cache_index
+                        .find_exact(project_caches_len, &name, &version)
                         .or_else(|| {
                             let root = builtin.join(&name);
                             read_package_json(&root).map(|json| (root, json.version))
@@ -557,7 +566,7 @@ pub fn resolve(
                         .map(|(root, version)| (root, PackageSource::BuiltIn, version)),
                     _ => {
                         let kind = PackageSource::Registry;
-                        let cached = find_in_caches(&caches, &name, Some(&version));
+                        let cached = cache_index.find_in_caches(&name, Some(&version));
                         let exact = cached.as_ref().is_some_and(|(_, v)| *v == version);
                         if !exact {
                             let fetched = unpack_bundled(&bundled, &store, &name, &version)
@@ -580,7 +589,10 @@ pub fn resolve(
                                 })
                             };
                             match fetched {
-                                Ok(Some(root)) => Some((root, kind, version.clone())),
+                                Ok(Some(root)) => {
+                                    cache_index.record_store_entry(&name, &version, root.clone());
+                                    Some((root, kind, version.clone()))
+                                }
                                 Ok(None) => fallback(cached),
                                 Err(e) => {
                                     tracing::warn!("package {name}@{version}: {e:#}");
@@ -1308,70 +1320,129 @@ fn read_package_json(root: &Path) -> Option<PackageJson> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn find_embedded(packages_dir: &Path, name: &str) -> Option<PathBuf> {
-    std::fs::read_dir(packages_dir)
-        .ok()?
-        .flatten()
-        .find_map(|entry| {
-            let root = entry.path();
-            (read_package_json(&root)?.name == name).then_some(root)
-        })
+struct IndexedCacheEntry {
+    cache_idx: usize,
+    root: PathBuf,
+    suffix: String,
 }
 
-/// `name@<anything>` (Unity's cache layout) or `name` directories; for a registry package the
-/// version in its package.json has to match.
-/// `name` at exactly `version` in one of `dirs`.
-fn find_exact(dirs: &[PathBuf], name: &str, version: &str) -> Option<(PathBuf, String)> {
-    dirs.iter().find_map(|dir| {
-        let entries = std::fs::read_dir(dir).ok()?;
-        entries.flatten().find_map(|entry| {
-            let file_name = entry.file_name();
-            let base = file_name.to_str()?.split('@').next()?;
-            if base != name {
-                return None;
+/// One-pass directory index over package cache roots (`user_package_dirs`, `Library/PackageCache`,
+/// and the Unbound package store) so resolving N packages does O(caches + N) instead of O(N * entries)
+/// `read_dir` scans and redundant `package.json` reads.
+struct CacheDirIndex {
+    store_cache_idx: usize,
+    by_base: HashMap<String, Vec<IndexedCacheEntry>>,
+    package_meta: HashMap<PathBuf, Option<(String, String)>>,
+}
+
+impl CacheDirIndex {
+    fn scan(caches: &[PathBuf]) -> Self {
+        let mut by_base: HashMap<String, Vec<IndexedCacheEntry>> = HashMap::new();
+        for (cache_idx, dir) in caches.iter().enumerate() {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let file_name = entry.file_name();
+                let Some(folder) = file_name.to_str() else {
+                    continue;
+                };
+                let (base, suffix) = folder.split_once('@').unwrap_or((folder, ""));
+                by_base
+                    .entry(base.to_owned())
+                    .or_default()
+                    .push(IndexedCacheEntry {
+                        cache_idx,
+                        root: entry.path(),
+                        suffix: suffix.to_owned(),
+                    });
             }
-            let root = entry.path();
-            let json = read_package_json(&root)?;
-            (json.name == name && json.version == version).then_some((root, json.version))
-        })
-    })
-}
+        }
+        Self {
+            store_cache_idx: caches.len().saturating_sub(1),
+            by_base,
+            package_meta: HashMap::new(),
+        }
+    }
 
-/// A git package's folder in `dirs` (the user's directories, then the project's cache): the
-/// first of the lock's commit `hash`, and the first of another or an unknown commit. The Package
-/// Manager installs the lock's commit (the Manual's "Locked Git dependencies": it "tracks commit
-/// hashes of Git dependencies by using a lock file" so that every user gets the same packages),
-/// and the Editor names a git package's folder in `Library/PackageCache`
-/// `<name>@<the commit's first 12 hexadecimal digits>`, so a folder's suffix names its commit. A
-/// folder without such a suffix is taken as the lock's commit only in the user's directories
-/// (`user`, which the user names), or when the lock pins no commit.
-fn find_git(
-    dirs: &[PathBuf],
-    user: usize,
-    name: &str,
-    hash: Option<&str>,
-) -> (Option<(PathBuf, String)>, Option<(PathBuf, String)>) {
-    let mut other = None;
-    for (index, dir) in dirs.iter().enumerate() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
+    fn read_meta(&mut self, root: &Path) -> Option<(String, String)> {
+        if let Some(cached) = self.package_meta.get(root) {
+            return cached.clone();
+        }
+        let parsed = read_package_json(root).map(|json| (json.name, json.version));
+        self.package_meta.insert(root.to_path_buf(), parsed.clone());
+        parsed
+    }
+
+    fn record_store_entry(&mut self, name: &str, version: &str, root: PathBuf) {
+        let suffix = root
+            .file_name()
+            .and_then(|f| f.to_str())
+            .and_then(|f| f.split_once('@').map(|(_, s)| s.to_owned()))
+            .unwrap_or_default();
+        self.package_meta
+            .insert(root.clone(), Some((name.to_owned(), version.to_owned())));
+        let entries = self.by_base.entry(name.to_owned()).or_default();
+        if !entries.iter().any(|e| e.root == root) {
+            entries.push(IndexedCacheEntry {
+                cache_idx: self.store_cache_idx,
+                root,
+                suffix,
+            });
+        }
+    }
+
+    /// `name` at exactly `version` in caches `0..max_cache_idx`.
+    fn find_exact(
+        &mut self,
+        max_cache_idx: usize,
+        name: &str,
+        version: &str,
+    ) -> Option<(PathBuf, String)> {
+        let candidates: Vec<PathBuf> = self
+            .by_base
+            .get(name)?
+            .iter()
+            .filter(|entry| entry.cache_idx < max_cache_idx)
+            .map(|entry| entry.root.clone())
+            .collect();
+        for root in candidates {
+            if let Some((pkg_name, pkg_version)) = self.read_meta(&root)
+                && pkg_name == name
+                && pkg_version == version
+            {
+                return Some((root, pkg_version));
+            }
+        }
+        None
+    }
+
+    /// A git package's folder in caches `0..max_cache_idx` (the user's directories, then the
+    /// project's cache): the first of the lock's commit `hash`, and the first of another or an
+    /// unknown commit.
+    fn find_git(
+        &mut self,
+        max_cache_idx: usize,
+        user: usize,
+        name: &str,
+        hash: Option<&str>,
+    ) -> (Option<(PathBuf, String)>, Option<(PathBuf, String)>) {
+        let Some(entries) = self.by_base.get(name) else {
+            return (None, None);
         };
-        let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let file_name = entry.file_name();
-            let Some(folder) = file_name.to_str() else {
+        let candidates: Vec<(usize, PathBuf, String)> = entries
+            .iter()
+            .filter(|entry| entry.cache_idx < max_cache_idx)
+            .map(|entry| (entry.cache_idx, entry.root.clone(), entry.suffix.clone()))
+            .collect();
+        let mut other = None;
+        for (index, root, suffix) in candidates {
+            let Some((pkg_name, pkg_version)) = self.read_meta(&root) else {
                 continue;
             };
-            let (base, suffix) = folder.split_once('@').unwrap_or((folder, ""));
-            if base != name {
-                continue;
-            }
-            let root = entry.path();
-            let Some(json) = read_package_json(&root) else {
-                continue;
-            };
-            if json.name != name {
+            if pkg_name != name {
                 continue;
             }
             let commit = (suffix.len() >= 7 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -1382,55 +1453,52 @@ fn find_git(
                 (Some(_), None) => index < user,
             };
             if locked {
-                return (Some((root, json.version)), None);
+                return (Some((root, pkg_version)), None);
             }
-            other.get_or_insert((root, json.version));
+            other.get_or_insert((root, pkg_version));
         }
+        (None, other)
     }
-    (None, other)
-}
 
-fn find_in_caches(
-    caches: &[PathBuf],
-    name: &str,
-    version: Option<&str>,
-) -> Option<(PathBuf, String)> {
-    let mut fallback = None;
-    for cache in caches {
-        let Ok(entries) = std::fs::read_dir(cache) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(dir) = file_name.to_str() else {
+    fn find_in_caches(&mut self, name: &str, version: Option<&str>) -> Option<(PathBuf, String)> {
+        let candidates: Vec<PathBuf> = self
+            .by_base
+            .get(name)
+            .map(|entries| entries.iter().map(|entry| entry.root.clone()).collect())
+            .unwrap_or_default();
+        let mut fallback = None;
+        for root in candidates {
+            let Some((pkg_name, pkg_version)) = self.read_meta(&root) else {
                 continue;
             };
-            let base = dir.split('@').next().unwrap_or(dir);
-            if base != name {
-                continue;
-            }
-            let root = entry.path();
-            let Some(json) = read_package_json(&root) else {
-                continue;
-            };
-            if json.name != name {
+            if pkg_name != name {
                 continue;
             }
             match version {
-                Some(v) if json.version != v => {
-                    fallback.get_or_insert((root, json.version));
+                Some(v) if pkg_version != v => {
+                    fallback.get_or_insert((root, pkg_version));
                 }
-                _ => return Some((root, json.version)),
+                _ => return Some((root, pkg_version)),
             }
         }
+        if let Some((_, found)) = &fallback {
+            tracing::warn!(
+                "package {name}: wanted {}, using cached {found}",
+                version.unwrap_or("?")
+            );
+        }
+        fallback
     }
-    if let Some((_, found)) = &fallback {
-        tracing::warn!(
-            "package {name}: wanted {}, using cached {found}",
-            version.unwrap_or("?")
-        );
-    }
-    fallback
+}
+
+#[cfg(test)]
+fn find_git(
+    dirs: &[PathBuf],
+    user: usize,
+    name: &str,
+    hash: Option<&str>,
+) -> (Option<(PathBuf, String)>, Option<(PathBuf, String)>) {
+    CacheDirIndex::scan(dirs).find_git(dirs.len(), user, name, hash)
 }
 
 #[cfg(test)]
@@ -2366,5 +2434,58 @@ mod tests {
         assert_eq!(selected.get(&late).map(String::as_str), Some("2.0.0"));
         assert!(resolution.missing.is_empty());
         assert!(resolution.inexact.contains(&(late, "1.0.0".to_string())));
+    }
+
+    #[test]
+    fn edited_manifest_resolves_new_dependency_and_updates_lock_text() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("unbound-manifest-edit-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let cache = project.join("Library/PackageCache");
+        package(
+            &cache.join("com.probe.alpha@1.0.0"),
+            "com.probe.alpha",
+            "1.0.0",
+            "",
+        );
+        package(
+            &cache.join("com.probe.beta@2.1.0"),
+            "com.probe.beta",
+            "2.1.0",
+            "",
+        );
+        let install = UnityInstall {
+            data: root.join("Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        std::fs::create_dir_all(install.builtin_packages_dir()).unwrap();
+
+        // Initial manifest has only com.probe.alpha.
+        write(
+            &project.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.probe.alpha":"1.0.0"}}"#,
+        );
+        let first = resolve(&project, &install, PackageResolutionRules::default()).unwrap();
+        let first_lock = lock_text(&project, &first.packages, &first.feature_lock)
+            .unwrap()
+            .unwrap();
+        assert!(first_lock.contains("\"com.probe.alpha\""));
+        assert!(!first_lock.contains("\"com.probe.beta\""));
+
+        // Edit manifest.json to add com.probe.beta; re-resolving updates lock_text cleanly.
+        write(
+            &project.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.probe.alpha":"1.0.0","com.probe.beta":"2.1.0"}}"#,
+        );
+        let second = resolve(&project, &install, PackageResolutionRules::default()).unwrap();
+        let second_lock = lock_text(&project, &second.packages, &second.feature_lock)
+            .unwrap()
+            .unwrap();
+        assert!(second_lock.contains("\"com.probe.alpha\""));
+        assert!(second_lock.contains("\"com.probe.beta\""));
+        assert!(second_lock.contains("\"version\": \"2.1.0\""));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

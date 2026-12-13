@@ -25,7 +25,8 @@ pub mod upm_config;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 use unbound_compat::{CompileMode, Profile, UnityVersion};
@@ -499,6 +500,149 @@ pub struct ProjectScan {
     pub scripts: Vec<assemblies::ScannedScript>,
 }
 
+#[derive(Default)]
+struct RootScanBatch {
+    dlls: Vec<(PathBuf, String, bool)>,
+    metas: Vec<(PathBuf, PathBuf, String, bool, Option<bool>)>,
+    scripts: Vec<assemblies::ScannedScript>,
+}
+
+fn scan_root_dir(
+    root_index: usize,
+    root_dir: &Path,
+    virtual_path: &str,
+    mutable: bool,
+    dir: &Path,
+    inside_folder_plugin: bool,
+    is_folder_plugin: fn(&Path) -> bool,
+) -> RootScanBatch {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return RootScanBatch::default();
+    };
+    let mut siblings: HashMap<OsString, bool> = HashMap::new();
+    let mut raw_metas: Vec<PathBuf> = Vec::new();
+    let mut batch = RootScanBatch::default();
+    let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        if assetdb::is_hidden(&name.to_string_lossy()) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let (is_dir, is_file) = if ft.is_symlink() {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            if is_dir && assetdb::is_symlink_dir_cycle(root_dir, &path, &meta) {
+                continue;
+            }
+            (is_dir, meta.is_file())
+        } else {
+            (ft.is_dir(), ft.is_file())
+        };
+
+        if is_file {
+            if name.to_string_lossy().ends_with(".meta") {
+                raw_metas.push(path);
+                continue;
+            }
+            siblings.insert(name, false);
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext.eq_ignore_ascii_case("dll") {
+                let relative = path.strip_prefix(root_dir).unwrap_or(&path);
+                let project_path = format!("{virtual_path}/{}", unity_path(relative));
+                if !assetdb::is_special_default_imported_folder(&project_path) {
+                    batch.dlls.push((path, project_path, mutable));
+                }
+            } else {
+                let kind = match ext {
+                    "asmdef" => Some(assemblies::ScannedScriptKind::Asmdef),
+                    "asmref" => Some(assemblies::ScannedScriptKind::Asmref),
+                    "cs" => Some(assemblies::ScannedScriptKind::Cs),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let relative = path.strip_prefix(root_dir).unwrap_or(&path);
+                    let script_virtual_path = if kind == assemblies::ScannedScriptKind::Cs {
+                        format!("{virtual_path}/{}", unity_path(relative))
+                    } else {
+                        String::new()
+                    };
+                    batch.scripts.push(assemblies::ScannedScript {
+                        root_index,
+                        file: path.clone(),
+                        relative: relative.to_path_buf(),
+                        virtual_path: script_virtual_path,
+                        kind,
+                    });
+                }
+            }
+        } else if is_dir {
+            siblings.insert(name, true);
+            let child_inside = inside_folder_plugin || is_folder_plugin(&path);
+            subdirs.push((path, child_inside));
+        }
+    }
+
+    let track_authored = !inside_folder_plugin;
+    batch.metas.reserve(raw_metas.len());
+    for meta_path in raw_metas {
+        let file = meta_path.with_extension("");
+        let sibling_is_dir = file
+            .file_name()
+            .and_then(|asset_name| siblings.get(asset_name).copied());
+        let relative = file.strip_prefix(root_dir).unwrap_or(&file);
+        let asset_path = format!("{virtual_path}/{}", unity_path(relative));
+        batch
+            .metas
+            .push((meta_path, file, asset_path, track_authored, sibling_is_dir));
+    }
+
+    if subdirs.len() > 1 {
+        let nested: Vec<RootScanBatch> = subdirs
+            .into_par_iter()
+            .map(|(sub, child_inside)| {
+                scan_root_dir(
+                    root_index,
+                    root_dir,
+                    virtual_path,
+                    mutable,
+                    &sub,
+                    child_inside,
+                    is_folder_plugin,
+                )
+            })
+            .collect();
+        for mut child in nested {
+            batch.dlls.append(&mut child.dlls);
+            batch.metas.append(&mut child.metas);
+            batch.scripts.append(&mut child.scripts);
+        }
+    } else if let Some((sub, child_inside)) = subdirs.into_iter().next() {
+        let mut child = scan_root_dir(
+            root_index,
+            root_dir,
+            virtual_path,
+            mutable,
+            &sub,
+            child_inside,
+            is_folder_plugin,
+        );
+        batch.dlls.append(&mut child.dlls);
+        batch.metas.append(&mut child.metas);
+        batch.scripts.append(&mut child.scripts);
+    }
+
+    batch
+}
+
 impl Project {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_with_options(root, &OpenOptions::default())
@@ -705,7 +849,7 @@ impl Project {
     }
 
     pub fn asset_db(&self) -> AssetDb {
-        AssetDb::scan(&self.asset_roots())
+        AssetDb::scan_with_cache(&self.asset_roots(), Some(&self.unbound_dir()))
     }
 
     /// The .NET Framework 4.8 class library the Editor compiles against: every Editor-only
@@ -765,15 +909,13 @@ impl Project {
         self.discover_plugins(Some(is_folder_plugin))
     }
 
-    /// Scans `Assets/` and every resolved package in a single walk, reading each `.meta` file once
-    /// in parallel to build the [`AssetDb`], managed plugins, authored GUID collision map, and
-    /// pre-walked script-graph entries (`.asmdef`, `.asmref`, `.cs`).
+    /// Scans `Assets/` and every resolved package in a single parallel walk, reusing the
+    /// stamp-validated `.meta` header cache in `<unbound_dir>/asset-meta-cache-v1.bin` to build
+    /// the [`AssetDb`], managed plugins, authored GUID collision map, and pre-walked script-graph
+    /// entries (`.asmdef`, `.asmref`, `.cs`).
     pub fn scan_project(&self, is_folder_plugin: fn(&Path) -> bool) -> ProjectScan {
         let recorded_at_ns = assetdb::now_unix_ns();
         let asset_roots = self.asset_roots();
-        let mut dlls = Vec::new();
-        let mut metas = Vec::new();
-        let mut scripts = Vec::new();
 
         let mut walk_roots = vec![(0usize, self.assets.as_path(), "Assets".to_string(), true)];
         walk_roots.extend(self.packages.iter().enumerate().map(|(idx, p)| {
@@ -785,61 +927,28 @@ impl Project {
             )
         }));
 
-        for (root_index, dir, virtual_path, mutable) in walk_roots {
-            let walker = walkdir::WalkDir::new(dir)
-                .follow_links(true)
-                .into_iter()
-                .filter_entry(|e| {
-                    e.depth() == 0 || !assetdb::is_hidden(&e.file_name().to_string_lossy())
-                });
-            for entry in walker.flatten() {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy();
-                if name.ends_with(".meta") {
-                    let file = path.with_extension("");
-                    let relative = file.strip_prefix(dir).unwrap_or(&file);
-                    let asset_path = format!("{virtual_path}/{}", unity_path(relative));
-                    let relative_meta = path.strip_prefix(dir).unwrap_or(path);
-                    let track_authored = !relative_meta.ancestors().skip(1).any(is_folder_plugin);
-                    metas.push((entry.into_path(), file, asset_path, track_authored));
-                    continue;
-                }
-                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                    continue;
-                };
-                if ext.eq_ignore_ascii_case("dll") {
-                    let relative = path.strip_prefix(dir).unwrap_or(path);
-                    let project_path = format!("{virtual_path}/{}", unity_path(relative));
-                    if !assetdb::is_special_default_imported_folder(&project_path) {
-                        dlls.push((path.to_path_buf(), project_path, mutable));
-                    }
-                } else {
-                    let kind = match ext {
-                        "asmdef" => Some(assemblies::ScannedScriptKind::Asmdef),
-                        "asmref" => Some(assemblies::ScannedScriptKind::Asmref),
-                        "cs" => Some(assemblies::ScannedScriptKind::Cs),
-                        _ => None,
-                    };
-                    if let Some(kind) = kind {
-                        let relative = path.strip_prefix(dir).unwrap_or(path);
-                        let script_virtual_path = if kind == assemblies::ScannedScriptKind::Cs {
-                            format!("{virtual_path}/{}", unity_path(relative))
-                        } else {
-                            String::new()
-                        };
-                        scripts.push(assemblies::ScannedScript {
-                            root_index,
-                            file: path.to_path_buf(),
-                            relative: relative.to_path_buf(),
-                            virtual_path: script_virtual_path,
-                            kind,
-                        });
-                    }
-                }
-            }
+        let per_root: Vec<RootScanBatch> = walk_roots
+            .par_iter()
+            .map(|(root_index, dir, virtual_path, mutable)| {
+                scan_root_dir(
+                    *root_index,
+                    dir,
+                    virtual_path,
+                    *mutable,
+                    dir,
+                    false,
+                    is_folder_plugin,
+                )
+            })
+            .collect();
+
+        let mut dlls = Vec::new();
+        let mut metas = Vec::new();
+        let mut scripts = Vec::new();
+        for mut batch in per_root {
+            dlls.append(&mut batch.dlls);
+            metas.append(&mut batch.metas);
+            scripts.append(&mut batch.scripts);
         }
 
         // Match `WalkDir::sort_by_file_name()` order per root.
@@ -860,38 +969,71 @@ impl Project {
         }
 
         let need_authored_guids = plugins.iter().any(|plugin| plugin.guid.is_some());
+        let mut meta_cache = assetdb::MetaHeaderCache::load(&self.unbound_dir());
         let scanned_metas: Vec<_> = metas
             .into_par_iter()
-            .map(|(meta, file, path, track_authored)| {
+            .map(|(meta, file, path, track_authored, sibling_is_dir)| {
                 let stamp = assetdb::meta_file_stamp(&meta);
-                let text = std::fs::read_to_string(&meta).ok();
-                let header = text
-                    .as_deref()
-                    .map(|t| assetdb::read_meta_header_from_text(&meta, t))
-                    .unwrap_or_default();
+                let key = meta.to_string_lossy();
+                let cached = stamp.and_then(|st| {
+                    meta_cache
+                        .lookup(key.as_ref(), st)
+                        .map(|(h, authored)| (h.clone(), authored))
+                });
+                let (header, cached_authored, miss) = match cached {
+                    Some((header, authored)) => (header, authored, None),
+                    None => {
+                        let text = std::fs::read_to_string(&meta).ok();
+                        let header = text
+                            .as_deref()
+                            .map(|t| assetdb::read_meta_header_from_text(&meta, t))
+                            .unwrap_or_default();
+                        let authored = text
+                            .as_deref()
+                            .and_then(assetdb::authored_meta_guid_from_text);
+                        let update = stamp.map(|(mtime_ns, len, ino)| {
+                            (
+                                key.into_owned(),
+                                assetdb::CachedMetaHeader {
+                                    mtime_ns,
+                                    len,
+                                    ino,
+                                    header: header.clone(),
+                                    authored_guid: authored,
+                                },
+                            )
+                        });
+                        (header, authored, update)
+                    }
+                };
                 let is_folder = if header.guid.is_some() || (need_authored_guids && track_authored)
                 {
-                    std::fs::metadata(&file).ok().map(|m| m.is_dir())
+                    sibling_is_dir.or_else(|| std::fs::metadata(&file).ok().map(|m| m.is_dir()))
                 } else {
                     None
                 };
                 let authored = if need_authored_guids && track_authored && is_folder.is_some() {
-                    text.as_deref()
-                        .and_then(assetdb::authored_meta_guid_from_text)
+                    cached_authored
                 } else {
                     None
                 };
-                (header, stamp, is_folder, file, path, authored)
+                (header, stamp, is_folder, file, path, authored, miss)
             })
             .collect();
 
         let mut authored_guids = BTreeMap::<_, Vec<_>>::new();
         let mut db_entries = Vec::with_capacity(scanned_metas.len());
-        for (header, stamp, is_folder, file, path, authored) in scanned_metas {
+        for (header, stamp, is_folder, file, path, authored, miss) in scanned_metas {
+            if let Some((key, entry)) = miss {
+                meta_cache.insert(key, entry);
+            }
             if let Some(guid) = authored {
                 authored_guids.entry(guid).or_default().push(path.clone());
             }
             db_entries.push((header, stamp, is_folder, file, path));
+        }
+        if let Err(err) = meta_cache.save() {
+            tracing::debug!("cannot save asset meta header cache: {err}");
         }
 
         let db = AssetDb::from_scanned(&asset_roots, recorded_at_ns, db_entries);
