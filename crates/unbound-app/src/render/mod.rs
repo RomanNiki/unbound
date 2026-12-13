@@ -109,10 +109,6 @@ pub fn install_renderer(
     metal_packed_measured: bool,
 ) -> WindowCaptures {
     let captures = WindowCaptures::new(backend.clone());
-    unbound_render::backend::set_forced_multithreading(
-        unbound_runtime::graphics_device::forced_threading()
-            == Some(unbound_runtime::graphics_device::RenderingThreadingMode::MultiThreaded),
-    );
     #[cfg(target_os = "macos")]
     executor::set_render_buffer_texture_resolver(|handle, which| {
         unbound_runtime::state::backend().render_buffer_texture(handle, which)

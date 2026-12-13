@@ -259,6 +259,9 @@ fn choose_graphics_device(
     if let Some(mode) = forced_threading {
         unbound_runtime::graphics_device::set_forced_threading(mode);
     }
+    unbound_app::backend::set_forced_multithreading(
+        forced_threading == Some(unbound_compat::RenderingThreadingMode::MultiThreaded),
+    );
     unbound_app::provide_plugin_interfaces(device);
     match forced_threading {
         Some(mode) => tracing::info!(

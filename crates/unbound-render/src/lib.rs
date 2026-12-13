@@ -18,6 +18,40 @@ pub mod commands;
 pub mod protocol;
 pub mod stats;
 
+const FORCED_MT_UNSET: u8 = 0;
+const FORCED_MT_FALSE: u8 = 1;
+const FORCED_MT_TRUE: u8 = 2;
+
+static FORCED_MULTITHREADED: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(FORCED_MT_UNSET);
+
+/// Records whether `-force-gfx-mt` forced multithreaded rendering for this process.
+///
+/// Must be called at startup before plugin interfaces are published or a `GpuBackend` handles
+/// plugin work.
+pub fn set_forced_multithreading(enabled: bool) {
+    let value = if enabled {
+        FORCED_MT_TRUE
+    } else {
+        FORCED_MT_FALSE
+    };
+    FORCED_MULTITHREADED.store(value, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns the process-wide forced multithreading setting, or `None` if not explicitly set.
+pub fn forced_multithreading() -> Option<bool> {
+    match FORCED_MULTITHREADED.load(std::sync::atomic::Ordering::Acquire) {
+        FORCED_MT_FALSE => Some(false),
+        FORCED_MT_TRUE => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_forced_multithreading_for_test() {
+    FORCED_MULTITHREADED.store(FORCED_MT_UNSET, std::sync::atomic::Ordering::Release);
+}
+
 pub use stats::RenderStats;
 pub use unbound_shaders::{materials, shaderlab};
 

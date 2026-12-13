@@ -25,6 +25,7 @@ pub fn set_forced_threading(mode: RenderingThreadingMode) {
         current, mode,
         "the rendering threading mode was already chosen"
     );
+    unbound_render::set_forced_multithreading(mode == RenderingThreadingMode::MultiThreaded);
 }
 
 /// The threading mode `-force-gfx-mt` gave the run; None: the device's own (the managed

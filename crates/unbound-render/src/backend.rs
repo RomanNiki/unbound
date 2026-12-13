@@ -582,13 +582,7 @@ impl<R> Default for Inner<R> {
     }
 }
 
-static FORCED_MULTITHREADED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Records whether `-force-gfx-mt` forced multithreaded rendering for this process.
-pub fn set_forced_multithreading(enabled: bool) {
-    FORCED_MULTITHREADED.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
+pub use crate::{forced_multithreading, set_forced_multithreading};
 
 fn selection_rules(
     rules: Option<unbound_compat::ShaderKeywordRules>,
@@ -660,7 +654,8 @@ struct Backend<R: Rendering> {
     /// Multithreaded rendering (`SystemInfo.renderingThreadingMode` MultiThreaded: Vulkan with
     /// `-force-gfx-mt`): plugin callbacks run on the render thread in the order they were
     /// issued, and nothing moves to the game thread (`direct` stays off); a native pointer waits
-    /// for the render thread. Read from the run's mode at the first need.
+    /// for the render thread. Latched once the process-wide forced mode is set (or overridden in
+    /// tests) and fixed to `false` once `go_direct()` commits to direct mode.
     multithreaded: std::sync::OnceLock<bool>,
     /// Monotonic count of `Command::EndFrame` submissions accepted by `submit`.
     submitted_gpu_frames: std::sync::atomic::AtomicU64,
@@ -1273,14 +1268,19 @@ impl<R: Rendering> Backend<R> {
     }
 
     fn multithreaded(&self) -> bool {
-        *self
-            .multithreaded
-            .get_or_init(|| FORCED_MULTITHREADED.load(std::sync::atomic::Ordering::Relaxed))
+        if let Some(&latched) = self.multithreaded.get() {
+            return latched;
+        }
+        match forced_multithreading() {
+            Some(enabled) => *self.multithreaded.get_or_init(|| enabled),
+            None => false,
+        }
     }
 
     /// Permanently moves rendering onto the calling game thread: drains every previously queued
     /// item, retires and joins the render thread, and stores the renderer in `direct_renderer`.
     fn go_direct(&self) {
+        let _ = self.multithreaded.set(false);
         if self.is_direct() {
             return;
         }
@@ -1906,10 +1906,46 @@ SubShader {
             .collect()
     }
 
+    static FORCED_MT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ForcedMultithreadingGuard {
+        prev: Option<bool>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ForcedMultithreadingGuard {
+        fn new(value: Option<bool>) -> Self {
+            let lock = FORCED_MT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = forced_multithreading();
+            Self::apply(value);
+            Self { prev, _lock: lock }
+        }
+
+        fn set(&self, value: Option<bool>) {
+            Self::apply(value);
+        }
+
+        fn apply(value: Option<bool>) {
+            match value {
+                Some(enabled) => set_forced_multithreading(enabled),
+                None => crate::clear_forced_multithreading_for_test(),
+            }
+        }
+    }
+
+    impl Drop for ForcedMultithreadingGuard {
+        fn drop(&mut self) {
+            Self::apply(self.prev);
+        }
+    }
+
     /// Uploads and batches run on the render thread until a batch with a plugin event; that
     /// batch and everything after it run on the calling thread, in order.
     #[test]
     fn a_plugin_event_moves_rendering_to_the_caller() {
+        let _mt = ForcedMultithreadingGuard::new(None);
         let (backend, log) = recording();
         backend.upload(Upload::ReleaseMesh(1));
         backend.submit(vec![Command::ColorSpace(1)].into());
@@ -1933,6 +1969,7 @@ SubShader {
     /// rendering to the caller as well.
     #[test]
     fn a_native_pointer_moves_rendering_to_the_caller() {
+        let _mt = ForcedMultithreadingGuard::new(None);
         let (backend, log) = recording();
         backend.submit(vec![Command::ColorSpace(1)].into());
         assert_eq!(backend.lend(|_| 7), Some(7));
@@ -1952,6 +1989,7 @@ SubShader {
     /// A plugin's load, query or shutdown moves rendering to the caller.
     #[test]
     fn a_plugin_context_moves_rendering_to_the_caller() {
+        let _mt = ForcedMultithreadingGuard::new(None);
         let (backend, log) = recording();
         backend.submit(vec![Command::ColorSpace(1)].into());
         // The plugin's work starts after what was queued before it has run.
@@ -1975,6 +2013,7 @@ SubShader {
     /// installed runs on the caller (what waited runs where the renderer is installed).
     #[test]
     fn a_plugin_event_before_the_renderer_moves_its_rendering_to_the_caller() {
+        let _mt = ForcedMultithreadingGuard::new(None);
         let log = Log::default();
         let backend = Backend::default();
         backend.submit(vec![plugin_event(), Command::ColorSpace(1)].into());
@@ -1986,6 +2025,67 @@ SubShader {
             ran(&log),
             on(&[("commands 1", true), ("upload", true), ("commands 2", true)])
         );
+    }
+
+    /// Setting process-wide forced multithreading before `Backend::multithreaded()` reflects both
+    /// `Some(true)` and `Some(false)`, including when plugin work arrives before `install()`;
+    /// querying while unset does not latch stale `false`, while committing to direct mode fixes
+    /// `multithreaded()` to `false`.
+    #[test]
+    fn forced_multithreading_before_backend_use_reflects_true_and_false() {
+        let mt = ForcedMultithreadingGuard::new(Some(true));
+        assert_eq!(forced_multithreading(), Some(true));
+        let log_mt = Log::default();
+        let backend_mt = Backend::default();
+        // Plugin load / event before `install()` must observe `true` and keep rendering threaded.
+        let pending = crate::gl_interop::PENDING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        backend_mt.plugin_context(&mut || {});
+        drop(pending);
+        assert!(backend_mt.multithreaded());
+        assert!(!backend_mt.is_direct());
+        backend_mt.submit(vec![plugin_event(), Command::ColorSpace(1)].into());
+        backend_mt.install(Recorder(Arc::clone(&log_mt)));
+        backend_mt.submit(vec![plugin_event(), Command::ColorSpace(2)].into());
+        backend_mt.flush();
+        assert_eq!(
+            ran(&log_mt),
+            on(&[("commands 1", true), ("commands 2", false)])
+        );
+
+        // Explicit `Some(false)` latches non-multithreaded mode and retires to direct on plugins.
+        mt.set(Some(false));
+        assert_eq!(forced_multithreading(), Some(false));
+        let log_direct = Log::default();
+        let backend_direct = Backend::default();
+        assert!(!backend_direct.multithreaded());
+        backend_direct.submit(vec![plugin_event(), Command::ColorSpace(1)].into());
+        assert!(backend_direct.is_direct());
+        backend_direct.install(Recorder(Arc::clone(&log_direct)));
+        backend_direct.submit(vec![Command::ColorSpace(2)].into());
+        backend_direct.flush();
+        assert_eq!(
+            ran(&log_direct),
+            on(&[("commands 1", true), ("commands 2", true)])
+        );
+
+        // Control: reading `multithreaded()` while unset must not silently latch stale `false`.
+        mt.set(None);
+        assert_eq!(forced_multithreading(), None);
+        let backend_late = Backend::<Recorder>::default();
+        backend_late.submit(vec![Command::ColorSpace(1)].into());
+        assert!(!backend_late.multithreaded());
+        mt.set(Some(true));
+        assert!(backend_late.multithreaded());
+
+        // Control: once `go_direct()` commits to direct mode, a later forced-MT write does not
+        // flip that already-direct backend to `true`.
+        mt.set(None);
+        let backend_committed_direct = Backend::<Recorder>::default();
+        backend_committed_direct.go_direct();
+        mt.set(Some(true));
+        assert!(!backend_committed_direct.multithreaded());
     }
 
     /// Multithreaded rendering: plugin events run on the render thread with the batches around
