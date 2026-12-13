@@ -5778,6 +5778,12 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
             }
         }
     }
+    if has_swift {
+        // Expose Xcode's generated $(DERIVED_FILE_DIR)/UnityFramework-Swift.h before
+        // $(SRCROOT)/Classes so both direct imports and the Classes/UnityFramework forwarding
+        // shim resolve the real Swift-generated Objective-C interface header.
+        header_dirs.insert("$(DERIVED_FILE_DIR)".to_string());
+    }
 
     let mut build_files_section = String::new();
     let mut file_refs_section = String::new();
@@ -6035,7 +6041,10 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         .map(|t| format!("\t\t\t\tDEVELOPMENT_TEAM = {};\n", pbx_quote(t)))
         .unwrap_or_default();
     let swift_settings = if has_swift {
-        "\t\t\t\tSWIFT_VERSION = 5.0;\n"
+        "\t\t\t\tALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;\n\
+         \t\t\t\tDEFINES_MODULE = YES;\n\
+         \t\t\t\tSWIFT_OBJC_INTERFACE_HEADER_NAME = \"UnityFramework-Swift.h\";\n\
+         \t\t\t\tSWIFT_VERSION = 5.0;\n"
     } else {
         ""
     };
@@ -6599,6 +6608,10 @@ fn write_unity_ios_runtime_sources(xcode_dir: &Path) -> Result<()> {
         UNITY_FRAMEWORK_H,
     )?;
     fs::write(
+        unity_fw_headers_dir.join("UnityFramework-Swift.h"),
+        UNITY_FRAMEWORK_SWIFT_H,
+    )?;
+    fs::write(
         unity_headers_dir.join("IUnityInterface.h"),
         IUNITY_INTERFACE_H,
     )?;
@@ -6633,6 +6646,8 @@ const APP_DELEGATE_LISTENER_H: &str = include_str!("../templates/ios/AppDelegate
 const LIFE_CYCLE_LISTENER_H: &str = include_str!("../templates/ios/LifeCycleListener.h");
 
 const UNITY_FRAMEWORK_H: &str = include_str!("../templates/ios/UnityFramework.h");
+
+const UNITY_FRAMEWORK_SWIFT_H: &str = include_str!("../templates/ios/UnityFramework-Swift.h");
 
 const IUNITY_INTERFACE_H: &str = include_str!("../templates/ios/IUnityInterface.h");
 
@@ -7198,6 +7213,12 @@ PluginImporter:
             dir.join("Classes/UnityFramework/UnityFramework.h")
                 .is_file()
         );
+        let swift_compat =
+            fs::read_to_string(dir.join("Classes/UnityFramework/UnityFramework-Swift.h")).unwrap();
+        assert!(swift_compat.contains("#ifndef UNBOUND_UNITY_FRAMEWORK_SWIFT_H"));
+        assert!(swift_compat.contains("#if __has_include(<UnityFramework-Swift.h>)"));
+        assert!(swift_compat.contains("#import <UnityFramework-Swift.h>"));
+        assert!(swift_compat.contains("#import <Foundation/Foundation.h>"));
 
         let header = fs::read_to_string(dir.join("Classes/UnityAppController.h")).unwrap();
         assert!(header.contains("UnityPause"));
@@ -8053,6 +8074,148 @@ PluginImporter:
             fs::read_to_string(mac_dir.join("Unity-iPhone.xcodeproj/project.pbxproj")).unwrap();
         assert!(!mac_pbx.contains("PBXShellScriptBuildPhase"));
         assert!(!mac_pbx.contains("build_unbound_ios_libs.sh"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xcode_project_emits_unity_framework_swift_compat_header_and_swift_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-swift-hdr-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Case 1: Project without `.swift` plugins (both export and direct build).
+        for (subdir, needs_native_lib_build_phase) in
+            [("NoSwiftExport", true), ("NoSwiftMac", false)]
+        {
+            let xcode_dir = dir.join(subdir);
+            fs::create_dir_all(&xcode_dir).unwrap();
+            write_unity_ios_runtime_sources(&xcode_dir).unwrap();
+            let objc_plugin = StagedPlugin {
+                xcode_rel_path: "Libraries/Plugins/Analytics/Wrapper.mm".into(),
+                name: "Wrapper.mm".into(),
+                kind: IosPluginKind::ObjCppSource,
+                embed: false,
+                compile_flags: None,
+                framework_dependencies: Vec::new(),
+            };
+            generate_xcode_project(
+                &xcode_dir,
+                &XcodeProjectSpec {
+                    product_name: "NoSwiftApp",
+                    bundle_id: "com.example.noswift",
+                    version_name: "1.0.0",
+                    build_number: "1",
+                    deployment_target: "15.0",
+                    team_id: None,
+                    has_google_service_plist: false,
+                    has_managed_aot: true,
+                    has_physx: false,
+                    compile_launch_storyboard: true,
+                    compile_asset_catalog: true,
+                    fallback_bundle_icons: &[],
+                    staged_plugins: &[objc_plugin],
+                    needs_native_lib_build_phase,
+                },
+            )
+            .unwrap();
+
+            let swift_hdr = xcode_dir.join("Classes/UnityFramework/UnityFramework-Swift.h");
+            assert!(swift_hdr.is_file());
+            assert!(!xcode_dir.join("Classes/UnityFramework-Swift.h").exists());
+            let pbx = fs::read_to_string(xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj"))
+                .unwrap();
+            assert!(pbx.contains("\"$(SRCROOT)/Classes\""));
+            assert!(!pbx.contains("$(SRCROOT)/Classes/UnityFramework"));
+            assert!(!pbx.contains("SWIFT_VERSION"));
+            assert!(!pbx.contains("SWIFT_OBJC_INTERFACE_HEADER_NAME"));
+            assert!(!pbx.contains("DEFINES_MODULE"));
+            assert!(!pbx.contains("$(DERIVED_FILE_DIR)"));
+        }
+
+        // Case 2: Project with `.swift` plugin(s) configures Swift ObjC header generation without
+        // clobbering it with an unconditional empty stub.
+        for (subdir, needs_native_lib_build_phase) in
+            [("WithSwiftExport", true), ("WithSwiftMac", false)]
+        {
+            let xcode_dir = dir.join(subdir);
+            fs::create_dir_all(&xcode_dir).unwrap();
+            write_unity_ios_runtime_sources(&xcode_dir).unwrap();
+            let plugins = [
+                StagedPlugin {
+                    xcode_rel_path: "Libraries/Plugins/Analytics/Wrapper.mm".into(),
+                    name: "Wrapper.mm".into(),
+                    kind: IosPluginKind::ObjCppSource,
+                    embed: false,
+                    compile_flags: None,
+                    framework_dependencies: Vec::new(),
+                },
+                StagedPlugin {
+                    xcode_rel_path: "Libraries/Plugins/Analytics/StoreBridge.swift".into(),
+                    name: "StoreBridge.swift".into(),
+                    kind: IosPluginKind::SwiftSource,
+                    embed: false,
+                    compile_flags: None,
+                    framework_dependencies: vec!["StoreKit".into()],
+                },
+            ];
+            generate_xcode_project(
+                &xcode_dir,
+                &XcodeProjectSpec {
+                    product_name: "SwiftApp",
+                    bundle_id: "com.example.swiftapp",
+                    version_name: "1.0.0",
+                    build_number: "1",
+                    deployment_target: "15.0",
+                    team_id: None,
+                    has_google_service_plist: false,
+                    has_managed_aot: true,
+                    has_physx: false,
+                    compile_launch_storyboard: true,
+                    compile_asset_catalog: true,
+                    fallback_bundle_icons: &[],
+                    staged_plugins: &plugins,
+                    needs_native_lib_build_phase,
+                },
+            )
+            .unwrap();
+
+            let pbx = fs::read_to_string(xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj"))
+                .unwrap();
+            assert_eq!(pbx.matches("SWIFT_VERSION = 5.0;").count(), 2);
+            assert_eq!(
+                pbx.matches("SWIFT_OBJC_INTERFACE_HEADER_NAME = \"UnityFramework-Swift.h\";")
+                    .count(),
+                2
+            );
+            assert_eq!(pbx.matches("DEFINES_MODULE = YES;").count(), 2);
+            assert_eq!(
+                pbx.matches("ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;")
+                    .count(),
+                2
+            );
+            let derived_pos = pbx
+                .find("\"$(DERIVED_FILE_DIR)\"")
+                .expect("Swift target must expose $(DERIVED_FILE_DIR) in HEADER_SEARCH_PATHS");
+            let classes_pos = pbx
+                .find("\"$(SRCROOT)/Classes\"")
+                .expect("missing $(SRCROOT)/Classes in HEADER_SEARCH_PATHS");
+            assert!(
+                derived_pos < classes_pos,
+                "$(DERIVED_FILE_DIR) must precede $(SRCROOT)/Classes in HEADER_SEARCH_PATHS"
+            );
+            assert!(!pbx.contains("$(SRCROOT)/Classes/UnityFramework"));
+            // Forwarding shim delegates to <UnityFramework-Swift.h> and never creates a top-level
+            // Classes/UnityFramework-Swift.h that could shadow Xcode's generated header.
+            let swift_hdr =
+                fs::read_to_string(xcode_dir.join("Classes/UnityFramework/UnityFramework-Swift.h"))
+                    .unwrap();
+            assert!(swift_hdr.contains("#import <UnityFramework-Swift.h>"));
+            assert!(!xcode_dir.join("Classes/UnityFramework-Swift.h").exists());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
