@@ -550,6 +550,7 @@ namespace Unbound.Runtime
             // Exactly where it was built (the same test as its surface's: DtSurface.moved).
             if (DtSurface.IsIdentity(position.x, position.y, position.z, rotation)) return copy;
             copy.localVerts = tile.verts;
+            copy.localDetailVerts = tile.detailVerts;
             copy.localBmin = tile.header.bmin;
             copy.localBmax = tile.header.bmax;
             void Move(float[] v)

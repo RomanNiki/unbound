@@ -258,6 +258,23 @@ namespace UnityEngine.AI
             }
         }
 
+        /// <summary>The world-space offset from the NavMesh ground point to the agent's position:
+        /// baseOffset scaled by transform.lossyScale.y along the bound surface's up axis (matches
+        /// the Unity 6000.0.71f1 Editor).</summary>
+        internal Vector3 GroundToWorldOffset()
+        {
+            if (m_BaseOffset == 0f) return Vector3.zero;
+            var up = m_Crowd != null
+                ? NavWorld.UpAxis(m_Surface, m_Crowd.corridor.GetFirstPoly(), isOnOffMeshLink ? m_LinkId : 0)
+                : Vector3.up;
+            return up * (m_BaseOffset * transform.lossyScale.y);
+        }
+
+        /// <summary>The world-space ground position beneath the agent's transform before placement
+        /// onto a NavMesh surface (matches the Unity 6000.0.71f1 Editor).</summary>
+        internal Vector3 TransformGroundPosition() =>
+            m_BaseOffset == 0f ? transform.position : transform.TransformPoint(new Vector3(0f, -m_BaseOffset, 0f));
+
         /// <summary>An agent not on a crowd reports its transform (measured for an agent on an
         /// inactive GameObject; an enabled agent off the NavMesh, unmeasured, reports it too).</summary>
         public Vector3 nextPosition
@@ -265,7 +282,7 @@ namespace UnityEngine.AI
             get
             {
                 AgentSystem.Sync(this);
-                return m_Crowd != null ? m_NextPosition + Vector3.up * m_BaseOffset : transform.position;
+                return m_Crowd != null ? m_NextPosition + GroundToWorldOffset() : transform.position;
             }
             set
             {
@@ -280,7 +297,7 @@ namespace UnityEngine.AI
         internal bool MoveAlongSurface(Vector3 position)
         {
             if (m_Crowd == null) return false;
-            var target = position - Vector3.up * m_BaseOffset;
+            var target = position - GroundToWorldOffset();
             if (!m_Crowd.corridor.MovePosition(NavMesh.V(target), m_Surface.Query, CrowdFilter)) return false;
             m_Crowd.npos = m_Crowd.corridor.GetPos();
             m_NextPosition = AgentSystem.Reported(this);
@@ -657,10 +674,10 @@ namespace UnityEngine.AI
             // It stands at once (measured: tests/projects/navcost loop.*).
             m_Velocity = Vector3.zero;
             ForgetPath();
-            if (!AgentSystem.Place(this, newPosition - Vector3.up * m_BaseOffset)) return false;
+            if (!AgentSystem.Place(this, TransformGroundPosition())) return false;
             // Keep the requested transform move pending. With updatePosition enabled, the next
             // synchronization follows it along the connected surface (navbaked warp.sync).
-            m_WrittenPosition = m_NextPosition + Vector3.up * m_BaseOffset;
+            m_WrittenPosition = m_NextPosition + GroundToWorldOffset();
             m_PlacementMovePending = Compat.NavMeshIdleMoveMeasured;
             m_PathPlacementSync = Compat.NavMeshAgentQuerySyncMeasured && m_UpdatePosition;
             return true;
@@ -683,7 +700,7 @@ namespace UnityEngine.AI
         {
             AgentSystem.Sync(this);
             if (m_Crowd == null) return;
-            MoveAlongSurface(m_NextPosition + Vector3.up * m_BaseOffset + offset);
+            MoveAlongSurface(m_NextPosition + GroundToWorldOffset() + offset);
             if (m_UpdatePosition) AgentSystem.WriteTransform(this);
         }
 
@@ -772,7 +789,7 @@ namespace UnityEngine.AI
         /// there freely (measured: nextPosition is the transform's position, off the NavMesh too).</summary>
         internal void FollowTransformOnLink()
         {
-            m_NextPosition = transform.position - Vector3.up * m_BaseOffset;
+            m_NextPosition = transform.position - GroundToWorldOffset();
             m_Crowd.npos = NavMesh.V(m_NextPosition);
         }
 
@@ -1056,7 +1073,7 @@ namespace Unbound.Runtime
                 if (agent.m_Crowd == null || !agent.updatePosition) continue;
                 FollowTransform(agent);
                 // Written when the agent stands elsewhere than it last wrote (or found) its transform.
-                if ((agent.m_NextPosition + Vector3.up * agent.baseOffset - agent.WrittenPosition).sqrMagnitude > 0f)
+                if ((agent.m_NextPosition + agent.GroundToWorldOffset() - agent.WrittenPosition).sqrMagnitude > 0f)
                     WriteTransform(agent);
                 agent.ObservePathPose();
             }
@@ -1285,7 +1302,7 @@ namespace Unbound.Runtime
         {
             EnsureRegistered();
             if (!s_Agents.Contains(agent)) s_Agents.Add(agent);
-            Place(agent, agent.transform.position - Vector3.up * agent.baseOffset);
+            Place(agent, agent.TransformGroundPosition());
         }
 
         internal static void Remove(NavMeshAgent agent)
@@ -1503,7 +1520,7 @@ namespace Unbound.Runtime
             // agent stopped within its stoppingDistance stays stopped.
             bool finishing = !onLink && destination.HasValue && !following && !agent.pathPending
                 && agent.m_Crowd.targetState == DtMoveRequestState.DT_CROWDAGENT_TARGET_VALID
-                && FlatRemaining(agent.m_Crowd) < 0.01f;
+                && FlatRemaining(agent) < 0.01f;
             var moving = agent.m_Crowd;
             // Rejoin keeps a stale partial path's endpoint. The last step can also have finished
             // at that endpoint before a link is added (navlinks link-version arrived control).
@@ -1674,15 +1691,30 @@ namespace Unbound.Runtime
             if (underWay) s_Restarted.Add(agent);
         }
 
-        /// <summary>The distance left along the agent's corners in the ground plane, as arrival
+        static DtSurface SurfaceOf(NavMeshAgent agent) =>
+            agent.m_Surface?.Query?.MovedGroundSurfaceOf(agent.m_Crowd.corridor.GetFirstPoly());
+
+        static float PlanarDist(DtSurface frame, RcVec3f a, RcVec3f b) =>
+            frame != null && frame.rotated
+                ? RcVec.Dist2D(frame.ToLocal(a), frame.ToLocal(b))
+                : RcVec.Dist2D(a, b);
+
+        static float PlanarDistSqr(DtSurface frame, RcVec3f a, RcVec3f b) =>
+            frame != null && frame.rotated
+                ? RcVec.Dist2DSqr(frame.ToLocal(a), frame.ToLocal(b))
+                : RcVec.Dist2DSqr(a, b);
+
+        /// <summary>The distance left along the agent's corners in the surface plane, as arrival
         /// measures it (StopAtDestination).</summary>
-        static float FlatRemaining(DtCrowdAgent ag)
+        static float FlatRemaining(NavMeshAgent agent)
         {
+            var ag = agent.m_Crowd;
+            var frame = SurfaceOf(agent);
             float left = 0f;
             var p = ag.npos;
             for (int i = 0; i < ag.ncorners; i++)
             {
-                left += RcVec.Dist2D(p, ag.corners[i].pos);
+                left += PlanarDist(frame, p, ag.corners[i].pos);
                 p = ag.corners[i].pos;
             }
             return left;
@@ -1804,7 +1836,7 @@ namespace Unbound.Runtime
         {
             SyncWorld();
             if (agent.m_Crowd == null && s_Agents.Contains(agent) && agent.WorldVersion != NavWorld.Changes)
-                Place(agent, agent.transform.position - Vector3.up * agent.baseOffset);
+                Place(agent, agent.TransformGroundPosition());
             if (followTransform || !Compat.NavMeshAgentQuerySyncMeasured) SyncPosition(agent);
         }
 
@@ -1850,6 +1882,7 @@ namespace Unbound.Runtime
             agent.SetOnNavMesh(true);
             // The transform stays until the agent's next early update (measured).
             DeferTransform(agent);
+            agent.m_PlacementMovePending = Compat.NavMeshIdleMoveMeasured && agent.updatePosition;
             return true;
         }
 
@@ -1870,7 +1903,7 @@ namespace Unbound.Runtime
             if (!NavMesh.Nearest(agent.m_Surface, agent.RequestedDestination, NavMesh.AgentExtents(agent.agentTypeID), agent.Filter, out var targetPoly, out var target))
                 return;
             var point = NavMesh.V(target);
-            int end = hadPath ? RemainingPathIndex(ag, targetPoly, point) : ag.corridor.GetFirstPoly() == targetPoly ? 0 : -1;
+            int end = hadPath ? RemainingPathIndex(agent.m_Surface, ag, targetPoly, point) : ag.corridor.GetFirstPoly() == targetPoly ? 0 : -1;
             if (end < 0) return;
             s_PathRequests.Remove(agent);
             s_Searches.Remove(agent);
@@ -1881,7 +1914,7 @@ namespace Unbound.Runtime
         /// <summary>Where on the rest of the agent's path a point on <paramref name="polyRef"/> lies:
         /// the index of a later polygon of its corridor, 0 for the agent's own polygon when the point
         /// is not behind it (against the way to its next corner), else -1.</summary>
-        static int RemainingPathIndex(DtCrowdAgent ag, long polyRef, RcVec3f point)
+        static int RemainingPathIndex(NavWorld.Surface surface, DtCrowdAgent ag, long polyRef, RcVec3f point)
         {
             var path = ag.corridor.GetPath();
             int count = ag.corridor.GetPathCount();
@@ -1891,6 +1924,12 @@ namespace Unbound.Runtime
             if (ag.ncorners == 0) return 0;
             var ahead = RcVec3f.Subtract(ag.corners[0].pos, ag.npos);
             var to = RcVec3f.Subtract(point, ag.npos);
+            var frame = surface?.Query?.MovedGroundSurfaceOf(polyRef);
+            if (frame != null && frame.rotated)
+            {
+                ahead = frame.ToLocalDirection(ahead);
+                to = frame.ToLocalDirection(to);
+            }
             return ahead.X * to.X + ahead.Z * to.Z >= 0f ? 0 : -1;
         }
 
@@ -2081,7 +2120,7 @@ namespace Unbound.Runtime
                 start = ag.npos;
                 // Its place on the NavMesh: over a height mesh the agent stands at the mesh's
                 // height, its path starts on the NavMesh (PathStart).
-                if (NavWorld.HasHeightMeshes && agent.m_Surface.Query.GetPolyHeight(polys[0], start, out float h).Succeeded()) start.Y = h;
+                if (NavWorld.HasHeightMeshes && agent.m_Surface.Query.ProjectToPoly(polys[0], start, out var projected, requireInside: true).Succeeded()) start = projected;
             }
             ag.corridor.Reset(polys[0], start);
             Follow(agent, polys, polys.Length, NavMesh.V(target), path.status);
@@ -2358,13 +2397,14 @@ namespace Unbound.Runtime
             // above a height-mesh agent is farther than its climbing plan reaches (measured:
             // tests/projects/navbaked `height.agents` ramp; navlinks `endatlink` after a landing).
             bool measuredBraking = Compat.NavMeshBrakingArrivalMeasured && agent.autoBraking;
+            var frame = SurfaceOf(agent);
             float left = 0f, leftBefore = 0f;
             var p = ag.npos;
             var q = before;
             for (int i = 0; i < ag.ncorners; i++)
             {
-                left += RcVec.Dist2D(p, ag.corners[i].pos);
-                leftBefore += measuredBraking ? RcVec3f.Distance(q, ag.corners[i].pos) : RcVec.Dist2D(q, ag.corners[i].pos);
+                left += PlanarDist(frame, p, ag.corners[i].pos);
+                leftBefore += measuredBraking ? RcVec3f.Distance(q, ag.corners[i].pos) : PlanarDist(frame, q, ag.corners[i].pos);
                 p = q = ag.corners[i].pos;
             }
             float step = ag.vel.Length() * dt;
@@ -2383,7 +2423,7 @@ namespace Unbound.Runtime
             // passing the end.
             bool reached = agent.autoBraking
                 ? step + (measuredBraking ? Compat.NavMeshBrakingArrivalDistance : 0f) >= leftBefore
-                : ag.ncorners == 1 && CrossesDestination(before, ag.npos, last.pos);
+                : ag.ncorners == 1 && CrossesDestination(frame, before, ag.npos, last.pos);
             if ((!measuredBraking && leftBefore <= ArrivalSnapDistance) || reached)
             {
                 ag.npos = last.pos;
@@ -2419,8 +2459,9 @@ namespace Unbound.Runtime
             var corners = s_ReportedCorners;
             int n = ag.corridor.FindCorners(corners, corners.Length, agent.m_Surface.Query, agent.CrowdFilter);
             // The corridor's corners keep the path's end however near (see DtPathCorridor.FindCorners).
+            var frame = SurfaceOf(agent);
             if (n > 0 && (corners[0].flags & DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION) == 0
-                && RcVec.Dist2DSqr(corners[0].pos, ag.corridor.GetPos()) <= DtPathCorridor.MIN_TARGET_DIST * DtPathCorridor.MIN_TARGET_DIST)
+                && PlanarDistSqr(frame, corners[0].pos, ag.corridor.GetPos()) <= DtPathCorridor.MIN_TARGET_DIST * DtPathCorridor.MIN_TARGET_DIST)
                 n = 0;
             ag.reportedCorners = n;
             if (n > 0) ag.reportedSteer = corners[0].pos;
@@ -2428,8 +2469,14 @@ namespace Unbound.Runtime
 
         // Without braking, travel length alone cannot establish arrival: a script may move
         // sideways or away. Only the final movement segment reaching the destination counts.
-        static bool CrossesDestination(RcVec3f before, RcVec3f after, RcVec3f destination)
+        static bool CrossesDestination(DtSurface frame, RcVec3f before, RcVec3f after, RcVec3f destination)
         {
+            if (frame != null && frame.rotated)
+            {
+                before = frame.ToLocal(before);
+                after = frame.ToLocal(after);
+                destination = frame.ToLocal(destination);
+            }
             float dx = after.X - before.X, dz = after.Z - before.Z;
             float lengthSquared = dx * dx + dz * dz;
             if (lengthSquared == 0f) return false;
@@ -2442,7 +2489,7 @@ namespace Unbound.Runtime
 
         internal static void WriteTransform(NavMeshAgent agent)
         {
-            var position = agent.m_NextPosition + Vector3.up * agent.baseOffset;
+            var position = agent.m_NextPosition + agent.GroundToWorldOffset();
             agent.transform.position = position;
             agent.WrittenPosition = position;
             agent.m_PlacementMovePending = false;

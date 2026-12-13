@@ -48,55 +48,59 @@ namespace DotRecast.Detour
         public void Process(DtMeshTile tile, ReadOnlySpan<int> polys, ReadOnlySpan<long> refs, int count)
         {
             Span<float> verts = stackalloc float[_nav.GetMaxVertsPerPoly() * 3];
+            var surface = tile.data.surface;
+            bool moved = surface != null && surface.moved;
+            var center = moved ? surface.ToLocal(_center) : _center;
             for (int i = 0; i < count; ++i)
             {
                 long polyRef = refs[i];
                 var poly = tile.data.polys[polys[i]];
-                if (Over(tile, poly, verts, out var point))
+                if (Over(tile, poly, center, verts, out var localPoint))
                 {
-                    point.Y = _nav.PolyHeight(tile, poly, point);
-                    float dy = _center.Y - point.Y;
+                    localPoint.Y = _nav.PolyHeightLocal(tile, poly, localPoint);
+                    float dy = center.Y - localPoint.Y;
                     float d = dy * dy;
                     if (d < _overDistanceSqr)
                     {
                         _overDistanceSqr = d;
                         _overRef = polyRef;
-                        _overPoint = point;
+                        _overPoint = moved ? surface.ToWorld(localPoint) : localPoint;
                     }
                 }
                 else
                 {
-                    _query.ClosestPointOnPoly(polyRef, _center, out point, out _);
-                    float dx = point.X - _center.X, dy = point.Y - _center.Y, dz = point.Z - _center.Z;
+                    _nav.ClosestPointOnPolyLocal(tile, poly, center, out localPoint, out _);
+                    float dx = localPoint.X - center.X, dy = localPoint.Y - center.Y, dz = localPoint.Z - center.Z;
                     float d = dz * dz + dx * dx + dy * dy;
                     if (d < _besideDistanceSqr)
                     {
                         _besideDistanceSqr = d;
                         _besideRef = polyRef;
-                        _besidePoint = point;
+                        _besidePoint = moved ? surface.ToWorld(localPoint) : localPoint;
                     }
                 }
             }
         }
 
-        /// <summary>The point is inside the polygon seen from above (a crossing count with
-        /// half-open edges) or within <see cref="OnEdgeSqr"/> of an edge; <paramref name="point"/>
-        /// is the point, or the nearest point of that edge.</summary>
-        private bool Over(DtMeshTile tile, DtPoly poly, Span<float> verts, out RcVec3f point)
+        /// <summary>The point is inside the polygon seen from above in the tile's surface frame
+        /// (a crossing count with half-open edges) or within <see cref="OnEdgeSqr"/> of an edge;
+        /// <paramref name="point"/> is the local point, or the nearest point of that edge.</summary>
+        private static bool Over(DtMeshTile tile, DtPoly poly, RcVec3f center, Span<float> verts, out RcVec3f point)
         {
-            point = _center;
+            point = center;
             int nv = poly.vertCount;
             if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION || nv < 3) return false;
+            var frameVerts = tile.data.FrameVerts;
             for (int k = 0; k < nv; ++k)
-                RcSpans.Copy(tile.data.verts, poly.verts[k] * 3, verts, k * 3, 3);
+                RcSpans.Copy(frameVerts, poly.verts[k] * 3, verts, k * 3, 3);
             bool inside = false;
             for (int k = 0, j = nv - 1; k < nv; j = k++)
             {
                 float zk = verts[k * 3 + 2], zj = verts[j * 3 + 2];
-                if ((_center.Z < zk) != (_center.Z < zj))
+                if ((center.Z < zk) != (center.Z < zj))
                 {
-                    float x = (_center.Z - zk) * (verts[j * 3] - verts[k * 3]) / (zj - zk) + verts[k * 3];
-                    if (_center.X < x) inside = !inside;
+                    float x = (center.Z - zk) * (verts[j * 3] - verts[k * 3]) / (zj - zk) + verts[k * 3];
+                    if (center.X < x) inside = !inside;
                 }
             }
             if (inside) return true;
@@ -106,7 +110,7 @@ namespace DotRecast.Detour
             {
                 var a = new RcVec3f(verts[j * 3], verts[j * 3 + 1], verts[j * 3 + 2]);
                 var b = new RcVec3f(verts[k * 3], verts[k * 3 + 1], verts[k * 3 + 2]);
-                float d = DtUtils.DistancePtSegSqr2D(_center, a, b, out float t);
+                float d = DtUtils.DistancePtSegSqr2D(center, a, b, out float t);
                 if (d < best)
                 {
                     best = d;

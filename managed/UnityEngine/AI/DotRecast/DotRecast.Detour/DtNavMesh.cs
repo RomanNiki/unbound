@@ -1486,13 +1486,9 @@ namespace DotRecast.Detour
         }
 
         /**
-         * Returns closest point on polygon.
-         *
-         * @param ref
-         * @param pos
-         * @return
+         * Returns closest point on polygon in the tile's surface frame (world space when unmoved).
          */
-        RcVec3f ClosestPointOnDetailEdges(DtMeshTile tile, DtPoly poly, RcVec3f pos, bool onlyBoundary, bool in3D = false)
+        RcVec3f ClosestPointOnDetailEdgesLocal(DtMeshTile tile, DtPoly poly, RcVec3f pos, bool onlyBoundary, bool in3D = false)
         {
             const int ANY_BOUNDARY_EDGE = (DtDetailTriEdgeFlags.DT_DETAIL_EDGE_BOUNDARY << 0) |
                                           (DtDetailTriEdgeFlags.DT_DETAIL_EDGE_BOUNDARY << 2) |
@@ -1517,7 +1513,7 @@ namespace DotRecast.Detour
                     }
 
                     Span<RcVec3f> v = tempV;
-                    ReadDetailTriangle(tile.data, poly, pd, ti, v);
+                    ReadDetailTriangleLocal(tile.data, poly, pd, ti, v);
 
                     for (int k = 0, j = 2; k < 3; j = k++)
                     {
@@ -1544,18 +1540,19 @@ namespace DotRecast.Detour
             }
             else
             {
+                var frameVerts = tile.data.FrameVerts;
                 Span<RcVec3f> v = tempV.Slice(0, 2);
                 for (int j = 0; j < poly.vertCount; ++j)
                 {
                     int k = (j + 1) % poly.vertCount;
-                    v[0].X = tile.data.verts[poly.verts[j] * 3];
-                    v[0].Y = tile.data.verts[poly.verts[j] * 3 + 1];
-                    v[0].Z = tile.data.verts[poly.verts[j] * 3 + 2];
-                    v[1].X = tile.data.verts[poly.verts[k] * 3];
-                    v[1].Y = tile.data.verts[poly.verts[k] * 3 + 1];
-                    v[1].Z = tile.data.verts[poly.verts[k] * 3 + 2];
+                    v[0].X = frameVerts[poly.verts[j] * 3];
+                    v[0].Y = frameVerts[poly.verts[j] * 3 + 1];
+                    v[0].Z = frameVerts[poly.verts[j] * 3 + 2];
+                    v[1].X = frameVerts[poly.verts[k] * 3];
+                    v[1].Y = frameVerts[poly.verts[k] * 3 + 1];
+                    v[1].Z = frameVerts[poly.verts[k] * 3 + 2];
 
-                    var d = DtUtils.DistancePtSegSqr2D(pos, v[0], v[1], out var t);
+                    var d = in3D ? DistancePtSegSqr3D(pos, v[0], v[1], out var t) : DtUtils.DistancePtSegSqr2D(pos, v[0], v[1], out t);
                     if (d < dmin)
                     {
                         dmin = d;
@@ -1584,6 +1581,69 @@ namespace DotRecast.Detour
 
         public bool GetPolyHeight(DtMeshTile tile, DtPoly poly, RcVec3f pos, out float height)
         {
+            var surface = tile.data.surface;
+            if (surface != null && surface.moved)
+            {
+                var local = surface.ToLocal(pos);
+                if (!GetPolyHeightLocal(tile, poly, local, out float localHeight))
+                {
+                    height = 0f;
+                    return false;
+                }
+                local.Y = localHeight;
+                height = surface.ToWorld(local).Y;
+                return true;
+            }
+            return GetPolyHeightLocal(tile, poly, pos, out height);
+        }
+
+        /// <summary>Projects a world position onto a ground polygon along its tile's local up axis,
+        /// returning the projected world point (matches the Unity 6000.0.71f1 Editor).</summary>
+        public bool ProjectToPoly(DtMeshTile tile, DtPoly poly, RcVec3f pos, out RcVec3f projected, bool requireInside = false)
+        {
+            projected = pos;
+            if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+            {
+                return false;
+            }
+
+            var surface = tile.data.surface;
+            if (surface != null && surface.moved)
+            {
+                var local = surface.ToLocal(pos);
+                float h;
+                if (requireInside)
+                {
+                    if (!GetPolyHeightLocal(tile, poly, local, out h))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    h = PolyHeightLocal(tile, poly, local);
+                }
+                local.Y = h;
+                projected = surface.ToWorld(local);
+                return true;
+            }
+
+            if (requireInside)
+            {
+                if (!GetPolyHeightLocal(tile, poly, pos, out float h))
+                {
+                    return false;
+                }
+                projected = new RcVec3f(pos.X, h, pos.Z);
+                return true;
+            }
+
+            projected = new RcVec3f(pos.X, PolyHeightLocal(tile, poly, pos), pos.Z);
+            return true;
+        }
+
+        public bool GetPolyHeightLocal(DtMeshTile tile, DtPoly poly, RcVec3f localPos, out float height)
+        {
             height = 0;
 
             // Off-mesh connections do not have detail polys and getting height
@@ -1593,28 +1653,27 @@ namespace DotRecast.Detour
                 return false;
             }
 
-            int ip = poly.index;
-
             Span<float> verts = stackalloc float[m_maxVertPerPoly * 3];
+            var frameVerts = tile.data.FrameVerts;
             int nv = poly.vertCount;
             for (int i = 0; i < nv; ++i)
             {
-                RcSpans.Copy(tile.data.verts, poly.verts[i] * 3, verts, i * 3, 3);
+                RcSpans.Copy(frameVerts, poly.verts[i] * 3, verts, i * 3, 3);
             }
 
-            if (!DtUtils.PointInPolygon(pos, verts, nv))
+            if (!DtUtils.PointInPolygon(localPos, verts, nv))
             {
                 return false;
             }
 
-            height = PolyHeight(tile, poly, pos);
+            height = PolyHeightLocal(tile, poly, localPos);
             return true;
         }
 
-        /// <summary>The height of the polygon's detail surface at (x, z) of <paramref name="pos"/>,
-        /// which lies over the polygon or on its edge: the detail triangle's there, else the nearest
-        /// detail edge's.</summary>
-        public float PolyHeight(DtMeshTile tile, DtPoly poly, RcVec3f pos)
+        /// <summary>The height of the polygon's detail surface at (x, z) of <paramref name="pos"/>
+        /// in the tile's surface frame (world space when unmoved), where the point lies over the
+        /// polygon or on its edge: the detail triangle's there, else the nearest detail edge's.</summary>
+        public float PolyHeightLocal(DtMeshTile tile, DtPoly poly, RcVec3f pos)
         {
             int ip = poly.index;
             // Find height at the location.
@@ -1626,7 +1685,7 @@ namespace DotRecast.Detour
                 {
                     int t = (pd.triBase + j) * 4;
                     Span<RcVec3f> v = tempV;
-                    ReadDetailTriangle(tile.data, poly, pd, t, v);
+                    ReadDetailTriangleLocal(tile.data, poly, pd, t, v);
 
                     if (TryDetailHeight(pos, v, out var h))
                     {
@@ -1636,17 +1695,18 @@ namespace DotRecast.Detour
             }
             else
             {
+                var frameVerts = tile.data.FrameVerts;
                 Span<RcVec3f> v = tempV;
-                v[0].X = tile.data.verts[poly.verts[0] * 3];
-                v[0].Y = tile.data.verts[poly.verts[0] * 3 + 1];
-                v[0].Z = tile.data.verts[poly.verts[0] * 3 + 2];
+                v[0].X = frameVerts[poly.verts[0] * 3];
+                v[0].Y = frameVerts[poly.verts[0] * 3 + 1];
+                v[0].Z = frameVerts[poly.verts[0] * 3 + 2];
                 for (int j = 1; j < poly.vertCount - 1; ++j)
                 {
                     for (int k = 0; k < 2; ++k)
                     {
-                        v[k + 1].X = tile.data.verts[poly.verts[j + k] * 3];
-                        v[k + 1].Y = tile.data.verts[poly.verts[j + k] * 3 + 1];
-                        v[k + 1].Z = tile.data.verts[poly.verts[j + k] * 3 + 2];
+                        v[k + 1].X = frameVerts[poly.verts[j + k] * 3];
+                        v[k + 1].Y = frameVerts[poly.verts[j + k] * 3 + 1];
+                        v[k + 1].Z = frameVerts[poly.verts[j + k] * 3 + 2];
                     }
 
                     if (TryDetailHeight(pos, v, out var h))
@@ -1660,7 +1720,19 @@ namespace DotRecast.Detour
             // or larger floating point values) the point is on an edge, so just select
             // closest. This should almost never happen so the extra iteration here is
             // ok.
-            return ClosestPointOnDetailEdges(tile, poly, pos, false).Y;
+            return ClosestPointOnDetailEdgesLocal(tile, poly, pos, false).Y;
+        }
+
+        public float PolyHeight(DtMeshTile tile, DtPoly poly, RcVec3f pos)
+        {
+            var surface = tile.data.surface;
+            if (surface != null && surface.moved)
+            {
+                var local = surface.ToLocal(pos);
+                local.Y = PolyHeightLocal(tile, poly, local);
+                return surface.ToWorld(local).Y;
+            }
+            return PolyHeightLocal(tile, poly, pos);
         }
 
         bool TryDetailHeight(RcVec3f position, Span<RcVec3f> triangle, out float height) =>
@@ -1676,6 +1748,21 @@ namespace DotRecast.Detour
                 int vertex = data.detailTris[triangle + i];
                 bool baseVertex = vertex < poly.vertCount;
                 var positions = baseVertex ? data.verts : data.detailVerts;
+                int index = (baseVertex ? poly.verts[vertex] : detail.vertBase + vertex - poly.vertCount) * 3;
+                vertices[i] = new RcVec3f(positions[index], positions[index + 1], positions[index + 2]);
+            }
+        }
+
+        static void ReadDetailTriangleLocal(DtMeshData data, DtPoly poly, DtPolyDetail detail, int triangle,
+            Span<RcVec3f> vertices)
+        {
+            var baseVerts = data.FrameVerts;
+            var detailVerts = data.FrameDetailVerts;
+            for (int i = 0; i < 3; i++)
+            {
+                int vertex = data.detailTris[triangle + i];
+                bool baseVertex = vertex < poly.vertCount;
+                var positions = baseVertex ? baseVerts : detailVerts;
                 int index = (baseVertex ? poly.verts[vertex] : detail.vertBase + vertex - poly.vertCount) * 3;
                 vertices[i] = new RcVec3f(positions[index], positions[index + 1], positions[index + 2]);
             }
@@ -1757,20 +1844,9 @@ namespace DotRecast.Detour
 
         void ClosestPointOnPoly(DtMeshTile tile, DtPoly poly, RcVec3f pos, out RcVec3f closest, out bool posOverPoly)
         {
-            closest = pos;
-
-            if (GetPolyHeight(tile, poly, pos, out var h))
-            {
-                closest.Y = h;
-                posOverPoly = true;
-                return;
-            }
-
-            posOverPoly = false;
-
-            // Off-mesh connections don't have detail polygons.
             if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
             {
+                posOverPoly = false;
                 int i = poly.verts[0] * 3;
                 var v0 = new RcVec3f(tile.data.verts[i], tile.data.verts[i + 1], tile.data.verts[i + 2]);
                 i = poly.verts[1] * 3;
@@ -1780,8 +1856,52 @@ namespace DotRecast.Detour
                 return;
             }
 
+            var surface = tile.data.surface;
+            if (surface != null && surface.moved)
+            {
+                var local = surface.ToLocal(pos);
+                ClosestPointOnPolyLocal(tile, poly, local, out var localClosest, out posOverPoly);
+                closest = surface.ToWorld(localClosest);
+                return;
+            }
+            ClosestPointOnPolyLocal(tile, poly, pos, out closest, out posOverPoly);
+        }
+
+        /// <summary>Closest point on a polygon in the tile's surface frame (world space when unmoved).</summary>
+        internal void ClosestPointOnPolyLocal(DtMeshTile tile, DtPoly poly, RcVec3f localPos, out RcVec3f closest, out bool posOverPoly)
+        {
+            closest = localPos;
+
+            if (GetPolyHeightLocal(tile, poly, localPos, out var h))
+            {
+                closest.Y = h;
+                posOverPoly = true;
+                return;
+            }
+
+            posOverPoly = false;
+
+            // Off-mesh connections live in world space and append their endpoints past localVerts.
+            if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+            {
+                var surface = tile.data.surface;
+                bool moved = surface != null && surface.moved;
+                int i = poly.verts[0] * 3;
+                var v0 = new RcVec3f(tile.data.verts[i], tile.data.verts[i + 1], tile.data.verts[i + 2]);
+                i = poly.verts[1] * 3;
+                var v1 = new RcVec3f(tile.data.verts[i], tile.data.verts[i + 1], tile.data.verts[i + 2]);
+                if (moved)
+                {
+                    v0 = surface.ToLocal(v0);
+                    v1 = surface.ToLocal(v1);
+                }
+                DtUtils.DistancePtSegSqr2D(localPos, v0, v1, out var t);
+                closest = RcVec3f.Lerp(v0, v1, t);
+                return;
+            }
+
             // Outside poly that is not an offmesh connection.
-            closest = ClosestPointOnDetailEdges(tile, poly, pos, true, true);
+            closest = ClosestPointOnDetailEdgesLocal(tile, poly, localPos, true, true);
         }
 
         /// Find nearest polygon within a tile.
@@ -1810,9 +1930,13 @@ namespace DotRecast.Detour
                 var ext = new RcVec3f(rad, climb, rad);
                 if (NearestPolyInTile(tile, p, ext, out var nearestPt, out float d) < 0)
                     return false;
-                if (RcMath.Sqr(nearestPt.X - p.X) + RcMath.Sqr(nearestPt.Z - p.Z) > RcMath.Sqr(rad))
+                var surface = data.surface;
+                var diff = surface != null && surface.moved
+                    ? RcVec3f.Subtract(surface.ToLocal(nearestPt), surface.ToLocal(p))
+                    : RcVec3f.Subtract(nearestPt, p);
+                if (RcMath.Sqr(diff.X) + RcMath.Sqr(diff.Z) > RcMath.Sqr(rad))
                     return false;
-                if (MathF.Abs(nearestPt.Y - p.Y) > climb)
+                if (MathF.Abs(diff.Y) > climb)
                     return false;
                 rank = d;
                 return true;
@@ -1820,7 +1944,10 @@ namespace DotRecast.Detour
             finally
             {
                 if (local)
+                {
                     data.localVerts = null;
+                    data.localDetailVerts = null;
+                }
             }
         }
 
@@ -1838,18 +1965,23 @@ namespace DotRecast.Detour
 
             int polyCount = QueryPolygonsInTile(tile, bmin, bmax, polys, polys.Length);
 
+            var surface = tile.data.surface;
+            bool moved = surface != null && surface.moved;
+            var localCenter = moved ? surface.ToLocal(center) : center;
+
             // Find nearest polygon amongst the nearby polygons.
             long nearest = -1;
             float nearestDistanceSqr = float.MaxValue;
+            RcVec3f bestLocal = RcVec3f.Zero;
             for (int i = 0; i < polyCount; ++i)
             {
                 long refs = polys[i];
                 float d;
-                ClosestPointOnPoly(tile, tile.data.polys[DecodePolyIdPoly(refs)], center, out var closestPtPoly, out var posOverPoly);
+                ClosestPointOnPolyLocal(tile, tile.data.polys[DecodePolyIdPoly(refs)], localCenter, out var closestPtPoly, out var posOverPoly);
 
                 // If a point is directly over a polygon and closer than
                 // climb height, favor that instead of straight line nearest point.
-                RcVec3f diff = RcVec3f.Subtract(center, closestPtPoly);
+                RcVec3f diff = RcVec3f.Subtract(localCenter, closestPtPoly);
                 // Unbound: as Unity ranks them, by distance (not squared): a polygon under or over
                 // the point by its height above the climb (negative within it, so the nearest in
                 // height wins), others by their straight distance.
@@ -1864,10 +1996,15 @@ namespace DotRecast.Detour
 
                 if (d < nearestDistanceSqr)
                 {
-                    nearestPt = closestPtPoly;
+                    bestLocal = closestPtPoly;
                     nearestDistanceSqr = d;
                     nearest = refs;
                 }
+            }
+
+            if (nearest >= 0)
+            {
+                nearestPt = moved ? surface.ToWorld(bestLocal) : bestLocal;
             }
 
             rank = nearestDistanceSqr;

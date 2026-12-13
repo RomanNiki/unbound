@@ -161,7 +161,7 @@ namespace DotRecast.Detour.Crowd
                 vel = RcVec3f.Zero;
         }
 
-        public bool OverOffmeshConnection(float radius)
+        public bool OverOffmeshConnection(float radius, DtSurface frame = null)
         {
             if (0 == ncorners)
                 return false;
@@ -172,7 +172,9 @@ namespace DotRecast.Detour.Crowd
                 : false;
             if (offMeshConnection)
             {
-                float distSq = RcVec.Dist2DSqr(npos, corners[ncorners - 1].pos);
+                float distSq = frame != null && frame.rotated
+                    ? RcVec.Dist2DSqr(frame.ToLocal(npos), frame.ToLocal(corners[ncorners - 1].pos))
+                    : RcVec.Dist2DSqr(npos, corners[ncorners - 1].pos);
                 if (distSq < radius * radius)
                     return true;
             }
@@ -207,7 +209,7 @@ namespace DotRecast.Detour.Crowd
             return range;
         }
 
-        public RcVec3f CalcSmoothSteerDirection()
+        public RcVec3f CalcSmoothSteerDirection(DtSurface frame = null)
         {
             RcVec3f dir = new RcVec3f();
             if (0 < ncorners)
@@ -219,8 +221,18 @@ namespace DotRecast.Detour.Crowd
 
                 var dir0 = RcVec3f.Subtract(p0, npos);
                 var dir1 = RcVec3f.Subtract(p1, npos);
-                dir0.Y = 0;
-                dir1.Y = 0;
+                bool rotated = frame != null && frame.rotated;
+                if (rotated)
+                {
+                    var up = frame.upAxis;
+                    dir0 = RcVec3f.Subtract(dir0, up * RcVec3f.Dot(dir0, up));
+                    dir1 = RcVec3f.Subtract(dir1, up * RcVec3f.Dot(dir1, up));
+                }
+                else
+                {
+                    dir0.Y = 0;
+                    dir1.Y = 0;
+                }
 
                 float len0 = dir0.Length();
                 float len1 = dir1.Length();
@@ -228,7 +240,7 @@ namespace DotRecast.Detour.Crowd
                     dir1 = dir1 * (1.0f / len1);
 
                 dir.X = dir0.X - dir1.X * len0 * 0.5f;
-                dir.Y = 0;
+                dir.Y = rotated ? dir0.Y - dir1.Y * len0 * 0.5f : 0f;
                 dir.Z = dir0.Z - dir1.Z * len0 * 0.5f;
                 dir = RcVec3f.Normalize(dir);
             }

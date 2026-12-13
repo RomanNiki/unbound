@@ -20,8 +20,12 @@ namespace DotRecast.Detour
         /// <summary>Whether the pose is not the identity (the tiles' vertices then differ from their
         /// vertices in the surface's frame, <see cref="DtMeshData.localVerts"/>).</summary>
         public readonly bool moved;
+        /// <summary>Whether the surface rotation is not the identity.</summary>
+        public readonly bool rotated;
         public readonly RcVec3f position;
         public readonly UnityEngine.Quaternion rotation;
+        /// <summary>The surface's local +Y axis expressed in world space.</summary>
+        public readonly RcVec3f upAxis;
         readonly UnityEngine.Quaternion m_Inverse;
         // The inverse rotation as a matrix (rows), for turning boxes into the surface's frame.
         readonly float m_I00, m_I01, m_I02, m_I10, m_I11, m_I12, m_I20, m_I21, m_I22;
@@ -41,6 +45,9 @@ namespace DotRecast.Detour
             this.tileWidth = tileWidth;
             this.tileHeight = tileHeight;
             moved = !IsIdentity(position.X, position.Y, position.Z, rotation);
+            rotated = !(rotation.x == 0f && rotation.y == 0f && rotation.z == 0f && (rotation.w == 1f || rotation.w == -1f));
+            var up = rotated ? rotation * UnityEngine.Vector3.up : UnityEngine.Vector3.up;
+            upAxis = new RcVec3f(up.x, up.y, up.z);
             m_Inverse = UnityEngine.Quaternion.Inverse(rotation);
             var ix = m_Inverse * UnityEngine.Vector3.right;
             var iy = m_Inverse * UnityEngine.Vector3.up;
@@ -63,10 +70,26 @@ namespace DotRecast.Detour
             return new RcVec3f(p.x, p.y, p.z);
         }
 
+        /// <summary>A point of the surface's frame in the world.</summary>
+        public RcVec3f ToWorld(RcVec3f local)
+        {
+            if (!moved) return local;
+            var p = rotation * new UnityEngine.Vector3(local.X, local.Y, local.Z);
+            return new RcVec3f(position.X + p.x, position.Y + p.y, position.Z + p.z);
+        }
+
+        /// <summary>A direction of the world in the surface's frame.</summary>
+        public RcVec3f ToLocalDirection(RcVec3f world)
+        {
+            if (!rotated) return world;
+            var d = m_Inverse * new UnityEngine.Vector3(world.X, world.Y, world.Z);
+            return new RcVec3f(d.x, d.y, d.z);
+        }
+
         /// <summary>A direction of the surface's frame in the world.</summary>
         public RcVec3f ToWorldDirection(RcVec3f local)
         {
-            if (!moved) return local;
+            if (!rotated) return local;
             var d = rotation * new UnityEngine.Vector3(local.X, local.Y, local.Z);
             return new RcVec3f(d.x, d.y, d.z);
         }
@@ -185,6 +208,22 @@ namespace DotRecast.Detour
                 lmax = RcVec3f.Max(lmax, p);
             }
             data.localVerts = local;
+            if (data.detailVerts != null && data.detailVerts.Length > 0)
+            {
+                var localDetail = new float[data.detailVerts.Length];
+                for (int i = 0; i + 2 < localDetail.Length; i += 3)
+                {
+                    var p = ToLocal(new RcVec3f(data.detailVerts[i], data.detailVerts[i + 1], data.detailVerts[i + 2]));
+                    localDetail[i] = p.X;
+                    localDetail[i + 1] = p.Y;
+                    localDetail[i + 2] = p.Z;
+                }
+                data.localDetailVerts = localDetail;
+            }
+            else
+            {
+                data.localDetailVerts = data.detailVerts;
+            }
             data.localBmin = lmin;
             data.localBmax = lmax;
             // A bounding volume tree is quantized in the bounds of the tile as built, which these

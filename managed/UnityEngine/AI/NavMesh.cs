@@ -154,10 +154,9 @@ namespace UnityEngine.AI
             long lastRef = ray.lastRef != 0 ? ray.lastRef : startRef;
             bool blocked = t < 1f;
             var end = blocked ? start + (targetPosition - start) * t : targetPosition;
-            // The hit is on the NavMesh: its height there (an edge point may fall outside the
-            // polygon's strict inside, so the closest point of the polygon gives it then).
-            if (surface.Query.GetPolyHeight(lastRef, V(end), out float h).Succeeded()) end.y = h;
-            else if (surface.Query.ClosestPointOnPoly(lastRef, V(end), out var onPoly, out _).Succeeded()) end.y = onPoly.Y;
+            // The hit is on the NavMesh: project along the tile's local up axis onto the detail
+            // surface (matches the Unity 6000.0.71f1 Editor on both flat and rotated surfaces).
+            if (surface.Query.ProjectToPoly(lastRef, V(end), out var onPoly).Succeeded()) end = V(onPoly);
             // On a height mesh, the end takes its height, and the distance is measured to it
             // (tests/projects/navbaked `height`).
             NavWorld.AdjustHeight(surface, lastRef, ref end);

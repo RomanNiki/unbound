@@ -1064,11 +1064,20 @@ namespace DotRecast.Detour.Crowd
         /// Unbound: whether the agent avoids others (any avoidance quality but none).
         public static bool Avoids(DtCrowdAgent ag) => (ag.option.updateFlags & DtCrowdAgentUpdateFlags.DT_CROWD_OBSTACLE_AVOIDANCE) != 0;
 
+        /// Unbound: the rotated surface owning an agent's current polygon, or null on flat/unrotated surfaces.
+        private DtSurface RotatedSurfaceOf(DtCrowdAgent ag)
+        {
+            var surface = _navQuery.MovedGroundSurfaceOf(ag.corridor.GetFirstPoly());
+            return surface != null && surface.rotated ? surface : null;
+        }
+
         /// Unbound: whether a neighbour's height span meets the agent's (Unity's: its feet are not
         /// above the agent's head, its head not below the agent's feet).
-        public static bool HeightsOverlap(DtCrowdAgent ag, RcVec3f neiPos, float neiHeight)
+        public static bool HeightsOverlap(DtCrowdAgent ag, RcVec3f neiPos, float neiHeight, DtSurface frame = null)
         {
-            float dy = neiPos.Y - ag.npos.Y;
+            float dy = frame != null && frame.rotated
+                ? RcVec3f.Dot(RcVec3f.Subtract(neiPos, ag.npos), frame.upAxis)
+                : neiPos.Y - ag.npos.Y;
             return dy <= ag.option.height && dy >= -neiHeight;
         }
 
@@ -1120,6 +1129,7 @@ namespace DotRecast.Detour.Crowd
             bool moving = headingSqr > 0.01f;
             if (moving) heading = heading * (1f / MathF.Sqrt(headingSqr));
 
+            var frame = RotatedSurfaceOf(skip);
             for (int i = 0; i < nids; ++i)
             {
                 var ag = GetAgent(ids[i]);
@@ -1129,7 +1139,7 @@ namespace DotRecast.Detour.Crowd
                 }
 
                 bool shapeObstacle = ag.option.capsuleObstacle || ag.option.boxObstacle;
-                if (!shapeObstacle && !HeightsOverlap(skip, ag.npos, ag.option.height))
+                if (!shapeObstacle && !HeightsOverlap(skip, ag.npos, ag.option.height, frame))
                 {
                     continue;
                 }
@@ -1141,7 +1151,7 @@ namespace DotRecast.Detour.Crowd
                 {
                     // Obstacle admission ranks the center with the horizontal bounds' half-diagonal.
                     // The clipped capsule or box section is tested during avoidance and contact.
-                    HorizontalExtents(ag, out float ex, out float ez);
+                    HorizontalExtents(ag, out float ex, out float ez, frame);
                     radius = MathF.Sqrt(ex * ex + ez * ez);
                 }
                 float radii = skip.option.radius + radius;
@@ -1226,7 +1236,7 @@ namespace DotRecast.Detour.Crowd
                 // Check
                 float triggerRadius = ag.option.radius * LinkTriggerRadiusScale;
                 ag.waitingForConnection = false;
-                if (ag.OverOffmeshConnection(triggerRadius))
+                if (ag.OverOffmeshConnection(triggerRadius, RotatedSurfaceOf(ag)))
                 {
                     // Unbound: a link another agent is on is not taken; the agent stops where it
                     // reached it and takes it once it is free (Unity's; measured:
@@ -1299,6 +1309,7 @@ namespace DotRecast.Detour.Crowd
                 }
 
                 RcVec3f dvel = new RcVec3f();
+                var frame = RotatedSurfaceOf(ag);
 
                 if (ag.targetState == DtMoveRequestState.DT_CROWDAGENT_TARGET_VELOCITY)
                 {
@@ -1310,7 +1321,7 @@ namespace DotRecast.Detour.Crowd
                     // Calculate steering direction.
                     if ((ag.option.updateFlags & DtCrowdAgentUpdateFlags.DT_CROWD_ANTICIPATE_TURNS) != 0)
                     {
-                        dvel = ag.CalcSmoothSteerDirection();
+                        dvel = ag.CalcSmoothSteerDirection(frame);
                     }
                     else
                     {
@@ -1374,7 +1385,14 @@ namespace DotRecast.Detour.Crowd
                         float share = nei.option.avoidancePriority < ag.option.avoidancePriority ? 1f : 0.5f;
 
                         RcVec3f diff = RcVec3f.Subtract(ag.npos, nei.npos);
-                        diff.Y = 0;
+                        if (frame != null)
+                        {
+                            diff = RcVec3f.Subtract(diff, frame.upAxis * RcVec3f.Dot(diff, frame.upAxis));
+                        }
+                        else
+                        {
+                            diff.Y = 0;
+                        }
 
                         float distSqr = diff.LengthSquared();
                         if (distSqr < 0.00001f)
@@ -1419,22 +1437,25 @@ namespace DotRecast.Detour.Crowd
         const float UprightCapCosThreshold = 0.99f;
         const float CapsuleSegmentLengthEpsilon = 1e-5f;
 
-        /// <summary>Per-axis horizontal extents from a crowd participant's center.</summary>
-        public static void HorizontalExtents(DtCrowdAgent ag, out float ex, out float ez)
+        /// <summary>Per-axis horizontal extents from a crowd participant's center (in the surface's
+        /// local frame when <paramref name="frame"/> is rotated, else world XZ).</summary>
+        public static void HorizontalExtents(DtCrowdAgent ag, out float ex, out float ez, DtSurface frame = null)
         {
+            bool rotated = frame != null && frame.rotated;
             float r = ag.option.radius;
             if (ag.option.capsuleObstacle)
             {
-                ex = MathF.Abs(ag.option.capsuleAxis.X) * ag.option.capsuleHalfShaft + r;
-                ez = MathF.Abs(ag.option.capsuleAxis.Z) * ag.option.capsuleHalfShaft + r;
+                RcVec3f axis = rotated ? frame.ToLocalDirection(ag.option.capsuleAxis) : ag.option.capsuleAxis;
+                ex = MathF.Abs(axis.X) * ag.option.capsuleHalfShaft + r;
+                ez = MathF.Abs(axis.Z) * ag.option.capsuleHalfShaft + r;
                 return;
             }
             if (ag.option.boxObstacle)
             {
                 RcVec3f h = ag.option.boxHalfExtents;
-                RcVec3f ux = ag.option.boxAxisX;
-                RcVec3f uy = ag.option.boxAxisY;
-                RcVec3f uz = ag.option.boxAxisZ;
+                RcVec3f ux = rotated ? frame.ToLocalDirection(ag.option.boxAxisX) : ag.option.boxAxisX;
+                RcVec3f uy = rotated ? frame.ToLocalDirection(ag.option.boxAxisY) : ag.option.boxAxisY;
+                RcVec3f uz = rotated ? frame.ToLocalDirection(ag.option.boxAxisZ) : ag.option.boxAxisZ;
                 ex = MathF.Abs(ux.X) * h.X + MathF.Abs(uy.X) * h.Y + MathF.Abs(uz.X) * h.Z;
                 ez = MathF.Abs(ux.Z) * h.X + MathF.Abs(uy.Z) * h.Y + MathF.Abs(uz.Z) * h.Z;
                 return;
@@ -1451,16 +1472,24 @@ namespace DotRecast.Detour.Crowd
         /// in horizontal coordinates relative to the agent and returns its clockwise 2D convex hull
         /// (at least 3 vertices, or 0 if no polygon survives). Matches Unity 6000.0.71f1
         /// (tests/projects/navpath obstacle-shapes).</summary>
-        internal static int ClipBoxHull(DtCrowdAgent ag, DtCrowdAgent box, Span<float> hullX, Span<float> hullZ)
+        internal static int ClipBoxHull(DtCrowdAgent ag, DtCrowdAgent box, Span<float> hullX, Span<float> hullZ, DtSurface frame = null)
         {
-            float rx = box.npos.X - ag.npos.X;
-            float ry = box.npos.Y - ag.npos.Y;
-            float rz = box.npos.Z - ag.npos.Z;
-            float maxY = ag.option.height;
-            RcVec3f h = box.option.boxHalfExtents;
+            var rel = RcVec3f.Subtract(box.npos, ag.npos);
             RcVec3f ux = box.option.boxAxisX;
             RcVec3f uy = box.option.boxAxisY;
             RcVec3f uz = box.option.boxAxisZ;
+            if (frame != null && frame.rotated)
+            {
+                rel = frame.ToLocalDirection(rel);
+                ux = frame.ToLocalDirection(ux);
+                uy = frame.ToLocalDirection(uy);
+                uz = frame.ToLocalDirection(uz);
+            }
+            float rx = rel.X;
+            float ry = rel.Y;
+            float rz = rel.Z;
+            float maxY = ag.option.height;
+            RcVec3f h = box.option.boxHalfExtents;
 
             if (!float.IsFinite(rx) || !float.IsFinite(ry) || !float.IsFinite(rz) || !float.IsFinite(maxY)
                 || !float.IsFinite(h.X) || !float.IsFinite(h.Y) || !float.IsFinite(h.Z)
@@ -1587,12 +1616,12 @@ namespace DotRecast.Detour.Crowd
         /// clipped 2D convex hull, returning the closest hull edge point and penetration depth.
         /// Matches Unity 6000.0.71f1 (tests/projects/navpath obstacle-shapes).</summary>
         internal static bool TryOverlapBox(DtCrowdAgent ag, DtCrowdAgent box,
-            out float closestX, out float closestZ, out float pen)
+            out float closestX, out float closestZ, out float pen, DtSurface frame = null)
         {
             closestX = closestZ = pen = 0f;
             Span<float> hx = stackalloc float[32];
             Span<float> hz = stackalloc float[32];
-            int n = ClipBoxHull(ag, box, hx, hz);
+            int n = ClipBoxHull(ag, box, hx, hz, frame);
             if (n < 3)
                 return false;
 
@@ -1687,18 +1716,24 @@ namespace DotRecast.Detour.Crowd
         /// 1 (single clipped cap circle at p0), or 2 (horizontal segment [p0, p1] of radius capRadius).
         /// Matches Unity 6000.0.71f1 (tests/projects/navpath obstacle-separation and obstacle-shapes).</summary>
         internal static int ClipCapsule(DtCrowdAgent ag, DtCrowdAgent capsule,
-            out float p0x, out float p0z, out float p1x, out float p1z, out float capRadius)
+            out float p0x, out float p0z, out float p1x, out float p1z, out float capRadius, DtSurface frame = null)
         {
             p0x = p0z = p1x = p1z = 0f;
             float r = capsule.option.radius;
             capRadius = r;
             float halfShaft = capsule.option.capsuleHalfShaft;
             var u = capsule.option.capsuleAxis;
+            var rel = RcVec3f.Subtract(capsule.npos, ag.npos);
+            if (frame != null && frame.rotated)
+            {
+                u = frame.ToLocalDirection(u);
+                rel = frame.ToLocalDirection(rel);
+            }
             if (u.Y < 0f) u = new RcVec3f(-u.X, -u.Y, -u.Z);
 
-            float rx = capsule.npos.X - ag.npos.X;
-            float ry = capsule.npos.Y - ag.npos.Y;
-            float rz = capsule.npos.Z - ag.npos.Z;
+            float rx = rel.X;
+            float ry = rel.Y;
+            float rz = rel.Z;
             float maxY = ag.option.height;
             if (!float.IsFinite(rx) || !float.IsFinite(ry) || !float.IsFinite(rz)
                 || !float.IsFinite(r) || !float.IsFinite(halfShaft) || !float.IsFinite(maxY)
@@ -1786,9 +1821,9 @@ namespace DotRecast.Detour.Crowd
         /// <summary>Projects a capsule obstacle to the nearest point on its clipped horizontal
         /// section relative to <paramref name="ag"/>.</summary>
         internal static bool TryProjectCapsule(DtCrowdAgent ag, DtCrowdAgent capsule,
-            out float relX, out float relZ, out float capRadius, out bool singleCap)
+            out float relX, out float relZ, out float capRadius, out bool singleCap, DtSurface frame = null)
         {
-            int count = ClipCapsule(ag, capsule, out float p0x, out float p0z, out float p1x, out float p1z, out capRadius);
+            int count = ClipCapsule(ag, capsule, out float p0x, out float p0z, out float p1x, out float p1z, out capRadius, frame);
             if (count == 0)
             {
                 relX = relZ = 0f;
@@ -1833,11 +1868,13 @@ namespace DotRecast.Detour.Crowd
                     continue;
                 }
 
+                var frame = RotatedSurfaceOf(ag);
+
                 // Unbound: an agent waiting for an occupied link plans to stand, whatever comes near
                 // (Unity's; measured: tests/projects/navlinks crosstile); one about to take a link
                 // keeps its desired velocity (navlinks `areajump`).
                 if (ag.waitingForConnection || !Avoids(ag)
-                    || ag.OverOffmeshConnection(ag.option.radius * LinkTriggerRadiusScale))
+                    || ag.OverOffmeshConnection(ag.option.radius * LinkTriggerRadiusScale, frame))
                 {
                     ag.nvel = ag.dvel;
                     continue;
@@ -1845,56 +1882,74 @@ namespace DotRecast.Detour.Crowd
 
                 _obstacleQuery.Reset();
 
-                // Add neighbours as obstacles, relative to the agent.
+                // Add neighbours as obstacles, relative to the agent (in its surface frame when rotated).
                 for (int j = 0; j < ag.nneis; ++j)
                 {
                     DtCrowdAgent nei = ag.neis[j].agent;
                     float share = AvoidanceShare(ag, nei);
                     if (nei.option.capsuleObstacle)
                     {
-                        int count = ClipCapsule(ag, nei, out float p0x, out float p0z, out float p1x, out float p1z, out float capRadius);
+                        int count = ClipCapsule(ag, nei, out float p0x, out float p0z, out float p1x, out float p1z, out float capRadius, frame);
                         if (count == 0) continue;
                         float combined = capRadius + ag.option.radius;
-                        _obstacleQuery.AddCircle(new RcVec3f(p0x, 0f, p0z), combined, nei.vel, share);
+                        var neiVel = frame != null ? frame.ToLocalDirection(nei.vel) : nei.vel;
+                        _obstacleQuery.AddCircle(new RcVec3f(p0x, 0f, p0z), combined, neiVel, share);
                         if (count == 2 && (p0x != p1x || p0z != p1z))
                         {
-                            _obstacleQuery.AddCircle(new RcVec3f(p1x, 0f, p1z), combined, nei.vel, share);
-                            _obstacleQuery.AddMovingSegment(p0x, p0z, p1x, p1z, nei.vel.X, nei.vel.Z, combined, share);
+                            _obstacleQuery.AddCircle(new RcVec3f(p1x, 0f, p1z), combined, neiVel, share);
+                            _obstacleQuery.AddMovingSegment(p0x, p0z, p1x, p1z, neiVel.X, neiVel.Z, combined, share);
                         }
                         continue;
                     }
                     if (nei.option.boxObstacle)
                     {
-                        AddBoxAvoidance(ag, nei, share);
+                        AddBoxAvoidance(ag, nei, share, frame);
                         continue;
                     }
                     RcVec3f rel = RcVec3f.Subtract(nei.npos, ag.npos);
-                    _obstacleQuery.AddCircle(rel, nei.option.radius + ag.option.radius, nei.vel, share);
+                    RcVec3f velNei = nei.vel;
+                    if (frame != null)
+                    {
+                        rel = frame.ToLocalDirection(rel);
+                        velNei = frame.ToLocalDirection(velNei);
+                    }
+                    _obstacleQuery.AddCircle(rel, nei.option.radius + ag.option.radius, velNei, share);
                 }
 
                 // Append the NavMesh's edges as obstacles.
                 for (int j = 0; j < ag.boundary.GetSegmentCount(); ++j)
                 {
                     ref RcFixedArray2<RcVec3f> s = ref ag.boundary.GetSegment(j);
-                    _obstacleQuery.AddSegment(RcVec3f.Subtract(s[0], ag.npos), RcVec3f.Subtract(s[1], ag.npos));
+                    var p = RcVec3f.Subtract(s[0], ag.npos);
+                    var q = RcVec3f.Subtract(s[1], ag.npos);
+                    if (frame != null)
+                    {
+                        p = frame.ToLocalDirection(p);
+                        q = frame.ToLocalDirection(q);
+                    }
+                    _obstacleQuery.AddSegment(p, q);
                 }
 
                 DtObstacleAvoidanceDebugData vod = debugAgent == ag ? debug.vod : null;
                 DtObstacleAvoidanceParams option = _obstacleQueryParams[ag.option.obstacleAvoidanceType];
-                _velocitySampleCount += _obstacleQuery.SampleVelocityAdaptive(ag.desiredSpeed, ag.vel, ag.dvel, out ag.nvel, option, vod);
+                var agVel = frame != null ? frame.ToLocalDirection(ag.vel) : ag.vel;
+                var agDvel = frame != null ? frame.ToLocalDirection(ag.dvel) : ag.dvel;
+                _velocitySampleCount += _obstacleQuery.SampleVelocityAdaptive(ag.desiredSpeed, agVel, agDvel, out var planned, option, vod);
+                ag.nvel = frame != null ? frame.ToWorldDirection(planned) : planned;
             }
         }
 
         /// <summary>Adds the facing edges of an oriented box's clipped hull as padded moving
         /// segments and their adjacent vertices as circles to the avoidance query.</summary>
-        private void AddBoxAvoidance(DtCrowdAgent ag, DtCrowdAgent box, float share)
+        private void AddBoxAvoidance(DtCrowdAgent ag, DtCrowdAgent box, float share, DtSurface frame = null)
         {
             Span<float> hx = stackalloc float[32];
             Span<float> hz = stackalloc float[32];
-            int n = ClipBoxHull(ag, box, hx, hz);
+            int n = ClipBoxHull(ag, box, hx, hz, frame);
             if (n < 3)
                 return;
 
+            var boxVel = frame != null ? frame.ToLocalDirection(box.vel) : box.vel;
             float agentRadius = ag.option.radius;
             Span<bool> active = stackalloc bool[32];
             for (int prev = n - 1, curr = 0; curr < n; prev = curr++)
@@ -1909,9 +1964,9 @@ namespace DotRecast.Detour.Crowd
             {
                 if (active[prev])
                     _obstacleQuery.AddMovingSegment(hx[prev], hz[prev], hx[curr], hz[curr],
-                        box.vel.X, box.vel.Z, agentRadius, share);
+                        boxVel.X, boxVel.Z, agentRadius, share);
                 if (active[prev] || active[curr])
-                    _obstacleQuery.AddCircle(new RcVec3f(hx[curr], 0f, hz[curr]), agentRadius, box.vel, share);
+                    _obstacleQuery.AddCircle(new RcVec3f(hx[curr], 0f, hz[curr]), agentRadius, boxVel, share);
             }
         }
 
@@ -1979,6 +2034,7 @@ namespace DotRecast.Detour.Crowd
                     ag.disp = RcVec3f.Zero;
 
                     float w = 0;
+                    var frame = RotatedSurfaceOf(ag);
 
                     for (int j = 0; j < ag.nneis; ++j)
                     {
@@ -1993,7 +2049,7 @@ namespace DotRecast.Detour.Crowd
 
                         if (nei.option.boxObstacle)
                         {
-                            if (!TryOverlapBox(ag, nei, out float cx, out float cz, out float boxPen) || boxPen <= 0f)
+                            if (!TryOverlapBox(ag, nei, out float cx, out float cz, out float boxPen, frame) || boxPen <= 0f)
                                 continue;
                             float cLen = MathF.Sqrt(cx * cx + cz * cz);
                             RcVec3f boxDir;
@@ -2006,6 +2062,7 @@ namespace DotRecast.Detour.Crowd
                             {
                                 boxDir = new RcVec3f(1f, 0f, 0f);
                             }
+                            if (frame != null) boxDir = frame.ToWorldDirection(boxDir);
                             ag.disp = RcVec.Mad(ag.disp, boxDir, boxPen * _config.collisionResolveFactor);
                             w += 1f;
                             continue;
@@ -2018,12 +2075,15 @@ namespace DotRecast.Detour.Crowd
                         bool clippedCap = false;
                         if (capsuleObstacle)
                         {
-                            if (!TryProjectCapsule(ag, nei, out float relX, out float relZ, out radius, out clippedCap)) continue;
+                            if (!TryProjectCapsule(ag, nei, out float relX, out float relZ, out radius, out clippedCap, frame)) continue;
                             diff = new RcVec3f(-relX, 0f, -relZ);
                         }
                         else if (!_config.resolveAgentOverlapsIn3D)
                         {
-                            diff.Y = 0f;
+                            if (frame != null)
+                                diff = RcVec3f.Subtract(diff, frame.upAxis * RcVec3f.Dot(diff, frame.upAxis));
+                            else
+                                diff.Y = 0f;
                         }
 
                         float combinedRadius = ag.option.radius + radius;
@@ -2048,6 +2108,7 @@ namespace DotRecast.Detour.Crowd
                                 float sign = clippedCap && dist < radius ? -1f : 1f;
                                 direction = new RcVec3f(sign * (diff.X / dist), 0f, sign * (diff.Z / dist));
                             }
+                            if (frame != null) direction = frame.ToWorldDirection(direction);
                             ag.disp = RcVec.Mad(ag.disp, direction, pen * _config.collisionResolveFactor);
                             w += 1f;
                             continue;
@@ -2055,7 +2116,14 @@ namespace DotRecast.Detour.Crowd
                         if (dist < 0.0001f)
                         {
                             // Agents on top of each other, try to choose diverging separation directions.
-                            if (idx0 > idx1)
+                            if (frame != null)
+                            {
+                                var ld = frame.ToLocalDirection(ag.dvel);
+                                diff = frame.ToWorldDirection(idx0 > idx1
+                                    ? new RcVec3f(-ld.Z, 0f, ld.X)
+                                    : new RcVec3f(ld.Z, 0f, -ld.X));
+                            }
+                            else if (idx0 > idx1)
                             {
                                 diff = new RcVec3f(-ag.dvel.Z, 0, ag.dvel.X);
                             }

@@ -147,14 +147,17 @@ namespace DotRecast.Detour.Crowd
             int ncorners = 0;
             navquery.FindStraightPath(m_pos, m_target, m_path, m_npath, corners, out ncorners, maxCorners, 0);
 
-            // Prune points in the beginning of the path which are too close.
+            // Prune points in the beginning of the path which are too close (in the polygon's surface plane).
+            var frame = m_npath > 0 ? navquery.MovedGroundSurfaceOf(m_path[0]) : null;
+            var localPos = frame != null ? frame.ToLocal(m_pos) : m_pos;
             while (0 < ncorners)
             {
                 // Unbound: the path's end stays however close (Unity's agents steer to it until a
                 // step passes it; measured).
+                var cornerPos = frame != null ? frame.ToLocal(corners[0].pos) : corners[0].pos;
                 if ((corners[0].flags & DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION) != 0 ||
                     (corners[0].flags & DtStraightPathFlags.DT_STRAIGHTPATH_END) != 0 ||
-                    RcVec.Dist2DSqr(corners[0].pos, m_pos) > RcMath.Sqr(MIN_TARGET_DIST))
+                    RcVec.Dist2DSqr(cornerPos, localPos) > RcMath.Sqr(MIN_TARGET_DIST))
                 {
                     break;
                 }
@@ -376,12 +379,11 @@ namespace DotRecast.Detour.Crowd
                 if (joinMovedStart)
                     m_npath = DtPathUtils.JoinMovedStartToNeighbour(navquery.GetAttachedNavMesh(), m_path, m_npath, prepended);
 
-                // Adjust the position to stay on top of the navmesh.
+                // Adjust the position to stay on top of the navmesh along the polygon's local up axis.
                 m_pos = result;
-                status = navquery.GetPolyHeight(m_path[0], result, out var h);
-                if (status.Succeeded())
+                if (navquery.ProjectToPoly(m_path[0], result, out var projected).Succeeded())
                 {
-                    m_pos.Y = h;
+                    m_pos = projected;
                 }
 
                 return true;

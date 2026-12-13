@@ -486,17 +486,21 @@ namespace DotRecast.Detour
                 return DtStatus.DT_FAILURE | DtStatus.DT_INVALID_PARAM;
             }
 
-            // Collect vertices.
+            // Collect vertices in the tile's surface frame (off-mesh connections live in world space).
+            var surface = tile.data.surface;
+            bool moved = poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION && surface != null && surface.moved;
+            var localPos = moved ? surface.ToLocal(pos) : pos;
+            var frameVerts = moved ? tile.data.FrameVerts : tile.data.verts;
             Span<float> verts = stackalloc float[m_nav.GetMaxVertsPerPoly() * 3];
             Span<float> edged = stackalloc float[m_nav.GetMaxVertsPerPoly()];
             Span<float> edget = stackalloc float[m_nav.GetMaxVertsPerPoly()];
             int nv = poly.vertCount;
             for (int i = 0; i < nv; ++i)
             {
-                RcSpans.Copy(tile.data.verts, poly.verts[i] * 3, verts, i * 3, 3);
+                RcSpans.Copy(frameVerts, poly.verts[i] * 3, verts, i * 3, 3);
             }
 
-            if (DtUtils.DistancePtPolyEdgesSqr(pos, verts, nv, edged, edget))
+            if (DtUtils.DistancePtPolyEdgesSqr(localPos, verts, nv, edged, edget))
             {
                 closest = pos;
             }
@@ -516,7 +520,46 @@ namespace DotRecast.Detour
 
                 int va = imin * 3;
                 int vb = ((imin + 1) % nv) * 3;
-                closest = RcVec.Lerp(verts, va, vb, edget[imin]);
+                var localClosest = RcVec.Lerp(verts, va, vb, edget[imin]);
+                closest = moved ? surface.ToWorld(localClosest) : localClosest;
+            }
+
+            return DtStatus.DT_SUCCESS;
+        }
+
+        /// <summary>Unbound: projects a world position onto a polygon along the tile's local up axis
+        /// (matches the Unity 6000.0.71f1 Editor).</summary>
+        public DtStatus ProjectToPoly(long refs, RcVec3f pos, out RcVec3f projected, bool requireInside = false)
+        {
+            projected = pos;
+
+            var status = m_nav.GetTileAndPolyByRef(refs, out var tile, out var poly);
+            if (status.Failed())
+            {
+                return DtStatus.DT_FAILURE | DtStatus.DT_INVALID_PARAM;
+            }
+
+            if (!pos.IsFinite())
+            {
+                return DtStatus.DT_FAILURE | DtStatus.DT_INVALID_PARAM;
+            }
+
+            if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION)
+            {
+                int i = poly.verts[0] * 3;
+                var v0 = new RcVec3f(tile.data.verts[i], tile.data.verts[i + 1], tile.data.verts[i + 2]);
+                i = poly.verts[1] * 3;
+                var v1 = new RcVec3f(tile.data.verts[i], tile.data.verts[i + 1], tile.data.verts[i + 2]);
+                float d0 = RcVec3f.Distance(v0, pos);
+                float d1 = RcVec3f.Distance(v1, pos);
+                float sum = d0 + d1;
+                projected = sum > 0f ? RcVec3f.Lerp(v0, v1, d0 / sum) : v0;
+                return DtStatus.DT_SUCCESS;
+            }
+
+            if (!m_nav.ProjectToPoly(tile, poly, pos, out projected, requireInside))
+            {
+                return DtStatus.DT_FAILURE | DtStatus.DT_INVALID_PARAM;
             }
 
             return DtStatus.DT_SUCCESS;
@@ -1580,8 +1623,14 @@ namespace DotRecast.Detour
                     }
                 }
 
-                // Append intersection
-                if (DtUtils.IntersectSegSeg2D(startPos, endPos, left, right, out var _, out var t))
+                // Append intersection (evaluated in the polygon's surface frame when moved).
+                var surface = fromTile.data.surface;
+                bool moved = surface != null && surface.moved;
+                var segStart = moved ? surface.ToLocal(startPos) : startPos;
+                var segEnd = moved ? surface.ToLocal(endPos) : endPos;
+                var pLeft = moved ? surface.ToLocal(left) : left;
+                var pRight = moved ? surface.ToLocal(right) : right;
+                if (DtUtils.IntersectSegSeg2D(segStart, segEnd, pLeft, pRight, out var _, out var t))
                 {
                     var pt = RcVec3f.Lerp(left, right, t);
                     stat = AppendVertex(pt, 0, path[i + 1], straightPath, ref straightPathCount, maxStraightPath);
@@ -1623,7 +1672,7 @@ namespace DotRecast.Detour
         /// @returns The status flags for the query.
         /// Unbound: returns the moved surface owning a ground polygon, or null for unmoved surfaces
         /// and off-mesh connections (which do not belong to a tile frame in Unity 6000.0.71f1).
-        DtSurface MovedGroundSurfaceOf(long polyRef)
+        internal DtSurface MovedGroundSurfaceOf(long polyRef)
         {
             if (m_nav.GetTileAndPolyByRef(polyRef, out var tile, out var poly).Failed()
                 || poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_GROUND)
@@ -1926,6 +1975,16 @@ namespace DotRecast.Detour
 
             DtStatus status = DtStatus.DT_SUCCESS;
 
+            // Unbound: ground polygons connect only within one surface, so the move runs in the
+            // start polygon's surface frame when moved (matches the Unity 6000.0.71f1 Editor).
+            m_nav.GetTileAndPolyByRefUnsafe(startRef, out var startTile, out _);
+            DtSurface frame = startTile.data.surface is { moved: true } surface ? surface : null;
+            if (frame != null)
+            {
+                startPos = frame.ToLocal(startPos);
+                endPos = frame.ToLocal(endPos);
+            }
+
             m_tinyNodePool.Clear();
 
             DtNode startNode = m_tinyNodePool.GetNode(startRef);
@@ -1960,10 +2019,11 @@ namespace DotRecast.Detour
                 m_nav.GetTileAndPolyByRefUnsafe(curRef, out var curTile, out var curPoly);
 
                 // Collect vertices.
+                var curVerts = curTile.data.FrameVerts;
                 int nverts = curPoly.vertCount;
                 for (int i = 0; i < nverts; ++i)
                 {
-                    RcSpans.Copy(curTile.data.verts, curPoly.verts[i] * 3, verts, i * 3, 3);
+                    RcSpans.Copy(curVerts, curPoly.verts[i] * 3, verts, i * 3, 3);
                 }
 
                 // If target is inside the poly, stop search.
@@ -2093,7 +2153,7 @@ namespace DotRecast.Detour
                 } while (node != null);
             }
 
-            resultPos = bestPos;
+            resultPos = frame != null ? frame.ToWorld(bestPos) : bestPos;
             visitedCount = n;
 
             return status;
@@ -3196,7 +3256,13 @@ namespace DotRecast.Detour
             }
             
             LinkedList<DtNode> stack = new LinkedList<DtNode>();
-            
+
+            // Unbound: ground polygons connect only within one surface, so the local neighbourhood
+            // check runs in the start polygon's surface frame when moved.
+            m_nav.GetTileAndPolyByRefUnsafe(startRef, out var startTile, out _);
+            DtSurface frame = startTile.data.surface is { moved: true } surface ? surface : null;
+            var localCenter = frame != null ? frame.ToLocal(centerPos) : centerPos;
+
             m_tinyNodePool.Clear();
 
             DtNode startNode = m_tinyNodePool.GetNode(startRef);
@@ -3277,7 +3343,9 @@ namespace DotRecast.Detour
                     }
 
                     // If the circle is not touching the next polygon, skip it.
-                    var distSqr = DtUtils.DistancePtSegSqr2D(centerPos, va, vb, out var _);
+                    var lva = frame != null ? frame.ToLocal(va) : va;
+                    var lvb = frame != null ? frame.ToLocal(vb) : vb;
+                    var distSqr = DtUtils.DistancePtSegSqr2D(localCenter, lva, lvb, out var _);
                     if (distSqr > radiusSqr)
                     {
                         continue;
@@ -3291,10 +3359,11 @@ namespace DotRecast.Detour
                     // Check that the polygon does not collide with existing polygons.
 
                     // Collect vertices of the neighbour poly.
+                    var neiVerts = neighbourTile.data.FrameVerts;
                     int npa = neighbourPoly.vertCount;
                     for (int k = 0; k < npa; ++k)
                     {
-                        RcSpans.Copy(neighbourTile.data.verts, neighbourPoly.verts[k] * 3, pa, k * 3, 3);
+                        RcSpans.Copy(neiVerts, neighbourPoly.verts[k] * 3, pa, k * 3, 3);
                     }
 
                     bool overlap = false;
@@ -3322,10 +3391,11 @@ namespace DotRecast.Detour
                         m_nav.GetTileAndPolyByRefUnsafe(pastRef, out var pastTile, out var pastPoly);
 
                         // Get vertices and test overlap
+                        var pastVerts = pastTile.data.FrameVerts;
                         int npb = pastPoly.vertCount;
                         for (int k = 0; k < npb; ++k)
                         {
-                            RcSpans.Copy(pastTile.data.verts, pastPoly.verts[k] * 3, pb, k * 3, 3);
+                            RcSpans.Copy(pastVerts, pastPoly.verts[k] * 3, pb, k * 3, 3);
                         }
 
                         if (DtUtils.OverlapPolyPoly2D(pa, npa, pb, npb))
@@ -3609,6 +3679,12 @@ namespace DotRecast.Detour
                 return DtStatus.DT_FAILURE | DtStatus.DT_INVALID_PARAM;
             }
 
+            // Unbound: wall search runs in the start polygon's surface frame when moved
+            // (matches the Unity 6000.0.71f1 Editor).
+            m_nav.GetTileAndPolyByRefUnsafe(startRef, out var startTile, out _);
+            DtSurface frame = startTile.data.surface is { moved: true } surface ? surface : null;
+            var localCenter = frame != null ? frame.ToLocal(centerPos) : centerPos;
+
             m_nodePool.Clear();
             m_openList.Clear();
 
@@ -3638,6 +3714,7 @@ namespace DotRecast.Detour
                 // The API input has been checked already, skip checking internal data.
                 long bestRef = bestNode.id;
                 m_nav.GetTileAndPolyByRefUnsafe(bestRef, out var bestTile, out var bestPoly);
+                var bestVerts = bestTile.data.FrameVerts;
 
                 // Get parent poly and tile.
                 long parentRef = 0;
@@ -3691,7 +3768,7 @@ namespace DotRecast.Detour
                     // Calc distance to the edge.
                     int vj = bestPoly.verts[j] * 3;
                     int vi = bestPoly.verts[i] * 3;
-                    var distSqr = DtUtils.DistancePtSegSqr2D(centerPos, bestTile.data.verts, vj, vi, out var tseg);
+                    var distSqr = DtUtils.DistancePtSegSqr2D(localCenter, bestVerts, vj, vi, out var tseg);
 
                     // Edge is too far, skip.
                     if (distSqr > radiusSqr)
@@ -3702,12 +3779,12 @@ namespace DotRecast.Detour
                     // Hit wall, update radius.
                     radiusSqr = distSqr;
                     // Calculate hit pos.
-                    hitPos.X = bestTile.data.verts[vj + 0] + (bestTile.data.verts[vi + 0] - bestTile.data.verts[vj + 0]) * tseg;
-                    hitPos.Y = bestTile.data.verts[vj + 1] + (bestTile.data.verts[vi + 1] - bestTile.data.verts[vj + 1]) * tseg;
-                    hitPos.Z = bestTile.data.verts[vj + 2] + (bestTile.data.verts[vi + 2] - bestTile.data.verts[vj + 2]) * tseg;
+                    hitPos.X = bestVerts[vj + 0] + (bestVerts[vi + 0] - bestVerts[vj + 0]) * tseg;
+                    hitPos.Y = bestVerts[vj + 1] + (bestVerts[vi + 1] - bestVerts[vj + 1]) * tseg;
+                    hitPos.Z = bestVerts[vj + 2] + (bestVerts[vi + 2] - bestVerts[vj + 2]) * tseg;
                     hasBestV = true;
-                    bestvj = bestTile.data.verts.ToVec3(vj);
-                    bestvi = bestTile.data.verts.ToVec3(vi);
+                    bestvj = bestVerts.ToVec3(vj);
+                    bestvi = bestVerts.ToVec3(vi);
                 }
 
                 for (int i = bestPoly.firstLink; i != DT_NULL_LINK; i = bestTile.links[i].next)
@@ -3732,7 +3809,7 @@ namespace DotRecast.Detour
                     // Calc distance to the edge.
                     int va = bestPoly.verts[link.edge] * 3;
                     int vb = bestPoly.verts[(link.edge + 1) % bestPoly.vertCount] * 3;
-                    var distSqr = DtUtils.DistancePtSegSqr2D(centerPos, bestTile.data.verts, va, vb, out var tseg);
+                    var distSqr = DtUtils.DistancePtSegSqr2D(localCenter, bestVerts, va, vb, out var tseg);
                     // If the circle is not touching the next polygon, skip it.
                     if (distSqr > radiusSqr)
                     {
@@ -3794,6 +3871,11 @@ namespace DotRecast.Detour
             {
                 var tangent = RcVec3f.Subtract(bestvi, bestvj);
                 hitNormal = RcVec3f.Normalize(new RcVec3f(tangent.Z, 0, -tangent.X));
+                if (frame != null)
+                {
+                    hitPos = frame.ToWorld(hitPos);
+                    hitNormal = frame.ToWorldDirection(hitNormal);
+                }
             }
 
             hitDist = MathF.Sqrt(radiusSqr);

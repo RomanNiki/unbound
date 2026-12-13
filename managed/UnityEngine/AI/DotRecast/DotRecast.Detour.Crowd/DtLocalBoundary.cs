@@ -130,6 +130,9 @@ namespace DotRecast.Detour.Crowd
                 Span<RcSegmentVert> segs = stackalloc RcSegmentVert[MAX_SEGS_PER_POLY];
                 int nsegs = 0;
 
+                var frame = navquery.MovedGroundSurfaceOf(startRef);
+                var localPos = frame != null ? frame.ToLocal(pos) : pos;
+
                 for (int j = 0; j < m_npolys; ++j)
                 {
                     var result = navquery.GetPolyWallSegments(m_polys[j], filter, segs, null, ref nsegs, MAX_SEGS_PER_POLY);
@@ -138,11 +141,11 @@ namespace DotRecast.Detour.Crowd
                         for (int k = 0; k < nsegs; ++k)
                         {
                             ref RcSegmentVert s = ref segs[k];
-                            var s0 = s.vmin;
-                            var s3 = s.vmax;
+                            var s0 = frame != null ? frame.ToLocal(s.vmin) : s.vmin;
+                            var s3 = frame != null ? frame.ToLocal(s.vmax) : s.vmax;
 
                             // Skip too distant segments.
-                            var distSqr = DtUtils.DistancePtSegSqr2D(pos, s0, s3, out var tseg);
+                            var distSqr = DtUtils.DistancePtSegSqr2D(localPos, s0, s3, out var tseg);
                             if (distSqr > RcMath.Sqr(range))
                             {
                                 continue;
