@@ -108,6 +108,7 @@ namespace Unbound.Runtime
         internal int TransformMeasured;
         internal int BoundsMeasured;
         internal int ForceBruteForce;
+        internal ulong SceneCullingMask;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -128,6 +129,7 @@ namespace Unbound.Runtime
         internal int TransformMeasured;
         internal int BoundsMeasured;
         internal int ForceBruteForce;
+        internal ulong SceneCullingMask;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -178,6 +180,7 @@ namespace Unbound.Runtime
         internal Vector3 LightPos;
         internal float RangeSq;
         internal int ExcludeLightmapped;
+        internal ulong SceneCullingMask;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -201,6 +204,7 @@ namespace Unbound.Runtime
         internal int TransformMeasured;
         internal int BoundsMeasured;
         internal int ExcludeLightmapped;
+        internal ulong SceneCullingMask;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -223,6 +227,7 @@ namespace Unbound.Runtime
         internal int FrameCount;
         internal int TransformMeasured;
         internal int BoundsMeasured;
+        internal ulong SceneCullingMask;
     }
 
     [InlineArray(5)]
@@ -654,7 +659,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 7;
+        internal const uint CurrentVersion = 8;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -700,6 +705,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<NativeSortKey*, uint, NativeSortLevel*, uint, uint, void> DrawTableSortKeys;
         internal delegate* unmanaged[Cdecl]<NativeSortingGroupDesc*, uint, int*, uint, void> SortingGroupsSync;
         internal delegate* unmanaged[Cdecl]<uint, int, int, int, void> RendererSetSorting;
+        internal delegate* unmanaged[Cdecl]<uint, ulong, void> RendererSetSceneCullingMask;
     }
 
     /// <summary>
@@ -1002,6 +1008,8 @@ namespace Unbound.Runtime
                 &le.x,
                 &wc.x,
                 &we.x);
+            if (api->RendererSetSceneCullingMask != null && go != null)
+                api->RendererSetSceneCullingMask(nativeSlot, go.EffectiveSceneCullingMask);
             renderer.m_NativeRenderSlot = (int)nativeSlot;
             renderer.m_NativeDynamicBounds = dynamicBounds;
             renderer.m_LastNativeNothingToDraw = renderer.NothingToDraw;
@@ -1277,6 +1285,8 @@ namespace Unbound.Runtime
             }
 
             api->RendererSetMeta((uint)slot, flags, layer, shadow, renderer.renderingLayerMask, sortingVal, lodSlot, lodMask);
+            if (api->RendererSetSceneCullingMask != null && go != null)
+                api->RendererSetSceneCullingMask((uint)slot, go.EffectiveSceneCullingMask);
             if (staticBaked)
             {
                 var wb = renderer.BoundsFast;
@@ -1287,6 +1297,45 @@ namespace Unbound.Runtime
                 var lb = renderer.localBounds;
                 UpdateRendererLocalBounds(renderer, in lb);
             }
+        }
+
+        internal static void RefreshGameObjectSceneCullingMask(GameObject go)
+        {
+            if (go == null || go.m_Destroyed) return;
+            var api = s_Api;
+            if (api == null || api->RendererSetSceneCullingMask == null) return;
+            var comps = go.m_Components;
+            ulong mask = 0UL;
+            bool computed = false;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] is Renderer r && !r.m_Destroyed && r.m_NativeRenderSlot >= 0)
+                {
+                    if (!computed)
+                    {
+                        mask = go.EffectiveSceneCullingMask;
+                        computed = true;
+                    }
+                    api->RendererSetSceneCullingMask((uint)r.m_NativeRenderSlot, mask);
+                }
+            }
+        }
+
+        internal static void RefreshSubtreeSceneCullingMask(GameObject root)
+        {
+            if (root == null || root.m_Destroyed) return;
+            RefreshSubtreeSceneCullingMaskCore(root.m_Transform);
+        }
+
+        static void RefreshSubtreeSceneCullingMaskCore(Transform t)
+        {
+            if (t == null) return;
+            var go = t.m_GameObject;
+            if (go != null && !go.m_Destroyed)
+                RefreshGameObjectSceneCullingMask(go);
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                RefreshSubtreeSceneCullingMaskCore(children[i]);
         }
 
         internal static void UpdateRendererVisibility(Renderer renderer)

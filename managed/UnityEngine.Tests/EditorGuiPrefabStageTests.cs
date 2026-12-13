@@ -5,6 +5,7 @@ using System.Text;
 using Unbound.Host;
 using Unbound.Runtime;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine.SceneManagement;
 using Xunit;
 
@@ -20,14 +21,22 @@ namespace UnityEngine.Tests
 
         const int OpGameObjectCreate = 50;
         const int OpGameObjectModify = 53;
+        const int OpPrefabOverridesGet = 73;
+        const int OpPrefabOverrideApply = 74;
+        const int OpPrefabOverrideRevert = 75;
         const int OpPrefabEditOpen = 76;
         const int OpPrefabEditSave = 77;
         const int OpPrefabEditClose = 78;
+        const int OpStageNavigateTo = 79;
+        const int OpPrefabStageSetOptions = 90;
 
         readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
         readonly string m_Project = Path.Combine(Path.GetTempPath(), "unbound-gui-prefab-stage-" + Guid.NewGuid().ToString("N"));
         readonly string m_PreviousProject = ProjectInfo.ProjectPath;
         readonly bool m_PreviousPlaying = EditorSession.IsPlaying;
+        readonly SceneData m_PreviousActiveScene = SceneRegistry.Active;
+        readonly bool m_PreviousAutoSave = StageNavigationManager.instance.autoSave;
+        readonly StageUtility.ContextRenderMode m_PreviousContextMode = StageNavigationManager.instance.contextRenderMode;
         readonly List<Object> m_Made = new List<Object>();
         readonly List<LoadedFile> m_Files = new List<LoadedFile>();
         readonly SceneData m_MainScene;
@@ -79,9 +88,12 @@ namespace UnityEngine.Tests
 
         GameObject MakeAssetGo(LoadedFile file, string name, Transform parent, long id)
         {
-            var go = new GameObject(name, bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+            var go = new GameObject(name, bare: true) { m_IsActive = true, m_IsPrefabAsset = true, IsPersistentAsset = true };
             var t = (Transform)ComponentFactory.Create(typeof(Transform), go, deserializing: true);
             t.IsPersistentAsset = true;
+            t.localPosition = Vector3.zero;
+            t.localRotation = Quaternion.identity;
+            t.localScale = Vector3.one;
             go.m_Transform = t;
             go.m_Components.Add(t);
             if (parent != null)
@@ -97,26 +109,65 @@ namespace UnityEngine.Tests
 
         public void Dispose()
         {
+            try { StageNavigationManager.instance.GoToMainStage(StageNavigationManager.Analytics.ChangeType.GoToMainViaUnknown); } catch { }
             try { EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditClose); } catch { }
+            StageNavigationManager.instance.autoSave = m_PreviousAutoSave;
+            StageNavigationManager.instance.contextRenderMode = m_PreviousContextMode;
             foreach (var o in m_Made) if (o != null && !o.m_Destroyed) Object.DestroyImmediate(o, true);
             foreach (var f in m_Files) AssetDatabaseRuntime.Invalidate(f.Guid);
             SceneRegistry.Loaded.Remove(m_MainScene);
             SceneRegistry.Forget(m_MainScene);
+            if (m_PreviousActiveScene != null) SceneRegistry.Active = m_PreviousActiveScene;
             EditorSession.IsPlaying = m_PreviousPlaying;
             ProjectInfo.ProjectPath = m_PreviousProject;
             try { if (Directory.Exists(m_Project)) Directory.Delete(m_Project, true); } catch { }
             m_Release.Dispose();
         }
 
-        static byte[] BuildOpenReq(string assetPath)
+        static byte[] BuildOpenReq(string assetPath, string openedFromInstanceId = null, byte mode = 0)
         {
             using var ms = new MemoryStream();
             using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
                 w.Write(MagicOpReq);
-                var bytes = Encoding.UTF8.GetBytes(assetPath);
-                w.Write((uint)bytes.Length);
-                w.Write(bytes);
+                WriteStr(w, assetPath);
+                if (openedFromInstanceId != null || mode != 0)
+                {
+                    if (openedFromInstanceId != null)
+                    {
+                        w.Write((byte)1);
+                        WriteStr(w, openedFromInstanceId);
+                    }
+                    else
+                    {
+                        w.Write((byte)0);
+                    }
+                    w.Write(mode);
+                }
+            }
+            return ms.ToArray();
+        }
+
+        static byte[] BuildSetOptionsReq(byte contextMode = 255, byte autoSave = 255, byte showOverrides = 255)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicOpReq);
+                w.Write(contextMode);
+                w.Write(autoSave);
+                w.Write(showOverrides);
+            }
+            return ms.ToArray();
+        }
+
+        static byte[] BuildNavigateToReq(uint index)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicOpReq);
+                w.Write(index);
             }
             return ms.ToArray();
         }
@@ -232,7 +283,7 @@ namespace UnityEngine.Tests
             }
         }
 
-        static (string StagePath, bool ReadOnly, bool Dirty) DecodePrefabStageStatus(byte[] bytes)
+        static (string StagePath, bool ReadOnly, bool Dirty, bool InContext, bool AutoSave, byte ContextMode, List<string> Breadcrumbs) DecodePrefabStageStatus(byte[] bytes)
         {
             using var ms = new MemoryStream(bytes);
             using var r = new BinaryReader(ms, Encoding.UTF8);
@@ -250,48 +301,144 @@ namespace UnityEngine.Tests
             _ = ReadStr(r); // pivot
             string path = ReadStr(r);
             byte psFlags = r.ReadByte();
-            return (path, (psFlags & 1) != 0, (psFlags & 2) != 0);
+            byte ctxMode = ms.Position < ms.Length ? r.ReadByte() : (byte)1;
+            var crumbs = new List<string>();
+            if (ms.Position < ms.Length)
+            {
+                uint cnt = r.ReadUInt32();
+                for (uint i = 0; i < cnt; i++)
+                {
+                    crumbs.Add(ReadStr(r));
+                    _ = ReadStr(r); // assetPath
+                    _ = r.ReadByte(); // flags
+                }
+            }
+            return (path, (psFlags & 1) != 0, (psFlags & 2) != 0, (psFlags & 4) != 0, (psFlags & 8) != 0, ctxMode, crumbs);
         }
 
         [Fact]
-        public void PrefabEditOpen_Save_And_Close_IsolatesHierarchyAndRestoresMainScene()
+        public void PrefabEditOpen_Save_And_Close_IsolatesHierarchyCanvasesLightsPickingAndRestoresMainScene()
         {
             var mainGo = new GameObject("MainWorldCube");
             var mainRenderer = mainGo.AddComponent<MeshRenderer>();
+            var mainCol = mainGo.AddComponent<BoxCollider>();
+            mainCol.size = Vector3.one * 2f;
+            var mainCanvasGo = new GameObject("MainHudCanvas");
+            var mainCanvas = mainCanvasGo.AddComponent<Canvas>();
+            mainCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var mainLightGo = new GameObject("MainSunLight");
+            var mainLight = mainLightGo.AddComponent<Light>();
+            mainLight.type = LightType.Directional;
+            mainLight.intensity = 2f;
             m_Made.Add(mainGo);
+            m_Made.Add(mainCanvasGo);
+            m_Made.Add(mainLightGo);
+            m_MainScene.IsDirty = false;
             Selection.activeGameObject = mainGo;
             Assert.False(mainRenderer.forceRenderingOff);
 
-            // 1. Open editable .prefab in isolated Prefab Stage.
+            // Disable Auto Save first so we can verify dirty tracking + explicit Ctrl+S / Save.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabStageSetOptions, BuildSetOptionsReq(autoSave: 0))).Ok);
+
+            // 1. Open editable .prefab in isolated Prefab Stage via unified PrefabStageUtility.
             var openResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditOpen, BuildOpenReq(PrefabPath)));
             Assert.True(openResp.Ok, $"{openResp.ErrorCode}: {openResp.ErrorMessage}");
+
+            var prefabStage = PrefabStageUtility.GetCurrentPrefabStage();
+            Assert.NotNull(prefabStage);
+            Assert.Equal(PrefabStage.Mode.InIsolation, prefabStage.mode);
+            Assert.Equal(PrefabPath, prefabStage.assetPath);
 
             var status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
             Assert.Equal(PrefabPath, status.StagePath);
             Assert.False(status.ReadOnly);
             Assert.False(status.Dirty);
+            Assert.False(status.InContext);
+            Assert.False(status.AutoSave);
+            Assert.Equal(new[] { "MainStageScene", "StageHero" }, status.Breadcrumbs);
 
             var hier = DecodeHierarchySummary(EditorGuiNativeBridge.ReadHierarchyBytesForTests());
             Assert.Equal("StageHero", hier.SceneName);
             Assert.Single(hier.RootNames);
             Assert.Equal("StageHero", hier.RootNames[0]);
-            Assert.True(mainRenderer.forceRenderingOff);
 
-            // 2. Creating a child inside Prefab Stage attaches under StageHero and marks stage dirty.
+            // True sceneCullingMask isolation (NO forceRenderingOff hack!).
+            Assert.False(mainRenderer.forceRenderingOff);
+            var editCam = EditModeView.EnsureCamera();
+            editCam.overrideSceneCullingMask = prefabStage.GetSceneCullingMask();
+            Assert.False(StageUtility.IsGameObjectRenderedByCamera(mainGo, editCam));
+            Assert.True(StageUtility.IsGameObjectRenderedByCamera(prefabStage.prefabContentsRoot, editCam));
+
+            // Main-scene ScreenSpaceOverlay Canvas is culled out of Scene View in isolated Prefab Stage,
+            // while a Canvas inside the Prefab Stage IS drawn.
+            var drawnCanvases = CanvasSystem.DrawnCameraCanvases(editCam);
+            Assert.DoesNotContain(mainCanvas, drawnCanvases);
+            var prefabCanvasGo = new GameObject("StageCanvas");
+            prefabCanvasGo.transform.SetParent(prefabStage.prefabContentsRoot.transform, false);
+            var prefabCanvas = prefabCanvasGo.AddComponent<Canvas>();
+            prefabCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            Assert.Contains(prefabCanvas, CanvasSystem.DrawnCameraCanvases(editCam));
+            // Preview-scene prefab Canvas must NEVER leak into Game View overlays.
+            Assert.DoesNotContain(prefabCanvas, CanvasSystem.OverlayCanvases());
+            Object.DestroyImmediate(prefabCanvasGo);
+
+            // Main-scene lights and fog are culled in isolated Prefab Stage; studio fallback supplies lighting.
+            ulong prevLightMask = LightingGlobals.ActiveSceneCullingMask;
+            bool prevIsoLight = LightingGlobals.UsePrefabIsolationEnvironment;
+            bool prevFog = RenderSettings.fog;
+            try
+            {
+                RenderSettings.fog = true;
+                LightingGlobals.ActiveSceneCullingMask = prefabStage.GetSceneCullingMask();
+                LightingGlobals.UsePrefabIsolationEnvironment = true;
+                Assert.Null(LightingGlobals.MainLightOf());
+                var globals = new List<(string Name, Vector4 Value)>();
+                var keywords = new List<string>();
+                LightingGlobals.Collect(globals, keywords);
+                Assert.Contains(globals, g => g.Name == "_LightColor0" && g.Value.x > 0.5f);
+                Assert.DoesNotContain(keywords, k => k.StartsWith("FOG_", StringComparison.Ordinal));
+            }
+            finally
+            {
+                RenderSettings.fog = prevFog;
+                LightingGlobals.ActiveSceneCullingMask = prevLightMask;
+                LightingGlobals.UsePrefabIsolationEnvironment = prevIsoLight;
+            }
+
+            // Picking inside Prefab Stage hits ONLY prefab objects (never Main Scene objects at the same origin!).
+            var prefabCol = prefabStage.prefabContentsRoot.AddComponent<BoxCollider>();
+            prefabCol.size = Vector3.one * 2f;
+            var hits = new List<EditModeView.PickHit>();
+            int hitCount = EditModeView.PickAll(new Ray(new Vector3(0f, 0f, -5f), Vector3.forward), hits);
+            Assert.True(hitCount >= 1);
+            Assert.All(hits, h => Assert.True(prefabStage.IsPartOfPrefabContents(h.GameObject)));
+            Assert.DoesNotContain(hits, h => ReferenceEquals(h.GameObject, mainGo));
+
+            // 2. Creating a child inside Prefab Stage attaches under StageHero and marks stage dirty (NOT main scene!).
             var createResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCreate, BuildCreateChildReq("Shield")));
             Assert.True(createResp.Ok);
             status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
             Assert.True(status.Dirty);
+            Assert.False(m_MainScene.IsDirty);
 
-            // 3. Save writes back to the prefab asset and clears dirty flag.
+            // 3. Save writes back to the prefab asset, clears dirty flag, and keeps main scene clean.
             var saveResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditSave));
             Assert.True(saveResp.Ok);
             status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
             Assert.False(status.Dirty);
+            Assert.False(m_MainScene.IsDirty);
 
-            // 4. Close restores main scene hierarchy, main-scene renderers, and previous selection.
+            // 4. Enabling Auto Save flushes new edits immediately without staying dirty.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabStageSetOptions, BuildSetOptionsReq(autoSave: 1))).Ok);
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCreate, BuildCreateChildReq("AutoSavedCape"))).Ok);
+            status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
+            Assert.True(status.AutoSave);
+            Assert.False(status.Dirty);
+
+            // 5. Close restores main scene hierarchy, clears PrefabStage, and restores previous selection.
             var closeResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditClose));
             Assert.True(closeResp.Ok);
+            Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
 
             status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
             Assert.Equal("", status.StagePath);
@@ -301,6 +448,134 @@ namespace UnityEngine.Tests
             hier = DecodeHierarchySummary(EditorGuiNativeBridge.ReadHierarchyBytesForTests());
             Assert.Contains("MainWorldCube", hier.RootNames);
             Assert.DoesNotContain("StageHero", hier.RootNames);
+        }
+
+        [Fact]
+        public void PrefabStage_InContext_HidesOpenedInstance_SwitchesContextModes_AndPreservesRootPoseOnSave()
+        {
+            var prefabAsset = AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            Assert.NotNull(prefabAsset);
+            var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset, new Scene(m_MainScene.Handle));
+            instance.transform.position = new Vector3(10f, 2f, -5f);
+            var neighbor = new GameObject("NeighborSceneProp");
+            m_Made.Add(instance);
+            m_Made.Add(neighbor);
+
+            // Open InContext from the scene prefab instance.
+            var openResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpPrefabEditOpen, BuildOpenReq(PrefabPath, instance.GetInstanceID().ToString(), mode: 2)));
+            Assert.True(openResp.Ok, $"{openResp.ErrorCode}: {openResp.ErrorMessage}");
+
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            Assert.NotNull(stage);
+            Assert.Equal(PrefabStage.Mode.InContext, stage.mode);
+            Assert.Same(instance, stage.openedFromInstanceRoot);
+            Assert.Equal(new Vector3(10f, 2f, -5f), stage.prefabContentsRoot.transform.position);
+
+            var status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
+            Assert.True(status.InContext);
+            Assert.Equal(new[] { "MainStageScene", "StageHero" }, status.Breadcrumbs);
+
+            // Combined culling mask hides the opened instance while keeping neighbor context & prefab contents visible.
+            var editCam = EditModeView.EnsureCamera();
+            editCam.overrideSceneCullingMask = stage.GetCombinedSceneCullingMaskForCamera();
+            Assert.False(StageUtility.IsGameObjectRenderedByCamera(instance, editCam));
+            Assert.True(StageUtility.IsGameObjectRenderedByCamera(neighbor, editCam));
+            Assert.True(StageUtility.IsGameObjectRenderedByCamera(stage.prefabContentsRoot, editCam));
+
+            // GreyedOut mode reports two-pass context + stage masks.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabStageSetOptions, BuildSetOptionsReq(contextMode: 1))).Ok);
+            Assert.True(EditModeView.IsPrefabStageInContextGreyedOut(out ulong ctxMask, out ulong stMask));
+            Assert.NotEqual(0UL, ctxMask);
+            Assert.Equal(stage.GetSceneCullingMask(), stMask);
+
+            // Hidden context mode disables two-pass greyout and culls main-scene neighbor when stage mask is active.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabStageSetOptions, BuildSetOptionsReq(contextMode: 2))).Ok);
+            Assert.False(EditModeView.IsPrefabStageInContextGreyedOut(out _, out _));
+            Assert.True(EditModeView.UsePrefabStageIsolationLighting);
+            editCam.overrideSceneCullingMask = stage.GetSceneCullingMask();
+            Assert.False(StageUtility.IsGameObjectRenderedByCamera(neighbor, editCam));
+            Assert.True(StageUtility.IsGameObjectRenderedByCamera(stage.prefabContentsRoot, editCam));
+
+            // Saving inside InContext mode preserves the prefab asset's original root localPosition (0,0,0),
+            // NOT the scene instance's world position (10,2,-5)!
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCreate, BuildCreateChildReq("InContextChild"))).Ok);
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditSave)).Ok);
+            var reloaded = PrefabUtility.LoadPrefabContents(PrefabPath);
+            try
+            {
+                Assert.Equal(Vector3.zero, reloaded.transform.localPosition);
+                Assert.NotNull(reloaded.transform.Find("InContextChild"));
+            }
+            finally
+            {
+                PrefabUtility.UnloadPrefabContents(reloaded);
+            }
+
+            // StageNavigateTo(0) exits cleanly back to MainStage and unhides the scene instance.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpStageNavigateTo, BuildNavigateToReq(0))).Ok);
+            Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
+            Assert.Equal(0, StageUtility.HiddenForInContextEditingCount);
+        }
+
+        [Fact]
+        public void PrefabOverrides_ReportsAssetVsInstanceDiff_AndSupportsRevertAndApplyAll()
+        {
+            var prefabAsset = AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            Assert.NotNull(prefabAsset);
+            var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset, new Scene(m_MainScene.Handle));
+            m_Made.Add(instance);
+
+            // Modify a child name and add a component override on the instance.
+            var helmet = instance.transform.Find("Helmet")?.gameObject;
+            Assert.NotNull(helmet);
+            helmet.name = "GoldenHelmet";
+            PrefabUtility.RecordPrefabInstancePropertyModifications(helmet);
+            instance.AddComponent<BoxCollider>();
+
+            static byte[] BuildGoIdReq(string id)
+            {
+                using var ms = new MemoryStream();
+                using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+                {
+                    w.Write(MagicOpReq);
+                    WriteStr(w, id);
+                }
+                return ms.ToArray();
+            }
+
+            static byte[] BuildOverrideActionReq(string id)
+            {
+                using var ms = new MemoryStream();
+                using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+                {
+                    w.Write(MagicOpReq);
+                    WriteStr(w, id);
+                    w.Write((byte)0); // targetId = None (All)
+                    w.Write((byte)0); // propPath = None (All)
+                }
+                return ms.ToArray();
+            }
+
+            // Inspect overrides -> binary response succeeds and contains original assetValue ("Helmet") + "GoldenHelmet".
+            var ovBytes = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabOverridesGet, BuildGoIdReq(instance.GetInstanceID().ToString()));
+            Assert.True(DecodeOpResp(ovBytes).Ok);
+            string ovUtf8 = Encoding.UTF8.GetString(ovBytes);
+            Assert.Contains("assetValue", ovUtf8);
+            Assert.Contains("Helmet", ovUtf8);
+            Assert.Contains("GoldenHelmet", ovUtf8);
+            Assert.Contains("BoxCollider", ovUtf8);
+
+            // Revert All removes the added component and restores Helmet's name.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabOverrideRevert, BuildOverrideActionReq(instance.GetInstanceID().ToString()))).Ok);
+            Assert.Null(instance.GetComponent<BoxCollider>());
+            Assert.Equal("Helmet", helmet.name);
+
+            // Re-add BoxCollider and Apply All -> source prefab asset now has BoxCollider!
+            instance.AddComponent<BoxCollider>();
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabOverrideApply, BuildOverrideActionReq(instance.GetInstanceID().ToString()))).Ok);
+            var reloadedAsset = AssetDatabase.LoadAssetAtPath<GameObject>(PrefabPath);
+            Assert.NotNull(reloadedAsset.GetComponent<BoxCollider>());
         }
 
         [Fact]

@@ -30,6 +30,8 @@ namespace UnityEditor.SceneManagement
             {
                 s_HiddenForInContextEditing.Remove(gameObject);
             }
+            if (!ReferenceEquals(gameObject, null) && !gameObject.m_Destroyed)
+                Unbound.Runtime.RenderWorldNative.RefreshSubtreeSceneCullingMask(gameObject);
         }
 
         internal static bool IsPrefabInstanceHiddenForInContextEditing(GameObject gameObject)
@@ -43,11 +45,24 @@ namespace UnityEditor.SceneManagement
 
         internal static void ClearDomainState() => s_HiddenForInContextEditing.Clear();
 
-        public static bool IsGameObjectRenderedByCamera(GameObject gameObject, Camera camera) => gameObject != null;
+        public static bool IsGameObjectRenderedByCamera(GameObject gameObject, Camera camera)
+        {
+            if (gameObject == null || gameObject.m_Destroyed) return false;
+            if (camera == null) return true;
+            return (gameObject.EffectiveSceneCullingMask & camera.EffectiveSceneCullingMask) != 0UL;
+        }
 
-        public static bool IsGameObjectRenderedByCameraAndPartOfEditableScene(GameObject gameObject, Camera camera) => gameObject != null;
+        public static bool IsGameObjectRenderedByCameraAndPartOfEditableScene(GameObject gameObject, Camera camera)
+        {
+            if (!IsGameObjectRenderedByCamera(gameObject, camera)) return false;
+            var stage = GetCurrentStage();
+            if (stage is PreviewSceneStage pss)
+                return pss.scene.IsValid() && gameObject.scene == pss.scene;
+            return !gameObject.scene.IsValid() || !Unbound.Runtime.SceneRegistry.Get(gameObject.m_Scene)?.IsPreview == true;
+        }
 
-        internal static bool IsGizmoCulledBySceneCullingMasksOrFocusedScene(GameObject gameObject, Camera camera) => false;
+        internal static bool IsGizmoCulledBySceneCullingMasksOrFocusedScene(GameObject gameObject, Camera camera) =>
+            !IsGameObjectRenderedByCamera(gameObject, camera);
 
         public static Stage GetCurrentStage() => StageNavigationManager.instance.currentStage;
 

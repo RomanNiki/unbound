@@ -59,7 +59,9 @@ namespace Unbound.Runtime
             // Mirrors GraphicsSettings.useScriptableRenderPipelineBatching.
             SrpBatchingOp = 47,
             // Tags the current frame as Scene View (1) or Game View (0) for multi-viewport editors.
-            ViewportTagOp = 48;
+            ViewportTagOp = 48,
+            // Desaturates and dims the color attachment of a render target without touching depth.
+            DesaturateTargetOp = 49;
 
         internal const byte InstancedBatchHasLightmapST = 1;
         internal const byte InstancedBatchHasLodFade = 2;
@@ -2294,6 +2296,22 @@ namespace Unbound.Runtime
             U64(source);
             U64(destination);
             I32(destinationSlice);
+        }
+
+        /// <summary>Desaturates and dims the color attachment of <paramref name="target"/> (0: current
+        /// screen) in place without altering its depth buffer.</summary>
+        internal static void DesaturateTarget(ulong target, float saturation, float brightness, Color tint)
+        {
+            if (target == 0) ScreenWrites++;
+            TrackTexture(target);
+            U8(DesaturateTargetOp);
+            U64(target);
+            F32(saturation);
+            F32(brightness);
+            F32(tint.r);
+            F32(tint.g);
+            F32(tint.b);
+            F32(tint.a);
         }
     }
 }

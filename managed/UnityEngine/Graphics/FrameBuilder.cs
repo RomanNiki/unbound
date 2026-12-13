@@ -1115,6 +1115,8 @@ namespace Unbound.Runtime
             return true;
         }
 
+        static bool s_SuppressEditOverlay;
+
         /// <summary>Renders a single Edit-mode frame to the live screen using the Editor Scene Camera
         /// (plus optional world-space grid and gizmos), without running Play-mode gameplay loops.</summary>
         internal static void RenderEditView(Camera editCamera)
@@ -1130,10 +1132,21 @@ namespace Unbound.Runtime
             s_LastScreenWasSceneView = true;
             bool prevWireframe = GL.wireframe;
             RenderTexture prevTarget = editCamera.targetTexture;
+            CameraClearFlags prevClearFlags = editCamera.clearFlags;
+            ulong prevOverrideMask = editCamera.overrideSceneCullingMask;
+            ulong prevLightSceneMask = LightingGlobals.ActiveSceneCullingMask;
+            bool prevIsoLight = LightingGlobals.UsePrefabIsolationEnvironment;
+            bool prevSuppressOverlay = s_SuppressEditOverlay;
             RenderTexture srpTarget = null;
             try
             {
                 GfxStream.SyncDefaultRenderingLayer();
+                ulong contextMask = 0UL, stageMask = 0UL;
+                bool greyedInContext = EditorHooks.IsEditorLoaded
+                    && EditorHooks.Current.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
+                LightingGlobals.ActiveSceneCullingMask = greyedInContext ? contextMask : editCamera.EffectiveSceneCullingMask;
+                LightingGlobals.UsePrefabIsolationEnvironment = !greyedInContext
+                    && EditorHooks.IsEditorLoaded && EditorHooks.Current.UsePrefabStageIsolationLighting;
                 EmitLightingGlobals();
                 EmitFrameGlobals();
                 ReflectionProbe.UpdateRealtime();
@@ -1164,45 +1177,99 @@ namespace Unbound.Runtime
                     }
                 }
 
-                // URP/HDRP SceneView cameras (CameraType.SceneView) expect a non-null targetTexture
-                // (mirroring the Unity Editor's offscreen SceneView RenderTexture).
-                if (GraphicsSettings.currentRenderPipeline != null)
+                if (greyedInContext)
                 {
-                    srpTarget = EnsureSrpSceneViewTarget(Screen.width, Screen.height);
-                    editCamera.targetTexture = srpTarget;
-                }
-
-                s_EditSingleCamera.Clear();
-                s_EditSingleCamera.Add(editCamera);
-                bool srp = RenderPipelineCameras(s_EditSingleCamera);
-                if (srp)
-                {
-                    s_CameraCount += 1;
-                    GL.wireframe = prevWireframe;
-                    // Draw Editor Scene View grid, selection highlights, collider wireframes, and
-                    // interactive transform gizmos directly onto the SRP SceneView target so they
-                    // depth-test cleanly against URP geometry before blitting to screen.
-                    var savedGizmoState = GfxStream.Current;
-                    GfxStream.SetTarget(srpTarget != null ? TextureHandles.Of(srpTarget) : 0);
-                    GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
-                    GfxStream.Viewport(new Rect(0f, 0f, srpTarget != null ? srpTarget.width : Screen.width, srpTarget != null ? srpTarget.height : Screen.height));
-                    EditModeView.DrawOverlay(editCamera);
-                    GfxStream.Restore(savedGizmoState);
-                    if (srpTarget != null)
+                    // Two-pass In-Context GreyedOut render:
+                    // 1) Context pass -> color + depth into single-sample intermediate RT.
+                    // 2) Native GPU desaturate/dim pass (color-only; depth preserved).
+                    // 3) Active Prefab Stage pass (clearFlags = Nothing) + Scene View overlay -> blit to screen.
+                    var ctxTarget = EnsureSrpSceneViewTarget(Screen.width, Screen.height);
+                    editCamera.targetTexture = ctxTarget;
+                    editCamera.overrideSceneCullingMask = contextMask;
+                    s_SuppressEditOverlay = true;
+                    s_EditSingleCamera.Clear();
+                    s_EditSingleCamera.Add(editCamera);
+                    bool srp = RenderPipelineCameras(s_EditSingleCamera);
+                    if (!srp)
                     {
-                        editCamera.targetTexture = prevTarget;
-                        GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
-                        Graphics.Blit(srpTarget, (RenderTexture)null);
+                        RenderCamera(editCamera, true);
                     }
+                    else
+                    {
+                        s_CameraCount += 1;
+                    }
+
+                    GfxStream.DesaturateTarget(TextureHandles.Of(ctxTarget), 0.14f, 0.56f, new Color(0.16f, 0.19f, 0.24f, 0.22f));
+
+                    editCamera.overrideSceneCullingMask = stageMask;
+                    editCamera.clearFlags = CameraClearFlags.Nothing;
+                    LightingGlobals.ActiveSceneCullingMask = contextMask | stageMask;
+                    EmitLightingGlobals();
+                    s_SuppressEditOverlay = false;
+
+                    if (srp)
+                    {
+                        RenderPipelineCameras(s_EditSingleCamera);
+                        s_CameraCount += 1;
+                        GL.wireframe = prevWireframe;
+                        var savedGizmoState = GfxStream.Current;
+                        GfxStream.SetTarget(TextureHandles.Of(ctxTarget));
+                        GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
+                        GfxStream.Viewport(new Rect(0f, 0f, ctxTarget.width, ctxTarget.height));
+                        EditModeView.DrawOverlay(editCamera);
+                        GfxStream.Restore(savedGizmoState);
+                    }
+                    else
+                    {
+                        RenderCamera(editCamera, true);
+                    }
+
+                    editCamera.targetTexture = prevTarget;
+                    GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
+                    Graphics.Blit(ctxTarget, (RenderTexture)null);
                 }
                 else
                 {
-                    if (srpTarget != null)
-                        editCamera.targetTexture = prevTarget;
-                    PlanScreenStacks(s_EditSingleCamera);
-                    RenderCamera(editCamera, true);
-                    s_StackNeeds.Clear();
-                    s_SingleSampleStacks.Clear();
+                    // URP/HDRP SceneView cameras (CameraType.SceneView) expect a non-null targetTexture
+                    // (mirroring the Unity Editor's offscreen SceneView RenderTexture).
+                    if (GraphicsSettings.currentRenderPipeline != null)
+                    {
+                        srpTarget = EnsureSrpSceneViewTarget(Screen.width, Screen.height);
+                        editCamera.targetTexture = srpTarget;
+                    }
+
+                    s_EditSingleCamera.Clear();
+                    s_EditSingleCamera.Add(editCamera);
+                    bool srp = RenderPipelineCameras(s_EditSingleCamera);
+                    if (srp)
+                    {
+                        s_CameraCount += 1;
+                        GL.wireframe = prevWireframe;
+                        // Draw Editor Scene View grid, selection highlights, collider wireframes, and
+                        // interactive transform gizmos directly onto the SRP SceneView target so they
+                        // depth-test cleanly against URP geometry before blitting to screen.
+                        var savedGizmoState = GfxStream.Current;
+                        GfxStream.SetTarget(srpTarget != null ? TextureHandles.Of(srpTarget) : 0);
+                        GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
+                        GfxStream.Viewport(new Rect(0f, 0f, srpTarget != null ? srpTarget.width : Screen.width, srpTarget != null ? srpTarget.height : Screen.height));
+                        EditModeView.DrawOverlay(editCamera);
+                        GfxStream.Restore(savedGizmoState);
+                        if (srpTarget != null)
+                        {
+                            editCamera.targetTexture = prevTarget;
+                            GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
+                            Graphics.Blit(srpTarget, (RenderTexture)null);
+                        }
+                    }
+                    else
+                    {
+                        if (srpTarget != null)
+                            editCamera.targetTexture = prevTarget;
+                        PlanScreenStacks(s_EditSingleCamera);
+                        RenderCamera(editCamera, true);
+                        s_StackNeeds.Clear();
+                        s_SingleSampleStacks.Clear();
+                    }
                 }
                 s_EditSingleCamera.Clear();
                 EndScreenStack();
@@ -1211,7 +1278,12 @@ namespace Unbound.Runtime
             }
             finally
             {
+                s_SuppressEditOverlay = prevSuppressOverlay;
+                LightingGlobals.ActiveSceneCullingMask = prevLightSceneMask;
+                LightingGlobals.UsePrefabIsolationEnvironment = prevIsoLight;
                 editCamera.targetTexture = prevTarget;
+                editCamera.clearFlags = prevClearFlags;
+                editCamera.overrideSceneCullingMask = prevOverrideMask;
                 GL.wireframe = prevWireframe;
                 GfxStream.EndFrame();
                 Immediate.Queued.Clear();
@@ -2294,6 +2366,7 @@ namespace Unbound.Runtime
                                     TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                                     BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
                                     ForceBruteForce = 0,
+                                    SceneCullingMask = data.Camera != null ? data.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects,
                                 };
                                 splitCull.FillNativeParams(ref np);
                                 var counts = RenderWorldNative.CullShadowSplit(in np, out var visBuf, out var newVisBuf);
@@ -4399,6 +4472,7 @@ namespace Unbound.Runtime
                     TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                     BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
                     ForceBruteForce = 0,
+                    SceneCullingMask = data.Camera != null ? data.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects,
                 };
                 splitCull.FillNativeParams(ref np);
 
@@ -6718,6 +6792,7 @@ namespace Unbound.Runtime
                 TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                 BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
                 ForceBruteForce = 0,
+                SceneCullingMask = context.Camera != null ? context.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects,
             };
             var dists = context.LayerCullDistanceSpan;
             bool anyDist = false;
@@ -6779,9 +6854,11 @@ namespace Unbound.Runtime
             else
             {
                 var culling = Culler.ForContext(context);
+                ulong camSceneMask = camera != null ? camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
                 foreach (var renderer in RenderRegistry.Renderers)
                 {
                     if (!renderer || renderer.forceRenderingOff) continue;
+                    if ((renderer.m_GameObject.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
                     if ((mask & (1 << renderer.m_GameObject.m_Layer)) == 0) continue;
                     if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
                     if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
@@ -6831,10 +6908,12 @@ namespace Unbound.Runtime
                 return;
             }
             var culling = Culler.ForContext(context);
+            ulong camSceneMask = context.Camera != null ? context.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             foreach (var renderer in RenderRegistry.Renderers)
             {
                 if (!renderer || renderer.forceRenderingOff) continue;
                 var go = renderer.m_GameObject;
+                if ((go.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
                 if ((mask & (1 << go.m_Layer)) == 0) continue;
                 if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
                 // Culled renderers are not visible (isVisible, OnBecameVisible during the
@@ -7292,7 +7371,7 @@ namespace Unbound.Runtime
                 var lateTarget = msaaTarget != null ? sceneTarget : cameraTarget;
                 RunEvent(camera, CameraEvent.AfterImageEffects, lateTarget);
                 RunEvent(camera, CameraEvent.AfterEverything, lateTarget);
-                if ((automatic && onScreen && Gizmos.GameViewEnabled) || EditModeView.IsRenderingEditorCamera(camera))
+                if ((automatic && onScreen && Gizmos.GameViewEnabled) || (EditModeView.IsRenderingEditorCamera(camera) && !s_SuppressEditOverlay))
                 {
                     var savedGizmoState = GfxStream.Current;
                     GfxStream.SetTarget(lateTarget != null ? TextureHandles.Of(lateTarget) : 0);

@@ -361,6 +361,27 @@ namespace UnityEngine
         public Vector3 transparencySortAxis { get => m_TransparencySortAxis; set => m_TransparencySortAxis = value; }
         public CameraType cameraType { get => m_CameraType; set => m_CameraType = value; }
         public ulong overrideSceneCullingMask { get; set; }
+
+        /// <summary>Effective 64-bit scene culling mask for rendering and culling this camera.</summary>
+        internal ulong EffectiveSceneCullingMask
+        {
+            get
+            {
+                if (overrideSceneCullingMask != 0UL) return overrideSceneCullingMask;
+                if (scene.IsValid())
+                {
+                    var sd = scene.Data;
+                    if (sd != null && sd.IsPreview && sd.CullingMask != 0UL) return sd.CullingMask;
+                }
+                if (m_GameObject != null)
+                {
+                    var goScene = SceneRegistry.Get(m_GameObject.m_Scene);
+                    if (goScene != null && goScene.IsPreview && goScene.CullingMask != 0UL)
+                        return goScene.CullingMask;
+                }
+                return SceneConstants.GameViewObjects;
+            }
+        }
         public float stereoSeparation { get; set; } = 0.022f;
         public float stereoConvergence { get; set; } = 10f;
         [Unbound.EditorFaithful("no XR device in the Editor: stereo is never enabled (tests/projects/xr)")]

@@ -139,6 +139,13 @@ namespace Unbound.Editor
             origin = Vector3.zero;
             basis = Quaternion.identity;
             if (!s_ShowGizmos || active == null || active.m_Destroyed) return false;
+            if (!IsObjectInActiveStage(active)) return false;
+            var curStage = UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage;
+            if (curStage is UnityEditor.SceneManagement.ModelAssetPreviewStage) return false;
+            if (curStage is UnityEditor.SceneManagement.PrefabStage ps
+                && ps.mode == UnityEditor.SceneManagement.PrefabStage.Mode.InContext
+                && ReferenceEquals(active, ps.prefabContentsRoot))
+                return false;
             if (tool != Tool.Move && tool != Tool.Rotate && tool != Tool.Scale && tool != Tool.Rect && tool != Tool.Transform)
                 return false;
 
@@ -1086,11 +1093,19 @@ namespace Unbound.Editor
                         EditorUtility.SetDirty(st.Transform);
                     }
                     var go = st.Transform.m_GameObject;
-                    if (go != null && !go.m_Destroyed)
+                    if (go != null && !go.m_Destroyed && !EditorSession.IsPlaying)
                     {
                         var sceneData = SceneRegistry.Get(go.m_Scene);
-                        if (sceneData != null && !sceneData.IsPreview && !EditorSession.IsPlaying)
+                        if (sceneData != null && !sceneData.IsPreview)
+                        {
                             EditorSceneManager.MarkSceneDirty(go.scene);
+                        }
+                        else if (sceneData != null && sceneData.IsPreview
+                            && UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage is UnityEditor.SceneManagement.PrefabStage ps
+                            && ps.isValid && ps.scene.m_Handle == go.m_Scene.Value)
+                        {
+                            ps.MarkStageDirty(triggerAutoSave: true);
+                        }
                     }
                 }
 

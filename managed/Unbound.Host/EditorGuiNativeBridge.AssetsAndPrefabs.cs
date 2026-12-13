@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using Unbound.Runtime;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -14,128 +15,104 @@ namespace Unbound.Host;
 
 public static unsafe partial class EditorGuiNativeBridge
 {
-    static GameObject? s_GuiPrefabStageRoot;
-    static string? s_GuiPrefabStageAssetPath;
-    static bool s_GuiPrefabStageReadOnly;
-    static bool s_GuiPrefabStageDirty;
-    static Scene s_GuiPrefabStageModelScene;
-    static int[]? s_GuiPrefabStagePrevSelectionIds;
-    static Vector3 s_GuiPrefabStageSavedCamPos;
-    static Quaternion s_GuiPrefabStageSavedCamRot;
-    static bool s_GuiPrefabStageHasSavedCam;
-    static readonly List<(Renderer Renderer, bool PrevForceOff)> s_GuiPrefabStageHiddenRenderers = new();
+    static int[]? s_SavedMainStageSelectionIds;
+    static Vector3 s_SavedMainStageCamPos;
+    static Quaternion s_SavedMainStageCamRot;
+    static bool s_HasSavedMainStageCam;
 
-    static bool HasActiveGuiPrefabStage
+    static PreviewSceneStage? ActivePreviewStage =>
+        StageNavigationManager.instance.currentStage is PreviewSceneStage pss && pss.isValid ? pss : null;
+
+    static GameObject? ActiveStageRoot => ActivePreviewStage switch
     {
-        get
-        {
-            if (s_GuiPrefabStageRoot is null) return false;
-            if (s_GuiPrefabStageRoot.m_Destroyed)
-            {
-                CloseGuiPrefabStage(restoreContext: false);
-                return false;
-            }
-            return true;
-        }
-    }
+        PrefabStage ps => ps.prefabContentsRoot,
+        ModelAssetPreviewStage ms => ms.ContentsRoot,
+        _ => null,
+    };
+
+    static string? ActiveStageAssetPath => ActivePreviewStage?.assetPath;
+
+    static bool ActiveStageIsReadOnly => ActivePreviewStage is ModelAssetPreviewStage;
+
+    static bool ActiveStageIsDirty => ActivePreviewStage is PrefabStage ps && ps.hasUnsavedChanges;
+
+    static bool HasActiveGuiPrefabStage => ActiveStageRoot != null;
 
     static bool IsObjectInReadOnlyPrefabStage(Object? target)
     {
-        if (!HasActiveGuiPrefabStage || !s_GuiPrefabStageReadOnly || s_GuiPrefabStageRoot == null)
+        var root = ActiveStageRoot;
+        if (!ActiveStageIsReadOnly || root == null)
             return false;
         if (target == null) return true;
         GameObject? go = target as GameObject ?? (target as Component)?.m_GameObject;
-        return go != null && go.m_Scene == s_GuiPrefabStageRoot.m_Scene;
+        return go != null && go.m_Scene == root.m_Scene;
     }
 
-    static void IsolatePrefabStageRenderers(SceneHandle stageSceneHandle)
+    static void CaptureMainStageContextIfNeeded()
     {
-        RestorePrefabStageRenderers();
-        foreach (var renderer in RenderRegistry.Renderers)
+        if (HasActiveGuiPrefabStage) return;
+        var curSel = Selection.CurrentIdsSpan;
+        s_SavedMainStageSelectionIds = curSel.Length > 0 ? curSel.ToArray() : Array.Empty<int>();
+        var cam = EditModeView.EnsureCamera();
+        if (cam != null && !cam.m_Destroyed)
         {
-            if (renderer == null || renderer.m_Destroyed) continue;
-            var go = renderer.m_GameObject;
-            if (go == null || go.m_Destroyed) continue;
-            if (go.m_Scene == stageSceneHandle) continue;
-            s_GuiPrefabStageHiddenRenderers.Add((renderer, renderer.forceRenderingOff));
-            renderer.forceRenderingOff = true;
+            s_SavedMainStageCamPos = cam.transform.position;
+            s_SavedMainStageCamRot = cam.transform.rotation;
+            s_HasSavedMainStageCam = true;
         }
     }
 
-    static void RestorePrefabStageRenderers()
+    static void RestoreMainStageContext(bool clearSaved = true)
     {
-        for (int i = 0; i < s_GuiPrefabStageHiddenRenderers.Count; i++)
+        if (s_HasSavedMainStageCam)
         {
-            var (renderer, prevForceOff) = s_GuiPrefabStageHiddenRenderers[i];
-            if (renderer != null && !renderer.m_Destroyed)
-                renderer.forceRenderingOff = prevForceOff;
+            var cam = EditModeView.EnsureCamera();
+            if (cam != null && !cam.m_Destroyed)
+            {
+                cam.transform.position = s_SavedMainStageCamPos;
+                cam.transform.rotation = s_SavedMainStageCamRot;
+                EditModeView.SyncFromCameraTransform();
+            }
         }
-        s_GuiPrefabStageHiddenRenderers.Clear();
+        if (s_SavedMainStageSelectionIds != null)
+        {
+            var restored = new List<Object>(s_SavedMainStageSelectionIds.Length);
+            for (int i = 0; i < s_SavedMainStageSelectionIds.Length; i++)
+            {
+                if (ObjectRegistry.FindById(s_SavedMainStageSelectionIds[i]) is Object obj && !obj.m_Destroyed)
+                    restored.Add(obj);
+            }
+            Selection.objects = restored.ToArray();
+        }
+        else
+        {
+            Selection.objects = Array.Empty<Object>();
+        }
+        EditModeView.UpdatePivotFromSelection();
+        if (clearSaved)
+        {
+            s_SavedMainStageSelectionIds = null;
+            s_HasSavedMainStageCam = false;
+        }
     }
 
-    static void CloseGuiPrefabStage(bool restoreContext = false, bool preserveSavedContext = false)
+    static void CloseGuiPrefabStage(bool restoreContext = false)
     {
-        RestorePrefabStageRenderers();
-
-        var prev = s_GuiPrefabStageRoot;
-        bool hadStage = prev is not null;
-        bool wasReadOnly = s_GuiPrefabStageReadOnly;
-        var modelScene = s_GuiPrefabStageModelScene;
-        s_GuiPrefabStageRoot = null;
-        s_GuiPrefabStageAssetPath = null;
-        s_GuiPrefabStageReadOnly = false;
-        s_GuiPrefabStageDirty = false;
-        s_GuiPrefabStageModelScene = default;
-
-        if (hadStage && !prev!.m_Destroyed)
+        bool hadStage = HasActiveGuiPrefabStage || StageNavigationManager.instance.currentStage is not MainStage;
+        if (hadStage)
         {
             try
             {
-                if (wasReadOnly)
-                    Object.DestroyImmediate(prev);
-                else
-                    PrefabUtility.UnloadPrefabContents(prev);
+                StageNavigationManager.instance.GoToMainStage(StageNavigationManager.Analytics.ChangeType.GoToMainViaUnknown);
             }
             catch (Exception e) { Debug.LogWarning($"Unbound: closing GUI prefab stage: {e.Message}"); }
         }
-        if (wasReadOnly && modelScene.IsValid())
-        {
-            try { UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(modelScene); }
-            catch (Exception e) { Debug.LogWarning($"Unbound: closing GUI model preview scene: {e.Message}"); }
-        }
-
         if (restoreContext && hadStage)
+            RestoreMainStageContext(clearSaved: true);
+        else if (!hadStage && !restoreContext)
         {
-            if (s_GuiPrefabStageHasSavedCam)
-            {
-                var cam = EditModeView.EnsureCamera();
-                if (cam != null && !cam.m_Destroyed)
-                {
-                    cam.transform.position = s_GuiPrefabStageSavedCamPos;
-                    cam.transform.rotation = s_GuiPrefabStageSavedCamRot;
-                    EditModeView.SyncFromCameraTransform();
-                }
-            }
-            if (s_GuiPrefabStagePrevSelectionIds != null)
-            {
-                var restored = new List<Object>(s_GuiPrefabStagePrevSelectionIds.Length);
-                for (int i = 0; i < s_GuiPrefabStagePrevSelectionIds.Length; i++)
-                {
-                    if (ObjectRegistry.FindById(s_GuiPrefabStagePrevSelectionIds[i]) is Object obj && !obj.m_Destroyed)
-                        restored.Add(obj);
-                }
-                Selection.objects = restored.ToArray();
-            }
-            else
-            {
-                Selection.objects = Array.Empty<Object>();
-            }
-            EditModeView.UpdatePivotFromSelection();
-        }
-        if (!preserveSavedContext)
-        {
-            s_GuiPrefabStagePrevSelectionIds = null;
-            s_GuiPrefabStageHasSavedCam = false;
+            s_SavedMainStageSelectionIds = null;
+            s_HasSavedMainStageCam = false;
         }
         SceneRegistry.BumpHierarchyRevision();
     }
@@ -235,11 +212,12 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("not_found", $"Prefab asset not found at '{assetPath}'.");
 
         GameObject? parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObjectHandle(parentId, "parentId") : null;
-        if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        var stageRoot = ActiveStageRoot;
+        if (stageRoot != null)
         {
-            if (s_GuiPrefabStageReadOnly)
+            if (ActiveStageIsReadOnly)
                 throw new GuiOpError("read_only", "Cannot instantiate prefabs inside a read-only Model Asset preview.");
-            parentGo ??= s_GuiPrefabStageRoot;
+            parentGo ??= stageRoot;
         }
         SceneData targetScene = parentGo != null
             ? SceneRegistry.Get(parentGo.m_Scene)!
@@ -343,26 +321,49 @@ public static unsafe partial class EditorGuiNativeBridge
 
         var propMods = new List<BinVal>();
         var mods = PrefabUtility.GetPropertyModifications(root);
-        if (mods != null)
+        var sourceSos = new Dictionary<Object, SerializedObject>(ReferenceEqualityComparer.Instance);
+        try
         {
-            foreach (var m in mods)
+            if (mods != null)
             {
-                if (m == null) continue;
-                string path = m.propertyPath ?? "";
-                string? instanceObjId = null;
-                if (m.target != null && sourceToInstance.TryGetValue(m.target, out var instObj) && instObj != null && !instObj.m_Destroyed)
-                    instanceObjId = MakeObjectHandle(instObj);
-                propMods.Add(BinVal.Obj(new Dictionary<string, BinVal>
+                foreach (var m in mods)
                 {
-                    ["targetName"] = BinVal.Str(m.target?.name),
-                    ["targetType"] = BinVal.Str(m.target?.GetType().Name),
-                    ["componentType"] = BinVal.Str(m.target?.GetType().FullName),
-                    ["instanceObjectId"] = BinVal.Str(instanceObjId),
-                    ["propertyPath"] = BinVal.Str(path),
-                    ["value"] = BinVal.Str(m.value),
-                    ["objectReference"] = SerializeObjectRefBinVal(m.objectReference),
-                }));
+                    if (m == null) continue;
+                    string path = m.propertyPath ?? "";
+                    string? instanceObjId = null;
+                    if (m.target != null && sourceToInstance.TryGetValue(m.target, out var instObj) && instObj != null && !instObj.m_Destroyed)
+                        instanceObjId = MakeObjectHandle(instObj);
+                    string? assetValStr = null;
+                    if (m.target != null && !m.target.m_Destroyed && !string.IsNullOrEmpty(path))
+                    {
+                        if (!sourceSos.TryGetValue(m.target, out var srcSo))
+                        {
+                            srcSo = new SerializedObject(m.target);
+                            srcSo.Update();
+                            sourceSos[m.target] = srcSo;
+                        }
+                        var srcProp = srcSo.FindProperty(path);
+                        if (srcProp != null)
+                            assetValStr = FormatSerializedPropertyDisplayValue(srcProp);
+                    }
+                    propMods.Add(BinVal.Obj(new Dictionary<string, BinVal>
+                    {
+                        ["targetName"] = BinVal.Str(m.target?.name),
+                        ["targetType"] = BinVal.Str(m.target?.GetType().Name),
+                        ["componentType"] = BinVal.Str(m.target?.GetType().FullName),
+                        ["instanceObjectId"] = BinVal.Str(instanceObjId),
+                        ["propertyPath"] = BinVal.Str(path),
+                        ["value"] = BinVal.Str(m.value),
+                        ["assetValue"] = BinVal.Str(assetValStr),
+                        ["objectReference"] = SerializeObjectRefBinVal(m.objectReference),
+                    }));
+                }
             }
+        }
+        finally
+        {
+            foreach (var so in sourceSos.Values)
+                so.Dispose();
         }
 
         var objOverrides = new List<BinVal>();
@@ -417,6 +418,7 @@ public static unsafe partial class EditorGuiNativeBridge
             ["prefabAssetPath"] = BinVal.Str(assetPath),
             ["prefabAssetGuid"] = BinVal.Str(assetGuid),
             ["isPrefabAssetMissing"] = BinVal.Bool(isMissing),
+            ["isVariant"] = BinVal.Bool(PrefabUtility.IsPartOfVariantPrefab(root)),
             ["hasOverrides"] = BinVal.Bool(hasOverrides),
             ["propertyModifications"] = BinVal.Arr(propMods),
             ["objectOverrides"] = BinVal.Arr(objOverrides),
@@ -424,6 +426,27 @@ public static unsafe partial class EditorGuiNativeBridge
             ["removedComponents"] = BinVal.Arr(removedComps),
             ["addedGameObjects"] = BinVal.Arr(addedGos),
         });
+    }
+
+    static string FormatSerializedPropertyDisplayValue(SerializedProperty prop)
+    {
+        return prop.propertyType switch
+        {
+            SerializedPropertyType.Boolean => prop.boolValue ? "true" : "false",
+            SerializedPropertyType.Integer => prop.intValue.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            SerializedPropertyType.Float => prop.floatValue.ToString("G6", System.Globalization.CultureInfo.InvariantCulture),
+            SerializedPropertyType.String => prop.stringValue ?? "",
+            SerializedPropertyType.Enum => prop.enumValueIndex >= 0 && prop.enumNames != null && prop.enumValueIndex < prop.enumNames.Length
+                ? prop.enumNames[prop.enumValueIndex]
+                : prop.intValue.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            SerializedPropertyType.ObjectReference => prop.objectReferenceValue != null ? prop.objectReferenceValue.name : "None",
+            SerializedPropertyType.Color => prop.colorValue.ToString(),
+            SerializedPropertyType.Vector2 => prop.vector2Value.ToString(),
+            SerializedPropertyType.Vector3 => prop.vector3Value.ToString(),
+            SerializedPropertyType.Vector4 => prop.vector4Value.ToString(),
+            SerializedPropertyType.Quaternion => prop.quaternionValue.ToString(),
+            _ => "",
+        };
     }
 
     static void RequireTargetInPrefabInstance(Object targetObj, GameObject root)
@@ -462,7 +485,23 @@ public static unsafe partial class EditorGuiNativeBridge
         int undoGroup = BeginGuiUndo(null, $"Apply Prefab Overrides {root.name}");
         try
         {
-            if (targetObj != null && !string.IsNullOrEmpty(propPath))
+            if (!string.IsNullOrEmpty(propPath) && propPath.StartsWith("__removed_component:", StringComparison.Ordinal))
+            {
+                string compTypeName = propPath.Substring("__removed_component:".Length);
+                bool matched = false;
+                foreach (var rc in PrefabUtility.GetRemovedComponents(root))
+                {
+                    if ((targetObj == null || ReferenceEquals(rc.containingInstanceGameObject, targetObj))
+                        && string.Equals(rc.assetComponent?.GetType().FullName, compTypeName, StringComparison.Ordinal))
+                    {
+                        rc.Apply(assetPath, InteractionMode.UserAction);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) throw new GuiOpError("not_found", $"Removed component '{compTypeName}' not found.");
+            }
+            else if (targetObj != null && !string.IsNullOrEmpty(propPath))
             {
                 using var so = new SerializedObject(targetObj);
                 so.Update();
@@ -507,7 +546,23 @@ public static unsafe partial class EditorGuiNativeBridge
         int undoGroup = BeginGuiUndo(null, $"Revert Prefab Overrides {root.name}");
         try
         {
-            if (targetObj != null && !string.IsNullOrEmpty(propPath))
+            if (!string.IsNullOrEmpty(propPath) && propPath.StartsWith("__removed_component:", StringComparison.Ordinal))
+            {
+                string compTypeName = propPath.Substring("__removed_component:".Length);
+                bool matched = false;
+                foreach (var rc in PrefabUtility.GetRemovedComponents(root))
+                {
+                    if ((targetObj == null || ReferenceEquals(rc.containingInstanceGameObject, targetObj))
+                        && string.Equals(rc.assetComponent?.GetType().FullName, compTypeName, StringComparison.Ordinal))
+                    {
+                        rc.Revert(InteractionMode.UserAction);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) throw new GuiOpError("not_found", $"Removed component '{compTypeName}' not found.");
+            }
+            else if (targetObj != null && !string.IsNullOrEmpty(propPath))
             {
                 using var so = new SerializedObject(targetObj);
                 so.Update();
@@ -533,59 +588,56 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         RequireEditModeOp("prefab_edit_open");
         string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos), "assetPath");
+        string? openedFromInstanceId = pos < req.Length ? ReadOptStr(req, ref pos) : null;
+        byte modeByte = pos < req.Length ? ReadU8(req, ref pos) : (byte)0; // 0=Auto, 1=Isolation, 2=InContext
+
         if (!AssetDatabase.AssetPathExists(assetPath))
             throw new GuiOpError("not_found", $"Prefab asset '{assetPath}' does not exist.");
 
-        GameObject? root = null;
-        bool readOnly = false;
-        Scene modelScene = default;
+        CaptureMainStageContextIfNeeded();
 
+        GameObject? root;
         bool isPrefabFile = assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase);
         if (isPrefabFile)
         {
-            root = PrefabUtility.LoadPrefabContents(assetPath);
+            GameObject? openedFrom = null;
+            if (!string.IsNullOrEmpty(openedFromInstanceId))
+                openedFrom = RequireGameObjectHandle(openedFromInstanceId, "openedFromInstanceId");
+
+            PrefabStage.Mode stageMode = modeByte switch
+            {
+                1 => PrefabStage.Mode.InIsolation,
+                2 => openedFrom != null ? PrefabStage.Mode.InContext : PrefabStage.Mode.InIsolation,
+                _ => openedFrom != null ? PrefabStage.Mode.InContext : PrefabStage.Mode.InIsolation,
+            };
+            if (stageMode == PrefabStage.Mode.InIsolation)
+                openedFrom = null;
+
+            PrefabStage? stage;
+            try
+            {
+                stage = PrefabStageUtility.OpenPrefab(assetPath, openedFrom, stageMode);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new GuiOpError("invalid_argument", ex.Message);
+            }
+            if (stage == null || !stage.isValid)
+                throw new GuiOpError("invalid_operation", $"Failed to load prefab contents for '{assetPath}'.");
+            root = stage.prefabContentsRoot;
         }
         else
         {
-            var mainAsset = AssetDatabase.LoadMainAssetAtPath(assetPath) as GameObject;
-            if (mainAsset != null)
-            {
-                var preview = SceneRegistry.CreatePreview(Path.GetFileNameWithoutExtension(assetPath), assetPath);
-                var clone = Instantiation.Prepare(mainAsset, mainAsset, preview.Handle, "");
-                Instantiation.Place(clone, null, preview.Handle, false, false, null, null);
-                root = clone.RootGo;
-                modelScene = new Scene(preview.Handle);
-                readOnly = true;
-            }
-        }
-        if (root == null)
-            throw new GuiOpError("invalid_operation", $"Failed to load prefab contents for '{assetPath}'.");
-
-        bool wasInPrefabStage = HasActiveGuiPrefabStage;
-        if (!wasInPrefabStage)
-        {
-            var curSel = Selection.CurrentIdsSpan;
-            s_GuiPrefabStagePrevSelectionIds = curSel.Length > 0 ? curSel.ToArray() : Array.Empty<int>();
-            var cam = EditModeView.EnsureCamera();
-            if (cam != null && !cam.m_Destroyed)
-            {
-                s_GuiPrefabStageSavedCamPos = cam.transform.position;
-                s_GuiPrefabStageSavedCamRot = cam.transform.rotation;
-                s_GuiPrefabStageHasSavedCam = true;
-            }
-        }
-        else
-        {
-            CloseGuiPrefabStage(restoreContext: false, preserveSavedContext: true);
+            var modelStage = ModelAssetPreviewStage.Create(assetPath);
+            bool ok = StageNavigationManager.instance.SwitchToStage(
+                modelStage,
+                setAsFirstItemAfterMainStage: true,
+                StageNavigationManager.Analytics.ChangeType.EnterViaAssetOpened);
+            if (!ok || !modelStage.isValid || modelStage.ContentsRoot == null)
+                throw new GuiOpError("invalid_operation", $"Failed to load model asset preview for '{assetPath}'.");
+            root = modelStage.ContentsRoot;
         }
 
-        s_GuiPrefabStageRoot = root;
-        s_GuiPrefabStageAssetPath = assetPath;
-        s_GuiPrefabStageReadOnly = readOnly;
-        s_GuiPrefabStageDirty = false;
-        s_GuiPrefabStageModelScene = modelScene;
-
-        IsolatePrefabStageRenderers(root.m_Scene);
         Selection.activeGameObject = root;
         EditModeView.UpdatePivotFromSelection();
         EditModeView.Focus(root, null, null, null);
@@ -596,23 +648,83 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpPrefabEditSave()
     {
         RequireEditModeOp("prefab_edit_save");
-        if (!HasActiveGuiPrefabStage || s_GuiPrefabStageRoot == null || string.IsNullOrEmpty(s_GuiPrefabStageAssetPath))
+        var stage = ActivePreviewStage;
+        if (stage == null)
             throw new GuiOpError("invalid_operation", "No Prefab Stage is currently open.");
-        if (s_GuiPrefabStageReadOnly)
-            throw new GuiOpError("read_only", $"Model asset '{s_GuiPrefabStageAssetPath}' is read-only and cannot be saved from Prefab Stage.");
+        if (stage is ModelAssetPreviewStage)
+            throw new GuiOpError("read_only", $"Model asset '{stage.assetPath}' is read-only and cannot be saved from Prefab Stage.");
+        if (stage is not PrefabStage ps)
+            throw new GuiOpError("invalid_operation", "Current stage does not support saving.");
         RequireWritableProjectOp("prefab_edit_save");
-        PrefabUtility.SaveAsPrefabAsset(s_GuiPrefabStageRoot, s_GuiPrefabStageAssetPath, out bool saved);
-        if (!saved)
-            throw new GuiOpError("invalid_operation", $"Failed to save prefab '{s_GuiPrefabStageAssetPath}'.");
-        s_GuiPrefabStageDirty = false;
-        var stageScene = SceneRegistry.Get(s_GuiPrefabStageRoot.m_Scene);
-        if (stageScene != null) stageScene.IsDirty = false;
+        if (!ps.Save())
+            throw new GuiOpError("invalid_operation", $"Failed to save prefab '{ps.assetPath}'.");
         return null;
     }
 
     static BinVal? OpPrefabEditClose()
     {
-        CloseGuiPrefabStage(restoreContext: true);
+        var snm = StageNavigationManager.instance;
+        if (snm.currentStage is MainStage)
+            return null;
+        snm.NavigateBack(StageNavigationManager.Analytics.ChangeType.NavigateBackViaHierarchyHeaderLeftArrow);
+        if (snm.currentStage is MainStage)
+        {
+            RestoreMainStageContext(clearSaved: true);
+        }
+        else if (ActiveStageRoot is GameObject root && !root.m_Destroyed)
+        {
+            Selection.activeGameObject = root;
+            EditModeView.UpdatePivotFromSelection();
+            EditModeView.Focus(root, null, null, null);
+        }
+        SceneRegistry.BumpHierarchyRevision();
+        return null;
+    }
+
+    static BinVal? OpStageNavigateTo(ReadOnlySpan<byte> req, ref int pos)
+    {
+        int targetIndex = (int)ReadU32(req, ref pos);
+        var snm = StageNavigationManager.instance;
+        var history = snm.stageHistory;
+        if (targetIndex < 0 || targetIndex >= history.Count)
+            throw new GuiOpError("invalid_argument", $"Stage index {targetIndex} is out of range (count={history.Count}).");
+        if (targetIndex == 0)
+        {
+            CloseGuiPrefabStage(restoreContext: true);
+            return null;
+        }
+        var targetStage = history[targetIndex];
+        if (!ReferenceEquals(snm.currentStage, targetStage))
+        {
+            snm.SwitchToStage(targetStage, setAsFirstItemAfterMainStage: false, StageNavigationManager.Analytics.ChangeType.NavigateViaBreadcrumb);
+            if (ActiveStageRoot is GameObject root && !root.m_Destroyed)
+            {
+                Selection.activeGameObject = root;
+                EditModeView.UpdatePivotFromSelection();
+                EditModeView.Focus(root, null, null, null);
+            }
+            SceneRegistry.BumpHierarchyRevision();
+        }
+        return null;
+    }
+
+    static BinVal? OpPrefabStageSetOptions(ReadOnlySpan<byte> req, ref int pos)
+    {
+        byte contextMode = ReadU8(req, ref pos);
+        byte autoSave = ReadU8(req, ref pos);
+        byte showOverrides = ReadU8(req, ref pos);
+        var snm = StageNavigationManager.instance;
+        if (contextMode <= 2)
+            snm.contextRenderMode = (StageUtility.ContextRenderMode)contextMode;
+        if (autoSave <= 1)
+        {
+            bool enable = autoSave != 0;
+            snm.autoSave = enable;
+            if (enable && snm.currentStage is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+                ps.Save();
+        }
+        if (showOverrides <= 1)
+            snm.showOverrides = showOverrides != 0;
         return null;
     }
 

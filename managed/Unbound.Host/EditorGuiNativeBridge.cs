@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Unbound.Runtime;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEditor.UIElements;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -83,6 +84,7 @@ public static unsafe partial class EditorGuiNativeBridge
         PrefabEditOpen = 76,
         PrefabEditSave = 77,
         PrefabEditClose = 78,
+        StageNavigateTo = 79,
 
         AssetFind = 80,
         AssetInfo = 81,
@@ -94,6 +96,7 @@ public static unsafe partial class EditorGuiNativeBridge
         AssetDelete = 87,
         AssetRefresh = 88,
         AssetReimport = 89,
+        PrefabStageSetOptions = 90,
 
         MenuList = 100,
         MenuExecute = 101,
@@ -300,20 +303,21 @@ public static unsafe partial class EditorGuiNativeBridge
             using (var body = new BinaryWriter(s_BodyScratch, Encoding.UTF8, leaveOpen: true))
             {
                 bool isPlaying = EditorSession.IsPlaying;
-                if (!isPlaying && HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+                var activeStageRoot = !isPlaying ? ActiveStageRoot : null;
+                if (activeStageRoot != null)
                 {
                     body.Write((uint)1);
-                    string stagePath = s_GuiPrefabStageAssetPath ?? "";
+                    string stagePath = ActiveStageAssetPath ?? "";
                     string stageName = !string.IsNullOrEmpty(stagePath)
                         ? Path.GetFileNameWithoutExtension(stagePath)
-                        : (s_GuiPrefabStageRoot.m_Name ?? "Prefab");
+                        : (activeStageRoot.m_Name ?? "Prefab");
                     WriteUtf8(body, stageName);
                     WriteUtf8(body, stagePath);
                     byte sFlags = 1 | 4; // IsLoaded | IsActive
-                    if (s_GuiPrefabStageDirty && !s_GuiPrefabStageReadOnly) sFlags |= 2;
+                    if (ActiveStageIsDirty && !ActiveStageIsReadOnly) sFlags |= 2;
                     body.Write(sFlags);
                     body.Write((uint)1);
-                    WriteGameObject(body, s_GuiPrefabStageRoot, isPlaying: false, parentActiveInHierarchy: true);
+                    WriteGameObject(body, activeStageRoot, isPlaying: false, parentActiveInHierarchy: true);
                 }
                 else
                 {
@@ -399,17 +403,30 @@ public static unsafe partial class EditorGuiNativeBridge
         w.Write(go.m_Layer);
 
         bool isPrefabInst = false;
+        bool isPrefabRoot = false;
+        bool isPrefabVariant = false;
+        bool isAddedGoOverride = false;
+        bool isPrefabMissing = false;
         uint prefabPathIdx = uint.MaxValue;
         if (!isPlaying)
         {
-            string p = s_HierarchyPrefabCache.ResolvePath(go, out isPrefabInst);
-            if (isPrefabInst && !string.IsNullOrEmpty(p))
+            s_HierarchyPrefabCache.Resolve(go, out isPrefabInst, out isPrefabRoot, out string p);
+            if (isPrefabInst)
             {
-                if (!s_HierarchyPrefabPathIdx.TryGetValue(p, out prefabPathIdx))
+                if (!string.IsNullOrEmpty(p))
                 {
-                    prefabPathIdx = s_Strings.Intern(p);
-                    s_HierarchyPrefabPathIdx[p] = prefabPathIdx;
+                    if (!s_HierarchyPrefabPathIdx.TryGetValue(p, out prefabPathIdx))
+                    {
+                        prefabPathIdx = s_Strings.Intern(p);
+                        s_HierarchyPrefabPathIdx[p] = prefabPathIdx;
+                    }
                 }
+                isPrefabVariant = PrefabUtility.IsPartOfVariantPrefab(go);
+                isPrefabMissing = PrefabUtility.IsPrefabAssetMissing(go);
+            }
+            else
+            {
+                isAddedGoOverride = PrefabUtility.IsAddedGameObjectOverride(go);
             }
         }
 
@@ -420,6 +437,10 @@ public static unsafe partial class EditorGuiNativeBridge
         if (activeInHierarchy) flags |= 2;
         if (go.m_StaticEditorFlags != 0) flags |= 4;
         if (isPrefabInst) flags |= 8;
+        if (isPrefabRoot) flags |= 16;
+        if (isPrefabVariant) flags |= 32;
+        if (isAddedGoOverride) flags |= 64;
+        if (isPrefabMissing) flags |= 128;
         w.Write(flags);
         w.Write(prefabPathIdx);
 
@@ -1133,18 +1154,16 @@ public static unsafe partial class EditorGuiNativeBridge
     static void MarkObjectSceneDirty(Object target)
     {
         if (EditorSession.IsPlaying || target == null || target.m_Destroyed) return;
+        EditorUtility.SetDirty(target);
         GameObject? go = target as GameObject ?? (target as Component)?.m_GameObject;
         if (go != null)
         {
             var scene = SceneRegistry.Get(go.m_Scene);
-            if (scene != null) scene.IsDirty = true;
-            if (HasActiveGuiPrefabStage && !s_GuiPrefabStageReadOnly && s_GuiPrefabStageRoot != null
-                && go.m_Scene == s_GuiPrefabStageRoot.m_Scene)
-            {
-                s_GuiPrefabStageDirty = true;
-            }
+            if (scene != null && !scene.IsPreview)
+                scene.IsDirty = true;
+            if (ActivePreviewStage is PrefabStage ps && ps.scene.m_Handle == go.m_Scene.Value)
+                ps.MarkStageDirty(triggerAutoSave: true);
         }
-        EditorUtility.SetDirty(target);
     }
 
     static int EvaluateInspectorCustomGui(int instanceId, List<GuiStreamEvent> events, byte** outPtr, int* outLen)
@@ -1905,18 +1924,61 @@ public static unsafe partial class EditorGuiNativeBridge
                 WriteUtf8(w, activeHandle);
                 WriteUtf8(w, EditModeView.CurrentToolName());
                 WriteUtf8(w, EditModeView.CurrentPivotSpaceName());
-                if (!EditorSession.IsPlaying && HasActiveGuiPrefabStage && !string.IsNullOrEmpty(s_GuiPrefabStageAssetPath))
+                var snm = StageNavigationManager.instance;
+                var activePreview = !EditorSession.IsPlaying ? ActivePreviewStage : null;
+                if (activePreview != null && !string.IsNullOrEmpty(activePreview.assetPath))
                 {
-                    WriteUtf8(w, s_GuiPrefabStageAssetPath);
+                    WriteUtf8(w, activePreview.assetPath);
                     byte prefabStageFlags = 0;
-                    if (s_GuiPrefabStageReadOnly) prefabStageFlags |= 1;
-                    if (s_GuiPrefabStageDirty && !s_GuiPrefabStageReadOnly) prefabStageFlags |= 2;
+                    if (activePreview is ModelAssetPreviewStage) prefabStageFlags |= 1;
+                    if (activePreview is PrefabStage ps)
+                    {
+                        if (ps.hasUnsavedChanges) prefabStageFlags |= 2;
+                        if (ps.mode == PrefabStage.Mode.InContext) prefabStageFlags |= 4;
+                    }
+                    if (snm.autoSave) prefabStageFlags |= 8;
+                    if (snm.showOverrides) prefabStageFlags |= 16;
                     w.Write(prefabStageFlags);
                 }
                 else
                 {
                     WriteUtf8(w, "");
-                    w.Write((byte)0);
+                    byte prefabStageFlags = 0;
+                    if (snm.autoSave) prefabStageFlags |= 8;
+                    if (snm.showOverrides) prefabStageFlags |= 16;
+                    w.Write(prefabStageFlags);
+                }
+                w.Write((byte)snm.contextRenderMode);
+                var history = snm.stageHistory;
+                w.Write((uint)history.Count);
+                for (int i = 0; i < history.Count; i++)
+                {
+                    var st = history[i];
+                    string stPath = st?.assetPath ?? "";
+                    string stName;
+                    byte stFlags = 0;
+                    if (st is PrefabStage pst)
+                    {
+                        stName = !string.IsNullOrEmpty(stPath) ? Path.GetFileNameWithoutExtension(stPath) : (pst.name ?? "Prefab");
+                        stFlags |= 1;
+                        if (pst.mode == PrefabStage.Mode.InContext) stFlags |= 4;
+                        if (pst.hasUnsavedChanges) stFlags |= 8;
+                    }
+                    else if (st is ModelAssetPreviewStage mst)
+                    {
+                        stName = !string.IsNullOrEmpty(stPath) ? Path.GetFileNameWithoutExtension(stPath) : "Model";
+                        stFlags |= 1 | 2;
+                    }
+                    else
+                    {
+                        var actScene = SceneRegistry.Active;
+                        stName = !string.IsNullOrEmpty(actScene?.Name) ? actScene.Name : "Scene";
+                        stPath = actScene?.Path ?? "";
+                        if (actScene != null && actScene.IsDirty) stFlags |= 8;
+                    }
+                    WriteUtf8(w, stName);
+                    WriteUtf8(w, stPath);
+                    w.Write(stFlags);
                 }
                 w.Flush();
             }
@@ -2025,6 +2087,8 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.PrefabEditOpen => OpPrefabEditOpen(req, ref pos),
         GuiOp.PrefabEditSave => OpPrefabEditSave(),
         GuiOp.PrefabEditClose => OpPrefabEditClose(),
+        GuiOp.StageNavigateTo => OpStageNavigateTo(req, ref pos),
+        GuiOp.PrefabStageSetOptions => OpPrefabStageSetOptions(req, ref pos),
 
         // Assets
         GuiOp.AssetFind => OpAssetFind(req, ref pos),

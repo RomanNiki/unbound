@@ -325,6 +325,8 @@ public static unsafe partial class EditorGuiNativeBridge
         int steps = pos < req.Length ? Math.Clamp(ReadI32(req, ref pos), 1, 100) : 1;
         for (int i = 0; i < steps && Undo.HasUndo(); i++)
             Undo.PerformUndo();
+        if (ActivePreviewStage is UnityEditor.SceneManagement.PrefabStage ps)
+            ps.MarkStageDirty(triggerAutoSave: true);
         return null;
     }
 
@@ -333,6 +335,8 @@ public static unsafe partial class EditorGuiNativeBridge
         int steps = pos < req.Length ? Math.Clamp(ReadI32(req, ref pos), 1, 100) : 1;
         for (int i = 0; i < steps && Undo.HasRedo(); i++)
             Undo.PerformRedo();
+        if (ActivePreviewStage is UnityEditor.SceneManagement.PrefabStage ps)
+            ps.MarkStageDirty(triggerAutoSave: true);
         return null;
     }
 
@@ -606,11 +610,12 @@ public static unsafe partial class EditorGuiNativeBridge
             primitive = parsedPrim;
         }
         GameObject? parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObjectHandle(parentId, "parentId") : null;
-        if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        var stageRoot = ActiveStageRoot;
+        if (stageRoot != null)
         {
-            if (s_GuiPrefabStageReadOnly)
+            if (ActiveStageIsReadOnly)
                 throw new GuiOpError("read_only", "Cannot create GameObjects inside a read-only Model Asset preview.");
-            parentGo ??= s_GuiPrefabStageRoot;
+            parentGo ??= stageRoot;
         }
         SceneData targetScene = parentGo != null
             ? SceneRegistry.Get(parentGo.m_Scene)!
@@ -671,7 +676,7 @@ public static unsafe partial class EditorGuiNativeBridge
         var src = RequireGameObjectHandle(ReadUtf8(req, ref pos));
         if (IsObjectInReadOnlyPrefabStage(src))
             throw new GuiOpError("read_only", "Cannot duplicate objects inside a read-only Model Asset preview.");
-        if (HasActiveGuiPrefabStage && ReferenceEquals(src, s_GuiPrefabStageRoot))
+        if (ActiveStageRoot != null && ReferenceEquals(src, ActiveStageRoot))
             throw new GuiOpError("invalid_operation", "Cannot duplicate the Prefab Stage root object.");
         var parentGo = src.transform.parent?.gameObject;
         int undoGroup = BeginGuiUndo(null, "Duplicate GameObject");
@@ -694,11 +699,12 @@ public static unsafe partial class EditorGuiNativeBridge
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
         if (IsObjectInReadOnlyPrefabStage(go))
             throw new GuiOpError("read_only", "Cannot delete objects inside a read-only Model Asset preview.");
-        if (HasActiveGuiPrefabStage && ReferenceEquals(go, s_GuiPrefabStageRoot))
+        var stageRoot = ActiveStageRoot;
+        if (stageRoot != null && ReferenceEquals(go, stageRoot))
             throw new GuiOpError("invalid_operation", "Cannot delete the Prefab Stage root object.");
         var scene = SceneRegistry.Get(go.m_Scene);
-        bool inEditablePrefabStage = HasActiveGuiPrefabStage && !s_GuiPrefabStageReadOnly
-            && s_GuiPrefabStageRoot != null && go.m_Scene == s_GuiPrefabStageRoot.m_Scene;
+        var editableStage = ActivePreviewStage as UnityEditor.SceneManagement.PrefabStage;
+        bool inEditablePrefabStage = editableStage != null && go.m_Scene.Value == editableStage.scene.m_Handle;
         int undoGroup = BeginGuiUndo(null, "Delete GameObject");
         try
         {
@@ -709,7 +715,7 @@ public static unsafe partial class EditorGuiNativeBridge
         }
         finally { EndGuiUndo(undoGroup); }
         if (inEditablePrefabStage)
-            s_GuiPrefabStageDirty = true;
+            editableStage!.MarkStageDirty(triggerAutoSave: true);
         if (scene != null && !scene.IsPreview && !EditorSession.IsPlaying)
             EditorSceneManager.Dirty(scene);
         return null;
@@ -732,11 +738,12 @@ public static unsafe partial class EditorGuiNativeBridge
         string? undoName = ReadOptStr(req, ref pos);
 
         GameObject? newParent = null;
-        if (parentMode != 0 && HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        var stageRoot = ActiveStageRoot;
+        if (parentMode != 0 && stageRoot != null)
         {
-            if (ReferenceEquals(go, s_GuiPrefabStageRoot))
+            if (ReferenceEquals(go, stageRoot))
                 throw new GuiOpError("invalid_operation", "Cannot reparent the Prefab Stage root object.");
-            if (parentMode == 1 && go.m_Scene == s_GuiPrefabStageRoot.m_Scene)
+            if (parentMode == 1 && go.m_Scene == stageRoot.m_Scene)
                 throw new GuiOpError("invalid_operation", "Cannot unparent objects to scene root inside Prefab Stage.");
         }
         if (parentMode == 2)
@@ -744,8 +751,8 @@ public static unsafe partial class EditorGuiNativeBridge
             newParent = RequireGameObjectHandle(parentId, "parentId");
             if (IsObjectInReadOnlyPrefabStage(newParent))
                 throw new GuiOpError("read_only", "Cannot reparent objects inside a read-only Model Asset preview.");
-            if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null
-                && (go.m_Scene == s_GuiPrefabStageRoot.m_Scene) != (newParent.m_Scene == s_GuiPrefabStageRoot.m_Scene))
+            if (stageRoot != null
+                && (go.m_Scene == stageRoot.m_Scene) != (newParent.m_Scene == stageRoot.m_Scene))
             {
                 throw new GuiOpError("invalid_operation", "Cannot reparent objects across the Prefab Stage boundary.");
             }
@@ -1216,11 +1223,12 @@ public static unsafe partial class EditorGuiNativeBridge
         string? sceneArg = ReadOptStr(req, ref pos);
 
         GameObject? parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObjectHandle(parentId, "parentId") : null;
-        if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        var stageRoot = ActiveStageRoot;
+        if (stageRoot != null)
         {
-            if (s_GuiPrefabStageReadOnly)
+            if (ActiveStageIsReadOnly)
                 throw new GuiOpError("read_only", "Cannot create UI objects inside a read-only Model Asset preview.");
-            parentGo ??= s_GuiPrefabStageRoot;
+            parentGo ??= stageRoot;
         }
         SceneData targetScene = parentGo != null
             ? SceneRegistry.Get(parentGo.m_Scene)!

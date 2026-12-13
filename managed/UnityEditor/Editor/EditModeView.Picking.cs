@@ -378,19 +378,42 @@ namespace Unbound.Editor
             var normalizedRay = new Ray(worldRay.origin, worldRay.direction.normalized);
             int uiOrderCounter = 0;
 
-            var scenes = SceneRegistry.Loaded;
-            for (int si = 0; si < scenes.Count; si++)
+            var stage = UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage;
+            if (stage is UnityEditor.SceneManagement.PreviewSceneStage pss)
             {
-                var scene = scenes[si];
-                if (scene == null || !scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
-                var roots = scene.Roots;
-                for (int ri = 0; ri < roots.Count; ri++)
+                if (pss.isValid)
                 {
-                    var root = roots[ri];
-                    if (root == null || root.m_Destroyed) continue;
-                    CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
-                        includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
-                        activeCanvas: null, ref uiOrderCounter, results);
+                    var previewScene = pss.scene.Data;
+                    if (previewScene != null && previewScene.IsLoaded)
+                    {
+                        var roots = previewScene.Roots;
+                        for (int ri = 0; ri < roots.Count; ri++)
+                        {
+                            var root = roots[ri];
+                            if (root == null || root.m_Destroyed) continue;
+                            CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
+                                includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                                activeCanvas: null, ref uiOrderCounter, results);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var scenes = SceneRegistry.Loaded;
+                for (int si = 0; si < scenes.Count; si++)
+                {
+                    var scene = scenes[si];
+                    if (scene == null || !scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                    var roots = scene.Roots;
+                    for (int ri = 0; ri < roots.Count; ri++)
+                    {
+                        var root = roots[ri];
+                        if (root == null || root.m_Destroyed) continue;
+                        CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
+                            includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                            activeCanvas: null, ref uiOrderCounter, results);
+                    }
                 }
             }
 

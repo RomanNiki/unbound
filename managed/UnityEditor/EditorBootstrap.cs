@@ -182,6 +182,11 @@ namespace UnityEditor
         public bool EditModeViewRenderSceneInPlayMode => Unbound.Editor.EditModeView.RenderSceneInPlayMode;
         public bool EditModeViewNativeOverlayOwnsShortcuts => Unbound.Editor.EditModeView.NativeOverlayOwnsShortcuts;
         public bool IsRenderingEditorCamera(Camera camera) => Unbound.Editor.EditModeView.IsRenderingEditorCamera(camera);
+        public ulong ModifySceneCullingMask(ulong sceneCullingMask, GameObject go) =>
+            go != null ? GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(sceneCullingMask, go) : sceneCullingMask;
+        public bool IsPrefabStageInContextGreyedOut(out ulong contextMask, out ulong stageMask) =>
+            Unbound.Editor.EditModeView.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
+        public bool UsePrefabStageIsolationLighting => Unbound.Editor.EditModeView.UsePrefabStageIsolationLighting;
         public void DrawEditModeOverlay(Camera camera) => Unbound.Editor.EditModeView.DrawOverlay(camera);
         public void RenderEditModeSceneViewOnly() => Unbound.Editor.EditModeView.RenderSceneViewOnly();
         public void RenderEditModeFrame() => Unbound.Editor.EditModeView.RenderFrame();

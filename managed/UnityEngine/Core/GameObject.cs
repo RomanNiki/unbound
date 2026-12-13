@@ -453,6 +453,21 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Effective 64-bit scene culling mask used by native/managed rendering and
+        /// Scene View isolation (independent of release default-constructor flags and incorporating
+        /// Prefab Mode In-Context instance hiding).</summary>
+        internal ulong EffectiveSceneCullingMask
+        {
+            get
+            {
+                var data = SceneRegistry.Get(m_Scene);
+                ulong mask = (data != null && data.IsPreview && data.CullingMask != 0UL)
+                    ? data.CullingMask
+                    : SceneConstants.DefaultSceneCullingMask;
+                return EditorHooks.IsEditorLoaded ? EditorHooks.Current.ModifySceneCullingMask(mask, this) : mask;
+            }
+        }
+
         public void SetActive(bool value)
         {
             MainThreadCheck.Check("SetActive");

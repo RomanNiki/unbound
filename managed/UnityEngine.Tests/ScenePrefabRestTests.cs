@@ -305,9 +305,15 @@ namespace UnityEngine.Tests
                     }
 
                     // Dirtying the stage's scene via MarkSceneDirty or SetDirty advances scene.dirtyID,
-                    // flips hasUnsavedChanges to true, and causes Internal_SaveCurrentStage to reach PrefabStage.Save().
+                    // flips hasUnsavedChanges to true, and causes Internal_SaveCurrentStage to save
+                    // via PrefabStage.Save(), raising prefabSaving/prefabSaved and clearing dirty state.
                     {
                         bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
+                        int savingCount = 0, savedCount = 0;
+                        Action<GameObject> onSaving = _ => savingCount++;
+                        Action<GameObject> onSaved = _ => savedCount++;
+                        PrefabStage.prefabSaving += onSaving;
+                        PrefabStage.prefabSaved += onSaved;
                         var logs = new List<string>();
                         var prevLog = Debug.unityLogger.logHandler;
                         Debug.unityLogger.logHandler = new SimpleCaptureLogHandler(logs);
@@ -323,15 +329,19 @@ namespace UnityEngine.Tests
                             Assert.NotEqual(dirtyAfterMark, stage.scene.dirtyID);
                             Assert.True(stage.hasUnsavedChanges);
 
-                            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneManagement.PrefabStage.Save");
                             StageNavigationManager.Internal_SaveCurrentStage();
                         }
                         finally
                         {
+                            PrefabStage.prefabSaving -= onSaving;
+                            PrefabStage.prefabSaved -= onSaved;
                             Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
                             Debug.unityLogger.logHandler = prevLog;
                         }
-                        Assert.Contains(logs, m => m.Contains("PrefabStage.Save", StringComparison.Ordinal));
+                        Assert.Equal(1, savingCount);
+                        Assert.Equal(1, savedCount);
+                        Assert.False(stage.hasUnsavedChanges);
+                        Assert.DoesNotContain(logs, m => m.Contains("NotImplemented", StringComparison.Ordinal));
                     }
                     Assert.NotNull(stage.prefabContentsRoot);
                     Assert.True(stage.scene.IsValid());

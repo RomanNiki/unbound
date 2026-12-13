@@ -205,9 +205,12 @@ namespace Unbound.Runtime
             s_Lights.Clear();
             s_Main = LightingGlobals.MainLightOf();
             int mask = camera != null ? camera.cullingMask : -1;
+            ulong sceneMask = camera != null ? camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             foreach (var l in Light.s_Enabled)
             {
                 if (l == null || l.m_Destroyed || !l.isActiveAndEnabled || l == s_Main || l.IsFullyBaked) continue;
+                var lgo = l.m_GameObject;
+                if (lgo != null && (lgo.EffectiveSceneCullingMask & sceneMask) == 0UL) continue;
                 if (l.type != LightType.Point && l.type != LightType.Spot && l.type != LightType.Directional) continue;
                 // As the scriptable pipelines' culling (Culling.CollectVisibleLights).
                 if (l.intensity < LightImportance.MinimumVisibleIntensity || (l.cullingMask & mask) == 0) continue;

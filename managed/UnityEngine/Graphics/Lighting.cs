@@ -1594,6 +1594,19 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class LightingGlobals
     {
+        /// <summary>Active camera's scene culling mask for filtering lights (defaults to GameViewObjects).</summary>
+        internal static ulong ActiveSceneCullingMask = SceneConstants.GameViewObjects;
+
+        /// <summary>True when rendering an isolated Prefab Stage (suppresses main-scene fog and
+        /// supplies clean neutral studio lighting if the Prefab Stage has no directional light).</summary>
+        internal static bool UsePrefabIsolationEnvironment;
+
+        static bool PassesSceneMask(Light l)
+        {
+            var go = l.m_GameObject;
+            return go == null || (go.EffectiveSceneCullingMask & ActiveSceneCullingMask) != 0UL;
+        }
+
         internal static void Collect(List<(string Name, Vector4 Value)> into, List<string> keywords)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -1601,18 +1614,45 @@ namespace Unbound.Runtime
 
             // The main light.
             var main = MainLight();
-            into.Add(("_WorldSpaceLightPos0", MainLightPosition(main)));
-            into.Add(("_LightColor0", main != null ? (Vector4)main.FinalColor(linear) : Vector4.zero));
-            into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(main)));
+            bool synthStudio = UsePrefabIsolationEnvironment && main == null;
+            if (synthStudio)
+            {
+                // Clean neutral studio key light matching Unity's isolated Prefab Mode environment.
+                var dir = new Vector3(0.40f, 0.78f, 0.48f).normalized;
+                var studioColor = Space(new Color(0.98f, 0.98f, 0.99f, 1f));
+                into.Add(("_WorldSpaceLightPos0", new Vector4(dir.x, dir.y, dir.z, 0f)));
+                into.Add(("_LightColor0", (Vector4)studioColor));
+                into.Add(("unity_OcclusionMaskSelector", Vector4.zero));
+            }
+            else
+            {
+                into.Add(("_WorldSpaceLightPos0", MainLightPosition(main)));
+                into.Add(("_LightColor0", main != null ? (Vector4)main.FinalColor(linear) : Vector4.zero));
+                into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(main)));
+            }
 
             // Ambient: ShadeSH9's constants from the ambient probe (linear; gamma projects convert
             // the result back). The ambient colors go as the lighting settings hold them: the
             // ambient intensity scales only the probe (measured: tests/projects/indirectspec,
             // Trilight ambient at intensity 0.5, both color spaces).
-            var sky = Space(UnityEngine.RenderSettings.ambientSkyColor);
-            var equator = Space(UnityEngine.RenderSettings.ambientEquatorColor);
-            var ground = Space(UnityEngine.RenderSettings.ambientGroundColor);
-            UnityEngine.RenderSettings.ambientProbe.ShaderConstants(out var shAr, out var shAg, out var shAb, out var shBr, out var shBg, out var shBb, out var shC);
+            Color sky, equator, ground;
+            Vector4 shAr, shAg, shAb, shBr, shBg, shBb, shC;
+            if (UsePrefabIsolationEnvironment)
+            {
+                sky = Space(new Color(0.38f, 0.42f, 0.48f, 1f));
+                equator = Space(new Color(0.28f, 0.30f, 0.34f, 1f));
+                ground = Space(new Color(0.18f, 0.20f, 0.23f, 1f));
+                var studioProbe = new UnityEngine.Rendering.SphericalHarmonicsL2();
+                studioProbe.AddAmbientLight(new Color(0.32f, 0.34f, 0.38f, 1f));
+                studioProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+            }
+            else
+            {
+                sky = Space(UnityEngine.RenderSettings.ambientSkyColor);
+                equator = Space(UnityEngine.RenderSettings.ambientEquatorColor);
+                ground = Space(UnityEngine.RenderSettings.ambientGroundColor);
+                UnityEngine.RenderSettings.ambientProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+            }
             into.Add(("unity_SHAr", shAr));
             into.Add(("unity_SHAg", shAg));
             into.Add(("unity_SHAb", shAb));
@@ -1642,13 +1682,13 @@ namespace Unbound.Runtime
             into.Add(("glstate_lightmodel_ambient", (Vector4)(sky * 0.5f)));
             into.Add(("unity_IndirectSpecColor", UnityEngine.RenderSettings.IndirectSpecularGlobal(linear)));
 
-            // Fog.
+            // Fog (suppressed in isolated Prefab Stage so main-scene fog never leaks through).
             into.Add(("unity_FogColor", (Vector4)Space(UnityEngine.RenderSettings.fogColor)));
             float density = UnityEngine.RenderSettings.fogDensity;
             float start = UnityEngine.RenderSettings.fogStartDistance, end = UnityEngine.RenderSettings.fogEndDistance;
             float range = Mathf.Max(end - start, 1e-4f);
             into.Add(("unity_FogParams", new Vector4(density / Mathf.Sqrt(Mathf.Log(2f)), density / Mathf.Log(2f), -1f / range, end / range)));
-            if (UnityEngine.RenderSettings.fog)
+            if (!UsePrefabIsolationEnvironment && UnityEngine.RenderSettings.fog)
             {
                 keywords.Add(UnityEngine.RenderSettings.fogMode switch
                 {
@@ -1696,7 +1736,7 @@ namespace Unbound.Runtime
             Light best = null;
             float bestValue = -1f;
             foreach (var l in Light.s_Enabled)
-                if (l != null && l.isActiveAndEnabled && CanBeSun(l)) KeepBrighter(l, ref best, ref bestValue);
+                if (l != null && l.isActiveAndEnabled && CanBeSun(l) && PassesSceneMask(l)) KeepBrighter(l, ref best, ref bestValue);
             return best;
         }
 
@@ -1716,7 +1756,7 @@ namespace Unbound.Runtime
             float bestValue = -1f;
             foreach (var l in Light.s_Enabled)
             {
-                if (l == null || !l.isActiveAndEnabled || !CanBeSun(l) || l.IsFullyBaked) continue;
+                if (l == null || !l.isActiveAndEnabled || !CanBeSun(l) || l.IsFullyBaked || !PassesSceneMask(l)) continue;
                 if (l.intensity < LightImportance.MinimumVisibleIntensity || l.cullingMask == 0) continue;
                 if (builtin && l.cookie != null) continue;
                 KeepBrighter(l, ref best, ref bestValue);

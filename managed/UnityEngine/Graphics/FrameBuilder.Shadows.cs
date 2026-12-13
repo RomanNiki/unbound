@@ -429,6 +429,7 @@ namespace Unbound.Runtime
                         FrameCount = frameCount,
                         TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                         BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                        SceneCullingMask = context.Camera != null ? context.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects,
                     };
                     if (isDir)
                     {
@@ -535,10 +536,12 @@ namespace Unbound.Runtime
             else
             {
                 var culling = Culler.ForContext(context);
+                ulong camSceneMask = context.Camera != null ? context.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
                 foreach (var renderer in RenderRegistry.Renderers)
                 {
                     if (!renderer || !(IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer) || renderer.forceRenderingOff) continue;
                     if (!renderer.enabled || !renderer.m_GameObject.activeInHierarchy || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
+                    if ((renderer.m_GameObject.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
                     if (!BakedLighting.CastsRealtimeShadow(light, renderer)) continue;
                     // Only what the camera's layers show casts shadows (measured:
                     // tests/projects/messages, a caster outside the culling mask is not visible).

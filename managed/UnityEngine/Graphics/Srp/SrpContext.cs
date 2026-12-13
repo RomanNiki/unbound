@@ -1385,12 +1385,14 @@ namespace Unbound.Runtime
                     m_RenderersMaterialized = true;
                     m_Renderers.Clear();
                     uint mask = Parameters.cullingMask;
+                    ulong sceneMask = Camera != null ? Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
                     int lodPass = HasCamera ? LODGroup.NextCullPass() : 0;
                     foreach (var renderer in RenderRegistry.Renderers)
                     {
                         if (!renderer || renderer.forceRenderingOff || !renderer.m_Enabled) continue;
                         var go = renderer.m_GameObject;
                         if (go == null || !go.ActiveInHierarchyNoThrow) continue;
+                        if ((go.EffectiveSceneCullingMask & sceneMask) == 0UL) continue;
                         if (renderer.m_GpuDriven) continue;
                         if ((mask & (1u << go.m_Layer)) == 0) continue;
                         if (HasCamera && renderer.m_LODGroup is { } lodGroup && lodGroup && !lodGroup.Draws(renderer, in LodParams, lodPass)) continue;
@@ -2037,6 +2039,7 @@ namespace Unbound.Runtime
             var anchored = s_AnchoredProbes;
             anchored.Clear();
 
+            ulong cameraSceneMask = camera != null ? camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             if (RenderRegistry.Renderers.EnsureNativeSynced())
             {
                 data.UsedNativeCull = true;
@@ -2052,6 +2055,7 @@ namespace Unbound.Runtime
                     TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                     BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
                     ForceBruteForce = 0,
+                    SceneCullingMask = cameraSceneMask,
                 };
                 for (int i = 0; i < planeCount; i++) cullParams.Planes[i] = NativePlane.From(in planes[i]);
                 var counts = RenderWorldNative.CullCameraSrp(
@@ -2193,6 +2197,7 @@ namespace Unbound.Runtime
                     if (!renderer || renderer.forceRenderingOff || !renderer.m_Enabled) continue;
                     var go = renderer.m_GameObject;
                     if (!go.ActiveInHierarchyNoThrow) continue;
+                    if ((go.EffectiveSceneCullingMask & cameraSceneMask) == 0UL) continue;
                     // The reflection probe a renderer is anchored to is listed whether or not the
                     // renderer is seen (measured: tests/projects/reflprobecull anchor.*).
                     if (renderer.probeAnchor is { } anchor && anchor && anchor.TryGetComponent<ReflectionProbe>(out var anchorProbe)) anchored.Add(anchorProbe);
@@ -2373,9 +2378,11 @@ namespace Unbound.Runtime
             int camPlaneCount = parameters.cullingPlaneCount;
             Span<Plane> camPlanes = camPlaneCount <= 16 ? stackalloc Plane[camPlaneCount] : new Plane[camPlaneCount];
             for (int pi = 0; pi < camPlaneCount; pi++) camPlanes[pi] = parameters.GetCullingPlane(pi);
+            ulong activeLightSceneMask = LightingGlobals.ActiveSceneCullingMask;
             foreach (var l in Light.s_Enabled)
             {
                 if (!l || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity < Unbound.Runtime.LightImportance.MinimumVisibleIntensity) continue;
+                if (l.m_GameObject != null && (l.m_GameObject.EffectiveSceneCullingMask & activeLightSceneMask) == 0UL) continue;
                 if ((l.cullingMask & (int)parameters.cullingMask) == 0 || !ShadowCasterCulling.LightVisible(l, camPlanes)) continue;
                 if (l.type == LightType.Directional) lights.Add(l);
                 else local.Add((l, (l.transform.position - origin).sqrMagnitude, local.Count));

@@ -208,6 +208,10 @@ namespace UnityEditor.SceneManagement
         Stage m_ContextStage;
         Mode m_Mode;
         int m_InitialSceneDirtyID;
+        bool m_HasContextPoseOverride;
+        Vector3 m_OriginalRootLocalPosition;
+        Quaternion m_OriginalRootLocalRotation;
+        Vector3 m_OriginalRootLocalScale;
         // A PrefabStage made with CreateInstance has no asset path: null (6000.0.71f1 Editor,
         // tests/projects/defaultstate); unmeasured releases keep "".
         string m_AssetPath = Unbound.Runtime.Compat.DefaultConstructorStateMeasured ? null : "";
@@ -246,6 +250,64 @@ namespace UnityEditor.SceneManagement
         internal override bool SupportsSaving() => true;
 
         internal override bool hasUnsavedChanges => scene.IsValid() && scene.dirtyID != m_InitialSceneDirtyID;
+
+        internal bool HasContextPoseOverride => m_HasContextPoseOverride;
+
+        internal void MarkStageDirty(bool triggerAutoSave = false)
+        {
+            if (!isValid) return;
+            EditorSceneManager.MarkSceneDirty(scene);
+            prefabStageDirtied?.Invoke(this);
+            if (triggerAutoSave && StageNavigationManager.instance.autoSave && hasUnsavedChanges)
+                Save();
+        }
+
+        internal override bool Save()
+        {
+            if (!isValid || string.IsNullOrEmpty(m_AssetPath)) return false;
+            prefabSaving?.Invoke(m_ContentsRoot);
+            bool saved;
+            if (m_HasContextPoseOverride && m_ContentsRoot != null && !m_ContentsRoot.m_Destroyed)
+            {
+                var tr = m_ContentsRoot.transform;
+                Vector3 ctxPos = tr.localPosition;
+                Quaternion ctxRot = tr.localRotation;
+                Vector3 ctxScale = tr.localScale;
+                tr.localPosition = m_OriginalRootLocalPosition;
+                tr.localRotation = m_OriginalRootLocalRotation;
+                tr.localScale = m_OriginalRootLocalScale;
+                try
+                {
+                    PrefabUtility.SaveAsPrefabAsset(m_ContentsRoot, m_AssetPath, out saved);
+                }
+                finally
+                {
+                    tr.localPosition = ctxPos;
+                    tr.localRotation = ctxRot;
+                    tr.localScale = ctxScale;
+                }
+            }
+            else
+            {
+                PrefabUtility.SaveAsPrefabAsset(m_ContentsRoot, m_AssetPath, out saved);
+            }
+            if (saved)
+            {
+                m_InitialSceneDirtyID = scene.dirtyID;
+                var sd = scene.Data;
+                if (sd != null) sd.IsDirty = false;
+                prefabSaved?.Invoke(m_ContentsRoot);
+            }
+            return saved;
+        }
+
+        internal override void DiscardChanges()
+        {
+            if (!scene.IsValid()) return;
+            m_InitialSceneDirtyID = scene.dirtyID;
+            var sd = scene.Data;
+            if (sd != null) sd.IsDirty = false;
+        }
 
         public override ulong GetCombinedSceneCullingMaskForCamera()
         {
@@ -355,9 +417,22 @@ namespace UnityEditor.SceneManagement
             if (m_ContentsRoot == null) return false;
             if (!scene.IsValid()) scene = m_ContentsRoot.scene;
             if (!isValid) return false;
-            m_InitialSceneDirtyID = scene.dirtyID;
-            if (m_Mode == Mode.InContext && m_OpenedFromInstanceRoot != null)
+            if (m_Mode == Mode.InContext && m_OpenedFromInstanceRoot != null && !m_OpenedFromInstanceRoot.m_Destroyed)
+            {
                 StageUtility.SetPrefabInstanceHiddenForInContextEditing(m_OpenedFromInstanceRoot, true);
+                var tr = m_ContentsRoot.transform;
+                var instTr = m_OpenedFromInstanceRoot.transform;
+                m_OriginalRootLocalPosition = tr.localPosition;
+                m_OriginalRootLocalRotation = tr.localRotation;
+                m_OriginalRootLocalScale = tr.localScale;
+                m_HasContextPoseOverride = true;
+                tr.position = instTr.position;
+                tr.rotation = instTr.rotation;
+                tr.localScale = instTr.lossyScale;
+            }
+            m_InitialSceneDirtyID = scene.dirtyID;
+            var sd = scene.Data;
+            if (sd != null) sd.IsDirty = false;
             prefabStageOpened?.Invoke(this);
             return true;
         }
@@ -380,6 +455,7 @@ namespace UnityEditor.SceneManagement
                 m_OpenedFromInstanceRoot = null;
                 m_ContextStage = null;
                 m_AssetPath = null;
+                m_HasContextPoseOverride = false;
                 if (scene.IsValid())
                 {
                     EditorSceneManager.ClosePreviewScene(scene);
@@ -522,6 +598,7 @@ namespace UnityEditor.SceneManagement
 
         StageNavigationHistory m_NavigationHistory;
         bool m_AutoSave = true;
+        bool m_ShowOverrides;
         StageUtility.ContextRenderMode m_ContextRenderMode = StageUtility.ContextRenderMode.GreyedOut;
         readonly Analytics m_Analytics = new Analytics();
 
@@ -619,6 +696,7 @@ namespace UnityEditor.SceneManagement
         internal MainStage mainStage => History.GetMainStage();
         internal List<Stage> stageHistory => History.GetHistory();
         internal bool autoSave { get => m_AutoSave; set => m_AutoSave = value; }
+        internal bool showOverrides { get => m_ShowOverrides; set => m_ShowOverrides = value; }
         internal StageUtility.ContextRenderMode contextRenderMode { get => m_ContextRenderMode; set => m_ContextRenderMode = value; }
         internal Analytics analytics => m_Analytics;
 
@@ -927,6 +1005,50 @@ namespace UnityEditor.SceneManagement
                 if (ps != null && ps.scene == scene)
                     return true;
             return false;
+        }
+    }
+
+    /// <summary>Read-only preview stage for inspecting Model assets (e.g. .fbx/.obj/.glb) inside
+    /// <see cref="StageNavigationManager"/> using the same scene culling mask isolation as
+    /// <see cref="PrefabStage"/>.</summary>
+    internal sealed class ModelAssetPreviewStage : PreviewSceneStage
+    {
+        string m_AssetPath = "";
+        GameObject m_ContentsRoot;
+
+        public override string assetPath => m_AssetPath;
+        internal GameObject ContentsRoot => m_ContentsRoot;
+        internal override bool isValid => m_ContentsRoot != null && !m_ContentsRoot.m_Destroyed && scene.IsValid() && m_ContentsRoot.scene == scene;
+        internal override bool SupportsSaving() => false;
+
+        internal static ModelAssetPreviewStage Create(string assetPath)
+        {
+            var stage = CreateInstance<ModelAssetPreviewStage>();
+            stage.m_AssetPath = assetPath ?? "";
+            return stage;
+        }
+
+        protected internal override bool OnOpenStage()
+        {
+            var mainAsset = AssetDatabase.LoadMainAssetAtPath(m_AssetPath) as GameObject;
+            if (mainAsset == null) return false;
+            var preview = SceneRegistry.CreatePreview(System.IO.Path.GetFileNameWithoutExtension(m_AssetPath), m_AssetPath);
+            scene = new Scene(preview.Handle);
+            var clone = Instantiation.Prepare(mainAsset, mainAsset, preview.Handle, "");
+            Instantiation.Place(clone, null, preview.Handle, false, false, null, null);
+            m_ContentsRoot = clone.RootGo;
+            if (m_ContentsRoot != null)
+                RenderWorldNative.RefreshSubtreeSceneCullingMask(m_ContentsRoot);
+            return isValid;
+        }
+
+        protected override void OnCloseStage()
+        {
+            if (m_ContentsRoot != null && !m_ContentsRoot.m_Destroyed)
+                DestroyImmediate(m_ContentsRoot);
+            m_ContentsRoot = null;
+            m_AssetPath = "";
+            base.OnCloseStage();
         }
     }
 }

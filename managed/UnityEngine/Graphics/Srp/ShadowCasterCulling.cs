@@ -626,6 +626,7 @@ namespace Unbound.Runtime
                     TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                     BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
                     ExcludeLightmapped = excludeLightmapped ? 1 : 0,
+                    SceneCullingMask = data.Camera != null ? data.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects,
                 };
                 for (int i = 0; i < volumeCount; i++) np.VolumePlanes[i] = NativePlane.From(in volume[i]);
                 for (int i = 0; i < hullCount; i++) np.HullPlanes[i] = NativePlane.From(in hull[i]);

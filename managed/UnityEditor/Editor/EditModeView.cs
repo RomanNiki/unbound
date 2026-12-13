@@ -60,6 +60,7 @@ namespace Unbound.Editor
         static Mesh s_FrustumMesh;
 
         static readonly Color s_DefaultBackground = new Color(0.19f, 0.22f, 0.27f, 1f);
+        static readonly Color s_PrefabIsolationBackground = new Color(0.135f, 0.165f, 0.220f, 1f);
         static readonly Color s_GridMinorColor = new Color(0.45f, 0.48f, 0.54f, 0.14f);
         static readonly Color s_GridMajorColor = new Color(0.58f, 0.62f, 0.68f, 0.28f);
         static readonly Color s_AxisXColor = new Color(0.90f, 0.28f, 0.28f, 0.90f);
@@ -372,10 +373,79 @@ namespace Unbound.Editor
             }
         }
 
+        internal static bool IsPrefabStageInContextGreyedOut(out ulong contextMask, out ulong stageMask)
+        {
+            contextMask = 0UL;
+            stageMask = 0UL;
+            var snm = UnityEditor.SceneManagement.StageNavigationManager.instance;
+            if (snm.currentStage is UnityEditor.SceneManagement.PrefabStage ps
+                && ps.isValid
+                && ps.mode == UnityEditor.SceneManagement.PrefabStage.Mode.InContext
+                && snm.contextRenderMode == UnityEditor.SceneManagement.StageUtility.ContextRenderMode.GreyedOut)
+            {
+                stageMask = ps.GetSceneCullingMask();
+                ulong combined = ps.GetCombinedSceneCullingMaskForCamera();
+                contextMask = combined & ~stageMask;
+                return contextMask != 0UL && stageMask != 0UL;
+            }
+            return false;
+        }
+
+        internal static bool UsePrefabStageIsolationLighting
+        {
+            get
+            {
+                var snm = UnityEditor.SceneManagement.StageNavigationManager.instance;
+                var stage = snm.currentStage;
+                if (stage is UnityEditor.SceneManagement.PrefabStage ps && ps.isValid)
+                {
+                    return ps.mode == UnityEditor.SceneManagement.PrefabStage.Mode.InIsolation
+                        || snm.contextRenderMode == UnityEditor.SceneManagement.StageUtility.ContextRenderMode.Hidden;
+                }
+                return stage is UnityEditor.SceneManagement.PreviewSceneStage;
+            }
+        }
+
+        static void ConfigureCameraForCurrentStage(Camera cam)
+        {
+            var snm = UnityEditor.SceneManagement.StageNavigationManager.instance;
+            var stage = snm.currentStage;
+            if (stage is UnityEditor.SceneManagement.PrefabStage ps && ps.isValid)
+            {
+                bool isolated = ps.mode == UnityEditor.SceneManagement.PrefabStage.Mode.InIsolation
+                    || snm.contextRenderMode == UnityEditor.SceneManagement.StageUtility.ContextRenderMode.Hidden;
+                if (isolated)
+                {
+                    cam.overrideSceneCullingMask = ps.GetSceneCullingMask();
+                    cam.clearFlags = CameraClearFlags.SolidColor;
+                    cam.backgroundColor = s_PrefabIsolationBackground;
+                }
+                else
+                {
+                    cam.overrideSceneCullingMask = ps.GetCombinedSceneCullingMaskForCamera();
+                    ApplyCameraClearFlags();
+                    cam.backgroundColor = s_DefaultBackground;
+                }
+            }
+            else if (stage is UnityEditor.SceneManagement.PreviewSceneStage pss && pss.isValid)
+            {
+                cam.overrideSceneCullingMask = pss.GetSceneCullingMask();
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = s_PrefabIsolationBackground;
+            }
+            else
+            {
+                cam.overrideSceneCullingMask = UnityEditor.SceneManagement.SceneCullingMasks.MainStageSceneViewObjects;
+                ApplyCameraClearFlags();
+                cam.backgroundColor = s_DefaultBackground;
+            }
+        }
+
         internal static void RenderSceneViewOnly()
         {
             if (!Native.IsReady) return;
             var cam = EnsureCamera();
+            ConfigureCameraForCurrentStage(cam);
             UpdateDynamicClipPlanes(cam);
             bool overrideSize = SceneViewportWidth >= 64 && SceneViewportHeight >= 64
                 && (SceneViewportWidth != Screen.width || SceneViewportHeight != Screen.height);
@@ -463,16 +533,27 @@ namespace Unbound.Editor
             }
         }
 
+        static bool IsObjectInActiveStage(GameObject go)
+        {
+            if (go == null || go.m_Destroyed) return false;
+            var stage = UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage;
+            if (stage is UnityEditor.SceneManagement.PreviewSceneStage pss)
+                return pss.isValid && go.m_Scene.Value == pss.scene.m_Handle;
+            var sd = SceneRegistry.Get(go.m_Scene);
+            return sd != null && !sd.IsPreview;
+        }
+
         static void DrawGizmos(Camera camera)
         {
             EnsureGizmoUnitMeshes();
 
-            // Selection wireframe highlight + collider/light/camera gizmos for all selected GameObjects.
+            // Selection wireframe highlight + collider/light/camera gizmos for all selected GameObjects
+            // belonging to the active stage.
             var ids = Selection.CurrentIdsSpan;
             bool drewAnySelected = false;
             for (int i = 0; i < ids.Length; i++)
             {
-                if (ObjectRegistry.FindById(ids[i]) is GameObject sel && !sel.m_Destroyed)
+                if (ObjectRegistry.FindById(ids[i]) is GameObject sel && !sel.m_Destroyed && IsObjectInActiveStage(sel))
                 {
                     DrawSelectionHighlight(sel);
                     drewAnySelected = true;
@@ -481,13 +562,28 @@ namespace Unbound.Editor
             if (!drewAnySelected)
             {
                 var active = Selection.activeGameObject;
-                if (active != null && !active.m_Destroyed)
+                if (active != null && !active.m_Destroyed && IsObjectInActiveStage(active))
                     DrawSelectionHighlight(active);
             }
 
             if (!ShowMarkers) return;
-            // Scene-wide lightweight camera frustum and light markers.
+            // Stage-scoped camera frustum and light markers (isolated to active Prefab Stage when open).
             var facing = camera.transform.rotation;
+            var stage = UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage;
+            if (stage is UnityEditor.SceneManagement.PreviewSceneStage pss)
+            {
+                if (!pss.isValid) return;
+                var previewScene = pss.scene.Data;
+                if (previewScene == null || !previewScene.IsLoaded) return;
+                var pRoots = previewScene.Roots;
+                for (int ri = 0; ri < pRoots.Count; ri++)
+                {
+                    var root = pRoots[ri];
+                    if (root == null || root.m_Destroyed) continue;
+                    DrawHierarchyGizmos(root.m_Transform, facing);
+                }
+                return;
+            }
             var scenes = SceneRegistry.Loaded;
             for (int si = 0; si < scenes.Count; si++)
             {

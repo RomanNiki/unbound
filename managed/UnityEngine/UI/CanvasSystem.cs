@@ -333,6 +333,8 @@ namespace Unbound.Runtime
             {
                 var canvas = s_Canvases[i];
                 if (!canvas || !canvas.isActiveAndEnabled) continue;
+                var cgo = canvas.m_GameObject;
+                if (cgo != null && (cgo.EffectiveSceneCullingMask & SceneConstants.GameViewObjects) == 0UL) continue;
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
                 var root = canvas.rootCanvas;
                 if (canvas != root && !canvas.m_OverrideSorting) continue;
@@ -350,10 +352,13 @@ namespace Unbound.Runtime
             list.Clear();
             bool measured = Compat.CanvasRenderOrderMeasured;
             bool isSceneView = targetCamera != null && targetCamera.cameraType == CameraType.SceneView;
+            ulong camSceneMask = targetCamera != null ? targetCamera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
                 if (!canvas || !canvas.isActiveAndEnabled) continue;
+                var cgo = canvas.m_GameObject;
+                if (cgo != null && (cgo.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
                 var root = canvas.rootCanvas;
                 if (canvas != root && !canvas.m_OverrideSorting) continue;
@@ -382,6 +387,8 @@ namespace Unbound.Runtime
                 {
                     var c = s_SortedCanvases[i];
                     if (c.renderMode != RenderMode.ScreenSpaceOverlay) break;
+                    var cgo = c.m_GameObject;
+                    if (cgo != null && (cgo.EffectiveSceneCullingMask & SceneConstants.GameViewObjects) == 0UL) continue;
                     s_OverlayBuffer.Add(c);
                 }
                 return s_OverlayBuffer;
