@@ -787,9 +787,30 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
             assert targets_by_name["macos"]["artifactKind"] == ".app"
             assert targets_by_name["linux"]["available"] is False
             assert targets_by_name["windows"]["available"] is False
+            # Exercise `build(action="run")` negative path: unsupported cross-host target returns structured ok=False.
+            cross_res = client.call_tool(
+                "tool_call",
+                {"name": "build", "arguments": {"action": "run", "target": "linux"}},
+            )
+            assert cross_res["ok"] is False and cross_res["target"] == "linux"
+            assert cross_res["exitCode"] != 0 and isinstance(cross_res.get("error"), str) and cross_res["error"]
         elif sys.platform.startswith("linux"):
             assert targets_by_name["linux"]["available"] is True
             assert targets_by_name["macos"]["available"] is False
+            cross_res = client.call_tool(
+                "tool_call",
+                {"name": "build", "arguments": {"action": "run", "target": "macos"}},
+            )
+            assert cross_res["ok"] is False and cross_res["target"] == "macos"
+            assert cross_res["exitCode"] != 0 and isinstance(cross_res.get("error"), str) and cross_res["error"]
+
+        # Output path inside project Assets/ must be rejected before spawning a build.
+        bad_out_err = client.call_tool(
+            "tool_call",
+            {"name": "build", "arguments": {"action": "run", "target": "macos", "outputPath": "Assets/Bad.app"}},
+            expect_error=True,
+        )
+        assert bad_out_err["code"] == "invalid_argument"
 
         tags_via_tc = client.call_tool(
             "tool_call",
