@@ -158,19 +158,26 @@ def locate_or_unpack_unbound(archive_or_dir: Path, work_dir: Path) -> Path:
 
 
 def copy_project_private(src_project: Path, dst_project: Path) -> None:
-    if not (src_project / "Assets").is_dir() or not (src_project / "ProjectSettings").is_dir():
+    src_root = src_project.resolve()
+    if not (src_root / "Assets").is_dir() or not (src_root / "ProjectSettings").is_dir():
         raise FileNotFoundError(
             f"Project directory must contain Assets/ and ProjectSettings/: {src_project}"
         )
 
-    def ignore_entries(_dirpath: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in {".git", "Library", "Temp", "Obj", "Logs"}}
+    root_only_ignores = {"library", "temp", "obj", "logs", "usersettings"}
 
-    shutil.copytree(src_project, dst_project, ignore=ignore_entries, symlinks=False)
+    def ignore_entries(dirpath: str, names: list[str]) -> set[str]:
+        ignored = {n for n in names if n == ".git"}
+        if Path(dirpath).resolve() == src_root:
+            ignored.update(n for n in names if n.lower() in root_only_ignores)
+        return ignored
+
+    shutil.copytree(src_root, dst_project, ignore=ignore_entries, symlinks=False)
 
 
 def build_wine_env(wine_prefix: Path, unity_host: Path | None) -> dict[str, str]:
     env = os.environ.copy()
+    env.pop("UNBOUND_PROJECT_DATA", None)
     env["WINEPREFIX"] = str(wine_prefix)
     env["WINEDEBUG"] = "-all"
     env["DOTNET_ROOT"] = r"C:\Program Files\dotnet"
@@ -178,9 +185,18 @@ def build_wine_env(wine_prefix: Path, unity_host: Path | None) -> dict[str, str]
     env["DOTNET_NOLOGO"] = "1"
     if unity_host is not None:
         env["UNBOUND_UNITY"] = to_wine_path(unity_host, wine_prefix)
-    host_cache = Path(os.environ.get("UNBOUND_CACHE", "").strip() or default_cache_root())
-    if host_cache.is_dir():
+    else:
+        env.pop("UNBOUND_UNITY", None)
+    explicit_cache = os.environ.get("UNBOUND_CACHE", "").strip()
+    if explicit_cache:
+        host_cache = Path(explicit_cache).expanduser()
         env["UNBOUND_CACHE"] = to_wine_path(host_cache, wine_prefix)
+    else:
+        default_cache = default_cache_root()
+        if default_cache.is_dir():
+            env["UNBOUND_CACHE"] = to_wine_path(default_cache, wine_prefix)
+        else:
+            env.pop("UNBOUND_CACHE", None)
     return env
 
 
@@ -397,6 +413,7 @@ def run_mcp_smoke(
         stderr=subprocess.PIPE,
     )
     client = WineMcpClient(proc)
+    body_ok = False
     try:
         client.request(
             "initialize",
@@ -468,9 +485,10 @@ def run_mcp_smoke(
             raise AssertionError(f"play_stop did not exit Play mode: {stop_res}")
 
         try:
-            client.call_tool("session_close", timeout=30.0)
+            client.call_tool("session_close", {"discard": True}, timeout=30.0)
         except Exception:
             pass
+        body_ok = True
     finally:
         if proc.stdin is not None:
             try:
@@ -486,7 +504,7 @@ def run_mcp_smoke(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 rc = proc.wait(timeout=5)
-        if rc != 0:
+        if body_ok and rc != 0:
             raise RuntimeError(
                 f"MCP stdio process exited with code {rc}.\n"
                 + "Recent stderr:\n"
