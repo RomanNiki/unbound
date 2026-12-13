@@ -395,15 +395,94 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Build a standalone player package (`android`, `ios`).
+    /// Build a standalone player package (`macos`, `linux`, `windows`, `ios`, `ios-sim`, `android`).
     Build {
         #[command(subcommand)]
-        target: BuildCommand,
+        subcommand: Option<BuildCommand>,
+        /// Build target when not using a target subcommand (`macos`, `linux`, `windows`, `ios`, `ios-sim`, `android`).
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
+        /// List all build targets with host availability and missing prerequisites, then exit.
+        #[arg(long)]
+        list_targets: bool,
+        /// Print `--list-targets` output as JSON.
+        #[arg(long)]
+        json: bool,
+        /// The Unity project directory (used with `--target`).
+        #[arg(long, short, default_value = ".")]
+        project: PathBuf,
+        /// Output directory or package path (`.app`, `.apk`, `.aab`, `.ipa`, or directory; used with `--target`).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Size-optimized release build (default when `--development`/`--debug` is not given).
+        #[arg(long, conflicts_with_all = ["debug", "development"])]
+        release: bool,
+        /// Unstripped development/debug build (defines `DEVELOPMENT_BUILD` and `DEBUG`).
+        #[arg(long, visible_alias = "dev")]
+        development: bool,
+        /// Alias for `--development`.
+        #[arg(long)]
+        debug: bool,
+        /// Override bundle / application identifier (`CFBundleIdentifier` / Android `applicationId`).
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Override product / bundle display name.
+        #[arg(long)]
+        product_name: Option<String>,
+        /// Override minimum macOS deployment version (`LSMinimumSystemVersion`, default `13.0`).
+        #[arg(long)]
+        min_macos_version: Option<String>,
+        /// Override build scenes (`Assets/.../*.unity`, repeatable; defaults to enabled `EditorBuildSettings.scenes`).
+        #[arg(long = "scene", value_name = "PATH")]
+        scenes: Vec<String>,
+        /// Skip managed C# script compilation.
+        #[arg(long)]
+        skip_scripts: bool,
     },
+}
+
+#[derive(clap::Args, Clone)]
+struct DesktopBuildCliArgs {
+    /// The Unity project directory.
+    #[arg(long, short, default_value = ".")]
+    project: PathBuf,
+    /// Output directory (or `.app` path for `macos`).
+    #[arg(long, short)]
+    out: PathBuf,
+    /// Size-optimized release build (default when `--development`/`--debug` is not given).
+    #[arg(long, conflicts_with_all = ["debug", "development"])]
+    release: bool,
+    /// Unstripped development/debug build (defines `DEVELOPMENT_BUILD` and `DEBUG`).
+    #[arg(long, visible_alias = "dev")]
+    development: bool,
+    /// Alias for `--development`.
+    #[arg(long)]
+    debug: bool,
+    /// Override bundle identifier (`CFBundleIdentifier`).
+    #[arg(long)]
+    bundle_id: Option<String>,
+    /// Override product / bundle display name.
+    #[arg(long)]
+    product_name: Option<String>,
+    /// Override minimum macOS deployment version (`LSMinimumSystemVersion`, default `13.0`).
+    #[arg(long)]
+    min_macos_version: Option<String>,
+    /// Override build scenes (`Assets/.../*.unity`, repeatable; defaults to enabled `EditorBuildSettings.scenes`).
+    #[arg(long = "scene", value_name = "PATH")]
+    scenes: Vec<String>,
+    /// Skip managed C# script compilation.
+    #[arg(long)]
+    skip_scripts: bool,
 }
 
 #[derive(Subcommand)]
 enum BuildCommand {
+    /// Build a standalone macOS `.app` player bundle (native macOS host).
+    Macos(DesktopBuildCliArgs),
+    /// Build a standalone Linux player directory bundle (native Linux host).
+    Linux(DesktopBuildCliArgs),
+    /// Build a standalone Windows player directory bundle (native Windows host).
+    Windows(DesktopBuildCliArgs),
     /// Build a standalone Android `.apk` (or export a Gradle project for `.aab`) directly from the
     /// Unity project.
     Android {
@@ -772,84 +851,337 @@ fn main() -> anyhow::Result<()> {
                 unity_args,
             },
         ),
-        Command::Build { target } => match target {
-            BuildCommand::Android {
-                project,
-                out,
-                abis,
-                release,
-                debug,
-                min_sdk,
-                target_sdk,
-                package_name,
-                skip_scripts,
-                export_gradle,
-                gradle,
-                aab,
-                run_build_callbacks,
-                no_build_callbacks,
-                texture_compression,
-                keystore,
-                keystore_pass,
-                key_alias,
-                key_pass,
-            } => unbound_build::build_android::build_android(
-                &unbound_build::build_android::AndroidBuildArgs {
-                    project,
-                    out,
-                    abis,
-                    release: if debug { false } else { release || !debug },
-                    min_sdk,
-                    target_sdk,
-                    package_name,
-                    skip_scripts,
-                    export_gradle,
-                    gradle,
-                    aab,
-                    run_build_callbacks,
-                    no_build_callbacks,
-                    texture_compression,
-                    keystore,
-                    keystore_pass,
-                    key_alias,
-                    key_pass,
-                },
-            ),
-            BuildCommand::Ios {
-                project,
-                out,
-                simulator,
-                device,
-                ipa,
-                release,
-                debug,
-                bundle_id,
-                deployment_target,
-                team_id,
-                skip_scripts,
-                no_xcodebuild,
-                pod_install,
-                no_pod_install,
-                run_build_callbacks,
-                no_build_callbacks,
-            } => unbound_build::build_ios::build_ios(&unbound_build::build_ios::IosBuildArgs {
-                project,
-                out,
-                simulator,
-                device,
-                ipa,
-                release: if debug { false } else { release || !debug },
-                bundle_id,
-                deployment_target,
-                team_id,
-                skip_scripts,
-                no_xcodebuild,
-                pod_install,
-                no_pod_install,
-                run_build_callbacks,
-                no_build_callbacks,
-            }),
-        },
+        Command::Build {
+            subcommand,
+            target,
+            list_targets,
+            json,
+            project,
+            out,
+            release,
+            development,
+            debug,
+            bundle_id,
+            product_name,
+            min_macos_version,
+            scenes,
+            skip_scripts,
+        } => {
+            if list_targets {
+                let host_os = unbound_build::targets::current_host_os();
+                let targets = unbound_build::targets::list_available_build_targets(host_os);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "hostOs": host_os,
+                            "targets": targets,
+                        }))?
+                    );
+                } else {
+                    println!("Host OS: {host_os}");
+                    for t in &targets {
+                        let status = if t.available {
+                            "available"
+                        } else {
+                            "unavailable"
+                        };
+                        match &t.unavailable_reason {
+                            Some(reason) => println!(
+                                "  {:8} [{:7}] {:9} ({status}: {reason})",
+                                t.target, t.kind, t.artifact_kind
+                            ),
+                            None => println!(
+                                "  {:8} [{:7}] {:9} ({status})",
+                                t.target, t.kind, t.artifact_kind
+                            ),
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            if let Some(sub) = subcommand {
+                match sub {
+                    BuildCommand::Macos(a) => {
+                        let dev = a.development || a.debug;
+                        let _ = unbound_build::build_desktop::build_desktop(
+                            &unbound_build::build_desktop::DesktopBuildArgs {
+                                target: unbound_build::build_desktop::DesktopTarget::Macos,
+                                project: a.project,
+                                out: a.out,
+                                release: if dev { false } else { a.release || !dev },
+                                development: dev,
+                                bundle_id: a.bundle_id,
+                                product_name: a.product_name,
+                                min_macos_version: a.min_macos_version,
+                                scenes: a.scenes,
+                                skip_scripts: a.skip_scripts,
+                            },
+                        )?;
+                        Ok(())
+                    }
+                    BuildCommand::Linux(a) => {
+                        let dev = a.development || a.debug;
+                        let _ = unbound_build::build_desktop::build_desktop(
+                            &unbound_build::build_desktop::DesktopBuildArgs {
+                                target: unbound_build::build_desktop::DesktopTarget::Linux,
+                                project: a.project,
+                                out: a.out,
+                                release: if dev { false } else { a.release || !dev },
+                                development: dev,
+                                bundle_id: a.bundle_id,
+                                product_name: a.product_name,
+                                min_macos_version: a.min_macos_version,
+                                scenes: a.scenes,
+                                skip_scripts: a.skip_scripts,
+                            },
+                        )?;
+                        Ok(())
+                    }
+                    BuildCommand::Windows(a) => {
+                        let dev = a.development || a.debug;
+                        let _ = unbound_build::build_desktop::build_desktop(
+                            &unbound_build::build_desktop::DesktopBuildArgs {
+                                target: unbound_build::build_desktop::DesktopTarget::Windows,
+                                project: a.project,
+                                out: a.out,
+                                release: if dev { false } else { a.release || !dev },
+                                development: dev,
+                                bundle_id: a.bundle_id,
+                                product_name: a.product_name,
+                                min_macos_version: a.min_macos_version,
+                                scenes: a.scenes,
+                                skip_scripts: a.skip_scripts,
+                            },
+                        )?;
+                        Ok(())
+                    }
+                    BuildCommand::Android {
+                        project,
+                        out,
+                        abis,
+                        release,
+                        debug,
+                        min_sdk,
+                        target_sdk,
+                        package_name,
+                        skip_scripts,
+                        export_gradle,
+                        gradle,
+                        aab,
+                        run_build_callbacks,
+                        no_build_callbacks,
+                        texture_compression,
+                        keystore,
+                        keystore_pass,
+                        key_alias,
+                        key_pass,
+                    } => {
+                        let artifact = out.clone();
+                        unbound_build::build_android::build_android(
+                            &unbound_build::build_android::AndroidBuildArgs {
+                                project,
+                                out,
+                                abis,
+                                release: if debug { false } else { release || !debug },
+                                min_sdk,
+                                target_sdk,
+                                package_name,
+                                skip_scripts,
+                                export_gradle,
+                                gradle,
+                                aab,
+                                run_build_callbacks,
+                                no_build_callbacks,
+                                texture_compression,
+                                keystore,
+                                keystore_pass,
+                                key_alias,
+                                key_pass,
+                            },
+                        )?;
+                        let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
+                        println!("Artifact: {}", resolved.display());
+                        Ok(())
+                    }
+                    BuildCommand::Ios {
+                        project,
+                        out,
+                        simulator,
+                        device,
+                        ipa,
+                        release,
+                        debug,
+                        bundle_id,
+                        deployment_target,
+                        team_id,
+                        skip_scripts,
+                        no_xcodebuild,
+                        pod_install,
+                        no_pod_install,
+                        run_build_callbacks,
+                        no_build_callbacks,
+                    } => {
+                        let artifact = out.clone();
+                        unbound_build::build_ios::build_ios(
+                            &unbound_build::build_ios::IosBuildArgs {
+                                project,
+                                out,
+                                simulator,
+                                device,
+                                ipa,
+                                release: if debug { false } else { release || !debug },
+                                bundle_id,
+                                deployment_target,
+                                team_id,
+                                skip_scripts,
+                                no_xcodebuild,
+                                pod_install,
+                                no_pod_install,
+                                run_build_callbacks,
+                                no_build_callbacks,
+                            },
+                        )?;
+                        let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
+                        println!("Artifact: {}", resolved.display());
+                        Ok(())
+                    }
+                }
+            } else if let Some(target_raw) = target {
+                let target_id = unbound_build::targets::BuildTargetId::parse(&target_raw)?;
+                let out = out.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing required output path `--out <PATH>` for `unbound build --target {}`",
+                        target_id.as_str()
+                    )
+                })?;
+                let dev = development || debug;
+                let is_release = if dev { false } else { release || !dev };
+                match target_id {
+                    unbound_build::targets::BuildTargetId::Macos => {
+                        let _ = unbound_build::build_desktop::build_desktop(
+                            &unbound_build::build_desktop::DesktopBuildArgs {
+                                target: unbound_build::build_desktop::DesktopTarget::Macos,
+                                project,
+                                out,
+                                release: is_release,
+                                development: dev,
+                                bundle_id,
+                                product_name,
+                                min_macos_version,
+                                scenes,
+                                skip_scripts,
+                            },
+                        )?;
+                        Ok(())
+                    }
+                    unbound_build::targets::BuildTargetId::Linux => {
+                        let _ = unbound_build::build_desktop::build_desktop(
+                            &unbound_build::build_desktop::DesktopBuildArgs {
+                                target: unbound_build::build_desktop::DesktopTarget::Linux,
+                                project,
+                                out,
+                                release: is_release,
+                                development: dev,
+                                bundle_id,
+                                product_name,
+                                min_macos_version,
+                                scenes,
+                                skip_scripts,
+                            },
+                        )?;
+                        Ok(())
+                    }
+                    unbound_build::targets::BuildTargetId::Windows => {
+                        let _ = unbound_build::build_desktop::build_desktop(
+                            &unbound_build::build_desktop::DesktopBuildArgs {
+                                target: unbound_build::build_desktop::DesktopTarget::Windows,
+                                project,
+                                out,
+                                release: is_release,
+                                development: dev,
+                                bundle_id,
+                                product_name,
+                                min_macos_version,
+                                scenes,
+                                skip_scripts,
+                            },
+                        )?;
+                        Ok(())
+                    }
+                    unbound_build::targets::BuildTargetId::Android => {
+                        if !scenes.is_empty() {
+                            anyhow::bail!(
+                                "--scene override is currently supported for desktop targets (macos, linux, windows); configure scenes via EditorBuildSettings for android"
+                            );
+                        }
+                        let artifact = out.clone();
+                        unbound_build::build_android::build_android(
+                            &unbound_build::build_android::AndroidBuildArgs {
+                                project,
+                                out,
+                                abis: vec!["arm64-v8a".into()],
+                                release: is_release,
+                                min_sdk: None,
+                                target_sdk: None,
+                                package_name: bundle_id,
+                                skip_scripts,
+                                export_gradle: None,
+                                gradle: false,
+                                aab: false,
+                                run_build_callbacks: false,
+                                no_build_callbacks: false,
+                                texture_compression: "etc2".into(),
+                                keystore: None,
+                                keystore_pass: None,
+                                key_alias: None,
+                                key_pass: None,
+                            },
+                        )?;
+                        let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
+                        println!("Artifact: {}", resolved.display());
+                        Ok(())
+                    }
+                    unbound_build::targets::BuildTargetId::Ios
+                    | unbound_build::targets::BuildTargetId::IosSim => {
+                        if !scenes.is_empty() {
+                            anyhow::bail!(
+                                "--scene override is currently supported for desktop targets (macos, linux, windows); configure scenes via EditorBuildSettings for ios"
+                            );
+                        }
+                        let is_sim = target_id == unbound_build::targets::BuildTargetId::IosSim;
+                        let artifact = out.clone();
+                        unbound_build::build_ios::build_ios(
+                            &unbound_build::build_ios::IosBuildArgs {
+                                project,
+                                out,
+                                simulator: is_sim,
+                                device: !is_sim,
+                                ipa: !is_sim,
+                                release: is_release,
+                                bundle_id,
+                                deployment_target: None,
+                                team_id: None,
+                                skip_scripts,
+                                no_xcodebuild: false,
+                                pod_install: false,
+                                no_pod_install: false,
+                                run_build_callbacks: false,
+                                no_build_callbacks: false,
+                            },
+                        )?;
+                        let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
+                        println!("Artifact: {}", resolved.display());
+                        Ok(())
+                    }
+                }
+            } else {
+                anyhow::bail!(
+                    "specify a build target subcommand (`macos`, `linux`, `windows`, `ios`, `android`), `--target <TARGET>`, or `--list-targets` (see `unbound build --help`)"
+                );
+            }
+        }
     }
 }
 
@@ -976,6 +1308,99 @@ mod cli_tests {
                 jobs: Some(4),
                 json: true,
                 no_prewarm: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn build_subcommands_and_target_flag_parse_cleanly() {
+        let mac_sub = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "macos",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/out",
+            "--development",
+            "--scene",
+            "Assets/Main.unity",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mac_sub.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Macos(ref a)),
+                ..
+            }) if a.development && a.scenes == vec!["Assets/Main.unity".to_string()]
+        ));
+
+        let by_flag = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "--target",
+            "macos",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/out",
+            "--release",
+        ])
+        .unwrap();
+        assert!(matches!(
+            by_flag.command,
+            Some(Command::Build {
+                subcommand: None,
+                target: Some(ref t),
+                release: true,
+                out: Some(_),
+                ..
+            }) if t == "macos"
+        ));
+
+        let list = Cli::try_parse_from(["unbound", "build", "--list-targets", "--json"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Some(Command::Build {
+                list_targets: true,
+                json: true,
+                ..
+            })
+        ));
+
+        let linux_sub = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "linux",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            linux_sub.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Linux(_)),
+                ..
+            })
+        ));
+
+        let win_sub = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "windows",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            win_sub.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Windows(_)),
                 ..
             })
         ));

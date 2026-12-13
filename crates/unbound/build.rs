@@ -71,11 +71,13 @@ fn main() {
         });
         println!("cargo:rustc-link-search=native={}", managed.display());
         println!("cargo:rustc-link-lib=dylib=unbound_launch_guard");
-        // Cover runtime snapshots/packages (@executable_path/managed), target/<profile>/unbound
+        // Cover runtime snapshots/packages (@executable_path/managed), macOS .app bundles
+        // (@executable_path/../Resources/managed), target/<profile>/unbound
         // (@executable_path/../managed), target/<profile>/deps/ tests (@executable_path/../../managed),
         // and CARGO_BUILD_BUILD_DIR=target/build/<profile>/deps/ tests (@executable_path/../../../managed).
         for rpath in [
             "@executable_path/managed",
+            "@executable_path/../Resources/managed",
             "@executable_path/../managed",
             "@executable_path/../../managed",
             "@executable_path/../../../managed",
