@@ -281,5 +281,385 @@ namespace UnityEngine.Tests
                 items.Select(i => i.Guid + ":" + i.Path + ":" + Encoding.UTF8.GetString(i.Asset)));
             Assert.Null(PackageImports.Unpack(Path.Combine(m_Project, "None.unitypackage")));
         }
+
+        // ----------------------------------------------------------------- Raw tar helpers for PAX / GNU / USTAR / negative controls
+
+        static byte[] BuildPaxRecord(string key, byte[] rawValue)
+        {
+            byte[] keyBytes = Encoding.ASCII.GetBytes(key);
+            // Format: "<len> <key>=<rawValue>\n"
+            int bodyLen = 1 + keyBytes.Length + 1 + rawValue.Length + 1;
+            int digits = 1;
+            while (true)
+            {
+                int total = digits + bodyLen;
+                int actualDigits = total.ToString(System.Globalization.CultureInfo.InvariantCulture).Length;
+                if (actualDigits == digits)
+                {
+                    byte[] prefix = Encoding.ASCII.GetBytes(total.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + key + "=");
+                    var rec = new byte[total];
+                    Buffer.BlockCopy(prefix, 0, rec, 0, prefix.Length);
+                    Buffer.BlockCopy(rawValue, 0, rec, prefix.Length, rawValue.Length);
+                    rec[total - 1] = (byte)'\n';
+                    return rec;
+                }
+                digits = actualDigits;
+            }
+        }
+
+        static byte[] ConcatBytes(params byte[][] parts)
+        {
+            int total = 0;
+            foreach (var p in parts) total += p.Length;
+            var result = new byte[total];
+            int off = 0;
+            foreach (var p in parts)
+            {
+                Buffer.BlockCopy(p, 0, result, off, p.Length);
+                off += p.Length;
+            }
+            return result;
+        }
+
+        static byte[] BuildTarHeader(
+            string name,
+            long size,
+            byte typeFlag,
+            string ustarPrefix = null,
+            bool useBase256Size = false,
+            bool useSignedChecksum = false,
+            bool corruptChecksum = false,
+            bool ustarMagic = true,
+            bool forceNegativeBase256 = false)
+        {
+            var header = new byte[512];
+            byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+            Buffer.BlockCopy(nameBytes, 0, header, 0, Math.Min(nameBytes.Length, 100));
+            Encoding.ASCII.GetBytes("0000644\0").CopyTo(header, 100);
+            Encoding.ASCII.GetBytes("0000000\0").CopyTo(header, 108);
+            Encoding.ASCII.GetBytes("0000000\0").CopyTo(header, 116);
+
+            if (forceNegativeBase256)
+            {
+                for (int i = 0; i < 12; i++) header[124 + i] = 0xFF;
+            }
+            else if (useBase256Size)
+            {
+                header[124] = 0x80;
+                long v = size;
+                for (int i = 11; i >= 1; i--)
+                {
+                    header[124 + i] = (byte)(v & 0xFF);
+                    v >>= 8;
+                }
+            }
+            else
+            {
+                Encoding.ASCII.GetBytes(Convert.ToString(size, 8).PadLeft(11, '0') + "\0").CopyTo(header, 124);
+            }
+
+            Encoding.ASCII.GetBytes("00000000000\0").CopyTo(header, 136);
+            for (int i = 148; i < 156; i++) header[i] = (byte)' ';
+            header[156] = typeFlag;
+
+            if (ustarMagic)
+            {
+                Encoding.ASCII.GetBytes("ustar\0").CopyTo(header, 257);
+                Encoding.ASCII.GetBytes("00").CopyTo(header, 263);
+                if (!string.IsNullOrEmpty(ustarPrefix))
+                {
+                    byte[] prefBytes = Encoding.UTF8.GetBytes(ustarPrefix);
+                    Buffer.BlockCopy(prefBytes, 0, header, 345, Math.Min(prefBytes.Length, 155));
+                }
+            }
+
+            long sum = 0;
+            for (int i = 0; i < 512; i++) sum += useSignedChecksum ? (sbyte)header[i] : header[i];
+            if (corruptChecksum) sum += 7;
+            Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(header, 148);
+            return header;
+        }
+
+        static void WriteTarEntry(MemoryStream tar, byte[] header, byte[] payload)
+        {
+            tar.Write(header, 0, header.Length);
+            if (payload != null && payload.Length > 0)
+            {
+                tar.Write(payload, 0, payload.Length);
+                int pad = (512 - (payload.Length % 512)) % 512;
+                if (pad > 0) tar.Write(new byte[pad], 0, pad);
+            }
+        }
+
+        string WriteGzipBytes(string name, byte[] rawTar)
+        {
+            var file = Path.Combine(m_Project, name);
+            using var fs = File.Create(file);
+            using var gz = new GZipStream(fs, System.IO.Compression.CompressionLevel.Fastest);
+            gz.Write(rawTar, 0, rawTar.Length);
+            return name;
+        }
+
+        [Fact]
+        public void PaxExtendedHeaderWithBinarySchilyXattrImportsCleanly()
+        {
+            const string guid = "11000000000000000000000000000001";
+            // Apple bplist00-like payload containing embedded '\n' (0x0A), NUL (0x00), '=', and non-UTF-8 bytes (0xFF, 0xFE, 0x80).
+            byte[] binaryXattr = { (byte)'b', (byte)'p', (byte)'l', (byte)'i', (byte)'s', (byte)'t', (byte)'0', (byte)'0', 0x0A, 0x00, (byte)'=', 0xFF, 0xFE, 0x80, 0x0A, 0x10 };
+            byte[] paxBody = ConcatBytes(
+                BuildPaxRecord("mtime", Encoding.ASCII.GetBytes("1700000000.5")),
+                BuildPaxRecord("SCHILY.xattr.com.apple.metadata:kMDItemKeyphraseVersion", binaryXattr),
+                BuildPaxRecord("LIBARCHIVE.xattr.com.apple.metadata:kMDItemTextContentLanguage", Encoding.ASCII.GetBytes("YnBsaXN0MDA=")));
+
+            var tar = new MemoryStream();
+            WriteTarEntry(tar, BuildTarHeader(guid + "/", 0, (byte)'5'), null);
+            WriteTarEntry(tar, BuildTarHeader("PaxHeaders.0/asset", paxBody.Length, (byte)'x'), paxBody);
+            byte[] assetBytes = Encoding.UTF8.GetBytes("tmp essential resource");
+            WriteTarEntry(tar, BuildTarHeader(guid + "/asset", assetBytes.Length, (byte)'0'), assetBytes);
+            byte[] pathBytes = Encoding.UTF8.GetBytes("Assets/TMP/Font.txt\n00");
+            WriteTarEntry(tar, BuildTarHeader(guid + "/pathname", pathBytes.Length, (byte)'0'), pathBytes);
+            byte[] metaBytes = Encoding.UTF8.GetBytes(Meta(guid, "xattr"));
+            WriteTarEntry(tar, BuildTarHeader(guid + "/asset.meta", metaBytes.Length, (byte)'0'), metaBytes);
+            tar.Write(new byte[1024], 0, 1024);
+
+            string pkg = WriteGzipBytes("PaxXattr.unitypackage", tar.ToArray());
+            AssetDatabase.ImportPackage(pkg, false);
+            EditorApplication.RunEditorCallbacksNow();
+
+            Assert.Equal(new[] { "started:PaxXattr:False", "completed:PaxXattr:False", "items:Assets/TMP/Font.txt" }, m_Events);
+            Assert.Empty(m_Logs);
+            Assert.Equal("tmp essential resource", File.ReadAllText(Asset("Assets/TMP/Font.txt")));
+            Assert.Equal(Meta(guid, "xattr"), File.ReadAllText(Asset("Assets/TMP/Font.txt.meta")));
+        }
+
+        [Fact]
+        public void PaxPathAndSizeOverridesAndGlobalHeaderImportCleanly()
+        {
+            const string guid1 = "22000000000000000000000000000001";
+            const string guid2 = "22000000000000000000000000000002";
+            byte[] binaryGlobalXattr = { 0xFF, 0x0A, 0x00, 0xFE, 0x0A };
+            byte[] globalPax = ConcatBytes(
+                BuildPaxRecord("SCHILY.xattr.com.apple.quarantine", binaryGlobalXattr),
+                BuildPaxRecord("mtime", Encoding.ASCII.GetBytes("1700000000")));
+
+            byte[] asset1 = Encoding.UTF8.GetBytes("overridden-via-pax-size-and-path");
+            byte[] entryPax = ConcatBytes(
+                BuildPaxRecord("SCHILY.xattr.com.apple.metadata:kMDItemKeyphraseLabels", new byte[] { 0x62, 0x70, 0x0A, 0xFF, 0x00 }),
+                BuildPaxRecord("path", Encoding.UTF8.GetBytes("./" + guid1 + "/asset")),
+                BuildPaxRecord("size", Encoding.ASCII.GetBytes(asset1.Length.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+
+            var tar = new MemoryStream();
+            // Global PAX 'g' header applies across entries and carries binary xattr.
+            WriteTarEntry(tar, BuildTarHeader("pax_global_header", globalPax.Length, (byte)'g'), globalPax);
+            // Non-regular entries (symlink/hardlink) skipped cleanly.
+            WriteTarEntry(tar, BuildTarHeader(guid1 + "/link", 0, (byte)'2'), null);
+            WriteTarEntry(tar, BuildTarHeader(guid1 + "/hardlink", 0, (byte)'1'), null);
+            // Per-entry PAX 'x' overrides both header name ("placeholder_name") and header size (0).
+            WriteTarEntry(tar, BuildTarHeader("PaxHeaders/e1", entryPax.Length, (byte)'x'), entryPax);
+            WriteTarEntry(tar, BuildTarHeader("placeholder_name", 0, (byte)'0'), asset1);
+            byte[] path1 = Encoding.UTF8.GetBytes("Assets/Pax/First.txt");
+            WriteTarEntry(tar, BuildTarHeader(guid1 + "/pathname", path1.Length, (byte)'0'), path1);
+
+            // Second entry verifies per-entry PAX overrides did NOT leak past the first entry.
+            byte[] asset2 = Encoding.UTF8.GetBytes("second-entry");
+            byte[] path2 = Encoding.UTF8.GetBytes("Assets/Pax/Second.txt");
+            WriteTarEntry(tar, BuildTarHeader(guid2 + "/asset", asset2.Length, (byte)'0'), asset2);
+            WriteTarEntry(tar, BuildTarHeader(guid2 + "/pathname", path2.Length, (byte)'0'), path2);
+
+            // Global PAX 'g' path override cleared for a single entry by empty PAX 'x' "path=\n".
+            const string guid3 = "22000000000000000000000000000003";
+            byte[] globalPathPax = BuildPaxRecord("path", Encoding.UTF8.GetBytes(guid3 + "/ignored"));
+            WriteTarEntry(tar, BuildTarHeader("pax_global_header", globalPathPax.Length, (byte)'g'), globalPathPax);
+            byte[] clearPathPax = BuildPaxRecord("path", Array.Empty<byte>());
+            byte[] asset3 = Encoding.UTF8.GetBytes("cleared-global-path");
+            WriteTarEntry(tar, BuildTarHeader("PaxHeaders/clear", clearPathPax.Length, (byte)'x'), clearPathPax);
+            WriteTarEntry(tar, BuildTarHeader(guid3 + "/asset", asset3.Length, (byte)'0'), asset3);
+            byte[] path3 = Encoding.UTF8.GetBytes("Assets/Pax/Third.txt");
+            WriteTarEntry(tar, BuildTarHeader("PaxHeaders/clear2", clearPathPax.Length, (byte)'x'), clearPathPax);
+            WriteTarEntry(tar, BuildTarHeader(guid3 + "/pathname", path3.Length, (byte)'0'), path3);
+
+            tar.Write(new byte[1024], 0, 1024);
+
+            string pkg = WriteGzipBytes("PaxOverrides.unitypackage", tar.ToArray());
+            AssetDatabase.ImportPackage(pkg, false);
+            EditorApplication.RunEditorCallbacksNow();
+
+            Assert.Equal(new[] { "started:PaxOverrides:False", "completed:PaxOverrides:False", "items:Assets/Pax/First.txt,Assets/Pax/Second.txt,Assets/Pax/Third.txt" }, m_Events);
+            Assert.Empty(m_Logs);
+            Assert.Equal("overridden-via-pax-size-and-path", File.ReadAllText(Asset("Assets/Pax/First.txt")));
+            Assert.Equal("second-entry", File.ReadAllText(Asset("Assets/Pax/Second.txt")));
+            Assert.Equal("cleared-global-path", File.ReadAllText(Asset("Assets/Pax/Third.txt")));
+        }
+
+        [Fact]
+        public void GnuLongNameUstarPrefixV7Base256AndSignedChecksumImportCleanly()
+        {
+            const string guidGnu = "33000000000000000000000000000001";
+            const string guidUstar = "33000000000000000000000000000002";
+            const string guidV7 = "33000000000000000000000000000003";
+
+            var tar = new MemoryStream();
+
+            // 1. GNU 'L' long name (+ GNU 'K' long linkname that must not clobber 'L') + base-256 size.
+            byte[] gnuLongName = Encoding.UTF8.GetBytes(guidGnu + "/asset\0");
+            WriteTarEntry(tar, BuildTarHeader("././@LongLink", gnuLongName.Length, (byte)'L', ustarMagic: false), gnuLongName);
+            byte[] gnuLink = Encoding.UTF8.GetBytes("ignored-link-target\0");
+            WriteTarEntry(tar, BuildTarHeader("././@LongLink", gnuLink.Length, (byte)'K', ustarMagic: false), gnuLink);
+            byte[] gnuAsset = Encoding.UTF8.GetBytes("gnu-base256-payload");
+            WriteTarEntry(tar, BuildTarHeader("truncated_name", gnuAsset.Length, (byte)'0', useBase256Size: true, ustarMagic: false), gnuAsset);
+            byte[] gnuPath = Encoding.UTF8.GetBytes("Assets/TarCompat/Gnu.txt");
+            WriteTarEntry(tar, BuildTarHeader(guidGnu + "/pathname", gnuPath.Length, (byte)'0'), gnuPath);
+
+            // 2. USTAR prefix + name split.
+            byte[] ustarAsset = Encoding.UTF8.GetBytes("ustar-prefix-payload");
+            WriteTarEntry(tar, BuildTarHeader("asset", ustarAsset.Length, (byte)'0', ustarPrefix: guidUstar), ustarAsset);
+            byte[] ustarPath = Encoding.UTF8.GetBytes("Assets/TarCompat/Ustar.txt");
+            WriteTarEntry(tar, BuildTarHeader("pathname", ustarPath.Length, (byte)'0', ustarPrefix: guidUstar), ustarPath);
+
+            // 3. V7 regular file (typeflag == '\0') with legacy signed checksum (using a non-ASCII UTF-8 byte in header to exercise signed vs unsigned).
+            byte[] v7Asset = Encoding.UTF8.GetBytes("v7-signed-payload");
+            byte[] v7Header = BuildTarHeader(guidV7 + "/asset", v7Asset.Length, 0, useSignedChecksum: false, ustarMagic: false);
+            // Put a high byte in the V7 uname area (unused in V7, offset 265) and compute legacy signed checksum.
+            v7Header[265] = 0xE9;
+            for (int i = 148; i < 156; i++) v7Header[i] = (byte)' ';
+            long signedSum = 0;
+            for (int i = 0; i < 512; i++) signedSum += (sbyte)v7Header[i];
+            Encoding.ASCII.GetBytes(Convert.ToString(signedSum, 8).PadLeft(6, '0') + "\0 ").CopyTo(v7Header, 148);
+            WriteTarEntry(tar, v7Header, v7Asset);
+            byte[] v7Path = Encoding.UTF8.GetBytes("Assets/TarCompat/V7.txt");
+            WriteTarEntry(tar, BuildTarHeader(guidV7 + "/pathname", v7Path.Length, 0, ustarMagic: false), v7Path);
+
+            tar.Write(new byte[1024], 0, 1024);
+
+            string pkg = WriteGzipBytes("TarCompat.unitypackage", tar.ToArray());
+            AssetDatabase.ImportPackage(pkg, false);
+            EditorApplication.RunEditorCallbacksNow();
+
+            Assert.Equal(new[] { "started:TarCompat:False", "completed:TarCompat:False", "items:Assets/TarCompat/Gnu.txt,Assets/TarCompat/Ustar.txt,Assets/TarCompat/V7.txt" }, m_Events);
+            Assert.Empty(m_Logs);
+            Assert.Equal("gnu-base256-payload", File.ReadAllText(Asset("Assets/TarCompat/Gnu.txt")));
+            Assert.Equal("ustar-prefix-payload", File.ReadAllText(Asset("Assets/TarCompat/Ustar.txt")));
+            Assert.Equal("v7-signed-payload", File.ReadAllText(Asset("Assets/TarCompat/V7.txt")));
+        }
+
+        [Fact]
+        public void CorruptAndTruncatedTarStreamsFailCleanlyWithDecompressError()
+        {
+            const string guid = "44000000000000000000000000000001";
+
+            void AssertFails(string pkgName, byte[] rawBytes, bool gzip = true)
+            {
+                m_Events.Clear();
+                m_Logs.Clear();
+                string fileName;
+                if (gzip)
+                {
+                    fileName = WriteGzipBytes(pkgName, rawBytes);
+                }
+                else
+                {
+                    fileName = pkgName;
+                    File.WriteAllBytes(Path.Combine(m_Project, pkgName), rawBytes);
+                }
+
+                string expectedName = Path.GetFileNameWithoutExtension(pkgName);
+                Assert.Null(PackageImports.Unpack(Path.Combine(m_Project, fileName)));
+                AssetDatabase.ImportPackage(fileName, false);
+                EditorApplication.RunEditorCallbacksNow();
+
+                Assert.Equal(new[] { "failed:" + expectedName + ":Failed to unpack package contents" }, m_Events);
+                Assert.Equal(Enumerable.Repeat("Error:Failed to import package with error: Couldn't decompress package", 2), m_Logs);
+            }
+
+            // 1. Corrupt tar header checksum.
+            {
+                var tar = new MemoryStream();
+                byte[] payload = Encoding.UTF8.GetBytes("Assets/Bad.txt");
+                WriteTarEntry(tar, BuildTarHeader(guid + "/pathname", payload.Length, (byte)'0', corruptChecksum: true), payload);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("BadChecksum.unitypackage", tar.ToArray());
+            }
+
+            // 2. Truncated tar header (< 512 bytes).
+            AssertFails("TruncHeader.unitypackage", new byte[200]);
+
+            // 3. Truncated entry payload (header claims 200 bytes, only 40 bytes follow).
+            {
+                var tar = new MemoryStream();
+                byte[] hdr = BuildTarHeader(guid + "/pathname", 200, (byte)'0');
+                tar.Write(hdr, 0, hdr.Length);
+                tar.Write(new byte[40], 0, 40);
+                AssertFails("TruncPayload.unitypackage", tar.ToArray());
+            }
+
+            // 4. Truncated skipped entry payload (preview.png claims 600 bytes, only 100 follow).
+            {
+                var tar = new MemoryStream();
+                byte[] hdr = BuildTarHeader(guid + "/preview.png", 600, (byte)'0');
+                tar.Write(hdr, 0, hdr.Length);
+                tar.Write(new byte[100], 0, 100);
+                AssertFails("TruncSkipped.unitypackage", tar.ToArray());
+            }
+
+            // 5. Invalid PAX record length (claims 999 bytes inside a 12-byte PAX payload).
+            {
+                var tar = new MemoryStream();
+                byte[] badPax = Encoding.ASCII.GetBytes("999 path=a\n ");
+                WriteTarEntry(tar, BuildTarHeader("PaxHeaders/bad", badPax.Length, (byte)'x'), badPax);
+                byte[] pathBytes = Encoding.UTF8.GetBytes("Assets/BadPax.txt");
+                WriteTarEntry(tar, BuildTarHeader(guid + "/pathname", pathBytes.Length, (byte)'0'), pathBytes);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("BadPaxLen.unitypackage", tar.ToArray());
+            }
+
+            // 6. Invalid PAX record (missing '=' and missing '\n').
+            {
+                var tar = new MemoryStream();
+                byte[] badPax = Encoding.ASCII.GetBytes("8 noeq\n ");
+                WriteTarEntry(tar, BuildTarHeader("PaxHeaders/bad2", badPax.Length, (byte)'x'), badPax);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("BadPaxFormat.unitypackage", tar.ToArray());
+            }
+
+            // 7. Negative base-256 entry size.
+            {
+                var tar = new MemoryStream();
+                byte[] hdr = BuildTarHeader(guid + "/pathname", 0, (byte)'0', forceNegativeBase256: true);
+                tar.Write(hdr, 0, hdr.Length);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("NegBase256.unitypackage", tar.ToArray());
+            }
+
+            // 8. Orphaned PAX 'x' header with no following entry before EOF.
+            {
+                var tar = new MemoryStream();
+                byte[] pax = BuildPaxRecord("mtime", Encoding.ASCII.GetBytes("1700000000"));
+                WriteTarEntry(tar, BuildTarHeader("PaxHeaders/orphan", pax.Length, (byte)'x'), pax);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("OrphanPax.unitypackage", tar.ToArray());
+            }
+
+            // 9. Non-numeric PAX size value.
+            {
+                var tar = new MemoryStream();
+                byte[] pax = BuildPaxRecord("size", Encoding.ASCII.GetBytes("notanumber"));
+                WriteTarEntry(tar, BuildTarHeader("PaxHeaders/badsize", pax.Length, (byte)'x'), pax);
+                byte[] pathBytes = Encoding.UTF8.GetBytes("Assets/BadSize.txt");
+                WriteTarEntry(tar, BuildTarHeader(guid + "/pathname", pathBytes.Length, (byte)'0'), pathBytes);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("BadPaxSize.unitypackage", tar.ToArray());
+            }
+
+            // 10. Truncated gzip file (valid gzip header cut short).
+            {
+                using var ms = new MemoryStream();
+                using (var gz = new GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                {
+                    gz.Write(new byte[1024], 0, 1024);
+                }
+                byte[] fullGzip = ms.ToArray();
+                AssertFails("TruncGzip.unitypackage", fullGzip.Take(Math.Max(4, fullGzip.Length / 2)).ToArray(), gzip: false);
+            }
+        }
     }
 }

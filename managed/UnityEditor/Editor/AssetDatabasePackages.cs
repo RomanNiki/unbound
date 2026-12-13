@@ -156,30 +156,32 @@ namespace UnityEditor
         {
             var items = new List<Item>();
             var byGuid = new Dictionary<string, Item>(StringComparer.Ordinal);
-            var paths = new HashSet<string>(StringComparer.Ordinal);
             try
             {
                 using var stream = File.OpenRead(file);
                 using var unzipped = new GZipStream(stream, CompressionMode.Decompress);
-                using var tar = new TarReader(unzipped);
-                while (tar.GetNextEntry() is TarEntry entry)
+                var tar = new TarStreamReader(unzipped);
+                while (tar.MoveNext())
                 {
-                    if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile) || entry.DataStream == null) continue;
-                    var parts = entry.Name.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries).Where(p => p != ".").ToArray();
-                    if (parts.Length != 2) continue;
-                    using var data = new MemoryStream();
-                    entry.DataStream.CopyTo(data);
-                    if (!byGuid.TryGetValue(parts[0], out var item))
+                    if (!tar.IsRegularFile) continue;
+                    if (!TrySplitPackageEntry(tar.Name, out string guid, out string kind)) continue;
+                    if (!byGuid.TryGetValue(guid, out var item))
                     {
-                        byGuid[parts[0]] = item = new Item { Guid = parts[0] };
+                        byGuid[guid] = item = new Item { Guid = guid };
                         items.Add(item);
                     }
-                    switch (parts[1])
+                    switch (kind)
                     {
                         // The path is the first line (packages of some releases add a second).
-                        case "pathname": item.Path = Encoding.UTF8.GetString(data.ToArray()).Split('\n')[0].Trim().Replace('\\', '/').TrimEnd('/'); break;
-                        case "asset": item.Asset = data.ToArray(); break;
-                        case "asset.meta": item.Meta = data.ToArray(); break;
+                        case "pathname":
+                            item.Path = Encoding.UTF8.GetString(tar.ReadEntryBytes()).Split('\n')[0].Trim().Replace('\\', '/').TrimEnd('/');
+                            break;
+                        case "asset":
+                            item.Asset = tar.ReadEntryBytes();
+                            break;
+                        case "asset.meta":
+                            item.Meta = tar.ReadEntryBytes();
+                            break;
                     }
                 }
             }
@@ -189,6 +191,28 @@ namespace UnityEditor
             }
             items.RemoveAll(item => string.IsNullOrEmpty(item.Path));
             return items;
+        }
+
+        static bool TrySplitPackageEntry(string name, out string guid, out string kind)
+        {
+            guid = null;
+            kind = null;
+            if (string.IsNullOrEmpty(name)) return false;
+
+            int i = 0;
+            int len = name.Length;
+            while (i < len)
+            {
+                while (i < len && (name[i] == '/' || name[i] == '\\')) i++;
+                int start = i;
+                while (i < len && name[i] != '/' && name[i] != '\\') i++;
+                int segLen = i - start;
+                if (segLen == 0 || (segLen == 1 && name[start] == '.')) continue;
+                if (guid == null) guid = name.Substring(start, segLen);
+                else if (kind == null) kind = name.Substring(start, segLen);
+                else return false;
+            }
+            return guid != null && kind != null;
         }
 
         /// <summary>The next editor update after ImportPackage: the imports asked for until then,

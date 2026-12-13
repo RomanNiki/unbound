@@ -569,104 +569,18 @@ namespace UnityEditor.PackageManager
             {
                 using var fs = File.OpenRead(tgzPath);
                 using var gz = new GZipStream(fs, CompressionMode.Decompress);
-                var header = new byte[512];
-                var skipBuf = new byte[8192];
-                string pendingLongName = null;
-                while (ReadExact(gz, header, 512) == 512)
+                var tar = new TarStreamReader(gz);
+                while (tar.MoveNext())
                 {
-                    bool allZero = true;
-                    for (int i = 0; i < 512; i++) if (header[i] != 0) { allZero = false; break; }
-                    if (allZero) break;
-                    long size = ParseTarSize(header, 124, 12);
-                    if (size < 0 || size > long.MaxValue - 511) break;
-                    byte typeFlag = header[156];
-                    string entryName = pendingLongName ?? ParseTarName(header);
-                    pendingLongName = null;
-                    if (typeFlag == (byte)'L')
-                    {
-                        if (size > 0 && size <= 65536)
-                        {
-                            var nameBytes = new byte[size];
-                            if (ReadExact(gz, nameBytes, (int)size) != size) break;
-                            pendingLongName = Encoding.UTF8.GetString(nameBytes).TrimEnd('\0');
-                            int rem = (int)((512 - (size % 512)) % 512);
-                            if (rem > 0 && !SkipBytes(gz, rem, skipBuf)) break;
-                            continue;
-                        }
-                    }
-                    string normalized = entryName.Replace('\\', '/');
+                    if (!tar.IsRegularFile || tar.Size > 4 * 1024 * 1024) continue;
+                    string normalized = tar.Name.Replace('\\', '/');
                     while (normalized.StartsWith("./", StringComparison.Ordinal)) normalized = normalized.Substring(2);
-                    if ((typeFlag == 0 || typeFlag == (byte)'0') && string.Equals(normalized, "package/package.json", StringComparison.Ordinal) && size <= 4 * 1024 * 1024)
-                    {
-                        var data = new byte[size];
-                        return ReadExact(gz, data, (int)size) == size ? data : null;
-                    }
-                    long padded = ((size + 511) / 512) * 512;
-                    if (!SkipBytes(gz, padded, skipBuf)) break;
+                    if (string.Equals(normalized, "package/package.json", StringComparison.Ordinal))
+                        return tar.ReadEntryBytes();
                 }
             }
             catch (Exception) { }
             return null;
-        }
-
-        static int ReadExact(Stream stream, byte[] buffer, int count)
-        {
-            int total = 0;
-            while (total < count)
-            {
-                int n = stream.Read(buffer, total, count - total);
-                if (n <= 0) break;
-                total += n;
-            }
-            return total;
-        }
-
-        static bool SkipBytes(Stream stream, long count, byte[] scratch)
-        {
-            while (count > 0)
-            {
-                int chunk = count > scratch.Length ? scratch.Length : (int)count;
-                int n = stream.Read(scratch, 0, chunk);
-                if (n <= 0) return false;
-                count -= n;
-            }
-            return true;
-        }
-
-        static string ParseTarName(byte[] header)
-        {
-            string name = ReadNullTerminatedAscii(header, 0, 100);
-            bool ustar = header[257] == (byte)'u' && header[258] == (byte)'s' && header[259] == (byte)'t'
-                && header[260] == (byte)'a' && header[261] == (byte)'r' && header[262] == 0;
-            string prefix = ustar ? ReadNullTerminatedAscii(header, 345, 155) : "";
-            return prefix.Length > 0 ? prefix + "/" + name : name;
-        }
-
-        static string ReadNullTerminatedAscii(byte[] buffer, int offset, int maxLength)
-        {
-            int len = 0;
-            while (len < maxLength && buffer[offset + len] != 0) len++;
-            return Encoding.UTF8.GetString(buffer, offset, len);
-        }
-
-        static long ParseTarSize(byte[] header, int offset, int length)
-        {
-            if ((header[offset] & 0x80) != 0)
-            {
-                long value = header[offset] & 0x7F;
-                for (int i = 1; i < length; i++) value = (value << 8) | header[offset + i];
-                return value;
-            }
-            long result = 0;
-            int end = offset + length;
-            int idx = offset;
-            while (idx < end && (header[idx] == ' ' || header[idx] == 0)) idx++;
-            while (idx < end && header[idx] >= '0' && header[idx] <= '7')
-            {
-                result = (result << 3) + (header[idx] - '0');
-                idx++;
-            }
-            return result;
         }
 
         public static AddRequest Add(string identifier)
