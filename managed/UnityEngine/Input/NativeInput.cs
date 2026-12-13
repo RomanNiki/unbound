@@ -92,7 +92,7 @@ namespace Unbound.Runtime
         static ushort s_MouseButtons;
         static bool s_HaveWindowMouse;
         static Vector2 s_WindowMouse;
-        internal static Vector2 PreservedWindowMouse => s_HaveWindowMouse
+        internal static Vector2 PreservedWindowMouse => (Enabled && s_HaveWindowMouse)
             ? s_WindowMouse
             : new Vector2(Input.s_MousePosition.x, Screen.height - Input.s_MousePosition.y);
         static int s_MouseFrames;
