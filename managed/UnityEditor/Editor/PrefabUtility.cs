@@ -266,6 +266,10 @@ namespace UnityEditor
 
             bool IsMissingInstance(PrefabLink link)
             {
+                // When the instance itself has no SourceGuid, Missing(link) falls back to link.SourceGuid
+                // and therefore varies per link rather than per PrefabInstanceData.
+                if (!link.Instance.SourceMissing && link.Instance.SourceGuid == null)
+                    return Missing(link);
                 if (m_MissingInstances.TryGetValue(link.Instance, out bool missing))
                     return missing;
                 missing = Missing(link);
@@ -320,10 +324,16 @@ namespace UnityEditor
                     prefabAssetPath = GetPrefabAssetPathOfNearestInstanceRoot(go);
                     return;
                 }
-                if (IsMissingInstance(link) || link.SourceGuid == null)
+                if (IsMissingInstance(link))
                 {
                     var parent = go.m_Transform?.m_Parent;
                     isPrefabRoot = parent == null || PrefabLinks.Of(parent.m_GameObject)?.Instance != link.Instance;
+                    prefabAssetPath = GetPrefabAssetPathOfNearestInstanceRoot(go);
+                    return;
+                }
+                if (link.SourceGuid == null)
+                {
+                    isPrefabRoot = false;
                     prefabAssetPath = GetPrefabAssetPathOfNearestInstanceRoot(go);
                     return;
                 }

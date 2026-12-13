@@ -398,7 +398,7 @@ namespace Unbound.Mcp
                     }
                     return;
                 }
-                if (SceneRegistry.Loaded.Count <= 1)
+                if (SceneRegistry.Loaded.Count == 0 || (sceneIsInLoaded && SceneRegistry.Loaded.Count == 1))
                 {
                     w.WriteNull("globalObjectId");
                     return;
@@ -748,7 +748,6 @@ namespace Unbound.Mcp
             var matches = new List<GameObject>();
             bool needPath = !string.IsNullOrEmpty(pathFilter);
             string pathSuffix = needPath ? "/" + pathFilter : null;
-            s_HierarchyPrefabCache.Clear();
             void Visit(Transform t, int depth, string parentPath)
             {
                 var go = t.m_GameObject;

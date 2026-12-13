@@ -49,7 +49,10 @@ namespace UnityEngine.Tests
                 AssetDatabaseRuntime.Invalidate(guid, invalidateArtifactCache: false);
             }
             foreach (var s in m_AddedScenes)
+            {
                 SceneRegistry.Loaded.Remove(s);
+                if (SceneRegistry.Get(s.Handle) != null) SceneRegistry.Forget(s);
+            }
             SceneRegistry.Active = m_PrevActive;
             m_Release.Dispose();
         }
@@ -552,6 +555,98 @@ namespace UnityEngine.Tests
                 // Restoring outer listing must also invalidate back to guid1.
                 var id3 = GlobalObjectId.GetGlobalObjectIdSlow(go);
                 Assert.Equal($"GlobalObjectId_V1-2-{guid1}-7777-0", id3.ToString());
+            }
+        }
+
+        [Fact]
+        public void SceneHierarchy_RootIdInDontDestroyOnLoadAndNullSourceGuidMatchPublicApis()
+        {
+            const string sceneGuid = "51515151515151515151515151515151";
+            const string prefabGuid = "52525252525252525252525252525252";
+            const string scenePath = "Assets/Scenes/DdolRootId.unity";
+            const string prefabPath = "Assets/Prefabs/ValidSource.prefab";
+
+            string listJson = JsonSerializer.Serialize(new[]
+            {
+                new { guid = sceneGuid, path = scenePath, kind = "scene" },
+                new { guid = prefabGuid, path = prefabPath, kind = "prefab" },
+            });
+            AssetDatabaseRuntime.InfoOverride = g => string.Equals(g, prefabGuid, StringComparison.OrdinalIgnoreCase)
+                ? new AssetDatabaseRuntime.AssetInfo { Guid = prefabGuid, Path = prefabPath, Kind = "prefab" }
+                : string.Equals(g, sceneGuid, StringComparison.OrdinalIgnoreCase)
+                    ? new AssetDatabaseRuntime.AssetInfo { Guid = sceneGuid, Path = scenePath, Kind = "scene" }
+                    : null;
+
+            using var listing = AssetDatabase.ListForTests(listJson);
+
+            var prefabFile = new LoadedFile { Guid = prefabGuid, Path = prefabPath };
+            using (ObjectRegistry.AsAssets())
+            {
+                var pRoot = MakeAssetGo(prefabFile, "ValidSourceRoot", null, 100);
+                MakeAssetGo(prefabFile, "ValidSourceChild", pRoot.transform, 110);
+                prefabFile.MainObject = pRoot;
+                prefabFile.Roots.Add(pRoot);
+            }
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
+            m_LoadedGuids.Add(prefabGuid);
+
+            // Ensure SceneRegistry.Loaded has exactly 1 scene so we exercise the single-scene fast path.
+            var prevLoaded = new List<SceneData>(SceneRegistry.Loaded);
+            SceneRegistry.Loaded.Clear();
+            var ddolGo = new GameObject("MovedToDdol");
+            m_CreatedGos.Add(ddolGo);
+            try
+            {
+                var scene = CreateLoadedScene("DdolRootId", scenePath);
+                Assert.Single(SceneRegistry.Loaded);
+
+                // Register ddolGo's fileId in the loaded scene, then move its m_Scene to DontDestroyOnLoad.
+                scene.FileIds[ddolGo] = 9001;
+                scene.FileIds[ddolGo.m_Transform] = 9002;
+                SceneRegistry.Get(ddolGo.m_Scene)?.Roots.Remove(ddolGo);
+                var ddolScene = SceneRegistry.DontDestroyOnLoad;
+                ddolGo.m_Scene = ddolScene.Handle;
+                ddolScene.Roots.Add(ddolGo);
+
+                // Control 1 (P1): rootId query for an object whose m_Scene is DontDestroyOnLoad must still
+                // resolve its GlobalObjectId from SceneRegistry.Loaded[0].FileIds (not return null).
+                var expectedGid = GlobalObjectId.GetGlobalObjectIdSlow(ddolGo);
+                Assert.Equal($"GlobalObjectId_V1-2-{sceneGuid}-9001-0", expectedGid.ToString());
+                var ddolRes = ExecuteHierarchy(new { rootId = EditMcpBridge.MakeHandle(ddolGo), maxDepth = 0 });
+                Assert.Equal(expectedGid.ToString(), ddolRes.GetProperty("root").GetProperty("globalObjectId").GetString());
+
+                // Control 2 (P2): PrefabLink with non-missing Instance (SourceGuid set) but link.SourceGuid == null
+                // must match PrefabUtility.IsAnyPrefabInstanceRoot == false (not missing-prefab root == true).
+                var nonMissingInst = new PrefabInstanceData { SourceGuid = prefabGuid, SourceMissing = false };
+                var nullLinkGo = MakeSceneGo(scene, "NullSourceLinkGo", null, 9010);
+                PrefabLinks.Set(nullLinkGo, new PrefabLink { SourceGuid = null, SourceFileId = 100, Instance = nonMissingInst });
+                Assert.False(PrefabUtility.IsAnyPrefabInstanceRoot(nullLinkGo));
+
+                var nullLinkRes = ExecuteHierarchy(new { scene = scenePath, maxDepth = 1 });
+                var map = IndexJsonByName(nullLinkRes.GetProperty("scenes")[0].GetProperty("roots"));
+                Assert.True(map["NullSourceLinkGo"].GetProperty("prefab").GetProperty("isPrefabInstance").GetBoolean());
+                Assert.False(map["NullSourceLinkGo"].GetProperty("prefab").GetProperty("isPrefabRoot").GetBoolean());
+
+                // Control 3 (P2): Instance with Instance.SourceGuid == null and two links (one existing child -> false,
+                // one missing -> true) must evaluate Missing(link) per link rather than memoizing solely by PrefabInstanceData.
+                var sharedNullInst = new PrefabInstanceData { SourceGuid = null, SourceMissing = false };
+                var validLinkGo = MakeSceneGo(scene, "SharedNullInstValid", null, 9020);
+                var missingLinkGo = MakeSceneGo(scene, "SharedNullInstMissing", null, 9030);
+                PrefabLinks.Set(validLinkGo, new PrefabLink { SourceGuid = prefabGuid, SourceFileId = 110, Instance = sharedNullInst });
+                PrefabLinks.Set(missingLinkGo, new PrefabLink { SourceGuid = "99999999999999999999999999999999", SourceFileId = 100, Instance = sharedNullInst });
+
+                var mixedRes = ExecuteHierarchy(new { scene = scenePath, maxDepth = 1 });
+                var mixedMap = IndexJsonByName(mixedRes.GetProperty("scenes")[0].GetProperty("roots"));
+                Assert.False(PrefabUtility.IsAnyPrefabInstanceRoot(validLinkGo));
+                Assert.True(PrefabUtility.IsAnyPrefabInstanceRoot(missingLinkGo));
+                Assert.False(mixedMap["SharedNullInstValid"].GetProperty("prefab").GetProperty("isPrefabRoot").GetBoolean());
+                Assert.True(mixedMap["SharedNullInstMissing"].GetProperty("prefab").GetProperty("isPrefabRoot").GetBoolean());
+            }
+            finally
+            {
+                SceneRegistry.ExistingDontDestroyOnLoad?.Roots.Remove(ddolGo);
+                SceneRegistry.Loaded.Clear();
+                SceneRegistry.Loaded.AddRange(prevLoaded);
             }
         }
 
