@@ -80,7 +80,6 @@ pub struct Path {
     bounds: [f32; 4],
     /// The fitted outline, which every simplification starts from.
     org: Vec<Vertex>,
-    dirty: Vec<i32>,
 }
 
 /// The 8 neighbours, counter-clockwise from the left.
@@ -209,10 +208,13 @@ fn corner_mask(image: &Alpha, tolerance: u8, extrude: u32) -> Mask {
 }
 
 /// The next contour of `cur`, removed from it. `None` when no
-/// set corner is left.
-fn contour(org: &Mask, cur: &mut Mask) -> Option<(Vec<Vertex>, i32, f32)> {
+/// set corner is left. `cursor` advances monotonically because `invmask`
+/// only modifies bits at or after `start`.
+fn contour(org: &Mask, cur: &mut Mask, cursor: &mut usize) -> Option<(Vec<Vertex>, i32, f32)> {
     loop {
-        let start = cur.bits.iter().position(|&b| b)?;
+        let rel = cur.bits[*cursor..].iter().position(|&b| b)?;
+        let start = *cursor + rel;
+        *cursor = start;
         let (x0, y0) = ((start as i32) % cur.w, (start as i32) / cur.w);
         let kind = if org.get(x0, y0) { OUTER } else { HOLE };
         let (fx0, fy0) = (x0 as f32, y0 as f32);
@@ -334,7 +336,6 @@ impl Path {
             sign,
             bounds: [0.0; 4],
             org: Vec::new(),
-            dirty: Vec::new(),
         };
         path.opt(bias);
         path.bounds = path.clamped_bounds();
@@ -351,7 +352,6 @@ impl Path {
             sign: 0,
             bounds: [0.0; 4],
             org: Vec::new(),
-            dirty: Vec::new(),
         };
         path.bounds = path.clamped_bounds();
         path
@@ -496,266 +496,18 @@ impl Path {
 
     /// `path::dec`: the vertex normal, the normalized sum of its edges' outward normals.
     fn dec(&mut self, i: i32) {
-        let n = self.v.len() as i32;
-        if n < 3 {
-            return;
-        }
-        let prev = self.v[wrap(i - 1, n)].p;
-        let cur = self.v[wrap(i, n)].p;
-        let next = self.v[wrap(i + 1, n)].p;
-        let e1 = [prev[0] - cur[0], prev[1] - cur[1]];
-        let l1 = (e1[0] * e1[0] + e1[1] * e1[1]).sqrt();
-        let n1 = if l1 <= EPSILON {
-            [0.0, 0.0]
-        } else {
-            [-e1[1] / l1, e1[0] / l1]
-        };
-        let e2 = [cur[0] - next[0], cur[1] - next[1]];
-        let l2 = (e2[1] * e2[1] + e2[0] * e2[0]).sqrt();
-        let n2 = if l2 <= EPSILON {
-            [0.0, 0.0]
-        } else {
-            [-e2[1] / l2, e2[0] / l2]
-        };
-        let s = [n1[0] + n2[0], n1[1] + n2[1]];
-        let l = (s[1] * s[1] + s[0] * s[0]).sqrt();
-        let normal = if EPSILON < l {
-            [s[0] / l, s[1] / l]
-        } else {
-            [0.0, 0.0]
-        };
-        self.v[wrap(i, n)].n = normal;
-    }
-
-    /// `path::inf`: 1 when the vertex is left of its neighbours' chord (reflex on an outer path).
-    fn inf(&mut self, i: i32) {
-        let n = self.v.len() as i32;
-        if n < 3 {
-            return;
-        }
-        let prev = self.v[wrap(i - 1, n)].p;
-        let cur = self.v[wrap(i, n)].p;
-        let next = self.v[wrap(i + 1, n)].p;
-        let f9 = prev[1] - next[1];
-        let f8 = next[0] - prev[0];
-        let neg = if f9 != 0.0 { f9 < 0.0 } else { f8 < 0.0 };
-        let l = cur[1] * f8 + cur[0] * f9 + (-(prev[0] * f9) - prev[1] * f8);
-        let s = if l > 0.0 {
-            1
-        } else if l != 0.0 {
-            -1
-        } else if neg {
-            1
-        } else {
-            -1
-        };
-        self.v[wrap(i, n)].s = s;
-    }
-
-    /// `path::cvx_cost`: removing a convex vertex after moving its neighbours out by `t`.
-    fn cvx_cost(&mut self, k: usize) {
-        let n = self.v.len() as i32;
-        if n < 5 {
-            return;
-        }
-        let ki = k as i32;
-        let pv = self.v[wrap(ki - 1, n)];
-        let nv = self.v[wrap(ki + 1, n)];
-        let (pnx, pny, nnx, nny) = (pv.n[0], pv.n[1], nv.n[0], nv.n[1]);
-        let dot = pny * nny + pnx * nnx;
-        let reject = |v: &mut Vertex| {
-            v.cost = -1.0;
-            v.t = 0.0;
-        };
-        if 0.0 > dot || near_ulps(dot, 0.0) || near_ulps(dot, 1.0) {
-            reject(&mut self.v[k]);
-            return;
-        }
-        let (px, py) = (pv.p[0], pv.p[1]);
-        let (nx, ny) = (nv.p[0], nv.p[1]);
-        let (cx, cy) = (self.v[k].p[0], self.v[k].p[1]);
-        let a = cx - px;
-        let b = cy - py;
-        let c = px - nx;
-        let d = py - ny;
-        let quad = pny * nnx - nny * pnx;
-        let lin = c * b - d * a;
-        let mid = (pny * c - d * pnx) + ((nnx - pnx) * b - (nny - pny) * a);
-        let (r1, r2);
-        if quad.abs() < EPSILON {
-            if !(mid.abs() > EPSILON) {
-                reject(&mut self.v[k]);
-                return;
-            }
-            r1 = lin / mid;
-            r2 = -1.0f32;
-        } else {
-            let disc = (-4.0 * quad) * lin + mid * mid;
-            if 0.0 > disc {
-                reject(&mut self.v[k]);
-                return;
-            }
-            let inv = 0.5 / quad;
-            let s = disc.sqrt();
-            r1 = (mid + s) * inv;
-            r2 = (mid - s) * inv;
-        }
-        let max = if r1 > r2 { r1 } else { r2 };
-        let min = if r1 < r2 { r1 } else { r2 };
-        let t = if 0.0 < r2 {
-            if 0.0 < r1 { min } else { max }
-        } else {
-            max
-        };
-        if !(t > 0.0 || t == 0.0) {
-            reject(&mut self.v[k]);
-            return;
-        }
-        let p2 = self.v[wrap(ki - 2, n)].p;
-        let n2 = self.v[wrap(ki + 2, n)].p;
-        let ax = pnx * t + px;
-        let ay = pny * t + py;
-        let bx = nnx * t + nx;
-        let by = nny * t + ny;
-        let t1 = (py - p2[1]) * (ax - p2[0]) - (p2[1] - ay) * (p2[0] - px);
-        let t2 = (py - ay) * (cx - ax) - (ay - cy) * (ax - px) + t1;
-        let t3 = (ny - cy) * (bx - cx) - (cy - by) * (cx - nx) + t2;
-        let t4 = (ny - by) * (n2[0] - bx) - (by - n2[1]) * (bx - nx) + t3;
-        self.v[k].cost = t4;
-        self.v[k].t = t;
-    }
-
-    /// `path::cve_cost`: cutting off a reflex vertex.
-    fn cve_cost(&mut self, k: usize) {
-        let n = self.v.len() as i32;
-        if n < 3 {
-            return;
-        }
-        let ki = k as i32;
-        let p = self.v[wrap(ki - 1, n)].p;
-        let q = self.v[wrap(ki + 1, n)].p;
-        let c = self.v[k].p;
-        let cost = (c[1] - p[1]) * (q[0] - p[0]) - (p[1] - q[1]) * (p[0] - c[0]);
-        self.v[k].cost = if cost >= 0.0 { cost } else { -1.0 };
-        self.v[k].t = 0.0;
-    }
-
-    /// `path::self_intersect`: whether a..b crosses an edge not sharing its end points.
-    fn self_intersect(&self, a: [f32; 2], b: [f32; 2]) -> bool {
         let n = self.v.len();
-        for i in 1..=n {
-            let p = self.v[i - 1].p;
-            let q = self.v[if i < n { i } else { 0 }].p;
-            if p == a || q == b || b == p || a == q {
-                continue;
-            }
-            let qx = q[0] - p[0];
-            let qy = q[1] - p[1];
-            let bx = b[0] - a[0];
-            let by = b[1] - a[1];
-            let denom = (qy * bx - qx * by) as f64;
-            if EPSILON as f64 > denom.abs() {
-                continue;
-            }
-            let ax = a[0] - p[0];
-            let ay = a[1] - p[1];
-            let ua = (bx * ay - by * ax) as f64 / denom;
-            if ua > 1.0 || 0.0 > ua {
-                continue;
-            }
-            let ub = (qx * ay - qy * ax) as f64 / denom;
-            if 0.0 > ub || ub > 1.0 {
-                continue;
-            }
-            return true;
+        if n < 3 {
+            return;
         }
-        false
-    }
-
-    /// `path::select`: removes the cheapest removable vertex; false when none can go.
-    fn select(&mut self) -> bool {
-        let n = self.v.len() as i32;
-        if n <= 4 {
-            return false;
-        }
-        for attempt in 0..=n {
-            let mut best = f32::MAX;
-            let mut k: i32 = -1;
-            for (i, v) in self.v.iter().enumerate() {
-                if 0.0 <= v.cost && v.cost + v.w < best {
-                    best = v.cost + v.w;
-                    k = i as i32;
-                }
-            }
-            if k < 0 {
-                return false;
-            }
-            let ku = k as usize;
-            let pi = wrap(k - 1, n);
-            let ni = wrap(k + 1, n);
-            let cost = self.v[ku].cost;
-            if self.v[ku].s < 1 {
-                let t = self.v[ku].t;
-                let p2 = self.v[wrap(k - 2, n)].p;
-                let n2 = self.v[wrap(k + 2, n)].p;
-                let (pv, nv) = (self.v[pi], self.v[ni]);
-                let a = [pv.n[0] * t + pv.p[0], pv.n[1] * t + pv.p[1]];
-                let b = [nv.n[0] * t + nv.p[0], t * nv.n[1] + nv.p[1]];
-                if !self.self_intersect(p2, a)
-                    && !self.self_intersect(a, b)
-                    && !self.self_intersect(b, n2)
-                {
-                    self.v[pi].p = a;
-                    self.v[ni].p = b;
-                    self.v[pi].w += cost;
-                    self.v[ni].w = cost + self.v[ni].w;
-                    self.dirty.push(wrap(k - 2, n) as i32);
-                    self.dirty.push(pi as i32);
-                    self.dirty.push(ni as i32);
-                    self.dirty.push(wrap(k + 2, n) as i32);
-                    return self.remove_if_bounds_kept(ku);
-                }
-            } else if !self.self_intersect(self.v[pi].p, self.v[ni].p) {
-                self.v[pi].w += cost;
-                self.v[ni].w = cost + self.v[ni].w;
-                self.dirty.push(wrap(k, n) as i32);
-                self.dirty.push(ni as i32);
-                return self.remove_if_bounds_kept(ku);
-            }
-            self.v[ku].cost = -1.0;
-            if attempt == n {
-                break;
-            }
-        }
-        false
-    }
-
-    fn remove_if_bounds_kept(&mut self, k: usize) -> bool {
-        let (mut min, mut max) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
-        for (i, v) in self.v.iter().enumerate() {
-            if i == k {
-                continue;
-            }
-            for a in 0..2 {
-                if !(min[a] <= v.p[a]) {
-                    min[a] = v.p[a];
-                }
-                if !(v.p[a] <= max[a]) {
-                    max[a] = v.p[a];
-                }
-            }
-        }
-        let b = self.bounds;
-        if min[0] <= b[0] && min[1] <= b[1] && b[2] <= max[0] && b[3] <= max[1] {
-            self.v.remove(k);
-            for d in &mut self.dirty {
-                if *d > k as i32 {
-                    *d -= 1;
-                }
-            }
-            return true;
-        }
-        false
+        let ni = n as i32;
+        dec_ring(
+            &mut self.v,
+            wrap(i, ni),
+            wrap(i - 1, ni),
+            wrap(i + 1, ni),
+            n,
+        );
     }
 
     /// `path::simplify` (mode 1): from the fitted outline, toward `(1 - quality) * count`
@@ -779,28 +531,265 @@ impl Path {
         }
     }
 
+    /// `path::simplify_cost` using a doubly-linked vertex ring, min-heap with exact index
+    /// tie-breaking, O(1) bounds counters, and a uniform spatial edge grid for `self_intersect`.
+    /// Produces bit-exact identical output to scanning `self.v` linearly.
     fn simplify_cost(&mut self, target: i32) {
-        self.dirty = (0..self.v.len() as i32).collect();
-        loop {
-            let n = self.v.len() as i32;
-            let dirty = std::mem::take(&mut self.dirty);
-            for &d in &dirty {
-                self.dec(d);
-                self.inf(d);
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let orig_n = self.v.len();
+        if orig_n <= 4 {
+            return;
+        }
+        let mut prev: Vec<usize> = (0..orig_n)
+            .map(|i| if i == 0 { orig_n - 1 } else { i - 1 })
+            .collect();
+        let mut next: Vec<usize> = (0..orig_n)
+            .map(|i| if i + 1 < orig_n { i + 1 } else { 0 })
+            .collect();
+        let mut alive = vec![true; orig_n];
+        let mut version = vec![0u32; orig_n];
+        let mut alive_count = orig_n;
+
+        let b = self.bounds;
+        let mut cnt_min_x = 0usize;
+        let mut cnt_min_y = 0usize;
+        let mut cnt_max_x = 0usize;
+        let mut cnt_max_y = 0usize;
+        let mut any_non_finite = false;
+        for v in &self.v {
+            if !v.p[0].is_finite() || !v.p[1].is_finite() {
+                any_non_finite = true;
             }
-            for &d in &dirty {
-                let k = wrap(d, n);
-                if self.v[k].s < 1 {
-                    self.cvx_cost(k);
+            if v.p[0] <= b[0] {
+                cnt_min_x += 1;
+            }
+            if v.p[1] <= b[1] {
+                cnt_min_y += 1;
+            }
+            if b[2] <= v.p[0] {
+                cnt_max_x += 1;
+            }
+            if b[3] <= v.p[1] {
+                cnt_max_y += 1;
+            }
+        }
+
+        // Spatial grid for O(1) average `self_intersect` on large contours.
+        let mut grid = (orig_n > 96).then(|| EdgeGrid::new(&self.v, &next, b));
+        let mut heap: BinaryHeap<Reverse<(u32, usize, u32)>> = BinaryHeap::with_capacity(orig_n);
+
+        #[inline]
+        fn score_bits(v: &Vertex) -> Option<u32> {
+            if !(0.0 <= v.cost) {
+                return None;
+            }
+            let s = v.cost + v.w;
+            if !(s < f32::MAX) {
+                return None;
+            }
+            Some(if s == 0.0 { 0 } else { s.to_bits() })
+        }
+
+        let mut dirty: Vec<usize> = (0..orig_n).collect();
+        loop {
+            let n = alive_count as i32;
+            let batch = std::mem::take(&mut dirty);
+            for &d in &batch {
+                if !alive[d] {
+                    continue;
+                }
+                dec_ring(&mut self.v, d, prev[d], next[d], alive_count);
+                inf_ring(&mut self.v, d, prev[d], next[d], alive_count);
+            }
+            for &d in &batch {
+                if !alive[d] {
+                    continue;
+                }
+                let pi = prev[d];
+                let ni = next[d];
+                if self.v[d].s < 1 {
+                    cvx_cost_ring(&mut self.v, d, prev[pi], pi, ni, next[ni], alive_count);
                 } else {
-                    self.cve_cost(k);
+                    cve_cost_ring(&mut self.v, d, pi, ni, alive_count);
+                }
+                version[d] = version[d].wrapping_add(1);
+                if let Some(bits) = score_bits(&self.v[d]) {
+                    heap.push(Reverse((bits, d, version[d])));
                 }
             }
-            let removed = self.select();
+
+            let removed = if alive_count <= 4 {
+                false
+            } else {
+                let mut did_remove = false;
+                while let Some(Reverse((_, ku, ver))) = heap.pop() {
+                    if !alive[ku] || version[ku] != ver || self.v[ku].cost < 0.0 {
+                        continue;
+                    }
+                    let pi = prev[ku];
+                    let ni = next[ku];
+                    let cost = self.v[ku].cost;
+                    if self.v[ku].s < 1 {
+                        let t = self.v[ku].t;
+                        let p2i = prev[pi];
+                        let n2i = next[ni];
+                        let p2 = self.v[p2i].p;
+                        let n2 = self.v[n2i].p;
+                        let (pv, nv) = (self.v[pi], self.v[ni]);
+                        let a = [pv.n[0] * t + pv.p[0], pv.n[1] * t + pv.p[1]];
+                        let b_pt = [nv.n[0] * t + nv.p[0], t * nv.n[1] + nv.p[1]];
+                        let crosses = match grid.as_mut() {
+                            Some(g) => {
+                                g.self_intersect(p2, a, &self.v, &next, &alive)
+                                    || g.self_intersect(a, b_pt, &self.v, &next, &alive)
+                                    || g.self_intersect(b_pt, n2, &self.v, &next, &alive)
+                            }
+                            None => {
+                                self_intersect_ring(&self.v, &next, &alive, p2, a)
+                                    || self_intersect_ring(&self.v, &next, &alive, a, b_pt)
+                                    || self_intersect_ring(&self.v, &next, &alive, b_pt, n2)
+                            }
+                        };
+                        if !crosses {
+                            let old_pi = self.v[pi].p;
+                            let old_ni = self.v[ni].p;
+                            if !a[0].is_finite()
+                                || !a[1].is_finite()
+                                || !b_pt[0].is_finite()
+                                || !b_pt[1].is_finite()
+                            {
+                                any_non_finite = true;
+                            }
+                            if let Some(g) = grid.as_mut() {
+                                g.remove_edge(p2i);
+                                g.remove_edge(pi);
+                                g.remove_edge(ku);
+                                g.remove_edge(ni);
+                            }
+                            update_bound_counts(
+                                old_pi,
+                                a,
+                                b,
+                                &mut cnt_min_x,
+                                &mut cnt_min_y,
+                                &mut cnt_max_x,
+                                &mut cnt_max_y,
+                            );
+                            update_bound_counts(
+                                old_ni,
+                                b_pt,
+                                b,
+                                &mut cnt_min_x,
+                                &mut cnt_min_y,
+                                &mut cnt_max_x,
+                                &mut cnt_max_y,
+                            );
+                            self.v[pi].p = a;
+                            self.v[ni].p = b_pt;
+                            self.v[pi].w += cost;
+                            self.v[ni].w = cost + self.v[ni].w;
+                            dirty.push(p2i);
+                            dirty.push(pi);
+                            dirty.push(ni);
+                            dirty.push(n2i);
+                            let kept = if any_non_finite {
+                                bounds_kept_scan(&self.v, &alive, ku, b)
+                            } else {
+                                let kp = self.v[ku].p;
+                                (cnt_min_x - usize::from(kp[0] <= b[0])) > 0
+                                    && (cnt_min_y - usize::from(kp[1] <= b[1])) > 0
+                                    && (cnt_max_x - usize::from(b[2] <= kp[0])) > 0
+                                    && (cnt_max_y - usize::from(b[3] <= kp[1])) > 0
+                            };
+                            if kept {
+                                let kp = self.v[ku].p;
+                                cnt_min_x -= usize::from(kp[0] <= b[0]);
+                                cnt_min_y -= usize::from(kp[1] <= b[1]);
+                                cnt_max_x -= usize::from(b[2] <= kp[0]);
+                                cnt_max_y -= usize::from(b[3] <= kp[1]);
+                                alive[ku] = false;
+                                alive_count -= 1;
+                                next[pi] = ni;
+                                prev[ni] = pi;
+                                if let Some(g) = grid.as_mut() {
+                                    g.insert_edge(p2i, self.v[p2i].p, self.v[pi].p);
+                                    g.insert_edge(pi, self.v[pi].p, self.v[ni].p);
+                                    g.insert_edge(ni, self.v[ni].p, self.v[n2i].p);
+                                }
+                                did_remove = true;
+                            }
+                            break;
+                        }
+                    } else {
+                        let pa = self.v[pi].p;
+                        let pb = self.v[ni].p;
+                        let crosses = match grid.as_mut() {
+                            Some(g) => g.self_intersect(pa, pb, &self.v, &next, &alive),
+                            None => self_intersect_ring(&self.v, &next, &alive, pa, pb),
+                        };
+                        if !crosses {
+                            self.v[pi].w += cost;
+                            self.v[ni].w = cost + self.v[ni].w;
+                            // Matches the vector-index dirty update: after removing `ku`, both
+                            // `wrap(k, n)` and `ni` map to `ni`; `pi`'s cost/normal stay as they
+                            // were while its accumulated weight `w` increases.
+                            dirty.push(ni);
+                            let kept = if any_non_finite {
+                                bounds_kept_scan(&self.v, &alive, ku, b)
+                            } else {
+                                let kp = self.v[ku].p;
+                                (cnt_min_x - usize::from(kp[0] <= b[0])) > 0
+                                    && (cnt_min_y - usize::from(kp[1] <= b[1])) > 0
+                                    && (cnt_max_x - usize::from(b[2] <= kp[0])) > 0
+                                    && (cnt_max_y - usize::from(b[3] <= kp[1])) > 0
+                            };
+                            if kept {
+                                let kp = self.v[ku].p;
+                                cnt_min_x -= usize::from(kp[0] <= b[0]);
+                                cnt_min_y -= usize::from(kp[1] <= b[1]);
+                                cnt_max_x -= usize::from(b[2] <= kp[0]);
+                                cnt_max_y -= usize::from(b[3] <= kp[1]);
+                                if let Some(g) = grid.as_mut() {
+                                    g.remove_edge(pi);
+                                    g.remove_edge(ku);
+                                }
+                                alive[ku] = false;
+                                alive_count -= 1;
+                                next[pi] = ni;
+                                prev[ni] = pi;
+                                if let Some(g) = grid.as_mut() {
+                                    g.insert_edge(pi, self.v[pi].p, self.v[ni].p);
+                                }
+                                // Refresh `pi` in the heap since `self.v[pi].w` increased.
+                                version[pi] = version[pi].wrapping_add(1);
+                                if let Some(bits) = score_bits(&self.v[pi]) {
+                                    heap.push(Reverse((bits, pi, version[pi])));
+                                }
+                                did_remove = true;
+                            }
+                            break;
+                        }
+                    }
+                    self.v[ku].cost = -1.0;
+                    version[ku] = version[ku].wrapping_add(1);
+                }
+                did_remove
+            };
             if !(target < n && removed) {
                 break;
             }
         }
+
+        // Compact surviving vertices in ascending original index order (identical to Vec::remove).
+        let mut compacted = Vec::with_capacity(alive_count);
+        for (i, v) in self.v.drain(..).enumerate() {
+            if alive[i] {
+                compacted.push(v);
+            }
+        }
+        self.v = compacted;
     }
 
     /// `path::clip_edge`: Sutherland-Hodgman against one side of the bounds.
@@ -863,6 +852,405 @@ enum Edge {
     MaxY,
 }
 
+fn dec_ring(v: &mut [Vertex], i: usize, prev_i: usize, next_i: usize, alive_count: usize) {
+    if alive_count < 3 {
+        return;
+    }
+    let prev = v[prev_i].p;
+    let cur = v[i].p;
+    let next = v[next_i].p;
+    let e1 = [prev[0] - cur[0], prev[1] - cur[1]];
+    let l1 = (e1[0] * e1[0] + e1[1] * e1[1]).sqrt();
+    let n1 = if l1 <= EPSILON {
+        [0.0, 0.0]
+    } else {
+        [-e1[1] / l1, e1[0] / l1]
+    };
+    let e2 = [cur[0] - next[0], cur[1] - next[1]];
+    let l2 = (e2[1] * e2[1] + e2[0] * e2[0]).sqrt();
+    let n2 = if l2 <= EPSILON {
+        [0.0, 0.0]
+    } else {
+        [-e2[1] / l2, e2[0] / l2]
+    };
+    let s = [n1[0] + n2[0], n1[1] + n2[1]];
+    let l = (s[1] * s[1] + s[0] * s[0]).sqrt();
+    v[i].n = if EPSILON < l {
+        [s[0] / l, s[1] / l]
+    } else {
+        [0.0, 0.0]
+    };
+}
+
+fn inf_ring(v: &mut [Vertex], i: usize, prev_i: usize, next_i: usize, alive_count: usize) {
+    if alive_count < 3 {
+        return;
+    }
+    let prev = v[prev_i].p;
+    let cur = v[i].p;
+    let next = v[next_i].p;
+    let f9 = prev[1] - next[1];
+    let f8 = next[0] - prev[0];
+    let neg = if f9 != 0.0 { f9 < 0.0 } else { f8 < 0.0 };
+    let l = cur[1] * f8 + cur[0] * f9 + (-(prev[0] * f9) - prev[1] * f8);
+    v[i].s = if l > 0.0 {
+        1
+    } else if l != 0.0 {
+        -1
+    } else if neg {
+        1
+    } else {
+        -1
+    };
+}
+
+fn cvx_cost_ring(
+    v: &mut [Vertex],
+    k: usize,
+    p2i: usize,
+    pi: usize,
+    ni: usize,
+    n2i: usize,
+    alive_count: usize,
+) {
+    if alive_count < 5 {
+        return;
+    }
+    let pv = v[pi];
+    let nv = v[ni];
+    let (pnx, pny, nnx, nny) = (pv.n[0], pv.n[1], nv.n[0], nv.n[1]);
+    let dot = pny * nny + pnx * nnx;
+    let reject = |vert: &mut Vertex| {
+        vert.cost = -1.0;
+        vert.t = 0.0;
+    };
+    if 0.0 > dot || near_ulps(dot, 0.0) || near_ulps(dot, 1.0) {
+        reject(&mut v[k]);
+        return;
+    }
+    let (px, py) = (pv.p[0], pv.p[1]);
+    let (nx, ny) = (nv.p[0], nv.p[1]);
+    let (cx, cy) = (v[k].p[0], v[k].p[1]);
+    let a = cx - px;
+    let b = cy - py;
+    let c = px - nx;
+    let d = py - ny;
+    let quad = pny * nnx - nny * pnx;
+    let lin = c * b - d * a;
+    let mid = (pny * c - d * pnx) + ((nnx - pnx) * b - (nny - pny) * a);
+    let (r1, r2);
+    if quad.abs() < EPSILON {
+        if !(mid.abs() > EPSILON) {
+            reject(&mut v[k]);
+            return;
+        }
+        r1 = lin / mid;
+        r2 = -1.0f32;
+    } else {
+        let disc = (-4.0 * quad) * lin + mid * mid;
+        if 0.0 > disc {
+            reject(&mut v[k]);
+            return;
+        }
+        let inv = 0.5 / quad;
+        let s = disc.sqrt();
+        r1 = (mid + s) * inv;
+        r2 = (mid - s) * inv;
+    }
+    let max = if r1 > r2 { r1 } else { r2 };
+    let min = if r1 < r2 { r1 } else { r2 };
+    let t = if 0.0 < r2 {
+        if 0.0 < r1 { min } else { max }
+    } else {
+        max
+    };
+    if !(t > 0.0 || t == 0.0) {
+        reject(&mut v[k]);
+        return;
+    }
+    let p2 = v[p2i].p;
+    let n2 = v[n2i].p;
+    let ax = pnx * t + px;
+    let ay = pny * t + py;
+    let bx = nnx * t + nx;
+    let by = nny * t + ny;
+    let t1 = (py - p2[1]) * (ax - p2[0]) - (p2[1] - ay) * (p2[0] - px);
+    let t2 = (py - ay) * (cx - ax) - (ay - cy) * (ax - px) + t1;
+    let t3 = (ny - cy) * (bx - cx) - (cy - by) * (cx - nx) + t2;
+    let t4 = (ny - by) * (n2[0] - bx) - (by - n2[1]) * (bx - nx) + t3;
+    v[k].cost = t4;
+    v[k].t = t;
+}
+
+fn cve_cost_ring(v: &mut [Vertex], k: usize, pi: usize, ni: usize, alive_count: usize) {
+    if alive_count < 3 {
+        return;
+    }
+    let p = v[pi].p;
+    let q = v[ni].p;
+    let c = v[k].p;
+    let cost = (c[1] - p[1]) * (q[0] - p[0]) - (p[1] - q[1]) * (p[0] - c[0]);
+    v[k].cost = if cost >= 0.0 { cost } else { -1.0 };
+    v[k].t = 0.0;
+}
+
+#[inline]
+fn segment_crosses(p: [f32; 2], q: [f32; 2], a: [f32; 2], b: [f32; 2]) -> bool {
+    if p == a || q == b || b == p || a == q {
+        return false;
+    }
+    // Fast AABB rejection before double-precision intersection math.
+    let (pmin_x, pmax_x) = if p[0] <= q[0] {
+        (p[0], q[0])
+    } else {
+        (q[0], p[0])
+    };
+    let (amin_x, amax_x) = if a[0] <= b[0] {
+        (a[0], b[0])
+    } else {
+        (b[0], a[0])
+    };
+    if pmax_x < amin_x || amax_x < pmin_x {
+        return false;
+    }
+    let (pmin_y, pmax_y) = if p[1] <= q[1] {
+        (p[1], q[1])
+    } else {
+        (q[1], p[1])
+    };
+    let (amin_y, amax_y) = if a[1] <= b[1] {
+        (a[1], b[1])
+    } else {
+        (b[1], a[1])
+    };
+    if pmax_y < amin_y || amax_y < pmin_y {
+        return false;
+    }
+    let qx = q[0] - p[0];
+    let qy = q[1] - p[1];
+    let bx = b[0] - a[0];
+    let by = b[1] - a[1];
+    let denom = (qy * bx - qx * by) as f64;
+    if EPSILON as f64 > denom.abs() {
+        return false;
+    }
+    let ax = a[0] - p[0];
+    let ay = a[1] - p[1];
+    let ua = (bx * ay - by * ax) as f64 / denom;
+    if ua > 1.0 || 0.0 > ua {
+        return false;
+    }
+    let ub = (qx * ay - qy * ax) as f64 / denom;
+    !(0.0 > ub || ub > 1.0)
+}
+
+fn self_intersect_ring(
+    v: &[Vertex],
+    next: &[usize],
+    alive: &[bool],
+    a: [f32; 2],
+    b: [f32; 2],
+) -> bool {
+    for (u, &is_alive) in alive.iter().enumerate() {
+        if !is_alive {
+            continue;
+        }
+        if segment_crosses(v[u].p, v[next[u]].p, a, b) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn update_bound_counts(
+    old_p: [f32; 2],
+    new_p: [f32; 2],
+    b: [f32; 4],
+    cnt_min_x: &mut usize,
+    cnt_min_y: &mut usize,
+    cnt_max_x: &mut usize,
+    cnt_max_y: &mut usize,
+) {
+    *cnt_min_x = *cnt_min_x + usize::from(new_p[0] <= b[0]) - usize::from(old_p[0] <= b[0]);
+    *cnt_min_y = *cnt_min_y + usize::from(new_p[1] <= b[1]) - usize::from(old_p[1] <= b[1]);
+    *cnt_max_x = *cnt_max_x + usize::from(b[2] <= new_p[0]) - usize::from(b[2] <= old_p[0]);
+    *cnt_max_y = *cnt_max_y + usize::from(b[3] <= new_p[1]) - usize::from(b[3] <= old_p[1]);
+}
+
+fn bounds_kept_scan(v: &[Vertex], alive: &[bool], skip_k: usize, b: [f32; 4]) -> bool {
+    let (mut min, mut max) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for (i, vert) in v.iter().enumerate() {
+        if i == skip_k || !alive[i] {
+            continue;
+        }
+        for a in 0..2 {
+            if !(min[a] <= vert.p[a]) {
+                min[a] = vert.p[a];
+            }
+            if !(vert.p[a] <= max[a]) {
+                max[a] = vert.p[a];
+            }
+        }
+    }
+    min[0] <= b[0] && min[1] <= b[1] && b[2] <= max[0] && b[3] <= max[1]
+}
+
+/// Uniform spatial grid of active contour edges accelerating `self_intersect` from O(V) to O(1)
+/// average while keeping exact intersection semantics.
+struct EdgeGrid {
+    dim: usize,
+    min_x: f32,
+    min_y: f32,
+    inv_cell_x: f32,
+    inv_cell_y: f32,
+    cells: Vec<Vec<u32>>,
+    overflow: Vec<u32>,
+    /// Per edge `u`: `Some([x0, y0, x1, y1])` for grid cells, `None` when in `overflow` (or absent).
+    edge_cells: Vec<EdgeSlot>,
+    visited: Vec<u32>,
+    visit_epoch: u32,
+}
+
+#[derive(Clone, Copy)]
+enum EdgeSlot {
+    Absent,
+    Cells([u8; 4]),
+    Overflow,
+}
+
+impl EdgeGrid {
+    const DIM: usize = 32;
+    const MAX_CELLS_PER_EDGE: usize = 16;
+
+    fn new(v: &[Vertex], next: &[usize], bounds: [f32; 4]) -> Self {
+        let dim = Self::DIM;
+        let span_x = (bounds[2] - bounds[0]).max(1.0);
+        let span_y = (bounds[3] - bounds[1]).max(1.0);
+        let mut grid = Self {
+            dim,
+            min_x: bounds[0],
+            min_y: bounds[1],
+            inv_cell_x: dim as f32 / span_x,
+            inv_cell_y: dim as f32 / span_y,
+            cells: vec![Vec::new(); dim * dim],
+            overflow: Vec::new(),
+            edge_cells: vec![EdgeSlot::Absent; v.len()],
+            visited: vec![0; v.len()],
+            visit_epoch: 0,
+        };
+        for u in 0..v.len() {
+            grid.insert_edge(u, v[u].p, v[next[u]].p);
+        }
+        grid
+    }
+
+    #[inline]
+    fn cell_box(&self, a: [f32; 2], b: [f32; 2]) -> Option<[u8; 4]> {
+        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+            return None;
+        }
+        let max_c = (self.dim - 1) as i32;
+        let to_cx =
+            |x: f32| (((x - self.min_x) * self.inv_cell_x).floor() as i32).clamp(0, max_c) as u8;
+        let to_cy =
+            |y: f32| (((y - self.min_y) * self.inv_cell_y).floor() as i32).clamp(0, max_c) as u8;
+        let x0 = to_cx(a[0].min(b[0]));
+        let x1 = to_cx(a[0].max(b[0]));
+        let y0 = to_cy(a[1].min(b[1]));
+        let y1 = to_cy(a[1].max(b[1]));
+        Some([x0, y0, x1, y1])
+    }
+
+    fn insert_edge(&mut self, u: usize, a: [f32; 2], b: [f32; 2]) {
+        let u32_id = u as u32;
+        if let Some(cb) = self.cell_box(a, b) {
+            let count = (cb[2] - cb[0] + 1) as usize * (cb[3] - cb[1] + 1) as usize;
+            if count <= Self::MAX_CELLS_PER_EDGE {
+                for cy in cb[1]..=cb[3] {
+                    let row = cy as usize * self.dim;
+                    for cx in cb[0]..=cb[2] {
+                        self.cells[row + cx as usize].push(u32_id);
+                    }
+                }
+                self.edge_cells[u] = EdgeSlot::Cells(cb);
+                return;
+            }
+        }
+        self.overflow.push(u32_id);
+        self.edge_cells[u] = EdgeSlot::Overflow;
+    }
+
+    fn remove_edge(&mut self, u: usize) {
+        let u32_id = u as u32;
+        match self.edge_cells[u] {
+            EdgeSlot::Absent => {}
+            EdgeSlot::Cells(cb) => {
+                for cy in cb[1]..=cb[3] {
+                    let row = cy as usize * self.dim;
+                    for cx in cb[0]..=cb[2] {
+                        let cell = &mut self.cells[row + cx as usize];
+                        if let Some(pos) = cell.iter().rposition(|&e| e == u32_id) {
+                            cell.swap_remove(pos);
+                        }
+                    }
+                }
+            }
+            EdgeSlot::Overflow => {
+                if let Some(pos) = self.overflow.iter().rposition(|&e| e == u32_id) {
+                    self.overflow.swap_remove(pos);
+                }
+            }
+        }
+        self.edge_cells[u] = EdgeSlot::Absent;
+    }
+
+    fn self_intersect(
+        &mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        v: &[Vertex],
+        next: &[usize],
+        alive: &[bool],
+    ) -> bool {
+        let Some(cb) = self.cell_box(a, b) else {
+            return self_intersect_ring(v, next, alive, a, b);
+        };
+        self.visit_epoch = self.visit_epoch.wrapping_add(1);
+        if self.visit_epoch == 0 {
+            self.visited.fill(0);
+            self.visit_epoch = 1;
+        }
+        let epoch = self.visit_epoch;
+        for &u32_id in &self.overflow {
+            let u = u32_id as usize;
+            if self.visited[u] == epoch {
+                continue;
+            }
+            self.visited[u] = epoch;
+            if segment_crosses(v[u].p, v[next[u]].p, a, b) {
+                return true;
+            }
+        }
+        for cy in cb[1]..=cb[3] {
+            let row = cy as usize * self.dim;
+            for cx in cb[0]..=cb[2] {
+                for &u32_id in &self.cells[row + cx as usize] {
+                    let u = u32_id as usize;
+                    if self.visited[u] == epoch {
+                        continue;
+                    }
+                    self.visited[u] = epoch;
+                    if segment_crosses(v[u].p, v[next[u]].p, a, b) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Approximate float equality by units in the last place (at most 10), used to compare a
 /// normals' dot product with 0 and 1.
 fn near_ulps(v: f32, to: f32) -> bool {
@@ -889,7 +1277,8 @@ pub fn make_shape(image: &Alpha, quality: f32, tolerance: u8, holes: bool, extru
     let min_area = (h * w) as f32 * 0.25;
     let mut area_sum = 0.0f32;
     let mut paths = Vec::new();
-    while let Some((verts, sign, area)) = contour(&org, &mut cur) {
+    let mut cursor = 0usize;
+    while let Some((verts, sign, area)) = contour(&org, &mut cur, &mut cursor) {
         if (sign != HOLE || holes) && (quality >= 0.0 || sign != HOLE || min_area <= area) {
             let signed = if sign == OUTER { area } else { -area };
             area_sum += signed;
@@ -1843,5 +2232,242 @@ mod tests {
             assert!(((a[0] - px) / ppu - b[0]).abs() < 1e-5, "{a:?} {b:?}");
             assert!(((a[1] - py) / ppu - b[1]).abs() < 1e-5, "{a:?} {b:?}");
         }
+    }
+
+    /// Reference O(V²) linear implementation of `Path::simplify_cost` for bit-exact equivalence checks.
+    fn simplify_cost_linear_reference(path: &mut Path, target: i32) {
+        let mut dirty: Vec<i32> = (0..path.v.len() as i32).collect();
+        loop {
+            let n = path.v.len() as i32;
+            let batch = std::mem::take(&mut dirty);
+            for &d in &batch {
+                let nu = n as usize;
+                dec_ring(&mut path.v, wrap(d, n), wrap(d - 1, n), wrap(d + 1, n), nu);
+                inf_ring(&mut path.v, wrap(d, n), wrap(d - 1, n), wrap(d + 1, n), nu);
+            }
+            for &d in &batch {
+                let k = wrap(d, n);
+                let ki = k as i32;
+                let nu = n as usize;
+                if path.v[k].s < 1 {
+                    cvx_cost_ring(
+                        &mut path.v,
+                        k,
+                        wrap(ki - 2, n),
+                        wrap(ki - 1, n),
+                        wrap(ki + 1, n),
+                        wrap(ki + 2, n),
+                        nu,
+                    );
+                } else {
+                    cve_cost_ring(&mut path.v, k, wrap(ki - 1, n), wrap(ki + 1, n), nu);
+                }
+            }
+            let self_intersect = |verts: &[Vertex], a: [f32; 2], b: [f32; 2]| -> bool {
+                let len = verts.len();
+                for i in 1..=len {
+                    let p = verts[i - 1].p;
+                    let q = verts[if i < len { i } else { 0 }].p;
+                    if p == a || q == b || b == p || a == q {
+                        continue;
+                    }
+                    let qx = q[0] - p[0];
+                    let qy = q[1] - p[1];
+                    let bx = b[0] - a[0];
+                    let by = b[1] - a[1];
+                    let denom = (qy * bx - qx * by) as f64;
+                    if EPSILON as f64 > denom.abs() {
+                        continue;
+                    }
+                    let ax = a[0] - p[0];
+                    let ay = a[1] - p[1];
+                    let ua = (bx * ay - by * ax) as f64 / denom;
+                    if ua > 1.0 || 0.0 > ua {
+                        continue;
+                    }
+                    let ub = (qx * ay - qy * ax) as f64 / denom;
+                    if 0.0 > ub || ub > 1.0 {
+                        continue;
+                    }
+                    return true;
+                }
+                false
+            };
+            let removed = if n <= 4 {
+                false
+            } else {
+                let mut res = false;
+                for attempt in 0..=n {
+                    let mut best = f32::MAX;
+                    let mut k: i32 = -1;
+                    for (i, v) in path.v.iter().enumerate() {
+                        if 0.0 <= v.cost && v.cost + v.w < best {
+                            best = v.cost + v.w;
+                            k = i as i32;
+                        }
+                    }
+                    if k < 0 {
+                        break;
+                    }
+                    let ku = k as usize;
+                    let pi = wrap(k - 1, n);
+                    let ni = wrap(k + 1, n);
+                    let cost = path.v[ku].cost;
+                    let mut try_remove = false;
+                    if path.v[ku].s < 1 {
+                        let t = path.v[ku].t;
+                        let p2 = path.v[wrap(k - 2, n)].p;
+                        let n2 = path.v[wrap(k + 2, n)].p;
+                        let (pv, nv) = (path.v[pi], path.v[ni]);
+                        let a = [pv.n[0] * t + pv.p[0], pv.n[1] * t + pv.p[1]];
+                        let b = [nv.n[0] * t + nv.p[0], t * nv.n[1] + nv.p[1]];
+                        if !self_intersect(&path.v, p2, a)
+                            && !self_intersect(&path.v, a, b)
+                            && !self_intersect(&path.v, b, n2)
+                        {
+                            path.v[pi].p = a;
+                            path.v[ni].p = b;
+                            path.v[pi].w += cost;
+                            path.v[ni].w = cost + path.v[ni].w;
+                            dirty.push(wrap(k - 2, n) as i32);
+                            dirty.push(pi as i32);
+                            dirty.push(ni as i32);
+                            dirty.push(wrap(k + 2, n) as i32);
+                            try_remove = true;
+                        }
+                    } else if !self_intersect(&path.v, path.v[pi].p, path.v[ni].p) {
+                        path.v[pi].w += cost;
+                        path.v[ni].w = cost + path.v[ni].w;
+                        dirty.push(wrap(k, n) as i32);
+                        dirty.push(ni as i32);
+                        try_remove = true;
+                    }
+                    if try_remove {
+                        let (mut min, mut max) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+                        for (i, v) in path.v.iter().enumerate() {
+                            if i == ku {
+                                continue;
+                            }
+                            for a in 0..2 {
+                                if !(min[a] <= v.p[a]) {
+                                    min[a] = v.p[a];
+                                }
+                                if !(v.p[a] <= max[a]) {
+                                    max[a] = v.p[a];
+                                }
+                            }
+                        }
+                        let b = path.bounds;
+                        if min[0] <= b[0] && min[1] <= b[1] && b[2] <= max[0] && b[3] <= max[1] {
+                            path.v.remove(ku);
+                            for d in &mut dirty {
+                                if *d > ku as i32 {
+                                    *d -= 1;
+                                }
+                            }
+                            res = true;
+                        }
+                        break;
+                    }
+                    path.v[ku].cost = -1.0;
+                    if attempt == n {
+                        break;
+                    }
+                }
+                res
+            };
+            if !(target < n && removed) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn fast_simplify_cost_and_cursor_contour_are_bit_exact_with_linear_reference() {
+        // 1) Jagged high-vertex-count star contour (> 200 fitted vertices, triggering EdgeGrid).
+        let (w, h) = (256usize, 256usize);
+        let mut alpha = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - 128.0;
+                let dy = y as f32 - 128.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let ang = dy.atan2(dx);
+                let wave = 72.0 + 34.0 * (ang * 19.0).sin() + 14.0 * (ang * 37.0).cos();
+                if r <= wave && r >= 18.0 {
+                    alpha[y * w + x] = 255;
+                }
+            }
+        }
+        let img = Alpha {
+            width: w,
+            height: h,
+            alpha: &alpha,
+        };
+        let org = corner_mask(&img, 10, 1);
+        let mut cur = org.clone();
+        let mut cursor = 0usize;
+        let mut tested_large = false;
+        while let Some((verts, sign, _)) = contour(&org, &mut cur, &mut cursor) {
+            let base = Path::new(verts, w as i32, h as i32, sign, 1.0);
+            if base.org.len() > 96 {
+                tested_large = true;
+            }
+            for quality in [0.0f32, 0.25, 0.5, 0.75, 0.95, 1.0] {
+                let mut fast = base.clone();
+                let mut slow = base.clone();
+                fast.v = fast.org.clone();
+                slow.v = slow.org.clone();
+                let n = fast.v.len() as i32;
+                let target = (((1.0 - quality) * n as f32) as i32).max(5);
+                fast.simplify_cost(target);
+                simplify_cost_linear_reference(&mut slow, target);
+                assert_eq!(
+                    fast.v.len(),
+                    slow.v.len(),
+                    "len mismatch for orig={} quality={quality}",
+                    base.org.len()
+                );
+                for (fv, sv) in fast.v.iter().zip(&slow.v) {
+                    assert_eq!(
+                        fv.p.map(f32::to_bits),
+                        sv.p.map(f32::to_bits),
+                        "vertex mismatch for orig={} quality={quality}",
+                        base.org.len()
+                    );
+                }
+            }
+        }
+        assert!(tested_large, "test contour must exceed EdgeGrid threshold");
+
+        // 2) Dense 8x8 multi-island sprite sheet exercising monotonic contour cursor.
+        let mut sheet = vec![0u8; 256 * 256];
+        for gy in 0..8 {
+            for gx in 0..8 {
+                let cx = gx * 32 + 16;
+                let cy = gy * 32 + 16;
+                for y in cy - 10..=cy + 10 {
+                    for x in cx - 10..=cx + 10 {
+                        let dx = (x as i32 - cx as i32) as f32;
+                        let dy = (y as i32 - cy as i32) as f32;
+                        if dx * dx + dy * dy <= 81.0 {
+                            sheet[y * 256 + x] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        let shape = make_shape(
+            &Alpha {
+                width: 256,
+                height: 256,
+                alpha: &sheet,
+            },
+            -1.0,
+            10,
+            true,
+            1,
+        );
+        assert_eq!(shape.paths.len(), 64);
     }
 }
