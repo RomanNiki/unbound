@@ -396,7 +396,7 @@ namespace Unbound.Runtime
             readonly WriteTarget m_Target;
             SortedDictionary<long, YTextDocument> m_Out = new SortedDictionary<long, YTextDocument>();
             readonly Dictionary<long, YTextDocument> m_Source = new Dictionary<long, YTextDocument>();
-            // O(1) index of stripped source documents by (m_PrefabInstance fileId, m_CorrespondingSourceObject fileId, lowercased guid or "").
+            // O(1) index of stripped source documents by (m_PrefabInstance fileId, m_CorrespondingSourceObject fileId, lowercased guid or null).
             readonly Dictionary<(long PiId, long SourceFileId, string SourceGuid), long> m_SourceStripped = new Dictionary<(long, long, string), long>();
             HashSet<long> m_LoadedInstanceIds;
             /// <summary>The file ids of every object written (Unbound's and the file's).</summary>

@@ -45,7 +45,7 @@ namespace UnityEditor
             var sceneGuid = AssetDatabase.AssetPathToGUID(scenePath);
             bool hasGuid = !string.IsNullOrEmpty(sceneGuid);
             guid = hasGuid ? new GUID(sceneGuid) : default;
-            s_CachedScenePathVersion = ver;
+            s_CachedScenePathVersion = AssetDatabase.PathTableVersion;
             s_CachedScenePath = scenePath;
             s_CachedSceneGuid = guid;
             s_CachedSceneHasGuid = hasGuid;
@@ -122,18 +122,17 @@ namespace UnityEditor
                     return cached;
                 }
             }
-            int type;
             try
             {
                 var kind = AssetDatabaseRuntime.Info(guid)?.Kind;
-                type = kind == "yaml" || kind == "prefab" ? 3 : 1;
+                int type = kind == "yaml" || kind == "prefab" ? 3 : 1;
+                if (cacheable) s_AssetTypeCache[guid] = type;
+                return type;
             }
             catch (Exception)
             {
-                type = 3;
+                return 3;
             }
-            if (cacheable) s_AssetTypeCache[guid] = type;
-            return type;
         }
 
         public override string ToString() =>

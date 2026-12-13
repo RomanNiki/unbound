@@ -237,6 +237,7 @@ namespace UnityEditor
                 s_Entries.Remove(old);
                 s_ByPath.Remove(path);
                 if (s_ByGuid.TryGetValue(old.Guid, out var same) && same == old) s_ByGuid.Remove(old.Guid);
+                BumpPathTableVersion();
             }
             if (asset == null || string.IsNullOrEmpty(asset.Guid)) return;
             if (s_ByGuid.TryGetValue(asset.Guid, out var moved))
