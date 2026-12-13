@@ -13,7 +13,9 @@ lz4_flex = "0.14"
 # byte-for-byte as Unity 6000.0.71f1 Editor compresses them; enabled by desktop `unbound-assets`).
 lz4-sys = { version = "1.11", optional = true }
 # Optional C liblzma (xz-utils) for fast UnityFS LZMA AssetBundle decompression on desktop.
-liblzma = { version = "0.4", optional = true }
+# Always build the bundled 0BSD C sources statically so portable release archives never link a
+# runner's Homebrew/system liblzma shared library.
+liblzma = { version = "0.4", features = ["static"], optional = true }
 # Optional rayon for parallel multi-block LZ4/uncompressed decompression and parallel CRC-32.
 rayon = { workspace = true, optional = true }
 lzma-rs = "0.3"

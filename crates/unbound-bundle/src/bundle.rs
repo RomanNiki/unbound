@@ -355,7 +355,13 @@ fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> 
         use std::io::{Read, Seek, SeekFrom};
         let mut handle = file.try_clone()?;
         handle.seek(SeekFrom::Start(offset))?;
-        handle.read_exact(buf).context("truncated bundle")
+        handle.read_exact(buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                anyhow::anyhow!("truncated bundle")
+            } else {
+                e.into()
+            }
+        })
     }
 }
 
@@ -646,6 +652,7 @@ enum ChunkSource {
 }
 
 impl ChunkSource {
+    #[cfg(unix)]
     fn read_exact_at(&self, rel_offset: u64, dst: &mut [u8]) -> Result<()> {
         match self {
             #[cfg(unix)]
@@ -779,21 +786,22 @@ impl ChunkedArchive {
         if span >= 4 {
             let stored_start = self.block_stored_offsets[first];
             let stored_end = self.block_stored_offsets[last] + u64::from(self.blocks[last].stored);
-            let stored_len =
-                usize::try_from(stored_end - stored_start).context("bundle read size overflow")?;
-            let owned_raw;
-            let raw_slice: &[u8] = match &self.source {
-                ChunkSource::Memory(bytes) => bytes
-                    .get(stored_start as usize..stored_end as usize)
-                    .context("truncated bundle")?,
+            let raw_storage: Cow<'_, [u8]> = match &self.source {
+                ChunkSource::Memory(bytes) => Cow::Borrowed(
+                    bytes
+                        .get(stored_start as usize..stored_end as usize)
+                        .context("truncated bundle")?,
+                ),
                 #[cfg(unix)]
                 ChunkSource::File { .. } => {
+                    let stored_len = usize::try_from(stored_end - stored_start)
+                        .context("bundle read size overflow")?;
                     let mut buf = vec![0u8; stored_len];
                     self.source.read_exact_at(stored_start, &mut buf)?;
-                    owned_raw = buf;
-                    &owned_raw
+                    Cow::Owned(buf)
                 }
             };
+            let raw_slice: &[u8] = &raw_storage;
 
             let mut out = vec![0u8; size];
             let first_block_start = self.block_uncompressed_offsets[first];
@@ -1019,7 +1027,10 @@ impl Archive {
                 .iter()
                 .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
         #[cfg(not(unix))]
-        let can_lazy = false;
+        let can_lazy = {
+            let _ = total_uncompressed;
+            false
+        };
 
         if can_lazy {
             #[cfg(unix)]
@@ -2185,7 +2196,10 @@ mod crc_tests {
         let lazy_file = Archive::open_file(&file_path, offset, 0).unwrap();
         let eager_file = Archive::open_file(&file_path, offset, crc).unwrap();
         let lazy_mem = Archive::open_bytes(Arc::from(raw_archive.as_slice()), 0).unwrap();
+        #[cfg(unix)]
         assert!(matches!(lazy_file.storage, ArchiveStorage::Chunked(_)));
+        #[cfg(not(unix))]
+        assert!(matches!(lazy_file.storage, ArchiveStorage::Eager(_)));
         assert!(matches!(eager_file.storage, ArchiveStorage::Eager(_)));
         assert!(matches!(lazy_mem.storage, ArchiveStorage::Chunked(_)));
 
