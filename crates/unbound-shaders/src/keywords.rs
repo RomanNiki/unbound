@@ -174,26 +174,45 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
                 out.push(d);
             }
             "multi_compile_particles" => out.push(set(&["SOFTPARTICLES_ON"], Group::Builtin)),
-            "multi_compile_fwdbase"
-            | "multi_compile_fwdbasealpha"
-            | "multi_compile_fwdbase_fullshadows" => {
+            "multi_compile_fwdbase" | "multi_compile_fwdbasealpha" => {
                 let mut d = light(&FWDBASE);
+                let mut no_lightmap = false;
+                let mut no_shadow = false;
                 for option in rest {
                     match option.as_str() {
                         "nodirlightmap" => d.keywords.retain(|k| k != "DIRLIGHTMAP_COMBINED"),
                         "noshadowmask" => d.keywords.retain(|k| k != "SHADOWS_SHADOWMASK"),
+                        "nodynlightmap" => d.keywords.retain(|k| k != "DYNAMICLIGHTMAP_ON"),
+                        "novertexlight" => d.keywords.retain(|k| k != "VERTEXLIGHT_ON"),
+                        "noshadow" => {
+                            no_shadow = true;
+                            d.keywords
+                                .retain(|k| k != "SHADOWS_SHADOWMASK" && k != "SHADOWS_SCREEN");
+                        }
                         "nolightmap" => {
+                            no_lightmap = true;
                             d.keywords.retain(|k| k != "LIGHTMAP_ON");
-                            move_keyword_after(
-                                &mut d.keywords,
-                                "LIGHTMAP_SHADOW_MIXING",
-                                "SHADOWS_SCREEN",
-                            );
                         }
                         _ => bail!("multi_compile_fwdbase option `{option}` is not measured"),
                     }
                 }
+                if no_lightmap {
+                    if no_shadow {
+                        d.keywords.retain(|k| k != "LIGHTMAP_SHADOW_MIXING");
+                    } else {
+                        move_keyword_after(
+                            &mut d.keywords,
+                            "LIGHTMAP_SHADOW_MIXING",
+                            "SHADOWS_SCREEN",
+                        );
+                    }
+                }
                 out.push(d);
+            }
+            "multi_compile_fwdbase_fullshadows" => {
+                // Unity 6000.0.71f1 ignores trailing options on `multi_compile_fwdbase_fullshadows`
+                // and declares the full forward-base keyword set (tests/projects/surfaceshaderoptions).
+                out.push(light(&FWDBASE));
             }
             "multi_compile_fwdadd" => out.push(light(&FWDADD)),
             "multi_compile_fwdadd_fullshadows" => {
@@ -427,11 +446,15 @@ impl Space {
                     }
                     if no_lightmap {
                         d.keywords.retain(|k| k != "LIGHTMAP_ON");
-                        move_keyword_after(
-                            &mut d.keywords,
-                            "LIGHTMAP_SHADOW_MIXING",
-                            "SHADOWS_SCREEN",
-                        );
+                        if no_shadow {
+                            d.keywords.retain(|k| k != "LIGHTMAP_SHADOW_MIXING");
+                        } else {
+                            move_keyword_after(
+                                &mut d.keywords,
+                                "LIGHTMAP_SHADOW_MIXING",
+                                "SHADOWS_SCREEN",
+                            );
+                        }
                     }
                     if has("novertexlights") {
                         d.keywords.retain(|k| k != "VERTEXLIGHT_ON");

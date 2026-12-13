@@ -3801,6 +3801,105 @@ void surf (Input IN, inout SurfaceOutput o) { o.Albedo = tex2D(_MainTex, IN.uv_M
         assert!(uses(&c, u), "{u}");
     }
 
+    // ShadowCaster pass generation: 2-arg vertex modifier + custom alphatest property + addshadow
+    // compiles cleanly under both directional (SHADOWS_DEPTH) and point-light (SHADOWS_CUBE)
+    // shadow variants without colliding with V2F_SHADOW_CASTER's TEXCOORD0.
+    let sc_src = r#"
+#pragma surface surf Lambert vertex:vertex_surface alphatest:_MyCut addshadow
+sampler2D _MainTex;
+float _Offset;
+float _VAlpha;
+struct Input { float2 uv_MainTex; float vAlpha; };
+void vertex_surface (inout appdata_full v, out Input o)
+{
+    UNITY_INITIALIZE_OUTPUT(Input, o);
+    v.vertex.x += _Offset;
+    o.vAlpha = _VAlpha;
+}
+void surf (Input IN, inout SurfaceOutput o)
+{
+    o.Albedo = tex2D(_MainTex, IN.uv_MainTex).rgb;
+    o.Alpha = IN.vAlpha;
+}
+"#;
+    let mut sc_prog = program(sc_src, true);
+    sc_prog.light_mode = Some("ShadowCaster".into());
+    for kw in ["SHADOWS_DEPTH", "SHADOWS_CUBE"] {
+        let compiled = compiler
+            .compile(&sc_prog, &[kw.to_string()], false)
+            .unwrap_or_else(|e| panic!("ShadowCaster {kw} failed: {e:#}"));
+        for u in ["_Offset", "_VAlpha", "_MyCut"] {
+            assert!(uses(&compiled, u), "ShadowCaster {kw} missing {u}");
+        }
+    }
+
+    // 1-arg vertex modifier with appdata_base + addshadow + nofog + nolightmap compiles in
+    // both ForwardBase and ShadowCaster without fog or lightmap uniforms.
+    let sc1_src = r#"
+#pragma surface surf Lambert vertex:vertex_surface addshadow nofog nolightmap keepalpha
+fixed4 _Color;
+float _Offset;
+struct Input { float2 uv_MainTex; };
+void vertex_surface (inout appdata_base v) { v.vertex.x += _Offset; }
+void surf (Input IN, inout SurfaceOutput o)
+{
+    o.Albedo = _Color.rgb;
+    o.Alpha = _Color.a;
+}
+"#;
+    let mut sc1_fwd = program(sc1_src, true);
+    sc1_fwd.light_mode = Some("ForwardBase".into());
+    let fwd_c = compiler
+        .compile(
+            &sc1_fwd,
+            &["FOG_LINEAR".to_string(), "LIGHTMAP_ON".to_string()],
+            false,
+        )
+        .unwrap();
+    assert!(uses(&fwd_c, "_Offset"));
+    assert!(!uses(&fwd_c, "unity_FogParams"), "nofog must suppress fog");
+    assert!(
+        !uses(&fwd_c, "unity_LightmapST"),
+        "nolightmap must suppress lightmaps"
+    );
+    let mut sc1_shad = program(sc1_src, true);
+    sc1_shad.light_mode = Some("ShadowCaster".into());
+    let shad_c = compiler
+        .compile(&sc1_shad, &["SHADOWS_DEPTH".to_string()], false)
+        .unwrap();
+    assert!(uses(&shad_c, "_Offset"));
+
+    // Control: multi_compile_fwdbase_fullshadows ignores trailing options in Pragmas::read.
+    let fwdbase_full = Pragmas::read(&[preprocess::Pragma {
+        words: words(&[
+            "multi_compile_fwdbase_fullshadows",
+            "nolightmap",
+            "noshadow",
+        ]),
+    }]);
+    assert!(
+        fwdbase_full
+            .keyword_sets
+            .iter()
+            .any(|(set, _)| set.iter().any(|k| k == "LIGHTMAP_ON"))
+    );
+    assert!(
+        fwdbase_full
+            .keyword_sets
+            .iter()
+            .any(|(set, _)| set.iter().any(|k| k == "SHADOWS_SCREEN"))
+    );
+    // Control: multi_compile_fwdbase nolightmap noshadow omits LIGHTMAP_SHADOW_MIXING.
+    let fwdbase_stripped = Pragmas::read(&[preprocess::Pragma {
+        words: words(&["multi_compile_fwdbase", "nolightmap", "noshadow"]),
+    }]);
+    assert!(
+        !fwdbase_stripped
+            .keyword_sets
+            .iter()
+            .any(|(set, _)| set.iter().any(|k| k == "LIGHTMAP_SHADOW_MIXING"))
+    );
+
     // The Standard lighting model reflects the reflection cube (a probe's, else the default
     // reflection), as Unity's generated pass does, not the sky's average color.
     let metal = r#"

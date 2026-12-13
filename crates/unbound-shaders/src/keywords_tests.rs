@@ -425,12 +425,21 @@ fn measured_surface_options_match_editor_keywords_and_passes() {
     assert_eq!(passes, 4);
     assert!(!kws.iter().any(|k| k == "VERTEXLIGHT_ON"));
 
-    // Direct multi_compile_fwdbase_fullshadows and multi_compile_fwdbase nolightmap/noshadowmask.
+    // Direct multi_compile_fwdbase_fullshadows and multi_compile_fwdbase options.
     let mut fwd_full = Space::shader();
     fwd_full
         .add_program(&pragmas("#pragma multi_compile_fwdbase_fullshadows"))
         .unwrap();
     assert_eq!(names(&fwd_full.keywords)[4..], FWDBASE);
+
+    // Control: multi_compile_fwdbase_fullshadows ignores trailing options (Unity 6000.0.71f1).
+    let mut fwd_full_opts = Space::shader();
+    fwd_full_opts
+        .add_program(&pragmas(
+            "#pragma multi_compile_fwdbase_fullshadows nolightmap nodirlightmap noshadow",
+        ))
+        .unwrap();
+    assert_eq!(names(&fwd_full_opts.keywords)[4..], FWDBASE);
 
     let mut fwd_nolm = Space::shader();
     fwd_nolm
@@ -461,6 +470,78 @@ fn measured_surface_options_match_editor_keywords_and_passes() {
             .any(|k| k.name == "SHADOWS_SHADOWMASK")
     );
     assert!(fwd_nosm.keywords.iter().any(|k| k.name == "LIGHTMAP_ON"));
+
+    let mut fwd_nodyn = Space::shader();
+    fwd_nodyn
+        .add_program(&pragmas("#pragma multi_compile_fwdbase nodynlightmap"))
+        .unwrap();
+    assert!(
+        !fwd_nodyn
+            .keywords
+            .iter()
+            .any(|k| k.name == "DYNAMICLIGHTMAP_ON")
+    );
+    assert!(fwd_nodyn.keywords.iter().any(|k| k.name == "LIGHTMAP_ON"));
+
+    let mut fwd_noshad = Space::shader();
+    fwd_noshad
+        .add_program(&pragmas("#pragma multi_compile_fwdbase noshadow"))
+        .unwrap();
+    assert_eq!(
+        names(&fwd_noshad.keywords)[4..],
+        [
+            "DIRECTIONAL",
+            "LIGHTPROBE_SH",
+            "DYNAMICLIGHTMAP_ON",
+            "LIGHTMAP_ON",
+            "LIGHTMAP_SHADOW_MIXING",
+            "DIRLIGHTMAP_COMBINED",
+            "VERTEXLIGHT_ON",
+        ]
+    );
+
+    let mut fwd_novl = Space::shader();
+    fwd_novl
+        .add_program(&pragmas("#pragma multi_compile_fwdbase novertexlight"))
+        .unwrap();
+    assert!(!fwd_novl.keywords.iter().any(|k| k.name == "VERTEXLIGHT_ON"));
+    assert!(fwd_novl.keywords.iter().any(|k| k.name == "SHADOWS_SCREEN"));
+
+    // Control: nolightmap + noshadow removes LIGHTMAP_SHADOW_MIXING too (neither lightmaps nor
+    // shadows remain), matching Unity 6000.0.71f1.
+    let mut fwd_nolm_noshad = Space::shader();
+    fwd_nolm_noshad
+        .add_program(&pragmas(
+            "#pragma multi_compile_fwdbase nolightmap noshadow",
+        ))
+        .unwrap();
+    assert_eq!(
+        names(&fwd_nolm_noshad.keywords)[4..],
+        [
+            "DIRECTIONAL",
+            "LIGHTPROBE_SH",
+            "DYNAMICLIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "VERTEXLIGHT_ON",
+        ]
+    );
+
+    // Control: multi_compile_fwdbasealpha noshadow matches multi_compile_fwdbase noshadow.
+    let mut fwd_alpha_noshad = Space::shader();
+    fwd_alpha_noshad
+        .add_program(&pragmas("#pragma multi_compile_fwdbasealpha noshadow"))
+        .unwrap();
+    assert_eq!(
+        names(&fwd_alpha_noshad.keywords),
+        names(&fwd_noshad.keywords)
+    );
+
+    // Control: alpha:fade + nolightmap drops LIGHTMAP_SHADOW_MIXING as well.
+    let (passes_af_nolm, kws_af_nolm) = run(&["alpha:fade", "nolightmap"]);
+    assert_eq!(passes_af_nolm, 2);
+    assert!(!kws_af_nolm.iter().any(|k| k == "LIGHTMAP_SHADOW_MIXING"));
+    assert!(!kws_af_nolm.iter().any(|k| k == "LIGHTMAP_ON"));
+    assert!(!kws_af_nolm.iter().any(|k| k == "SHADOWS_SCREEN"));
 
     // Custom lighting model without Lighting<Model>_Deferred omits Deferred and UNITY_HDR_ON,
     // while one with Lighting<Model>_Deferred keeps both.
@@ -513,7 +594,7 @@ fn unmeasured_surface_options_and_lightpass_order_are_rejected() {
 
 #[test]
 fn unmeasured_fwdbase_options_never_publish_a_partial_set() {
-    for option in ["nodynlightmap", "noshadow", "novertexlight", "other"] {
+    for option in ["nolppv", "other"] {
         let mut space = Space::shader();
         assert!(
             space
