@@ -88,7 +88,7 @@ static class Program
             Scope = scope,
             ReferenceImplAssemblies = referenceImpls,
             Log = message => Console.Error.WriteLine($"Unbound.StubGen: {message}"),
-            BuildNoStubsAssembly = () => BuildNoStubs(dotnetExe, implProject, family, noStubsDll, unboundTarget, noStubsDirName),
+            BuildNoStubsAssembly = () => BuildNoStubs(dotnetExe, implProject, family, noStubsDll, unboundTarget, noStubsDirName, referenceImpls),
         });
 
         if (verbose)
@@ -101,7 +101,14 @@ static class Program
         return 0;
     }
 
-    static string BuildNoStubs(string dotnetExe, string implProject, string family, string expectedDll, string? unboundTarget, string? noStubsDirName)
+    static string BuildNoStubs(
+        string dotnetExe,
+        string implProject,
+        string family,
+        string expectedDll,
+        string? unboundTarget,
+        string? noStubsDirName,
+        System.Collections.Generic.IReadOnlyList<string> referenceImpls)
     {
         var psi = new ProcessStartInfo
         {
@@ -119,10 +126,13 @@ static class Program
         psi.ArgumentList.Add("-clp:ErrorsOnly");
         psi.ArgumentList.Add("-nr:false");
         psi.ArgumentList.Add("-p:UnboundNoStubs=true");
+        psi.ArgumentList.Add("-p:UnboundSkipStubGen=true");
         psi.ArgumentList.Add($"-p:UnboundNoStubsProject={Path.GetFileNameWithoutExtension(implProject)}");
         if (!string.IsNullOrWhiteSpace(noStubsDirName))
             psi.ArgumentList.Add($"-p:UnboundNoStubsDirName={noStubsDirName}");
         psi.ArgumentList.Add($"-p:UnboundStubFamily={family}");
+        if (referenceImpls.Count > 0 && File.Exists(referenceImpls[0]))
+            psi.ArgumentList.Add($"-p:UnboundPrebuiltEngineDll={Path.GetFullPath(referenceImpls[0])}");
         if (!string.IsNullOrWhiteSpace(unboundTarget))
         {
             var fullTarget = Path.GetFullPath(unboundTarget);

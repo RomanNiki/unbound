@@ -35,12 +35,12 @@
                       OutputItemType="UnboundStubGen"
                       GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishTrimmed;PublishSingleFile;PublishAot;PublishReadyToRun;TrimMode"
                       SetConfiguration="Configuration=Release"
-                      Condition="'$(_UnboundIsNoStubs)' != 'true'" />
+                      Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(UnboundSkipStubGen)' != 'true'" />
   </ItemGroup>
 
   <Target Name="UnboundGenerateStubs"
           DependsOnTargets="ResolveProjectReferences"
-          Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+          Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(UnboundSkipStubGen)' != 'true' and '$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
       <_UnboundDotnet Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_UnboundDotnet>
       <_UnboundDotnet Condition="'$(_UnboundDotnet)' == ''">dotnet</_UnboundDotnet>

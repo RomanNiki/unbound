@@ -23,10 +23,18 @@
   <ItemGroup>
     <!-- Always compile against the full UnityEngine.CoreModule (with engine stubs) even during
          UnityEditor's own UnboundNoStubs=true pass, so editor hand-written code can reference
-         generated UnityEngine types and Unbound.StubGen can resolve them. -->
+         generated UnityEngine types and Unbound.StubGen can resolve them. When Unbound.StubGen
+         already resolved a prebuilt UnityEngine.CoreModule reference assembly, bind it directly
+         so the nested no-stubs build never recursively rebuilds Unbound.StubGen over itself. -->
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj"
                       GlobalPropertiesToRemove="UnboundNoStubs;UnboundNoStubsDirName;UnboundNoStubsProject"
-                      AdditionalProperties="UnboundNoStubs=false" />
+                      AdditionalProperties="UnboundNoStubs=false"
+                      Condition="'$(_UnboundIsNoStubs)' != 'true' or '$(UnboundPrebuiltEngineDll)' == ''" />
+    <Reference Include="UnityEngine.CoreModule"
+               Condition="'$(_UnboundIsNoStubs)' == 'true' and '$(UnboundPrebuiltEngineDll)' != ''">
+      <HintPath>$(UnboundPrebuiltEngineDll)</HintPath>
+      <Private>false</Private>
+    </Reference>
     <ProjectReference Include="../Unbound.ReaderFields/Unbound.ReaderFields.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <ProjectReference Include="../Unbound.StubGen/Unbound.StubGen.csproj"
                       ReferenceOutputAssembly="false"
@@ -35,12 +43,12 @@
                       OutputItemType="UnboundStubGen"
                       GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishTrimmed;PublishSingleFile;PublishAot;PublishReadyToRun;TrimMode"
                       SetConfiguration="Configuration=Release"
-                      Condition="'$(_UnboundIsNoStubs)' != 'true'" />
+                      Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(UnboundSkipStubGen)' != 'true'" />
   </ItemGroup>
 
   <Target Name="UnboundGenerateStubs"
           DependsOnTargets="ResolveProjectReferences"
-          Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+          Condition="'$(_UnboundIsNoStubs)' != 'true' and '$(UnboundSkipStubGen)' != 'true' and '$(DesignTimeBuild)' != 'true'">
     <PropertyGroup>
       <_UnboundDotnet Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_UnboundDotnet>
       <_UnboundDotnet Condition="'$(_UnboundDotnet)' == ''">dotnet</_UnboundDotnet>

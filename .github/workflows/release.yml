@@ -38,6 +38,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
+      UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
     steps:
       # tests/ holds the probe projects (over a gigabyte); the release build embeds its profile
       # tables from data/profiles/ and needs nothing under tests/ (verified by
@@ -59,7 +60,10 @@ jobs:
 
       - name: Free disk space
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: |
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+          wait
       - name: Install system packages
         if: runner.os == 'Linux'
         run: |
@@ -89,6 +93,13 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ matrix.platform }}-${{ hashFiles('managed/**/*.csproj', 'managed/Directory.Build.props') }}
+          restore-keys: |
+            nuget-${{ matrix.platform }}-
       - name: Install the Rust toolchain (rust-toolchain.toml)
         if: runner.os != 'Windows'
         shell: bash
@@ -100,15 +111,28 @@ jobs:
           rustup toolchain install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
+      - name: Cache Rust & native build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.platform }}
+          cache-all-crates: true
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+      - name: Cache Unity 6000.0 API reference
+        id: unity-ref-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.UNBOUND_CACHE }}/editors
+          key: unity-ref-${{ matrix.platform }}-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
 
       - name: Fetch Unity 6000.0 API reference
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && steps.unity-ref-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
         run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
       - name: Fetch Unity 6000.0 API reference (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.unity-ref-cache.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
