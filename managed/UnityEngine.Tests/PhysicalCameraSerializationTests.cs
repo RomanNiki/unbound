@@ -235,6 +235,7 @@ namespace UnityEngine.Tests
             finally
             {
                 Screen.Update(prevW, prevH);
+                Screen.ConsumeSizeChanged();
                 rt.Release();
                 Object.DestroyImmediate(rt);
                 Object.DestroyImmediate(go);

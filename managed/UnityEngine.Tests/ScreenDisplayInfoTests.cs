@@ -11,6 +11,7 @@ namespace UnityEngine.Tests
     /// without a display they keep Unbound's constants and warn once. The host is a stand-in.
     /// Docs (6000.0): currentResolution is the desktop's resolution in windowed mode; resolutions
     /// differ from the Editor's standard-size choices. Density is supplied by the host.</summary>
+    [Collection("Frames")]
     public class ScreenDisplayInfoTests : IDisposable
     {
         readonly List<string> m_Requests = new List<string>();

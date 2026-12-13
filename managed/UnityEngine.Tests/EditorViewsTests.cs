@@ -9,6 +9,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public class EditorViewsTests
     {
         sealed class CapturingLogHandler : ILogHandler
@@ -142,26 +143,33 @@ namespace UnityEngine.Tests
             var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
             var prevMain = (MainView)mainField.GetValue(null);
             var existingToolbar = Toolbar.get;
-            mainField.SetValue(null, null);
-            MainView.Open();
-            var openedMain = (MainView)mainField.GetValue(null);
-            var openedToolbar = Toolbar.get;
-            Assert.NotNull(openedToolbar);
-            Assert.NotNull(openedToolbar.windowBackend);
-            Assert.Equal(new Vector2(875f, 300f), openedToolbar.parent.minSize);
-            Assert.Equal(new Vector2(10000f, 10000f), openedToolbar.parent.maxSize);
-            Assert.True(openedToolbar.eventInterests.wantsLessLayoutEvents);
-            // MainView.Open() uses internal helpers so startup emits no GUIView setter or MainView.Awake warnings.
-            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.native", StringComparison.Ordinal));
-            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.MainView.Awake.wantsToQuit", StringComparison.Ordinal));
-
-            var guiView = ScriptableObject.CreateInstance<GUIView>();
-            var mainView = ScriptableObject.CreateInstance<MainView>();
-            var toolbar = ScriptableObject.CreateInstance<Toolbar>();
-            var dockView = ScriptableObject.CreateInstance<View>();
-            var statusView = ScriptableObject.CreateInstance<View>();
+            MainView openedMain = null;
+            Toolbar openedToolbar = null;
+            GUIView guiView = null;
+            MainView mainView = null;
+            Toolbar toolbar = null;
+            View dockView = null;
+            View statusView = null;
             try
             {
+                mainField.SetValue(null, null);
+                MainView.Open();
+                openedMain = (MainView)mainField.GetValue(null);
+                openedToolbar = Toolbar.get;
+                Assert.NotNull(openedToolbar);
+                Assert.NotNull(openedToolbar.windowBackend);
+                Assert.Equal(new Vector2(875f, 300f), openedToolbar.parent.minSize);
+                Assert.Equal(new Vector2(10000f, 10000f), openedToolbar.parent.maxSize);
+                Assert.True(openedToolbar.eventInterests.wantsLessLayoutEvents);
+                // MainView.Open() uses internal helpers so startup emits no GUIView setter or MainView.Awake warnings.
+                Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.native", StringComparison.Ordinal));
+                Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.MainView.Awake.wantsToQuit", StringComparison.Ordinal));
+
+                guiView = ScriptableObject.CreateInstance<GUIView>();
+                mainView = ScriptableObject.CreateInstance<MainView>();
+                toolbar = ScriptableObject.CreateInstance<Toolbar>();
+                dockView = ScriptableObject.CreateInstance<View>();
+                statusView = ScriptableObject.CreateInstance<View>();
                 Assert.Equal(HideFlags.DontSave, guiView.hideFlags);
                 Assert.Equal(1, guiView.antiAliasing);
 #pragma warning disable CS0618
@@ -296,9 +304,11 @@ namespace UnityEngine.Tests
             {
                 mainField.SetValue(null, prevMain);
                 Toolbar.get = existingToolbar;
+                if (openedToolbar != null && !ReferenceEquals(openedToolbar, existingToolbar))
+                    Object.DestroyImmediate(openedToolbar, true);
                 if (openedMain != null) Object.DestroyImmediate(openedMain, true);
-                Object.DestroyImmediate(guiView);
-                Object.DestroyImmediate(mainView); // cascades to toolbar, dockView, statusView
+                if (guiView != null) Object.DestroyImmediate(guiView);
+                if (mainView != null) Object.DestroyImmediate(mainView); // cascades to toolbar, dockView, statusView
                 Debug.unityLogger.logHandler = prevHandler;
             }
             Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.OnDestroy.close", StringComparison.Ordinal));

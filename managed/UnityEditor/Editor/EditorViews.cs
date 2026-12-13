@@ -1058,7 +1058,13 @@ namespace UnityEditor
         /// <summary>Creates the main window and its toolbar, the size of the game window.</summary>
         internal static void Open()
         {
-            if (s_Main != null) return;
+            if (s_Main != null)
+            {
+                s_Main.SetPositionInternal(new Rect(0f, 0f, Screen.width, Screen.height));
+                if (Toolbar.get != null && ReferenceEquals(Toolbar.get.parent, s_Main))
+                    Toolbar.get.SetPositionInternal(new Rect(0f, 0f, Screen.width, kToolbarHeight));
+                return;
+            }
             using (ObjectRegistry.AsAssets())
             {
                 s_Main = (MainView)CreateInstanceWithoutCallbacks(typeof(MainView));

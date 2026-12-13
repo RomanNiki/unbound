@@ -15,6 +15,7 @@ namespace UnityEngine.Tests
     /// of the Editor's toolbar document. Also the reader of the Editor's serialized UXML documents
     /// the toolbar's document comes from.
     /// </summary>
+    [Collection("Frames")]
     public sealed class MainToolbarTests
     {
         const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -91,47 +92,87 @@ namespace UnityEngine.Tests
         [Fact]
         public void ToolbarExtensionsReachTheZonesThroughTheToolbarsRoot()
         {
-            MainView.Open();
-            Toolbar.get.CreateContents(Read(ToolbarDocument));
-            // What toolbar extensions do: find the toolbar, read its root by reflection, add to its zones.
-            var toolbarType = typeof(Editor).Assembly.GetType("UnityEditor.Toolbar");
-            Assert.NotNull(toolbarType);
-            var toolbars = Resources.FindObjectsOfTypeAll(toolbarType);
-            Assert.Contains(Toolbar.get, toolbars);
-            var field = toolbarType.GetField("m_Root", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.Equal(typeof(VisualElement), field.FieldType);
-            var root = field.GetValue(Toolbar.get) as VisualElement;
-            Assert.NotNull(root);
-            Assert.StartsWith("rootVisualContainer", root.name);
-            Assert.Equal(PickingMode.Ignore, root.pickingMode);
-            Assert.True(root.ClassListContains("unity-editor-main-toolbar"));
-            foreach (var zone in new[] { "ToolbarZoneLeftAlign", "ToolbarZoneRightAlign" })
+            var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
+            var prevMain = (MainView)mainField.GetValue(null);
+            var prevToolbar = Toolbar.get;
+            MainView openedMain = null;
+            Toolbar openedToolbar = null;
+            try
             {
-                var target = root.Q(zone);
-                Assert.NotNull(target);
-                var container = new IMGUIContainer();
-                target.Add(container);
-                Assert.Same(target, container.parent);
+                mainField.SetValue(null, null);
+                MainView.Open();
+                openedMain = (MainView)mainField.GetValue(null);
+                openedToolbar = Toolbar.get;
+                openedToolbar.CreateContents(Read(ToolbarDocument));
+                // What toolbar extensions do: find the toolbar, read its root by reflection, add to its zones.
+                var toolbarType = typeof(Editor).Assembly.GetType("UnityEditor.Toolbar");
+                Assert.NotNull(toolbarType);
+                var toolbars = Resources.FindObjectsOfTypeAll(toolbarType);
+                Assert.Contains(openedToolbar, toolbars);
+                var field = toolbarType.GetField("m_Root", BindingFlags.NonPublic | BindingFlags.Instance);
+                Assert.Equal(typeof(VisualElement), field.FieldType);
+                var root = field.GetValue(openedToolbar) as VisualElement;
+                Assert.NotNull(root);
+                Assert.StartsWith("rootVisualContainer", root.name);
+                Assert.Equal(PickingMode.Ignore, root.pickingMode);
+                Assert.True(root.ClassListContains("unity-editor-main-toolbar"));
+                foreach (var zone in new[] { "ToolbarZoneLeftAlign", "ToolbarZoneRightAlign" })
+                {
+                    var target = root.Q(zone);
+                    Assert.NotNull(target);
+                    var container = new IMGUIContainer();
+                    target.Add(container);
+                    Assert.Same(target, container.parent);
+                }
+                // The Editor's own toolbar buttons are not created: the zones hold the document's
+                // elements and what was added.
+                Assert.Equal(2, root.Q("ToolbarZoneLeftAlign").childCount);
+                Assert.Equal(1, root.Q("ToolbarZoneRightAlign").childCount);
             }
-            // The Editor's own toolbar buttons are not created: the zones hold the document's
-            // elements and what was added.
-            Assert.Equal(2, root.Q("ToolbarZoneLeftAlign").childCount);
-            Assert.Equal(1, root.Q("ToolbarZoneRightAlign").childCount);
+            finally
+            {
+                mainField.SetValue(null, prevMain);
+                Toolbar.get = prevToolbar;
+                if (openedToolbar != null && !ReferenceEquals(openedToolbar, prevToolbar))
+                    Object.DestroyImmediate(openedToolbar, true);
+                if (openedMain != null && !ReferenceEquals(openedMain, prevMain))
+                    Object.DestroyImmediate(openedMain, true);
+            }
         }
 
         [Fact]
         public void RecreatedContentsReplaceTheRootWithANewlyNamedOne()
         {
-            MainView.Open();
-            var field = typeof(Toolbar).GetField("m_Root", Instance);
-            Toolbar.get.CreateContents(Read(ToolbarDocument));
-            var first = (VisualElement)field.GetValue(Toolbar.get);
-            Toolbar.get.CreateContents(null);
-            var second = (VisualElement)field.GetValue(Toolbar.get);
-            Assert.NotSame(first, second);
-            Assert.NotEqual(first.name, second.name);
-            // Control: without the document the root has no zones.
-            Assert.Null(second.Q("ToolbarZoneLeftAlign"));
+            var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
+            var prevMain = (MainView)mainField.GetValue(null);
+            var prevToolbar = Toolbar.get;
+            MainView openedMain = null;
+            Toolbar openedToolbar = null;
+            try
+            {
+                mainField.SetValue(null, null);
+                MainView.Open();
+                openedMain = (MainView)mainField.GetValue(null);
+                openedToolbar = Toolbar.get;
+                var field = typeof(Toolbar).GetField("m_Root", Instance);
+                openedToolbar.CreateContents(Read(ToolbarDocument));
+                var first = (VisualElement)field.GetValue(openedToolbar);
+                openedToolbar.CreateContents(null);
+                var second = (VisualElement)field.GetValue(openedToolbar);
+                Assert.NotSame(first, second);
+                Assert.NotEqual(first.name, second.name);
+                // Control: without the document the root has no zones.
+                Assert.Null(second.Q("ToolbarZoneLeftAlign"));
+            }
+            finally
+            {
+                mainField.SetValue(null, prevMain);
+                Toolbar.get = prevToolbar;
+                if (openedToolbar != null && !ReferenceEquals(openedToolbar, prevToolbar))
+                    Object.DestroyImmediate(openedToolbar, true);
+                if (openedMain != null && !ReferenceEquals(openedMain, prevMain))
+                    Object.DestroyImmediate(openedMain, true);
+            }
         }
     }
 }

@@ -266,7 +266,8 @@ namespace UnityEngine.Tests
             finally
             {
                 Screen.ResetMobileDisplayMetricsForTests();
-                Screen.SetInitialSize(prevW, prevH);
+                Screen.Update(prevW, prevH);
+                Screen.ConsumeSizeChanged();
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
             }
         }
@@ -447,7 +448,8 @@ namespace UnityEngine.Tests
             finally
             {
                 Screen.ResetMobileDisplayMetricsForTests();
-                Screen.SetInitialSize(prevW, prevH);
+                Screen.Update(prevW, prevH);
+                Screen.ConsumeSizeChanged();
             }
         }
 
@@ -600,7 +602,8 @@ namespace UnityEngine.Tests
                 Input.simulateMouseWithTouches = prevSim;
                 ProjectInfo.IsIosPlayer = prevIos;
                 Screen.ResetMobileDisplayMetricsForTests();
-                Screen.SetInitialSize(prevW, prevH);
+                Screen.Update(prevW, prevH);
+                Screen.ConsumeSizeChanged();
             }
         }
 

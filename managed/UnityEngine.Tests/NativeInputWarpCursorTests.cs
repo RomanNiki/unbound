@@ -12,6 +12,7 @@ namespace UnityEngine.Tests
     /// <summary>The mouse's warp command (Input System 1.19 <c>Mouse.WarpCursorPosition</c>, the
     /// 'WPMS' command with the position in player window space as its payload), next to the device
     /// command answers the Linux Editor gave in tests/projects/input/Reference.</summary>
+    [Collection("Frames")]
     public unsafe class NativeInputWarpCursorTests
     {
         const int Warp = 0x57504D53; // 'WPMS'
