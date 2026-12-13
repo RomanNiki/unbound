@@ -93,19 +93,6 @@
       }
     },
     {
-      "key": "UnityEditor.HostView/Property/UnityEditor.HostView/editorWindowBackend",
-      "module": "UnityEditor.CoreModule",
-      "reason": "HostView.editorWindowBackend requires EditorWindowBackendManager/windowBackend initialization, which Unbound does not implement (no native editor window host); retain the exact Editor value until window backends are modeled.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.IEditorWindowBackend{}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
       "key": "UnityEditor.IMGUI.Controls.SearchField/Property/UnityEditor.IMGUI.Controls.SearchField/searchFieldControlID",
       "module": "UnityEditor.CoreModule",
       "reason": "A new SearchField takes the next permanent IMGUI control id (GUIUtility.GetPermanentControlID); the Editor's counter stood at 2 when the recorder made it and Unbound's stands at 102, after the permanent ids its own Editor windows and earlier recorded types took. The value is a counter position, not a default; keep both raw values until a relational control (two fields made in a row differ by one) resolves it.",
