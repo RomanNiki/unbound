@@ -157,5 +157,92 @@ namespace Unbound.Tests
                 if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
             }
         }
+
+        sealed class BrokenParamMethodInfo : MethodInfo
+        {
+            readonly MethodInfo _inner;
+            readonly bool _hasPostProcessAttr;
+
+            public BrokenParamMethodInfo(MethodInfo inner, bool hasPostProcessAttr)
+            {
+                _inner = inner;
+                _hasPostProcessAttr = hasPostProcessAttr;
+            }
+
+            public override ParameterInfo[] GetParameters() =>
+                throw new FileNotFoundException("Could not load file or assembly 'MissingOptional, Version=2.0.0.0'.");
+
+            public override object[] GetCustomAttributes(Type attributeType, bool inherit) =>
+                _hasPostProcessAttr && attributeType.IsAssignableFrom(typeof(PostProcessBuildAttribute))
+                    ? new object[] { new PostProcessBuildAttribute(0) }
+                    : Array.Empty<object>();
+
+            public override object[] GetCustomAttributes(bool inherit) =>
+                _hasPostProcessAttr ? new object[] { new PostProcessBuildAttribute(0) } : Array.Empty<object>();
+
+            public override bool IsDefined(Type attributeType, bool inherit) =>
+                _hasPostProcessAttr && attributeType.IsAssignableFrom(typeof(PostProcessBuildAttribute));
+
+            public override ICustomAttributeProvider ReturnTypeCustomAttributes => _inner.ReturnTypeCustomAttributes;
+            public override MethodAttributes Attributes => _inner.Attributes;
+            public override RuntimeMethodHandle MethodHandle => _inner.MethodHandle;
+            public override Type DeclaringType => _inner.DeclaringType;
+            public override string Name => _inner.Name;
+            public override Type ReflectedType => _inner.ReflectedType;
+            public override MethodInfo GetBaseDefinition() => _inner.GetBaseDefinition();
+            public override MethodImplAttributes GetMethodImplementationFlags() => _inner.GetMethodImplementationFlags();
+            public override object Invoke(object obj, BindingFlags invokeAttr, Binder binder, object[] parameters, System.Globalization.CultureInfo culture) => null;
+        }
+
+        sealed class MixedMethodsType : TypeDelegator
+        {
+            readonly MethodInfo[] _methods;
+
+            public MixedMethodsType(Type delegatingType, MethodInfo[] methods) : base(delegatingType)
+            {
+                _methods = methods;
+            }
+
+            public override MethodInfo[] GetMethods(BindingFlags bindingAttr) => _methods;
+        }
+
+        sealed class MixedMethodsAssembly : Assembly
+        {
+            readonly Type[] _types;
+            public MixedMethodsAssembly(params Type[] types) => _types = types;
+            public override Type[] GetTypes() => _types;
+        }
+
+        [Fact]
+        public void BuildCallbackPipeline_SkipsMethodsWhoseParametersReferenceMissingAssemblies()
+        {
+            MethodInfo validPost = typeof(AttributePostprocess).GetMethod(
+                nameof(AttributePostprocess.OnPostBuild),
+                BindingFlags.Public | BindingFlags.Static)!;
+            var brokenUnattributed = new BrokenParamMethodInfo(validPost, hasPostProcessAttr: false);
+            var brokenAttributed = new BrokenParamMethodInfo(validPost, hasPostProcessAttr: true);
+            var syntheticType = new MixedMethodsType(
+                typeof(AttributePostprocess),
+                new MethodInfo[] { brokenUnattributed, brokenAttributed, validPost });
+            var syntheticAsm = new MixedMethodsAssembly(syntheticType);
+
+            var discovered = BuildCallbackPipeline.Discover(new[] { syntheticAsm });
+            Assert.Equal(1, discovered.PostprocessCount);
+
+            s_Events.Clear();
+            var summary = BuildSummary.Create(
+                BuildTarget.Android,
+                BuildTargetGroup.Android,
+                "/tmp/app.apk",
+                BuildOptions.None,
+                BuildResult.Succeeded,
+                1024,
+                TimeSpan.Zero,
+                DateTime.UtcNow);
+            var report = BuildReport.Create(summary);
+            var invoked = BuildCallbackPipeline.RunPostprocessBuild(new[] { syntheticAsm }, report);
+            Assert.Single(invoked);
+            Assert.Contains("attr:1:Android", s_Events);
+        }
     }
 }
