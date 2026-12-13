@@ -190,6 +190,8 @@ namespace Unbound.Runtime
             {
                 var script = EditorHooks.Current.GetMonoScriptFromType(type);
                 if (script != null) return Reference(script);
+                if (GameDomain.ScriptOf(type) is { } project)
+                    return $"{{fileID: {project.FileId}, guid: {project.Guid}, type: 3}}";
                 if (EngineScripts.ScriptOf(type) is { } builtin)
                     return $"{{fileID: {builtin.FileId}, guid: {builtin.Guid}, type: 0}}";
                 return "{fileID: 0}";
@@ -777,8 +779,11 @@ namespace Unbound.Runtime
                 if (m_References?.Invoke(o) is string overridden) return overridden;
                 if (m_Ids.TryGetValue(o, out var local)) return $"{{fileID: {local}}}";
                 if (m_Assets != null && m_Assets.TryGetValue(o, out var asset)) return $"{{fileID: {asset.FileId}, guid: {asset.Guid}, type: 3}}";
-                if (EditorHooks.Current.TryGetMonoScriptGuid(o, out var scriptGuid) && !string.IsNullOrEmpty(scriptGuid))
-                    return $"{{fileID: 11500000, guid: {scriptGuid}, type: 3}}";
+                if (EditorHooks.Current.TryGetMonoScriptRef(o, out var scriptGuid, out var scriptFileId) && !string.IsNullOrEmpty(scriptGuid))
+                {
+                    int scriptType = IsBuiltinGuid(scriptGuid) ? 0 : 3;
+                    return $"{{fileID: {scriptFileId}, guid: {scriptGuid}, type: {scriptType}}}";
+                }
                 if (m_Locations != null)
                 {
                     if (m_Locations.TryGet(o, out var at, out var atFileId, out var type))

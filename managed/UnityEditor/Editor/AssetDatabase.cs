@@ -87,6 +87,7 @@ namespace UnityEditor
             s_Entries = null;
             s_ByGuid = null;
             s_ByPath = null;
+            s_ScriptOfAsset.Clear();
             s_OfflinePackageRoots = null;
             if (!Native.IsReady)
             {
@@ -347,6 +348,7 @@ namespace UnityEditor
             BumpPathTableVersion();
             s_Entries = null;
             s_UnicodeIconPaths = null;
+            s_ScriptOfAsset.Clear();
             s_DependencyHashes.Clear();
             ScriptedImports.InvalidateRegistrationCache();
             ScriptedImporterArtifactCache.ClearSessionMemo();
@@ -1170,49 +1172,127 @@ namespace UnityEditor
             return AssetImporter.GetAtPath(e.Path) is SpeedTreeImporter imp && imp.LODHeights.Length == 0;
         }
 
-        static readonly Dictionary<string, string> s_ScriptOfAsset = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, (string Guid, long FileId)> s_ScriptOfAsset =
+            new Dictionary<string, (string Guid, long FileId)>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>The script class of a native-format asset's scriptable object (the file's first
         /// script reference, read without loading it), or null.</summary>
         static Type ScriptTypeOfAsset(string guid)
         {
-            if (!s_ScriptOfAsset.TryGetValue(guid, out var scriptGuid))
+            if (!s_ScriptOfAsset.TryGetValue(guid, out var scriptRef))
             {
                 if (!Native.IsReady)
                 {
-                    scriptGuid = ReadScriptGuidFromAssetFile(guid);
+                    scriptRef = ReadScriptRefFromAssetFile(guid);
                 }
                 else
                 {
-                    scriptGuid = JsonDocument.Parse(Native.Call("asset-script", JsonSerializer.Serialize(new { guid }))).RootElement.GetProperty("script").GetString();
+                    using var doc = JsonDocument.Parse(Native.Call("asset-script", JsonSerializer.Serialize(new { guid })));
+                    var root = doc.RootElement;
+                    string scriptGuid = root.TryGetProperty("script", out var sg) && sg.ValueKind == JsonValueKind.String ? sg.GetString() : null;
+                    long scriptFileId = root.TryGetProperty("fileId", out var sf) && sf.ValueKind == JsonValueKind.Number
+                        ? sf.GetInt64()
+                        : (!string.IsNullOrEmpty(scriptGuid) ? MonoScript.ScriptFileId : 0);
+                    scriptRef = (scriptGuid, scriptFileId);
                 }
-                s_ScriptOfAsset[guid] = scriptGuid;
+                s_ScriptOfAsset[guid] = scriptRef;
             }
-            return string.IsNullOrEmpty(scriptGuid) ? null : GameDomain.ResolveScript(scriptGuid, 11500000);
+            return string.IsNullOrEmpty(scriptRef.Guid) || scriptRef.FileId == 0
+                ? null
+                : GameDomain.ResolveScript(scriptRef.Guid, scriptRef.FileId);
         }
 
-        static string ReadScriptGuidFromAssetFile(string guid)
+        static (string Guid, long FileId) ParseScriptFlowRef(string text)
+        {
+            int gIdx = text.IndexOf("guid:", StringComparison.Ordinal);
+            if (gIdx < 0) return default;
+            string gRest = text.Substring(gIdx + 5).TrimStart();
+            int gEnd = 0;
+            while (gEnd < gRest.Length && Uri.IsHexDigit(gRest[gEnd])) gEnd++;
+            if (gEnd != 32) return default;
+            string scriptGuid = gRest.Substring(0, 32).ToLowerInvariant();
+            long fileId = MonoScript.ScriptFileId;
+            int fIdx = text.IndexOf("fileID:", StringComparison.Ordinal);
+            if (fIdx >= 0)
+            {
+                string fRest = text.Substring(fIdx + 7).TrimStart();
+                int fEnd = 0;
+                if (fEnd < fRest.Length && (fRest[fEnd] == '-' || fRest[fEnd] == '+')) fEnd++;
+                while (fEnd < fRest.Length && char.IsDigit(fRest[fEnd])) fEnd++;
+                if (fEnd == 0 || !long.TryParse(fRest.Substring(0, fEnd), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out fileId))
+                    return default;
+            }
+            return fileId != 0 ? (scriptGuid, fileId) : default;
+        }
+
+        static (string Guid, long FileId) ReadScriptRefFromAssetFile(string guid)
         {
             string path = GUIDToAssetPath(guid);
-            if (string.IsNullOrEmpty(path)) return null;
+            if (string.IsNullOrEmpty(path)) return default;
             string full = FileOf(path);
-            if (string.IsNullOrEmpty(full) || !System.IO.File.Exists(full)) return null;
+            if (string.IsNullOrEmpty(full) || !System.IO.File.Exists(full)) return default;
             try
             {
+                string flowBuf = null;
+                int blockIndent = -1;
+                string blockGuid = null;
+                long? blockFileId = null;
                 foreach (string line in System.IO.File.ReadLines(full))
                 {
-                    int idx = line.IndexOf("m_Script:", StringComparison.Ordinal);
-                    if (idx < 0) continue;
-                    int gIdx = line.IndexOf("guid:", idx, StringComparison.Ordinal);
-                    if (gIdx < 0) continue;
-                    string rest = line.Substring(gIdx + 5).TrimStart();
-                    int end = 0;
-                    while (end < rest.Length && Uri.IsHexDigit(rest[end])) end++;
-                    if (end == 32) return rest.Substring(0, 32).ToLowerInvariant();
+                    if (flowBuf != null)
+                    {
+                        flowBuf = flowBuf + " " + line.Trim();
+                        if (line.IndexOf('}') >= 0) return ParseScriptFlowRef(flowBuf);
+                        continue;
+                    }
+                    if (blockIndent >= 0)
+                    {
+                        string trimmedStart = line.TrimStart();
+                        if (trimmedStart.Length == 0 || trimmedStart[0] == '#') continue;
+                        int indent = line.Length - trimmedStart.Length;
+                        if (indent > blockIndent)
+                        {
+                            string trimmed = trimmedStart.Trim();
+                            if (trimmed.StartsWith("fileID:", StringComparison.Ordinal))
+                            {
+                                if (long.TryParse(trimmed.Substring(7).Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedId))
+                                    blockFileId = parsedId;
+                            }
+                            else if (trimmed.StartsWith("guid:", StringComparison.Ordinal))
+                            {
+                                string g = trimmed.Substring(5).Trim().Trim('\'', '"');
+                                if (g.Length == 32) blockGuid = g.ToLowerInvariant();
+                            }
+                            continue;
+                        }
+                        long fid = blockFileId ?? MonoScript.ScriptFileId;
+                        return !string.IsNullOrEmpty(blockGuid) && fid != 0 ? (blockGuid, fid) : default;
+                    }
+                    string start = line.TrimStart();
+                    if (!start.StartsWith("m_Script:", StringComparison.Ordinal)) continue;
+                    string val = start.Substring(9).Trim();
+                    if (val.Length == 0)
+                    {
+                        blockIndent = line.Length - start.Length;
+                    }
+                    else if (val[0] == '{' && val.IndexOf('}') < 0)
+                    {
+                        flowBuf = val;
+                    }
+                    else
+                    {
+                        return ParseScriptFlowRef(val);
+                    }
+                }
+                if (flowBuf != null) return ParseScriptFlowRef(flowBuf);
+                if (blockIndent >= 0)
+                {
+                    long fid = blockFileId ?? MonoScript.ScriptFileId;
+                    return !string.IsNullOrEmpty(blockGuid) && fid != 0 ? (blockGuid, fid) : default;
                 }
             }
             catch { }
-            return null;
+            return default;
         }
 
         static Entry EntryOf(Object obj)

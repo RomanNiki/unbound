@@ -97,7 +97,9 @@ namespace Unbound.Runtime
                 if (o is MonoScript ms && !string.IsNullOrEmpty(ms.m_Guid))
                 {
                     RecordExternalGuid(ms.m_Guid);
-                    return $"{{fileID: 11500000, guid: {ms.m_Guid}, type: 3}}";
+                    long scriptFileId = ms.m_FromPlugin ? ms.m_FileId : (ms.m_FileId != 0 ? ms.m_FileId : MonoScript.ScriptFileId);
+                    int refType = UnityYamlWriter.Writer.IsBuiltinGuid(ms.m_Guid) ? 0 : 3;
+                    return $"{{fileID: {scriptFileId}, guid: {ms.m_Guid}, type: {refType}}}";
                 }
                 if (AssetDatabaseRuntime.TryGetLocation(o, out var guid, out var fileId))
                 {

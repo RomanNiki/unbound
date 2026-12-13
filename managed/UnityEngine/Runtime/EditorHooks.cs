@@ -170,7 +170,7 @@ namespace Unbound.Runtime
         bool MonoScriptHoldsDomainType(Object obj, AssemblyLoadContext ctx);
         Type GetMonoScriptClass(Object obj);
         Object GetMonoScriptFromType(Type type);
-        bool TryGetMonoScriptGuid(Object obj, out string guid);
+        bool TryGetMonoScriptRef(Object obj, out string guid, out long fileId);
         bool IsDefaultAsset(Object obj);
         bool IsPackageManifest(Object obj);
         bool IsEditorSettingsOrPersistentSystemAsset(Object obj);
@@ -463,7 +463,7 @@ namespace Unbound.Runtime
         public bool MonoScriptHoldsDomainType(Object obj, AssemblyLoadContext ctx) => false;
         public Type GetMonoScriptClass(Object obj) => null;
         public Object GetMonoScriptFromType(Type type) => null;
-        public bool TryGetMonoScriptGuid(Object obj, out string guid) { guid = null; return false; }
+        public bool TryGetMonoScriptRef(Object obj, out string guid, out long fileId) { guid = null; fileId = 0; return false; }
         public bool IsDefaultAsset(Object obj) => false;
         public bool IsPackageManifest(Object obj) => false;
         public bool IsEditorSettingsOrPersistentSystemAsset(Object obj) => false;

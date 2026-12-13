@@ -356,14 +356,16 @@ namespace UnityEditor
             obj is MonoScript ms && ms.HoldsDomainType(ctx);
         public Type GetMonoScriptClass(Object obj) => obj is MonoScript ms ? ms.GetClass() : null;
         public Object GetMonoScriptFromType(Type type) => MonoScript.FromType(type);
-        public bool TryGetMonoScriptGuid(Object obj, out string guid)
+        public bool TryGetMonoScriptRef(Object obj, out string guid, out long fileId)
         {
             if (obj is MonoScript ms && !string.IsNullOrEmpty(ms.m_Guid))
             {
                 guid = ms.m_Guid;
+                fileId = ms.m_FromPlugin ? ms.m_FileId : (ms.m_FileId != 0 ? ms.m_FileId : MonoScript.ScriptFileId);
                 return true;
             }
             guid = null;
+            fileId = 0;
             return false;
         }
         public bool IsDefaultAsset(Object obj) => obj is DefaultAsset;

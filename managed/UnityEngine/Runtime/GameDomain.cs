@@ -1437,6 +1437,79 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Temporarily registers plugin DLL script classes for unit tests and restores
+        /// the previous entries on dispose.</summary>
+        internal static IDisposable RegisterPluginScriptsForTests(string dllGuid, params Type[] types)
+        {
+            string normalizedGuid = dllGuid.ToLowerInvariant();
+            bool hadAssets = s_PluginScriptAssets.TryGetValue(normalizedGuid, out var prevAssets);
+            var prevScripts = new List<((string, long) Key, bool Had, Type Prev)>();
+            var prevLocations = new List<(Type Key, bool Had, (string, long) Prev)>();
+            var assets = new List<(long, Type)>();
+            foreach (var type in types)
+            {
+                if (type == null) continue;
+                long fid = PluginScriptFileId(type);
+                if (IsPluginScriptAsset(type))
+                {
+                    assets.Add((fid, type));
+                    bool hadLoc = s_PluginScriptLocations.TryGetValue(type, out var prevLoc);
+                    prevLocations.Add((type, hadLoc, prevLoc));
+                    s_PluginScriptLocations[type] = (normalizedGuid, fid);
+                }
+                if (IsScriptClass(type))
+                {
+                    var key = (normalizedGuid, fid);
+                    bool hadScript = s_PluginScripts.TryGetValue(key, out var prevScript);
+                    prevScripts.Add((key, hadScript, prevScript));
+                    AddPluginScript(s_PluginScripts, key, type);
+                }
+            }
+            s_PluginScriptAssets[normalizedGuid] = assets;
+            return new PluginScriptTestScope(normalizedGuid, hadAssets, prevAssets, prevScripts, prevLocations);
+        }
+
+        sealed class PluginScriptTestScope : IDisposable
+        {
+            readonly string m_Guid;
+            readonly bool m_HadAssets;
+            readonly List<(long, Type)> m_PrevAssets;
+            readonly List<((string, long) Key, bool Had, Type Prev)> m_PrevScripts;
+            readonly List<(Type Key, bool Had, (string, long) Prev)> m_PrevLocations;
+
+            internal PluginScriptTestScope(
+                string guid,
+                bool hadAssets,
+                List<(long, Type)> prevAssets,
+                List<((string, long) Key, bool Had, Type Prev)> prevScripts,
+                List<(Type Key, bool Had, (string, long) Prev)> prevLocations)
+            {
+                m_Guid = guid;
+                m_HadAssets = hadAssets;
+                m_PrevAssets = prevAssets;
+                m_PrevScripts = prevScripts;
+                m_PrevLocations = prevLocations;
+            }
+
+            public void Dispose()
+            {
+                if (m_HadAssets) s_PluginScriptAssets[m_Guid] = m_PrevAssets;
+                else s_PluginScriptAssets.Remove(m_Guid);
+                for (int i = m_PrevScripts.Count - 1; i >= 0; i--)
+                {
+                    var (key, had, prev) = m_PrevScripts[i];
+                    if (had) s_PluginScripts[key] = prev;
+                    else s_PluginScripts.Remove(key);
+                }
+                for (int i = m_PrevLocations.Count - 1; i >= 0; i--)
+                {
+                    var (key, had, prev) = m_PrevLocations[i];
+                    if (had) s_PluginScriptLocations[key] = prev;
+                    else s_PluginScriptLocations.Remove(key);
+                }
+            }
+        }
+
         /// <summary>The class a serialized `m_Script` reference names.</summary>
         internal static Type ResolveScript(string guid, long fileId)
         {
