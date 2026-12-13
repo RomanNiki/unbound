@@ -25,6 +25,7 @@ pub enum ShortcutAction {
     StepFrame,
     MaximizeHoveredTab,
     OpenQuickSearch,
+    OpenPrefabInContext,
 }
 
 /// Evaluates Unity 6000.0 editor shortcuts for the current frame.
@@ -149,6 +150,7 @@ pub fn collect_shortcuts(
                 Key::Z => actions.push(ShortcutAction::TogglePivotMode),
                 Key::X => actions.push(ShortcutAction::TogglePivotSpace),
                 Key::F => actions.push(ShortcutAction::FrameSelected),
+                Key::P => actions.push(ShortcutAction::OpenPrefabInContext),
                 _ => {}
             }
         }

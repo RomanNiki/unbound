@@ -372,6 +372,8 @@ impl EditSession {
                 | NativeGuiCommand::PrefabEditOpen { .. }
                 | NativeGuiCommand::PrefabEditSave
                 | NativeGuiCommand::PrefabEditClose
+                | NativeGuiCommand::StageNavigateTo { .. }
+                | NativeGuiCommand::PrefabStageSetOptions { .. }
                 | NativeGuiCommand::TagsLayersSet { .. }
                 | NativeGuiCommand::RenderSettingsSet { .. }
                 | NativeGuiCommand::PhysicsSettingsSet { .. }
@@ -2254,6 +2256,22 @@ impl EditSession {
             snap.prefab_stage_asset_path = status.prefab_stage_asset_path;
             snap.prefab_stage_read_only = status.prefab_stage_read_only;
             snap.prefab_stage_dirty = status.prefab_stage_dirty;
+            snap.prefab_stage_in_context = status.prefab_stage_in_context;
+            snap.prefab_stage_context_mode = status.prefab_stage_context_mode;
+            snap.prefab_stage_auto_save = status.prefab_stage_auto_save;
+            snap.prefab_stage_show_overrides = status.prefab_stage_show_overrides;
+            snap.stage_breadcrumbs = status
+                .stage_breadcrumbs
+                .into_iter()
+                .map(|b| unbound_mcp::StageBreadcrumb {
+                    name: b.name,
+                    asset_path: b.asset_path,
+                    is_prefab: b.is_prefab,
+                    is_read_only: b.is_read_only,
+                    is_in_context: b.is_in_context,
+                    is_dirty: b.is_dirty,
+                })
+                .collect();
         });
     }
 
@@ -3172,9 +3190,15 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
                 .write_opt_str(property_path.as_deref());
             (GuiOpCode::PrefabOverrideRevert, w.finish())
         }
-        NativeGuiCommand::PrefabEditOpen { asset_path } => {
+        NativeGuiCommand::PrefabEditOpen {
+            asset_path,
+            opened_from_instance_id,
+            mode,
+        } => {
             let mut w = BinOpWriter::new();
-            w.write_str(asset_path);
+            w.write_str(asset_path)
+                .write_opt_str(opened_from_instance_id.as_deref())
+                .write_u8(*mode);
             (GuiOpCode::PrefabEditOpen, w.finish())
         }
         NativeGuiCommand::PrefabEditSave => {
@@ -3182,6 +3206,22 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
         }
         NativeGuiCommand::PrefabEditClose => {
             (GuiOpCode::PrefabEditClose, BinOpWriter::new().finish())
+        }
+        NativeGuiCommand::StageNavigateTo { index } => {
+            let mut w = BinOpWriter::new();
+            w.write_u32(*index);
+            (GuiOpCode::StageNavigateTo, w.finish())
+        }
+        NativeGuiCommand::PrefabStageSetOptions {
+            context_mode,
+            auto_save,
+            show_overrides,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_u8(context_mode.unwrap_or(255))
+                .write_u8(auto_save.map(u8::from).unwrap_or(255))
+                .write_u8(show_overrides.map(u8::from).unwrap_or(255));
+            (GuiOpCode::PrefabStageSetOptions, w.finish())
         }
         NativeGuiCommand::AssetPropertySet {
             path,
@@ -3334,6 +3374,10 @@ fn convert_native_go(n: unbound_runtime::editor_gui_ffi::NativeGameObjectNode) -
         layer: n.layer,
         is_static: n.is_static,
         is_prefab_instance: n.is_prefab_instance,
+        is_prefab_root: n.is_prefab_root,
+        is_prefab_variant: n.is_prefab_variant,
+        is_added_gameobject_override: n.is_added_gameobject_override,
+        is_prefab_asset_missing: n.is_prefab_asset_missing,
         prefab_asset_path: n.prefab_asset_path,
         has_prefab_overrides: n.has_prefab_overrides,
         components: n

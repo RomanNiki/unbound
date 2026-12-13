@@ -12,7 +12,7 @@ use crate::{
     state::{
         ActiveViewportKind, AssetEntry, CustomWindowEntry, DynamicMenuItem, EditorState,
         EditorTool, GamePlayFocusMode, PivotMode, PivotSpace, PrefabOverrideEntry,
-        PrefabOverridesData, ProfilerSample, SerializedProp,
+        PrefabOverridesData, PrefabStageExitAction, ProfilerSample, SerializedProp,
     },
     theme::ThemePreset,
 };
@@ -1155,12 +1155,44 @@ impl EditorApp {
                     );
                 }
                 ShortcutAction::SaveScene => {
-                    self.bridge.send_command(
-                        NativeGuiCommand::SceneSaveAll,
-                        "Save Scene",
-                        RefreshFlags::new(true, false, false),
-                    );
-                    self.state.toast("Scene saved");
+                    if self.state.status.prefab_stage_asset_path.is_some() {
+                        if self.state.status.prefab_stage_read_only {
+                            self.state
+                                .toast("Model asset is read-only and cannot be saved");
+                        } else {
+                            self.bridge.send_command(
+                                NativeGuiCommand::PrefabEditSave,
+                                "Save Prefab",
+                                RefreshFlags::new(true, true, true),
+                            );
+                            self.state.toast("Prefab saved");
+                        }
+                    } else {
+                        self.bridge.send_command(
+                            NativeGuiCommand::SceneSaveAll,
+                            "Save Scene",
+                            RefreshFlags::new(true, false, false),
+                        );
+                        self.state.toast("Scene saved");
+                    }
+                }
+                ShortcutAction::OpenPrefabInContext => {
+                    if let Some(active_id) = self.state.active_selection_id.clone()
+                        && let Some(node) = self.state.find_gameobject(&active_id).cloned()
+                        && let Some(asset_path) = node.prefab_asset_path
+                        && asset_path.to_ascii_lowercase().ends_with(".prefab")
+                    {
+                        self.bridge.send_command(
+                            NativeGuiCommand::PrefabEditOpen {
+                                asset_path: asset_path.clone(),
+                                opened_from_instance_id: Some(node.id),
+                                mode: 2,
+                            },
+                            "Open Prefab In Context",
+                            RefreshFlags::new(true, true, false),
+                        );
+                        self.state.toast(format!("Opened {asset_path} in context"));
+                    }
                 }
                 ShortcutAction::DuplicateSelected => {
                     if let Some(id) = self.state.active_selection_id.clone() {
@@ -2109,6 +2141,7 @@ impl EditorApp {
                 &self.bridge,
             );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
+            show_prefab_unsaved_exit_modal(&egui_ctx, &mut self.state, &self.bridge);
             self.prewarm_modal.show_modal(&egui_ctx, &self.state.theme);
             let pointer_down = egui_ctx.input(|i| i.pointer.any_down());
             panels::property_drawers::finish_live_drag_if_pointer_up(
@@ -2318,8 +2351,17 @@ pub fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
                 property_path: prop_path,
                 value: m
                     .get("value")
-                    .map(|val| val.to_string())
+                    .and_then(|val| {
+                        val.as_str()
+                            .map(str::to_string)
+                            .or_else(|| Some(val.to_string()))
+                    })
                     .unwrap_or_default(),
+                asset_value: m
+                    .get("assetValue")
+                    .and_then(|val| val.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 kind: "Property".into(),
             });
         }
@@ -2340,7 +2382,53 @@ pub fn parse_prefab_overrides(go_id: String, v: &Value) -> PrefabOverridesData {
                     .into(),
                 property_path: String::new(),
                 value: String::new(),
+                asset_value: String::new(),
                 kind: "Added Component".into(),
+            });
+        }
+    }
+    if let Some(removed) = v.get("removedComponents").and_then(|m| m.as_array()) {
+        for c in removed {
+            let full_type = c
+                .get("assetComponentType")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Component");
+            let short_type = full_type.rsplit('.').next().unwrap_or(full_type);
+            entries.push(PrefabOverrideEntry {
+                target_id: c
+                    .get("containingGameObjectId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                target_name: short_type.to_string(),
+                property_path: format!("__removed_component:{full_type}"),
+                value: c
+                    .get("containingGameObjectPath")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                asset_value: String::new(),
+                kind: "Removed Component".into(),
+            });
+        }
+    }
+    if let Some(added_gos) = v.get("addedGameObjects").and_then(|m| m.as_array()) {
+        for g in added_gos {
+            entries.push(PrefabOverrideEntry {
+                target_id: g
+                    .get("gameObjectId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
+                target_name: g
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("GameObject")
+                    .into(),
+                property_path: String::new(),
+                value: g.get("path").and_then(|x| x.as_str()).unwrap_or("").into(),
+                asset_value: String::new(),
+                kind: "Added GameObject".into(),
             });
         }
     }
@@ -2488,4 +2576,135 @@ fn build_project_folder_children(
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect()
+}
+
+/// Requests exiting or navigating out of the active Prefab Stage.
+/// When the stage has unsaved changes with `Auto Save` disabled, opens the confirmation modal;
+/// otherwise executes the navigation command immediately.
+pub(crate) fn request_prefab_stage_exit(
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    action: PrefabStageExitAction,
+) {
+    let needs_confirm = state.status.prefab_stage_asset_path.is_some()
+        && !state.status.prefab_stage_read_only
+        && !state.status.prefab_stage_auto_save
+        && state.status.prefab_stage_dirty;
+    if needs_confirm {
+        state.pending_prefab_stage_exit = Some(action);
+        return;
+    }
+    dispatch_prefab_stage_exit(action, bridge);
+}
+
+fn dispatch_prefab_stage_exit(action: PrefabStageExitAction, bridge: &EditorBridge) {
+    match action {
+        PrefabStageExitAction::CloseBack => {
+            bridge.send_command(
+                NativeGuiCommand::PrefabEditClose,
+                "Close Prefab Stage",
+                RefreshFlags::new(true, true, false),
+            );
+        }
+        PrefabStageExitAction::NavigateTo(index) => {
+            bridge.send_command(
+                NativeGuiCommand::StageNavigateTo { index },
+                "Navigate Stage",
+                RefreshFlags::new(true, true, false),
+            );
+        }
+    }
+}
+
+fn show_prefab_unsaved_exit_modal(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+) {
+    let Some(action) = state.pending_prefab_stage_exit else {
+        return;
+    };
+    if state.status.prefab_stage_asset_path.is_none() || !state.status.prefab_stage_dirty {
+        state.pending_prefab_stage_exit = None;
+        return;
+    }
+    let theme = state.theme.clone();
+    let stage_name = state
+        .status
+        .prefab_stage_asset_path
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("Prefab")
+        .to_string();
+
+    let mut close_modal = false;
+    egui::Window::new("Unsaved Prefab Changes")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(
+                egui::RichText::new(format!("Save changes to '{stage_name}' before leaving?"))
+                    .size(12.5)
+                    .strong()
+                    .color(theme.text),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Auto Save is off. Your changes will be lost if you don't save them.",
+                )
+                .size(11.0)
+                .color(theme.text_2),
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Don't Save")
+                                .size(11.5)
+                                .color(theme.text),
+                        )
+                        .fill(theme.panel)
+                        .stroke(egui::Stroke::new(1.0, theme.border)),
+                    )
+                    .clicked()
+                {
+                    dispatch_prefab_stage_exit(action, bridge);
+                    close_modal = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Save")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme.selected_text()),
+                            )
+                            .fill(theme.sem_prefab),
+                        )
+                        .clicked()
+                    {
+                        bridge.send_command(
+                            NativeGuiCommand::PrefabEditSave,
+                            "Save Prefab",
+                            RefreshFlags::new(true, true, true),
+                        );
+                        dispatch_prefab_stage_exit(action, bridge);
+                        state.toast(format!("Saved {stage_name}"));
+                        close_modal = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+        });
+
+    if close_modal {
+        state.pending_prefab_stage_exit = None;
+    }
 }

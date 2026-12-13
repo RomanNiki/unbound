@@ -2733,6 +2733,8 @@ fn apply_project_action(
                     bridge.send_command(
                         NativeGuiCommand::PrefabEditOpen {
                             asset_path: asset.path,
+                            opened_from_instance_id: None,
+                            mode: 1,
                         },
                         "Open Prefab",
                         RefreshFlags::new(true, true, false),

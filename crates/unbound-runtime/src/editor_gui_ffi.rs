@@ -87,6 +87,7 @@ pub enum GuiOpCode {
     PrefabEditOpen = 76,
     PrefabEditSave = 77,
     PrefabEditClose = 78,
+    StageNavigateTo = 79,
 
     // Assets (80..99)
     AssetFind = 80,
@@ -99,6 +100,7 @@ pub enum GuiOpCode {
     AssetDelete = 87,
     AssetRefresh = 88,
     AssetReimport = 89,
+    PrefabStageSetOptions = 90,
 
     // Menus & Custom Windows (100..109)
     MenuList = 100,
@@ -138,6 +140,17 @@ pub enum NativeOpResponse {
     Err { code: String, message: String },
 }
 
+/// Single breadcrumb in the stage navigation trail (`MainStage > Prefab > Nested`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeStageBreadcrumb {
+    pub name: String,
+    pub asset_path: String,
+    pub is_prefab: bool,
+    pub is_read_only: bool,
+    pub is_in_context: bool,
+    pub is_dirty: bool,
+}
+
 /// Decoded binary editor status snapshot returned by `EditorGuiNativeBridge.ReadStatus` (`"UBS1"`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeStatusSnapshot {
@@ -155,6 +168,11 @@ pub struct NativeStatusSnapshot {
     pub prefab_stage_asset_path: Option<String>,
     pub prefab_stage_read_only: bool,
     pub prefab_stage_dirty: bool,
+    pub prefab_stage_in_context: bool,
+    pub prefab_stage_context_mode: u8,
+    pub prefab_stage_auto_save: bool,
+    pub prefab_stage_show_overrides: bool,
+    pub stage_breadcrumbs: Vec<NativeStageBreadcrumb>,
 }
 
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
@@ -228,6 +246,10 @@ pub struct NativeGameObjectNode {
     pub layer: i32,
     pub is_static: bool,
     pub is_prefab_instance: bool,
+    pub is_prefab_root: bool,
+    pub is_prefab_variant: bool,
+    pub is_added_gameobject_override: bool,
+    pub is_prefab_asset_missing: bool,
     pub prefab_asset_path: Option<String>,
     pub has_prefab_overrides: bool,
     pub components: Vec<NativeComponentSummary>,
@@ -792,8 +814,12 @@ fn decode_go_node(
         layer,
         is_static: (flags & 4) != 0,
         is_prefab_instance: (flags & 8) != 0 || prefab_asset_path.is_some(),
+        is_prefab_root: (flags & 16) != 0,
+        is_prefab_variant: (flags & 32) != 0,
+        is_added_gameobject_override: (flags & 64) != 0,
+        is_prefab_asset_missing: (flags & 128) != 0,
         prefab_asset_path,
-        has_prefab_overrides: (flags & 16) != 0,
+        has_prefab_overrides: false,
         components,
         children,
     })
@@ -1129,18 +1155,50 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
     let active_str = r.read_str()?;
     let editor_tool = r.read_str()?;
     let pivot_space = r.read_str()?;
-    let (prefab_stage_asset_path, prefab_stage_read_only, prefab_stage_dirty) =
-        if r.pos < r.bytes.len() {
-            let path = r.read_str()?;
-            let ps_flags = r.read_u8()?;
-            (
-                (!path.is_empty()).then_some(path),
-                (ps_flags & 1) != 0,
-                (ps_flags & 2) != 0,
-            )
-        } else {
-            (None, false, false)
-        };
+    let (
+        prefab_stage_asset_path,
+        prefab_stage_read_only,
+        prefab_stage_dirty,
+        prefab_stage_in_context,
+        prefab_stage_auto_save,
+        prefab_stage_show_overrides,
+    ) = if r.pos < r.bytes.len() {
+        let path = r.read_str()?;
+        let ps_flags = r.read_u8()?;
+        (
+            (!path.is_empty()).then_some(path),
+            (ps_flags & 1) != 0,
+            (ps_flags & 2) != 0,
+            (ps_flags & 4) != 0,
+            (ps_flags & 8) != 0,
+            (ps_flags & 16) != 0,
+        )
+    } else {
+        (None, false, false, false, true, false)
+    };
+    let prefab_stage_context_mode = if r.pos < r.bytes.len() {
+        r.read_u8()?
+    } else {
+        1
+    };
+    let mut stage_breadcrumbs = Vec::new();
+    if r.pos < r.bytes.len() {
+        let count = r.read_u32()? as usize;
+        stage_breadcrumbs.reserve(count.min(32));
+        for _ in 0..count {
+            let name = r.read_str()?;
+            let asset_path = r.read_str()?;
+            let st_flags = r.read_u8()?;
+            stage_breadcrumbs.push(NativeStageBreadcrumb {
+                name,
+                asset_path,
+                is_prefab: (st_flags & 1) != 0,
+                is_read_only: (st_flags & 2) != 0,
+                is_in_context: (st_flags & 4) != 0,
+                is_dirty: (st_flags & 8) != 0,
+            });
+        }
+    }
     Ok(NativeStatusSnapshot {
         phase,
         is_playing: (flags & 1) != 0,
@@ -1156,6 +1214,11 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
         prefab_stage_asset_path,
         prefab_stage_read_only,
         prefab_stage_dirty,
+        prefab_stage_in_context,
+        prefab_stage_context_mode,
+        prefab_stage_auto_save,
+        prefab_stage_show_overrides,
+        stage_breadcrumbs,
     })
 }
 

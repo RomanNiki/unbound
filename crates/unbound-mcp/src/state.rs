@@ -397,6 +397,18 @@ impl Default for CompileState {
     }
 }
 
+/// Single entry in the Unity Editor stage navigation breadcrumb trail (`MainStage > Prefab > Nested`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageBreadcrumb {
+    pub name: String,
+    pub asset_path: String,
+    pub is_prefab: bool,
+    pub is_read_only: bool,
+    pub is_in_context: bool,
+    pub is_dirty: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusSnapshot {
@@ -425,6 +437,16 @@ pub struct StatusSnapshot {
     pub prefab_stage_read_only: bool,
     #[serde(default)]
     pub prefab_stage_dirty: bool,
+    #[serde(default)]
+    pub prefab_stage_in_context: bool,
+    #[serde(default)]
+    pub prefab_stage_context_mode: u8,
+    #[serde(default)]
+    pub prefab_stage_auto_save: bool,
+    #[serde(default)]
+    pub prefab_stage_show_overrides: bool,
+    #[serde(default)]
+    pub stage_breadcrumbs: Vec<StageBreadcrumb>,
     pub http_url: Option<String>,
     pub stdio_active: bool,
 }
@@ -454,6 +476,11 @@ impl Default for StatusSnapshot {
             prefab_stage_asset_path: None,
             prefab_stage_read_only: false,
             prefab_stage_dirty: false,
+            prefab_stage_in_context: false,
+            prefab_stage_context_mode: 1,
+            prefab_stage_auto_save: true,
+            prefab_stage_show_overrides: false,
+            stage_breadcrumbs: Vec::new(),
             http_url: None,
             stdio_active: false,
         }

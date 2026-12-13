@@ -354,6 +354,10 @@ pub struct GameObjectNode {
     pub layer: i32,
     pub is_static: bool,
     pub is_prefab_instance: bool,
+    pub is_prefab_root: bool,
+    pub is_prefab_variant: bool,
+    pub is_added_gameobject_override: bool,
+    pub is_prefab_asset_missing: bool,
     pub prefab_asset_path: Option<String>,
     pub has_prefab_overrides: bool,
     pub components: Vec<ComponentSummary>,
@@ -396,7 +400,14 @@ pub struct PrefabOverrideEntry {
     pub target_name: String,
     pub property_path: String,
     pub value: String,
+    pub asset_value: String,
     pub kind: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefabStageExitAction {
+    CloseBack,
+    NavigateTo(u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -621,6 +632,7 @@ pub struct EditorState {
     pub add_component_search: String,
     pub object_picker: Option<ObjectPickerState>,
     pub prefab_overrides_popup_open: bool,
+    pub pending_prefab_stage_exit: Option<PrefabStageExitAction>,
     pub inspector_dirty: bool,
 
     // Project Browser
@@ -836,6 +848,7 @@ impl EditorState {
             add_component_search: String::new(),
             object_picker: None,
             prefab_overrides_popup_open: false,
+            pending_prefab_stage_exit: None,
             inspector_dirty: true,
             assets: Vec::new(),
             project_layout: ProjectBrowserLayout::TwoColumn,

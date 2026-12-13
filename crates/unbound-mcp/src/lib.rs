@@ -16,7 +16,7 @@ pub use nunit::{TestCaseResult, TestRunReport, parse_nunit_xml};
 pub use protocol::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpCommand, Router, ToolOutput};
 pub use state::{
     CompileDiagnostic, CompileState, ConsoleBuffer, ConsoleCounts, ConsoleEntry, ConsoleLevel,
-    ConsoleQueryResult, SessionPhase, SharedState, StatusSnapshot,
+    ConsoleQueryResult, SessionPhase, SharedState, StageBreadcrumb, StatusSnapshot,
 };
 pub use stdio::StdioTransport;
 pub use tools::{ToolDefinition, all_tools};

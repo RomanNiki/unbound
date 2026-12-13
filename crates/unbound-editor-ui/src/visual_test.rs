@@ -2358,3 +2358,161 @@ fn game_view_routing_respects_panel_size_fixed_presets_and_hidpi_scale() {
         (900, 600)
     );
 }
+
+#[test]
+fn prefab_stage_breadcrumb_bar_dirty_modal_ctrl_s_and_hierarchy_open_arrow() {
+    let mut app = fixture();
+    let run_step = |app: &mut EditorApp, raw: egui::RawInput| {
+        let mut out = app.ui_frame(raw);
+        out.textures_delta.clear();
+    };
+    // 1. Main Scene with a Prefab Instance root in Hierarchy -> clicking right-edge chevron opens InContext (mode=2).
+    let mut inst = node("PlayerInstance", vec![]);
+    inst.id = "101".into();
+    inst.is_prefab_instance = true;
+    inst.is_prefab_root = true;
+    inst.prefab_asset_path = Some("Assets/Prefabs/Player.prefab".into());
+    app.state.scenes = vec![SceneTree {
+        name: "SampleScene".into(),
+        path: "Assets/Scenes/SampleScene.unity".into(),
+        is_active: true,
+        is_loaded: true,
+        is_dirty: false,
+        roots: vec![inst],
+    }];
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.phase = unbound_mcp::SessionPhase::Edit;
+        snap.prefab_stage_asset_path = None;
+    });
+    app.sync_from_shared_and_bridge(false);
+    let out = stable_frame(&mut app);
+    while app.bridge.pop_native_command().is_some() {}
+
+    let inst_clip = out
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.text() == "PlayerInstance" => Some(cs.clip_rect),
+            _ => None,
+        })
+        .expect("PlayerInstance row should be painted");
+    // Hierarchy clips the label right at `arrow_rect.left() - 4.0`; click center of the 16px arrow.
+    interact_at(
+        &mut app,
+        pos2(inst_clip.right() + 12.0, inst_clip.center().y),
+    );
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            NativeGuiCommand::PrefabEditOpen {
+                asset_path,
+                opened_from_instance_id: Some(id),
+                mode: 2
+            } if asset_path == "Assets/Prefabs/Player.prefab" && id == "101"
+        )),
+        "expected '>' button to emit PrefabEditOpen InContext for instance 101, got {cmds:?}"
+    );
+
+    // 2. Ctrl+S outside Prefab Stage saves the Scene (SceneSaveAll).
+    let mut ctrl_s = input(1);
+    ctrl_s.events.push(egui::Event::Key {
+        key: egui::Key::S,
+        physical_key: Some(egui::Key::S),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    });
+    run_step(&mut app, ctrl_s.clone());
+    // Release Key::S so egui does not mark the next Ctrl+S press as a key repeat.
+    let mut ctrl_s_up = input(1);
+    ctrl_s_up.events.push(egui::Event::Key {
+        key: egui::Key::S,
+        physical_key: Some(egui::Key::S),
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    run_step(&mut app, ctrl_s_up);
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert!(
+        cmds.contains(&NativeGuiCommand::SceneSaveAll),
+        "Ctrl+S outside Prefab Stage should emit SceneSaveAll, got {cmds:?}"
+    );
+
+    // 3. Enter dirty Prefab Stage (InContext, Auto Save OFF) with breadcrumbs.
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.prefab_stage_asset_path = Some("Assets/Prefabs/Player.prefab".into());
+        snap.prefab_stage_read_only = false;
+        snap.prefab_stage_dirty = true;
+        snap.prefab_stage_in_context = true;
+        snap.prefab_stage_auto_save = false;
+        snap.prefab_stage_context_mode = 1; // Gray
+        snap.stage_breadcrumbs = vec![
+            unbound_mcp::StageBreadcrumb {
+                name: "SampleScene".into(),
+                asset_path: "Assets/Scenes/SampleScene.unity".into(),
+                is_prefab: false,
+                is_read_only: false,
+                is_in_context: false,
+                is_dirty: false,
+            },
+            unbound_mcp::StageBreadcrumb {
+                name: "Player".into(),
+                asset_path: "Assets/Prefabs/Player.prefab".into(),
+                is_prefab: true,
+                is_read_only: false,
+                is_in_context: true,
+                is_dirty: true,
+            },
+        ];
+    });
+    app.sync_from_shared_and_bridge(false);
+    let out = stable_frame(&mut app);
+    while app.bridge.pop_native_command().is_some() {}
+
+    // Breadcrumb bar renders Scene name, Prefab name*, Auto Save, Save, and Context dropdown.
+    let _ = label_rect(&out, "SampleScene");
+    let _ = label_rect(&out, "Player*");
+    let _ = label_rect(&out, "Auto Save");
+    let _ = label_rect(&out, "Context: Gray");
+
+    // Ctrl+S inside Prefab Stage emits PrefabEditSave (NOT SceneSaveAll).
+    run_step(&mut app, ctrl_s);
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert!(
+        cmds.contains(&NativeGuiCommand::PrefabEditSave)
+            && !cmds.contains(&NativeGuiCommand::SceneSaveAll),
+        "Ctrl+S inside Prefab Stage must emit PrefabEditSave only, got {cmds:?}"
+    );
+
+    // Clicking SampleScene breadcrumb while dirty + Auto Save OFF opens confirmation modal instead of closing immediately.
+    let scene_crumb = label_rect(&out, "SampleScene");
+    interact_at(&mut app, scene_crumb.center());
+    assert!(
+        app.state.pending_prefab_stage_exit.is_some(),
+        "dirty Prefab Stage with Auto Save OFF should open confirmation modal"
+    );
+    let modal_out = stable_frame(&mut app);
+    let dont_save = label_rect(&modal_out, "Don't Save");
+    while app.bridge.pop_native_command().is_some() {}
+    interact_at(&mut app, dont_save.center());
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert!(
+        cmds.contains(&NativeGuiCommand::StageNavigateTo { index: 0 }),
+        "Don't Save should navigate directly to breadcrumb 0 without saving, got {cmds:?}"
+    );
+    assert!(app.state.pending_prefab_stage_exit.is_none());
+}

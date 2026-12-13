@@ -3,8 +3,9 @@
 //! and `.prefab` drag-and-drop instantiation from the Project Browser.
 
 use crate::{
+    app::request_prefab_stage_exit,
     bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
-    state::{EditorState, GameObjectNode, SceneTree},
+    state::{EditorState, GameObjectNode, PrefabStageExitAction, SceneTree},
     theme::Theme,
     widgets::{self, IconKind},
 };
@@ -287,6 +288,11 @@ enum HierarchyAction {
         id: String,
         completely: bool,
     },
+    OpenPrefab {
+        asset_path: String,
+        opened_from_instance_id: Option<String>,
+        mode: u8,
+    },
     Reparent {
         drag_id: String,
         new_parent_id: Option<String>,
@@ -392,10 +398,10 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             )
                             .on_hover_text("Exit Prefab Mode and return to Scene");
                         if back_btn.clicked() {
-                            bridge.send_command(
-                                NativeGuiCommand::PrefabEditClose,
-                                "Close Prefab Stage",
-                                RefreshFlags::new(true, true, false),
+                            request_prefab_stage_exit(
+                                state,
+                                bridge,
+                                PrefabStageExitAction::CloseBack,
                             );
                         }
 
@@ -852,6 +858,24 @@ fn draw_node_row(
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|p| chevron_rect.expand(2.0).contains(p));
 
+    // Right-edge ">" button on Prefab instance root rows to enter Prefab Stage In-Context.
+    let open_prefab_path = (node.is_prefab_root && !node.is_prefab_asset_missing)
+        .then(|| node.prefab_asset_path.as_deref())
+        .flatten()
+        .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"));
+    let open_arrow_rect = open_prefab_path.map(|_| {
+        Rect::from_center_size(
+            pos2(row_rect.right() - 12.0, row_rect.center().y),
+            vec2(16.0, 16.0),
+        )
+    });
+    let open_arrow_clicked = open_arrow_rect.is_some_and(|r| {
+        row_resp.clicked()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| r.expand(2.0).contains(p))
+    });
+
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
 
@@ -908,9 +932,40 @@ fn draw_node_row(
             vec2(16.0, 16.0),
         );
         widgets::paint_icon(painter, icon_rect, icon_kind, icon_col);
+        if node.is_added_gameobject_override {
+            let plus_pos = pos2(icon_rect.right() - 2.0, icon_rect.bottom() - 2.0);
+            painter.circle_filled(plus_pos, 4.5, ctx.theme.sem_prefab);
+            painter.text(
+                plus_pos,
+                Align2::CENTER_CENTER,
+                "+",
+                FontId::proportional(8.0),
+                ctx.theme.selected_text(),
+            );
+        }
 
-        // Static micro-badge on right
+        // Right-edge ">" button for opening Prefab Instance In-Context, then Static micro-badge.
         let mut right_edge = row_rect.right() - 6.0;
+        if let Some(arrow_rect) = open_arrow_rect {
+            let arrow_hovered = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| arrow_rect.expand(2.0).contains(p));
+            if arrow_hovered {
+                painter.rect_filled(arrow_rect, CornerRadius::same(3), ctx.theme.elevated);
+            }
+            let arrow_col = if arrow_hovered {
+                ctx.theme.sem_prefab
+            } else {
+                ctx.theme.text_3
+            };
+            widgets::paint_icon(
+                painter,
+                Rect::from_center_size(arrow_rect.center(), vec2(11.0, 11.0)),
+                IconKind::ChevronRight,
+                arrow_col,
+            );
+            right_edge = arrow_rect.left() - 4.0;
+        }
         if node.is_static {
             let badge_w = 34.0;
             let badge_rect = Rect::from_center_size(
@@ -1000,7 +1055,16 @@ fn draw_node_row(
 
     // Handle clicks, double-clicks, and drag-start (only when not renaming).
     if !is_renaming {
-        if chevron_clicked {
+        if open_arrow_clicked {
+            if let Some(prefab_path) = open_prefab_path {
+                let alt = ui.input(|i| i.modifiers.alt);
+                ctx.actions.push(HierarchyAction::OpenPrefab {
+                    asset_path: prefab_path.to_string(),
+                    opened_from_instance_id: (!alt).then(|| node.id.clone()),
+                    mode: if alt { 1 } else { 2 },
+                });
+            }
+        } else if chevron_clicked {
             ctx.actions
                 .push(HierarchyAction::ToggleExpand(node.id.clone()));
         } else if row_resp.double_clicked() {
@@ -1160,6 +1224,29 @@ fn draw_node_row(
             ui.close();
         }
         if node.is_prefab_instance {
+            if let Some(prefab_path) = node
+                .prefab_asset_path
+                .as_deref()
+                .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
+            {
+                if ui.button("Open Prefab in Context").clicked() {
+                    ctx.actions.push(HierarchyAction::OpenPrefab {
+                        asset_path: prefab_path.to_string(),
+                        opened_from_instance_id: Some(node.id.clone()),
+                        mode: 2,
+                    });
+                    ui.close();
+                }
+                if ui.button("Open Prefab in Isolation").clicked() {
+                    ctx.actions.push(HierarchyAction::OpenPrefab {
+                        asset_path: prefab_path.to_string(),
+                        opened_from_instance_id: None,
+                        mode: 1,
+                    });
+                    ui.close();
+                }
+                ui.separator();
+            }
             if ui.button("Unpack Prefab").clicked() {
                 ctx.actions.push(HierarchyAction::UnpackPrefab {
                     id: node.id.clone(),
@@ -1785,6 +1872,26 @@ fn apply_action(
                 RefreshFlags::new(true, true, true),
             );
             state.toast(format!("Created prefab {asset_path}"));
+        }
+        HierarchyAction::OpenPrefab {
+            asset_path,
+            opened_from_instance_id,
+            mode,
+        } => {
+            bridge.send_command(
+                NativeGuiCommand::PrefabEditOpen {
+                    asset_path: asset_path.clone(),
+                    opened_from_instance_id,
+                    mode,
+                },
+                if mode == 2 {
+                    "Open Prefab In Context"
+                } else {
+                    "Open Prefab"
+                },
+                RefreshFlags::new(true, true, false),
+            );
+            state.toast(format!("Opened {asset_path}"));
         }
         HierarchyAction::UnpackPrefab { id, completely } => {
             let mode = if completely {

@@ -327,9 +327,20 @@ pub enum NativeGuiCommand {
     },
     PrefabEditOpen {
         asset_path: String,
+        opened_from_instance_id: Option<String>,
+        /// `0 = Auto`, `1 = InIsolation`, `2 = InContext`.
+        mode: u8,
     },
     PrefabEditSave,
     PrefabEditClose,
+    StageNavigateTo {
+        index: u32,
+    },
+    PrefabStageSetOptions {
+        context_mode: Option<u8>,
+        auto_save: Option<bool>,
+        show_overrides: Option<bool>,
+    },
 
     // Assets
     AssetPropertySet {
@@ -457,6 +468,8 @@ impl NativeGuiCommand {
             Self::PrefabEditOpen { .. } => "prefab_edit_open",
             Self::PrefabEditSave => "prefab_edit_save",
             Self::PrefabEditClose => "prefab_edit_close",
+            Self::StageNavigateTo { .. } => "stage_navigate_to",
+            Self::PrefabStageSetOptions { .. } => "prefab_stage_set_options",
             Self::AssetPropertySet { .. } => "asset_property_set",
             Self::AssetCreate { .. } => "asset_create",
             Self::AssetCopy { .. } => "asset_copy",

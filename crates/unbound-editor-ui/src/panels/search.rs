@@ -703,6 +703,8 @@ fn execute_target(target: &SearchTarget, state: &mut EditorState, bridge: &Edito
                 bridge.send_command(
                     NativeGuiCommand::PrefabEditOpen {
                         asset_path: path.clone(),
+                        opened_from_instance_id: None,
+                        mode: 1,
                     },
                     "Open Prefab",
                     RefreshFlags::new(true, true, false),

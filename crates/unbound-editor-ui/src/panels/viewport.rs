@@ -2,9 +2,10 @@
 //! aspect-ratio letterboxing, live Game stats overlay, and 3D orientation gizmo.
 
 use crate::{
+    app::request_prefab_stage_exit,
     bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
     panels::gizmo_overlay,
-    state::{EditorState, GameAspect, GamePlayFocusMode, SceneShadingMode},
+    state::{EditorState, GameAspect, GamePlayFocusMode, PrefabStageExitAction, SceneShadingMode},
     widgets::{self, IconKind},
 };
 use egui::{
@@ -401,6 +402,14 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         });
 
     ui.add_space(crate::theme::DIVIDER - ui.spacing().item_spacing.y);
+
+    // 1b. Unity 6000.0 Scene View Top Prefab Stage Breadcrumb Bar
+    let in_prefab_stage = state.status.prefab_stage_asset_path.is_some();
+    if in_prefab_stage {
+        show_scene_prefab_stage_bar(ui, state, bridge, &theme);
+        ui.add_space(crate::theme::DIVIDER - ui.spacing().item_spacing.y);
+    }
+
     // 2. Live Scene Viewport Canvas
     let vp_rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(vp_rect, Sense::click_and_drag());
@@ -417,6 +426,15 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             &theme,
             "Scene View",
             "Waiting for Scene Camera frame...",
+        );
+    }
+
+    if in_prefab_stage {
+        ui.painter().rect_stroke(
+            vp_rect.shrink(1.0),
+            CornerRadius::ZERO,
+            Stroke::new(2.0, theme.sem_prefab.linear_multiply(0.75)),
+            egui::StrokeKind::Inside,
         );
     }
 
@@ -505,6 +523,202 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
     // 4. Orientation Gizmo & HUD Overlays (also clears scene_viewport_hovered if pointer is on gizmo)
     gizmo_overlay::paint_scene_overlays(ui, vp_rect, state, bridge);
+}
+
+/// Renders Unity 6000.0's Scene View top Prefab Stage breadcrumb bar
+/// (`< Back | Scene > PrefabName* | Context | Auto Save | Save`).
+fn show_scene_prefab_stage_bar(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    theme: &crate::theme::Theme,
+) {
+    let stage_path = state
+        .status
+        .prefab_stage_asset_path
+        .clone()
+        .unwrap_or_default();
+    let read_only = state.status.prefab_stage_read_only;
+    let dirty = state.status.prefab_stage_dirty;
+    let in_context = state.status.prefab_stage_in_context;
+    let context_mode = state.status.prefab_stage_context_mode;
+    let mut auto_save = state.status.prefab_stage_auto_save;
+    let breadcrumbs = state.status.stage_breadcrumbs.clone();
+
+    egui::Frame::NONE
+        .fill(theme.sem_prefab_bg)
+        .stroke(Stroke::new(1.0, theme.sem_prefab.linear_multiply(0.45)))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_min_height(22.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("<").size(11.5).strong().color(theme.text))
+                            .fill(theme.panel)
+                            .stroke(Stroke::new(1.0, theme.border))
+                            .corner_radius(theme.small_radius())
+                            .min_size(vec2(20.0, 19.0)),
+                    )
+                    .on_hover_text("Navigate back to previous stage")
+                    .clicked()
+                {
+                    request_prefab_stage_exit(state, bridge, PrefabStageExitAction::CloseBack);
+                }
+
+                if !breadcrumbs.is_empty() {
+                    let last_idx = breadcrumbs.len() - 1;
+                    for (idx, crumb) in breadcrumbs.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(RichText::new(">").size(10.5).color(theme.text_3));
+                        }
+                        if crumb.is_prefab {
+                            widgets::icon_widget(ui, 12.0, IconKind::Prefab, theme.sem_prefab);
+                        } else {
+                            widgets::icon_widget(ui, 12.0, IconKind::Scene, theme.text_2);
+                        }
+                        let label_text = if crumb.is_dirty && !crumb.is_read_only {
+                            format!("{}*", crumb.name)
+                        } else {
+                            crumb.name.clone()
+                        };
+                        let is_current = idx == last_idx;
+                        let col = if is_current { theme.text } else { theme.text_2 };
+                        let rich = if is_current {
+                            RichText::new(label_text).size(11.5).strong().color(col)
+                        } else {
+                            RichText::new(label_text).size(11.5).color(col)
+                        };
+                        let resp = ui.add(egui::Button::new(rich).frame(false)).on_hover_text(
+                            if crumb.asset_path.is_empty() {
+                                crumb.name.as_str()
+                            } else {
+                                crumb.asset_path.as_str()
+                            },
+                        );
+                        if !is_current && resp.clicked() {
+                            request_prefab_stage_exit(
+                                state,
+                                bridge,
+                                PrefabStageExitAction::NavigateTo(idx as u32),
+                            );
+                        }
+                    }
+                } else {
+                    widgets::icon_widget(ui, 12.0, IconKind::Prefab, theme.sem_prefab);
+                    let short = stage_path.rsplit('/').next().unwrap_or(&stage_path);
+                    let label = if dirty && !read_only {
+                        format!("{short}*")
+                    } else {
+                        short.to_string()
+                    };
+                    ui.label(RichText::new(label).size(11.5).strong().color(theme.text))
+                        .on_hover_text(&stage_path);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    if read_only {
+                        widgets::pill_badge(
+                            ui,
+                            theme.panel,
+                            theme.text_2,
+                            theme.border,
+                            "Read-Only Model",
+                            false,
+                        );
+                    } else {
+                        let save_enabled = dirty || !auto_save;
+                        let save_col = if dirty {
+                            theme.sem_prefab
+                        } else {
+                            theme.text_2
+                        };
+                        let save_stroke = if dirty {
+                            theme.sem_prefab
+                        } else {
+                            theme.border
+                        };
+                        if ui
+                            .add_enabled(
+                                save_enabled,
+                                egui::Button::new(
+                                    RichText::new("Save").size(10.5).strong().color(save_col),
+                                )
+                                .fill(theme.panel)
+                                .stroke(Stroke::new(1.0, save_stroke))
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .on_hover_text("Save Prefab changes (Ctrl+S)")
+                            .clicked()
+                        {
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabEditSave,
+                                "Save Prefab",
+                                RefreshFlags::new(true, true, true),
+                            );
+                            state.toast("Prefab saved");
+                        }
+
+                        if ui
+                            .checkbox(
+                                &mut auto_save,
+                                RichText::new("Auto Save").size(10.5).color(theme.text),
+                            )
+                            .on_hover_text("Automatically save edits to the Prefab asset")
+                            .changed()
+                        {
+                            state.status.prefab_stage_auto_save = auto_save;
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabStageSetOptions {
+                                    context_mode: None,
+                                    auto_save: Some(auto_save),
+                                    show_overrides: None,
+                                },
+                                "Toggle Prefab Auto Save",
+                                RefreshFlags::new(true, false, true),
+                            );
+                        }
+                    }
+
+                    if in_context {
+                        let mode_name = match context_mode {
+                            0 => "Normal",
+                            2 => "Hidden",
+                            _ => "Gray",
+                        };
+                        let mut next_mode = context_mode;
+                        egui::ComboBox::from_id_salt("prefab_stage_context_mode")
+                            .selected_text(
+                                RichText::new(format!("Context: {mode_name}"))
+                                    .size(10.5)
+                                    .color(theme.text),
+                            )
+                            .width(108.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut next_mode, 0, "Normal");
+                                ui.selectable_value(&mut next_mode, 1, "Gray");
+                                ui.selectable_value(&mut next_mode, 2, "Hidden");
+                            });
+                        if next_mode != context_mode {
+                            state.status.prefab_stage_context_mode = next_mode;
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabStageSetOptions {
+                                    context_mode: Some(next_mode),
+                                    auto_save: None,
+                                    show_overrides: None,
+                                },
+                                "Set Prefab Context Mode",
+                                RefreshFlags::NONE,
+                            );
+                        }
+                    }
+                });
+            });
+        });
 }
 
 /// Renders the Game viewport tab with aspect-ratio fitting/letterboxing, scale slider,

@@ -451,38 +451,63 @@ fn show_gameobject_inspector(
 
     let is_read_only_stage =
         state.status.prefab_stage_asset_path.is_some() && state.status.prefab_stage_read_only;
+    let is_in_context_root = state.status.prefab_stage_asset_path.is_some()
+        && state.status.prefab_stage_in_context
+        && state
+            .scenes
+            .first()
+            .and_then(|s| s.roots.first())
+            .is_some_and(|r| r.id == go_id);
 
     ui.add_enabled_ui(!is_read_only_stage, |ui| {
+        if is_in_context_root {
+            egui::Frame::NONE
+                .fill(theme.sem_prefab_bg)
+                .stroke(Stroke::new(1.0, theme.sem_prefab.linear_multiply(0.35)))
+                .corner_radius(theme.small_radius())
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "In-Context Mode: root Transform is positioned at the scene instance.",
+                        )
+                        .size(10.5)
+                        .color(theme.text_2),
+                    );
+                });
+        }
         // 3. Transform / RectTransform Card (Unity replaces Transform with RectTransform on UI objects)
-        let rect_transform_comp_id = node
-            .components
-            .iter()
-            .find(|c| c.short_name == "RectTransform")
-            .map(|c| c.id.as_str());
-        if let Some(rect_id) = rect_transform_comp_id {
-            builtin_inspectors::draw_rect_transform_card(
-                ui,
-                state,
-                bridge,
-                &go_id,
-                rect_id,
-                node.is_prefab_instance,
-            );
-        } else {
-            let transform_comp_id = node
+        ui.add_enabled_ui(!is_in_context_root, |ui| {
+            let rect_transform_comp_id = node
                 .components
                 .iter()
-                .find(|c| c.short_name == "Transform")
+                .find(|c| c.short_name == "RectTransform")
                 .map(|c| c.id.as_str());
-            property_drawers::draw_transform_card(
-                ui,
-                state,
-                bridge,
-                &go_id,
-                transform_comp_id,
-                node.is_prefab_instance,
-            );
-        }
+            if let Some(rect_id) = rect_transform_comp_id {
+                builtin_inspectors::draw_rect_transform_card(
+                    ui,
+                    state,
+                    bridge,
+                    &go_id,
+                    rect_id,
+                    node.is_prefab_instance,
+                );
+            } else {
+                let transform_comp_id = node
+                    .components
+                    .iter()
+                    .find(|c| c.short_name == "Transform")
+                    .map(|c| c.id.as_str());
+                property_drawers::draw_transform_card(
+                    ui,
+                    state,
+                    bridge,
+                    &go_id,
+                    transform_comp_id,
+                    node.is_prefab_instance,
+                );
+            }
+        });
 
         // 4. Component Cards (excluding Transform/RectTransform, which have their dedicated card above)
         let overridden_paths: Option<HashSet<String>> = if node.is_prefab_instance {
@@ -656,14 +681,21 @@ fn show_prefab_bar(
                                 .stroke(Stroke::new(1.0, theme.border))
                                 .corner_radius(theme.small_radius()),
                             )
-                            .on_hover_text("Open Prefab asset for editing")
+                            .on_hover_text("Open Prefab in Context (Alt+Click for Isolation)")
                             .clicked()
                         {
+                            let alt = ui.input(|i| i.modifiers.alt);
                             bridge.send_command(
                                 NativeGuiCommand::PrefabEditOpen {
                                     asset_path: prefab_path.clone(),
+                                    opened_from_instance_id: (!alt).then(|| go_id.clone()),
+                                    mode: if alt { 1 } else { 2 },
                                 },
-                                "Open Prefab",
+                                if alt {
+                                    "Open Prefab"
+                                } else {
+                                    "Open Prefab In Context"
+                                },
                                 RefreshFlags::new(true, true, false),
                             );
                             state.toast(format!("Opened prefab {prefab_path}"));
@@ -708,98 +740,144 @@ fn show_prefab_bar(
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt(("prefab_overrides_scroll", go_id))
-                        .max_height(180.0)
+                        .max_height(240.0)
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
-                            for entry in entries {
-                                let resolved_target_id = if !entry.target_id.is_empty() {
-                                    Some(entry.target_id.clone())
-                                } else {
-                                    node.components
-                                        .iter()
-                                        .find(|c| {
-                                            c.short_name == entry.target_name
-                                                || c.type_name == entry.target_name
-                                        })
-                                        .map(|c| c.id.clone())
-                                        .or_else(|| Some(go_id.clone()))
-                                };
-                                egui::Frame::NONE
-                                    .fill(theme.panel)
-                                    .stroke(Stroke::new(1.0, theme.border))
-                                    .corner_radius(theme.small_radius())
-                                    .inner_margin(Margin::symmetric(6, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                let title = if entry.property_path.is_empty() {
-                                                    format!("{}: {}", entry.kind, entry.target_name)
-                                                } else {
-                                                    format!(
-                                                        "{} · {}",
-                                                        entry.target_name, entry.property_path
-                                                    )
-                                                };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(title)
-                                                            .size(10.5)
-                                                            .strong()
-                                                            .color(theme.text),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                if !entry.value.is_empty() {
+                            let groups = [
+                                ("Added GameObjects", "Added GameObject"),
+                                ("Added Components", "Added Component"),
+                                ("Removed Components", "Removed Component"),
+                                ("Modified Properties", "Property"),
+                            ];
+                            for (heading, kind_key) in groups {
+                                let matching: Vec<_> =
+                                    entries.iter().filter(|e| e.kind == kind_key).collect();
+                                if matching.is_empty() {
+                                    continue;
+                                }
+                                ui.label(
+                                    RichText::new(format!("{heading} ({})", matching.len()))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme.text_2),
+                                );
+                                for entry in matching {
+                                    let resolved_target_id = if !entry.target_id.is_empty() {
+                                        Some(entry.target_id.clone())
+                                    } else {
+                                        node.components
+                                            .iter()
+                                            .find(|c| {
+                                                c.short_name == entry.target_name
+                                                    || c.type_name == entry.target_name
+                                            })
+                                            .map(|c| c.id.clone())
+                                            .or_else(|| Some(go_id.clone()))
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(theme.panel)
+                                        .stroke(Stroke::new(1.0, theme.border))
+                                        .corner_radius(theme.small_radius())
+                                        .inner_margin(Margin::symmetric(6, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    let title = if entry.property_path.is_empty()
+                                                        || entry
+                                                            .property_path
+                                                            .starts_with("__removed_component:")
+                                                    {
+                                                        format!(
+                                                            "{}: {}",
+                                                            entry.kind, entry.target_name
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} · {}",
+                                                            entry.target_name, entry.property_path
+                                                        )
+                                                    };
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(&entry.value)
-                                                                .size(10.0)
-                                                                .color(theme.text_3),
+                                                            RichText::new(title)
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(theme.text),
                                                         )
                                                         .truncate(),
                                                     );
-                                                }
+                                                    if !entry.asset_value.is_empty()
+                                                        && !entry.value.is_empty()
+                                                    {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "Asset: {}  →  Instance: {}",
+                                                                    entry.asset_value, entry.value
+                                                                ))
+                                                                .size(10.0)
+                                                                .color(theme.sem_prefab),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    } else if !entry.value.is_empty() {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&entry.value)
+                                                                    .size(10.0)
+                                                                    .color(theme.text_3),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    }
+                                                });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui.small_button("Apply").clicked() {
+                                                            let prop_path = (!entry
+                                                                .property_path
+                                                                .is_empty()
+                                                                && resolved_target_id.is_some())
+                                                            .then(|| entry.property_path.clone());
+                                                            bridge.send_command(
+                                                                NativeGuiCommand::PrefabOverrideApply {
+                                                                    id: go_id.clone(),
+                                                                    target_id: resolved_target_id
+                                                                        .clone(),
+                                                                    property_path: prop_path,
+                                                                },
+                                                                "Apply Prefab Override",
+                                                                RefreshFlags::new(true, true, true),
+                                                            );
+                                                        }
+                                                        if ui.small_button("Revert").clicked() {
+                                                            let prop_path = (!entry
+                                                                .property_path
+                                                                .is_empty()
+                                                                && resolved_target_id.is_some())
+                                                            .then(|| entry.property_path.clone());
+                                                            bridge.send_command(
+                                                                NativeGuiCommand::PrefabOverrideRevert {
+                                                                    id: go_id.clone(),
+                                                                    target_id: resolved_target_id
+                                                                        .clone(),
+                                                                    property_path: prop_path,
+                                                                },
+                                                                "Revert Prefab Override",
+                                                                RefreshFlags::new(
+                                                                    true, true, false,
+                                                                ),
+                                                            );
+                                                        }
+                                                    },
+                                                );
                                             });
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("Apply").clicked() {
-                                                        let prop_path =
-                                                            (!entry.property_path.is_empty()
-                                                                && resolved_target_id.is_some())
-                                                            .then(|| entry.property_path.clone());
-                                                        bridge.send_command(
-                                                            NativeGuiCommand::PrefabOverrideApply {
-                                                                id: go_id.clone(),
-                                                                target_id: resolved_target_id
-                                                                    .clone(),
-                                                                property_path: prop_path,
-                                                            },
-                                                            "Apply Prefab Override",
-                                                            RefreshFlags::new(true, true, true),
-                                                        );
-                                                    }
-                                                    if ui.small_button("Revert").clicked() {
-                                                        let prop_path =
-                                                            (!entry.property_path.is_empty()
-                                                                && resolved_target_id.is_some())
-                                                            .then(|| entry.property_path.clone());
-                                                        bridge.send_command(
-                                                            NativeGuiCommand::PrefabOverrideRevert {
-                                                                id: go_id.clone(),
-                                                                target_id: resolved_target_id
-                                                                    .clone(),
-                                                                property_path: prop_path,
-                                                            },
-                                                            "Revert Prefab Override",
-                                                            RefreshFlags::new(true, true, false),
-                                                        );
-                                                    }
-                                                },
-                                            );
                                         });
-                                    });
+                                }
                             }
                         });
                 }
@@ -1467,6 +1545,33 @@ fn show_asset_inspector(
                             RefreshFlags::new(false, true, true),
                         );
                         state.toast(format!("Reimporting {file_name}"));
+                    }
+                    if asset_path.to_ascii_lowercase().ends_with(".prefab")
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open Prefab")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(theme.sem_prefab),
+                                )
+                                .fill(theme.sem_prefab_bg)
+                                .stroke(Stroke::new(1.0, theme.sem_prefab.linear_multiply(0.6)))
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .on_hover_text("Open Prefab asset in isolated Prefab Stage")
+                            .clicked()
+                    {
+                        bridge.send_command(
+                            NativeGuiCommand::PrefabEditOpen {
+                                asset_path: asset_path.to_string(),
+                                opened_from_instance_id: None,
+                                mode: 1,
+                            },
+                            "Open Prefab",
+                            RefreshFlags::new(true, true, false),
+                        );
+                        state.toast(format!("Opened prefab {file_name}"));
                     }
                 });
             });
