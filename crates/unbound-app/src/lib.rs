@@ -516,6 +516,7 @@ pub struct HeadlessRenderer {
     backend: Arc<GpuBackend>,
     resources: render::device::RenderResources,
     _captures: render::WindowCaptures,
+    #[cfg(target_os = "macos")]
     summary_logged: bool,
 }
 
@@ -571,6 +572,7 @@ pub fn init_headless_renderer(
         backend: Arc::clone(backend),
         resources,
         _captures: captures,
+        #[cfg(target_os = "macos")]
         summary_logged: false,
     })
 }
@@ -3270,11 +3272,19 @@ mod warp_cursor_tests {
     fn headless_renderer_drop_drains_render_thread_and_persists_metal_pso_shards() {
         use wgpu::hal::api::Metal;
 
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let _gpu = render::gpu_test_lock();
-        let tmp =
-            std::env::temp_dir().join(format!("unbound-headless-pso-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("unbound-headless-pso-test-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&tmp.0);
+        std::fs::create_dir_all(&tmp.0).expect("create temp dir");
 
         let make_resources = || {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -3328,7 +3338,7 @@ mod warp_cursor_tests {
         {
             let resources = make_resources();
             let hal = unsafe { resources.device.as_hal::<Metal>() }.expect("Metal HAL");
-            assert_eq!(hal.configure_binary_archive(tmp.clone()).unwrap(), 0);
+            assert_eq!(hal.configure_binary_archive(tmp.0.clone()).unwrap(), 0);
             let backend = Arc::new(GpuBackend::new());
             let captures = render::install_renderer(&resources, &backend, &[], None, true);
             let headless = HeadlessRenderer {
@@ -3367,7 +3377,7 @@ mod warp_cursor_tests {
 
             drop(headless);
             assert!(
-                !list_shards(&tmp).is_empty(),
+                !list_shards(&tmp.0).is_empty(),
                 "HeadlessRenderer::drop must drain the render thread and persist Metal PSO shards"
             );
             // Keep `backend` and `resources` alive until after the assertion.
@@ -3379,13 +3389,11 @@ mod warp_cursor_tests {
         {
             let resources = make_resources();
             let hal = unsafe { resources.device.as_hal::<Metal>() }.expect("Metal HAL");
-            let loaded = hal.configure_binary_archive(tmp.clone()).unwrap();
+            let loaded = hal.configure_binary_archive(tmp.0.clone()).unwrap();
             assert!(
                 loaded > 0,
                 "warm headless run must reload persisted Metal PSO shards (got {loaded})"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
