@@ -382,6 +382,50 @@ pub fn inspect_native_so_for_android(
     None
 }
 
+/// Builds the deduplicated list of root directories scanned for Android plugins, `.androidlib`
+/// modules, and EDM4U `*Dependencies.xml` files. Embedded packages under `Packages/` are already
+/// covered by the `Packages/` root and are not added a second time.
+fn collect_android_scan_roots(
+    project_root: &Path,
+    packages: &[unbound_project::packages::Package],
+) -> Vec<PathBuf> {
+    let mut scan_roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_roots
+            .iter()
+            .any(|existing| canon.starts_with(existing))
+        {
+            return;
+        }
+        // If a newly added root is an ancestor of an already-recorded root, replace the child so
+        // overlapping trees are never walked twice.
+        let mut idx = 0;
+        while idx < seen_roots.len() {
+            if seen_roots[idx].starts_with(&canon) {
+                seen_roots.remove(idx);
+                scan_roots.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        seen_roots.push(canon);
+        scan_roots.push(dir);
+    };
+    push_root(project_root.join("Assets"));
+    push_root(project_root.join("Packages"));
+    for pkg in packages {
+        if pkg.source != unbound_project::packages::PackageSource::BuiltIn {
+            push_root(pkg.root.clone());
+        }
+    }
+    scan_roots
+}
+
 /// Collects all Android SDK artifacts from the project: `.androidlib`, `.aar`, `.jar`, `.java`,
 /// `.kt`, `.so`, `res/`, `assets/`, `AndroidManifest.xml`, Gradle templates, `google-services.json`,
 /// and EDM4U `*Dependencies.xml`.
@@ -395,24 +439,7 @@ pub fn collect_android_sdk_plugins(
 
     // 1. Scan EDM4U `*Dependencies.xml` and local `m2repository` folders across `Assets/`,
     //    `Packages/`, and all resolved non-built-in UPM package roots.
-    let mut scan_roots: Vec<PathBuf> = Vec::new();
-    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut push_root = |dir: PathBuf| {
-        if !dir.is_dir() {
-            return;
-        }
-        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if seen_roots.insert(canon) {
-            scan_roots.push(dir);
-        }
-    };
-    push_root(project.root.join("Assets"));
-    push_root(project.root.join("Packages"));
-    for pkg in &project.packages {
-        if pkg.source != unbound_project::packages::PackageSource::BuiltIn {
-            push_root(pkg.root.clone());
-        }
-    }
+    let scan_roots = collect_android_scan_roots(&project.root, &project.packages);
     out.edm = scan_edm4u_dependencies_in_roots(&project.root, &scan_roots)?;
 
     // 2. Detect `google-services.json` anywhere under `Assets/`.
@@ -420,6 +447,7 @@ pub fn collect_android_sdk_plugins(
 
     // 3. Discover `.androidlib` folders across `Assets/` and resolved packages (skipping `Editor/`).
     let mut androidlib_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_androidlibs: BTreeSet<PathBuf> = BTreeSet::new();
     for root in &scan_roots {
         let mut iter = WalkDir::new(root).into_iter();
         while let Some(Ok(entry)) = iter.next() {
@@ -435,6 +463,12 @@ pub fn collect_android_sdk_plugins(
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.to_ascii_lowercase().ends_with(".androidlib"))
             {
+                let canon_lib = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                if !seen_androidlibs.insert(canon_lib) {
+                    androidlib_dirs.insert(p.to_path_buf());
+                    iter.skip_current_dir();
+                    continue;
+                }
                 let rel = p
                     .strip_prefix(&project.root)
                     .unwrap_or(p)
@@ -482,6 +516,7 @@ pub fn collect_android_sdk_plugins(
         }
     }
 
+    let mut seen_plugin_files: BTreeSet<PathBuf> = BTreeSet::new();
     for root in &scan_roots {
         let mut iter = WalkDir::new(root).into_iter();
         while let Some(Ok(entry)) = iter.next() {
@@ -503,6 +538,10 @@ pub fn collect_android_sdk_plugins(
                 continue;
             };
             if file_name.ends_with(".meta") || file_name.starts_with('.') {
+                continue;
+            }
+            let canon_file = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if !seen_plugin_files.insert(canon_file) {
                 continue;
             }
 
@@ -1998,13 +2037,70 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Default Unity Android theme styles (`BaseUnityTheme`, `UnityThemeSelector`,
+/// `UnityThemeSelector.Translucent`). Emitted into the `unbound_compat` library module so custom
+/// `AndroidManifest.xml` files referencing `@style/UnityThemeSelector` link cleanly under AAPT2,
+/// while any project-supplied `res/values/styles.xml` in `app` takes precedence via AGP resource
+/// merging.
+pub const UNITY_DEFAULT_ANDROID_STYLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="BaseUnityTheme" parent="android:Theme.NoTitleBar.Fullscreen" />
+    <style name="UnityThemeSelector" parent="BaseUnityTheme" />
+    <style name="UnityThemeSelector.Translucent" parent="UnityThemeSelector">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>
+"#;
+
+/// Returns true if any XML file under `values*` in `res_dirs` already defines `UnityThemeSelector`.
+pub fn res_dirs_define_unity_theme_selector(res_dirs: &[PathBuf]) -> bool {
+    for res_dir in res_dirs {
+        let Ok(entries) = fs::read_dir(res_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_values = path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "values" || n.starts_with("values-"));
+            if !is_values {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let fp = file.path();
+                if fp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                    && let Ok(text) = fs::read_to_string(&fp)
+                    && (text.contains("name=\"UnityThemeSelector\"")
+                        || text.contains("name='UnityThemeSelector'"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<'_>) -> Result<()> {
     let mod_dir = gradle_root.join("unbound_compat");
     let main_dir = mod_dir.join("src/main");
-    fs::create_dir_all(&main_dir)?;
+    fs::create_dir_all(main_dir.join("res/values"))?;
     fs::write(
         main_dir.join("AndroidManifest.xml"),
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
+    )?;
+    fs::write(
+        main_dir.join("res/values/styles.xml"),
+        UNITY_DEFAULT_ANDROID_STYLES_XML,
     )?;
     write_full_java_compat_layer(&main_dir.join("java"))?;
     let build_gradle = format!(
@@ -3500,6 +3596,98 @@ PluginImporter:
         .unwrap();
         assert!(with_icon_override.contains("android:icon=\"@mipmap/ic_launcher\""));
         assert!(!with_icon_override.contains("@drawable/app_icon"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_scan_roots_deduplicates_embedded_packages_under_packages_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-scan-roots-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let embedded_pkg = dir.join("Packages/com.example.embedded@1.0.0");
+        let cached_pkg = dir.join("Library/PackageCache/com.example.cached@1.0.0");
+        let builtin_pkg = dir.join("ExternalBuiltin/com.unity.modules.ai");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&embedded_pkg).unwrap();
+        fs::create_dir_all(&cached_pkg).unwrap();
+        fs::create_dir_all(&builtin_pkg).unwrap();
+
+        let mk_pkg = |name: &str,
+                      root: PathBuf,
+                      source: unbound_project::packages::PackageSource|
+         -> unbound_project::packages::Package {
+            unbound_project::packages::Package {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                root,
+                source,
+                testable: false,
+            }
+        };
+
+        let packages = vec![
+            mk_pkg(
+                "com.example.embedded",
+                embedded_pkg.clone(),
+                unbound_project::packages::PackageSource::Embedded,
+            ),
+            mk_pkg(
+                "com.example.cached",
+                cached_pkg.clone(),
+                unbound_project::packages::PackageSource::Registry,
+            ),
+            mk_pkg(
+                "com.unity.modules.ai",
+                builtin_pkg.clone(),
+                unbound_project::packages::PackageSource::BuiltIn,
+            ),
+        ];
+
+        let roots = collect_android_scan_roots(&dir, &packages);
+        let canon_roots: Vec<PathBuf> =
+            roots.iter().map(|r| fs::canonicalize(r).unwrap()).collect();
+        assert_eq!(canon_roots.len(), 3);
+        assert!(canon_roots.contains(&fs::canonicalize(&assets).unwrap()));
+        assert!(canon_roots.contains(&fs::canonicalize(dir.join("Packages")).unwrap()));
+        assert!(canon_roots.contains(&fs::canonicalize(&cached_pkg).unwrap()));
+        assert!(!canon_roots.contains(&fs::canonicalize(&embedded_pkg).unwrap()));
+        assert!(!canon_roots.contains(&fs::canonicalize(&builtin_pkg).unwrap()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unity_theme_selector_styles_xml_and_detection() {
+        assert!(UNITY_DEFAULT_ANDROID_STYLES_XML.contains("name=\"BaseUnityTheme\""));
+        assert!(UNITY_DEFAULT_ANDROID_STYLES_XML.contains("name=\"UnityThemeSelector\""));
+        assert!(
+            UNITY_DEFAULT_ANDROID_STYLES_XML.contains("name=\"UnityThemeSelector.Translucent\"")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-styles-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let values = dir.join("res/values");
+        fs::create_dir_all(&values).unwrap();
+        fs::write(
+            values.join("strings.xml"),
+            "<resources><string name=\"app_name\">Demo</string></resources>",
+        )
+        .unwrap();
+        assert!(!res_dirs_define_unity_theme_selector(&[dir.join("res")]));
+
+        fs::write(
+            values.join("custom_styles.xml"),
+            "<resources><style name=\"UnityThemeSelector\" parent=\"android:Theme.Black\" /></resources>",
+        )
+        .unwrap();
+        assert!(res_dirs_define_unity_theme_selector(&[dir.join("res")]));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1165,6 +1165,12 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         let gs_xml = build_android_gradle::generate_google_services_xml(gs_json, &package_name)?;
         fs::write(res_stage.join("values/googleservices.xml"), gs_xml)?;
     }
+    if !build_android_gradle::res_dirs_define_unity_theme_selector(&plugins.res_dirs) {
+        fs::write(
+            res_stage.join("values/unbound_unity_styles.xml"),
+            build_android_gradle::UNITY_DEFAULT_ANDROID_STYLES_XML,
+        )?;
+    }
     for src in &plugins.java_sources {
         build_android_gradle::copy_jvm_source_with_package_layout(src, &java_stage)?;
     }
