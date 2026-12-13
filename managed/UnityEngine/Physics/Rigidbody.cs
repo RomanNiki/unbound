@@ -66,6 +66,7 @@ namespace UnityEngine
         internal Quaternion m_SyncRotation = Quaternion.identity;
         internal Vector3 m_PreviousPosition, m_CurrentPosition;
         internal Quaternion m_PreviousRotation = Quaternion.identity, m_CurrentRotation = Quaternion.identity;
+        internal bool m_InterpolationDisabled = true;
         /// <summary>The body's mass properties as applied: center (body frame) and inertia about it.</summary>
         internal static int s_LiveCount;
         bool m_TrackedLive;
@@ -182,20 +183,44 @@ namespace UnityEngine
                 inertia.X *= k;
                 inertia.Y *= k;
                 inertia.Z *= k;
+                if (!m_ImplicitCom)
+                {
+                    if (m_ImplicitTensor) inertia = TranslateInertia(inertia, mass, m_CenterOfMass - center);
+                    center = m_CenterOfMass;
+                }
             }
             else
             {
-                // No colliders: Unity's unit tensor at the origin.
-                center = Vector3.zero;
+                // No simulation colliders: unit tensor at the origin (or explicit centerOfMass without
+                // shifting the unit tensor, matching the Unity 6000.0.71f1 Editor).
+                center = m_ImplicitCom ? Vector3.zero : m_CenterOfMass;
                 inertia = Diagonal(Vector3.one, Quaternion.identity);
             }
-            if (!m_ImplicitCom) center = m_CenterOfMass;
             if (!m_ImplicitTensor) inertia = Diagonal(m_InertiaTensor, m_InertiaRotation);
             m_AppliedCenter = center;
             m_AppliedInertia = inertia;
             Principal(inertia, out m_AppliedMoments, out m_AppliedAxes);
             B3.ua3_body_set_mass(body, mass, center, inertia);
             B3.ua3_body_freeze_inertia(body, Locks);
+        }
+
+        /// <summary>Shifts an inertia tensor from its center of mass by <paramref name="offset"/>
+        /// using the parallel axis theorem: I' = I + m (|d|² E - d dᵀ).</summary>
+        static B3.Matrix3 TranslateInertia(B3.Matrix3 inertia, float mass, Vector3 offset)
+        {
+            float dx = offset.x, dy = offset.y, dz = offset.z;
+            float xx = mass * (dy * dy + dz * dz);
+            float yy = mass * (dx * dx + dz * dz);
+            float zz = mass * (dx * dx + dy * dy);
+            float xy = -mass * dx * dy;
+            float xz = -mass * dx * dz;
+            float yz = -mass * dy * dz;
+            return new B3.Matrix3
+            {
+                X = new Vector3(inertia.X.x + xx, inertia.X.y + xy, inertia.X.z + xz),
+                Y = new Vector3(inertia.Y.x + xy, inertia.Y.y + yy, inertia.Y.z + yz),
+                Z = new Vector3(inertia.Z.x + xz, inertia.Z.y + yz, inertia.Z.z + zz),
+            };
         }
 
         /// <summary>R diag(d) Rᵀ as columns.</summary>
@@ -459,7 +484,13 @@ namespace UnityEngine
         public RigidbodyInterpolation interpolation
         {
             get { MainThreadCheck.Check("get_interpolation"); return m_Interpolation; }
-            set { MainThreadCheck.Check("set_interpolation"); m_Interpolation = value; }
+            set
+            {
+                MainThreadCheck.Check("set_interpolation");
+                if (m_Interpolation == value) return;
+                m_Interpolation = value;
+                if (value != RigidbodyInterpolation.None) m_InterpolationDisabled = true;
+            }
         }
 
         public bool automaticCenterOfMass
@@ -610,6 +641,7 @@ namespace UnityEngine
                 B3.ua3_body_set_transform(body, value, q);
                 if (m_IsKinematic) SetMoveTarget(value, m_HasMove ? m_MoveRotation : q);
                 m_PreviousPosition = m_CurrentPosition = value;
+                m_InterpolationDisabled = true;
             }
         }
 
@@ -635,6 +667,7 @@ namespace UnityEngine
                 B3.ua3_body_set_transform(body, p, q);
                 if (m_IsKinematic) SetMoveTarget(m_HasMove ? m_MovePosition : p, q);
                 m_PreviousRotation = m_CurrentRotation = q;
+                m_InterpolationDisabled = true;
             }
         }
 
@@ -653,6 +686,7 @@ namespace UnityEngine
                 B3.ua3_body_set_transform(m_Body, position, rotation);
                 m_PreviousPosition = m_CurrentPosition = position;
                 m_PreviousRotation = m_CurrentRotation = rotation;
+                m_InterpolationDisabled = true;
             }
         }
 

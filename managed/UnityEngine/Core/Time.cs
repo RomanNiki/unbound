@@ -362,6 +362,9 @@ namespace UnityEngine
         /// <summary>Play mode has run its first fixed step (at fixed time 0).</summary>
         internal static bool s_FixedStarted;
 
+        /// <summary>Whether the current frame will execute at least one FixedUpdate step.</summary>
+        internal static bool HasFixedTimeStep => !s_FixedStarted || s_FixedTime + FixedClockDuration <= s_Time + 1e-7;
+
         /// <summary>Play mode starts (a session's own start, or entered from Edit mode): before
         /// the first frame (the load callbacks, Awake, OnEnable) the deltas already read what
         /// they read in it (tests/projects/capturestart set.*, at.*).</summary>

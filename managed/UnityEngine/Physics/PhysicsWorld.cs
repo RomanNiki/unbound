@@ -81,6 +81,8 @@ namespace Unbound.Runtime
             internal int TerrainColliderCount;
             internal bool HasGravity;
             internal Vector3 LastGravity;
+            internal double LastSimTime;
+            internal float LastStepDt;
             internal readonly List<Rigidbody> Rigidbodies = new List<Rigidbody>();
             internal readonly List<ArticulationBody> Articulations = new List<ArticulationBody>();
             internal Dictionary<ArticulationBody, ArticulationTree> ArticulationTrees = new Dictionary<ArticulationBody, ArticulationTree>();
@@ -428,6 +430,7 @@ namespace Unbound.Runtime
         {
             if (s_Registered) return;
             s_Registered = true;
+            PlayerLoopDriver.Register(typeof(PL.EarlyUpdate.PhysicsResetInterpolatedTransformPosition), ResetInterpolatedTransformPositions);
             PlayerLoopDriver.Register(typeof(PL.FixedUpdate.PhysicsFixedUpdate), () =>
             {
                 if (Physics.s_SimulationMode == SimulationMode.FixedUpdate) Simulate(Time.fixedDeltaTime);
@@ -466,6 +469,10 @@ namespace Unbound.Runtime
             s_Colliders.Clear();
             s_Default.TerrainColliderCount = 0;
             s_Default.HasGravity = false;
+            s_Default.LastSimTime = 0;
+            s_Default.LastStepDt = 0;
+            s_InterpolationOrder.Clear();
+            s_WriteBackChildren.Clear();
             s_ByShape.Clear();
             s_ByActor.Clear();
             s_CollisionRequestTypes.Clear();
@@ -937,6 +944,7 @@ namespace Unbound.Runtime
             rb.m_SyncRotation = rotation;
             rb.m_PreviousPosition = rb.m_CurrentPosition = position;
             rb.m_PreviousRotation = rb.m_CurrentRotation = rotation;
+            rb.m_InterpolationDisabled = true;
             rb.m_MassDirty = true;
             // Its colliders attach in this flush.
             foreach (var c in s_Colliders)
@@ -1355,6 +1363,7 @@ namespace Unbound.Runtime
                 }
                 rb.m_PreviousPosition = rb.m_CurrentPosition = position;
                 rb.m_PreviousRotation = rb.m_CurrentRotation = rotation;
+                rb.m_InterpolationDisabled = true;
             }
             FlushSoaSyncBatch(batchCount);
 
@@ -1534,12 +1543,15 @@ namespace Unbound.Runtime
             }
 
             ReadBodyStates();
+            s_Space.LastSimTime = Time.TimeAsDoubleNoCheck;
+            s_Space.LastStepDt = deltaTime;
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];
                 if (rb.m_Body == 0) continue;
-                rb.m_PreviousPosition = rb.m_CurrentPosition;
-                rb.m_PreviousRotation = rb.m_CurrentRotation;
+                rb.m_PreviousPosition = s_States[i].Position;
+                rb.m_PreviousRotation = s_States[i].Rotation;
+                rb.m_InterpolationDisabled = false;
                 rb.m_PreStepVelocity = s_States[i].LinearVelocity;
                 rb.BeginStep(deltaTime);
             }
@@ -1564,13 +1576,37 @@ namespace Unbound.Runtime
 
             ReadBodyStates();
             bool publishConstraints = Compat.ConstrainedBodyStateMeasured;
+            s_WriteBackChildren.Clear();
+            bool needChildSort = false;
+            int prevChildDepth = -1;
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];
                 if (rb.m_Body == 0) continue;
                 rb.EndStep(s_States[i].LinearVelocity);
                 if (publishConstraints) rb.PublishConstrainedPose();
-                WriteBack(rb, s_States[i].Position, s_States[i].Rotation);
+                var t = rb.m_GameObject.m_Transform;
+                if (t.m_Parent == null)
+                {
+                    WriteBack(rb, s_States[i].Position, s_States[i].Rotation);
+                }
+                else
+                {
+                    int depth = TransformDepth(t);
+                    if (depth < prevChildDepth) needChildSort = true;
+                    prevChildDepth = depth;
+                    s_WriteBackChildren.Add(new IndexDepth(depth, i));
+                }
+            }
+            if (s_WriteBackChildren.Count > 0)
+            {
+                if (needChildSort) s_WriteBackChildren.Sort();
+                for (int i = 0; i < s_WriteBackChildren.Count; i++)
+                {
+                    int idx = s_WriteBackChildren[i].Index;
+                    WriteBack(s_Rigidbodies[idx], s_States[idx].Position, s_States[idx].Rotation);
+                }
+                s_WriteBackChildren.Clear();
             }
 
             WriteBackArticulations();
@@ -1916,7 +1952,8 @@ namespace Unbound.Runtime
         {
             rb.m_CurrentPosition = position;
             rb.m_CurrentRotation = rotation;
-            if (SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation)) return;
+            if (rb.m_GameObject.m_Transform.m_Version == rb.m_TransformVersion
+                && SamePose(position, rotation, rb.m_SyncPosition, rb.m_SyncRotation)) return;
             // Native leaves a teleported body's Transform unpublished if Sleep preceded
             // simulation. Its actual physics pose remains readable through Rigidbody.
             if (B3.ua3_body_is_awake(rb.m_Body) == 0) return;
@@ -1926,48 +1963,132 @@ namespace Unbound.Runtime
         internal static void SetTransformPose(Rigidbody rb, Vector3 position, Quaternion rotation)
         {
             var t = rb.m_GameObject.m_Transform;
-            if (position != rb.m_SyncPosition) t.position = position;
-            if (Mathf.Abs(QuaternionMath.Dot(rotation, rb.m_SyncRotation)) <= 1f - 1e-7f) t.rotation = rotation;
+            bool dirty = t.m_Version != rb.m_TransformVersion;
+            if (dirty || position != rb.m_SyncPosition) t.position = position;
+            if (dirty || Mathf.Abs(QuaternionMath.Dot(rotation, rb.m_SyncRotation)) <= 1f - 1e-7f) t.rotation = rotation;
             rb.m_SyncPosition = position;
             rb.m_SyncRotation = rotation;
             rb.m_TransformVersion = t.m_Version;
         }
 
+        readonly struct InterpEntry : IComparable<InterpEntry>
+        {
+            internal readonly int Depth;
+            internal readonly Rigidbody Body;
+            internal InterpEntry(int depth, Rigidbody body) { Depth = depth; Body = body; }
+            public int CompareTo(InterpEntry other) => Depth.CompareTo(other.Depth);
+        }
+
+        readonly struct IndexDepth : IComparable<IndexDepth>
+        {
+            internal readonly int Depth;
+            internal readonly int Index;
+            internal IndexDepth(int depth, int index) { Depth = depth; Index = index; }
+            public int CompareTo(IndexDepth other) => Depth.CompareTo(other.Depth);
+        }
+
+        static readonly List<IndexDepth> s_WriteBackChildren = new List<IndexDepth>();
+        static readonly List<InterpEntry> s_InterpolationOrder = new List<InterpEntry>();
+
+        static int TransformDepth(Transform t)
+        {
+            int depth = 0;
+            for (var p = t.m_Parent; p != null; p = p.m_Parent) depth++;
+            return depth;
+        }
+
+        static void CollectAwakeInterpolated(bool requireEnabled)
+        {
+            s_InterpolationOrder.Clear();
+            bool needSort = false;
+            int prevDepth = -1;
+            for (int i = 0; i < s_Rigidbodies.Count; i++)
+            {
+                var rb = s_Rigidbodies[i];
+                if (rb.m_Body == 0 || rb.m_Interpolation == RigidbodyInterpolation.None) continue;
+                if (requireEnabled && rb.m_InterpolationDisabled) continue;
+                if (B3.ua3_body_is_awake(rb.m_Body) == 0) continue;
+                int depth = TransformDepth(rb.m_GameObject.m_Transform);
+                if (depth < prevDepth) needSort = true;
+                prevDepth = depth;
+                s_InterpolationOrder.Add(new InterpEntry(depth, rb));
+            }
+            if (needSort) s_InterpolationOrder.Sort();
+        }
+
+        /// <summary>Restores awake interpolated and extrapolated bodies' transforms to their simulated
+        /// physics pose before FixedUpdate runs on frames with a fixed step (matches the Unity
+        /// 6000.0.71f1 Editor).</summary>
+        static void ResetInterpolatedTransformPositions()
+        {
+            if (!Time.HasFixedTimeStep) return;
+            CompleteQueryJobs();
+            using (Enter(s_Default)) ResetInterpolatedTransformPositionsCurrent();
+        }
+
+        static void ResetInterpolatedTransformPositionsCurrent()
+        {
+            if (s_World == 0 || Physics.s_SimulationMode == SimulationMode.Update) return;
+            CollectAwakeInterpolated(requireEnabled: false);
+            for (int i = 0; i < s_InterpolationOrder.Count; i++)
+            {
+                var rb = s_InterpolationOrder[i].Body;
+                B3.ua3_body_get_transform(rb.m_Body, out var position, out var rotation);
+                SetTransformPose(rb, position, rotation);
+            }
+            s_InterpolationOrder.Clear();
+        }
+
         /// <summary>Interpolated and extrapolated bodies: their transforms show the pose between steps.</summary>
         static void Interpolate()
         {
+            CompleteQueryJobs();
             using (Enter(s_Default)) InterpolateCurrent();
         }
 
         static void InterpolateCurrent()
         {
-            if (s_World == 0 || Physics.s_SimulationMode != SimulationMode.FixedUpdate) return;
-            float dt = Time.fixedDeltaTime;
-            if (dt <= 0f) return;
-            float elapsed = Mathf.Max(0f, (float)(Time.s_Time - Time.s_FixedTime));
+            if (s_World == 0 || Physics.s_SimulationMode == SimulationMode.Update) return;
+            bool any = false;
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
                 var rb = s_Rigidbodies[i];
-                if (rb.m_Body == 0 || rb.m_Interpolation == RigidbodyInterpolation.None) continue;
-                if (rb.m_GameObject.m_Transform.m_Version != rb.m_TransformVersion) continue; // moved by script
+                if (rb.m_Body != 0 && rb.m_Interpolation != RigidbodyInterpolation.None)
+                {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return;
+            SyncCurrent();
+            float dt = s_Space.LastStepDt;
+            if (dt <= 0f) return;
+            double elapsedD = Math.Max(0.0, Time.s_Time - s_Space.LastSimTime);
+            float alpha = (float)Math.Clamp(elapsedD / dt, 0.0, 1.0);
+            float ahead = (float)elapsedD;
+            CollectAwakeInterpolated(requireEnabled: true);
+            for (int i = 0; i < s_InterpolationOrder.Count; i++)
+            {
+                var rb = s_InterpolationOrder[i].Body;
+                B3.ua3_body_get_transform(rb.m_Body, out var currentPosition, out var currentRotation);
                 Vector3 position;
                 Quaternion rotation;
                 if (rb.m_Interpolation == RigidbodyInterpolation.Interpolate)
                 {
-                    float alpha = Mathf.Clamp01(elapsed / dt);
-                    position = Vector3.LerpUnclamped(rb.m_PreviousPosition, rb.m_CurrentPosition, alpha);
-                    rotation = QuaternionMath.Slerp(rb.m_PreviousRotation, rb.m_CurrentRotation, Mathf.Clamp01(alpha));
+                    position = Vector3.LerpUnclamped(rb.m_PreviousPosition, currentPosition, alpha);
+                    rotation = QuaternionMath.Slerp(rb.m_PreviousRotation, currentRotation, alpha);
                 }
                 else
                 {
-                    float ahead = Mathf.Min(elapsed, dt);
-                    position = rb.m_CurrentPosition + B3.ua3_body_get_linear_velocity(rb.m_Body) * ahead;
+                    position = currentPosition + B3.ua3_body_get_linear_velocity(rb.m_Body) * ahead;
                     var w = B3.ua3_body_get_angular_velocity(rb.m_Body);
-                    float angle = w.magnitude * ahead;
-                    rotation = angle > 0f ? QuaternionMath.AngleAxis(angle * Mathf.Rad2Deg, w / w.magnitude) * rb.m_CurrentRotation : rb.m_CurrentRotation;
+                    float wMag = w.magnitude;
+                    float angle = wMag * ahead;
+                    rotation = wMag > 1e-5f ? QuaternionMath.AngleAxis(angle * Mathf.Rad2Deg, w / wMag) * currentRotation : currentRotation;
                 }
                 SetTransformPose(rb, position, rotation);
             }
+            s_InterpolationOrder.Clear();
         }
 
         // ------------------------------------------------------------------ ignored pairs
