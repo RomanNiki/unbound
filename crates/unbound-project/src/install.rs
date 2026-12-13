@@ -13,19 +13,37 @@ pub struct UnityInstall {
 }
 
 impl UnityInstall {
+    /// Checks for an already-available Unity installation or complete cached archive for a project
+    /// on `project` whose compatibility profile targets `release`, without touching the network or
+    /// prompting on stdin. Returns `Ok(None)` when files would need to be downloaded.
+    pub fn find_existing(project: UnityVersion, release: UnityVersion) -> Result<Option<Self>> {
+        if let Ok(explicit) = std::env::var("UNBOUND_UNITY")
+            && !explicit.is_empty()
+        {
+            return Self::at(Path::new(&explicit), project).map(Some);
+        }
+        for version in [project, release] {
+            if let Some(data) = installed_data(&version.to_string()) {
+                return Self::at(&data, version).map(Some);
+            }
+        }
+        if let Some(data) = crate::editor_archive::cached_ready(release) {
+            return Ok(Some(Self {
+                data,
+                version: release,
+            }));
+        }
+        Ok(None)
+    }
+
     /// The files for a project on `project` whose compatibility profile was captured from
     /// `release`: `UNBOUND_UNITY` (an installation, its `Editor`, `Editor/Data`, `Unity.app` or
     /// `Unity.app/Contents` directory, or the `Unity` binary), else the Hub's installation of the
     /// project's own release, else of the profile's release, else the profile's release unpacked
     /// from its downloads (once).
     pub fn find(project: UnityVersion, release: UnityVersion) -> Result<Self> {
-        if let Ok(explicit) = std::env::var("UNBOUND_UNITY") {
-            return Self::at(Path::new(&explicit), project);
-        }
-        for version in [project, release] {
-            if let Some(data) = installed_data(&version.to_string()) {
-                return Self::at(&data, version);
-            }
+        if let Some(existing) = Self::find_existing(project, release)? {
+            return Ok(existing);
         }
         let data = crate::editor_archive::fetch(release)?;
         Ok(Self {

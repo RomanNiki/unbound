@@ -10,10 +10,14 @@ use crate::releases::{self, Module};
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use std::{
+    fmt,
     io::{self, BufReader, Read},
     path::{Component, Path, PathBuf},
-    sync::Mutex,
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use unbound_compat::UnityVersion;
 
@@ -79,6 +83,90 @@ fn wanted(rel: &str) -> bool {
     }
 }
 
+/// Error marker returned when a download is cancelled cooperatively via an [`AtomicBool`].
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadCancelled;
+
+impl fmt::Display for DownloadCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("download cancelled")
+    }
+}
+
+impl std::error::Error for DownloadCancelled {}
+
+/// Returns `true` if `err` was caused by cooperative download cancellation.
+pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<DownloadCancelled>().is_some()
+            || cause
+                .downcast_ref::<io::Error>()
+                .and_then(|io_err| io_err.get_ref())
+                .and_then(|inner| inner.downcast_ref::<DownloadCancelled>())
+                .is_some()
+    })
+}
+
+/// A single archive (Editor or platform module) to be downloaded from Unity's servers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadPart {
+    /// Identifier: `"editor"` or module id (`"android"`, `"ios"`, ...).
+    pub id: String,
+    /// Human-friendly display label for UI presentation.
+    pub label: String,
+    /// Short phrase used in CLI consent prompts (e.g. `"its Editor archive"`).
+    pub cli_name: String,
+    /// Download size in bytes, if reported by Unity's release index.
+    pub size_bytes: Option<u64>,
+}
+
+/// Summary of what needs to be downloaded for a Unity release.
+#[derive(Clone, Debug)]
+pub struct DownloadPlan {
+    pub release: UnityVersion,
+    pub target_dir: PathBuf,
+    pub parts: Vec<DownloadPart>,
+    /// Total bytes across all parts when every part reports a download size.
+    pub total_bytes: Option<u64>,
+}
+
+impl DownloadPlan {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+}
+
+/// Live progress snapshot emitted during [`fetch_with_progress`].
+#[derive(Clone, Debug)]
+pub struct DownloadProgress {
+    /// 0-based index of the currently active part.
+    pub part_index: usize,
+    /// Total number of parts in this transfer.
+    pub part_count: usize,
+    /// Human-friendly label of the currently active part.
+    pub part_label: String,
+    /// Bytes downloaded so far for the currently active part.
+    pub part_bytes: u64,
+    /// Total bytes for the currently active part, if known.
+    pub part_total_bytes: Option<u64>,
+    /// Cumulative bytes downloaded across all parts.
+    pub overall_bytes: u64,
+    /// Total bytes across all parts, if known.
+    pub overall_total_bytes: Option<u64>,
+    /// Total number of wanted files unpacked so far across all parts.
+    pub unpacked_files: usize,
+    /// Current stage description (`"Downloading"`, `"Verifying & publishing"`, ...).
+    pub stage: String,
+}
+
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if to.exists() {
+        let _ = std::fs::remove_file(to);
+    }
+    std::fs::rename(from, to)
+}
+
 /// The release's unpacked files (holding `Editor/Data`), whether or not they are there yet.
 pub fn root(release: UnityVersion) -> PathBuf {
     root_in(
@@ -92,6 +180,48 @@ fn root_in(editors: &Path, version: u32, release: UnityVersion) -> PathBuf {
     editors
         .join(format!("v{version}"))
         .join(release.to_string())
+}
+
+/// Complete cached Unity releases in `<cache>/editors` (current format version and any earlier
+/// format version that can upgrade cleanly), as `(version, release_root)` sorted newest-first.
+pub fn cached_versions() -> Vec<(UnityVersion, PathBuf)> {
+    cached_versions_in(&crate::cache_root().join("editors"))
+}
+
+/// [`cached_versions`] scanning a custom `editors` cache directory.
+pub fn cached_versions_in(editors: &Path) -> Vec<(UnityVersion, PathBuf)> {
+    let mut versions_to_scan = vec![FORMAT_VERSION];
+    for version in (1..FORMAT_VERSION).rev() {
+        if ADDED.iter().any(|(v, _)| *v == version + 1) {
+            versions_to_scan.push(version);
+        } else {
+            break;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for fmt_ver in versions_to_scan {
+        let dir = editors.join(format!("v{fmt_ver}"));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() || !p.join(".complete").is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(ver) = name.parse::<UnityVersion>()
+                && seen.insert(ver)
+            {
+                found.push((ver, p));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found
 }
 
 /// Makes this format version's tree of the release from a complete tree of an earlier version
@@ -219,7 +349,7 @@ fn write_pending(root: &Path, pending: &[String]) -> Result<()> {
     let temp = root.join(format!("{PENDING}-{}", std::process::id()));
     // (`link_tree` skips such a leftover.)
     std::fs::write(&temp, pending.join("\n") + "\n")?;
-    std::fs::rename(&temp, &path)?;
+    replace_file(&temp, &path)?;
     Ok(())
 }
 
@@ -334,7 +464,13 @@ fn fetch_pending(
         pending.join(", "),
         download.url
     );
-    let mut stream = Stream::new(&download.url, format!("Unity {release}'s Editor"), size);
+    let mut stream = Stream::new(
+        &download.url,
+        format!("Unity {release}'s Editor"),
+        size,
+        None,
+        None,
+    );
     unpack_pending(&mut stream, root, pending, |stream| {
         stream.verify(&download.integrity)
     })
@@ -353,11 +489,17 @@ fn unpack_pending<R: Read>(
     if temp.exists() {
         std::fs::remove_dir_all(&temp)?;
     }
-    let result = unpack_tar_xz(stream, &temp, |path: &str| {
-        path.strip_prefix("Editor/Data/")
-            .filter(|rel| pending.iter().any(|p| p == rel))
-            .map(str::to_string)
-    })
+    let result = unpack_tar_xz(
+        stream,
+        &temp,
+        |path: &str| {
+            path.strip_prefix("Editor/Data/")
+                .filter(|rel| pending.iter().any(|p| p == rel))
+                .map(str::to_string)
+        },
+        None,
+        None,
+    )
     .and_then(|_| verify(stream))
     .and_then(|()| {
         let data = root.join("Editor/Data");
@@ -368,7 +510,7 @@ fn unpack_pending<R: Read>(
             }
             let to = data.join(rel);
             std::fs::create_dir_all(to.parent().context("archive path")?)?;
-            std::fs::rename(&from, &to)?;
+            replace_file(&from, &to)?;
         }
         let left: Vec<String> = read_pending(root)?
             .into_iter()
@@ -388,6 +530,25 @@ pub fn cached(release: UnityVersion) -> Option<PathBuf> {
         .then(|| root.join("Editor/Data"))
 }
 
+/// `Editor/Data` of the release's unpacked Editor files when both the Editor archive and all
+/// wanted modules are already cached locally (performing a local hard-link upgrade from an earlier
+/// format version if available, without touching the network or stdin).
+pub fn cached_ready(release: UnityVersion) -> Option<PathBuf> {
+    if cached(release).is_none()
+        && let Err(e) = upgrade(&crate::cache_root().join("editors"), release)
+    {
+        tracing::warn!("{e:#}");
+    }
+    let root = root(release);
+    let data = cached(release)?;
+    let modules = modules_wanted();
+    if modules.iter().all(|id| module_marker(&root, id).is_file()) {
+        Some(data)
+    } else {
+        None
+    }
+}
+
 fn modules_wanted() -> Vec<String> {
     match std::env::var("UNBOUND_EDITOR_MODULES") {
         Ok(list) => list
@@ -401,6 +562,144 @@ fn modules_wanted() -> Vec<String> {
 
 fn module_marker(root: &Path, id: &str) -> PathBuf {
     root.join(format!(".module-{id}"))
+}
+
+fn display_module_name(id: &str) -> String {
+    match id {
+        "android" => "Android".to_string(),
+        "ios" => "iOS".to_string(),
+        "webgl" => "WebGL".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+struct ResolvedPlan {
+    plan: DownloadPlan,
+    root: PathBuf,
+    editor: Option<releases::Download>,
+    modules: Vec<Module>,
+    unavailable_modules: Vec<String>,
+}
+
+fn resolve_plan(release: UnityVersion, modules: &[String], required: bool) -> Result<ResolvedPlan> {
+    if cached(release).is_none()
+        && let Err(e) = upgrade(&crate::cache_root().join("editors"), release)
+    {
+        tracing::warn!("{e:#}");
+    }
+    let root = root(release);
+    let missing: Vec<String> = modules
+        .iter()
+        .filter(|id| !module_marker(&root, id).is_file())
+        .cloned()
+        .collect();
+    if cached(release).is_some() && missing.is_empty() {
+        return Ok(ResolvedPlan {
+            plan: DownloadPlan {
+                release,
+                target_dir: root.clone(),
+                parts: Vec::new(),
+                total_bytes: Some(0),
+            },
+            root,
+            editor: None,
+            modules: Vec::new(),
+            unavailable_modules: Vec::new(),
+        });
+    }
+    if std::env::var_os("UNBOUND_OFFLINE").is_some() {
+        if required && let Some(data) = cached(release) {
+            bail!(
+                "Unity {release}'s modules {missing:?} are not cached in {} and UNBOUND_OFFLINE \
+                 forbids downloading them",
+                data.display()
+            );
+        }
+        if cached(release).is_some() {
+            tracing::warn!(
+                "Unity {release}'s modules {missing:?} are not cached and UNBOUND_OFFLINE forbids \
+                 downloading them"
+            );
+            return Ok(ResolvedPlan {
+                plan: DownloadPlan {
+                    release,
+                    target_dir: root.clone(),
+                    parts: Vec::new(),
+                    total_bytes: Some(0),
+                },
+                root,
+                editor: None,
+                modules: Vec::new(),
+                unavailable_modules: Vec::new(),
+            });
+        }
+        bail!(
+            "Unity {release}'s files are not cached and UNBOUND_OFFLINE forbids downloading them"
+        );
+    }
+    let index = releases::lookup(release)?;
+    let editor = index.linux_editor().with_context(|| {
+        format!("Unity {release} has no Linux Editor archive to take its files from")
+    })?;
+    let mut parts = Vec::new();
+    let mut total_bytes = Some(0u64);
+    let mut add_part = |id: String, label: String, cli_name: String, size: Option<u64>| {
+        total_bytes = total_bytes.zip(size).map(|(acc, s)| acc + s);
+        parts.push(DownloadPart {
+            id,
+            label,
+            cli_name,
+            size_bytes: size,
+        });
+    };
+    let need_editor = cached(release).is_none();
+    if need_editor {
+        add_part(
+            "editor".to_string(),
+            format!("Unity {release} Editor archive"),
+            "its Editor archive".to_string(),
+            editor.download_size.as_ref().map(|s| s.value),
+        );
+    }
+    let mut modules_to_fetch = Vec::new();
+    let mut unavailable_modules = Vec::new();
+    for id in missing {
+        if let Some(module) = editor.modules.iter().find(|m| m.id == id) {
+            add_part(
+                id.clone(),
+                format!("{} module", display_module_name(&id)),
+                format!("its {id} module"),
+                module.download_size.as_ref().map(|s| s.value),
+            );
+            modules_to_fetch.push(module.clone());
+        } else {
+            unavailable_modules.push(id);
+        }
+    }
+    Ok(ResolvedPlan {
+        plan: DownloadPlan {
+            release,
+            target_dir: root.clone(),
+            parts,
+            total_bytes,
+        },
+        root,
+        editor: need_editor.then(|| editor.clone()),
+        modules: modules_to_fetch,
+        unavailable_modules,
+    })
+}
+
+/// Computes what archives need to be downloaded for `release` without starting any download or
+/// prompting on stdin.
+pub fn plan_download(release: UnityVersion) -> Result<DownloadPlan> {
+    resolve_plan(release, &modules_wanted(), false).map(|resolved| resolved.plan)
 }
 
 /// `Editor/Data` of the release's files, its Editor archive and wanted modules downloaded and
@@ -420,94 +719,183 @@ pub fn fetch_api_reference(release: UnityVersion) -> Result<PathBuf> {
     fetch_with(release, &modules, true)
 }
 
+/// Downloads and unpacks `release` (and wanted modules) with live progress updates and cooperative
+/// cancellation, without prompting on stdin. Callers must obtain user consent first.
+pub fn fetch_with_progress<F>(
+    release: UnityVersion,
+    mut on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<PathBuf>
+where
+    F: FnMut(&DownloadProgress),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadCancelled.into());
+    }
+    let resolved = resolve_plan(release, &modules_wanted(), false)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadCancelled.into());
+    }
+    execute_plan(resolved, false, Some(&mut on_progress), Some(cancel))
+}
+
 fn fetch_with(release: UnityVersion, modules: &[String], required: bool) -> Result<PathBuf> {
-    if cached(release).is_none()
-        && let Err(e) = upgrade(&crate::cache_root().join("editors"), release)
-    {
-        tracing::warn!("{e:#}");
-    }
-    let root = root(release);
-    let missing: Vec<&String> = modules
-        .iter()
-        .filter(|id| !module_marker(&root, id).is_file())
-        .collect();
-    if let Some(data) = cached(release)
-        && missing.is_empty()
-    {
-        return Ok(data);
-    }
-    if std::env::var_os("UNBOUND_OFFLINE").is_some() {
-        if required && let Some(data) = cached(release) {
-            bail!(
-                "Unity {release}'s modules {missing:?} are not cached in {} and UNBOUND_OFFLINE \
-                 forbids downloading them",
-                data.display()
-            );
-        }
-        if let Some(data) = cached(release) {
-            tracing::warn!(
-                "Unity {release}'s modules {missing:?} are not cached and UNBOUND_OFFLINE forbids \
-                 downloading them"
-            );
-            return Ok(data);
-        }
-        bail!(
-            "Unity {release}'s files are not cached and UNBOUND_OFFLINE forbids downloading them"
-        );
-    }
-    let index = releases::lookup(release)?;
-    let editor = index.linux_editor().with_context(|| {
-        format!("Unity {release} has no Linux Editor archive to take its files from")
-    })?;
-    // What would be downloaded: the Editor archive when it is not cached, the missing modules
-    // the release has. The user agrees to it first.
-    let mut parts = Vec::new();
-    let mut bytes = Some(0u64);
-    let mut add = |name: String, size: Option<&releases::Size>| {
-        parts.push(name);
-        bytes = bytes.zip(size).map(|(total, size)| total + size.value);
-    };
-    if cached(release).is_none() {
-        add(
-            "its Editor archive".to_string(),
-            editor.download_size.as_ref(),
-        );
-    }
-    for id in &missing {
-        if let Some(module) = editor.modules.iter().find(|m| m.id == **id) {
-            add(format!("its {id} module"), module.download_size.as_ref());
-        }
-    }
-    if !parts.is_empty()
-        && let Err(e) = confirm_download(release, &parts, bytes, &root)
-    {
-        match cached(release) {
-            Some(data) if !required => {
-                tracing::warn!("{e:#}");
-                return Ok(data);
+    let resolved = resolve_plan(release, modules, required)?;
+    if !resolved.plan.is_empty() {
+        let cli_parts: Vec<String> = resolved
+            .plan
+            .parts
+            .iter()
+            .map(|p| p.cli_name.clone())
+            .collect();
+        if let Err(e) = confirm_download(
+            release,
+            &cli_parts,
+            resolved.plan.total_bytes,
+            &resolved.root,
+        ) {
+            match cached(release) {
+                Some(data) if !required => {
+                    tracing::warn!("{e:#}");
+                    return Ok(data);
+                }
+                _ => return Err(e),
             }
-            _ => return Err(e),
         }
     }
-    if cached(release).is_none() {
-        fetch_editor(release, &root, editor)?;
-    }
-    for id in missing {
-        let Some(module) = editor.modules.iter().find(|m| m.id == *id) else {
-            if required {
-                bail!("Unity {release}'s Linux Editor has no module `{id}`");
-            }
-            tracing::warn!("Unity {release} has no module `{id}`");
-            continue;
+    execute_plan(resolved, required, None, None)
+}
+
+struct ProgressReporter<'a> {
+    callback: &'a mut dyn FnMut(&DownloadProgress),
+    part_index: usize,
+    part_count: usize,
+    part_label: String,
+    part_total_bytes: Option<u64>,
+    completed_bytes_before_part: u64,
+    overall_total_bytes: Option<u64>,
+    unpacked_files: Arc<AtomicUsize>,
+    last_emit: Option<Instant>,
+}
+
+impl<'a> ProgressReporter<'a> {
+    fn emit(&mut self, part_bytes: u64, stage: &str, force: bool) {
+        let now = Instant::now();
+        if !force
+            && let Some(prev) = self.last_emit
+            && now.duration_since(prev) < Duration::from_millis(50)
+        {
+            return;
+        }
+        self.last_emit = Some(now);
+        let progress = DownloadProgress {
+            part_index: self.part_index,
+            part_count: self.part_count,
+            part_label: self.part_label.clone(),
+            part_bytes,
+            part_total_bytes: self.part_total_bytes,
+            overall_bytes: self.completed_bytes_before_part.saturating_add(part_bytes),
+            overall_total_bytes: self.overall_total_bytes,
+            unpacked_files: self.unpacked_files.load(Ordering::Relaxed),
+            stage: stage.to_string(),
         };
+        (self.callback)(&progress);
+    }
+}
+
+fn execute_plan(
+    resolved: ResolvedPlan,
+    required: bool,
+    on_progress: Option<&mut dyn FnMut(&DownloadProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf> {
+    let release = resolved.plan.release;
+    let root = resolved.root;
+    let part_count = resolved.plan.parts.len();
+    let unpacked_files = Arc::new(AtomicUsize::new(0));
+    let mut reporter = on_progress.map(|callback| ProgressReporter {
+        callback,
+        part_index: 0,
+        part_count,
+        part_label: String::new(),
+        part_total_bytes: None,
+        completed_bytes_before_part: 0,
+        overall_total_bytes: resolved.plan.total_bytes,
+        unpacked_files: Arc::clone(&unpacked_files),
+        last_emit: None,
+    });
+    let mut part_idx = 0usize;
+    let mut completed_bytes = 0u64;
+
+    if let Some(editor) = &resolved.editor {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
+        }
+        let part_size = editor.download_size.as_ref().map(|s| s.value);
+        if let Some(rep) = reporter.as_mut() {
+            rep.part_index = part_idx;
+            rep.part_label = format!("Unity {release} Editor archive");
+            rep.part_total_bytes = part_size;
+            rep.completed_bytes_before_part = completed_bytes;
+            rep.emit(0, "Downloading", true);
+        }
+        let downloaded = fetch_editor(
+            release,
+            &root,
+            editor,
+            reporter.as_mut(),
+            cancel,
+            Some(&unpacked_files),
+        )?;
+        completed_bytes = completed_bytes.saturating_add(part_size.unwrap_or(downloaded));
+        part_idx += 1;
+    }
+
+    for id in &resolved.unavailable_modules {
         if required {
-            fetch_module(release, &root, module)
-                .with_context(|| format!("fetching Unity {release}'s {id} module"))?;
-        } else if let Err(e) = fetch_module(release, &root, module) {
-            tracing::warn!(
-                "Unity {release}'s {id} module is not available, so code using its editor \
-                 assemblies does not compile: {e:#}"
-            );
+            bail!("Unity {release}'s Linux Editor has no module `{id}`");
+        }
+        tracing::warn!("Unity {release} has no module `{id}`");
+    }
+
+    for module in &resolved.modules {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
+        }
+        let id = &module.id;
+        let part_size = module.download_size.as_ref().map(|s| s.value);
+        if let Some(rep) = reporter.as_mut() {
+            rep.part_index = part_idx;
+            rep.part_label = format!("{} module", display_module_name(id));
+            rep.part_total_bytes = part_size;
+            rep.completed_bytes_before_part = completed_bytes;
+            rep.emit(0, "Downloading", true);
+        }
+        let res = fetch_module(
+            release,
+            &root,
+            module,
+            reporter.as_mut(),
+            cancel,
+            Some(&unpacked_files),
+        );
+        match res {
+            Ok(downloaded) => {
+                completed_bytes = completed_bytes.saturating_add(part_size.unwrap_or(downloaded));
+                part_idx += 1;
+            }
+            Err(e) if is_cancelled_error(&e) => return Err(e),
+            Err(e) if required => {
+                return Err(e).with_context(|| format!("fetching Unity {release}'s {id} module"));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Unity {release}'s {id} module is not available, so code using its editor \
+                     assemblies does not compile: {e:#}"
+                );
+                completed_bytes = completed_bytes.saturating_add(part_size.unwrap_or(0));
+                part_idx += 1;
+            }
         }
     }
     Ok(root.join("Editor/Data"))
@@ -599,7 +987,14 @@ fn decide_download(
 }
 
 /// Unpacks the Editor archive into `root` (atomically: in a sibling folder, then renamed).
-fn fetch_editor(release: UnityVersion, root: &Path, download: &releases::Download) -> Result<()> {
+fn fetch_editor(
+    release: UnityVersion,
+    root: &Path,
+    download: &releases::Download,
+    mut reporter: Option<&mut ProgressReporter<'_>>,
+    cancel: Option<&AtomicBool>,
+    unpacked_files: Option<&AtomicUsize>,
+) -> Result<u64> {
     let size = download.download_size.as_ref().map(|s| s.value);
     tracing::warn!(
         "Unity {release} is not installed: downloading its Editor archive{} once, for its reference \
@@ -616,32 +1011,65 @@ fn fetch_editor(release: UnityVersion, root: &Path, download: &releases::Downloa
     }
     let data = temp.join("Editor/Data");
     std::fs::create_dir_all(&data)?;
-    let mut stream = Stream::new(&download.url, format!("Unity {release}'s Editor"), size);
-    let result = unpack_tar_xz(&mut stream, &data, |path: &str| {
-        path.strip_prefix("Editor/Data/").map(str::to_string)
-    })
-    .and_then(|count| {
-        stream.verify(&download.integrity)?;
-        if !data.join("Managed/UnityEngine").is_dir() {
-            bail!("the archive has no Editor/Data/Managed/UnityEngine");
-        }
-        tracing::debug!("unpacked {count} files of Unity {release}'s Editor archive");
-        Ok(())
-    });
+    let mut bytes_read = 0u64;
+    let result = {
+        let mut on_bytes = |part_bytes: u64| {
+            if let Some(rep) = reporter.as_deref_mut() {
+                rep.emit(part_bytes, "Downloading", false);
+            }
+        };
+        let mut stream = Stream::new(
+            &download.url,
+            format!("Unity {release}'s Editor"),
+            size,
+            cancel,
+            Some(&mut on_bytes),
+        );
+        let res = unpack_tar_xz(
+            &mut stream,
+            &data,
+            |path: &str| path.strip_prefix("Editor/Data/").map(str::to_string),
+            cancel,
+            unpacked_files,
+        )
+        .and_then(|count| {
+            bytes_read = stream.position;
+            stream.verify(&download.integrity)?;
+            if !data.join("Managed/UnityEngine").is_dir() {
+                bail!("the archive has no Editor/Data/Managed/UnityEngine");
+            }
+            tracing::debug!("unpacked {count} files of Unity {release}'s Editor archive");
+            Ok(())
+        });
+        res
+    };
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&temp);
+        if is_cancelled_error(&e) {
+            return Err(e);
+        }
         return Err(e).with_context(|| format!("unpacking {}", download.url));
+    }
+    if let Some(rep) = reporter.as_deref_mut() {
+        rep.emit(bytes_read, "Finalizing files", true);
     }
     std::fs::write(temp.join(".complete"), b"")?;
     if publish_tree(&temp, root)? {
         tracing::info!("Unity {release}'s files are in {}", root.display());
     }
-    Ok(())
+    Ok(bytes_read)
 }
 
 /// Unpacks a module into `root`'s `Editor/Data` (through a sibling folder whose
 /// `PlaybackEngines/<platform>` folders are then moved in).
-fn fetch_module(release: UnityVersion, root: &Path, module: &Module) -> Result<()> {
+fn fetch_module(
+    release: UnityVersion,
+    root: &Path,
+    module: &Module,
+    mut reporter: Option<&mut ProgressReporter<'_>>,
+    cancel: Option<&AtomicBool>,
+    unpacked_files: Option<&AtomicUsize>,
+) -> Result<u64> {
     let id = &module.id;
     // `{UNITY_PATH}/Editor/Data/PlaybackEngines/AndroidPlayer` → `PlaybackEngines/AndroidPlayer`.
     let destination = module
@@ -669,7 +1097,6 @@ fn fetch_module(release: UnityVersion, root: &Path, module: &Module) -> Result<(
         std::fs::remove_dir_all(&temp)?;
     }
     std::fs::create_dir_all(&temp)?;
-    let mut stream = Stream::new(&module.url, format!("Unity {release}'s {id} module"), size);
     let map = |path: &str| {
         let path = path.trim_start_matches("./");
         if path.is_empty() {
@@ -686,22 +1113,44 @@ fn fetch_module(release: UnityVersion, root: &Path, module: &Module) -> Result<(
             format!("{destination}/{path}")
         })
     };
-    let result = match module.kind.as_str() {
-        "TAR_XZ" => unpack_tar_xz(&mut stream, &temp, map),
-        "PKG" => unpack_pkg(&mut stream, &temp, map),
-        other => Err(anyhow::anyhow!("its archive type {other} is not supported")),
-    }
-    .and_then(|count| {
-        stream.verify(&module.integrity)?;
-        Ok(count)
-    });
+    let mut bytes_read = 0u64;
+    let result = {
+        let mut on_bytes = |part_bytes: u64| {
+            if let Some(rep) = reporter.as_deref_mut() {
+                rep.emit(part_bytes, "Downloading", false);
+            }
+        };
+        let mut stream = Stream::new(
+            &module.url,
+            format!("Unity {release}'s {id} module"),
+            size,
+            cancel,
+            Some(&mut on_bytes),
+        );
+        match module.kind.as_str() {
+            "TAR_XZ" => unpack_tar_xz(&mut stream, &temp, map, cancel, unpacked_files),
+            "PKG" => unpack_pkg(&mut stream, &temp, map, cancel, unpacked_files),
+            other => Err(anyhow::anyhow!("its archive type {other} is not supported")),
+        }
+        .and_then(|count| {
+            bytes_read = stream.position;
+            stream.verify(&module.integrity)?;
+            Ok(count)
+        })
+    };
     let count = match result {
         Ok(count) => count,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&temp);
+            if is_cancelled_error(&e) {
+                return Err(e);
+            }
             return Err(e).with_context(|| format!("unpacking {}", module.url));
         }
     };
+    if let Some(rep) = reporter.as_deref_mut() {
+        rep.emit(bytes_read, "Finalizing files", true);
+    }
     let engines = temp.join("PlaybackEngines");
     for platform in std::fs::read_dir(&engines).into_iter().flatten().flatten() {
         let target = root
@@ -716,7 +1165,7 @@ fn fetch_module(release: UnityVersion, root: &Path, module: &Module) -> Result<(
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::write(module_marker(root, id), b"")?;
     tracing::info!("unpacked {count} files of Unity {release}'s {id} module");
-    Ok(())
+    Ok(bytes_read)
 }
 
 /// Writes one archive member at `rel` below `data` when [`wanted`]; true when written.
@@ -747,6 +1196,8 @@ fn unpack_tar_xz(
     stream: &mut impl Read,
     data: &Path,
     map: impl Fn(&str) -> Option<String>,
+    cancel: Option<&AtomicBool>,
+    unpacked_files: Option<&AtomicUsize>,
 ) -> Result<usize> {
     let xz = liblzma::read::XzDecoder::new_multi_decoder(BufReader::with_capacity(1 << 20, stream));
     let mut archive = tar::Archive::new(xz);
@@ -754,6 +1205,9 @@ fn unpack_tar_xz(
     {
         let mut entries = archive.entries()?;
         for entry in &mut entries {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(DownloadCancelled.into());
+            }
             let mut entry = entry?;
             if !entry.header().entry_type().is_file() {
                 continue;
@@ -764,8 +1218,14 @@ fn unpack_tar_xz(
             };
             if write_member(data, &rel, &mut entry)? {
                 count += 1;
+                if let Some(counter) = unpacked_files {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DownloadCancelled.into());
     }
     // The tar reader stops at the end-of-archive marker; the rest still counts for the hash.
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
@@ -775,9 +1235,11 @@ fn unpack_tar_xz(
 /// A macOS installer package (a XAR archive) whose `Payload` is a gzipped cpio (odc) archive:
 /// its regular files unpacked like [`unpack_tar_xz`]'s.
 fn unpack_pkg(
-    stream: &mut Stream,
+    stream: &mut Stream<'_>,
     data: &Path,
     map: impl Fn(&str) -> Option<String>,
+    cancel: Option<&AtomicBool>,
+    unpacked_files: Option<&AtomicUsize>,
 ) -> Result<usize> {
     let mut reader = BufReader::with_capacity(1 << 20, stream);
     // The XAR header: magic, header size, version, compressed and uncompressed TOC sizes.
@@ -806,7 +1268,13 @@ fn unpack_pkg(
         bail!("the package's Payload is not gzipped (pbzx payloads are not supported)");
     }
     let gz = flate2::read::GzDecoder::new(io::Cursor::new(magic).chain(&mut payload));
-    let count = unpack_cpio(BufReader::with_capacity(1 << 20, gz), data, &map)?;
+    let count = unpack_cpio(
+        BufReader::with_capacity(1 << 20, gz),
+        data,
+        &map,
+        cancel,
+        unpacked_files,
+    )?;
     io::copy(&mut payload, &mut io::sink())?;
     io::copy(&mut reader, &mut io::sink())?;
     Ok(count)
@@ -841,6 +1309,8 @@ fn unpack_cpio(
     mut reader: impl Read,
     data: &Path,
     map: &impl Fn(&str) -> Option<String>,
+    cancel: Option<&AtomicBool>,
+    unpacked_files: Option<&AtomicUsize>,
 ) -> Result<usize> {
     fn octal(field: &[u8]) -> Result<u64> {
         let text = std::str::from_utf8(field)?;
@@ -848,6 +1318,9 @@ fn unpack_cpio(
     }
     let mut count = 0;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
+        }
         let mut header = [0u8; 76];
         reader.read_exact(&mut header)?;
         if &header[..6] != b"070707" {
@@ -869,6 +1342,9 @@ fn unpack_cpio(
             && write_member(data, &rel, &mut contents)?
         {
             count += 1;
+            if let Some(counter) = unpacked_files {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
         }
         io::copy(&mut contents, &mut io::sink())?;
     }
@@ -879,7 +1355,7 @@ const MAX_FAILURES: u32 = 8;
 
 /// A download's bytes over HTTP, resumed with a range request where a connection breaks, hashed
 /// as they pass.
-struct Stream {
+struct Stream<'a> {
     url: String,
     label: String,
     position: u64,
@@ -888,10 +1364,18 @@ struct Stream {
     failures: u32,
     hasher: Md5,
     next_report: u64,
+    cancel: Option<&'a AtomicBool>,
+    on_bytes: Option<&'a mut dyn FnMut(u64)>,
 }
 
-impl Stream {
-    fn new(url: &str, label: String, total: Option<u64>) -> Self {
+impl<'a> Stream<'a> {
+    fn new(
+        url: &str,
+        label: String,
+        total: Option<u64>,
+        cancel: Option<&'a AtomicBool>,
+        on_bytes: Option<&'a mut dyn FnMut(u64)>,
+    ) -> Self {
         Self {
             url: url.to_string(),
             label,
@@ -901,7 +1385,13 @@ impl Stream {
             failures: 0,
             hasher: Md5::new(),
             next_report: REPORT_EVERY,
+            cancel,
+            on_bytes,
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     /// Checks the bytes read against the release index's `md5-<base64>`.
@@ -936,6 +1426,9 @@ impl Stream {
 
     fn fail(&mut self, error: impl std::fmt::Display) -> io::Result<()> {
         self.body = None;
+        if self.is_cancelled() {
+            return Err(io::Error::other(DownloadCancelled));
+        }
         self.failures += 1;
         if self.failures > MAX_FAILURES {
             return Err(io::Error::other(format!(
@@ -948,14 +1441,25 @@ impl Stream {
             self.label,
             self.position >> 20
         );
-        std::thread::sleep(Duration::from_secs(2 * u64::from(self.failures)));
+        let backoff = Duration::from_secs(2 * u64::from(self.failures));
+        let deadline = Instant::now() + backoff;
+        while Instant::now() < deadline {
+            if self.is_cancelled() {
+                return Err(io::Error::other(DownloadCancelled));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
         Ok(())
     }
 }
 
-impl Read for Stream {
+impl Read for Stream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if self.is_cancelled() {
+                return Err(io::Error::other(DownloadCancelled));
+            }
             if self.body.is_none()
                 && let Err(e) = self.open()
             {
@@ -970,6 +1474,9 @@ impl Read for Stream {
                 Ok(n) => {
                     self.hasher.update(&buf[..n]);
                     self.position += n as u64;
+                    if let Some(cb) = self.on_bytes.as_deref_mut() {
+                        cb(self.position);
+                    }
                     if self.position >= self.next_report {
                         self.next_report += REPORT_EVERY;
                         match self.total {
@@ -1314,10 +1821,60 @@ mod tests {
                 p.trim_start_matches("./")
             ))
         };
-        let count = unpack_cpio(io::Cursor::new(archive), &dir, &map).unwrap();
+        let count = unpack_cpio(io::Cursor::new(archive), &dir, &map, None, None).unwrap();
         assert_eq!(count, 1);
         let dll = dir.join("PlaybackEngines/AndroidPlayer/UnityEditor.Android.Extensions.dll");
         assert_eq!(std::fs::read(&dll).unwrap(), b"dll");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_versions_lists_real_releases_not_format_dirs() {
+        let editors = temp_editors("cached-versions");
+        let r1: UnityVersion = "6000.0.71f1".parse().unwrap();
+        let r2: UnityVersion = "6000.0.50f1".parse().unwrap();
+        complete_tree(&root_in(&editors, FORMAT_VERSION, r1));
+        complete_tree(&root_in(&editors, FORMAT_VERSION - 1, r2));
+        // Incomplete directory without `.complete` must be ignored.
+        std::fs::create_dir_all(editors.join(format!("v{FORMAT_VERSION}/6000.0.99f1"))).unwrap();
+        // Unrelated version-1 tree (cannot upgrade across v2) must be ignored.
+        complete_tree(&root_in(&editors, 1, "6000.0.10f1".parse().unwrap()));
+
+        let found = cached_versions_in(&editors);
+        let versions: Vec<UnityVersion> = found.iter().map(|(v, _)| *v).collect();
+        assert_eq!(versions, vec![r1, r2]);
+        assert!(found.iter().all(|(_, p)| p.join(".complete").is_file()));
+        let _ = std::fs::remove_dir_all(&editors);
+    }
+
+    #[test]
+    fn cooperative_cancel_aborts_stream_and_unpack() {
+        let cancel = AtomicBool::new(true);
+        let mut stream = Stream::new(
+            "http://127.0.0.1:1/never-opened",
+            "test".into(),
+            Some(1024),
+            Some(&cancel),
+            None,
+        );
+        let mut buf = [0u8; 16];
+        let err = stream.read(&mut buf).unwrap_err();
+        let anyhow_err: anyhow::Error = err.into();
+        assert!(is_cancelled_error(&anyhow_err));
+
+        // Also test cancellation inside `unpack_tar_xz`.
+        let archive = tar_xz(&[("Editor/Data/Managed/UnityEngine/UnityEngine.dll", b"dll")]);
+        let dir = temp_editors("cancel-unpack");
+        let err = unpack_tar_xz(
+            &mut io::Cursor::new(&archive),
+            &dir,
+            |p| p.strip_prefix("Editor/Data/").map(str::to_string),
+            Some(&cancel),
+            None,
+        )
+        .unwrap_err();
+        assert!(is_cancelled_error(&err));
+        assert!(!dir.join("Managed/UnityEngine/UnityEngine.dll").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
