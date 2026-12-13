@@ -615,19 +615,29 @@ namespace Unbound.Runtime
             c.m_AddedVersion = t.m_Version;
             s_Colliders.Add(c);
             if (c is TerrainCollider) s_Space.TerrainColliderCount++;
-            s_StructureDirty = true;
-            if (c is CharacterController) return;
+            if (c is CharacterController)
+            {
+                s_StructureDirty = true;
+                return;
+            }
             bool hasBodyComponent = false;
             bool articulation = Compat.ArticulationPhysicsMeasured;
             for (var parent = t; parent != null && !hasBodyComponent; parent = parent.m_Parent)
-                foreach (var component in parent.m_GameObject.m_Components)
+            {
+                var comps = parent.m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var component = comps[i];
                     if (!component.m_Destroyed && (component is Rigidbody || (articulation && component is ArticulationBody)))
                     {
                         hasBodyComponent = true;
                         break;
                     }
+                }
+            }
             // The structural flush publishes actors for both kinds of body before attaching shapes.
             if (!hasBodyComponent) Rebuild(c);
+            if (c.m_ShapeDirty) s_StructureDirty = true;
         }
 
         internal static void Remove(Collider c)
@@ -734,15 +744,27 @@ namespace Unbound.Runtime
             // Triangle meshes can simulate on a static or kinematic actor, but not a dynamic
             // one. Drop them before changing to dynamic and retry previously rejected meshes
             // when changing back to kinematic (physicsccdhinge geometry-controls).
-            // Use one collider pass, rather than scanning the world for each changed body.
-            for (int i = 0; i < s_Colliders.Count; i++)
+            // Only scan colliders when at least one rigidbody changed body type.
+            bool anyBodyTypeDirty = false;
+            for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
-                var c = s_Colliders[i];
-                var rb = c.m_AttachedBody;
-                if (rb == null || !rb.m_BodyTypeDirty || !(c is MeshCollider mesh) || mesh.m_Convex && !c.m_ShapeDirty) continue;
-                // A pending convex edit can still have the previous triangle shape attached.
-                if (!rb.m_IsKinematic) DestroyShape(c);
-                c.m_ShapeDirty = true;
+                if (s_Rigidbodies[i].m_BodyTypeDirty)
+                {
+                    anyBodyTypeDirty = true;
+                    break;
+                }
+            }
+            if (anyBodyTypeDirty)
+            {
+                for (int i = 0; i < s_Colliders.Count; i++)
+                {
+                    var c = s_Colliders[i];
+                    var rb = c.m_AttachedBody;
+                    if (rb == null || !rb.m_BodyTypeDirty || !(c is MeshCollider mesh) || mesh.m_Convex && !c.m_ShapeDirty) continue;
+                    // A pending convex edit can still have the previous triangle shape attached.
+                    if (!rb.m_IsKinematic) DestroyShape(c);
+                    c.m_ShapeDirty = true;
+                }
             }
             for (int i = 0; i < s_Rigidbodies.Count; i++)
             {
@@ -754,6 +776,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < s_Colliders.Count; i++)
             {
                 var c = s_Colliders[i];
+                if (!c.m_ShapeDirty && !attachment) continue;
                 // A body is created right before its first collider's shape, as Unity's order puts
                 // them into PhysX (which orders contact pairs, and so the solver, by it).
                 var owner = FindRigidbody(c);

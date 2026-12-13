@@ -162,7 +162,7 @@ namespace UnityEngine
             // creates an engine object when constructed with `new`: both are uncreated wrappers
             // whose name and hideFlags throw NullReferenceException (matches the Unity 6000.0.71f1
             // Editor, tests/projects/defaultstate and tests/projects/objectnew).
-            if (Compat.UncreatedObjectWrappersMeasured)
+            if (Compat.UncreatedObjectWrappersMeasured && !(this is Component) && !(this is GameObject) && !(this is ScriptableObject))
             {
                 var type = GetType();
                 if ((type == typeof(Object) || (!EditorHooks.IsEngineOrEditorAssembly(type.Assembly) && IsUncreatedDirectObjectType(type)))

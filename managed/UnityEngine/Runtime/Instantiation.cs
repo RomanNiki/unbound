@@ -29,7 +29,7 @@ namespace Unbound.Runtime
                 var copy = ScriptableObject.CreateInstanceWithoutCallbacks(so.GetType());
                 // As Unity's: references to the original inside its data point at the copy
                 // (an InputActionAsset's maps name their asset).
-                new SerializedCopier(o => ReferenceEquals(o, so) ? copy : o).CopyScriptObject(so, copy);
+                new SerializedCopier(so, copy).CopyScriptObject(so, copy);
                 // Named before it wakes: its Awake sees "(Clone)" (Unity 6000.0.71f1,
                 // tests/projects/gameinterop ctor.data.instantiate).
                 copy.m_Name = so.m_Name + "(Clone)";
@@ -54,7 +54,7 @@ namespace Unbound.Runtime
             if (sourceGo == null) return Clone(original, null, false, null, null);
             var parent = WithoutPersistentParent(parameters.parent);
             var scene = TargetScene(parent, parameters.scene);
-            var clone = Prepare(original, sourceGo, scene, "(Clone)");
+            var clone = Prepare(original, sourceGo, scene, "(Clone)", initNativeHierarchy: parent == null);
             Place(clone, parent, scene, parameters.worldSpace, !parameters.worldSpace, position, rotation);
             Activate(clone);
             return clone.Result;
@@ -74,7 +74,7 @@ namespace Unbound.Runtime
         {
             parent = WithoutPersistentParent(parent);
             var scene = TargetScene(parent, default);
-            var clone = Prepare(original, sourceGo, scene, "(Clone)");
+            var clone = Prepare(original, sourceGo, scene, "(Clone)", initNativeHierarchy: parent == null);
             Place(clone, parent, scene, instantiateInWorldSpace, false, position, rotation);
             Activate(clone);
             return clone.Result;
@@ -87,7 +87,7 @@ namespace Unbound.Runtime
         {
             SceneHandle target = parent != null ? parent.m_GameObject.m_Scene
                 : scene?.Data is SceneData d ? d.Handle : TargetScene(null, default);
-            var clone = Prepare(original, original, target, "");
+            var clone = Prepare(original, original, target, "", initNativeHierarchy: parent == null);
             Place(clone, parent, target, false, false, null, null);
             linked?.Invoke(clone.Map);
             Activate(clone);
@@ -245,13 +245,17 @@ namespace Unbound.Runtime
 
         /// <summary>Copies the hierarchy of <paramref name="sourceGo"/> and the serialized state of its
         /// components, references inside it remapped to the copies. Nothing is placed or woken.</summary>
-        internal static Prepared Prepare(Object original, GameObject sourceGo, SceneHandle scene, string suffix)
+        internal static Prepared Prepare(Object original, GameObject sourceGo, SceneHandle scene, string suffix, bool initNativeHierarchy = true)
         {
-            var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
-            var pairs = new List<(Component Source, Component Clone)>();
             var source = sourceGo.m_Transform;
+            int estimatedNodes = Math.Max(1, source.SubtreeNodeCount);
+            var map = new Dictionary<Object, Object>(estimatedNodes * 4, ReferenceEqualityComparer.Instance);
+            var pairs = new List<(Component Source, Component Clone)>(estimatedNodes * 3);
             var rootClone = CloneTree(source, null, scene, map, pairs);
-            rootClone.InitializeHierarchyStorage(allocated: false);
+            if (initNativeHierarchy)
+                rootClone.InitializeHierarchyStorage(allocated: false);
+            else
+                rootClone.InitializeHierarchyCountsOnly(allocated: false);
             var rootGo = rootClone.m_GameObject;
             rootGo.m_Name = sourceGo.m_Name + suffix;
 
@@ -273,10 +277,11 @@ namespace Unbound.Runtime
 
         static void CopyComponentPairs(Dictionary<Object, Object> map, List<(Component Source, Component Clone)> pairs)
         {
-            Object Remap(Object o) => o != null && map.TryGetValue(o, out var clone) ? clone : o;
-            var copier = new SerializedCopier(Remap);
-            foreach (var (src, dst) in pairs)
+            var copier = new SerializedCopier(map);
+            Func<Object, Object> remap = null;
+            for (int i = 0; i < pairs.Count; i++)
             {
+                var (src, dst) = pairs[i];
                 try
                 {
                     if (src is Behaviour b)
@@ -287,7 +292,8 @@ namespace Unbound.Runtime
                     }
                     else
                     {
-                        dst.CopyFrom(src, Remap);
+                        remap ??= copier.RemapObject;
+                        dst.CopyFrom(src, remap);
                     }
                 }
                 catch (Exception e)
@@ -299,13 +305,13 @@ namespace Unbound.Runtime
 
         static void FinalizeClonedTransformsAndBodies(List<(Component Source, Component Clone)> pairs)
         {
-            foreach (var (_, dst) in pairs)
-                if (dst is Transform t) t.OnHierarchyChanged();
+            for (int i = 0; i < pairs.Count; i++)
+                if (pairs[i].Clone is Transform t) t.OnHierarchyChanged();
 
             // Bodies are attached before placement. Their initial inactive physics pose must
             // reflect the completed hierarchy, before callers can edit its Transform again.
-            foreach (var (_, dst) in pairs)
-                if (dst is Rigidbody rb) rb.CaptureInactivePose();
+            for (int i = 0; i < pairs.Count; i++)
+                if (pairs[i].Clone is Rigidbody rb) rb.CaptureInactivePose();
         }
 
         /// <summary>Puts a prepared copy into its scene or under its parent. With a parent, explicit
@@ -320,8 +326,8 @@ namespace Unbound.Runtime
             // is part of the asset, as GameObjects the importer creates are: in no scene, never awake.
             bool asset = EditorHooks.Current.IsScriptedImporting && (parent == null || parent.m_GameObject.m_IsPrefabAsset);
             if (asset) scene = default;
-            foreach (var (_, dst) in clone.Pairs)
-                if (dst is Transform moved)
+            for (int i = 0; i < clone.Pairs.Count; i++)
+                if (clone.Pairs[i].Clone is Transform moved)
                 {
                     moved.m_GameObject.m_Scene = scene;
                     if (asset) moved.m_GameObject.m_IsPrefabAsset = true;
@@ -335,6 +341,7 @@ namespace Unbound.Runtime
                     // coordinates were supplied. A null parent behaves the same for either flag.
                     if (parent == null)
                     {
+                        rootClone.EnsureNativeHierarchyAllocated();
                         if (!asset)
                         {
                             var targetScene = SceneRegistry.Get(scene);
@@ -392,10 +399,19 @@ namespace Unbound.Runtime
             {
                 using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);
                 var pairs = clone.Pairs;
+                GameObject lastGo = null;
+                bool lastActive = false;
                 for (int j = 0; j < pairs.Count; j++)
                 {
                     var dst = pairs[j].Clone;
-                    if (!dst.m_Destroyed && dst.m_GameObject.activeInHierarchy)
+                    if (dst.m_Destroyed) continue;
+                    var go = dst.m_GameObject;
+                    if (!ReferenceEquals(go, lastGo))
+                    {
+                        lastGo = go;
+                        lastActive = go.activeInHierarchy;
+                    }
+                    if (lastActive)
                         components.Add(dst);
                 }
                 if (components.Count > 0) Lifecycle.Activate(components);
