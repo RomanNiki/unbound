@@ -7,8 +7,9 @@
 //! - Direct `TransformWorld` bone-matrix reads with lazy `ensure_world` propagation.
 //! - L1-cache-tiled blend-shape + linear-blend skinning (1/2/4-bone `BoneWeight` and variable
 //!   `BoneWeight1` influences) with tight AABB reduction in the same pass.
-//! - Runtime-dispatched AVX2 SIMD on x86_64 (without FMA contraction for deterministic rounding)
-//!   and 4-wide column-vector math (NEON/SSE2 auto-vectorized) on other targets.
+//! - Runtime-dispatched AVX2 SIMD on x86_64 (without FMA contraction for deterministic rounding),
+//!   explicit AArch64 NEON 128-bit FMA SIMD (`mod neon`) on arm64, and 4-wide portable
+//!   column-vector math on other targets.
 //! - Chunked parallel fan-out over `unbound-jobs` above `PARALLEL_VERTEX_THRESHOLD` and
 //!   single-dispatch multi-mesh `skin_batch` to avoid thread-pool wakeup overhead on small meshes.
 
@@ -4859,8 +4860,11 @@ mod retained_safety_tests {
             for i in 0..count {
                 let fi = i as f32;
                 let pos = if count > 1 && i == count / 2 {
-                    // Exercise NaN position bounds semantics as well as finite positions.
+                    // Exercise `(NaN, finite) -> finite` bounds semantics.
                     [f32::NAN, -fi * 0.1, fi * 0.05]
+                } else if count > 2 && i == count - 1 {
+                    // Exercise `(finite, NaN) -> NaN` bounds semantics on a trailing vertex.
+                    [(fi * 0.13).sin() * 3.0, f32::NAN, fi * 0.01 - 1.5]
                 } else {
                     [
                         (fi * 0.13).sin() * 3.0,

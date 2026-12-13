@@ -652,6 +652,7 @@ impl Presenter {
                     }
                     window.pre_present_notify();
                     self.queue.present(surface_texture);
+                    self.last_present_attempt = Some(Instant::now());
                     self.last_presented_frame = frame.map(|f| f.frame);
                     self.needs_initial_present = false;
                 }
