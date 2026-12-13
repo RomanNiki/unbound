@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
@@ -52,13 +53,24 @@ namespace Unbound.Runtime
                     m_Entries.Add(source);
                     return;
                 }
-                var utf8 = Encoding.UTF8.GetBytes(source);
-                using var ms = new MemoryStream(Math.Max(64, utf8.Length / 4));
-                using (var deflate = new DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
-                    deflate.Write(utf8, 0, utf8.Length);
-                var compressed = ms.ToArray();
-                // Keep compressed bytes only when they beat UTF-16 string storage.
-                m_Entries.Add(compressed.Length < source.Length * 2 ? (object)compressed : source);
+                int maxBytes = Encoding.UTF8.GetMaxByteCount(source.Length);
+                var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+                try
+                {
+                    int utf8Len = Encoding.UTF8.GetBytes(source, 0, source.Length, rented, 0);
+                    using var ms = new MemoryStream(Math.Max(64, utf8Len / 4));
+                    using (var deflate = new DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                        deflate.Write(rented, 0, utf8Len);
+                    // Keep compressed bytes only when they beat UTF-16 string storage.
+                    if (ms.Length < source.Length * 2)
+                        m_Entries.Add(ms.ToArray());
+                    else
+                        m_Entries.Add(source);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
             }
 
             public string this[int index]
@@ -354,8 +366,9 @@ namespace Unbound.Runtime
                     ? runs.GetBoolean() : null;
                 foreach (var pass in sub.GetProperty("passes").EnumerateArray())
                 {
-                    var tags = new Dictionary<string, string>(StringComparer.Ordinal);
-                    Tags(pass.GetProperty("tags"), tags);
+                    var passTagsElem = pass.GetProperty("tags");
+                    var tags = new Dictionary<string, string>(passTagsElem.GetArrayLength(), StringComparer.Ordinal);
+                    Tags(passTagsElem, tags);
                     s.Passes.Add(tags);
                     s.PassNames.Add(pass.TryGetProperty("name", out var passName) && passName.ValueKind == JsonValueKind.String ? passName.GetString() : null);
                     s.ProceduralInstancing.Add(pass.TryGetProperty("procedural_instancing", out var procedural)
@@ -365,14 +378,17 @@ namespace Unbound.Runtime
                     string[][] sets = null;
                     if (pass.TryGetProperty("keyword_sets", out var choices) && choices.ValueKind == JsonValueKind.Array)
                     {
-                        var list = new List<string[]>();
+                        int groupCount = choices.GetArrayLength();
+                        sets = groupCount == 0 ? Array.Empty<string[]>() : new string[groupCount][];
+                        int gi = 0;
                         foreach (var group in choices.EnumerateArray())
                         {
-                            var names = new List<string>();
-                            foreach (var keyword in group.EnumerateArray()) names.Add(keyword.GetString());
-                            list.Add(names.ToArray());
+                            int kwCount = group.GetArrayLength();
+                            var names = kwCount == 0 ? Array.Empty<string>() : new string[kwCount];
+                            int ki = 0;
+                            foreach (var keyword in group.EnumerateArray()) names[ki++] = keyword.GetString();
+                            sets[gi++] = names;
                         }
-                        sets = list.ToArray();
                     }
                     s.KeywordSets.Add(sets);
                     string why = sets == null ? "variant choices not supplied by this host" : "";
@@ -388,10 +404,16 @@ namespace Unbound.Runtime
                     (string, byte)[] stageKws = null;
                     if (pass.TryGetProperty("stage_keywords", out var sk) && sk.ValueKind == JsonValueKind.Array)
                     {
-                        var list = new List<(string, byte)>();
+                        int skCount = sk.GetArrayLength();
+                        stageKws = skCount == 0 ? Array.Empty<(string, byte)>() : new (string, byte)[skCount];
+                        int si = 0;
                         foreach (var entry in sk.EnumerateArray())
-                            list.Add((entry[0].GetString() ?? "", entry[1].GetByte()));
-                        stageKws = list.ToArray();
+                        {
+                            var pairEnum = entry.EnumerateArray();
+                            string kName = pairEnum.MoveNext() ? (pairEnum.Current.GetString() ?? "") : "";
+                            byte mask = pairEnum.MoveNext() ? pairEnum.Current.GetByte() : (byte)0;
+                            stageKws[si++] = (kName, mask);
+                        }
                     }
                     s.StageKeywords.Add(stageKws);
                 }
@@ -453,7 +475,12 @@ namespace Unbound.Runtime
         static void Tags(JsonElement tags, Dictionary<string, string> into)
         {
             foreach (var pair in tags.EnumerateArray())
-                into[pair[0].GetString() ?? ""] = pair[1].GetString() ?? "";
+            {
+                var en = pair.EnumerateArray();
+                string key = en.MoveNext() ? (en.Current.GetString() ?? "") : "";
+                string val = en.MoveNext() ? (en.Current.GetString() ?? "") : "";
+                into[key] = val;
+            }
         }
 
         /// <summary>Tag names Unity stores upper-cased and looks up whatever their case.</summary>

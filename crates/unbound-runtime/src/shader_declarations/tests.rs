@@ -3474,3 +3474,314 @@ fn generated_shaders_root_matches_unbound_project_dir_settings() {
         nested
     ));
 }
+
+#[test]
+fn shader_declarations_persisted_file_stamps_hit_and_invalidate_on_edits() {
+    use std::time::{Duration, SystemTime};
+    let scratch = Scratch::new("decl-stamped-cache");
+    let cg = scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    let inc = scratch.write("Assets/StampInc.hlsl", "#pragma multi_compile _ INC_A\n");
+    let donor = scratch.write(
+        "Assets/StampDonor.shader",
+        r#"Shader "Tests/StampDonor" {
+            SubShader {
+                Pass {
+                    Name "SHARED"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ DON_A
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let main = scratch.write(
+        "Assets/StampMain.shader",
+        r#"Shader "Tests/StampMain" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #include_with_pragmas "Assets/StampInc.hlsl"
+                    #pragma multi_compile _ OWN_A
+                    ENDHLSL
+                }
+                UsePass "Tests/StampDonor/SHARED"
+            }
+        }"#,
+    );
+
+    // Age all inputs past STABLE_AGE so the cold cache write persists FileStamps.
+    let aged = SystemTime::now() - Duration::from_secs(10);
+    for path in [&cg, &inc, &donor, &main] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+    }
+
+    let roots = vec![scratch.0.join("Assets")];
+
+    // Cold run writes framed cache with persisted FileStamps.
+    let p1 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a1 = ask(&p1, "Tests/StampMain");
+    assert!(p1.preprocess_runs() > 0);
+    assert!(names(&a1).contains(&"OWN_A".to_string()));
+    assert!(names(&a1).contains(&"INC_A".to_string()));
+    assert!(names(&a1).contains(&"DON_A".to_string()));
+
+    // Verify at least one persisted FileStamp was written into the disk cache.
+    let cache_dir =
+        declarations_cache_dir(&cached_inputs(&scratch, roots.clone(), vec![], MEASURED)).unwrap();
+    let cache_file = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("sd-"))
+        .expect("sd-* cache file")
+        .path();
+    let entry = read_cached_declaration(&cache_file).expect("framed declaration cache");
+    assert!(
+        entry.deps.files.iter().any(|dep| dep.stamp.is_some()),
+        "aged dependencies should persist FileStamp metadata"
+    );
+
+    // Warm run hits via persisted FileStamps without preprocessing.
+    let p2 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a2 = ask(&p2, "Tests/StampMain");
+    assert_eq!(a1, a2);
+    assert_eq!(p2.preprocess_runs(), 0);
+
+    // Control 1: same-length edit to aged shader immediately invalidates.
+    scratch.write(
+        "Assets/StampMain.shader",
+        r#"Shader "Tests/StampMain" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #include_with_pragmas "Assets/StampInc.hlsl"
+                    #pragma multi_compile _ OWN_B
+                    ENDHLSL
+                }
+                UsePass "Tests/StampDonor/SHARED"
+            }
+        }"#,
+    );
+    let p3 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a3 = ask(&p3, "Tests/StampMain");
+    assert!(p3.preprocess_runs() > 0);
+    assert!(names(&a3).contains(&"OWN_B".to_string()));
+    assert!(!names(&a3).contains(&"OWN_A".to_string()));
+
+    // Control 2: same-length edit to aged .hlsl include immediately invalidates.
+    scratch.write("Assets/StampInc.hlsl", "#pragma multi_compile _ INC_B\n");
+    let p4 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a4 = ask(&p4, "Tests/StampMain");
+    assert!(p4.preprocess_runs() > 0);
+    assert!(names(&a4).contains(&"INC_B".to_string()));
+    assert!(!names(&a4).contains(&"INC_A".to_string()));
+
+    // Control 3: same-length edit to aged UsePass donor immediately invalidates.
+    scratch.write(
+        "Assets/StampDonor.shader",
+        r#"Shader "Tests/StampDonor" {
+            SubShader {
+                Pass {
+                    Name "SHARED"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ DON_B
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let p5 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a5 = ask(&p5, "Tests/StampMain");
+    assert!(p5.preprocess_runs() > 0);
+    assert!(names(&a5).contains(&"DON_B".to_string()));
+    assert!(!names(&a5).contains(&"DON_A".to_string()));
+}
+
+#[test]
+#[ignore]
+fn bench_shader_declarations_warm_startup() {
+    use std::time::{Duration, Instant, SystemTime};
+    let scratch = Scratch::new("bench-shader-decl");
+    scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    scratch.write(
+        "Assets/Includes/SharedA.hlsl",
+        "#pragma multi_compile _ BENCH_A_ON\nfloat bench_a(float x) { return x * 2.0; }\n",
+    );
+    scratch.write(
+        "Assets/Includes/SharedB.hlsl",
+        "#include_with_pragmas \"SharedA.hlsl\"\n#pragma shader_feature_local _ BENCH_B_ON\n",
+    );
+    // Populate 150 directories with 2,000 non-shader asset files to simulate a real Unity project.
+    for d in 0..150 {
+        for f in 0..13 {
+            scratch.write(
+                &format!("Assets/Content/Dir{d:03}/Asset{f:02}.mat"),
+                "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: M\n",
+            );
+        }
+    }
+    let filler: String = (0..180)
+        .map(|i| format!("float helper_{i}(float v) {{ return v * {i}.0 + 1.0; }}\n"))
+        .collect();
+    let mut shader_names = Vec::new();
+    for i in 0..40 {
+        let name = format!("Bench/CustomShader{i:02}");
+        let src = format!(
+            r#"Shader "{name}" {{
+    Properties {{ _Color ("Color", Color) = (1,1,1,1) }}
+    SubShader {{
+        Tags {{ "RenderType"="Opaque" "Queue"="Geometry" }}
+        Pass {{
+            Name "FORWARD"
+            Tags {{ "LightMode"="ForwardBase" }}
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_instancing
+            #include_with_pragmas "Assets/Includes/SharedB.hlsl"
+            #pragma multi_compile _ KEY_{i}_A KEY_{i}_B
+            {filler}
+            ENDHLSL
+        }}
+        Pass {{
+            Name "SHADOWCASTER"
+            Tags {{ "LightMode"="ShadowCaster" }}
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_shadowcaster
+            {filler}
+            ENDHLSL
+        }}
+    }}
+}}"#
+        );
+        scratch.write(
+            &format!("Assets/Shaders/Group{}/S{i:02}.shader", i % 8),
+            &src,
+        );
+        shader_names.push(name);
+    }
+
+    let installed_data = unbound_project::install::installed_data("6000.0.71f1");
+    let builtin_names = [
+        "Standard",
+        "UI/Default",
+        "Sprites/Default",
+        "Unlit/Texture",
+        "Unlit/Color",
+        "Particles/Standard Unlit",
+        "Hidden/BlitCopy",
+        "Mobile/Diffuse",
+        "GUI/Text Shader",
+        "Legacy Shaders/Diffuse",
+    ];
+    if installed_data.is_some() {
+        for b in builtin_names {
+            shader_names.push(b.to_string());
+        }
+    }
+
+    let roots = vec![scratch.0.join("Assets")];
+    let make_inputs = || {
+        let mut inp = cached_inputs(&scratch, roots.clone(), vec![], MEASURED);
+        if let Some(ref data) = installed_data {
+            inp.unity_data = data.clone();
+            inp.cache_root = unbound_project::cache_root();
+        }
+        inp
+    };
+
+    // Cold run to populate disk cache.
+    let t_cold = Instant::now();
+    let p_cold = Provider::new(make_inputs());
+    for name in &shader_names {
+        let ans = ask(&p_cold, name);
+        assert_eq!(ans["found"], true, "shader {name} should be found");
+    }
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    // Age all scratch files past STABLE_AGE (2s) so warm startup matches real disk state.
+    let aged = SystemTime::now() - Duration::from_secs(10);
+    for entry in walkdir::WalkDir::new(scratch.0.join("Assets"))
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_file() {
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(entry.path()) {
+                let _ = f.set_modified(aged);
+            }
+        }
+    }
+    if let Ok(f) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.0.join("CGIncludes/UnityCG.cginc"))
+    {
+        let _ = f.set_modified(aged);
+    }
+
+    // Measure standalone ShaderIndex::scan_with.
+    let mut scan_samples = Vec::new();
+    for _ in 0..5 {
+        let t = Instant::now();
+        let idx = ShaderIndex::scan_with(
+            &roots,
+            selection_rules(MEASURED),
+            Some(unbound_project::is_unbound_dir),
+        );
+        assert_eq!(idx.len(), 40);
+        scan_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    scan_samples.sort_by(|a, b| a.total_cmp(b));
+
+    // Measure warm disk-cache startup on fresh Provider (5 runs, median).
+    let mut warm_disk_samples = Vec::new();
+    let mut warm_mem_samples = Vec::new();
+    for _ in 0..5 {
+        let p = Provider::new(make_inputs());
+        let t0 = Instant::now();
+        for name in &shader_names {
+            let s = p.shader(name);
+            assert!(s.contains("\"found\":true"));
+        }
+        warm_disk_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(
+            p.preprocess_runs(),
+            0,
+            "warm disk cache must do 0 preprocess runs"
+        );
+
+        let t1 = Instant::now();
+        for name in &shader_names {
+            let s = p.shader(name);
+            assert!(s.contains("\"found\":true"));
+        }
+        warm_mem_samples.push(t1.elapsed().as_secs_f64() * 1000.0);
+    }
+    warm_disk_samples.sort_by(|a, b| a.total_cmp(b));
+    warm_mem_samples.sort_by(|a, b| a.total_cmp(b));
+
+    eprintln!(
+        "BENCH shader_declarations (n={}, builtins={}): cold={:.2} ms | scan_with_med={:.2} ms | warm_disk_med={:.2} ms ({:.3} ms/call) | warm_mem_med={:.2} ms ({:.3} ms/call)",
+        shader_names.len(),
+        installed_data.is_some(),
+        cold_ms,
+        scan_samples[2],
+        warm_disk_samples[2],
+        warm_disk_samples[2] / shader_names.len() as f64,
+        warm_mem_samples[2],
+        warm_mem_samples[2] / shader_names.len() as f64,
+    );
+}
