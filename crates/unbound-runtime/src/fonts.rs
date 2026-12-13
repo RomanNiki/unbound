@@ -3,12 +3,14 @@
 //! atlas; it asks here for face metrics (`font-open`) and rasterized glyphs (`font_glyph`,
 //! TextCore's `font_render_glyph`).
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, RwLock},
+    time::SystemTime,
 };
 use unbound_assets::{
     AssetCache,
@@ -19,9 +21,39 @@ use unbound_assets::{
 };
 use unbound_yaml::Guid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileMetaStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpenedEntry {
+    handle: u64,
+    stamp: Option<FileMetaStamp>,
+}
+
 static FACES: RwLock<Vec<Arc<FontFace>>> = RwLock::new(Vec::new());
-/// Handles of the faces loaded from files, by (file, face index): a file is read once.
-static OPENED: Mutex<Vec<((PathBuf, u32), u64)>> = Mutex::new(Vec::new());
+/// Handles of loaded faces by `(source_key, face_index)`: each file/resource is read and parsed
+/// once per unchanged metadata stamp.
+static OPENED: OnceLock<Mutex<HashMap<(PathBuf, u32), OpenedEntry>>> = OnceLock::new();
+/// Cached `.meta` font importer settings by meta file path and metadata stamp.
+static META_SETTINGS: OnceLock<Mutex<HashMap<PathBuf, (Option<FileMetaStamp>, FontSettings)>>> =
+    OnceLock::new();
+
+fn opened_map() -> &'static Mutex<HashMap<(PathBuf, u32), OpenedEntry>> {
+    OPENED.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn register(face: FontFace) -> u64 {
     let mut faces = FACES.write().unwrap();
@@ -29,26 +61,78 @@ fn register(face: FontFace) -> u64 {
     faces.len() as u64
 }
 
-/// The face of a font file (a collection's `index`th), loaded once.
-fn load(key: (PathBuf, u32), data: impl FnOnce() -> Result<Vec<u8>>) -> Result<u64> {
-    let mut opened = OPENED.lock().unwrap();
-    if let Some((_, handle)) = opened.iter().find(|(k, _)| *k == key) {
-        return Ok(*handle);
+/// The face of a font source (a collection's `index`th), loaded once per unchanged `stamp`.
+fn load_with_hinting(
+    key: (PathBuf, u32),
+    stamp: Option<FileMetaStamp>,
+    colr_native_hinting: bool,
+    data: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<u64> {
+    {
+        let opened = opened_map().lock().unwrap();
+        if let Some(entry) = opened.get(&key)
+            && (stamp.is_none() || entry.stamp == stamp)
+        {
+            return Ok(entry.handle);
+        }
     }
-    let face = FontFace::from_bytes_with_native_colr_hinting(
-        data()?,
-        key.1,
-        crate::state::state().font_colr_native_hinting,
-    )?;
+    let face = FontFace::from_bytes_with_native_colr_hinting(data()?, key.1, colr_native_hinting)?;
+    let mut opened = opened_map().lock().unwrap();
+    if let Some(entry) = opened.get(&key)
+        && (stamp.is_none() || entry.stamp == stamp)
+    {
+        return Ok(entry.handle);
+    }
     let handle = register(face);
-    opened.push((key, handle));
+    opened.insert(key, OpenedEntry { handle, stamp });
     Ok(handle)
 }
 
+fn load(key: (PathBuf, u32), data: impl FnOnce() -> Result<Vec<u8>>) -> Result<u64> {
+    load_with_hinting(
+        key,
+        None,
+        crate::state::state().font_colr_native_hinting,
+        data,
+    )
+}
+
+fn load_file_with_hinting(path: &Path, index: u32, colr_native_hinting: bool) -> Result<u64> {
+    let stamp = FileMetaStamp::of(path);
+    load_with_hinting(
+        (path.to_path_buf(), index),
+        stamp,
+        colr_native_hinting,
+        || std::fs::read(path).with_context(|| format!("reading {}", path.display())),
+    )
+}
+
 fn load_file(path: &Path, index: u32) -> Result<u64> {
-    load((path.to_path_buf(), index), || {
-        std::fs::read(path).with_context(|| format!("reading {}", path.display()))
-    })
+    load_file_with_hinting(path, index, crate::state::state().font_colr_native_hinting)
+}
+
+fn read_cached_font_settings(asset_file: &Path) -> FontSettings {
+    let meta_path = PathBuf::from(format!("{}.meta", asset_file.display()));
+    let stamp = FileMetaStamp::of(&meta_path);
+    let cache = META_SETTINGS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let map = cache.lock().unwrap();
+        if let Some((cached_stamp, settings)) = map.get(&meta_path)
+            && *cached_stamp == stamp
+        {
+            return settings.clone();
+        }
+    }
+    let meta = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|text| unbound_yaml::parse_meta_value(&text).ok())
+        .unwrap_or(unbound_yaml::Value::Null);
+    let settings = FontSettings::read(&meta);
+    cache
+        .lock()
+        .unwrap()
+        .insert(meta_path, (stamp, settings.clone()));
+    settings
 }
 
 fn face(handle: u64) -> Option<Arc<FontFace>> {
@@ -250,11 +334,7 @@ pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
         let guid = Guid::parse(guid).context("bad guid")?;
         let db = s.db();
         let asset = db.by_guid(guid).context("no such asset")?;
-        let meta = std::fs::read_to_string(format!("{}.meta", asset.file.display()))
-            .ok()
-            .and_then(|text| unbound_yaml::parse_meta_value(&text).ok())
-            .unwrap_or(unbound_yaml::Value::Null);
-        settings = Some(FontSettings::read(&meta));
+        settings = Some(read_cached_font_settings(&asset.file));
         (
             load_file(&asset.file, request.face_index)?,
             asset.file.clone(),
@@ -270,8 +350,12 @@ pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
         (load((key.clone(), request.face_index), || Ok(bytes))?, key)
     } else if let Some(path_id) = request.editor_resource {
         let key = PathBuf::from(format!("editor-resource:{path_id}"));
-        let data = crate::editor_resources::font_data(unity_data, path_id)?;
-        (load((key.clone(), request.face_index), || Ok(data))?, key)
+        (
+            load((key.clone(), request.face_index), || {
+                crate::editor_resources::font_data(unity_data, path_id)
+            })?,
+            key,
+        )
     } else if let Some(name) = &request.builtin {
         if name != "LegacyRuntime" {
             bail!("unknown built-in font {name}");
@@ -390,11 +474,143 @@ fn default_resource_files(unity_data: &Path) -> Vec<PathBuf> {
 }
 
 /// An installed font: family, style, file and face index in the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsFont {
     pub family: String,
     pub style: String,
     pub path: PathBuf,
     pub index: u32,
+}
+
+/// Format version of `<cache_root>/os-fonts-v1.json`. Bumped whenever the scan rules or schema change.
+const OS_FONTS_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirMtimeStamp {
+    path: PathBuf,
+    modified_secs: Option<u64>,
+    modified_nanos: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedOsFonts {
+    version: u32,
+    roots: Vec<PathBuf>,
+    dirs: Vec<DirMtimeStamp>,
+    fonts: Vec<OsFont>,
+}
+
+fn dir_mtime_stamp(path: &Path) -> Option<DirMtimeStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let (modified_secs, modified_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or((None, None), |d| {
+            (Some(d.as_secs()), Some(d.subsec_nanos()))
+        });
+    Some(DirMtimeStamp {
+        path: path.to_path_buf(),
+        modified_secs,
+        modified_nanos,
+    })
+}
+
+fn platform_font_dirs() -> Vec<PathBuf> {
+    let home = unbound_project::install::home();
+    if cfg!(target_os = "macos") {
+        vec![
+            PathBuf::from("/System/Library/Fonts"),
+            PathBuf::from("/Library/Fonts"),
+            home.join("Library/Fonts"),
+        ]
+    } else if cfg!(windows) {
+        let mut dirs = vec![
+            std::env::var_os("WINDIR")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("Fonts"))
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts")),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+        }
+        dirs
+    } else {
+        vec![
+            PathBuf::from("/usr/share/fonts"),
+            PathBuf::from("/usr/local/share/fonts"),
+            home.join(".local/share/fonts"),
+            home.join(".fonts"),
+        ]
+    }
+}
+
+fn os_fonts_cache_path() -> PathBuf {
+    unbound_project::cache_root().join(format!("os-fonts-v{OS_FONTS_CACHE_VERSION}.json"))
+}
+
+fn read_os_fonts_cache(cache_path: &Path, expected_roots: &[PathBuf]) -> Option<Vec<OsFont>> {
+    let text = std::fs::read_to_string(cache_path).ok()?;
+    let cached: CachedOsFonts = serde_json::from_str(&text).ok()?;
+    if cached.version != OS_FONTS_CACHE_VERSION || cached.roots != expected_roots {
+        return None;
+    }
+    // Verify that every root that currently exists was recorded, and every recorded directory's
+    // mtime is unchanged (so adding/removing/replacing a font file or subdirectory invalidates).
+    for root in expected_roots {
+        if root.is_dir() && !cached.dirs.iter().any(|d| d.path == *root) {
+            return None;
+        }
+    }
+    for stamp in &cached.dirs {
+        let current = dir_mtime_stamp(&stamp.path)?;
+        if current != *stamp {
+            return None;
+        }
+    }
+    Some(cached.fonts)
+}
+
+fn write_os_fonts_cache(
+    cache_path: &Path,
+    roots: &[PathBuf],
+    dirs: &[DirMtimeStamp],
+    fonts: &[OsFont],
+) {
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = CachedOsFonts {
+        version: OS_FONTS_CACHE_VERSION,
+        roots: roots.to_vec(),
+        dirs: dirs.to_vec(),
+        fonts: fonts.to_vec(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let tmp = cache_path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, cache_path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn load_or_scan_font_dirs(roots: &[PathBuf], cache_path: &Path) -> Vec<OsFont> {
+    if let Some(cached) = read_os_fonts_cache(cache_path, roots) {
+        return cached;
+    }
+    let (mut fonts, dirs) = scan_font_dirs_in(roots);
+    fonts.sort_by(|a, b| {
+        a.family
+            .cmp(&b.family)
+            .then(a.path.cmp(&b.path))
+            .then(a.index.cmp(&b.index))
+    });
+    write_os_fonts_cache(cache_path, roots, &dirs, &fonts);
+    fonts
 }
 
 /// The OS's fonts, listed once: on macOS every face in its font directories, named as FreeType
@@ -405,32 +621,63 @@ pub fn os_fonts() -> &'static [OsFont] {
     static FONTS: OnceLock<Vec<OsFont>> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut fonts = if cfg!(target_os = "macos") {
-            scan_font_dirs()
+            load_or_scan_font_dirs(&platform_font_dirs(), &os_fonts_cache_path())
         } else {
-            fontconfig_list().unwrap_or_else(scan_font_dirs)
+            fontconfig_list().unwrap_or_else(|| {
+                load_or_scan_font_dirs(&platform_font_dirs(), &os_fonts_cache_path())
+            })
         };
-        fonts.sort_by(|a, b| a.family.cmp(&b.family).then(a.path.cmp(&b.path)));
+        fonts.sort_by(|a, b| {
+            a.family
+                .cmp(&b.family)
+                .then(a.path.cmp(&b.path))
+                .then(a.index.cmp(&b.index))
+        });
         fonts
     })
 }
 
+fn is_regular_style(style: &str) -> bool {
+    style.eq_ignore_ascii_case("regular")
+        || style.eq_ignore_ascii_case("book")
+        || style.eq_ignore_ascii_case("normal")
+        || style.eq_ignore_ascii_case("roman")
+}
+
+/// Builds a case-insensitive family -> preferred `(path, index)` lookup table matching
+/// [`find_os_font_linear`]'s precedence: first Regular/Book/Normal/Roman face of the family,
+/// else the first listed face of the family.
+fn build_os_font_index(fonts: &[OsFont]) -> HashMap<String, (PathBuf, u32)> {
+    let mut index: HashMap<String, (PathBuf, u32, bool)> = HashMap::with_capacity(fonts.len() / 2);
+    for font in fonts {
+        let key = font.family.to_ascii_lowercase();
+        let regular = is_regular_style(&font.style);
+        match index.get_mut(&key) {
+            None => {
+                index.insert(key, (font.path.clone(), font.index, regular));
+            }
+            Some(entry) if !entry.2 && regular => {
+                *entry = (font.path.clone(), font.index, true);
+            }
+            _ => {}
+        }
+    }
+    index
+        .into_iter()
+        .map(|(k, (path, idx, _))| (k, (path, idx)))
+        .collect()
+}
+
+fn os_font_index() -> &'static HashMap<String, (PathBuf, u32)> {
+    static INDEX: OnceLock<HashMap<String, (PathBuf, u32)>> = OnceLock::new();
+    INDEX.get_or_init(|| build_os_font_index(os_fonts()))
+}
+
 fn find_os_font(names: &[String]) -> Option<(PathBuf, u32)> {
-    let fonts = os_fonts();
-    let regular = |s: &str| {
-        let s = s.to_ascii_lowercase();
-        s == "regular" || s == "book" || s == "normal" || s == "roman"
-    };
+    let index = os_font_index();
     for name in names {
-        let candidates: Vec<&OsFont> = fonts
-            .iter()
-            .filter(|f| f.family.eq_ignore_ascii_case(name))
-            .collect();
-        if let Some(f) = candidates
-            .iter()
-            .find(|f| regular(&f.style))
-            .or(candidates.first())
-        {
-            return Some((f.path.clone(), f.index));
+        if let Some(found) = index.get(&name.to_ascii_lowercase()) {
+            return Some(found.clone());
         }
     }
     None
@@ -465,70 +712,59 @@ fn fontconfig_list() -> Option<Vec<OsFont>> {
     (!fonts.is_empty()).then_some(fonts)
 }
 
-/// Every face of the font files (collections included) under the platform's font directories.
-/// Files are mapped, so only the tables naming each face are read.
-fn scan_font_dirs() -> Vec<OsFont> {
-    let home = unbound_project::install::home();
-    let dirs = if cfg!(target_os = "macos") {
-        vec![
-            PathBuf::from("/System/Library/Fonts"),
-            PathBuf::from("/Library/Fonts"),
-            home.join("Library/Fonts"),
-        ]
-    } else if cfg!(windows) {
-        let mut dirs = vec![
-            std::env::var_os("WINDIR")
-                .filter(|v| !v.is_empty())
-                .map(|dir| PathBuf::from(dir).join("Fonts"))
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts")),
-        ];
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
-        }
-        dirs
-    } else {
-        vec![
-            PathBuf::from("/usr/share/fonts"),
-            PathBuf::from("/usr/local/share/fonts"),
-            home.join(".local/share/fonts"),
-            home.join(".fonts"),
-        ]
-    };
-    let mut fonts = Vec::new();
+/// Every face of the font files (collections included) under `dirs`, scanned in parallel, together
+/// with directory mtime stamps for cache validation. Files are mapped, so only the tables naming
+/// each face are read.
+fn scan_font_dirs_in(dirs: &[PathBuf]) -> (Vec<OsFont>, Vec<DirMtimeStamp>) {
+    let mut font_paths = Vec::new();
+    let mut dir_stamps = Vec::new();
     for dir in dirs {
         for entry in walkdir::WalkDir::new(dir)
             .into_iter()
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
+            if entry.file_type().is_dir() {
+                if let Some(stamp) = dir_mtime_stamp(path) {
+                    dir_stamps.push(stamp);
+                }
+                continue;
+            }
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
-            if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                continue;
+            if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
+                font_paths.push(path.to_path_buf());
             }
-            let Ok(file) = std::fs::File::open(path) else {
-                continue;
+        }
+    }
+    let fonts: Vec<OsFont> = font_paths
+        .into_par_iter()
+        .flat_map_iter(|path| {
+            let mut out = Vec::new();
+            let Ok(file) = std::fs::File::open(&path) else {
+                return out;
             };
             // SAFETY: the map is read while the file is open; OS font files are not rewritten in place.
             let Ok(data) = (unsafe { memmap2::Mmap::map(&file) }) else {
-                continue;
+                return out;
             };
             for index in 0..unbound_assets::font::face_count(&data) {
                 if let Some((family, style)) = unbound_assets::font::face_family_style(&data, index)
                 {
-                    fonts.push(OsFont {
+                    out.push(OsFont {
                         family,
                         style,
-                        path: path.to_path_buf(),
+                        path: path.clone(),
                         index,
                     });
                 }
             }
-        }
-    }
-    fonts
+            out
+        })
+        .collect();
+    (fonts, dir_stamps)
 }
 
 #[cfg(test)]
@@ -590,6 +826,252 @@ mod tests {
                 .last()
                 .unwrap()
                 .ends_with("Resources/unity default resources")
+        );
+    }
+
+    #[test]
+    fn os_font_index_prefers_regular_and_preserves_first_fallback() {
+        let font = |family: &str, style: &str, path: &str, index: u32| OsFont {
+            family: family.into(),
+            style: style.into(),
+            path: path.into(),
+            index,
+        };
+        let fonts = [
+            font("Alpha", "Bold", "/fonts/alpha-bold.ttf", 0),
+            font("Alpha", "Regular", "/fonts/alpha-reg.ttf", 1),
+            font("Alpha", "Italic", "/fonts/alpha-ital.ttf", 2),
+            font("Beta", "Bold", "/fonts/beta-bold.ttf", 0),
+            font("Beta", "Italic", "/fonts/beta-ital.ttf", 1),
+            font("Gamma", "Book", "/fonts/gamma-book.ttf", 0),
+        ];
+        let idx = build_os_font_index(&fonts);
+        assert_eq!(
+            idx.get("alpha"),
+            Some(&(PathBuf::from("/fonts/alpha-reg.ttf"), 1))
+        );
+        assert_eq!(
+            idx.get("beta"),
+            Some(&(PathBuf::from("/fonts/beta-bold.ttf"), 0))
+        );
+        assert_eq!(
+            idx.get("gamma"),
+            Some(&(PathBuf::from("/fonts/gamma-book.ttf"), 0))
+        );
+        assert_eq!(idx.get("missing"), None);
+    }
+
+    #[test]
+    fn load_file_dedups_same_face_keeps_distinct_indices_and_reloads_on_edit() {
+        let all = os_fonts();
+        let Some(ttc) = all
+            .iter()
+            .find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("ttc") && f.index > 0)
+        else {
+            return;
+        };
+        let h0_a = load_file_with_hinting(&ttc.path, 0, false).unwrap();
+        let h0_b = load_file_with_hinting(&ttc.path, 0, false).unwrap();
+        let h1 = load_file_with_hinting(&ttc.path, ttc.index, false).unwrap();
+        assert_eq!(
+            h0_a, h0_b,
+            "repeat open of same (file, index) must reuse handle"
+        );
+        assert_ne!(h0_a, h1, "distinct face_index must load distinct handle");
+
+        let Some(ttf) = all
+            .iter()
+            .find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("ttf"))
+        else {
+            return;
+        };
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-font-dedup-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let copy_path = tmp_dir.join("test-font.ttf");
+        let bytes = std::fs::read(&ttf.path).unwrap();
+        std::fs::write(&copy_path, &bytes).unwrap();
+        let h_first = load_file_with_hinting(&copy_path, 0, false).unwrap();
+        let h_repeat = load_file_with_hinting(&copy_path, 0, false).unwrap();
+        assert_eq!(h_first, h_repeat);
+
+        // Appending a byte changes file length and invalidates the cached handle cleanly.
+        let mut modified = bytes;
+        modified.push(0);
+        std::fs::write(&copy_path, &modified).unwrap();
+        let h_reloaded = load_file_with_hinting(&copy_path, 0, false).unwrap();
+        assert_ne!(
+            h_first, h_reloaded,
+            "modified font file on disk must reload"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn os_fonts_disk_cache_hits_and_invalidates_when_directory_changes() {
+        let all = os_fonts();
+        let Some(ttf) = all
+            .iter()
+            .find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("ttf"))
+        else {
+            return;
+        };
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-os-fonts-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let fonts_dir = tmp_dir.join("Fonts");
+        let cache_file = tmp_dir.join("os-fonts-cache.json");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::copy(&ttf.path, fonts_dir.join("first.ttf")).unwrap();
+
+        let roots = vec![fonts_dir.clone()];
+        let first = load_or_scan_font_dirs(&roots, &cache_file);
+        assert_eq!(first.len(), 1);
+        assert!(cache_file.is_file());
+
+        let hit = read_os_fonts_cache(&cache_file, &roots).expect("cache should hit");
+        assert_eq!(hit, first);
+
+        // Adding another font file updates directory mtime -> cache invalidates cleanly.
+        let second_path = fonts_dir.join("second.ttf");
+        std::fs::copy(&ttf.path, &second_path).unwrap();
+        let cur_stamp = dir_mtime_stamp(&fonts_dir).unwrap();
+        let mut raw: CachedOsFonts =
+            serde_json::from_str(&std::fs::read_to_string(&cache_file).unwrap()).unwrap();
+        if raw.dirs[0] == cur_stamp {
+            raw.dirs[0].modified_secs = raw.dirs[0].modified_secs.map(|s| s.saturating_sub(5));
+            std::fs::write(&cache_file, serde_json::to_vec(&raw).unwrap()).unwrap();
+        }
+        assert!(
+            read_os_fonts_cache(&cache_file, &roots).is_none(),
+            "changed directory mtime must invalidate os-fonts cache"
+        );
+        let rescanned = load_or_scan_font_dirs(&roots, &cache_file);
+        assert_eq!(rescanned.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fonts_scan_and_open() {
+        use std::time::Instant;
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "unbound-bench-os-fonts-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_cache);
+        let roots = platform_font_dirs();
+
+        let t_cold_scan = Instant::now();
+        let scanned = load_or_scan_font_dirs(&roots, &tmp_cache);
+        let cold_scan_ms = t_cold_scan.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm_cache = Instant::now();
+        let cached = load_or_scan_font_dirs(&roots, &tmp_cache);
+        let warm_cache_ms = t_warm_cache.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(scanned.len(), cached.len());
+        let _ = std::fs::remove_file(&tmp_cache);
+
+        let all = os_fonts();
+        let sample_ttf = all
+            .iter()
+            .find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("ttf"))
+            .map(|f| f.path.clone());
+        let sample_ttc = all
+            .iter()
+            .find(|f| f.path.extension().and_then(|e| e.to_str()) == Some("ttc") && f.index > 0)
+            .map(|f| f.path.clone());
+
+        let fallback_names = [
+            "Arial",
+            "Arial Unicode MS",
+            "Helvetica Neue",
+            "Microsoft Sans Serif",
+            "Microsoft YaHei",
+            "Malgun Gothic",
+            "Gulim",
+            "MS Gothic",
+            "Nirmala UI",
+            "FreeSans",
+            "Droid Sans",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "WenQuanYi Micro Hei",
+            "HYSong",
+            "NanumGothic",
+            "TakaoGothic",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK KR",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK TC",
+            "Droid Sans Fallback",
+            "Noto Color Emoji",
+            "LastResort",
+        ];
+
+        let _ = os_font_index();
+        let t_find = Instant::now();
+        let mut found_fb = 0usize;
+        for _ in 0..10 {
+            for name in fallback_names {
+                if find_os_font(&[name.to_string()]).is_some() {
+                    found_fb += 1;
+                }
+            }
+        }
+        let find_240_ms = t_find.elapsed().as_secs_f64() * 1000.0;
+
+        let run_cached_104 = || -> usize {
+            let mut ok = 0usize;
+            for name in fallback_names {
+                if let Some((path, index)) = find_os_font(&[name.to_string()])
+                    && load_file_with_hinting(&path, index, false).is_ok()
+                {
+                    ok += 1;
+                }
+            }
+            if let Some(ref p) = sample_ttf {
+                for _ in 0..40 {
+                    if load_file_with_hinting(p, 0, false).is_ok() {
+                        ok += 1;
+                    }
+                }
+            }
+            if let Some(ref p) = sample_ttc {
+                for i in 0..20 {
+                    if load_file_with_hinting(p, (i % 4) as u32, false).is_ok() {
+                        ok += 1;
+                    }
+                }
+            }
+            for _ in 0..20 {
+                if let Some((path, index)) = find_os_font(&["Arial".to_string()])
+                    && load_file_with_hinting(&path, index, false).is_ok()
+                {
+                    ok += 1;
+                }
+            }
+            ok
+        };
+
+        let t_first_104 = Instant::now();
+        let ok_first = run_cached_104();
+        let first_104_ms = t_first_104.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm_104 = Instant::now();
+        let ok_warm = run_cached_104();
+        let warm_104_ms = t_warm_104.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "BENCH fonts (scanned={} faces): cold_parallel_scan={:.2} ms | warm_disk_cache={:.2} ms | find_os_font_240={:.3} ms (found={found_fb}) | cached_open_104_first={:.2} ms (ok={ok_first}) | cached_open_104_warm={:.3} ms (ok={ok_warm})",
+            scanned.len(),
+            cold_scan_ms,
+            warm_cache_ms,
+            find_240_ms,
+            first_104_ms,
+            warm_104_ms,
         );
     }
 }

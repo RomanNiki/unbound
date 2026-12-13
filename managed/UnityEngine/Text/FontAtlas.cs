@@ -81,22 +81,37 @@ namespace Unbound.Runtime
         /// <summary>The native face (`font_glyph`, `font-face`, ...).</summary>
         internal ulong Handle => m_Handle;
 
-        /// <summary>Opens a face from a pre-serialized JSON request; null when it fails.</summary>
-        static NativeGlyphSource OpenJsonRequest(string requestJson, bool quiet = false)
+        /// <summary>Stands in for `Native.Call("font-open", request)` in tests.</summary>
+        internal static Func<string, string> s_CallForTests;
+
+        static readonly object s_CacheLock = new object();
+        static readonly Dictionary<(string Path, int FaceIndex), (long Length, long LastWriteTicks, OpenJson Info)> s_FileCache =
+            new Dictionary<(string, int), (long, long, OpenJson)>();
+        static readonly Dictionary<string, OpenJson> s_BuiltinCache = new Dictionary<string, OpenJson>(StringComparer.Ordinal);
+        static readonly Dictionary<long, OpenJson> s_EditorResourceCache = new Dictionary<long, OpenJson>();
+        static readonly Dictionary<string, OpenJson> s_GuidCache = new Dictionary<string, OpenJson>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, OpenJson> s_NamesCache = new Dictionary<string, OpenJson>(StringComparer.Ordinal);
+
+        internal static void ClearCache()
         {
-            if (!Native.IsReady) return null;
-            OpenJson info;
-            try
+            lock (s_CacheLock)
             {
-                string reply = Native.Call("font-open", requestJson);
-                info = ParseOpenJson(reply);
-                if (info == null) return null;
+                s_FileCache.Clear();
+                s_BuiltinCache.Clear();
+                s_EditorResourceCache.Clear();
+                s_GuidCache.Clear();
+                s_NamesCache.Clear();
+                s_OsFaces.Clear();
+                s_LegacyOsFallback = null;
+                s_LegacyOsFallbackOpened = false;
+                s_OsFallback = null;
+                s_OsFallbackOpened = false;
             }
-            catch (Exception e)
-            {
-                if (!quiet) Debug.LogWarning($"Unbound: {e.Message}");
-                return null;
-            }
+        }
+
+        static NativeGlyphSource FromInfo(OpenJson info)
+        {
+            if (info == null) return null;
             return new NativeGlyphSource(info.Handle)
             {
                 UnitsPerEm = info.UnitsPerEm,
@@ -110,6 +125,44 @@ namespace Unbound.Runtime
                 Found = info.Found,
                 Settings = info.Settings,
             };
+        }
+
+        /// <summary>Opens a face from a pre-serialized JSON request; null when it fails.</summary>
+        static OpenJson CallOpenJson(string requestJson, bool quiet = false)
+        {
+            if (s_CallForTests == null && !Native.IsReady) return null;
+            try
+            {
+                string reply = s_CallForTests != null ? s_CallForTests(requestJson) : Native.Call("font-open", requestJson);
+                return ParseOpenJson(reply);
+            }
+            catch (Exception e)
+            {
+                if (!quiet) Debug.LogWarning($"Unbound: {e.Message}");
+                return null;
+            }
+        }
+
+        static NativeGlyphSource OpenJsonRequest(string requestJson, bool quiet = false) =>
+            FromInfo(CallOpenJson(requestJson, quiet));
+
+        static bool TryGetFileStamp(string path, out long length, out long lastWriteTicks)
+        {
+            length = 0;
+            lastWriteTicks = 0;
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                var fi = new System.IO.FileInfo(path);
+                if (!fi.Exists) return false;
+                length = fi.Length;
+                lastWriteTicks = fi.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         static string WriteJsonObject(Action<Utf8JsonWriter> writeFields)
@@ -169,15 +222,47 @@ namespace Unbound.Runtime
             return res;
         }
 
-        internal static NativeGlyphSource OpenGuid(string guid, bool quiet = false) =>
-            OpenJsonRequest(WriteJsonObject(w => w.WriteString("guid", guid ?? "")), quiet);
-
-        internal static NativeGlyphSource OpenFile(string file, int faceIndex = 0, bool quiet = false) =>
-            OpenJsonRequest(WriteJsonObject(w =>
+        internal static NativeGlyphSource OpenGuid(string guid, bool quiet = false, bool bypassCache = false)
+        {
+            var key = guid ?? "";
+            if (!bypassCache && key.Length > 0)
             {
-                w.WriteString("file", file ?? "");
+                lock (s_CacheLock)
+                    if (s_GuidCache.TryGetValue(key, out var cached)) return FromInfo(cached);
+            }
+            var info = CallOpenJson(WriteJsonObject(w => w.WriteString("guid", key)), quiet);
+            if (info != null && key.Length > 0)
+            {
+                lock (s_CacheLock) s_GuidCache[key] = info;
+            }
+            return FromInfo(info);
+        }
+
+        internal static NativeGlyphSource OpenFile(string file, int faceIndex = 0, bool quiet = false)
+        {
+            var path = file ?? "";
+            bool hasStamp = TryGetFileStamp(path, out long len, out long ticks);
+            var key = (path, faceIndex);
+            if (hasStamp)
+            {
+                lock (s_CacheLock)
+                {
+                    if (s_FileCache.TryGetValue(key, out var cached)
+                        && cached.Length == len && cached.LastWriteTicks == ticks)
+                        return FromInfo(cached.Info);
+                }
+            }
+            var info = CallOpenJson(WriteJsonObject(w =>
+            {
+                w.WriteString("file", path);
                 if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
             }), quiet);
+            if (info != null && hasStamp)
+            {
+                lock (s_CacheLock) s_FileCache[key] = (len, ticks, info);
+            }
+            return FromInfo(info);
+        }
 
         internal static NativeGlyphSource OpenData(string base64Data, int faceIndex = 0, bool quiet = false) =>
             OpenJsonRequest(WriteJsonObject(w =>
@@ -186,11 +271,27 @@ namespace Unbound.Runtime
                 if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
             }), quiet);
 
-        internal static NativeGlyphSource OpenBuiltin(string builtin, bool quiet = false) =>
-            OpenJsonRequest(WriteJsonObject(w => w.WriteString("builtin", builtin ?? "")), quiet);
+        internal static NativeGlyphSource OpenBuiltin(string builtin, bool quiet = false)
+        {
+            var key = builtin ?? "";
+            lock (s_CacheLock)
+                if (s_BuiltinCache.TryGetValue(key, out var cached)) return FromInfo(cached);
+            var info = CallOpenJson(WriteJsonObject(w => w.WriteString("builtin", key)), quiet);
+            if (info != null)
+            {
+                lock (s_CacheLock) s_BuiltinCache[key] = info;
+            }
+            return FromInfo(info);
+        }
 
-        internal static NativeGlyphSource OpenNames(string[] names, bool quiet = false) =>
-            OpenJsonRequest(WriteJsonObject(w =>
+        internal static NativeGlyphSource OpenNames(string[] names, bool quiet = false)
+        {
+            string key = names == null || names.Length == 0 ? ""
+                : names.Length == 1 ? (names[0] ?? "")
+                : string.Join("\0", names);
+            lock (s_CacheLock)
+                if (s_NamesCache.TryGetValue(key, out var cached)) return FromInfo(cached);
+            var info = CallOpenJson(WriteJsonObject(w =>
             {
                 w.WriteStartArray("names");
                 if (names != null)
@@ -200,9 +301,24 @@ namespace Unbound.Runtime
                 }
                 w.WriteEndArray();
             }), quiet);
+            if (info != null)
+            {
+                lock (s_CacheLock) s_NamesCache[key] = info;
+            }
+            return FromInfo(info);
+        }
 
-        internal static NativeGlyphSource OpenEditorResource(long pathId, bool quiet = false) =>
-            OpenJsonRequest(WriteJsonObject(w => w.WriteNumber("editorResource", pathId)), quiet);
+        internal static NativeGlyphSource OpenEditorResource(long pathId, bool quiet = false)
+        {
+            lock (s_CacheLock)
+                if (s_EditorResourceCache.TryGetValue(pathId, out var cached)) return FromInfo(cached);
+            var info = CallOpenJson(WriteJsonObject(w => w.WriteNumber("editorResource", pathId)), quiet);
+            if (info != null)
+            {
+                lock (s_CacheLock) s_EditorResourceCache[pathId] = info;
+            }
+            return FromInfo(info);
+        }
 
         /// <summary>An OS font by family names, or null when none of them is installed.</summary>
         internal static NativeGlyphSource OpenOsFont(string[] names)
@@ -1060,7 +1176,7 @@ namespace Unbound.Runtime
         internal static bool ReloadImported(Font font, string assetName, LoadedFile file)
         {
             if (string.IsNullOrEmpty(font.m_ImportedGuid)) return false;
-            var source = NativeGlyphSource.OpenGuid(font.m_ImportedGuid);
+            var source = NativeGlyphSource.OpenGuid(font.m_ImportedGuid, bypassCache: true);
             if (source == null) return false;
             font.m_CharacterRects.Clear();
             Material subMat = file != null && file.Objects.TryGetValue(MaterialFileId, out var matObj) && matObj is Material m && !m.m_Destroyed ? m : null;
