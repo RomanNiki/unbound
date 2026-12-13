@@ -195,6 +195,20 @@ pub fn font_data(unity_data: &Path, path_id: i64) -> Result<Vec<u8>> {
         .collect()
 }
 
+/// The OS font family names listed in a font's `m_FontNames` (used by OS-referenced Editor fonts
+/// such as `System Warning` or `System Normal Bold` that carry no embedded glyph data).
+pub fn font_names(unity_data: &Path, path_id: i64) -> Result<Vec<String>> {
+    let r = resources(unity_data)?;
+    let value = r.file.read(path_id)?;
+    let Some(seq) = value.get("m_FontNames").and_then(Value::as_seq) else {
+        return Ok(Vec::new());
+    };
+    Ok(seq
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect())
+}
+
 fn guid_of_external(path: &str) -> &'static str {
     let lower = path.to_lowercase();
     if lower.ends_with("unity default resources") {

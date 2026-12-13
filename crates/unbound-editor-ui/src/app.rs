@@ -869,16 +869,7 @@ impl EditorApp {
                             });
                     }
                 }
-                let removed: Vec<String> = self
-                    .state
-                    .custom_windows
-                    .iter()
-                    .filter(|w| !live_ids.contains(&w.window_id))
-                    .map(|w| w.window_id.clone())
-                    .collect();
-                for rid in removed {
-                    self.layout.close_custom_window(&rid);
-                }
+                self.layout.prune_custom_windows(&live_ids);
                 self.state
                     .custom_windows
                     .retain(|w| live_ids.contains(&w.window_id));

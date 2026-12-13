@@ -19,14 +19,19 @@ namespace UnityEngine
 
     public sealed partial class Font
     {
-        /// <summary>A font of the Editor's resources (UI Toolkit's default theme fonts).</summary>
-        internal static Font UaFromEditorResource(long pathId, string name, float fontSize)
+        /// <summary>A font of the Editor's resources (UI Toolkit's default theme fonts and built-in
+        /// Editor skin fonts). OS-referenced Editor fonts with empty embedded font data resolve via
+        /// their declared <paramref name="fontNames"/> instead of failing embedded font open.</summary>
+        internal static Font UaFromEditorResource(long pathId, string name, float fontSize, string[] fontNames = null, bool hasEmbeddedData = true)
         {
-            var source = Unbound.Runtime.NativeGlyphSource.OpenEditorResource(pathId);
+            var source = hasEmbeddedData
+                ? Unbound.Runtime.NativeGlyphSource.OpenEditorResource(pathId)
+                : Unbound.Runtime.NativeGlyphSource.OpenNames(fontNames ?? Array.Empty<string>());
             if (source == null) throw new InvalidOperationException($"the font {name} could not be opened");
             using (Unbound.Runtime.ObjectRegistry.AsAssets())
             {
                 var font = new Font { m_Name = name, IsPersistentAsset = true };
+                if (fontNames != null && fontNames.Length > 0) font.m_FontNames = fontNames;
                 font.InitFromSource(source, Mathf.RoundToInt(fontSize), name);
                 font.m_UaEditorResourceId = pathId;
                 return font;

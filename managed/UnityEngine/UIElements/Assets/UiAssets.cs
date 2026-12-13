@@ -401,14 +401,17 @@ namespace Unbound.UIElements
 
         static Font ReadFont(JsonElement f, long pathId)
         {
-            var font = Font.UaFromEditorResource(pathId, Str(f, "m_Name") ?? "", Float(f, "m_FontSize"));
+            string[] fontNames = null;
             // The names the font lists: its own family, then the OS fonts it stands for.
             if (f.TryGetProperty("m_FontNames", out var names) && names.ValueKind == JsonValueKind.Array && names.GetArrayLength() > 0)
             {
                 var list = new List<string>();
                 foreach (var name in names.EnumerateArray()) list.Add(name.GetString() ?? "");
-                font.m_FontNames = list.ToArray();
+                fontNames = list.ToArray();
             }
+            bool hasEmbeddedData = !string.IsNullOrEmpty(Str(f, "m_FontData"));
+            var font = Font.UaFromEditorResource(pathId, Str(f, "m_Name") ?? "", Float(f, "m_FontSize"), fontNames, hasEmbeddedData);
+            if (fontNames != null) font.m_FontNames = fontNames;
             return font;
         }
 

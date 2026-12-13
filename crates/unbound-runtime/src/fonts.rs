@@ -374,12 +374,34 @@ pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
         (load((key.clone(), request.face_index), || Ok(bytes))?, key)
     } else if let Some(path_id) = request.editor_resource {
         let key = PathBuf::from(format!("editor-resource:{path_id}"));
-        (
-            load((key.clone(), request.face_index), || {
-                crate::editor_resources::font_data(unity_data, path_id)
-            })?,
-            key,
-        )
+        let cached = opened_map()
+            .lock()
+            .unwrap()
+            .get(&(key.clone(), request.face_index))
+            .filter(|entry| entry.stamp == CacheStamp::Immutable)
+            .map(|entry| entry.handle);
+        if let Some(handle) = cached {
+            (handle, key)
+        } else {
+            let bytes = crate::editor_resources::font_data(unity_data, path_id)?;
+            if bytes.is_empty() {
+                // OS-referenced Editor fonts (e.g. System Warning, System Normal Bold) carry empty
+                // m_FontData and list OS fallback families in m_FontNames.
+                let names = if !request.names.is_empty() {
+                    request.names.clone()
+                } else {
+                    crate::editor_resources::font_names(unity_data, path_id).unwrap_or_default()
+                };
+                if let Some((path, index)) = find_os_font(&names) {
+                    (load_file(&path, index)?, path)
+                } else {
+                    found = false;
+                    builtin_face(unity_data)?
+                }
+            } else {
+                (load((key.clone(), request.face_index), || Ok(bytes))?, key)
+            }
+        }
     } else if let Some(name) = &request.builtin {
         if name != "LegacyRuntime" {
             bail!("unknown built-in font {name}");

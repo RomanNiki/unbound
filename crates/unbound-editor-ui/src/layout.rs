@@ -4,6 +4,7 @@
 
 use egui_dock::{DockState, NodeIndex};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Every standard Unity Editor window + arbitrary custom C# `EditorWindow` tabs.
@@ -167,12 +168,49 @@ impl EditorDockLayout {
         })
     }
 
+    /// Finds the first dock path of a `CustomWindow` tab matching `window_id` (ignoring title).
+    fn find_custom_window_tab(&self, window_id: &str) -> Option<egui_dock::TabPath> {
+        for (surface_idx, surface) in self.dock_state.iter_surfaces().enumerate() {
+            if let Some(tree) = surface.node_tree() {
+                for (node_idx, node) in tree.iter().enumerate() {
+                    if let egui_dock::Node::Leaf(leaf) = node {
+                        for (tab_idx, t) in leaf.tabs().iter().enumerate() {
+                            if let EditorTab::CustomWindow { window_id: id, .. } = t
+                                && id == window_id
+                            {
+                                return Some(egui_dock::TabPath {
+                                    surface: egui_dock::SurfaceIndex(surface_idx),
+                                    node: NodeIndex(node_idx),
+                                    tab: egui_dock::TabIndex(tab_idx),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Focuses `tab` if it is already open, or opens it into the appropriate dock leaf.
     pub fn focus_or_open(&mut self, tab: EditorTab) {
         if self.maximized_tab.is_some() {
             self.restore_from_maximize();
         }
-        if let Some(path) = self.dock_state.find_tab(&tab) {
+        let existing = match &tab {
+            EditorTab::CustomWindow { window_id, .. } => self.find_custom_window_tab(window_id),
+            _ => self.dock_state.find_tab(&tab),
+        };
+        if let Some(path) = existing {
+            if let EditorTab::CustomWindow { title, .. } = &tab
+                && !title.is_empty()
+                && let egui_dock::Node::Leaf(leaf) = &mut self.dock_state[path.node_path()]
+                && let Some(EditorTab::CustomWindow {
+                    title: cur_title, ..
+                }) = leaf.tabs_mut().get_mut(path.tab.0)
+            {
+                *cur_title = title.clone();
+            }
             let _ = self.dock_state.set_active_tab(path);
             self.dock_state
                 .set_focused_node_and_surface(path.node_path());
@@ -234,30 +272,24 @@ impl EditorDockLayout {
         }
     }
 
-    /// Closes any `CustomWindow` tab matching `window_id`.
+    /// Closes all `CustomWindow` tabs matching `window_id`.
     pub fn close_custom_window(&mut self, window_id: &str) {
-        let mut to_remove = None;
-        for (surface_idx, surface) in self.dock_state.iter_surfaces().enumerate() {
-            if let Some(tree) = surface.node_tree() {
-                for (node_idx, node) in tree.iter().enumerate() {
-                    if let egui_dock::Node::Leaf(leaf) = node {
-                        for (tab_idx, t) in leaf.tabs().iter().enumerate() {
-                            if let EditorTab::CustomWindow { window_id: id, .. } = t
-                                && id == window_id
-                            {
-                                to_remove = Some(egui_dock::TabPath {
-                                    surface: egui_dock::SurfaceIndex(surface_idx),
-                                    node: NodeIndex(node_idx),
-                                    tab: egui_dock::TabIndex(tab_idx),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(loc) = to_remove {
+        while let Some(loc) = self.find_custom_window_tab(window_id) {
             self.dock_state.remove_tab(loc);
+        }
+    }
+
+    /// Removes every `CustomWindow` tab whose `window_id` is not in `live_ids`, and removes any
+    /// duplicate tabs sharing the same `window_id`.
+    pub fn prune_custom_windows(&mut self, live_ids: &HashSet<String>) {
+        if let Some(EditorTab::CustomWindow { window_id, .. }) = &self.maximized_tab
+            && !live_ids.contains(window_id)
+        {
+            self.restore_from_maximize();
+        }
+        prune_dock_custom_windows(&mut self.dock_state, live_ids);
+        if let Some(saved) = &mut self.saved_before_maximize {
+            prune_dock_custom_windows(saved, live_ids);
         }
     }
 
@@ -357,11 +389,14 @@ impl EditorDockLayout {
     }
 
     pub fn save_to_disk(&self) -> anyhow::Result<()> {
-        let state_to_save = self
+        let mut state_to_save = self
             .saved_before_maximize
             .as_ref()
-            .unwrap_or(&self.dock_state);
-        let mut json_val = serde_json::to_value(state_to_save)?;
+            .unwrap_or(&self.dock_state)
+            .clone();
+        // Ephemeral session-scoped CustomWindow tabs must not be persisted across restarts.
+        strip_custom_windows(&mut state_to_save);
+        let mut json_val = serde_json::to_value(&state_to_save)?;
         // egui_dock leaves unrendered leaf rects as Rect::NOTHING (+/-inf), which JSON encodes as null.
         // Replace any null rect coordinates with 0.0 so layout files always deserialize cleanly.
         sanitize_dock_json(&mut json_val);
@@ -377,7 +412,48 @@ impl EditorDockLayout {
     pub fn load_from_disk() -> Option<DockState<EditorTab>> {
         let path = Self::layout_file_path();
         let raw = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        let mut dock: DockState<EditorTab> = serde_json::from_str(&raw).ok()?;
+        strip_custom_windows(&mut dock);
+        Some(dock)
+    }
+}
+
+/// Removes all ephemeral `EditorTab::CustomWindow` tabs from a dock tree.
+fn strip_custom_windows(dock: &mut DockState<EditorTab>) {
+    prune_dock_custom_windows(dock, &HashSet::new());
+}
+
+/// Removes `EditorTab::CustomWindow` tabs not present in `live_ids` (and any duplicate tabs for
+/// the same `window_id`).
+fn prune_dock_custom_windows(dock: &mut DockState<EditorTab>, live_ids: &HashSet<String>) {
+    loop {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut to_remove = None;
+        'outer: for (surface_idx, surface) in dock.iter_surfaces().enumerate() {
+            if let Some(tree) = surface.node_tree() {
+                for (node_idx, node) in tree.iter().enumerate() {
+                    if let egui_dock::Node::Leaf(leaf) = node {
+                        for (tab_idx, t) in leaf.tabs().iter().enumerate() {
+                            if let EditorTab::CustomWindow { window_id, .. } = t
+                                && (!live_ids.contains(window_id)
+                                    || !seen.insert(window_id.clone()))
+                            {
+                                to_remove = Some(egui_dock::TabPath {
+                                    surface: egui_dock::SurfaceIndex(surface_idx),
+                                    node: NodeIndex(node_idx),
+                                    tab: egui_dock::TabIndex(tab_idx),
+                                });
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(loc) = to_remove else {
+            break;
+        };
+        dock.remove_tab(loc);
     }
 }
 
@@ -534,5 +610,44 @@ mod tests {
         layout.rearrange(DockAction::Join(Game, Project));
         layout.restore_from_maximize();
         assert_eq!(node(&layout, Scene), node(&layout, Game));
+    }
+
+    #[test]
+    fn custom_window_tabs_are_stripped_pruned_and_deduplicated_by_window_id() {
+        let mut layout = EditorDockLayout {
+            dock_state: build_preset(LayoutPreset::Default),
+            active_preset: LayoutPreset::Default,
+            maximized_tab: None,
+            saved_before_maximize: None,
+            hovered_tab: None,
+        };
+        let base_tabs = layout.dock_state.iter_all_tabs().count();
+
+        // Opening the same window_id with a changed title must update and focus without duplicating.
+        layout.focus_or_open(EditorTab::CustomWindow {
+            window_id: "win:1:100".into(),
+            title: "TMP_PackageResourceImporterWindow".into(),
+        });
+        layout.focus_or_open(EditorTab::CustomWindow {
+            window_id: "win:1:100".into(),
+            title: "TMP Importer".into(),
+        });
+        assert_eq!(layout.dock_state.iter_all_tabs().count(), base_tabs + 1);
+
+        // A stale tab (e.g. restored from a previous session) is pruned even if not tracked in state.
+        layout
+            .dock_state
+            .push_to_focused_leaf(EditorTab::CustomWindow {
+                window_id: "win:0:50".into(),
+                title: "TMP Importer".into(),
+            });
+        assert_eq!(layout.dock_state.iter_all_tabs().count(), base_tabs + 2);
+        let live: HashSet<String> = ["win:1:100".to_string()].into_iter().collect();
+        layout.prune_custom_windows(&live);
+        assert_eq!(layout.dock_state.iter_all_tabs().count(), base_tabs + 1);
+
+        // strip_custom_windows removes all ephemeral CustomWindow tabs while keeping standard tabs.
+        strip_custom_windows(&mut layout.dock_state);
+        assert_eq!(layout.dock_state.iter_all_tabs().count(), base_tabs);
     }
 }
