@@ -1730,7 +1730,7 @@ impl UnityRenderer {
             let needs_depth_copy_check =
                 entry.is_2d && !slot.comparison && !slot.depth() && !slot.multisampled;
 
-            // Fast path: single `self.textures` lookup for ordinary color textures (no depth
+            // Fast path: single `self.resources.textures` lookup for ordinary color textures (no depth
             // element, no native depth resolve, no depth-only format, no integer-in-float slot).
             if !depth
                 && let Some(t) = self.resources.textures.get(&base)

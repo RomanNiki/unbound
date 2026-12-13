@@ -462,32 +462,12 @@ struct FullResolution {
 }
 
 struct GpuContext {
-    /// The adapter the device was opened on (its formats as the backend stores them).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
-    /// The graphics device's projection, depth and target orientation (resolved at startup).
-    conventions: DeviceConventions,
-    /// Whether a comparison binding may read a depth texture's stored depth where the texture's
-    /// own state does not compare ([`resources::stored_depth_reads`]).
-    stored_depth_reads: bool,
-    /// Whether comparing where texture state disables comparison should emit an unmeasured-device
-    /// fallback warning ([`resources::warns_stored_depth_fallback`]).
-    warn_stored_depth_fallback: bool,
-    /// True when the active backend is desktop OpenGL/EGL (enables scoped EGL context pinning).
-    is_gles: bool,
-    /// True when the adapter supports `wgpu::DownlevelFlags::INDIRECT_EXECUTION` (draw/dispatch
-    /// indirect buffers; false on downlevel adapters such as Apple2 iOS Simulator Metal).
-    indirect_execution: bool,
-    /// True when the adapter supports `wgpu::DownlevelFlags::VIEW_FORMATS` (alternate sRGB views).
-    view_formats_supported: bool,
-    /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
-    /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
-    /// and unmeasured release families keep `mirror_compare`.
-    vulkan_strict_shadow_compare: bool,
     /// Native plugins' shared textures and callbacks (`plugins`).
+    ///
+    /// Drop order: `plugins`, `vulkan_plugins`, `metal_plugins`, `metal_timing`,
+    /// `metal_fence_queue`, and `vulkan_timing` MUST be declared before `device` and `queue` so
+    /// raw backend handles (e.g. `VulkanPlugins`'s non-owning `ash::Device`) finish teardown while
+    /// the underlying GPU device is still alive.
     plugins: plugins::PluginState,
     /// The Vulkan device's plugin interface (None: plugins see OpenGL Core's, `plugins`).
     #[cfg(target_os = "linux")]
@@ -518,10 +498,35 @@ struct GpuContext {
     /// The current target's pass was drawing at a plugin event, or a plugin event ran inside it
     /// (until another command): where a Vulkan plugin event that does not care runs.
     plugin_pass_open: bool,
+    /// The graphics device's projection, depth and target orientation (resolved at startup).
+    conventions: DeviceConventions,
+    /// Whether a comparison binding may read a depth texture's stored depth where the texture's
+    /// own state does not compare ([`resources::stored_depth_reads`]).
+    stored_depth_reads: bool,
+    /// Whether comparing where texture state disables comparison should emit an unmeasured-device
+    /// fallback warning ([`resources::warns_stored_depth_fallback`]).
+    warn_stored_depth_fallback: bool,
+    /// True when the active backend is desktop OpenGL/EGL (enables scoped EGL context pinning).
+    is_gles: bool,
+    /// True when the adapter supports `wgpu::DownlevelFlags::INDIRECT_EXECUTION` (draw/dispatch
+    /// indirect buffers; false on downlevel adapters such as Apple2 iOS Simulator Metal).
+    indirect_execution: bool,
+    /// True when the adapter supports `wgpu::DownlevelFlags::VIEW_FORMATS` (alternate sRGB views).
+    view_formats_supported: bool,
+    /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
+    /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
+    /// and unmeasured release families keep `mirror_compare`.
+    vulkan_strict_shadow_compare: bool,
     fence_issued: u64,
     fence_completed: Arc<std::sync::atomic::AtomicU64>,
     /// Total `submit_timed` queue submissions issued by this renderer.
     submit_count: u64,
+    /// The adapter the device was opened on (its formats as the backend stores them).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
 }
 
 struct ResourceTables {

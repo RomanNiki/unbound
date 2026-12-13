@@ -1299,7 +1299,7 @@ impl UnityRenderer {
         self.gpu.submit_count
     }
 
-    /// Submits GPU work to `self.queue`, bracketing it with hardware Metal GPU timing markers on
+    /// Submits GPU work to `self.gpu.queue`, bracketing it with hardware Metal GPU timing markers on
     /// macOS when `metal_timing` is active.
     pub(super) fn submit_timed<I>(&mut self, commands: I) -> wgpu::SubmissionIndex
     where
