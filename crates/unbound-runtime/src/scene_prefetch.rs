@@ -695,7 +695,9 @@ pub(crate) fn discover_referenced_guids_from_roots_cached(
                 is_yaml,
                 refs,
             };
-            if let Some(c) = cache {
+            if bytes.len() as u64 == size
+                && let Some(c) = cache
+            {
                 c.insert(file.clone(), fresh.clone());
             }
             fresh

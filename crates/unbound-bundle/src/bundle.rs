@@ -338,20 +338,17 @@ impl ParsedHeader {
     }
 }
 
-fn read_exact_at_offset(file: &File, offset: u64, mut buf: &mut [u8]) -> Result<()> {
+fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        let mut pos = offset;
-        while !buf.is_empty() {
-            let n = file.read_at(buf, pos)?;
-            if n == 0 {
-                bail!("truncated bundle");
+        file.read_exact_at(buf, offset).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                anyhow::anyhow!("truncated bundle")
+            } else {
+                e.into()
             }
-            pos += n as u64;
-            buf = &mut buf[n..];
-        }
-        Ok(())
+        })
     }
     #[cfg(not(unix))]
     {
@@ -365,7 +362,7 @@ fn read_exact_at_offset(file: &File, offset: u64, mut buf: &mut [u8]) -> Result<
 /// Minimum total uncompressed size before `Archive` uses lazy chunked reading instead of eager
 /// single-buffer decoding (for tiny archives eager decoding avoids holding an open file descriptor).
 const LAZY_ARCHIVE_THRESHOLD: u64 = 256 * 1024;
-/// Maximum uncompressed bytes kept in a chunked `Archive`'s decoded-block LRU cache.
+/// Maximum uncompressed bytes kept in a chunked `Archive`'s bounded FIFO decoded-block cache.
 const CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Minimum blocks / uncompressed bytes before `Layout::content_from_blocks` fans out across rayon.
 #[cfg(feature = "parallel")]
@@ -778,7 +775,7 @@ impl ChunkedArchive {
 
         let span = last - first + 1;
         // Large contiguous reads (e.g. a multi-MB serialized CAB file or texture stream) read the
-        // stored block span in one I/O and decompress across rayon without thrashing the LRU cache.
+        // stored block span in one I/O and decompress across rayon without thrashing the block cache.
         if span >= 4 {
             let stored_start = self.block_stored_offsets[first];
             let stored_end = self.block_stored_offsets[last] + u64::from(self.blocks[last].stored);
@@ -871,7 +868,7 @@ impl ChunkedArchive {
             return Ok(out);
         }
 
-        // Small read (1..3 blocks): use bounded LRU block cache so neighboring stream slices reuse
+        // Small read (1..3 blocks): use bounded FIFO block cache so neighboring stream slices reuse
         // already-decompressed 128 KiB blocks.
         let mut out = Vec::with_capacity(size);
         let mut remaining = size;
