@@ -1,4 +1,4 @@
-# <img src="assets/icon.svg" width="36" height="36" alt=""> Unbound
+# <img src="assets/icon.svg" width="36" height="36" align="left" alt="">Unbound
 
 **Work on your game without Unity.** Unbound is an open-source game engine and editor for
 Unity 6 projects. Open your existing project, edit scenes and prefabs, and see changes to
