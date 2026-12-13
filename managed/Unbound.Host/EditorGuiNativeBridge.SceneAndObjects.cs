@@ -1792,7 +1792,7 @@ public static unsafe partial class EditorGuiNativeBridge
             if (!isEngineAsm && t.IsNestedPrivate) return;
             if ((t.Namespace ?? "").StartsWith("Unbound.", StringComparison.Ordinal)) return;
 
-            var menuAttr = t.GetCustomAttribute<AddComponentMenu>(inherit: false);
+            var menuAttr = t.GetCustomAttribute<AddComponentMenu>(inherit: true);
             if (menuAttr != null && string.IsNullOrWhiteSpace(menuAttr.componentMenu))
                 return; // [AddComponentMenu("")] explicitly hides a component from Add Component.
 
