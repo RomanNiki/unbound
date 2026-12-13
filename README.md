@@ -6,7 +6,8 @@ your C# scripts while the game runs. You can open the same files again in the Un
 
 ![Unbound Editor showing a selected hot air balloon above floating islands, with the Hierarchy and Inspector on either side](docs/images/unbound-editor.png)
 
-[Install](#install) · [Open a project](#open-a-project) · [Try the example](#try-the-example) ·
+[Website](https://shaypercool.github.io/unbound-site/) · [Install](#install) ·
+[Open a project](#open-a-project) · [Try the example](#try-the-example) ·
 [CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity)
 
 ## Install
