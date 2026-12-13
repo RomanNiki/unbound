@@ -1,10 +1,11 @@
-# Managed DLL ties in the Editor compile graph
+# Managed DLL ties in the Editor and Player compile graphs
 
 Unity 6000.0.71f1, Linux OpenGL Core. The runner builds small, unsigned DLLs
 with identical file and assembly names from `Plugin.cs`. It places them in
 `Assets`, two embedded packages and a local package archive. All affected
 assemblies report their actual precompiled reference paths through
-`CompilationPipeline.GetAssemblies(AssembliesType.Editor)`. Two assemblies
+`CompilationPipeline.GetAssemblies(AssembliesType.Editor)` and
+`CompilationPipeline.GetAssemblies(AssembliesType.Player)`. Two assemblies
 call a method available only in the winning package copy, so a wrong binding
 also changes whether the project compiles.
 
@@ -30,7 +31,8 @@ also records DLL version and asset GUID conflict diagnostics. It replaces
 machine-specific package locations with Unity project paths, lists each
 distinct diagnostic once, and omits `PublicKeyToken=null` for these unsigned
 DLLs. Raw Editor logs stay in the run directory. The engine gate compares
-the complete record and compiles the project, including the Editor assembly.
+both the Editor (`record.json`) and Player (`player-record.json`) records and
+compiles the project in both modes.
 
 ## Observations
 

@@ -522,7 +522,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
     let logged_duplicates = std::cell::RefCell::new(HashSet::new());
     let logged_unresolved_ties = std::cell::RefCell::new(HashSet::new());
     let measured_plugin_ties =
-        editor_mode && input.profile.version.measured_family() == Some(MeasuredFamily::Unity6000_0);
+        input.profile.version.measured_family() == Some(MeasuredFamily::Unity6000_0);
     // The managed plugins an assembly with these defines may reference.
     let available = |defines: &[String]| -> Vec<&Plugin> {
         let (kept, ignored) = one_per_file_name(
@@ -705,8 +705,8 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
 /// that declare one assembly name the highest version comes first, the others after every first
 /// one (the Editor logs those of a lower version), and of several with one file name the first
 /// is taken. Copies of one assembly under different file names are all referenced (the Editor
-/// then fails with CS1704, as the compile here does). The initial Editor graph in
-/// tests/projects/pluginties orders asset GUIDs when file name, assembly name and version
+/// then fails with CS1704, as the compile here does). Both the Editor and Player graphs in
+/// tests/projects/pluginties order asset GUIDs when file name, assembly name and version
 /// match. Auto Reference determines which assemblies use that copy. Missing or shared GUIDs
 /// preserve the existing selection with a diagnostic, since the Editor can allocate new GUIDs
 /// on import. Returns the plugins and each lower version with the copy selected over it.
@@ -903,6 +903,161 @@ mod plugin_tie_tests {
             assert_eq!(selected[0].path, asset.path);
             assert!(ignored.is_empty());
         }
+    }
+
+    fn plugin_with_importer(path: &str, guid: &str, importer: &str) -> Plugin {
+        let meta =
+            unbound_yaml::parse_value(&format!("fileFormatVersion: 2\nguid: {guid}\n{importer}"))
+                .unwrap();
+        let mut plugin = plugin_from_meta(Path::new(path), path.to_owned(), &meta);
+        plugin.identity = Some(AssemblyIdentity {
+            name: "TiePlugin".into(),
+            version: [1, 0, 0, 0],
+        });
+        plugin
+    }
+
+    fn build_player_graph(
+        version: &str,
+        mode: CompileMode,
+        target_group: &str,
+        plugins: &[Plugin],
+    ) -> Graph {
+        let profile = Profile::for_version(version.parse().unwrap()).unwrap();
+        let settings = Settings::default();
+        let roots = [ScriptRoot {
+            dir: PathBuf::from("Assets"),
+            virtual_path: "Assets".into(),
+            is_package: false,
+            testable: true,
+        }];
+        let scanned = [ScannedScript {
+            root_index: 0,
+            file: PathBuf::from("Assets/Game.cs"),
+            relative: PathBuf::from("Game.cs"),
+            virtual_path: "Assets/Game.cs".into(),
+            kind: ScannedScriptKind::Cs,
+        }];
+        let package_versions = BTreeMap::new();
+        let bcl_names = HashSet::new();
+        build(&GraphInput {
+            roots: &roots,
+            scanned: Some(&scanned),
+            profile: &profile,
+            settings: &settings,
+            mode,
+            target_group,
+            package_versions: &package_versions,
+            plugins,
+            asmdef_guid: &|_| None,
+            bcl_names: &bcl_names,
+            net_standard: true,
+            has_engine_module: &|_| false,
+            system_reference_dirs: &[],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn player_mode_resolves_equal_version_plugin_ties_by_guid_order() {
+        let any_platform = "PluginImporter:\n  platformData:\n    Any:\n      enabled: 1\n";
+        // Package copy has an earlier GUID (low nibble 0 < 6) than the Assets copy, reversing path order.
+        let assets_late = plugin_with_importer(
+            "Assets/Plugins/TiePlugin.dll",
+            "d6000000000000000000000000000000",
+            any_platform,
+        );
+        let package_early = plugin_with_importer(
+            "Packages/com.example.pkg/TiePlugin.dll",
+            "70000000000000000000000000000000",
+            any_platform,
+        );
+        let plugins = [assets_late.clone(), package_early.clone()];
+
+        for target in ["Android", "iOS", "Standalone"] {
+            let graph = build_player_graph("6000.0.71f1", CompileMode::Player, target, &plugins);
+            assert_eq!(
+                graph.get("Assembly-CSharp").unwrap().plugins,
+                [PathBuf::from("Packages/com.example.pkg/TiePlugin.dll")],
+                "Player build for {target} should pick the earlier-GUID copy on 6000.0"
+            );
+        }
+
+        // Control: reversing the GUIDs flips the winner back to Assets/.
+        let assets_early = plugin_with_importer(
+            "Assets/Plugins/TiePlugin.dll",
+            "70000000000000000000000000000000",
+            any_platform,
+        );
+        let package_late = plugin_with_importer(
+            "Packages/com.example.pkg/TiePlugin.dll",
+            "d6000000000000000000000000000000",
+            any_platform,
+        );
+        let reversed = [assets_early, package_late];
+        let graph = build_player_graph("6000.0.71f1", CompileMode::Player, "Android", &reversed);
+        assert_eq!(
+            graph.get("Assembly-CSharp").unwrap().plugins,
+            [PathBuf::from("Assets/Plugins/TiePlugin.dll")]
+        );
+
+        // Control: unmeasured release family preserves path order in Player mode.
+        let unmeasured = build_player_graph("6000.3.0f1", CompileMode::Player, "Android", &plugins);
+        assert_eq!(
+            unmeasured.get("Assembly-CSharp").unwrap().plugins,
+            [PathBuf::from("Assets/Plugins/TiePlugin.dll")]
+        );
+    }
+
+    #[test]
+    fn player_mode_platform_eligibility_and_shared_guid_fallback() {
+        let editor_only = "PluginImporter:\n  platformData:\n    Any:\n      enabled: 0\n    Editor:\n      enabled: 1\n";
+        let android_only = "PluginImporter:\n  platformData:\n    Any:\n      enabled: 0\n    Android:\n      enabled: 1\n";
+        let any_platform = "PluginImporter:\n  platformData:\n    Any:\n      enabled: 1\n";
+
+        // Platform eligibility must filter before GUID tie-breaking: earlier GUID is Editor-only.
+        let editor_early = plugin_with_importer(
+            "Packages/com.example.pkg/TiePlugin.dll",
+            "10000000000000000000000000000000",
+            editor_only,
+        );
+        let android_late = plugin_with_importer(
+            "Assets/Plugins/TiePlugin.dll",
+            "ff000000000000000000000000000000",
+            android_only,
+        );
+        let plugins = [android_late, editor_early];
+        let android_graph =
+            build_player_graph("6000.0.71f1", CompileMode::Player, "Android", &plugins);
+        assert_eq!(
+            android_graph.get("Assembly-CSharp").unwrap().plugins,
+            [PathBuf::from("Assets/Plugins/TiePlugin.dll")]
+        );
+        let editor_graph = build_player_graph(
+            "6000.0.71f1",
+            CompileMode::EditorPlayMode,
+            "Android",
+            &plugins,
+        );
+        assert_eq!(
+            editor_graph.get("Assembly-CSharp").unwrap().plugins,
+            [PathBuf::from("Packages/com.example.pkg/TiePlugin.dll")]
+        );
+
+        // Shared GUID fallback in Player mode preserves the first-by-path copy.
+        let shared = "20000000000000000000000000000000";
+        let first = plugin_with_importer("Assets/A/TiePlugin.dll", shared, any_platform);
+        let second = plugin_with_importer(
+            "Packages/com.example.pkg/TiePlugin.dll",
+            shared,
+            any_platform,
+        );
+        let shared_graph =
+            build_player_graph("6000.0.71f1", CompileMode::Player, "iOS", &[first, second]);
+        assert_eq!(
+            shared_graph.get("Assembly-CSharp").unwrap().plugins,
+            [PathBuf::from("Assets/A/TiePlugin.dll")]
+        );
     }
 }
 

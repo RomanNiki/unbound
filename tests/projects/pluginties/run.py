@@ -363,17 +363,23 @@ def record(run, release, conflicts, linked_assets):
         out = run/repeat
         project = out/'project'
         original_metadata[project] = generate(project, release, conflicts, linked_assets)
+        env = {'PLUGIN_TIES_OUT': str(out/'graph.tsv')}
+        if not conflicts:
+            env['PLUGIN_TIES_PLAYER_OUT'] = str(out/'player-graph.tsv')
         jobs.append(editor_runner.EditorJob(
             project, out/'editor.log', out, ['-force-glcore', '-quit', '-executeMethod', 'RecordPluginReferences.Record'],
-            batch=True, graphics=True, timeout=600, env={'PLUGIN_TIES_OUT': str(out/'graph.tsv')},
+            batch=True, graphics=True, timeout=600, env=env,
         ))
     for job in jobs:
         with registry_package(job.project) if conflicts else nullcontext({}) as env:
             job.env.update(env)
             run_editor(job)
-        data = {'graph': read_editor_graph(job.out/'graph.tsv', job.project),
-                **diagnostics(job.log.read_text(errors='replace'), job.project)}
+        diag = diagnostics(job.log.read_text(errors='replace'), job.project)
+        data = {'graph': read_editor_graph(job.out/'graph.tsv', job.project), **diag}
         (job.out/'record.json').write_text(json.dumps(data, indent=2)+'\n')
+        if not conflicts:
+            player_data = {'graph': read_editor_graph(job.out/'player-graph.tsv', job.project), **diag}
+            (job.out/'player-record.json').write_text(json.dumps(player_data, indent=2)+'\n')
         if conflicts:
             lock = json.loads((job.project/'Packages/packages-lock.json').read_text())
             if lock['dependencies'][REGISTRY]['source'] != 'registry':
@@ -390,8 +396,11 @@ def run_editor(job):
         raise RuntimeError(f'Editor did not exit normally: {job.out}')
 
 
-def engine_graph(cli, project, graph, log, env):
-    command = tool_command(cli, 'graph', '-p', str(project), '--json')
+def engine_graph(cli, project, graph, log, env, *, player=False):
+    args = ['graph', '-p', str(project), '--json']
+    if player:
+        args.append('--player')
+    command = tool_command(cli, *args)
     with graph.open('w') as output, log.open('w') as errors:
         subprocess.run(command, stdout=output, stderr=errors, env=env, check=True)
 
@@ -414,8 +423,9 @@ def tool_command(cli, *args):
     return command
 
 
-def compile_engine(cli, project, log, env):
-    command = tool_command(cli, 'compile', '-p', str(project), '--editor-assemblies')
+def compile_engine(cli, project, log, env, *, player=False):
+    flag = '--player' if player else '--editor-assemblies'
+    command = tool_command(cli, 'compile', '-p', str(project), flag)
     with log.open('w') as output:
         result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env)
     if result.returncode:
@@ -438,7 +448,18 @@ def gate(run, release):
         return 1
     if (result := compile_engine(cli, project, run/'compile.log', env)):
         return result
-    print(f"pluginties: {len(actual['graph'])} references, {len(actual['versions'])} version diagnostics, compile succeeded")
+    player_log = run/'engine-player.log'
+    player_graph = run/'player-graph.json'
+    engine_graph(cli, project, player_graph, player_log, env, player=True)
+    player_actual = {'graph': read_engine_graph(player_graph, project),
+                     **diagnostics(player_log.read_text(errors='replace'), project)}
+    player_reference = HERE/'Reference'/f'unity-{release}'/'player-record.json'
+    if not compare(player_actual, player_reference, run/'player-record.json'):
+        return 1
+    if (result := compile_engine(cli, project, run/'compile-player.log', env, player=True)):
+        return result
+    print(f"pluginties: {len(actual['graph'])} editor and {len(player_actual['graph'])} player references, "
+          f"{len(actual['versions'])} version diagnostics, compile succeeded")
     return 0
 
 
@@ -555,15 +576,20 @@ def main():
     if args.linked_assets and not args.conflicts:
         parser.error('--linked-assets requires --conflicts')
     run = probe_paths.run_root(HERE, args.label).resolve()
-    filename = collision_filename(args.linked_assets) if args.conflicts else 'record.json'
-    target = HERE/'Reference'/f'unity-{args.release}'/filename
+    filenames = [collision_filename(args.linked_assets)] if args.conflicts else ['record.json', 'player-record.json']
     if args.mode == 'publish':
-        first, second = [(run/repeat/filename).read_bytes() for repeat in ('native1', 'native2')]
-        if first != second:
-            raise RuntimeError(f'independent Editor captures differ: {run}')
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open('xb') as output:
-            output.write(first)
+        for filename in filenames:
+            first, second = [(run/repeat/filename).read_bytes() for repeat in ('native1', 'native2')]
+            if first != second:
+                raise RuntimeError(f'independent Editor captures differ for {filename}: {run}')
+            target = HERE/'Reference'/f'unity-{args.release}'/filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if target.read_bytes() != first:
+                    raise RuntimeError(f'existing reference differs from capture: {target}')
+            else:
+                with target.open('xb') as output:
+                    output.write(first)
         return 0
     os.environ['UNBOUND_PROBE_UNITY_VERSION'] = args.release
     run.mkdir(parents=True)
