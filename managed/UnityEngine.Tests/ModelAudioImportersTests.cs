@@ -327,7 +327,19 @@ namespace UnityEngine.Tests
             Assert.Same(rigAvatar, legacyCopy1.sourceAvatar);
             legacyCopy1.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
             Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, legacyCopy1.avatarSetup);
-            Assert.Null(legacyCopy1.sourceAvatar);
+            Assert.Same(rigAvatar, legacyCopy1.sourceAvatar);
+
+            string legacyCopy0Meta =
+                "fileFormatVersion: 2\n" +
+                $"guid: {FbxGuid}\n" +
+                "ModelImporter:\n" +
+                "  serializedVersion: 23\n" +
+                "  animationType: 3\n" +
+                "  copyAvatar: 0\n" +
+                $"  lastHumanDescriptionAvatarSource: {{fileID: 9000000, guid: {RigGuid}, type: 3}}\n";
+            var legacyCopy0 = CreateModelImporter(FbxPath, FbxGuid, legacyCopy0Meta);
+            Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, legacyCopy0.avatarSetup);
+            Assert.Null(legacyCopy0.sourceAvatar);
 
             string legacyNoneMeta =
                 "fileFormatVersion: 2\n" +

@@ -1475,6 +1475,7 @@ namespace UnityEditor
             set
             {
                 CheckImporterState("set_animationType");
+                var prevSetup = ReadAvatarSetup();
                 MetaSettings.SetInt(m_Settings, "animationType", (int)value);
                 if (Compat.ModelAudioImportersMeasured)
                 {
@@ -1483,7 +1484,7 @@ namespace UnityEditor
                         MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.NoAvatar);
                         m_AvatarSetupExplicit = true;
                     }
-                    else if (value == ModelImporterAnimationType.Human && ReadAvatarSetup() == ModelImporterAvatarSetup.NoAvatar)
+                    else if (value == ModelImporterAnimationType.Human && prevSetup == ModelImporterAvatarSetup.NoAvatar)
                     {
                         MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.CreateFromThisModel);
                         m_AvatarSetupExplicit = true;
@@ -1503,16 +1504,18 @@ namespace UnityEditor
             return node != null && !node.AsRef().IsNull;
         }
 
-        /// <summary>Matches crates/unbound-assets/src/model.rs and Unity 6000.0.71f1: legacy metas
-        /// (<c>serializedVersion &lt;= 26</c>) with an explicit <c>copyAvatar</c> upgrade into
-        /// <c>CreateFromThisModel</c> / <c>CopyFromOther</c>; Humanoid promotes <c>NoAvatar</c>
-        /// based on source avatar presence while None/Legacy force <c>NoAvatar</c>.</summary>
+        /// <summary>Matches crates/unbound-assets/src/model.rs and Unity 6000.0.71f1: when reading
+        /// from a .meta before in-memory mutations, legacy metas (<c>serializedVersion &lt;= 26</c>)
+        /// with an explicit <c>copyAvatar</c> upgrade into <c>CreateFromThisModel</c> /
+        /// <c>CopyFromOther</c>, Humanoid promotes <c>NoAvatar</c> based on source avatar presence,
+        /// and None/Legacy force <c>NoAvatar</c>.</summary>
         ModelImporterAvatarSetup ReadAvatarSetup()
         {
-            int animType = I("animationType", 2);
             int setup = I("avatarSetup", (int)ModelImporterAvatarSetup.NoAvatar);
-            if (!m_AvatarSetupExplicit
-                && MetaSettings.Find(m_Settings, "serializedVersion") is { } verNode
+            if (m_AvatarSetupExplicit)
+                return (ModelImporterAvatarSetup)setup;
+            int animType = I("animationType", 2);
+            if (MetaSettings.Find(m_Settings, "serializedVersion") is { } verNode
                 && verNode.AsInt(int.MaxValue) <= LastCopyAvatarImporterVersion
                 && MetaSettings.Find(m_Settings, "copyAvatar") is { } copyNode)
             {
@@ -1874,10 +1877,10 @@ namespace UnityEditor
             {
                 CheckImporterState("get_sourceAvatar");
                 if (!Measured(nameof(sourceAvatar))) return default;
-                if (ReadAvatarSetup() != ModelImporterAvatarSetup.CopyFromOther)
-                    return null;
                 if (m_HasLiveSourceAvatar)
                     return m_LiveSourceAvatar != null ? m_LiveSourceAvatar : null;
+                if (!m_AvatarSetupExplicit && ReadAvatarSetup() != ModelImporterAvatarSetup.CopyFromOther)
+                    return null;
                 var node = MetaSettings.Find(m_Settings, "lastHumanDescriptionAvatarSource")
                     ?? MetaSettings.Find(m_Settings, "sourceAvatar");
                 if (node == null) return null;
