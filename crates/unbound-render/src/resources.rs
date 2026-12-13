@@ -209,6 +209,10 @@ pub struct GpuMesh {
     pub extra: Option<wgpu::Buffer>,
     pub index: wgpu::Buffer,
     pub submeshes: Vec<SubMesh>,
+    /// True when every vertex position is `(0, 0, 0)` (e.g. procedural stand-in meshes used by
+    /// `CommandBuffer.DrawProcedural` / URP `Blitter`, which generate clip positions from
+    /// `SV_VertexID`).
+    pub all_positions_zero: bool,
 }
 
 /// Packs a mesh's vertices into 4 contiguous SoA attribute sections inside `out_bytes`

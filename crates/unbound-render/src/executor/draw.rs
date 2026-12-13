@@ -240,22 +240,36 @@ impl UnityRenderer {
         draw: &commands::Draw,
         target: &Target,
         vertex_sections: resources::VertexSections,
+        all_positions_zero: bool,
     ) -> bool {
         if !self.shaders.compiled.async_compilation_enabled() {
+            return false;
+        }
+        // Standalone offscreen batches outside `BeginFrame..EndFrame` (such as Editor
+        // `CaptureScreenshotPng`, `Camera.Render`, `ReflectionProbe.RenderProbe`, or
+        // `ScreenCapture` superSize tiles) render one-shot frames often immediately read back
+        // via `ReadPixels`, with no subsequent frame to swap in background compilations.
+        if !self.targets.in_screen_frame {
             return false;
         }
         if draw.pass == -4 || draw.pass == -2 {
             return false;
         }
-        // Explicit-pass procedural or offscreen unit-quad blits (URP Blitter, SSAO, Bloom,
-        // CopyColor, Graphics.Blit with explicit pass) stay synchronous so offscreen RTs and
-        // immediate readbacks never observe cyan placeholders.
+        // Explicit-pass procedural fullscreen blits (URP Blitter DrawTriangle/DrawQuad using
+        // all-zero procedural stand-in meshes, SSAO, Bloom, CopyColor, CopyDepth, UberPost,
+        // FinalBlit) and offscreen unit-quad blits stay synchronous so post-processing passes
+        // and offscreen RTs never disappear (a zero-position procedural triangle rasterizes
+        // zero pixels under the cyan placeholder) or show cyan placeholders.
+        // Instanced/indirect procedural draws (VFX Graph particles) carry `draw_setup.is_some()`
+        // and remain asynchronous (skipped cleanly while compiling).
         if draw.pass >= 0
             && (vertex_sections.vertices == 0
-                || (!target.screen_like
-                    && vertex_sections.vertices == 4
-                    && self.state.view == IDENTITY
-                    && draw.model == IDENTITY))
+                || (self.state.draw_setup.is_none()
+                    && draw.model == IDENTITY
+                    && ((all_positions_zero && vertex_sections.vertices <= 4)
+                        || (!target.screen_like
+                            && vertex_sections.vertices == 4
+                            && self.state.view == IDENTITY))))
         {
             return false;
         }
@@ -1028,8 +1042,12 @@ impl UnityRenderer {
         if shape.count > 0 {
             sub.count = sub.count.min(shape.count);
         }
-        let (vertex, vertex_sections, index) =
-            (mesh.vertex.clone(), mesh.sections, mesh.index.clone());
+        let (vertex, vertex_sections, index, all_positions_zero) = (
+            mesh.vertex.clone(),
+            mesh.sections,
+            mesh.index.clone(),
+            mesh.all_positions_zero,
+        );
         let has_mesh_extra = mesh.extra.is_some();
         let extra_size =
             u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
@@ -1308,7 +1326,8 @@ impl UnityRenderer {
         // made for the first such pass).
         let mut untinted_offset = None;
         let linear = space == 1;
-        let allow_async = self.draw_allows_async_shader(draw, target, vertex_sections);
+        let allow_async =
+            self.draw_allows_async_shader(draw, target, vertex_sections, all_positions_zero);
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
         if self.shader_state.globals_index_revision != self.shader_state.globals_revision {
             self.shader_state
@@ -1689,6 +1708,7 @@ impl UnityRenderer {
             let (id, pipeline, stencil_ref) = if is_async_placeholder {
                 if self.state.draw_setup.is_some()
                     || vertex_sections.vertices == 0
+                    || all_positions_zero
                     || matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch)
                 {
                     continue;
@@ -1764,6 +1784,7 @@ impl UnityRenderer {
                             is_async_placeholder = true;
                             if self.state.draw_setup.is_some()
                                 || vertex_sections.vertices == 0
+                                || all_positions_zero
                                 || matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch)
                             {
                                 continue;

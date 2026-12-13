@@ -110,6 +110,7 @@ impl UnityRenderer {
                         }
                         self.targets.screen_slot = next_slot;
                         self.targets.screen_touched = false;
+                        self.targets.in_screen_frame = true;
                         self.frame.frame_number += 1;
                         self.resources.readback.frame(self.frame.frame_number);
                         self.resources
@@ -378,6 +379,7 @@ impl UnityRenderer {
                             passes.push(Op::Pass(pass));
                         }
                         open = false;
+                        self.targets.in_screen_frame = false;
                         end_frame = true;
                         end_frames_seen += 1;
                     }

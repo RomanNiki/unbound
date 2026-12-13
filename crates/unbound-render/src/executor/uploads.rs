@@ -406,6 +406,7 @@ impl UnityRenderer {
                 last_game_slot: None,
                 screen_size: (1, 1),
                 screen_touched: false,
+                in_screen_frame: false,
                 screen_in_pending_batch: false,
                 screen_stand_in: 0,
                 target_handles: (0, 0),
@@ -1089,9 +1090,12 @@ impl UnityRenderer {
                 tangents,
             } => {
                 let n = positions.len();
-                let target = self.resources.meshes.get(&handle).and_then(|m| {
+                let target = self.resources.meshes.get_mut(&handle).and_then(|m| {
                     if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes
                     {
+                        m.all_positions_zero = positions
+                            .iter()
+                            .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
                         Some((m.vertex.clone(), m.sections))
                     } else {
                         None
@@ -1182,6 +1186,10 @@ impl UnityRenderer {
                         "unbound indices",
                     )
                 };
+                let all_positions_zero = mesh
+                    .positions
+                    .iter()
+                    .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
                 self.resources.meshes.insert(
                     handle,
                     GpuMesh {
@@ -1190,6 +1198,7 @@ impl UnityRenderer {
                         extra,
                         index,
                         submeshes,
+                        all_positions_zero,
                     },
                 );
             }

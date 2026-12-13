@@ -643,6 +643,10 @@ struct RenderTargetState {
     screen_size: (u32, u32),
     /// The screen has been drawn into this frame.
     screen_touched: bool,
+    /// True between `Command::BeginFrame` and `Command::EndFrame`; false during standalone
+    /// offscreen batches (such as one-shot `CaptureScreenshotPng`, `Camera.Render`, or probe
+    /// bakes) that are frequently followed immediately by `ReadPixels`.
+    in_screen_frame: bool,
     /// The current unflushed pending batch contains a pass targeting the screen.
     screen_in_pending_batch: bool,
     /// The render texture standing for the screen while a screen camera draws (0: none).

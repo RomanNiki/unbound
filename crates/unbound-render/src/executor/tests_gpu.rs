@@ -1787,6 +1787,32 @@ SubShader {{
     write_solid_shader("Red.shader", "Tests/AsyncRed", "1, 0, 0, 1");
     write_solid_shader("Green.shader", "Tests/AsyncGreen", "0, 1, 0, 1");
     write_solid_shader("Blue.shader", "Tests/AsyncBlue", "0, 0, 1, 1");
+    write_solid_shader("Yellow.shader", "Tests/AsyncYellow", "1, 1, 0, 1");
+    std::fs::write(
+        tmp_dir.join("ProceduralBlit.shader"),
+        r#"Shader "Tests/AsyncProceduralBlit" {
+    SubShader {
+        Pass {
+            Cull Off
+            ZTest Always
+            ZWrite Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(uint vid : SV_VertexID) {
+                v2f o;
+                float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+                o.pos = float4(p, 0.0, 1.0);
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target { return float4(1, 0, 1, 1); }
+            ENDHLSL
+        }
+    }
+}"#,
+    )
+    .unwrap();
 
     let shader_settings = unbound_shaders::Settings {
         unity_version: 6000071,
@@ -1813,9 +1839,12 @@ SubShader {{
     );
 
     let mesh_h = 9501u64;
+    let proc_mesh_h = 9502u64;
     let mat_red = 9511u64;
     let mat_green = 9512u64;
     let mat_blue = 9513u64;
+    let mat_yellow = 9514u64;
+    let mat_proc = 9515u64;
     let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
     // Fullscreen clip-space triangle covering [-1, 1] x [-1, 1].
     renderer.apply(Upload::UploadMesh(
@@ -1835,10 +1864,30 @@ SubShader {{
             }],
         },
     ));
+    // Procedural 3-vertex stand-in mesh (all zero positions), matching ProceduralMeshes.Get.
+    renderer.apply(Upload::UploadMesh(
+        proc_mesh_h,
+        owned::Mesh {
+            positions: vec![v3(0.0, 0.0, 0.0); 3],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: Default::default(),
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
     for (h, name) in [
         (mat_red, "Tests/AsyncRed"),
         (mat_green, "Tests/AsyncGreen"),
         (mat_blue, "Tests/AsyncBlue"),
+        (mat_yellow, "Tests/AsyncYellow"),
+        (mat_proc, "Tests/AsyncProceduralBlit"),
     ] {
         renderer.apply(Upload::UpdateMaterial(
             h,
@@ -2101,6 +2150,89 @@ SubShader {{
         blue_px,
         [0, 0, 255, 255],
         "blit draws (pass == -4) must compile synchronously even when async mode is enabled"
+    );
+    assert_eq!(renderer.shaders.compiled.in_flight_async_count(), 0);
+
+    // Test 3b: Synchronous boundary control — Procedural fullscreen triangle blits
+    // (all-zero 3-vertex stand-in mesh, explicit pass >= 0, identity model, like URP Blitter
+    // DrawTriangle / UberPost / FinalBlit) must compile synchronously inside a screen frame
+    // so post-processing never drops to a degenerate zero-area placeholder triangle.
+    let proc_px = render_frame(
+        &mut renderer,
+        vec![Command::Draw(commands::Draw {
+            mesh: proc_mesh_h,
+            submesh: 0,
+            material: mat_proc,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            properties: commands::ArenaRange::EMPTY,
+        })],
+    );
+    assert_eq!(
+        proc_px,
+        [255, 0, 255, 255],
+        "procedural fullscreen triangle blits must compile synchronously even in async mode"
+    );
+    assert_eq!(renderer.shaders.compiled.in_flight_async_count(), 0);
+
+    // Test 3c: Synchronous boundary control — Standalone offscreen batches outside
+    // `BeginFrame..EndFrame` (such as Editor `CaptureScreenshotPng` / `Camera.Render` ->
+    // `ReadPixels`) must compile synchronously even when async mode is ON so one-shot
+    // captures targeting a fresh RT format never read back cyan placeholders.
+    let offscreen_rt = 9520u64;
+    renderer.apply(Upload::UploadTexture(
+        offscreen_rt,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.execute(
+        vec![
+            Command::SetTarget {
+                color: offscreen_rt,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 0.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                clip_planes: Some([0.1, 100.0]),
+                flags: 0,
+            },
+            draw_cmd(mat_yellow, -1),
+        ]
+        .into(),
+    );
+    let offscreen_px = renderer
+        .read_pixels(offscreen_rt, [4, 4, 1, 1], false)
+        .expect("read back offscreen pixel");
+    assert_eq!(
+        [
+            offscreen_px[0],
+            offscreen_px[1],
+            offscreen_px[2],
+            offscreen_px[3]
+        ],
+        [255, 255, 0, 255],
+        "standalone offscreen captures outside BeginFrame..EndFrame must compile synchronously"
     );
     assert_eq!(renderer.shaders.compiled.in_flight_async_count(), 0);
 
