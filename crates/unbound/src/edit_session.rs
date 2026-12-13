@@ -19,8 +19,9 @@ use unbound_editor_ui::{
     app::{parse_assets, parse_dynamic_menus, parse_prefab_overrides, parse_serialized_props},
     imgui_stream::{GuiCmd, GuiStreamSnapshot},
     state::{
-        AssetEntry, ComponentSummary, GameObjectNode, PrefabOverridesData, RuntimeStatsData,
-        SceneTree, SerializedProp, TransformData,
+        AssetEntry, ComponentCatalogItem, ComponentPropMeta, ComponentSummary, GameObjectNode,
+        PrefabOverridesData, RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp,
+        TransformData,
     },
 };
 use unbound_mcp::{
@@ -340,8 +341,13 @@ impl EditSession {
         let is_inspector_only = matches!(
             command,
             NativeGuiCommand::TransformSet { .. }
+                | NativeGuiCommand::MultiTransformSet { .. }
                 | NativeGuiCommand::PropertySet { .. }
+                | NativeGuiCommand::MultiPropertySet { .. }
                 | NativeGuiCommand::AssetPropertySet { .. }
+                | NativeGuiCommand::ComponentReset { .. }
+                | NativeGuiCommand::ObjectIconSet { .. }
+                | NativeGuiCommand::ColliderEditSet { .. }
         );
         let is_structural = matches!(
             command,
@@ -362,7 +368,10 @@ impl EditSession {
                 | NativeGuiCommand::GameObjectDuplicate { .. }
                 | NativeGuiCommand::GameObjectDelete { .. }
                 | NativeGuiCommand::GameObjectModify { .. }
+                | NativeGuiCommand::MultiGameObjectModify { .. }
                 | NativeGuiCommand::ComponentAdd { .. }
+                | NativeGuiCommand::MultiComponentAdd { .. }
+                | NativeGuiCommand::ComponentPasteAsNew { .. }
                 | NativeGuiCommand::ComponentRemove { .. }
                 | NativeGuiCommand::ComponentSetEnabled { .. }
                 | NativeGuiCommand::ComponentReorder { .. }
@@ -539,19 +548,41 @@ impl EditSession {
                 };
                 NativeGuiResponse::AssetList { assets }
             }
-            NativeGuiRequest::InspectorTransform { go_id, instance_id } => {
-                let transform = match ffi.read_transform(instance_id) {
-                    Ok(Some(snap)) => Some(TransformData {
-                        go_id: go_id.clone(),
-                        local_position: snap.local_position,
-                        local_euler_angles: snap.local_euler_angles,
-                        local_scale: snap.local_scale,
-                        world_position: snap.world_position,
-                        world_euler_angles: snap.world_euler_angles,
-                    }),
+            NativeGuiRequest::InspectorTransform {
+                go_id,
+                instance_id,
+                extra_instance_ids,
+            } => {
+                let mut ids = Vec::with_capacity(1 + extra_instance_ids.len());
+                ids.push(instance_id);
+                ids.extend_from_slice(&extra_instance_ids);
+                let transform = match ffi.read_multi_transform(&ids) {
+                    Ok(Some(snap)) => {
+                        let single = ffi.read_transform(instance_id).ok().flatten();
+                        Some(TransformData {
+                            go_id: go_id.clone(),
+                            local_position: snap.local_position,
+                            local_euler_angles: snap.local_euler_angles,
+                            local_scale: snap.local_scale,
+                            world_position: single
+                                .map(|s| s.world_position)
+                                .unwrap_or(snap.local_position),
+                            world_euler_angles: single
+                                .map(|s| s.world_euler_angles)
+                                .unwrap_or(snap.local_euler_angles),
+                            pos_mixed: snap.pos_mixed,
+                            rot_mixed: snap.rot_mixed,
+                            scale_mixed: snap.scale_mixed,
+                            static_flags_and: snap.static_flags_and,
+                            static_flags_or: snap.static_flags_or,
+                            primary_local_file_id: snap.primary_local_file_id,
+                            primary_instance_id: snap.primary_instance_id,
+                            icon_preset_id: snap.icon_preset_id,
+                        })
+                    }
                     Ok(None) => None,
                     Err(err) => {
-                        tracing::warn!("native transform read failed: {err:#}");
+                        tracing::warn!("native multi-transform read failed: {err:#}");
                         None
                     }
                 };
@@ -561,28 +592,154 @@ impl EditSession {
                 go_id,
                 comp_id,
                 instance_id,
+                extra_instance_ids,
+                debug_mode,
             } => {
-                let props = match ffi.read_component_properties(instance_id) {
-                    Ok(raw) => raw
-                        .into_iter()
-                        .map(|p| SerializedProp {
-                            property_path: p.property_path,
-                            name: p.name,
-                            property_type: p.property_type,
-                            type_name: p.type_name,
-                            is_array: p.is_array,
-                            value: p.value,
-                        })
-                        .collect(),
+                let mut ids = Vec::with_capacity(1 + extra_instance_ids.len());
+                ids.push(instance_id);
+                ids.extend_from_slice(&extra_instance_ids);
+                let (props, meta) = match ffi.read_component_properties_multi(&ids, debug_mode) {
+                    Ok(block) => {
+                        let meta = ComponentPropMeta {
+                            target_count: block.target_count,
+                            primary_instance_id: block.primary_instance_id,
+                            primary_local_file_id: block.primary_local_file_id,
+                            is_debug_mode: block.is_debug_mode,
+                        };
+                        let props = block
+                            .props
+                            .into_iter()
+                            .map(|p| SerializedProp {
+                                property_path: p.property_path,
+                                name: p.name,
+                                property_type: p.property_type,
+                                type_name: p.type_name,
+                                is_array: p.is_array,
+                                has_multiple_different_values: p.has_multiple_different_values,
+                                is_hidden_in_inspector: p.is_hidden_in_inspector,
+                                is_flags_enum: p.is_flags_enum,
+                                is_serialize_reference: p.is_serialize_reference,
+                                is_read_only: p.is_read_only,
+                                is_delayed: p.is_delayed,
+                                headers: p.headers,
+                                space_height: p.space_height,
+                                tooltip: p.tooltip,
+                                range: p.range,
+                                min_value: p.min_value,
+                                text_area: p.text_area,
+                                color_usage: p.color_usage,
+                                formerly_serialized_as: p.formerly_serialized_as,
+                                managed_ref_base_type: p.managed_ref_base_type,
+                                managed_ref_current_type: p.managed_ref_current_type,
+                                inspector_name: p.inspector_name,
+                                value: p.value,
+                            })
+                            .collect();
+                        (props, meta)
+                    }
                     Err(err) => {
                         tracing::warn!("native property read failed: {err:#}");
-                        Vec::new()
+                        (Vec::new(), ComponentPropMeta::default())
                     }
                 };
                 NativeGuiResponse::InspectorProps {
                     go_id,
                     comp_id,
                     props,
+                    meta,
+                }
+            }
+            NativeGuiRequest::ComponentCatalog => {
+                let data = exec_op_value(&ffi, GuiOpCode::ComponentCatalogGet, &[]);
+                let generation = data.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+                let items = data
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| {
+                                let type_name = it.get("typeName")?.as_str()?.to_string();
+                                Some(ComponentCatalogItem {
+                                    menu_path: it
+                                        .get("menuPath")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&type_name)
+                                        .to_string(),
+                                    category: it
+                                        .get("category")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Miscellaneous")
+                                        .to_string(),
+                                    display_name: it
+                                        .get("displayName")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&type_name)
+                                        .to_string(),
+                                    full_name: it
+                                        .get("fullName")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&type_name)
+                                        .to_string(),
+                                    type_name,
+                                    is_script: it
+                                        .get("isScript")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                    order: it.get("order").and_then(|v| v.as_i64()).unwrap_or(0)
+                                        as i32,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                NativeGuiResponse::ComponentCatalog { generation, items }
+            }
+            NativeGuiRequest::FindReferencesInScene { target_id, label } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&target_id);
+                let data = exec_op_value(&ffi, GuiOpCode::FindReferencesInScene, &w.finish());
+                let matches = data
+                    .get("matches")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                Some(SceneReferenceMatch {
+                                    id: m.get("id")?.as_str()?.to_string(),
+                                    name: m
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    path: m
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    component_name: m
+                                        .get("componentName")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    property_path: m
+                                        .get("propertyPath")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                NativeGuiResponse::FindReferencesInScene { label, matches }
+            }
+            NativeGuiRequest::MaterialProperties { path } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path);
+                let data = exec_op_value(&ffi, GuiOpCode::AssetPropertyGet, &w.finish());
+                NativeGuiResponse::MaterialProperties {
+                    path,
+                    props: parse_serialized_props(&data),
                 }
             }
             NativeGuiRequest::InspectorCustomGui {
@@ -2830,8 +2987,23 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
                 go_id,
                 comp_id,
                 props: Vec::new(),
+                meta: ComponentPropMeta::default(),
             }
         }
+        NativeGuiRequest::ComponentCatalog => NativeGuiResponse::ComponentCatalog {
+            generation: 0,
+            items: Vec::new(),
+        },
+        NativeGuiRequest::FindReferencesInScene { label, .. } => {
+            NativeGuiResponse::FindReferencesInScene {
+                label,
+                matches: Vec::new(),
+            }
+        }
+        NativeGuiRequest::MaterialProperties { path } => NativeGuiResponse::MaterialProperties {
+            path,
+            props: Vec::new(),
+        },
         NativeGuiRequest::InspectorCustomGui { go_id, comp_id, .. }
         | NativeGuiRequest::InspectorCustomGuiEvents { go_id, comp_id, .. } => {
             NativeGuiResponse::InspectorCustomGui {
@@ -3142,6 +3314,133 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
                 .write_value(value)
                 .write_opt_str(undo_group_name.as_deref());
             (GuiOpCode::PropertySet, w.finish())
+        }
+        NativeGuiCommand::MultiGameObjectModify {
+            ids,
+            name,
+            active,
+            tag,
+            layer,
+            static_flags_set_mask,
+            static_flags_clear_mask,
+            apply_to_children,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            let first = ids.first().map(String::as_str).unwrap_or("");
+            let extra = if ids.len() > 1 { &ids[1..] } else { &[] };
+            w.write_str(first)
+                .write_opt_str(name.as_deref())
+                .write_opt_bool(*active)
+                .write_opt_str(tag.as_deref())
+                .write_opt_i32(*layer)
+                .write_opt_bool(None)
+                .write_u8(0) // parent_mode = None
+                .write_opt_bool(None)
+                .write_opt_i32(None)
+                .write_opt_str(undo_group_name.as_deref())
+                .write_str_slice(extra)
+                .write_u32(*static_flags_set_mask)
+                .write_u32(*static_flags_clear_mask)
+                .write_bool(*apply_to_children);
+            (GuiOpCode::GameObjectModify, w.finish())
+        }
+        NativeGuiCommand::MultiTransformSet {
+            ids,
+            space,
+            local_position,
+            local_euler_angles,
+            local_scale,
+            pos_mask,
+            rot_mask,
+            scale_mask,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            let first = ids.first().map(String::as_str).unwrap_or("");
+            let extra = if ids.len() > 1 { &ids[1..] } else { &[] };
+            w.write_str(first)
+                .write_str(space)
+                .write_opt_vec3(None)
+                .write_opt_vec3(*local_position)
+                .write_opt_vec3(None)
+                .write_opt_vec3(*local_euler_angles)
+                .write_opt_vec3(*local_scale)
+                .write_opt_str(undo_group_name.as_deref())
+                .write_str_slice(extra)
+                .write_u8(*pos_mask)
+                .write_u8(*rot_mask)
+                .write_u8(*scale_mask);
+            (GuiOpCode::TransformSet, w.finish())
+        }
+        NativeGuiCommand::MultiComponentAdd {
+            game_object_ids,
+            type_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            let first = game_object_ids.first().map(String::as_str).unwrap_or("");
+            let extra = if game_object_ids.len() > 1 {
+                &game_object_ids[1..]
+            } else {
+                &[]
+            };
+            w.write_str(first)
+                .write_str(type_name)
+                .write_str_slice(extra);
+            (GuiOpCode::ComponentAdd, w.finish())
+        }
+        NativeGuiCommand::ComponentReset { comp_ids } => {
+            let mut w = BinOpWriter::new();
+            w.write_str_slice(comp_ids);
+            (GuiOpCode::ComponentReset, w.finish())
+        }
+        NativeGuiCommand::ComponentPasteAsNew {
+            game_object_ids,
+            type_name,
+            source_comp_id,
+            fallback_props,
+        } => {
+            let mut w = BinOpWriter::new();
+            let arr = Value::Array(
+                fallback_props
+                    .iter()
+                    .map(|(p, v)| json!({ "path": p, "value": v }))
+                    .collect(),
+            );
+            w.write_str_slice(game_object_ids)
+                .write_str(type_name)
+                .write_opt_str(source_comp_id.as_deref())
+                .write_value(&arr);
+            (GuiOpCode::ComponentPasteAsNew, w.finish())
+        }
+        NativeGuiCommand::MultiPropertySet {
+            target_ids,
+            property_path,
+            value,
+            undo_group_name,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str_slice(target_ids)
+                .write_str(property_path)
+                .write_value(value)
+                .write_opt_str(undo_group_name.as_deref());
+            (GuiOpCode::MultiPropertySet, w.finish())
+        }
+        NativeGuiCommand::ObjectIconSet {
+            target_ids,
+            preset_id,
+            asset_path,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str_slice(target_ids)
+                .write_i32(*preset_id)
+                .write_opt_str(asset_path.as_deref());
+            (GuiOpCode::ObjectIconSet, w.finish())
+        }
+        NativeGuiCommand::ColliderEditSet { comp_id } => {
+            let mut w = BinOpWriter::new();
+            w.write_opt_str(comp_id.as_deref());
+            (GuiOpCode::ColliderEditSet, w.finish())
         }
         NativeGuiCommand::UiCreate {
             kind,

@@ -13,7 +13,8 @@ const BRIDGE_TYPE: &str = "Unbound.Host.EditorGuiNativeBridge, Unbound.Host";
 
 const MAGIC_HIERARCHY: u32 = 0x3148_4255; // "UBH1"
 const MAGIC_ASSETS: u32 = 0x3141_4255; // "UBA1"
-const MAGIC_PROPS: u32 = 0x3150_4255; // "UBP1"
+const MAGIC_PROPS_V1: u32 = 0x3150_4255; // "UBP1"
+const MAGIC_PROPS: u32 = 0x3250_4255; // "UBP2"
 const MAGIC_GUI_STREAM: u32 = 0x3147_4255; // "UBG1"
 const MAGIC_WINDOWS: u32 = 0x3157_4255; // "UBW1"
 const MAGIC_EVENTS: u32 = 0x5645_4255; // "UBEV"
@@ -76,6 +77,13 @@ pub enum GuiOpCode {
     ComponentReorder = 58,
     PropertySet = 59,
     UiCreate = 60,
+    ComponentReset = 61,
+    ComponentPasteAsNew = 62,
+    ComponentCatalogGet = 63,
+    MultiPropertySet = 64,
+    ObjectIconSet = 65,
+    FindReferencesInScene = 66,
+    ColliderEditSet = 67,
 
     // Prefabs (70..79)
     PrefabInstantiate = 70,
@@ -180,6 +188,10 @@ type ReadBuf1I32Fn = unsafe extern "system" fn(i32, *mut *mut u8, *mut i32) -> i
 type DispatchEventsFn =
     unsafe extern "system" fn(i32, *const u8, i32, *mut *mut u8, *mut i32) -> i32;
 type ReadTransformFn = unsafe extern "system" fn(i32, *mut NativeTransformSnapshot) -> i32;
+type ReadMultiTransformFn =
+    unsafe extern "system" fn(*const i32, i32, *mut NativeMultiTransformSnapshot) -> i32;
+type ReadPropsMultiFn =
+    unsafe extern "system" fn(*const i32, i32, u8, *mut *mut u8, *mut i32) -> i32;
 type ReadRuntimeStatsFn = unsafe extern "system" fn(*mut NativeRuntimeStats) -> i32;
 
 /// Fixed-layout Transform snapshot matching `Unbound.Host.EditorGuiNativeBridge.NativeTransformSnapshot`.
@@ -195,6 +207,25 @@ pub struct NativeTransformSnapshot {
     pub local_scale: [f32; 3],
     pub world_position: [f32; 3],
     pub world_euler_angles: [f32; 3],
+}
+
+/// Fixed-layout multi-object Transform + GameObject header metadata snapshot matching
+/// `Unbound.Host.EditorGuiNativeBridge.NativeMultiTransformSnapshot`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeMultiTransformSnapshot {
+    pub valid: u8,
+    pub pos_mixed: u8,
+    pub rot_mixed: u8,
+    pub scale_mixed: u8,
+    pub local_position: [f32; 3],
+    pub local_euler_angles: [f32; 3],
+    pub local_scale: [f32; 3],
+    pub static_flags_and: u32,
+    pub static_flags_or: u32,
+    pub primary_local_file_id: i64,
+    pub primary_instance_id: i32,
+    pub icon_preset_id: i32,
 }
 
 /// Fixed-layout runtime & render stats matching `Unbound.Host.EditorGuiNativeBridge.NativeRuntimeStats`.
@@ -277,14 +308,40 @@ pub struct NativeAssetEntry {
     pub labels: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NativeSerializedProp {
     pub property_path: String,
     pub name: String,
     pub property_type: String,
     pub type_name: String,
     pub is_array: bool,
+    pub has_multiple_different_values: bool,
+    pub is_hidden_in_inspector: bool,
+    pub is_flags_enum: bool,
+    pub is_serialize_reference: bool,
+    pub is_read_only: bool,
+    pub is_delayed: bool,
+    pub headers: Vec<String>,
+    pub space_height: Option<f32>,
+    pub tooltip: Option<String>,
+    pub range: Option<(f32, f32)>,
+    pub min_value: Option<f32>,
+    pub text_area: Option<(i32, i32)>,
+    pub color_usage: Option<(bool, bool)>,
+    pub formerly_serialized_as: Option<String>,
+    pub managed_ref_base_type: Option<String>,
+    pub managed_ref_current_type: Option<String>,
+    pub inspector_name: Option<String>,
     pub value: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NativePropBlock {
+    pub target_count: u32,
+    pub primary_instance_id: i32,
+    pub primary_local_file_id: i64,
+    pub is_debug_mode: bool,
+    pub props: Vec<NativeSerializedProp>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -335,7 +392,9 @@ pub struct EditorGuiFfi {
     read_hierarchy: ReadBuf0Fn,
     read_asset_list: ReadBuf1I32Fn,
     read_transform: ReadTransformFn,
+    read_multi_transform: ReadMultiTransformFn,
     read_component_properties: ReadBuf1I32Fn,
+    read_component_properties_multi: ReadPropsMultiFn,
     read_inspector_custom_gui: ReadBuf1I32Fn,
     dispatch_inspector_custom_gui_events: DispatchEventsFn,
     read_custom_windows: ReadBuf0Fn,
@@ -354,8 +413,11 @@ impl EditorGuiFfi {
                 read_hierarchy: runtime.function(BRIDGE_TYPE, "ReadHierarchy")?,
                 read_asset_list: runtime.function(BRIDGE_TYPE, "ReadAssetList")?,
                 read_transform: runtime.function(BRIDGE_TYPE, "ReadTransform")?,
+                read_multi_transform: runtime.function(BRIDGE_TYPE, "ReadMultiTransform")?,
                 read_component_properties: runtime
                     .function(BRIDGE_TYPE, "ReadComponentProperties")?,
+                read_component_properties_multi: runtime
+                    .function(BRIDGE_TYPE, "ReadComponentPropertiesMulti")?,
                 read_inspector_custom_gui: runtime
                     .function(BRIDGE_TYPE, "ReadInspectorCustomGui")?,
                 dispatch_inspector_custom_gui_events: runtime
@@ -425,6 +487,27 @@ impl EditorGuiFfi {
         Ok((snap.valid != 0).then_some(snap))
     }
 
+    pub fn read_multi_transform(
+        &self,
+        go_ids: &[i32],
+    ) -> Result<Option<NativeMultiTransformSnapshot>> {
+        if go_ids.is_empty() {
+            return Ok(None);
+        }
+        let mut snap = NativeMultiTransformSnapshot::default();
+        let rc = unsafe {
+            (self.read_multi_transform)(
+                go_ids.as_ptr(),
+                go_ids.len().min(i32::MAX as usize) as i32,
+                &mut snap,
+            )
+        };
+        if rc != 0 {
+            bail!("EditorGuiNativeBridge.ReadMultiTransform returned {rc}");
+        }
+        Ok((snap.valid != 0).then_some(snap))
+    }
+
     pub fn read_component_properties(&self, instance_id: i32) -> Result<Vec<NativeSerializedProp>> {
         let mut ptr = std::ptr::null_mut();
         let mut len = 0i32;
@@ -436,6 +519,34 @@ impl EditorGuiFfi {
             bail!("EditorGuiNativeBridge.ReadComponentProperties returned {rc}");
         }
         self.take_buffer(ptr, len, decode_component_properties)
+    }
+
+    pub fn read_component_properties_multi(
+        &self,
+        instance_ids: &[i32],
+        debug_mode: bool,
+    ) -> Result<NativePropBlock> {
+        if instance_ids.is_empty() {
+            return Ok(NativePropBlock::default());
+        }
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let rc = unsafe {
+            (self.read_component_properties_multi)(
+                instance_ids.as_ptr(),
+                instance_ids.len().min(i32::MAX as usize) as i32,
+                u8::from(debug_mode),
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.ReadComponentPropertiesMulti returned {rc}");
+        }
+        self.take_buffer(ptr, len, decode_component_properties_block)
     }
 
     pub fn read_inspector_custom_gui(&self, instance_id: i32) -> Result<NativeGuiStreamSnapshot> {
@@ -609,6 +720,16 @@ impl<'a> BinReader<'a> {
 
     fn read_u8(&mut self) -> Result<u8> {
         Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let b = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32> {
+        let b = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn read_i32(&mut self) -> Result<i32> {
@@ -870,14 +991,50 @@ pub fn decode_asset_list(bytes: &[u8]) -> Result<Vec<NativeAssetEntry>> {
 }
 
 pub fn decode_component_properties(bytes: &[u8]) -> Result<Vec<NativeSerializedProp>> {
+    Ok(decode_component_properties_block(bytes)?.props)
+}
+
+pub fn decode_component_properties_block(bytes: &[u8]) -> Result<NativePropBlock> {
     if bytes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(NativePropBlock::default());
     }
     let mut r = BinReader::new(bytes);
     let magic = r.read_u32()?;
+    if magic == MAGIC_PROPS_V1 {
+        let count = r.read_u32()? as usize;
+        let mut props = Vec::with_capacity(count.min(512));
+        for _ in 0..count {
+            let property_path = r.read_str()?;
+            let name = r.read_str()?;
+            let property_type = r.read_str()?;
+            let type_name = r.read_str()?;
+            let is_array = r.read_u8()? != 0;
+            let value = r.read_value(0)?;
+            props.push(NativeSerializedProp {
+                property_path,
+                name,
+                property_type,
+                type_name,
+                is_array,
+                value,
+                ..Default::default()
+            });
+        }
+        return Ok(NativePropBlock {
+            target_count: 1,
+            props,
+            ..Default::default()
+        });
+    }
     if magic != MAGIC_PROPS {
         bail!("invalid component properties binary magic: 0x{magic:08x}");
     }
+
+    let target_count = r.read_u32()?;
+    let primary_instance_id = r.read_i32()?;
+    let primary_local_file_id = r.read_i64()?;
+    let block_flags = r.read_u8()?;
+    let is_debug_mode = (block_flags & 1) != 0;
     let count = r.read_u32()? as usize;
     let mut props = Vec::with_capacity(count.min(512));
     for _ in 0..count {
@@ -885,18 +1042,107 @@ pub fn decode_component_properties(bytes: &[u8]) -> Result<Vec<NativeSerializedP
         let name = r.read_str()?;
         let property_type = r.read_str()?;
         let type_name = r.read_str()?;
-        let is_array = r.read_u8()? != 0;
+        let prop_flags = r.read_u8()?;
+        let attr_mask = r.read_u16()?;
+
+        let mut headers = Vec::new();
+        if (attr_mask & (1 << 0)) != 0 {
+            let h_count = r.read_u16()? as usize;
+            headers.reserve(h_count.min(16));
+            for _ in 0..h_count {
+                headers.push(r.read_str()?);
+            }
+        }
+        let space_height = if (attr_mask & (1 << 1)) != 0 {
+            Some(r.read_f32()?)
+        } else {
+            None
+        };
+        let tooltip = if (attr_mask & (1 << 2)) != 0 {
+            Some(r.read_str()?)
+        } else {
+            None
+        };
+        let range = if (attr_mask & (1 << 3)) != 0 {
+            let min = r.read_f32()?;
+            let max = r.read_f32()?;
+            Some((min, max))
+        } else {
+            None
+        };
+        let min_value = if (attr_mask & (1 << 4)) != 0 {
+            Some(r.read_f32()?)
+        } else {
+            None
+        };
+        let text_area = if (attr_mask & (1 << 5)) != 0 {
+            let min_lines = r.read_i32()?;
+            let max_lines = r.read_i32()?;
+            Some((min_lines, max_lines))
+        } else {
+            None
+        };
+        let color_usage = if (attr_mask & (1 << 6)) != 0 {
+            let cu_flags = r.read_u8()?;
+            Some(((cu_flags & 1) != 0, (cu_flags & 2) != 0))
+        } else {
+            None
+        };
+        let formerly_serialized_as = if (attr_mask & (1 << 7)) != 0 {
+            Some(r.read_str()?)
+        } else {
+            None
+        };
+        let (managed_ref_base_type, managed_ref_current_type) = if (attr_mask & (1 << 8)) != 0 {
+            let base = r.read_str()?;
+            let cur = r.read_str()?;
+            (
+                (!base.is_empty()).then_some(base),
+                (!cur.is_empty()).then_some(cur),
+            )
+        } else {
+            (None, None)
+        };
+        let inspector_name = if (attr_mask & (1 << 9)) != 0 {
+            Some(r.read_str()?)
+        } else {
+            None
+        };
+
         let value = r.read_value(0)?;
         props.push(NativeSerializedProp {
             property_path,
             name,
             property_type,
             type_name,
-            is_array,
+            is_array: (prop_flags & (1 << 0)) != 0,
+            has_multiple_different_values: (prop_flags & (1 << 1)) != 0,
+            is_hidden_in_inspector: (prop_flags & (1 << 2)) != 0,
+            is_flags_enum: (prop_flags & (1 << 3)) != 0,
+            is_serialize_reference: (prop_flags & (1 << 4)) != 0,
+            is_read_only: (prop_flags & (1 << 5)) != 0,
+            is_delayed: (prop_flags & (1 << 6)) != 0,
+            headers,
+            space_height,
+            tooltip,
+            range,
+            min_value,
+            text_area,
+            color_usage,
+            formerly_serialized_as,
+            managed_ref_base_type,
+            managed_ref_current_type,
+            inspector_name,
             value,
         });
     }
-    Ok(props)
+    Ok(NativePropBlock {
+        target_count,
+        primary_instance_id,
+        primary_local_file_id,
+        is_debug_mode,
+        props,
+    })
 }
 
 pub fn decode_gui_stream(bytes: &[u8]) -> Result<NativeGuiStreamSnapshot> {
@@ -1389,7 +1635,7 @@ mod tests {
         assert_eq!(assets[0].short_type, "Material");
 
         let mut pbuf = Vec::new();
-        pbuf.extend_from_slice(&MAGIC_PROPS.to_le_bytes());
+        pbuf.extend_from_slice(&MAGIC_PROPS_V1.to_le_bytes());
         pbuf.extend_from_slice(&1u32.to_le_bytes());
         push_str(&mut pbuf, "m_Speed");
         push_str(&mut pbuf, "m_Speed");
@@ -1398,9 +1644,49 @@ mod tests {
         pbuf.push(0);
         pbuf.push(VAL_F64);
         pbuf.extend_from_slice(&4.5f64.to_le_bytes());
-        let props = decode_component_properties(&pbuf).expect("decode props");
+        let props = decode_component_properties(&pbuf).expect("decode props v1");
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].value.as_f64(), Some(4.5));
+
+        // UBP2 full attribute metadata + mixed value + debug header round-trip
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(&MAGIC_PROPS.to_le_bytes());
+        p2.extend_from_slice(&2u32.to_le_bytes()); // target_count
+        p2.extend_from_slice(&42i32.to_le_bytes()); // primary_instance_id
+        p2.extend_from_slice(&11400000i64.to_le_bytes()); // primary_local_file_id
+        p2.push(1); // debug_mode = true
+        p2.extend_from_slice(&1u32.to_le_bytes()); // 1 prop
+        push_str(&mut p2, "health");
+        push_str(&mut p2, "health");
+        push_str(&mut p2, "Float");
+        push_str(&mut p2, "float");
+        p2.push((1 << 1) | (1 << 2)); // mixed | hidden
+        let attr_mask: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+        p2.extend_from_slice(&attr_mask.to_le_bytes());
+        p2.extend_from_slice(&1u16.to_le_bytes()); // 1 header
+        push_str(&mut p2, "Combat");
+        p2.extend_from_slice(&12.0f32.to_le_bytes()); // space
+        push_str(&mut p2, "Current HP");
+        p2.extend_from_slice(&0.0f32.to_le_bytes()); // range min
+        p2.extend_from_slice(&100.0f32.to_le_bytes()); // range max
+        p2.extend_from_slice(&0.0f32.to_le_bytes()); // min
+        p2.push(VAL_F64);
+        p2.extend_from_slice(&75.0f64.to_le_bytes());
+        let block = decode_component_properties_block(&p2).expect("decode props v2");
+        assert_eq!(block.target_count, 2);
+        assert_eq!(block.primary_instance_id, 42);
+        assert_eq!(block.primary_local_file_id, 11400000);
+        assert!(block.is_debug_mode);
+        assert_eq!(block.props.len(), 1);
+        let p = &block.props[0];
+        assert!(p.has_multiple_different_values);
+        assert!(p.is_hidden_in_inspector);
+        assert_eq!(p.headers, vec!["Combat"]);
+        assert_eq!(p.space_height, Some(12.0));
+        assert_eq!(p.tooltip.as_deref(), Some("Current HP"));
+        assert_eq!(p.range, Some((0.0, 100.0)));
+        assert_eq!(p.min_value, Some(0.0));
+        assert_eq!(p.value.as_f64(), Some(75.0));
 
         let mut wbuf = Vec::new();
         wbuf.extend_from_slice(&MAGIC_WINDOWS.to_le_bytes());

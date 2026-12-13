@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -30,7 +31,7 @@ public static unsafe partial class EditorGuiNativeBridge
 {
     const uint MagicHierarchy = 0x31484255; // "UBH1"
     const uint MagicAssets = 0x31414255;    // "UBA1"
-    const uint MagicProps = 0x31504255;     // "UBP1"
+    const uint MagicProps = 0x32504255;     // "UBP2"
     const uint MagicGuiStream = 0x31474255; // "UBG1"
     const uint MagicWindows = 0x31574255;   // "UBW1"
     const uint MagicEvents = 0x56454255;    // "UBEV"
@@ -74,6 +75,13 @@ public static unsafe partial class EditorGuiNativeBridge
         ComponentReorder = 58,
         PropertySet = 59,
         UiCreate = 60,
+        ComponentReset = 61,
+        ComponentPasteAsNew = 62,
+        ComponentCatalogGet = 63,
+        MultiPropertySet = 64,
+        ObjectIconSet = 65,
+        FindReferencesInScene = 66,
+        ColliderEditSet = 67,
 
         PrefabInstantiate = 70,
         PrefabCreate = 71,
@@ -155,6 +163,23 @@ public static unsafe partial class EditorGuiNativeBridge
         public float LocalScaleX, LocalScaleY, LocalScaleZ;
         public float WorldPosX, WorldPosY, WorldPosZ;
         public float WorldEulerX, WorldEulerY, WorldEulerZ;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NativeMultiTransformSnapshot
+    {
+        public byte Valid;
+        public byte PosMixed;
+        public byte RotMixed;
+        public byte ScaleMixed;
+        public float LocalPosX, LocalPosY, LocalPosZ;
+        public float LocalEulerX, LocalEulerY, LocalEulerZ;
+        public float LocalScaleX, LocalScaleY, LocalScaleZ;
+        public uint StaticFlagsAnd;
+        public uint StaticFlagsOr;
+        public long PrimaryLocalFileId;
+        public int PrimaryInstanceId;
+        public int IconPresetId;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -596,51 +621,406 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    // ── 4. Component SerializedProperties (binary "UBP1", tagged values, zero JSON) ─────────────
+    static long GetLocalFileId(Object? obj)
+    {
+        if (obj == null || obj.m_Destroyed) return 0;
+        if (SceneRegistry.TryGetFileId(obj, out _, out long sceneFileId) && sceneFileId != 0)
+            return sceneFileId;
+        if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(obj, out _, out long assetFileId) && assetFileId != 0)
+            return assetFileId;
+        return 0;
+    }
 
     [UnmanagedCallersOnly]
-    public static int ReadComponentProperties(int instanceId, byte** outPtr, int* outLen)
+    public static int ReadMultiTransform(int* goIds, int count, NativeMultiTransformSnapshot* outSnap) =>
+        ReadMultiTransformCore(goIds, count, outSnap);
+
+    internal static int ReadMultiTransformCore(int* goIds, int count, NativeMultiTransformSnapshot* outSnap)
+    {
+        if (outSnap == null) return 1;
+        *outSnap = default;
+        outSnap->IconPresetId = -1;
+        if (goIds == null || count <= 0) return 0;
+        try
+        {
+            var gos = new List<GameObject>(Math.Min(count, 64));
+            for (int i = 0; i < count; i++)
+            {
+                var obj = ObjectRegistry.FindById(goIds[i]);
+                GameObject? go = obj switch
+                {
+                    GameObject g when !g.m_Destroyed => g,
+                    Component c when !c.m_Destroyed && c.m_GameObject != null && !c.m_GameObject.m_Destroyed => c.m_GameObject,
+                    _ => null,
+                };
+                if (go != null && go.m_Transform != null && !go.m_Transform.m_Destroyed)
+                    gos.Add(go);
+            }
+            if (gos.Count == 0) return 0;
+
+            var first = gos[0];
+            var tr0 = first.m_Transform!;
+            Vector3 lp0 = tr0.localPosition;
+            Vector3 le0 = tr0.localEulerAngles;
+            Vector3 ls0 = tr0.localScale;
+            uint flagsAnd = first.m_StaticEditorFlags;
+            uint flagsOr = first.m_StaticEditorFlags;
+            int iconPreset = GetObjectIconPresetId(first);
+            byte posMixed = 0, rotMixed = 0, scaleMixed = 0;
+
+            for (int i = 1; i < gos.Count; i++)
+            {
+                var g = gos[i];
+                var tr = g.m_Transform!;
+                Vector3 lp = tr.localPosition;
+                Vector3 le = tr.localEulerAngles;
+                Vector3 ls = tr.localScale;
+                if (MathF.Abs(lp.x - lp0.x) > 1e-4f) posMixed |= 1;
+                if (MathF.Abs(lp.y - lp0.y) > 1e-4f) posMixed |= 2;
+                if (MathF.Abs(lp.z - lp0.z) > 1e-4f) posMixed |= 4;
+                if (MathF.Abs(Mathf.DeltaAngle(le.x, le0.x)) > 1e-3f) rotMixed |= 1;
+                if (MathF.Abs(Mathf.DeltaAngle(le.y, le0.y)) > 1e-3f) rotMixed |= 2;
+                if (MathF.Abs(Mathf.DeltaAngle(le.z, le0.z)) > 1e-3f) rotMixed |= 4;
+                if (MathF.Abs(ls.x - ls0.x) > 1e-4f) scaleMixed |= 1;
+                if (MathF.Abs(ls.y - ls0.y) > 1e-4f) scaleMixed |= 2;
+                if (MathF.Abs(ls.z - ls0.z) > 1e-4f) scaleMixed |= 4;
+                flagsAnd &= g.m_StaticEditorFlags;
+                flagsOr |= g.m_StaticEditorFlags;
+                int p = GetObjectIconPresetId(g);
+                if (p != iconPreset) iconPreset = -2;
+            }
+
+            outSnap->Valid = 1;
+            outSnap->PosMixed = posMixed;
+            outSnap->RotMixed = rotMixed;
+            outSnap->ScaleMixed = scaleMixed;
+            outSnap->LocalPosX = lp0.x; outSnap->LocalPosY = lp0.y; outSnap->LocalPosZ = lp0.z;
+            outSnap->LocalEulerX = le0.x; outSnap->LocalEulerY = le0.y; outSnap->LocalEulerZ = le0.z;
+            outSnap->LocalScaleX = ls0.x; outSnap->LocalScaleY = ls0.y; outSnap->LocalScaleZ = ls0.z;
+            outSnap->StaticFlagsAnd = flagsAnd;
+            outSnap->StaticFlagsOr = flagsOr;
+            outSnap->PrimaryLocalFileId = GetLocalFileId(first);
+            outSnap->PrimaryInstanceId = first.GetInstanceID();
+            outSnap->IconPresetId = iconPreset;
+            return 0;
+        }
+        catch (Exception e)
+        {
+            Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadMultiTransform failed: {e}");
+            return 1;
+        }
+    }
+
+    // ── 4. Component SerializedProperties (binary "UBP2", attributes + multi-object, zero JSON) ─
+
+    sealed class FieldAttrMeta
+    {
+        public string[]? Headers;
+        public bool HasSpace;
+        public float SpaceHeight;
+        public string? Tooltip;
+        public bool HasRange;
+        public float RangeMin;
+        public float RangeMax;
+        public bool HasMin;
+        public float MinValue;
+        public bool HasTextArea;
+        public int TextAreaMinLines;
+        public int TextAreaMaxLines;
+        public bool HasColorUsage;
+        public bool ColorShowAlpha = true;
+        public bool ColorHdr;
+        public bool HideInInspector;
+        public bool IsDelayed;
+        public bool IsSerializeReference;
+        public string? FormerlySerializedAs;
+        public string? InspectorName;
+        public string? SerializeRefBaseType;
+    }
+
+    sealed class EnumMetaEntry
+    {
+        public bool IsFlags;
+        public long[] Values = Array.Empty<long>();
+    }
+
+    static readonly ConditionalWeakTable<FieldInfo, FieldAttrMeta> s_FieldAttrCache = new();
+    static readonly ConditionalWeakTable<Type, EnumMetaEntry> s_EnumMetaCache = new();
+
+    static FieldAttrMeta? GetFieldAttrMeta(FieldInfo? fi)
+    {
+        if (fi == null) return null;
+        if (s_FieldAttrCache.TryGetValue(fi, out var cached))
+            return cached;
+
+        var meta = new FieldAttrMeta();
+        List<string>? headers = null;
+        object[] attrs;
+        try { attrs = fi.GetCustomAttributes(inherit: true); }
+        catch { attrs = Array.Empty<object>(); }
+
+        for (int i = 0; i < attrs.Length; i++)
+        {
+            switch (attrs[i])
+            {
+                case HeaderAttribute h:
+                    headers ??= new List<string>(2);
+                    headers.Add(h.header ?? "");
+                    break;
+                case SpaceAttribute sp:
+                    meta.HasSpace = true;
+                    meta.SpaceHeight += MathF.Max(0f, sp.height);
+                    break;
+                case TooltipAttribute tt:
+                    meta.Tooltip = tt.tooltip ?? "";
+                    break;
+                case RangeAttribute rng:
+                    meta.HasRange = true;
+                    meta.RangeMin = rng.min;
+                    meta.RangeMax = rng.max;
+                    break;
+                case MinAttribute mn:
+                    meta.HasMin = true;
+                    meta.MinValue = mn.min;
+                    break;
+                case TextAreaAttribute ta:
+                    meta.HasTextArea = true;
+                    meta.TextAreaMinLines = Math.Clamp(ta.minLines, 1, 32);
+                    meta.TextAreaMaxLines = Math.Clamp(Math.Max(ta.minLines, ta.maxLines), 1, 64);
+                    break;
+                case MultilineAttribute ml:
+                    if (!meta.HasTextArea)
+                    {
+                        meta.HasTextArea = true;
+                        int lines = Math.Clamp(ml.lines, 1, 32);
+                        meta.TextAreaMinLines = lines;
+                        meta.TextAreaMaxLines = lines;
+                    }
+                    break;
+                case ColorUsageAttribute cu:
+                    meta.HasColorUsage = true;
+                    meta.ColorShowAlpha = cu.showAlpha;
+                    meta.ColorHdr = cu.hdr;
+                    break;
+                case HideInInspector:
+                    meta.HideInInspector = true;
+                    break;
+                case DelayedAttribute:
+                    meta.IsDelayed = true;
+                    break;
+                case SerializeReference:
+                    meta.IsSerializeReference = true;
+                    meta.SerializeRefBaseType = fi.FieldType.FullName ?? fi.FieldType.Name;
+                    break;
+                case UnityEngine.Serialization.FormerlySerializedAsAttribute fsa:
+                    meta.FormerlySerializedAs ??= fsa.oldName;
+                    break;
+                case InspectorNameAttribute ina:
+                    meta.InspectorName = ina.displayName;
+                    break;
+            }
+        }
+        if (headers != null && headers.Count > 0)
+            meta.Headers = headers.ToArray();
+        s_FieldAttrCache.AddOrUpdate(fi, meta);
+        return meta;
+    }
+
+    static (bool IsFlags, long[] Values) GetEnumMeta(Type? enumType)
+    {
+        if (enumType == null || !enumType.IsEnum)
+            return (false, Array.Empty<long>());
+        if (s_EnumMetaCache.TryGetValue(enumType, out var cached))
+            return (cached.IsFlags, cached.Values);
+        bool isFlags = enumType.IsDefined(typeof(FlagsAttribute), false);
+        var fields = enumType.GetFields(BindingFlags.Public | BindingFlags.Static);
+        var vals = new long[fields.Length];
+        for (int i = 0; i < fields.Length; i++)
+        {
+            try { vals[i] = Convert.ToInt64(fields[i].GetRawConstantValue()); }
+            catch { vals[i] = i; }
+        }
+        var entry = new EnumMetaEntry { IsFlags = isFlags, Values = vals };
+        s_EnumMetaCache.AddOrUpdate(enumType, entry);
+        return (entry.IsFlags, entry.Values);
+    }
+
+    [UnmanagedCallersOnly]
+    public static int ReadComponentProperties(int instanceId, byte** outPtr, int* outLen) =>
+        ReadComponentPropertiesMultiCore(&instanceId, 1, 0, outPtr, outLen);
+
+    [UnmanagedCallersOnly]
+    public static int ReadComponentPropertiesMulti(int* instanceIds, int count, byte debugMode, byte** outPtr, int* outLen) =>
+        ReadComponentPropertiesMultiCore(instanceIds, count, debugMode, outPtr, outLen);
+
+    internal static byte[] ReadComponentPropertiesBytesForTests(int[] instanceIds, bool debugMode = false)
+    {
+        byte* outPtr = null;
+        int outLen = 0;
+        int rc;
+        fixed (int* p = instanceIds)
+            rc = ReadComponentPropertiesMultiCore(p, instanceIds.Length, debugMode ? (byte)1 : (byte)0, &outPtr, &outLen);
+        if (rc != 0) throw new InvalidOperationException($"ReadComponentPropertiesMulti returned {rc}");
+        try
+        {
+            if (outPtr == null || outLen <= 0) return Array.Empty<byte>();
+            var copy = new byte[outLen];
+            new ReadOnlySpan<byte>(outPtr, outLen).CopyTo(copy);
+            return copy;
+        }
+        finally { FreeBufferCore(outPtr); }
+    }
+
+    static int ReadComponentPropertiesMultiCore(int* instanceIds, int count, byte debugMode, byte** outPtr, int* outLen)
     {
         if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
         *outLen = 0;
+        if (instanceIds == null || count <= 0) return 0;
         try
         {
-            var target = ObjectRegistry.FindById(instanceId);
-            if (target == null || target.m_Destroyed)
+            var targets = new List<Object>(Math.Min(count, 64));
+            for (int i = 0; i < count; i++)
+            {
+                var obj = ObjectRegistry.FindById(instanceIds[i]);
+                if (obj != null && !obj.m_Destroyed)
+                    targets.Add(obj);
+            }
+            if (targets.Count == 0)
                 return 0;
 
-            using var so = new SerializedObject(target);
+            bool isDebug = debugMode != 0;
+            var targetArr = targets.ToArray();
+            using var so = new SerializedObject(targetArr);
             so.Update();
-            var props = new List<(string path, string name, string propType, string typeName, bool isArray, SerializedProperty prop)>();
+
+            var props = new List<SerializedProperty>(32);
             var it = so.GetIterator();
             bool enterChildren = true;
-            while (it.NextVisible(enterChildren))
+            if (isDebug)
             {
-                enterChildren = false;
-                props.Add((
-                    it.propertyPath ?? "",
-                    it.name ?? "",
-                    it.propertyType.ToString(),
-                    it.type ?? "",
-                    it.isArray && it.propertyType != SerializedPropertyType.String,
-                    it.Copy()));
+                while (it.Next(enterChildren))
+                {
+                    enterChildren = false;
+                    if (it.depth != 0) continue;
+                    props.Add(it.Copy());
+                }
+            }
+            else
+            {
+                while (it.NextVisible(enterChildren))
+                {
+                    enterChildren = false;
+                    props.Add(it.Copy());
+                }
             }
 
+            var primary = targetArr[0];
             s_Scratch.SetLength(0);
             using (var w = new BinaryWriter(s_Scratch, Encoding.UTF8, leaveOpen: true))
             {
                 w.Write(MagicProps);
+                w.Write((uint)targetArr.Length);
+                w.Write(primary.GetInstanceID());
+                w.Write(GetLocalFileId(primary));
+                w.Write(isDebug ? (byte)1 : (byte)0);
                 w.Write((uint)props.Count);
+
                 for (int i = 0; i < props.Count; i++)
                 {
                     var p = props[i];
-                    WriteUtf8(w, p.path);
-                    WriteUtf8(w, p.name);
-                    WriteUtf8(w, p.propType);
-                    WriteUtf8(w, p.typeName);
-                    w.Write(p.isArray ? (byte)1 : (byte)0);
-                    WriteSerializedPropertyValue(w, p.prop);
+                    var node = p.UnboundNode;
+                    var fi = SerializedTree.DeclaringFieldOf(node);
+                    var meta = GetFieldAttrMeta(fi);
+                    bool isArray = p.isArray && p.propertyType != SerializedPropertyType.String;
+                    bool isMixed = targetArr.Length > 1 && p.hasMultipleDifferentValues;
+                    bool isHidden = (node != null && node.Hidden) || (meta != null && meta.HideInInspector);
+                    var enumClrType = node?.ClrType ?? fi?.FieldType;
+                    var (isFlagsEnum, _) = p.propertyType == SerializedPropertyType.Enum
+                        ? GetEnumMeta(enumClrType)
+                        : (false, Array.Empty<long>());
+                    bool isSerializeRef = p.propertyType == SerializedPropertyType.ManagedReference
+                        || (meta != null && meta.IsSerializeReference);
+                    bool isReadOnly = node != null && node.ReadOnly;
+                    bool isDelayed = meta != null && meta.IsDelayed;
+
+                    byte propFlags = 0;
+                    if (isArray) propFlags |= 1 << 0;
+                    if (isMixed) propFlags |= 1 << 1;
+                    if (isHidden) propFlags |= 1 << 2;
+                    if (isFlagsEnum) propFlags |= 1 << 3;
+                    if (isSerializeRef) propFlags |= 1 << 4;
+                    if (isReadOnly) propFlags |= 1 << 5;
+                    if (isDelayed) propFlags |= 1 << 6;
+
+                    ushort attrMask = 0;
+                    if (meta?.Headers is { Length: > 0 }) attrMask |= 1 << 0;
+                    if (meta is { HasSpace: true }) attrMask |= 1 << 1;
+                    if (!string.IsNullOrEmpty(meta?.Tooltip)) attrMask |= 1 << 2;
+                    if (meta is { HasRange: true }) attrMask |= 1 << 3;
+                    if (meta is { HasMin: true }) attrMask |= 1 << 4;
+                    if (meta is { HasTextArea: true }) attrMask |= 1 << 5;
+                    if (meta is { HasColorUsage: true }) attrMask |= 1 << 6;
+                    if (!string.IsNullOrEmpty(meta?.FormerlySerializedAs)) attrMask |= 1 << 7;
+                    if (isSerializeRef) attrMask |= 1 << 8;
+                    if (!string.IsNullOrEmpty(meta?.InspectorName)) attrMask |= 1 << 9;
+
+                    WriteUtf8(w, p.propertyPath ?? "");
+                    WriteUtf8(w, p.name ?? "");
+                    WriteUtf8(w, p.propertyType.ToString());
+                    WriteUtf8(w, p.type ?? "");
+                    w.Write(propFlags);
+                    w.Write(attrMask);
+
+                    if ((attrMask & (1 << 0)) != 0)
+                    {
+                        var headers = meta!.Headers!;
+                        w.Write((ushort)headers.Length);
+                        for (int h = 0; h < headers.Length; h++)
+                            WriteUtf8(w, headers[h]);
+                    }
+                    if ((attrMask & (1 << 1)) != 0)
+                        w.Write(meta!.SpaceHeight);
+                    if ((attrMask & (1 << 2)) != 0)
+                        WriteUtf8(w, meta!.Tooltip);
+                    if ((attrMask & (1 << 3)) != 0)
+                    {
+                        w.Write(meta!.RangeMin);
+                        w.Write(meta.RangeMax);
+                    }
+                    if ((attrMask & (1 << 4)) != 0)
+                        w.Write(meta!.MinValue);
+                    if ((attrMask & (1 << 5)) != 0)
+                    {
+                        w.Write(meta!.TextAreaMinLines);
+                        w.Write(meta.TextAreaMaxLines);
+                    }
+                    if ((attrMask & (1 << 6)) != 0)
+                    {
+                        byte cuFlags = 0;
+                        if (meta!.ColorShowAlpha) cuFlags |= 1;
+                        if (meta.ColorHdr) cuFlags |= 2;
+                        w.Write(cuFlags);
+                    }
+                    if ((attrMask & (1 << 7)) != 0)
+                        WriteUtf8(w, meta!.FormerlySerializedAs);
+                    if ((attrMask & (1 << 8)) != 0)
+                    {
+                        string baseType = meta?.SerializeRefBaseType
+                            ?? p.managedReferenceFieldTypename
+                            ?? fi?.FieldType.FullName
+                            ?? node?.ClrType?.FullName
+                            ?? "";
+                        string curType = p.managedReferenceFullTypename;
+                        if (string.IsNullOrEmpty(curType) && node?.Value != null)
+                            curType = node.Value.GetType().FullName ?? node.Value.GetType().Name;
+                        WriteUtf8(w, baseType);
+                        WriteUtf8(w, curType ?? "");
+                    }
+                    if ((attrMask & (1 << 9)) != 0)
+                        WriteUtf8(w, meta!.InspectorName);
+
+                    WriteSerializedPropertyValue(w, p);
                 }
                 w.Flush();
             }
@@ -649,7 +1029,7 @@ public static unsafe partial class EditorGuiNativeBridge
         }
         catch (Exception e)
         {
-            Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadComponentProperties failed: {e}");
+            Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadComponentPropertiesMulti failed: {e}");
             return 1;
         }
     }
@@ -714,8 +1094,12 @@ public static unsafe partial class EditorGuiNativeBridge
                 int idx = prop.enumValueIndex;
                 string? name = (names != null && idx >= 0 && idx < names.Length) ? names[idx] : null;
                 bool hasNames = names != null && names.Length > 0;
+                var enumType = prop.UnboundNode?.ClrType ?? SerializedTree.DeclaringFieldOf(prop.UnboundNode)?.FieldType;
+                var (_, enumVals) = GetEnumMeta(enumType);
+                bool hasVals = hasNames && enumVals.Length == names!.Length;
+                uint fieldCount = 3u + (hasNames ? 1u : 0u) + (hasVals ? 1u : 0u);
                 w.Write(ValObject);
-                w.Write((uint)(hasNames ? 4 : 3));
+                w.Write(fieldCount);
                 WriteKVI64(w, "index", idx);
                 WriteKVI64(w, "value", prop.intValue);
                 WriteUtf8(w, "name");
@@ -730,6 +1114,17 @@ public static unsafe partial class EditorGuiNativeBridge
                     {
                         w.Write(ValString);
                         WriteUtf8(w, names[i] ?? "");
+                    }
+                }
+                if (hasVals)
+                {
+                    WriteUtf8(w, "enumValues");
+                    w.Write(ValArray);
+                    w.Write((uint)enumVals.Length);
+                    for (int i = 0; i < enumVals.Length; i++)
+                    {
+                        w.Write(ValI64);
+                        w.Write(enumVals[i]);
                     }
                 }
                 break;
@@ -2074,6 +2469,13 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.ComponentReorder => OpComponentReorder(req, ref pos),
         GuiOp.PropertySet => OpPropertySet(req, ref pos),
         GuiOp.UiCreate => OpUiCreate(req, ref pos),
+        GuiOp.ComponentReset => OpComponentReset(req, ref pos),
+        GuiOp.ComponentPasteAsNew => OpComponentPasteAsNew(req, ref pos),
+        GuiOp.ComponentCatalogGet => OpComponentCatalogGet(),
+        GuiOp.MultiPropertySet => OpMultiPropertySet(req, ref pos),
+        GuiOp.ObjectIconSet => OpObjectIconSet(req, ref pos),
+        GuiOp.FindReferencesInScene => OpFindReferencesInScene(req, ref pos),
+        GuiOp.ColliderEditSet => OpColliderEditSet(req, ref pos),
 
         // Prefabs
         GuiOp.PrefabInstantiate => OpPrefabInstantiate(req, ref pos),

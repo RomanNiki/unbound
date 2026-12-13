@@ -748,6 +748,32 @@ public static unsafe partial class EditorGuiNativeBridge
         int? siblingIdx = ReadOptI32(req, ref pos);
         string? undoName = ReadOptStr(req, ref pos);
 
+        List<string>? extraIds = null;
+        uint staticSetMask = 0;
+        uint staticClearMask = 0;
+        bool applyToChildren = false;
+        if (pos < req.Length)
+        {
+            extraIds = ReadStrList(req, ref pos);
+            staticSetMask = ReadU32(req, ref pos);
+            staticClearMask = ReadU32(req, ref pos);
+            applyToChildren = ReadBool(req, ref pos);
+        }
+
+        var targets = new List<GameObject>(1 + (extraIds?.Count ?? 0)) { go };
+        if (extraIds != null)
+        {
+            var seenIds = new HashSet<int> { go.GetInstanceID() };
+            for (int i = 0; i < extraIds.Count; i++)
+            {
+                var other = RequireGameObjectHandle(extraIds[i], "extraIds");
+                if (IsObjectInReadOnlyPrefabStage(other))
+                    throw new GuiOpError("read_only", "Cannot modify objects inside a read-only Model Asset preview.");
+                if (seenIds.Add(other.GetInstanceID()))
+                    targets.Add(other);
+            }
+        }
+
         GameObject? newParent = null;
         var stageRoot = ActiveStageRoot;
         if (parentMode != 0 && stageRoot != null)
@@ -773,22 +799,66 @@ public static unsafe partial class EditorGuiNativeBridge
         if (tag != null && !UnityEditorInternal.InternalEditorUtility.tags.Contains(tag))
             throw new GuiOpError("invalid_argument", $"Tag '{tag}' is not defined in TagManager.");
 
+        void ApplyRecursive(GameObject cur, Action<GameObject> action)
+        {
+            action(cur);
+            if (!applyToChildren) return;
+            var tr = cur.m_Transform;
+            if (tr == null) return;
+            for (int c = 0; c < tr.m_Children.Count; c++)
+            {
+                var childGo = tr.m_Children[c]?.m_GameObject;
+                if (childGo != null && !childGo.m_Destroyed)
+                    ApplyRecursive(childGo, action);
+            }
+        }
+
         int undoGroup = BeginGuiUndo(undoName, "Modify GameObject");
         try
         {
-            Undo.RecordObject(go, EffectiveGuiUndoName(undoName, "Modify GameObject"));
-            if (newName != null) go.name = newName;
-            if (active.HasValue) go.SetActive(active.Value);
-            if (tag != null) go.tag = tag;
-            if (layer.HasValue) go.layer = Math.Clamp(layer.Value, 0, 31);
-            if (isStatic.HasValue) go.isStatic = isStatic.Value;
+            string effUndo = EffectiveGuiUndoName(undoName, "Modify GameObject");
+            for (int i = 0; i < targets.Count; i++)
+            {
+                var cur = targets[i];
+                Undo.RecordObject(cur, effUndo);
+                if (newName != null) cur.name = newName;
+                if (active.HasValue) cur.SetActive(active.Value);
+                if (tag != null) cur.tag = tag;
+                if (layer.HasValue)
+                {
+                    int clampedLayer = Math.Clamp(layer.Value, 0, 31);
+                    ApplyRecursive(cur, g =>
+                    {
+                        Undo.RecordObject(g, effUndo);
+                        g.layer = clampedLayer;
+                    });
+                }
+                if (isStatic.HasValue)
+                {
+                    bool stVal = isStatic.Value;
+                    ApplyRecursive(cur, g =>
+                    {
+                        Undo.RecordObject(g, effUndo);
+                        g.isStatic = stVal;
+                    });
+                }
+                if (staticSetMask != 0 || staticClearMask != 0)
+                {
+                    ApplyRecursive(cur, g =>
+                    {
+                        Undo.RecordObject(g, effUndo);
+                        g.m_StaticEditorFlags = (g.m_StaticEditorFlags | staticSetMask) & ~staticClearMask;
+                    });
+                }
+            }
             if (parentMode != 0)
                 Undo.SetTransformParent(go.transform, parentMode == 2 ? newParent!.transform : null, worldStays, "Reparent GameObject");
             if (siblingIdx.HasValue)
                 Undo.SetSiblingIndex(go.transform, siblingIdx.Value, "Reorder Sibling");
         }
         finally { EndGuiUndo(undoGroup); }
-        MarkObjectSceneDirty(go);
+        for (int i = 0; i < targets.Count; i++)
+            MarkObjectSceneDirty(targets[i]);
         return null;
     }
 
@@ -805,29 +875,68 @@ public static unsafe partial class EditorGuiNativeBridge
         Vector3? localScale = ReadOptVec3(req, ref pos);
         string? undoName = ReadOptStr(req, ref pos);
 
-        var t = go.transform;
+        List<string>? extraIds = null;
+        byte posMask = 7, rotMask = 7, scaleMask = 7;
+        if (pos < req.Length)
+        {
+            extraIds = ReadStrList(req, ref pos);
+            posMask = ReadU8(req, ref pos);
+            rotMask = ReadU8(req, ref pos);
+            scaleMask = ReadU8(req, ref pos);
+        }
+
+        var targets = new List<GameObject>(1 + (extraIds?.Count ?? 0)) { go };
+        if (extraIds != null)
+        {
+            var seenIds = new HashSet<int> { go.GetInstanceID() };
+            for (int i = 0; i < extraIds.Count; i++)
+            {
+                var other = RequireGameObjectHandle(extraIds[i], "extraIds");
+                if (IsObjectInReadOnlyPrefabStage(other))
+                    throw new GuiOpError("read_only", "Cannot edit Transform inside a read-only Model Asset preview.");
+                if (seenIds.Add(other.GetInstanceID()))
+                    targets.Add(other);
+            }
+        }
+
+        static Vector3 MergeAxis(Vector3 cur, Vector3 next, byte mask) => new Vector3(
+            (mask & 1) != 0 ? next.x : cur.x,
+            (mask & 2) != 0 ? next.y : cur.y,
+            (mask & 4) != 0 ? next.z : cur.z);
+
         bool localDefault = !string.Equals(space, "world", StringComparison.OrdinalIgnoreCase);
         int undoGroup = BeginGuiUndo(undoName, "Transform Set");
         try
         {
-            Undo.RecordObject(t, EffectiveGuiUndoName(undoName, "Transform Set"));
-            if (position.HasValue)
+            string effUndo = EffectiveGuiUndoName(undoName, "Transform Set");
+            for (int i = 0; i < targets.Count; i++)
             {
-                if (localDefault) t.localPosition = position.Value;
-                else t.position = position.Value;
+                var t = targets[i].transform;
+                Undo.RecordObject(t, effUndo);
+                if (position.HasValue)
+                {
+                    if (localDefault) t.localPosition = MergeAxis(t.localPosition, position.Value, posMask);
+                    else t.position = MergeAxis(t.position, position.Value, posMask);
+                }
+                if (localPosition.HasValue)
+                    t.localPosition = MergeAxis(t.localPosition, localPosition.Value, posMask);
+                if (eulerAngles.HasValue)
+                {
+                    if (localDefault) t.localEulerAngles = MergeAxis(t.localEulerAngles, eulerAngles.Value, rotMask);
+                    else t.eulerAngles = MergeAxis(t.eulerAngles, eulerAngles.Value, rotMask);
+                }
+                if (localEulerAngles.HasValue)
+                    t.localEulerAngles = MergeAxis(t.localEulerAngles, localEulerAngles.Value, rotMask);
+                if (localScale.HasValue)
+                    t.localScale = MergeAxis(t.localScale, localScale.Value, scaleMask);
             }
-            if (localPosition.HasValue) t.localPosition = localPosition.Value;
-            if (eulerAngles.HasValue)
-            {
-                if (localDefault) t.localEulerAngles = eulerAngles.Value;
-                else t.eulerAngles = eulerAngles.Value;
-            }
-            if (localEulerAngles.HasValue) t.localEulerAngles = localEulerAngles.Value;
-            if (localScale.HasValue) t.localScale = localScale.Value;
         }
         finally { EndGuiUndo(undoGroup); }
-        PrefabUtility.RecordPrefabInstancePropertyModifications(t);
-        MarkObjectSceneDirty(go);
+        for (int i = 0; i < targets.Count; i++)
+        {
+            PrefabUtility.RecordPrefabInstancePropertyModifications(targets[i].transform);
+            MarkObjectSceneDirty(targets[i]);
+        }
         return null;
     }
 
@@ -837,18 +946,39 @@ public static unsafe partial class EditorGuiNativeBridge
         if (IsObjectInReadOnlyPrefabStage(go))
             throw new GuiOpError("read_only", "Cannot add components inside a read-only Model Asset preview.");
         string typeName = ReadUtf8(req, ref pos);
+        List<string>? extraIds = pos < req.Length ? ReadStrList(req, ref pos) : null;
+
         var type = ResolveManagedType(typeName, typeof(Component));
         if (type.IsAbstract)
             throw new GuiOpError("invalid_argument", $"Cannot add abstract component '{type.FullName}'.");
+
+        var targets = new List<GameObject>(1 + (extraIds?.Count ?? 0)) { go };
+        if (extraIds != null)
+        {
+            var seenIds = new HashSet<int> { go.GetInstanceID() };
+            for (int i = 0; i < extraIds.Count; i++)
+            {
+                var other = RequireGameObjectHandle(extraIds[i], "extraIds");
+                if (IsObjectInReadOnlyPrefabStage(other))
+                    throw new GuiOpError("read_only", "Cannot add components inside a read-only Model Asset preview.");
+                if (seenIds.Add(other.GetInstanceID()))
+                    targets.Add(other);
+            }
+        }
+
         int undoGroup = BeginGuiUndo(null, $"Add {type.Name}");
         try
         {
-            var comp = EditorSession.IsPlaying ? go.AddComponent(type) : Undo.AddComponent(go, type);
-            if (comp == null)
-                throw new GuiOpError("invalid_operation", $"Failed to add component '{type.FullName}'.");
+            for (int i = 0; i < targets.Count; i++)
+            {
+                var comp = EditorSession.IsPlaying ? targets[i].AddComponent(type) : Undo.AddComponent(targets[i], type);
+                if (comp == null)
+                    throw new GuiOpError("invalid_operation", $"Failed to add component '{type.FullName}'.");
+            }
         }
         finally { EndGuiUndo(undoGroup); }
-        MarkObjectSceneDirty(go);
+        for (int i = 0; i < targets.Count; i++)
+            MarkObjectSceneDirty(targets[i]);
         return null;
     }
 
@@ -1398,5 +1528,598 @@ public static unsafe partial class EditorGuiNativeBridge
         var t = TryFindUiType(fullName);
         if (t != null && typeof(Component).IsAssignableFrom(t))
             go.AddComponent(t);
+    }
+
+    // ── E011: ComponentReset, ComponentPasteAsNew, ComponentCatalogGet, MultiPropertySet,
+    //          ObjectIconSet, FindReferencesInScene, ColliderEditSet ────────────────────────────
+
+    static bool IsStructuralComponentProp(string name) =>
+        name is "m_GameObject" or "m_Script" or "m_ObjectHideFlags" or "m_FileID" or "m_PathID"
+            or "m_PrefabInstance" or "m_PrefabAsset" or "m_CorrespondingSourceObject"
+            or "m_Children" or "m_Father" or "m_LocalIdentfierInFile";
+
+    static void CopyComponentSerializedFields(Component src, Component dst)
+    {
+        using var soSrc = new SerializedObject(src);
+        using var soDst = new SerializedObject(dst);
+        soSrc.Update();
+        soDst.Update();
+        var it = soSrc.GetIterator();
+        bool enter = true;
+        while (it.Next(enter))
+        {
+            enter = false;
+            if (it.depth != 0) continue;
+            if (IsStructuralComponentProp(it.name ?? "")) continue;
+            soDst.CopyFromSerializedProperty(it);
+        }
+        soDst.ApplyModifiedPropertiesWithoutUndo();
+    }
+
+    static BinVal? OpComponentReset(ReadOnlySpan<byte> req, ref int pos)
+    {
+        var compIds = ReadStrList(req, ref pos);
+        if (compIds.Count == 0)
+            throw new GuiOpError("invalid_argument", "ComponentReset requires at least one component handle.");
+
+        var comps = new List<Component>(compIds.Count);
+        for (int i = 0; i < compIds.Count; i++)
+        {
+            var c = RequireComponentHandle(compIds[i], "compIds");
+            if (IsObjectInReadOnlyPrefabStage(c))
+                throw new GuiOpError("read_only", "Cannot reset components inside a read-only Model Asset preview.");
+            comps.Add(c);
+        }
+
+        string undoName = $"Reset {comps[0].GetType().Name}";
+        int undoGroup = BeginGuiUndo(null, undoName);
+        try
+        {
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var comp = comps[i];
+                if (!EditorSession.IsPlaying)
+                    Undo.RecordObject(comp, undoName);
+
+                if (comp is RectTransform rt)
+                {
+                    rt.localPosition = Vector3.zero;
+                    rt.localRotation = Quaternion.identity;
+                    rt.localScale = Vector3.one;
+                    rt.anchorMin = new Vector2(0.5f, 0.5f);
+                    rt.anchorMax = new Vector2(0.5f, 0.5f);
+                    rt.pivot = new Vector2(0.5f, 0.5f);
+                    rt.anchoredPosition3D = Vector3.zero;
+                    rt.sizeDelta = new Vector2(100f, 100f);
+                }
+                else if (comp is Transform tr)
+                {
+                    tr.localPosition = Vector3.zero;
+                    tr.localRotation = Quaternion.identity;
+                    tr.localScale = Vector3.one;
+                }
+                else
+                {
+                    GameObject? tempGo = null;
+                    try
+                    {
+                        tempGo = new GameObject("__UnboundResetScratch") { hideFlags = HideFlags.HideAndDontSave };
+                        if (comp.gameObject != null && comp.gameObject.transform is RectTransform)
+                            tempGo.AddComponent<RectTransform>();
+                        var fresh = tempGo.AddComponent(comp.GetType());
+                        if (fresh != null)
+                            CopyComponentSerializedFields(fresh, comp);
+                    }
+                    finally
+                    {
+                        if (tempGo != null && !tempGo.m_Destroyed)
+                            Object.DestroyImmediate(tempGo);
+                    }
+
+                    if (comp is MonoBehaviour mb)
+                    {
+                        var resetMi = mb.GetType().GetMethod(
+                            "Reset",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                            null,
+                            Type.EmptyTypes,
+                            null);
+                        if (resetMi != null)
+                        {
+                            try { resetMi.Invoke(mb, null); }
+                            catch (TargetInvocationException tie) { Debug.LogException(tie.InnerException ?? tie, mb); }
+                            catch (Exception ex) { Debug.LogException(ex, mb); }
+                        }
+                    }
+                }
+
+                if (!EditorSession.IsPlaying)
+                {
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(comp);
+                    EditorUtility.SetDirty(comp);
+                }
+            }
+        }
+        finally { EndGuiUndo(undoGroup); }
+        for (int i = 0; i < comps.Count; i++)
+            MarkObjectSceneDirty(comps[i]);
+        return null;
+    }
+
+    static BinVal? OpComponentPasteAsNew(ReadOnlySpan<byte> req, ref int pos)
+    {
+        var goIds = ReadStrList(req, ref pos);
+        string typeName = ReadUtf8(req, ref pos);
+        string? sourceCompId = ReadOptStr(req, ref pos);
+        var fallbackProps = ReadBinVal(req, ref pos);
+
+        if (goIds.Count == 0)
+            throw new GuiOpError("invalid_argument", "ComponentPasteAsNew requires at least one target GameObject.");
+
+        var type = ResolveManagedType(typeName, typeof(Component));
+        if (type.IsAbstract || typeof(Transform).IsAssignableFrom(type))
+            throw new GuiOpError("invalid_argument", $"Cannot paste component '{type.FullName}' as new.");
+
+        var targets = new List<GameObject>(goIds.Count);
+        for (int i = 0; i < goIds.Count; i++)
+        {
+            var go = RequireGameObjectHandle(goIds[i], "goIds");
+            if (IsObjectInReadOnlyPrefabStage(go))
+                throw new GuiOpError("read_only", "Cannot paste components inside a read-only Model Asset preview.");
+            targets.Add(go);
+        }
+
+        Component? liveSrc = null;
+        if (!string.IsNullOrEmpty(sourceCompId))
+        {
+            try
+            {
+                var c = RequireComponentHandle(sourceCompId, "sourceCompId");
+                if (c.GetType() == type) liveSrc = c;
+            }
+            catch { }
+        }
+
+        string undoName = $"Paste {type.Name} As New";
+        int undoGroup = BeginGuiUndo(null, undoName);
+        try
+        {
+            for (int i = 0; i < targets.Count; i++)
+            {
+                var added = EditorSession.IsPlaying ? targets[i].AddComponent(type) : Undo.AddComponent(targets[i], type);
+                if (added == null)
+                    throw new GuiOpError("invalid_operation", $"Failed to add component '{type.FullName}'.");
+
+                if (liveSrc != null)
+                {
+                    CopyComponentSerializedFields(liveSrc, added);
+                }
+                else if (fallbackProps.Tag == ValArray && fallbackProps.ArrVal != null)
+                {
+                    using var so = new SerializedObject(added);
+                    so.Update();
+                    for (int p = 0; p < fallbackProps.ArrVal.Count; p++)
+                    {
+                        var pair = fallbackProps.ArrVal[p];
+                        if (pair.Tag != ValObject) continue;
+                        string? pPath = pair.GetStr("path");
+                        if (string.IsNullOrEmpty(pPath) || IsStructuralComponentProp(pPath)) continue;
+                        if (!pair.TryGet("value", out var pVal)) continue;
+                        var sp = so.FindProperty(pPath);
+                        if (sp == null) continue;
+                        try { ApplyBinValToProperty(sp, pVal, pPath); }
+                        catch { }
+                    }
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                }
+
+                if (!EditorSession.IsPlaying)
+                {
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(added);
+                    EditorUtility.SetDirty(added);
+                }
+            }
+        }
+        finally { EndGuiUndo(undoGroup); }
+        for (int i = 0; i < targets.Count; i++)
+            MarkObjectSceneDirty(targets[i]);
+        return null;
+    }
+
+    static BinVal? s_ComponentCatalogCache;
+    static int s_ComponentCatalogDomainGen = -1;
+
+    static string InferBuiltinComponentCategory(Type t)
+    {
+        string name = t.Name;
+        string ns = t.Namespace ?? "";
+        if (ns.Contains("UI", StringComparison.Ordinal) || ns.Contains("EventSystems", StringComparison.Ordinal)
+            || ns.Contains("TMPro", StringComparison.Ordinal)
+            || name is "Canvas" or "CanvasRenderer" or "CanvasGroup")
+            return "UI";
+        if (name.EndsWith("2D", StringComparison.Ordinal) || ns.Contains("Physics2D", StringComparison.Ordinal))
+            return "Physics 2D";
+        if (name.Contains("Collider", StringComparison.Ordinal) || name.Contains("Rigidbody", StringComparison.Ordinal)
+            || name.Contains("Joint", StringComparison.Ordinal) || name == "CharacterController"
+            || name == "Cloth" || name == "ConstantForce" || name == "ArticulationBody")
+            return "Physics";
+        if (name.Contains("Audio", StringComparison.Ordinal))
+            return "Audio";
+        if (name.Contains("NavMesh", StringComparison.Ordinal) || name == "OffMeshLink")
+            return "Navigation";
+        if (name.Contains("Particle", StringComparison.Ordinal) || name.Contains("Trail", StringComparison.Ordinal)
+            || name.Contains("LineRenderer", StringComparison.Ordinal) || name.Contains("LensFlare", StringComparison.Ordinal)
+            || name.Contains("Projector", StringComparison.Ordinal))
+            return "Effects";
+        if (name == "MeshFilter" || name == "MeshRenderer" || name == "SkinnedMeshRenderer" || name == "TextMesh")
+            return "Mesh";
+        if (name.Contains("Camera", StringComparison.Ordinal) || name.Contains("Light", StringComparison.Ordinal)
+            || name.Contains("Renderer", StringComparison.Ordinal) || name.Contains("Probe", StringComparison.Ordinal)
+            || name is "LODGroup" or "Skybox" or "FlareLayer" or "OcclusionArea" or "OcclusionPortal" or "SortingGroup")
+            return "Rendering";
+        if (name.Contains("Animat", StringComparison.Ordinal) || name == "PlayableDirector")
+            return "Miscellaneous";
+        if (name.Contains("Tilemap", StringComparison.Ordinal) || name == "Grid")
+            return "Tilemap";
+        if (name.Contains("Video", StringComparison.Ordinal))
+            return "Video";
+        return "Miscellaneous";
+    }
+
+    static BinVal OpComponentCatalogGet()
+    {
+        int gen = GameDomain.Generation;
+        if (s_ComponentCatalogCache != null && s_ComponentCatalogDomainGen == gen)
+            return s_ComponentCatalogCache;
+
+        var seen = new HashSet<Type>();
+        var items = new List<(string MenuPath, string Category, string DisplayName, string TypeName, string FullName, bool IsScript, int Order)>(256);
+
+        void Consider(Type t)
+        {
+            if (t == null || !seen.Add(t)) return;
+            if (t.IsAbstract || t.IsInterface || t.ContainsGenericParameters) return;
+            if (!typeof(Component).IsAssignableFrom(t)) return;
+            if (t == typeof(Component) || t == typeof(Behaviour) || t == typeof(MonoBehaviour)
+                || t == typeof(Transform) || t == typeof(RectTransform))
+                return;
+
+            bool isEngineAsm = EditorHooks.IsEngineOrEditorAssembly(t.Assembly);
+            if (isEngineAsm && !t.IsPublic && !t.IsNestedPublic) return;
+            if (!isEngineAsm && t.IsNestedPrivate) return;
+            if ((t.Namespace ?? "").StartsWith("Unbound.", StringComparison.Ordinal)) return;
+
+            var menuAttr = t.GetCustomAttribute<AddComponentMenu>(inherit: false);
+            if (menuAttr != null && string.IsNullOrWhiteSpace(menuAttr.componentMenu))
+                return; // [AddComponentMenu("")] explicitly hides a component from Add Component.
+
+            bool isScript = !isEngineAsm && typeof(MonoBehaviour).IsAssignableFrom(t);
+            string menuPath;
+            string category;
+            string displayName;
+            int order = menuAttr?.componentOrder ?? 0;
+
+            if (menuAttr != null && !string.IsNullOrEmpty(menuAttr.componentMenu))
+            {
+                menuPath = menuAttr.componentMenu.Trim('/');
+                int lastSlash = menuPath.LastIndexOf('/');
+                if (lastSlash > 0)
+                {
+                    category = menuPath.Substring(0, lastSlash);
+                    displayName = menuPath.Substring(lastSlash + 1);
+                }
+                else
+                {
+                    category = isScript ? "Scripts" : InferBuiltinComponentCategory(t);
+                    displayName = menuPath;
+                    menuPath = $"{category}/{displayName}";
+                }
+            }
+            else
+            {
+                category = isScript ? "Scripts" : InferBuiltinComponentCategory(t);
+                displayName = t.Name;
+                menuPath = $"{category}/{displayName}";
+            }
+
+            items.Add((menuPath, category, displayName, t.Name, t.FullName ?? t.Name, isScript, order));
+        }
+
+        foreach (var t in TypeCache.GetTypesDerivedFrom<Component>())
+            Consider(t);
+        foreach (var asm in EnumerateLiveManagedAssemblies())
+            foreach (var t in GameDomain.SafeTypes(asm))
+                Consider(t);
+
+        items.Sort((a, b) =>
+        {
+            int c = string.Compare(a.Category, b.Category, StringComparison.OrdinalIgnoreCase);
+            if (c != 0) return c;
+            c = a.Order.CompareTo(b.Order);
+            if (c != 0) return c;
+            return string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+        });
+
+        var arr = new List<BinVal>(items.Count);
+        for (int i = 0; i < items.Count; i++)
+        {
+            var it = items[i];
+            arr.Add(BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["menuPath"] = BinVal.Str(it.MenuPath),
+                ["category"] = BinVal.Str(it.Category),
+                ["displayName"] = BinVal.Str(it.DisplayName),
+                ["typeName"] = BinVal.Str(it.TypeName),
+                ["fullName"] = BinVal.Str(it.FullName),
+                ["isScript"] = BinVal.Bool(it.IsScript),
+                ["order"] = BinVal.I64(it.Order),
+            }));
+        }
+
+        s_ComponentCatalogCache = BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["generation"] = BinVal.I64(gen),
+            ["items"] = BinVal.Arr(arr),
+        });
+        s_ComponentCatalogDomainGen = gen;
+        return s_ComponentCatalogCache;
+    }
+
+    static BinVal? OpMultiPropertySet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        var targetIds = ReadStrList(req, ref pos);
+        string propPath = ReadUtf8(req, ref pos);
+        var val = ReadBinVal(req, ref pos);
+        string? undoName = pos < req.Length ? ReadOptStr(req, ref pos) : null;
+
+        if (targetIds.Count == 0)
+            throw new GuiOpError("invalid_argument", "MultiPropertySet requires at least one target handle.");
+
+        var targets = new List<Object>(targetIds.Count);
+        for (int i = 0; i < targetIds.Count; i++)
+        {
+            var obj = RequireObjectHandle(targetIds[i], "targetIds");
+            if (IsObjectInReadOnlyPrefabStage(obj))
+                throw new GuiOpError("read_only", "Cannot edit properties inside a read-only Model Asset preview.");
+            targets.Add(obj);
+        }
+
+        bool sameType = true;
+        var firstType = targets[0].GetType();
+        for (int i = 1; i < targets.Count; i++)
+            if (targets[i].GetType() != firstType) { sameType = false; break; }
+
+        int undoGroup = BeginGuiUndo(undoName, $"Set {propPath}");
+        try
+        {
+            if (sameType)
+            {
+                using var so = new SerializedObject(targets.ToArray());
+                so.Update();
+                var prop = so.FindProperty(propPath);
+                if (prop == null)
+                    throw new GuiOpError("not_found", $"Property '{propPath}' not found on {firstType.Name}.");
+                ApplyBinValToProperty(prop, val, propPath);
+                if (!EditorSession.IsPlaying) so.ApplyModifiedProperties();
+                else so.ApplyModifiedPropertiesWithoutUndo();
+            }
+            else
+            {
+                for (int i = 0; i < targets.Count; i++)
+                    WriteSerializedPropertyBin(targets[i], propPath, val, withUndo: !EditorSession.IsPlaying);
+            }
+        }
+        finally { EndGuiUndo(undoGroup); }
+
+        for (int i = 0; i < targets.Count; i++)
+            MarkObjectSceneDirty(targets[i]);
+        return null;
+    }
+
+    static readonly string[] s_ObjectIconPresetNames =
+    {
+        "sv_label_0", "sv_label_1", "sv_label_2", "sv_label_3",
+        "sv_label_4", "sv_label_5", "sv_label_6", "sv_label_7",
+        "sv_icon_dot0_pix16_gizmo", "sv_icon_dot1_pix16_gizmo", "sv_icon_dot2_pix16_gizmo", "sv_icon_dot3_pix16_gizmo",
+        "sv_icon_dot4_pix16_gizmo", "sv_icon_dot5_pix16_gizmo", "sv_icon_dot6_pix16_gizmo", "sv_icon_dot7_pix16_gizmo",
+    };
+
+    static readonly Texture2D?[] s_ObjectIconPresetTextures = new Texture2D?[16];
+
+    static Texture2D GetOrCreatePresetIconTexture(int presetId)
+    {
+        var existing = s_ObjectIconPresetTextures[presetId];
+        if (existing != null && !existing.m_Destroyed)
+            return existing;
+        var tex = new Texture2D(16, 16)
+        {
+            name = s_ObjectIconPresetNames[presetId],
+            hideFlags = HideFlags.HideAndDontSave,
+        };
+        s_ObjectIconPresetTextures[presetId] = tex;
+        return tex;
+    }
+
+    static int GetObjectIconPresetId(GameObject go)
+    {
+        var icon = EditorGUIUtility.GetIconForObject(go);
+        if (icon == null || icon.m_Destroyed) return -1;
+        string name = icon.name ?? "";
+        for (int i = 0; i < s_ObjectIconPresetNames.Length; i++)
+            if (string.Equals(name, s_ObjectIconPresetNames[i], StringComparison.Ordinal))
+                return i;
+        return 100;
+    }
+
+    static BinVal? OpObjectIconSet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        var targetIds = ReadStrList(req, ref pos);
+        int presetId = ReadI32(req, ref pos);
+        string? assetPath = ReadOptStr(req, ref pos);
+
+        if (targetIds.Count == 0)
+            throw new GuiOpError("invalid_argument", "ObjectIconSet requires at least one target handle.");
+
+        var targets = new List<Object>(targetIds.Count);
+        for (int i = 0; i < targetIds.Count; i++)
+        {
+            var obj = RequireObjectHandle(targetIds[i], "targetIds");
+            if (IsObjectInReadOnlyPrefabStage(obj))
+                throw new GuiOpError("read_only", "Cannot edit icons inside a read-only Model Asset preview.");
+            targets.Add(obj);
+        }
+
+        Texture2D? iconTex = null;
+        if (presetId >= 0 && presetId < s_ObjectIconPresetNames.Length)
+        {
+            iconTex = GetOrCreatePresetIconTexture(presetId);
+        }
+        else if (!string.IsNullOrEmpty(assetPath))
+        {
+            iconTex = AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath.Replace('\\', '/'));
+            if (iconTex == null)
+                throw new GuiOpError("not_found", $"Texture icon asset '{assetPath}' could not be loaded.");
+        }
+
+        int undoGroup = BeginGuiUndo(null, "Set Object Icon");
+        try
+        {
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (!EditorSession.IsPlaying)
+                    Undo.RecordObject(targets[i], "Set Object Icon");
+                EditorGUIUtility.SetIconForObject(targets[i], iconTex);
+            }
+        }
+        finally { EndGuiUndo(undoGroup); }
+        for (int i = 0; i < targets.Count; i++)
+            MarkObjectSceneDirty(targets[i]);
+        return null;
+    }
+
+    static BinVal OpFindReferencesInScene(ReadOnlySpan<byte> req, ref int pos)
+    {
+        string targetSpec = ReadUtf8(req, ref pos);
+        if (string.IsNullOrEmpty(targetSpec))
+            throw new GuiOpError("invalid_argument", "FindReferencesInScene requires a target handle or asset path.");
+
+        var matchTargets = new HashSet<Object>();
+        if (targetSpec.StartsWith("go:", StringComparison.Ordinal)
+            || targetSpec.StartsWith("comp:", StringComparison.Ordinal)
+            || targetSpec.StartsWith("obj:", StringComparison.Ordinal)
+            || int.TryParse(targetSpec, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+        {
+            var obj = RequireObjectHandle(targetSpec, "target");
+            matchTargets.Add(obj);
+            if (obj is GameObject targetGo)
+            {
+                for (int i = 0; i < targetGo.m_Components.Count; i++)
+                    if (targetGo.m_Components[i] is Component c && !c.m_Destroyed)
+                        matchTargets.Add(c);
+            }
+        }
+        else
+        {
+            string p = ValidateGuiReadPath(targetSpec);
+            foreach (var asset in AssetDatabase.LoadAllAssetsAtPath(p))
+                if (asset != null && !asset.m_Destroyed)
+                    matchTargets.Add(asset);
+            var main = AssetDatabase.LoadMainAssetAtPath(p);
+            if (main != null && !main.m_Destroyed)
+                matchTargets.Add(main);
+        }
+
+        var matches = new List<BinVal>();
+        var matchedGoIds = new HashSet<int>();
+
+        void ScanGameObject(GameObject go)
+        {
+            if (go == null || go.m_Destroyed) return;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || c.m_Destroyed || c is Transform) continue;
+                try
+                {
+                    using var so = new SerializedObject(c);
+                    so.Update();
+                    var it = so.GetIterator();
+                    bool enter = true;
+                    while (it.Next(enter))
+                    {
+                        enter = true;
+                        if (it.propertyType != SerializedPropertyType.ObjectReference) continue;
+                        if (it.name is "m_GameObject" or "m_PrefabInstance" or "m_PrefabAsset" or "m_CorrespondingSourceObject")
+                            continue;
+                        var refObj = it.objectReferenceValue;
+                        if (refObj != null && !refObj.m_Destroyed && matchTargets.Contains(refObj))
+                        {
+                            if (matchedGoIds.Add(go.GetInstanceID()))
+                            {
+                                matches.Add(BinVal.Obj(new Dictionary<string, BinVal>
+                                {
+                                    ["id"] = BinVal.Str($"go:{EditorSession.SessionGeneration}:{go.GetInstanceID()}"),
+                                    ["name"] = BinVal.Str(go.name ?? ""),
+                                    ["path"] = BinVal.Str(BuildHierarchyPath(go.transform)),
+                                    ["componentName"] = BinVal.Str(c.GetType().Name),
+                                    ["propertyPath"] = BinVal.Str(it.propertyPath ?? ""),
+                                }));
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            var tr = go.m_Transform;
+            if (tr != null)
+            {
+                for (int i = 0; i < tr.m_Children.Count; i++)
+                {
+                    var childGo = tr.m_Children[i]?.m_GameObject;
+                    if (childGo != null && !childGo.m_Destroyed)
+                        ScanGameObject(childGo);
+                }
+            }
+        }
+
+        var stageRoot = ActiveStageRoot;
+        if (stageRoot != null)
+        {
+            ScanGameObject(stageRoot);
+        }
+        else
+        {
+            var loaded = SceneRegistry.Loaded;
+            for (int s = 0; s < loaded.Count; s++)
+            {
+                var sc = loaded[s];
+                if (sc == null || !sc.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(sc)) continue;
+                for (int r = 0; r < sc.Roots.Count; r++)
+                    ScanGameObject(sc.Roots[r]);
+            }
+        }
+
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["count"] = BinVal.I64(matches.Count),
+            ["matches"] = BinVal.Arr(matches),
+        });
+    }
+
+    static BinVal? OpColliderEditSet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        string? compId = ReadOptStr(req, ref pos);
+        if (string.IsNullOrEmpty(compId))
+        {
+            EditModeView.EditingCollider = null;
+            return null;
+        }
+        var comp = RequireComponentHandle(compId, "compId");
+        if (comp is not Collider col)
+            throw new GuiOpError("type_mismatch", $"Component '{comp.GetType().Name}' is not a Collider.");
+        EditModeView.EditingCollider = col;
+        return null;
     }
 }

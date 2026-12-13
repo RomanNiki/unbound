@@ -30,6 +30,12 @@ namespace Unbound.Editor
             RectEdgeB = 16,
             RectEdgeT = 17,
             RingX, RingY, RingZ,
+            ColliderFacePosX,
+            ColliderFaceNegX,
+            ColliderFacePosY,
+            ColliderFaceNegY,
+            ColliderFacePosZ,
+            ColliderFaceNegZ,
         }
 
         struct DragTargetState
@@ -116,6 +122,41 @@ namespace Unbound.Editor
         static Vector3 s_DragRectV;
         static float s_DragRectHalfW;
         static float s_DragRectHalfH;
+
+        static Collider s_EditingCollider;
+        static Vector3 s_ColStartCenter;
+        static Vector3 s_ColStartSize;
+        static float s_ColStartRadius;
+        static float s_ColStartHeight;
+        static Vector3 s_ColFinalCenter;
+        static Vector3 s_ColFinalSize;
+        static float s_ColFinalRadius;
+        static float s_ColFinalHeight;
+
+        internal static Collider EditingCollider
+        {
+            get
+            {
+                if (s_EditingCollider == null || s_EditingCollider.m_Destroyed)
+                {
+                    s_EditingCollider = null;
+                    return null;
+                }
+                var go = s_EditingCollider.m_GameObject;
+                if (go == null || go.m_Destroyed || !IsObjectInActiveStage(go) || !Selection.Contains(go))
+                {
+                    s_EditingCollider = null;
+                    return null;
+                }
+                return s_EditingCollider;
+            }
+            set => s_EditingCollider = (value != null && !value.m_Destroyed) ? value : null;
+        }
+
+        internal static bool IsColliderHandle(GizmoHandle h) =>
+            h is GizmoHandle.ColliderFacePosX or GizmoHandle.ColliderFaceNegX
+              or GizmoHandle.ColliderFacePosY or GizmoHandle.ColliderFaceNegY
+              or GizmoHandle.ColliderFacePosZ or GizmoHandle.ColliderFaceNegZ;
 
         internal static GizmoHandle HoverHandle => s_HoverHandle;
         internal static GizmoHandle ActiveHandle => s_ActiveHandle;
@@ -230,6 +271,9 @@ namespace Unbound.Editor
 
         static void DrawTransformGizmoOverlay(Camera camera)
         {
+            if (EditingCollider != null)
+                DrawColliderEditHandles(camera, EditingCollider);
+
             if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return;
 
@@ -438,6 +482,11 @@ namespace Unbound.Editor
         internal static GizmoHandle HitTestGizmo(Camera cam, Vector2 mousePos, bool shift = false)
         {
             if (cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return GizmoHandle.None;
+            if (EditingCollider is Collider editCol)
+            {
+                var colHit = HitTestColliderHandles(cam, editCol, mousePos);
+                if (colHit != GizmoHandle.None) return colHit;
+            }
             if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return GizmoHandle.None;
 
@@ -651,6 +700,8 @@ namespace Unbound.Editor
         internal static bool BeginGizmoDrag(Camera cam, Vector2 mousePos, GizmoHandle handle)
         {
             if (handle == GizmoHandle.None || cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return false;
+            if (IsColliderHandle(handle))
+                return BeginColliderHandleDrag(cam, mousePos, handle);
             if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return false;
 
@@ -810,6 +861,11 @@ namespace Unbound.Editor
         internal static void UpdateGizmoDrag(Camera cam, Vector2 mousePos)
         {
             if (s_ActiveHandle == GizmoHandle.None || cam == null || cam.m_Destroyed || !IsFinite(mousePos)) return;
+            if (IsColliderHandle(s_ActiveHandle))
+            {
+                UpdateColliderHandleDrag(cam, mousePos);
+                return;
+            }
             if (s_DragTargets.Count == 0) { CancelGizmoDrag(); return; }
 
             var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
@@ -1004,6 +1060,11 @@ namespace Unbound.Editor
         internal static void EndGizmoDrag()
         {
             if (s_ActiveHandle == GizmoHandle.None) return;
+            if (IsColliderHandle(s_ActiveHandle))
+            {
+                EndColliderHandleDrag();
+                return;
+            }
 
             if (s_DragModified && s_DragTargets.Count > 0)
             {
@@ -1326,6 +1387,306 @@ namespace Unbound.Editor
             var mesh = new Mesh { hideFlags = HideFlags.HideAndDontSave, vertices = verts, normals = norms, triangles = tris };
             mesh.UpdateBounds();
             return mesh;
+        }
+
+        // ── Edit Collider Interactive Face Handles (Box / Sphere / Capsule) ──────────────────
+
+        static readonly GizmoHandle[] s_ColliderFaceHandles =
+        {
+            GizmoHandle.ColliderFacePosX, GizmoHandle.ColliderFaceNegX,
+            GizmoHandle.ColliderFacePosY, GizmoHandle.ColliderFaceNegY,
+            GizmoHandle.ColliderFacePosZ, GizmoHandle.ColliderFaceNegZ,
+        };
+        static readonly Vector3[] s_ColliderLocalNormals =
+        {
+            Vector3.right, Vector3.left,
+            Vector3.up, Vector3.down,
+            Vector3.forward, Vector3.back,
+        };
+        static readonly Vector3[] s_ColliderHandleWorldPositions = new Vector3[6];
+
+        static bool TryComputeColliderFaceHandles(Collider col, out Vector3 worldCenter)
+        {
+            worldCenter = Vector3.zero;
+            if (col == null || col.m_Destroyed) return false;
+            var t = col.transform;
+            if (t == null || t.m_Destroyed) return false;
+
+            if (col is BoxCollider box)
+            {
+                Vector3 c = box.center;
+                Vector3 h = box.size * 0.5f;
+                worldCenter = t.TransformPoint(c);
+                s_ColliderHandleWorldPositions[0] = t.TransformPoint(c + new Vector3(h.x, 0f, 0f));
+                s_ColliderHandleWorldPositions[1] = t.TransformPoint(c + new Vector3(-h.x, 0f, 0f));
+                s_ColliderHandleWorldPositions[2] = t.TransformPoint(c + new Vector3(0f, h.y, 0f));
+                s_ColliderHandleWorldPositions[3] = t.TransformPoint(c + new Vector3(0f, -h.y, 0f));
+                s_ColliderHandleWorldPositions[4] = t.TransformPoint(c + new Vector3(0f, 0f, h.z));
+                s_ColliderHandleWorldPositions[5] = t.TransformPoint(c + new Vector3(0f, 0f, -h.z));
+                return true;
+            }
+            if (col is SphereCollider sph)
+            {
+                worldCenter = t.TransformPoint(sph.center);
+                Vector3 ls = t.lossyScale;
+                float maxS = Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+                float r = Mathf.Max(1e-4f, sph.radius * maxS);
+                Quaternion rot = t.rotation;
+                for (int i = 0; i < 6; i++)
+                    s_ColliderHandleWorldPositions[i] = worldCenter + (rot * s_ColliderLocalNormals[i]) * r;
+                return true;
+            }
+            if (col is CapsuleCollider cap)
+            {
+                worldCenter = t.TransformPoint(cap.center);
+                Vector3 ls = t.lossyScale;
+                int dir = Mathf.Clamp(cap.direction, 0, 2);
+                float hScale = dir == 0 ? Mathf.Abs(ls.x) : dir == 1 ? Mathf.Abs(ls.y) : Mathf.Abs(ls.z);
+                float rScale = dir == 0 ? Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))
+                    : dir == 1 ? Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z))
+                    : Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y));
+                float r = Mathf.Max(1e-4f, cap.radius * rScale);
+                float halfH = Mathf.Max(r, cap.height * 0.5f * hScale);
+                Quaternion rot = t.rotation;
+                float hx = dir == 0 ? halfH : r;
+                float hy = dir == 1 ? halfH : r;
+                float hz = dir == 2 ? halfH : r;
+                s_ColliderHandleWorldPositions[0] = worldCenter + (rot * Vector3.right) * hx;
+                s_ColliderHandleWorldPositions[1] = worldCenter + (rot * Vector3.left) * hx;
+                s_ColliderHandleWorldPositions[2] = worldCenter + (rot * Vector3.up) * hy;
+                s_ColliderHandleWorldPositions[3] = worldCenter + (rot * Vector3.down) * hy;
+                s_ColliderHandleWorldPositions[4] = worldCenter + (rot * Vector3.forward) * hz;
+                s_ColliderHandleWorldPositions[5] = worldCenter + (rot * Vector3.back) * hz;
+                return true;
+            }
+            return false;
+        }
+
+        static void DrawColliderEditHandles(Camera camera, Collider col)
+        {
+            if (!TryComputeColliderFaceHandles(col, out _)) return;
+            EnsureTransformGizmoMeshes();
+            var t = col.transform;
+            var brightGreen = new Color(0.45f, 0.96f, 0.45f, 1.0f);
+
+            // Always draw wireframe for the edited collider even when global ShowColliders is off.
+            if (col is BoxCollider box)
+            {
+                var m = t.localToWorldMatrix * Matrix4x4.TRS(box.center, Quaternion.identity, box.size);
+                Gizmos.DrawEditorWireMesh(Gizmos.EdgeCube, m, brightGreen);
+            }
+            else if (col is SphereCollider sph)
+            {
+                Vector3 center = t.TransformPoint(sph.center);
+                Vector3 ls = t.lossyScale;
+                float maxS = Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+                DrawWireSphere(center, t.rotation, Mathf.Max(1e-4f, sph.radius * maxS), brightGreen);
+            }
+            else if (col is CapsuleCollider cap)
+            {
+                DrawWireCapsule(t, cap, brightGreen);
+            }
+
+            GizmoHandle highlighted = s_ActiveHandle != GizmoHandle.None ? s_ActiveHandle : s_HoverHandle;
+            Quaternion camRot = camera.transform.rotation;
+            for (int i = 0; i < 6; i++)
+            {
+                Vector3 pos = s_ColliderHandleWorldPositions[i];
+                float size = ComputeGizmoWorldSize(camera, pos) * 0.42f;
+                if (size <= 0f) continue;
+                var h = s_ColliderFaceHandles[i];
+                Color c = highlighted == h ? s_GizmoYellow : brightGreen;
+                Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh, Matrix4x4.TRS(pos, camRot, new Vector3(size, size, size)), c, lit: false);
+            }
+        }
+
+        static GizmoHandle HitTestColliderHandles(Camera cam, Collider col, Vector2 mousePos)
+        {
+            if (!TryComputeColliderFaceHandles(col, out _)) return GizmoHandle.None;
+            var view = cam.worldToCameraMatrix;
+            var vp = cam.projectionMatrix * view;
+            var rect = cam.pixelRect;
+
+            float bestDist = GizmoPickThresholdPx;
+            GizmoHandle best = GizmoHandle.None;
+            for (int i = 0; i < 6; i++)
+            {
+                if (!TryProjectToScreen(view, vp, rect, s_ColliderHandleWorldPositions[i], out var sp))
+                    continue;
+                float d = (mousePos - sp).magnitude;
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = s_ColliderFaceHandles[i];
+                }
+            }
+            return best;
+        }
+
+        static int ColliderHandleIndex(GizmoHandle handle) => handle switch
+        {
+            GizmoHandle.ColliderFacePosX => 0,
+            GizmoHandle.ColliderFaceNegX => 1,
+            GizmoHandle.ColliderFacePosY => 2,
+            GizmoHandle.ColliderFaceNegY => 3,
+            GizmoHandle.ColliderFacePosZ => 4,
+            GizmoHandle.ColliderFaceNegZ => 5,
+            _ => -1,
+        };
+
+        static bool BeginColliderHandleDrag(Camera cam, Vector2 mousePos, GizmoHandle handle)
+        {
+            var col = EditingCollider;
+            int idx = ColliderHandleIndex(handle);
+            if (col == null || idx < 0 || !TryComputeColliderFaceHandles(col, out _)) return false;
+
+            Vector3 handleWorld = s_ColliderHandleWorldPositions[idx];
+            Vector3 axisWorld = (col.transform.rotation * s_ColliderLocalNormals[idx]).normalized;
+            var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
+            if (!ComputeAxisRayParam(ray, handleWorld, axisWorld, out s_DragStartParam))
+                return false;
+
+            s_ActiveHandle = handle;
+            s_DragOrigin = handleWorld;
+            s_DragAxis = axisWorld;
+            s_DragModified = false;
+
+            if (col is BoxCollider box)
+            {
+                s_ColStartCenter = s_ColFinalCenter = box.center;
+                s_ColStartSize = s_ColFinalSize = box.size;
+            }
+            else if (col is SphereCollider sph)
+            {
+                s_ColStartCenter = s_ColFinalCenter = sph.center;
+                s_ColStartRadius = s_ColFinalRadius = sph.radius;
+            }
+            else if (col is CapsuleCollider cap)
+            {
+                s_ColStartCenter = s_ColFinalCenter = cap.center;
+                s_ColStartRadius = s_ColFinalRadius = cap.radius;
+                s_ColStartHeight = s_ColFinalHeight = cap.height;
+            }
+            return true;
+        }
+
+        static void UpdateColliderHandleDrag(Camera cam, Vector2 mousePos)
+        {
+            var col = EditingCollider;
+            int idx = ColliderHandleIndex(s_ActiveHandle);
+            if (col == null || idx < 0) { CancelGizmoDrag(); return; }
+
+            var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
+            if (!ComputeAxisRayParam(ray, s_DragOrigin, s_DragAxis, out float curParam)) return;
+            float worldDelta = curParam - s_DragStartParam;
+            if (!float.IsFinite(worldDelta)) return;
+
+            bool altSym = Input.KeyHeld(KeyCode.LeftAlt) || Input.KeyHeld(KeyCode.RightAlt);
+            int axisIdx = idx / 2; // 0=X, 1=Y, 2=Z
+            float sign = (idx % 2 == 0) ? 1f : -1f;
+            Vector3 ls = col.transform.lossyScale;
+
+            if (col is BoxCollider box)
+            {
+                float axisScale = Mathf.Max(1e-4f, axisIdx == 0 ? Mathf.Abs(ls.x) : axisIdx == 1 ? Mathf.Abs(ls.y) : Mathf.Abs(ls.z));
+                float localDelta = worldDelta / axisScale;
+                Vector3 size = s_ColStartSize;
+                Vector3 center = s_ColStartCenter;
+                float curDim = axisIdx == 0 ? size.x : axisIdx == 1 ? size.y : size.z;
+                float newDim = Mathf.Max(0.001f, curDim + (altSym ? localDelta * 2f : localDelta));
+                float applied = newDim - curDim;
+                float centerShift = altSym ? 0f : sign * applied * 0.5f;
+                if (axisIdx == 0) { size.x = newDim; center.x += centerShift; }
+                else if (axisIdx == 1) { size.y = newDim; center.y += centerShift; }
+                else { size.z = newDim; center.z += centerShift; }
+                s_ColFinalSize = size;
+                s_ColFinalCenter = center;
+                box.size = size;
+                box.center = center;
+                if (Mathf.Abs(applied) > 1e-5f) s_DragModified = true;
+            }
+            else if (col is SphereCollider sph)
+            {
+                float maxS = Mathf.Max(1e-4f, Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))));
+                float newR = Mathf.Max(0.001f, s_ColStartRadius + worldDelta / maxS);
+                s_ColFinalRadius = newR;
+                sph.radius = newR;
+                if (Mathf.Abs(newR - s_ColStartRadius) > 1e-5f) s_DragModified = true;
+            }
+            else if (col is CapsuleCollider cap)
+            {
+                int dir = Mathf.Clamp(cap.direction, 0, 2);
+                if (axisIdx == dir)
+                {
+                    float hScale = Mathf.Max(1e-4f, dir == 0 ? Mathf.Abs(ls.x) : dir == 1 ? Mathf.Abs(ls.y) : Mathf.Abs(ls.z));
+                    float localDelta = worldDelta / hScale;
+                    float newH = Mathf.Max(cap.radius * 2f, s_ColStartHeight + (altSym ? localDelta * 2f : localDelta));
+                    float applied = newH - s_ColStartHeight;
+                    Vector3 center = s_ColStartCenter;
+                    if (!altSym)
+                    {
+                        if (dir == 0) center.x += sign * applied * 0.5f;
+                        else if (dir == 1) center.y += sign * applied * 0.5f;
+                        else center.z += sign * applied * 0.5f;
+                    }
+                    s_ColFinalHeight = newH;
+                    s_ColFinalCenter = center;
+                    cap.height = newH;
+                    cap.center = center;
+                    if (Mathf.Abs(applied) > 1e-5f) s_DragModified = true;
+                }
+                else
+                {
+                    float rScale = Mathf.Max(1e-4f, dir == 0 ? Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))
+                        : dir == 1 ? Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z))
+                        : Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y)));
+                    float newR = Mathf.Max(0.001f, s_ColStartRadius + worldDelta / rScale);
+                    s_ColFinalRadius = newR;
+                    cap.radius = newR;
+                    if (Mathf.Abs(newR - s_ColStartRadius) > 1e-5f) s_DragModified = true;
+                }
+            }
+        }
+
+        static void EndColliderHandleDrag()
+        {
+            var col = EditingCollider;
+            if (col != null && s_DragModified)
+            {
+                // Restore start state before Undo.RecordObject so a single Undo reverts cleanly.
+                if (col is BoxCollider box) { box.center = s_ColStartCenter; box.size = s_ColStartSize; }
+                else if (col is SphereCollider sph) { sph.center = s_ColStartCenter; sph.radius = s_ColStartRadius; }
+                else if (col is CapsuleCollider cap) { cap.center = s_ColStartCenter; cap.radius = s_ColStartRadius; cap.height = s_ColStartHeight; }
+
+                Undo.IncrementCurrentGroup();
+                int group = Undo.GetCurrentGroup();
+                Undo.RecordObject(col, "Edit Collider");
+
+                if (col is BoxCollider box2) { box2.center = s_ColFinalCenter; box2.size = s_ColFinalSize; }
+                else if (col is SphereCollider sph2) { sph2.center = s_ColFinalCenter; sph2.radius = s_ColFinalRadius; }
+                else if (col is CapsuleCollider cap2) { cap2.center = s_ColFinalCenter; cap2.radius = s_ColFinalRadius; cap2.height = s_ColFinalHeight; }
+
+                if (!EditorSession.IsPlaying)
+                {
+                    PrefabUtility.RecordPrefabInstancePropertyModifications(col);
+                    EditorUtility.SetDirty(col);
+                    var go = col.m_GameObject;
+                    if (go != null && !go.m_Destroyed)
+                    {
+                        var sceneData = SceneRegistry.Get(go.m_Scene);
+                        if (sceneData != null && !sceneData.IsPreview)
+                            EditorSceneManager.MarkSceneDirty(go.scene);
+                        else if (sceneData != null && sceneData.IsPreview
+                            && UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage is UnityEditor.SceneManagement.PrefabStage ps
+                            && ps.isValid && ps.scene.m_Handle == go.m_Scene.Value)
+                            ps.MarkStageDirty(triggerAutoSave: true);
+                    }
+                }
+                Undo.SetCurrentGroupName("Edit Collider");
+                Undo.CollapseUndoOperations(group);
+            }
+            s_ActiveHandle = GizmoHandle.None;
+            s_DragModified = false;
         }
     }
 }
