@@ -955,6 +955,22 @@ namespace Unbound.Runtime
             QueueEvent((IntPtr)e);
         }
 
+        /// <summary>Forwards touch-simulated pointer state (Unity bottom-left pixels) from standalone
+        /// mobile hosts into the Input System's Mouse/Pointer device when Input System is enabled.</summary>
+        internal static void PushMobilePointer(Vector2 bottomLeftPos, Vector2 delta, bool leftPressed)
+        {
+            if (!Enabled) return;
+            double time = CurrentTime;
+            bool posChanged = !s_HaveWindowMouse || bottomLeftPos != s_MousePosition || delta != Vector2.zero;
+            ushort nextButtons = leftPressed ? (ushort)(s_MouseButtons | 1u) : (ushort)(s_MouseButtons & ~1u);
+            bool btnChanged = nextButtons != s_MouseButtons;
+            if (!posChanged && !btnChanged) return;
+            s_HaveWindowMouse = true;
+            s_MousePosition = bottomLeftPos;
+            s_MouseButtons = nextButtons;
+            QueueMouseState(delta, Vector2.zero, time);
+        }
+
         /// <summary>Clears tracked macOS Pen state (domain reload, RSET, and tests).</summary>
         internal static void ResetPenState()
         {
