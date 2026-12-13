@@ -450,5 +450,218 @@ namespace UnityEngine.Tests
                 Screen.SetInitialSize(prevW, prevH);
             }
         }
+
+        [Theory]
+        [InlineData(1f, 390, 844, 163f)]
+        [InlineData(2f, 390, 844, 326f)]
+        [InlineData(3f, 393, 852, 460f)]
+        public void TouchCoordinates_RetinaScaleAndYFlipRoundTripWorldAndUiHitDetection(
+            float scale,
+            int logicalWidth,
+            int logicalHeight,
+            float dpi)
+        {
+            int physW = Mathf.RoundToInt(logicalWidth * scale);
+            int physH = Mathf.RoundToInt(logicalHeight * scale);
+            int prevW = Screen.width;
+            int prevH = Screen.height;
+            bool prevSim = Input.simulateMouseWithTouches;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            GameObject camGo = null;
+            GameObject canvasGo = null;
+            try
+            {
+                ProjectInfo.IsIosPlayer = true;
+                Input.simulateMouseWithTouches = true;
+                Screen.SetMobileDisplayMetrics(
+                    physW,
+                    physH,
+                    dpi,
+                    new Rect(0f, 0f, physW, physH),
+                    ReadOnlySpan<Rect>.Empty,
+                    ScreenOrientation.Portrait);
+
+                Assert.True(Input.touchSupported);
+                Assert.Equal(physW, Screen.width);
+                Assert.Equal(physH, Screen.height);
+
+                // Orthographic 2D camera at (0, 0, -10) with size 5 -> visible Y in [-5, +5].
+                camGo = new GameObject("TouchHitCam");
+                camGo.transform.position = new Vector3(0f, 0f, -10f);
+                var cam = camGo.AddComponent<Camera>();
+                cam.orthographic = true;
+                cam.orthographicSize = 5f;
+                cam.nearClipPlane = 0.1f;
+                cam.farClipPlane = 100f;
+
+                // Target placed off-center in the top-right quadrant so both scale and Y-flip are tested.
+                var worldTarget = new Vector3(1.25f, 3.0f, 0f);
+                var expectedScreen = cam.WorldToScreenPoint(worldTarget);
+                Assert.InRange(expectedScreen.x, physW * 0.55f, physW);
+                Assert.InRange(expectedScreen.y, physH * 0.70f, physH);
+
+                // Simulate UIKit top-left logical tap at the exact logical point of the target.
+                float logicalTapX = expectedScreen.x / scale;
+                float logicalTapY = (physH - expectedScreen.y) / scale;
+                Vector2 converted = new Vector2(logicalTapX * scale, physH - logicalTapY * scale);
+
+                // Drag 10 logical points upward (top-left Y decreases -> Unity Y increases by +10*scale).
+                float dragLogicalY = logicalTapY - 10f;
+                Vector2 movedConverted = new Vector2(logicalTapX * scale, physH - dragLogicalY * scale);
+                Vector2 expectedDelta = movedConverted - converted;
+                Assert.Equal(10f * scale, expectedDelta.y, 2);
+
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Input.SetIosTouches(new[]
+                {
+                    new Touch
+                    {
+                        fingerId = 4,
+                        position = converted,
+                        rawPosition = converted,
+                        deltaPosition = Vector2.zero,
+                        deltaTime = 1f / 60f,
+                        tapCount = 1,
+                        phase = TouchPhase.Began,
+                        type = TouchType.Direct,
+                    },
+                });
+
+                Assert.Equal(1, Input.touchCount);
+                Assert.Equal(4, Input.GetTouch(0).fingerId);
+                Assert.True(Input.GetMouseButtonDown(0));
+                Assert.True(Input.GetMouseButton(0));
+                Assert.Equal(converted.x, Input.mousePosition.x, 2);
+                Assert.Equal(converted.y, Input.mousePosition.y, 2);
+                Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+
+                // World-space round-trip hits the exact target coordinate.
+                var hitWorld = cam.ScreenToWorldPoint(new Vector3(Input.GetTouch(0).position.x, Input.GetTouch(0).position.y, 10f));
+                Assert.InRange(Mathf.Abs(hitWorld.x - worldTarget.x), 0f, 0.01f);
+                Assert.InRange(Mathf.Abs(hitWorld.y - worldTarget.y), 0f, 0.01f);
+
+                // Control 1: un-flipped top-left Y misses the top-right target (lands in bottom-right).
+                var unflippedWorld = cam.ScreenToWorldPoint(new Vector3(logicalTapX * scale, logicalTapY * scale, 10f));
+                Assert.True(Mathf.Abs(unflippedWorld.y - worldTarget.y) > 4.0f);
+
+                // Control 2: unscaled logical point misses at 2x/3x Retina scales.
+                if (scale > 1f)
+                {
+                    var unscaledWorld = cam.ScreenToWorldPoint(new Vector3(logicalTapX, physH - logicalTapY, 10f));
+                    Assert.True(Mathf.Abs(unscaledWorld.x - worldTarget.x) > 0.5f);
+                }
+
+                // UI ScreenSpaceOverlay hit-test at the exact same physical screen coordinate.
+                canvasGo = new GameObject("TouchHitCanvas", typeof(RectTransform), typeof(Canvas));
+                var canvas = canvasGo.GetComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                var canvasRect = canvasGo.GetComponent<RectTransform>();
+                canvasRect.position = new Vector3(physW * 0.5f, physH * 0.5f, 0f);
+                canvasRect.sizeDelta = new Vector2(physW, physH);
+
+                var buttonGo = new GameObject("TargetButton", typeof(RectTransform));
+                buttonGo.transform.SetParent(canvasGo.transform, worldPositionStays: false);
+                var buttonRect = buttonGo.GetComponent<RectTransform>();
+                buttonRect.anchorMin = Vector2.zero;
+                buttonRect.anchorMax = Vector2.zero;
+                buttonRect.pivot = new Vector2(0.5f, 0.5f);
+                buttonRect.sizeDelta = new Vector2(60f * scale, 60f * scale);
+                buttonRect.position = new Vector3(expectedScreen.x, expectedScreen.y, 0f);
+
+                Assert.True(RectTransformUtility.RectangleContainsScreenPoint(buttonRect, Input.GetTouch(0).position, null));
+                Assert.True(RectTransformUtility.RectangleContainsScreenPoint(buttonRect, Input.mousePosition, null));
+                // Control: un-flipped top-left pixel misses the UI button.
+                Assert.False(RectTransformUtility.RectangleContainsScreenPoint(buttonRect, new Vector2(logicalTapX * scale, logicalTapY * scale), null));
+
+                // Drag frame preserves rawPosition and scales deltaPosition cleanly.
+                Input.SetIosTouches(new[]
+                {
+                    new Touch
+                    {
+                        fingerId = 4,
+                        position = movedConverted,
+                        rawPosition = converted,
+                        deltaPosition = expectedDelta,
+                        deltaTime = 1f / 60f,
+                        tapCount = 1,
+                        phase = TouchPhase.Moved,
+                        type = TouchType.Direct,
+                    },
+                });
+                Assert.Equal(converted, Input.GetTouch(0).rawPosition);
+                Assert.Equal(expectedDelta.y, Input.GetTouch(0).deltaPosition.y, 2);
+                Assert.Equal(expectedDelta.y, Input.mousePositionDelta.y, 2);
+            }
+            finally
+            {
+                if (canvasGo != null) UnityEngine.Object.DestroyImmediate(canvasGo);
+                if (camGo != null) UnityEngine.Object.DestroyImmediate(camGo);
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Input.simulateMouseWithTouches = prevSim;
+                ProjectInfo.IsIosPlayer = prevIos;
+                Screen.ResetMobileDisplayMetricsForTests();
+                Screen.SetInitialSize(prevW, prevH);
+            }
+        }
+
+        [Fact]
+        public unsafe void AndroidTouchBegan_ZeroesSimulatedMouseDeltaAcrossDistantTaps()
+        {
+            int prevW = Screen.width;
+            int prevH = Screen.height;
+            int prevFrame = Time.s_FrameCount;
+            bool prevSim = Input.simulateMouseWithTouches;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+                Input.simulateMouseWithTouches = true;
+                Screen.SetInitialSize(1080, 2400);
+                Time.s_FrameCount = 5;
+
+                var tap1 = new[]
+                {
+                    new Touch { fingerId = 0, position = new Vector2(100f, 200f), rawPosition = new Vector2(100f, 200f), phase = TouchPhase.Began },
+                };
+                Input.SetAndroidTouches(tap1);
+                var f1 = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 100f, MouseY = 2200f, MouseButtons = 1u, PointerKnown = 1 };
+                Input.BeginFrame(&f1);
+                Assert.Equal(new Vector3(100f, 200f, 0f), Input.mousePosition);
+                Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+
+                // Dragging reports the exact pixel delta.
+                Time.s_FrameCount = 6;
+                var drag1 = new[]
+                {
+                    new Touch { fingerId = 0, position = new Vector2(140f, 260f), rawPosition = new Vector2(100f, 200f), deltaPosition = new Vector2(40f, 60f), phase = TouchPhase.Moved },
+                };
+                Input.SetAndroidTouches(drag1);
+                var f2 = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 140f, MouseY = 2140f, MouseButtons = 1u, PointerKnown = 1 };
+                Input.BeginFrame(&f2);
+                Assert.Equal(new Vector3(40f, 60f, 0f), Input.mousePositionDelta);
+
+                // New tap far away must start with zero mouse delta instead of jumping (+660, +1540).
+                Time.s_FrameCount = 7;
+                var tap2 = new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(800f, 1800f), rawPosition = new Vector2(800f, 1800f), phase = TouchPhase.Began },
+                };
+                Input.SetAndroidTouches(tap2);
+                var f3 = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 800f, MouseY = 600f, MouseButtons = 1u, PointerKnown = 1 };
+                Input.BeginFrame(&f3);
+                Assert.Equal(new Vector3(800f, 1800f, 0f), Input.mousePosition);
+                Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+            }
+            finally
+            {
+                Input.ResetAndroidTouchesForTests();
+                var empty = new FrameInput { ScreenWidth = prevW, ScreenHeight = prevH };
+                Input.BeginFrame(&empty);
+                Time.s_FrameCount = prevFrame;
+                Input.simulateMouseWithTouches = prevSim;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                Screen.SetInitialSize(prevW, prevH);
+            }
+        }
     }
 }
