@@ -222,7 +222,7 @@ curl -fsSL https://raw.githubusercontent.com/ShayperCool/unbound/main/install.sh
 ```
 
 This installs into `~/.unbound` and links `~/.local/bin/unbound`. To pick a release, set
-`UNBOUND_VERSION=v6.0.1`. You can also download an archive from
+`UNBOUND_VERSION=v6.0.2`. You can also download an archive from
 [Releases](https://github.com/ShayperCool/unbound/releases) and unpack it anywhere. The `unbound`
 binary in its `bin/` works from any location.
 
