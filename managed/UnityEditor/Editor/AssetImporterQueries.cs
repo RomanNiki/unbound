@@ -211,6 +211,7 @@ namespace UnityEditor
         {
             if (!Native.IsReady)
             {
+                if (PluginImporter.IsPluginPath(path)) return ("PluginImporter", "");
                 string ext = System.IO.Path.GetExtension(path ?? "").ToLowerInvariant();
                 string imp = ext switch
                 {
@@ -219,7 +220,6 @@ namespace UnityEditor
                     ".fbx" or ".obj" => "ModelImporter",
                     ".wav" or ".mp3" or ".ogg" => "AudioImporter",
                     ".shader" => "ShaderImporter",
-                    ".dll" or ".a" or ".so" or ".dylib" or ".m" or ".mm" or ".swift" or ".jar" or ".aar" or ".framework" or ".xcframework" => "PluginImporter",
                     ".prefab" or ".mat" or ".asset" or ".unity" or ".anim" or ".controller" => "NativeFormatImporter",
                     _ => "DefaultImporter",
                 };

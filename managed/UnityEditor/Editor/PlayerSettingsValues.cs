@@ -273,10 +273,19 @@ namespace UnityEditor
                 }
             }
 
+            /// <summary>In-memory override used by headless build callbacks when targeting
+            /// <c>ios-sim</c> vs device without mutating <c>ProjectSettings.asset</c> on disk.</summary>
+            internal static iOSSdkVersion? s_BuildSdkVersionOverride;
+
             public static iOSSdkVersion sdkVersion
             {
-                get => (iOSSdkVersion)StoredInt("iPhoneSdkVersion", (int)iOSSdkVersion.DeviceSDK);
-                set => Store("iPhoneSdkVersion", (int)value);
+                get => s_BuildSdkVersionOverride ?? (iOSSdkVersion)StoredInt("iPhoneSdkVersion", (int)iOSSdkVersion.DeviceSDK);
+                set
+                {
+                    if (s_BuildSdkVersionOverride.HasValue)
+                        s_BuildSdkVersionOverride = value;
+                    Store("iPhoneSdkVersion", (int)value);
+                }
             }
 
             /// <summary>Stored as 1 (on), 2 (off) or 0 (not set: the Editor preference

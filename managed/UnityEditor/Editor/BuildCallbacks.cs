@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEditor.Build.Reporting;
 using UnityEditor.Callbacks;
 using UnityEngine;
@@ -230,9 +231,127 @@ namespace UnityEditor.Build
     {
         internal sealed class DiscoverySummary
         {
+            public int InitializeOnLoadCount;
             public int PreprocessCount;
             public int PostGenerateGradleCount;
             public int PostprocessCount;
+        }
+
+        const string InitializeOnLoadAttr = "UnityEditor.InitializeOnLoadAttribute";
+        const string InitializeOnLoadMethodAttr = "UnityEditor.InitializeOnLoadMethodAttribute";
+
+        static bool HasAttributeByName(MemberInfo member, string fullName)
+        {
+            if (member == null) return false;
+            try
+            {
+                var attrs = member.GetCustomAttributesData();
+                for (int i = 0; i < attrs.Count; i++)
+                {
+                    try
+                    {
+                        if (attrs[i].AttributeType.FullName == fullName)
+                            return true;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        static List<MethodInfo> FindInitializeOnLoadMethods(Type type)
+        {
+            var found = new List<MethodInfo>();
+            if (type == null) return found;
+            try
+            {
+                if (type.IsEnum || type.ContainsGenericParameters) return found;
+            }
+            catch { return found; }
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            MethodInfo[] methods;
+            try { methods = type.GetMethods(flags); }
+            catch { return found; }
+            foreach (var m in methods)
+            {
+                try
+                {
+                    if (m.ContainsGenericParameters) continue;
+                    if (!HasAttributeByName(m, InitializeOnLoadMethodAttr)) continue;
+                    if (m.GetParameters().Length != 0) continue;
+                    found.Add(m);
+                }
+                catch { continue; }
+            }
+            return found;
+        }
+
+        /// <summary>Executes <c>[InitializeOnLoad]</c> static constructors followed by
+        /// <c>[InitializeOnLoadMethod]</c> parameterless static methods across
+        /// <paramref name="assemblies"/> in assembly dependency order (matching Unity Editor
+        /// domain load semantics). Exceptions from individual initializers are logged as warnings
+        /// and never abort remaining initializers or subsequent build callbacks.</summary>
+        internal static List<string> RunInitializeOnLoad(IEnumerable<Assembly> assemblies)
+        {
+            var invoked = new List<string>();
+            if (assemblies == null) return invoked;
+            var list = new List<Assembly>();
+            foreach (var asm in assemblies)
+                if (asm != null) list.Add(asm);
+            if (list.Count == 0) return invoked;
+
+            var ordered = EditorInitialization.InDependencyOrder(list);
+            var initMethods = new List<MethodInfo>();
+
+            foreach (var asm in ordered)
+            {
+                foreach (var type in SafeTypes(asm))
+                {
+                    if (type == null) continue;
+                    bool hasGenericParams;
+                    try { hasGenericParams = type.ContainsGenericParameters; }
+                    catch { continue; }
+                    if (hasGenericParams) continue;
+
+                    if (HasAttributeByName(type, InitializeOnLoadAttr))
+                    {
+                        string label = type.FullName ?? type.Name;
+                        try
+                        {
+                            RuntimeHelpers.RunClassConstructor(type.TypeHandle);
+                            invoked.Add(label);
+                        }
+                        catch (Exception ex)
+                        {
+                            var root = ex is TypeInitializationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                            Console.Error.WriteLine($"Warning: [InitializeOnLoad] '{label}' threw {root.GetType().Name}: {root.Message}");
+                            Debug.LogWarning($"[InitializeOnLoad] '{label}' threw {root.GetType().Name}: {root.Message}");
+                        }
+                    }
+
+                    foreach (var m in FindInitializeOnLoadMethods(type))
+                        initMethods.Add(m);
+                }
+            }
+
+            foreach (var method in initMethods)
+            {
+                string label = $"{method.DeclaringType?.FullName ?? method.DeclaringType?.Name}.{method.Name}";
+                try
+                {
+                    method.Invoke(null, null);
+                    invoked.Add(label);
+                }
+                catch (Exception ex)
+                {
+                    var root = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                    Console.Error.WriteLine($"Warning: [InitializeOnLoadMethod] '{label}' threw {root.GetType().Name}: {root.Message}");
+                    Debug.LogWarning($"[InitializeOnLoadMethod] '{label}' threw {root.GetType().Name}: {root.Message}");
+                }
+            }
+
+            return invoked;
         }
 
         readonly struct OrderedEntry
@@ -309,6 +428,18 @@ namespace UnityEditor.Build
             {
                 foreach (var type in SafeTypes(asm))
                 {
+                    if (type != null)
+                    {
+                        bool hasGenericParams = false;
+                        try { hasGenericParams = type.ContainsGenericParameters; }
+                        catch { hasGenericParams = true; }
+                        if (!hasGenericParams)
+                        {
+                            if (HasAttributeByName(type, InitializeOnLoadAttr))
+                                summary.InitializeOnLoadCount++;
+                            summary.InitializeOnLoadCount += FindInitializeOnLoadMethods(type).Count;
+                        }
+                    }
                     if (IsConcreteClass(type))
                     {
                         if (SafeIsAssignableFrom(typeof(IPreprocessBuildWithReport), type))

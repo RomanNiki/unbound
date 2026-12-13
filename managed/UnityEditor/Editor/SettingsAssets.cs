@@ -226,6 +226,7 @@ namespace Unbound.Runtime
             PlayerSettings.Android.s_BundleVersionCode = 1;
             PlayerSettings.iOS.s_BuildNumber = "1";
             PlayerSettings.iOS.s_BuildNumberSet = false;
+            PlayerSettings.iOS.s_BuildSdkVersionOverride = null;
             PlayerSettings.ResetSessionOnlyState();
             PlayerSettings.ResetFallbackSettings();
             PlayerSettings.ResetLegacyClampBlendShapeWeightsCache();

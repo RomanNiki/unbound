@@ -67,17 +67,20 @@ namespace UnityEditor
         }
 
         static Dictionary<string, string> s_OfflinePackageRoots;
-        static List<(string Name, string Root)> s_RegisteredOfflinePackages;
+        static List<(string Name, string Root, bool Editable)> s_RegisteredOfflinePackages;
 
-        internal static void RegisterOfflinePackages(IEnumerable<(string Name, string Root)> packages)
+        internal static void RegisterOfflinePackages(IEnumerable<(string Name, string Root)> packages) =>
+            RegisterOfflinePackages(packages?.Select(p => (p.Name, p.Root, false)));
+
+        internal static void RegisterOfflinePackages(IEnumerable<(string Name, string Root, bool Editable)> packages)
         {
-            var list = new List<(string Name, string Root)>();
+            var list = new List<(string Name, string Root, bool Editable)>();
             if (packages != null)
             {
-                foreach (var (name, root) in packages)
+                foreach (var (name, root, editable) in packages)
                 {
                     if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(root))
-                        list.Add((name, root));
+                        list.Add((name, root, editable));
                 }
             }
             s_RegisteredOfflinePackages = list;
@@ -85,6 +88,13 @@ namespace UnityEditor
             s_ByGuid = null;
             s_ByPath = null;
             s_OfflinePackageRoots = null;
+            if (!Native.IsReady)
+            {
+                var roots = new List<(string Path, bool Editable)> { ("Assets", true) };
+                foreach (var (name, _, editable) in list)
+                    roots.Add(("Packages/" + name, editable));
+                SetRootsForTests(roots.ToArray());
+            }
             BumpPathTableVersion();
         }
 
@@ -119,8 +129,9 @@ namespace UnityEditor
                         var (guid, labels) = ReadMetaSummary(metaPath);
                         if (string.IsNullOrEmpty(guid)) continue;
                         bool isDir = System.IO.Directory.Exists(assetFull);
+                        bool isPlugin = PluginImporter.IsPluginPath(assetFull);
                         string ext = isDir ? "" : System.IO.Path.GetExtension(assetFull).ToLowerInvariant();
-                        string kind = isDir ? "folder" : ext switch
+                        string kind = isPlugin ? "plugin" : isDir ? "folder" : ext switch
                         {
                             ".cs" => "script",
                             ".unity" => "scene",
@@ -131,7 +142,6 @@ namespace UnityEditor
                             ".fbx" or ".obj" => "model",
                             ".wav" or ".mp3" or ".ogg" => "audio",
                             ".shader" => "shader",
-                            ".dll" or ".a" or ".so" or ".dylib" or ".m" or ".mm" or ".swift" or ".jar" or ".aar" or ".framework" or ".xcframework" => "plugin",
                             ".txt" or ".json" or ".bytes" or ".xml" => "text",
                             _ => "other",
                         };
@@ -167,7 +177,7 @@ namespace UnityEditor
 
                 if (s_RegisteredOfflinePackages != null)
                 {
-                    foreach (var (pkgName, pkgRoot) in s_RegisteredOfflinePackages)
+                    foreach (var (pkgName, pkgRoot, _) in s_RegisteredOfflinePackages)
                     {
                         if (System.IO.Directory.Exists(pkgRoot) && pkgRoots.TryAdd(pkgName, pkgRoot))
                             ScanTree(pkgRoot, "Packages/" + pkgName);

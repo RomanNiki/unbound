@@ -30,6 +30,10 @@ internal sealed class BuildCallbacksSetup
     public string FacadeDir { get; set; } = "";
     public string UnboundDir { get; set; } = "";
     public string WorkingDirectory { get; set; } = "";
+    public string Platform { get; set; } = "";
+    public string? IosSdk { get; set; }
+    public List<string> NativePlugins { get; set; } = new();
+    public List<string> PreloadedNativePlugins { get; set; } = new();
     public Dictionary<string, List<BuildCallbackScriptInfo>> Scripts { get; set; } = new();
     public List<PackageConfig> Packages { get; set; } = new();
 }
@@ -38,6 +42,7 @@ internal sealed class BuildCallbacksPrepareResponse
 {
     public int Failed { get; set; }
     public List<string> Errors { get; set; } = new();
+    public int InitializedCount { get; set; }
     public int PreprocessCount { get; set; }
     public int PostGenerateGradleCount { get; set; }
     public int PostprocessCount { get; set; }
@@ -47,6 +52,7 @@ internal sealed class RunBuildCallbacksRequest
 {
     public string Phase { get; set; } = "";
     public string Platform { get; set; } = "Android";
+    public string? IosSdk { get; set; }
     public string OutputPath { get; set; } = "";
     public string? GradlePath { get; set; }
     public bool Release { get; set; } = true;
@@ -188,9 +194,13 @@ public static class BuildCallbacksHost
                     p.Type,
                     p.Keywords.ToArray(),
                     p.IsDirectDependency)));
-            AssetDatabase.RegisterOfflinePackages(setup.Packages.Select(p => (p.Name, p.ResolvedPath)));
+            AssetDatabase.RegisterOfflinePackages(setup.Packages.Select(p =>
+                (p.Name, p.ResolvedPath, p.Source is 3 or 4)));
         }
         GameDomain.FrameworkDir = setup.Compilation.BclReferences.Select(Path.GetDirectoryName).FirstOrDefault();
+        GameDomain.NativePlugins = setup.NativePlugins ?? new List<string>();
+        GameDomain.PreloadedNativePlugins = setup.PreloadedNativePlugins ?? new List<string>();
+        ApplyTargetBuildContext(setup.Platform, setup.IosSdk);
 
         var assemblies = new List<GameAssembly>();
         var added = new HashSet<string>(StringComparer.Ordinal);
@@ -231,14 +241,68 @@ public static class BuildCallbacksHost
         AssetImporters.EnsureRegistered();
         ScriptedImports.RegisterExtensions(rewriteStale: false);
 
-        var discovered = BuildCallbackPipeline.Discover(GameDomain.Assemblies());
+        var loadedAssemblies = GameDomain.Assemblies();
+        List<string> initialized;
+        string prevCwd = Directory.GetCurrentDirectory();
+        string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
+            ? s_WorkingDirectory
+            : ProjectInfo.ProjectPath;
+        bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
+        if (changedCwd) Directory.SetCurrentDirectory(workDir);
+        try
+        {
+            initialized = BuildCallbackPipeline.RunInitializeOnLoad(loadedAssemblies);
+        }
+        finally
+        {
+            if (changedCwd && Directory.Exists(prevCwd))
+                Directory.SetCurrentDirectory(prevCwd);
+        }
+
+        var discovered = BuildCallbackPipeline.Discover(loadedAssemblies);
         return new BuildCallbacksPrepareResponse
         {
             Failed = 0,
+            InitializedCount = initialized.Count,
             PreprocessCount = discovered.PreprocessCount,
             PostGenerateGradleCount = discovered.PostGenerateGradleCount,
             PostprocessCount = discovered.PostprocessCount,
         };
+    }
+
+    internal static void ApplyTargetBuildContext(string? platform, string? iosSdk)
+    {
+        if (!string.IsNullOrEmpty(platform))
+        {
+            switch (platform.ToLowerInvariant())
+            {
+                case "ios":
+                case "iphone":
+                case "ios-sim":
+                case "iossim":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.iOS;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.iOS;
+                    break;
+                case "android":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.Android;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.Android;
+                    break;
+                case "webgl":
+                    EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.WebGL;
+                    EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.WebGL;
+                    break;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(iosSdk))
+        {
+            PlayerSettings.iOS.s_BuildSdkVersionOverride = iosSdk.Trim().ToLowerInvariant() switch
+            {
+                "simulatorsdk" or "iphonesimulator" or "simulator" or "ios-sim" => iOSSdkVersion.SimulatorSDK,
+                "devicesdk" or "iphoneos" or "device" => iOSSdkVersion.DeviceSDK,
+                _ => PlayerSettings.iOS.s_BuildSdkVersionOverride,
+            };
+        }
     }
 
     static string? GuidOf(string path)
@@ -260,13 +324,14 @@ public static class BuildCallbacksHost
 
         var (platform, platformGroup, fileRole) = request.Platform.ToLowerInvariant() switch
         {
-            "ios" or "iphone" => (BuildTarget.iOS, BuildTargetGroup.iOS, "XcodeProject"),
+            "ios" or "iphone" or "ios-sim" or "iossim" => (BuildTarget.iOS, BuildTargetGroup.iOS, "XcodeProject"),
             _ => (
                 BuildTarget.Android,
                 BuildTargetGroup.Android,
                 request.Aab ? "AndroidAppBundle" : "AndroidApk"
             ),
         };
+        ApplyTargetBuildContext(request.Platform, request.IosSdk);
 
         var summary = BuildSummary.Create(
             platform: platform,

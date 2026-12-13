@@ -4,6 +4,7 @@
 pub mod asset_discovery;
 pub mod build_android;
 pub mod build_android_gradle;
+pub(crate) mod build_callbacks;
 pub mod build_desktop;
 pub mod build_ios;
 pub mod build_ios_assets;

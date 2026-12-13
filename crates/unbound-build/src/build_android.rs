@@ -1360,75 +1360,10 @@ fn build_unbound_android_so(
     Ok(so)
 }
 
-#[derive(Debug, Default)]
-struct BuildCallbacksState {
-    preprocess_count: usize,
-    post_generate_gradle_count: usize,
-    postprocess_count: usize,
-}
-
-impl BuildCallbacksState {
-    fn has_preprocess(&self) -> bool {
-        self.preprocess_count > 0
-    }
-    fn has_post_generate_gradle(&self) -> bool {
-        self.post_generate_gradle_count > 0
-    }
-    fn has_postprocess(&self) -> bool {
-        self.postprocess_count > 0
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BuildCallbacksPrepareResponse {
-    failed: usize,
-    #[serde(default)]
-    errors: Vec<String>,
-    #[serde(default)]
-    preprocess_count: usize,
-    #[serde(default)]
-    post_generate_gradle_count: usize,
-    #[serde(default)]
-    postprocess_count: usize,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunBuildCallbacksResponse {
-    #[serde(default)]
-    invoked: Vec<String>,
-}
-
 fn ensure_managed_runtime(
     slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<&unbound_host::ManagedRuntime> {
-    if slot.is_none() {
-        *slot = Some(unbound_host::ManagedRuntime::start()?);
-    }
-    Ok(slot.as_ref().expect("managed runtime initialized"))
-}
-
-const BUILD_CALLBACK_MARKERS: &[&str] = &[
-    "IPreprocessBuildWithReport",
-    "IPreprocessBuild",
-    "IPostGenerateGradleAndroidProject",
-    "IPostprocessBuildWithReport",
-    "IPostprocessBuild",
-    "PostProcessBuild",
-];
-
-fn graph_mentions_build_callbacks(graph: &unbound_project::assemblies::Graph) -> bool {
-    for asm in &graph.assemblies {
-        for src in &asm.sources {
-            if let Ok(content) = fs::read_to_string(&src.file)
-                && BUILD_CALLBACK_MARKERS.iter().any(|m| content.contains(m))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    crate::build_callbacks::ensure_managed_runtime(slot)
 }
 
 fn prepare_editor_build_callbacks(
@@ -1436,153 +1371,18 @@ fn prepare_editor_build_callbacks(
     args: &AndroidBuildArgs,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
     native_api_slot: &mut Option<Box<unbound_runtime::native_api::NativeApi>>,
-) -> Result<BuildCallbacksState> {
-    if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
-        return Ok(BuildCallbacksState::default());
-    }
-
-    let plugins = unbound_runtime::prepare_plugins(project);
-    let graph =
-        project.script_graph_with_plugins(CompileMode::EditorPlayMode, "Android", &plugins)?;
-    if graph.assemblies.is_empty() {
-        return Ok(BuildCallbacksState::default());
-    }
-
-    if !args.run_build_callbacks && !graph_mentions_build_callbacks(&graph) {
-        return Ok(BuildCallbacksState::default());
-    }
-
-    let request = project.compile_request(
-        &graph,
-        CompileMode::EditorPlayMode,
-        true,
-        unbound_project::CodeOptimization::Debug,
-    );
-    if request.assemblies.is_empty() {
-        return Ok(BuildCallbacksState::default());
-    }
-
-    println!(
-        "Discovering Editor build callbacks across {} assemblies...",
-        request.assemblies.len()
-    );
-    let runtime = ensure_managed_runtime(runtime_slot)?;
-    if native_api_slot.is_none() {
-        let _runtime_state = unbound_runtime::state::initialize(project)?;
-        let api = Box::new(unbound_runtime::native_api::api());
-        type InitNativeFn =
-            unsafe extern "C" fn(*const unbound_runtime::native_api::NativeApi) -> i32;
-        let init_fn: InitNativeFn = unsafe {
-            runtime.function(
-                "Unbound.Host.BuildCallbacksHost, Unbound.Host",
-                "InitializeNative",
-            )?
-        };
-        let rc = unsafe { init_fn(&*api) };
-        if rc != 0 {
-            bail!("BuildCallbacksHost.InitializeNative failed with code {rc}");
-        }
-        *native_api_slot = Some(api);
-    }
-    let facade_dir = unbound_project::cache_root()
-        .join("facades")
-        .join(project.version.to_string());
-    let facades: serde_json::Value = runtime.call(
-        "facades",
-        &json!({
-            "unityManagedEngineDir": project.install.managed_engine_dir(),
-            "platformModules": project.install.platform_modules(),
-            "outputDir": facade_dir,
-        }),
-    )?;
-    let mut scripts_by_asm: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
-    for graph_asm in &graph.assemblies {
-        let mut entries = Vec::new();
-        for src in &graph_asm.sources {
-            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-            let Some(guid) = fs::read_to_string(&meta_path)
-                .ok()
-                .and_then(|t| parse_meta_guid(&t))
-            else {
-                continue;
-            };
-            let class = fs::read_to_string(&src.file)
-                .ok()
-                .and_then(|text| unbound_project::script_class::script_class(&text, stem));
-            let (namespace, class_name) = match class {
-                Some((ns, name)) => (Some(ns), name),
-                None => (None, stem.to_string()),
-            };
-            entries.push(json!({
-                "className": class_name,
-                "guid": guid.to_string(),
-                "namespace": namespace,
-                "fileName": stem,
-            }));
-        }
-        scripts_by_asm.insert(graph_asm.name.clone(), entries);
-    }
-
-    let packages_json: Vec<serde_json::Value> = project
-        .packages
-        .iter()
-        .map(|p| {
-            let source = match p.source {
-                unbound_project::PackageSource::Registry => 1,
-                unbound_project::PackageSource::BuiltIn => 2,
-                unbound_project::PackageSource::Embedded => 3,
-                unbound_project::PackageSource::Local => 4,
-                unbound_project::PackageSource::Git => 5,
-                unbound_project::PackageSource::LocalTarball => 6,
-            };
-            json!({
-                "name": p.name,
-                "version": p.version,
-                "source": source,
-                "resolvedPath": p.root,
-            })
-        })
-        .collect();
-    let view_dir = unbound_runtime::view::build(project).ok();
-    let prep: BuildCallbacksPrepareResponse = runtime.call(
-        "prepare-build-callbacks",
-        &json!({
-            "compilation": request,
-            "release": project.version.to_string(),
-            "facadeDir": facades["outputDir"],
-            "unboundDir": project.unbound_dir(),
-            "workingDirectory": view_dir,
-            "scripts": scripts_by_asm,
-            "packages": packages_json,
-        }),
-    )?;
-    if prep.failed > 0 {
-        for err in &prep.errors {
-            eprintln!("  {err}");
-        }
-        bail!(
-            "{} Editor assembly(s) failed to compile while preparing build callbacks",
-            prep.failed
-        );
-    }
-
-    if prep.preprocess_count > 0
-        || prep.post_generate_gradle_count > 0
-        || prep.postprocess_count > 0
-    {
-        println!(
-            "Discovered Editor build callbacks: preprocess={}, post_generate_gradle={}, postprocess={}",
-            prep.preprocess_count, prep.post_generate_gradle_count, prep.postprocess_count
-        );
-    }
-    Ok(BuildCallbacksState {
-        preprocess_count: prep.preprocess_count,
-        post_generate_gradle_count: prep.post_generate_gradle_count,
-        postprocess_count: prep.postprocess_count,
-    })
+) -> Result<crate::build_callbacks::PreparedBuildCallbacks> {
+    crate::build_callbacks::prepare_editor_build_callbacks(
+        project,
+        "Android",
+        None,
+        &["IPostGenerateGradleAndroidProject"],
+        args.run_build_callbacks,
+        args.no_build_callbacks,
+        args.skip_scripts,
+        runtime_slot,
+        native_api_slot,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1597,22 +1397,19 @@ fn invoke_build_callbacks(
     elapsed_ms: f64,
     succeeded: bool,
 ) -> Result<Vec<String>> {
-    let resp: RunBuildCallbacksResponse = runtime
-        .call(
-            "run-build-callbacks",
-            &json!({
-                "phase": phase,
-                "outputPath": output_path,
-                "gradlePath": gradle_path,
-                "release": release,
-                "aab": aab,
-                "totalSize": total_size,
-                "elapsedMs": elapsed_ms,
-                "succeeded": succeeded,
-            }),
-        )
-        .with_context(|| format!("invoking Android build callbacks ({phase})"))?;
-    Ok(resp.invoked)
+    crate::build_callbacks::invoke_build_callbacks(
+        runtime,
+        phase,
+        "Android",
+        None,
+        output_path,
+        gradle_path,
+        release,
+        aab,
+        total_size,
+        elapsed_ms,
+        succeeded,
+    )
 }
 
 /// Copies NDK's `libc++_shared.so` into `lib_stage/<abi>/` when any native plugin `.so` for that

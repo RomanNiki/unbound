@@ -273,5 +273,226 @@ PluginImporter:
             Assert.True(PluginImporter.IsPluginPath("Assets/Plugins/Bridge.mm"));
             Assert.False(PluginImporter.IsPluginPath("Assets/Plugins/Managed.pdb"));
         }
+
+        [Fact]
+        public void SaveAndReimportPersistsPlatformCompatibilityAndDataToMeta()
+        {
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound-plugin-meta-" + System.Guid.NewGuid().ToString("N"));
+            string prevProjectPath = UnityEngine.ProjectInfo.ProjectPath;
+            string prevAssetsPath = UnityEngine.ProjectInfo.AssetsPath;
+            var prevDocLoader = Unbound.Runtime.Native.DocumentLoaderOverride;
+
+            string simRel = "Assets/Plugins/iOS/iphonesimulator/libAudio.a";
+            string devRel = "Assets/Plugins/iOS/iphoneos/libAudio.a";
+            string androidRel = "Assets/Plugins/Android/arm64-v8a/libAudio.so";
+            string unchangedRel = "Assets/Plugins/iOS/Unchanged.a";
+            string frameworkRel = "Assets/Plugins/iOS/NativeKit.framework";
+
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempRoot, "Assets/Plugins/iOS/iphonesimulator"));
+                Directory.CreateDirectory(Path.Combine(tempRoot, "Assets/Plugins/iOS/iphoneos"));
+                Directory.CreateDirectory(Path.Combine(tempRoot, "Assets/Plugins/Android/arm64-v8a"));
+                Directory.CreateDirectory(Path.Combine(tempRoot, "Assets/Plugins/iOS/NativeKit.framework"));
+
+                File.WriteAllText(Path.Combine(tempRoot, simRel), "sim");
+                File.WriteAllText(Path.Combine(tempRoot, simRel + ".meta"),
+                    "fileFormatVersion: 2\n" +
+                    "guid: 11111111111111111111111111111111\n" +
+                    "PluginImporter:\n" +
+                    "  externalObjects: {}\n" +
+                    "  serializedVersion: 3\n" +
+                    "  iconMap: {}\n" +
+                    "  executionOrder: {}\n" +
+                    "  defineConstraints: []\n" +
+                    "  isPreloaded: 0\n" +
+                    "  isOverridable: 0\n" +
+                    "  isExplicitlyReferenced: 0\n" +
+                    "  validateReferences: 1\n" +
+                    "  platformData:\n" +
+                    "    Any:\n" +
+                    "      enabled: 0\n" +
+                    "      settings: {}\n" +
+                    "    Editor:\n" +
+                    "      enabled: 0\n" +
+                    "      settings:\n" +
+                    "        DefaultValueInitialized: true\n" +
+                    "  userData: \n" +
+                    "  assetBundleName: \n" +
+                    "  assetBundleVariant: \n");
+
+                File.WriteAllText(Path.Combine(tempRoot, devRel), "dev");
+                File.WriteAllText(Path.Combine(tempRoot, devRel + ".meta"),
+                    "fileFormatVersion: 2\n" +
+                    "guid: 22222222222222222222222222222222\n" +
+                    "PluginImporter:\n" +
+                    "  externalObjects: {}\n" +
+                    "  serializedVersion: 3\n" +
+                    "  iconMap: {}\n" +
+                    "  executionOrder: {}\n" +
+                    "  defineConstraints: []\n" +
+                    "  isPreloaded: 0\n" +
+                    "  isOverridable: 0\n" +
+                    "  isExplicitlyReferenced: 0\n" +
+                    "  validateReferences: 1\n" +
+                    "  platformData:\n" +
+                    "    Any:\n" +
+                    "      enabled: 0\n" +
+                    "      settings: {}\n" +
+                    "    iOS:\n" +
+                    "      enabled: 1\n" +
+                    "      settings:\n" +
+                    "        CPU: AnyCPU\n" +
+                    "  userData: \n" +
+                    "  assetBundleName: \n" +
+                    "  assetBundleVariant: \n");
+
+                File.WriteAllText(Path.Combine(tempRoot, androidRel), "so");
+                File.WriteAllText(Path.Combine(tempRoot, androidRel + ".meta"),
+                    "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\n");
+
+                string unchangedMeta =
+                    "fileFormatVersion: 2\n" +
+                    "guid: 44444444444444444444444444444444\n" +
+                    "PluginImporter:\n" +
+                    "  externalObjects: {}\n" +
+                    "  serializedVersion: 2\n" +
+                    "  iconMap: {}\n" +
+                    "  executionOrder: {}\n" +
+                    "  isPreloaded: 0\n" +
+                    "  isOverridable: 0\n" +
+                    "  platformData:\n" +
+                    "  - first:\n" +
+                    "      Any: \n" +
+                    "    second:\n" +
+                    "      enabled: 0\n" +
+                    "      settings: {}\n" +
+                    "  userData: \n" +
+                    "  assetBundleName: \n" +
+                    "  assetBundleVariant: \n";
+                File.WriteAllText(Path.Combine(tempRoot, unchangedRel), "unchanged");
+                File.WriteAllText(Path.Combine(tempRoot, unchangedRel + ".meta"), unchangedMeta);
+
+                File.WriteAllText(Path.Combine(tempRoot, frameworkRel + ".meta"),
+                    "fileFormatVersion: 2\n" +
+                    "guid: 55555555555555555555555555555555\n" +
+                    "folderAsset: yes\n" +
+                    "PluginImporter:\n" +
+                    "  externalObjects: {}\n" +
+                    "  serializedVersion: 3\n" +
+                    "  platformData:\n" +
+                    "    Any:\n" +
+                    "      enabled: 0\n" +
+                    "      settings: {}\n" +
+                    "  userData: \n" +
+                    "  assetBundleName: \n" +
+                    "  assetBundleVariant: \n");
+
+                UnityEngine.ProjectInfo.ProjectPath = tempRoot;
+                UnityEngine.ProjectInfo.AssetsPath = Path.Combine(tempRoot, "Assets");
+                AssetDatabase.SetRootsForTests(("Assets", true));
+                AssetDatabase.Invalidate();
+                Unbound.Runtime.Native.DocumentLoaderOverride = key =>
+                {
+                    if (string.IsNullOrEmpty(key) || !key.StartsWith("meta:", System.StringComparison.Ordinal))
+                        return null;
+                    string guid = key.Substring(5);
+                    string rel = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(rel)) return new System.Collections.Generic.List<Unbound.Runtime.YDocument>();
+                    string metaPath = Path.Combine(tempRoot, rel + ".meta");
+                    if (!File.Exists(metaPath)) return new System.Collections.Generic.List<Unbound.Runtime.YDocument>();
+                    var top = Unbound.Runtime.UnityYamlText.ParseTopLevel(File.ReadAllText(metaPath)).ToNode();
+                    var docs = new System.Collections.Generic.List<Unbound.Runtime.YDocument>();
+                    for (int i = 0; i < top.Keys.Length; i++)
+                    {
+                        string k = top.Keys[i];
+                        if (k is "fileFormatVersion" or "guid" or "folderAsset" or "timeCreated" or "licenseType" or "labels")
+                            continue;
+                        if (top.Values[i]?.Kind == Unbound.Runtime.YKind.Map)
+                        {
+                            docs.Add(new Unbound.Runtime.YDocument { TypeName = k, Body = top.Values[i] });
+                            return docs;
+                        }
+                    }
+                    docs.Add(new Unbound.Runtime.YDocument
+                    {
+                        TypeName = "PluginImporter",
+                        Body = new Unbound.Runtime.YNode { Kind = Unbound.Runtime.YKind.Map, Keys = System.Array.Empty<string>(), Values = System.Array.Empty<Unbound.Runtime.YNode>() },
+                    });
+                    return docs;
+                };
+
+                var all = PluginImporter.GetAllImporters();
+                Assert.Contains(all, i => i.assetPath == simRel);
+                Assert.Contains(all, i => i.assetPath == devRel);
+                Assert.Contains(all, i => i.assetPath == androidRel);
+                Assert.Contains(all, i => i.assetPath == unchangedRel);
+                Assert.Contains(all, i => i.assetPath == frameworkRel);
+
+                var sim = (PluginImporter)AssetImporter.GetAtPath(simRel);
+                var dev = (PluginImporter)AssetImporter.GetAtPath(devRel);
+                var android = (PluginImporter)AssetImporter.GetAtPath(androidRel);
+                var unchanged = (PluginImporter)AssetImporter.GetAtPath(unchangedRel);
+
+                Assert.False(sim.GetCompatibleWithPlatform(BuildTarget.iOS));
+                Assert.True(dev.GetCompatibleWithPlatform(BuildTarget.iOS));
+
+                sim.SetCompatibleWithAnyPlatform(false);
+                sim.SetPlatformData(BuildTarget.iOS, "CPU", "AnyCPU");
+                sim.SetCompatibleWithPlatform(BuildTarget.iOS, true);
+                sim.SaveAndReimport();
+
+                dev.SetCompatibleWithPlatform(BuildTarget.iOS, false);
+                dev.SaveAndReimport();
+
+                android.SetCompatibleWithAnyPlatform(false);
+                android.SetPlatformData(BuildTarget.Android, "CPU", "ARM64");
+                android.SetCompatibleWithPlatform(BuildTarget.Android, true);
+                android.SaveAndReimport();
+
+                // Negative control: unmodified PluginImporter must not rewrite its .meta on disk.
+                unchanged.SaveAndReimport();
+                Assert.Equal(unchangedMeta, File.ReadAllText(Path.Combine(tempRoot, unchangedRel + ".meta")));
+
+                // Evict cached importers and reload directly from disk to verify persistence.
+                AssetImporter.Evict(simRel);
+                AssetImporter.Evict(devRel);
+                AssetImporter.Evict(androidRel);
+
+                var simReloaded = (PluginImporter)AssetImporter.GetAtPath(simRel);
+                var devReloaded = (PluginImporter)AssetImporter.GetAtPath(devRel);
+                var androidReloaded = (PluginImporter)AssetImporter.GetAtPath(androidRel);
+
+                Assert.True(simReloaded.GetCompatibleWithPlatform(BuildTarget.iOS));
+                Assert.Equal("AnyCPU", simReloaded.GetPlatformData(BuildTarget.iOS, "CPU"));
+                Assert.False(simReloaded.GetCompatibleWithAnyPlatform());
+                Assert.Equal("true", simReloaded.GetEditorData("DefaultValueInitialized"));
+
+                Assert.False(devReloaded.GetCompatibleWithPlatform(BuildTarget.iOS));
+
+                Assert.True(androidReloaded.GetCompatibleWithPlatform(BuildTarget.Android));
+                Assert.Equal("ARM64", androidReloaded.GetPlatformData(BuildTarget.Android, "CPU"));
+
+                string simWritten = File.ReadAllText(Path.Combine(tempRoot, simRel + ".meta"));
+                Assert.Contains("serializedVersion: 3", simWritten);
+                Assert.Contains("iOS:\n      enabled: 1", simWritten);
+                Assert.Contains("CPU: AnyCPU", simWritten);
+            }
+            finally
+            {
+                AssetImporter.Evict(simRel);
+                AssetImporter.Evict(devRel);
+                AssetImporter.Evict(androidRel);
+                AssetImporter.Evict(unchangedRel);
+                AssetImporter.Evict(frameworkRel);
+                Unbound.Runtime.Native.DocumentLoaderOverride = prevDocLoader;
+                UnityEngine.ProjectInfo.ProjectPath = prevProjectPath;
+                UnityEngine.ProjectInfo.AssetsPath = prevAssetsPath;
+                AssetDatabase.SetRootsForTests(null);
+                AssetDatabase.Invalidate();
+                if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+            }
+        }
     }
 }

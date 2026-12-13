@@ -291,5 +291,143 @@ namespace Unbound.Tests
             Assert.Contains("attr:1:Android", s_Events);
             Assert.DoesNotContain("wrong-sig", s_Events);
         }
+
+        static readonly List<string> s_InitTrace = new();
+        static bool s_ActivatorRegistered;
+
+        [InitializeOnLoad]
+        static class ThrowingInitOnLoad
+        {
+            static ThrowingInitOnLoad()
+            {
+                s_InitTrace.Add("ctor:throwing");
+                throw new InvalidOperationException("simulated unrelated editor initializer failure");
+            }
+        }
+
+        [InitializeOnLoad]
+        static class GoodInitOnLoad
+        {
+            static GoodInitOnLoad()
+            {
+                s_InitTrace.Add("ctor:good");
+                s_ActivatorRegistered = true;
+            }
+        }
+
+        static class InitOnLoadMethodHolders
+        {
+            [InitializeOnLoadMethod]
+            static void ThrowingInitMethod()
+            {
+                s_InitTrace.Add("method:throwing");
+                throw new InvalidOperationException("simulated unrelated init method failure");
+            }
+
+            [InitializeOnLoadMethod]
+            static void GoodInitMethod()
+            {
+                s_InitTrace.Add("method:good");
+            }
+        }
+
+        sealed class ActivatorDependentPreprocess : IPreprocessBuildWithReport
+        {
+            public int callbackOrder => 0;
+            public void OnPreprocessBuild(BuildReport report)
+            {
+                s_InitTrace.Add(s_ActivatorRegistered ? "preprocess:activator-ready" : "preprocess:activator-missing");
+            }
+        }
+
+        sealed class NamedMixedAssembly : Assembly
+        {
+            readonly AssemblyName _name;
+            readonly Type[] _types;
+            public NamedMixedAssembly(string name, params Type[] types)
+            {
+                _name = new AssemblyName(name);
+                _types = types;
+            }
+            public override AssemblyName GetName() => _name;
+            public override AssemblyName[] GetReferencedAssemblies() => Array.Empty<AssemblyName>();
+            public override Type[] GetTypes() => _types;
+        }
+
+        [Fact]
+        public void BuildCallbackPipeline_RunsInitializeOnLoadAndMethodsBeforePreprocessWithResilience()
+        {
+            s_InitTrace.Clear();
+            s_ActivatorRegistered = false;
+
+            var asm = new NamedMixedAssembly(
+                "TestInitOnLoadAssembly",
+                typeof(ThrowingInitOnLoad),
+                typeof(GoodInitOnLoad),
+                typeof(InitOnLoadMethodHolders),
+                typeof(ActivatorDependentPreprocess));
+
+            var discovered = BuildCallbackPipeline.Discover(new[] { asm });
+            Assert.Equal(4, discovered.InitializeOnLoadCount);
+            Assert.Equal(1, discovered.PreprocessCount);
+
+            var initInvoked = BuildCallbackPipeline.RunInitializeOnLoad(new[] { asm });
+            Assert.Contains(typeof(GoodInitOnLoad).FullName, initInvoked);
+            Assert.Contains($"{typeof(InitOnLoadMethodHolders).FullName}.GoodInitMethod", initInvoked);
+            Assert.DoesNotContain(typeof(ThrowingInitOnLoad).FullName, initInvoked);
+            Assert.DoesNotContain($"{typeof(InitOnLoadMethodHolders).FullName}.ThrowingInitMethod", initInvoked);
+
+            // Both [InitializeOnLoad] static constructors run before [InitializeOnLoadMethod] methods,
+            // and throwing initializers do not block subsequent initializers or preprocess callbacks.
+            int ctorIdx = s_InitTrace.IndexOf("ctor:good");
+            int methodIdx = s_InitTrace.IndexOf("method:good");
+            Assert.True(ctorIdx >= 0, "Good [InitializeOnLoad] static constructor must run.");
+            Assert.True(methodIdx > ctorIdx, "[InitializeOnLoadMethod] must run after [InitializeOnLoad] static constructors.");
+            Assert.True(s_ActivatorRegistered);
+
+            var summary = BuildSummary.Create(
+                BuildTarget.iOS,
+                BuildTargetGroup.iOS,
+                "/tmp/xcode",
+                BuildOptions.None,
+                BuildResult.Unknown,
+                0,
+                TimeSpan.Zero,
+                DateTime.UtcNow);
+            var report = BuildReport.Create(summary);
+            var preInvoked = BuildCallbackPipeline.RunPreprocessBuild(new[] { asm }, report);
+            Assert.Contains(typeof(ActivatorDependentPreprocess).FullName, preInvoked);
+            Assert.Contains("preprocess:activator-ready", s_InitTrace);
+            Assert.True(s_InitTrace.IndexOf("preprocess:activator-ready") > methodIdx);
+        }
+
+        [Fact]
+        public void BuildCallbacksHost_ApplyTargetBuildContext_SetsActiveTargetAndIosSdkVersion()
+        {
+            var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
+            var prevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            var prevSdkOverride = PlayerSettings.iOS.s_BuildSdkVersionOverride;
+            try
+            {
+                Unbound.Host.BuildCallbacksHost.ApplyTargetBuildContext("iOS", "SimulatorSDK");
+                Assert.Equal(BuildTarget.iOS, EditorUserBuildSettings.activeBuildTarget);
+                Assert.Equal(BuildTargetGroup.iOS, EditorUserBuildSettingsInfo.ActiveGroup);
+                Assert.Equal(iOSSdkVersion.SimulatorSDK, PlayerSettings.iOS.sdkVersion);
+
+                Unbound.Host.BuildCallbacksHost.ApplyTargetBuildContext("iOS", "DeviceSDK");
+                Assert.Equal(BuildTarget.iOS, EditorUserBuildSettings.activeBuildTarget);
+                Assert.Equal(iOSSdkVersion.DeviceSDK, PlayerSettings.iOS.sdkVersion);
+
+                Unbound.Host.BuildCallbacksHost.ApplyTargetBuildContext("Android", null);
+                Assert.Equal(BuildTarget.Android, EditorUserBuildSettings.activeBuildTarget);
+                Assert.Equal(BuildTargetGroup.Android, EditorUserBuildSettingsInfo.ActiveGroup);
+            }
+            finally
+            {
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
+                EditorUserBuildSettingsInfo.ActiveGroup = prevGroup;
+                PlayerSettings.iOS.s_BuildSdkVersionOverride = prevSdkOverride;
+            }
+        }
     }
 }

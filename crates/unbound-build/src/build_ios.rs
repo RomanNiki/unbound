@@ -147,6 +147,13 @@ impl IosSdk {
         }
     }
 
+    pub fn unity_sdk_version(self) -> &'static str {
+        match self {
+            Self::Simulator => "SimulatorSDK",
+            Self::Device => "DeviceSDK",
+        }
+    }
+
     pub fn rust_target(self) -> &'static str {
         match self {
             Self::Simulator => "aarch64-apple-ios-sim",
@@ -1601,14 +1608,25 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         }
     };
 
-    // 1. Discover & invoke Editor Preprocess build callbacks (BuildTarget.iOS).
+    // 1. Discover & invoke Editor Preprocess build callbacks (BuildTarget.iOS), running
+    //    [InitializeOnLoad] / [InitializeOnLoadMethod] before preprocess hooks so SDKs that
+    //    dynamically activate iOS native libraries via PluginImporter update .meta files prior to
+    //    plugin scanning.
     let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
-    let callbacks = prepare_ios_build_callbacks(&project, args, &mut managed_runtime)?;
+    let mut _callback_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
+    let callbacks = prepare_ios_build_callbacks(
+        &project,
+        args,
+        sdk,
+        &mut managed_runtime,
+        &mut _callback_native_api,
+    )?;
     if callbacks.has_preprocess() {
-        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
         let invoked = invoke_ios_build_callbacks(
             rt,
             "preprocess",
+            sdk,
             &xcode_dir,
             args.release,
             0,
@@ -2026,10 +2044,11 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         }
     }
     if callbacks.has_postprocess() {
-        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
         let invoked = invoke_ios_build_callbacks(
             rt,
             "postprocess",
+            sdk,
             &xcode_dir,
             args.release,
             lib_size,
@@ -4161,188 +4180,56 @@ fn extract_camera_clear_color(scene_yaml: &str) -> Option<[f32; 4]> {
     Some([r, g, b, a])
 }
 
-#[derive(Debug, Default)]
-struct IosBuildCallbacksState {
-    preprocess_count: usize,
-    postprocess_count: usize,
-}
-
-impl IosBuildCallbacksState {
-    fn has_preprocess(&self) -> bool {
-        self.preprocess_count > 0
-    }
-    fn has_postprocess(&self) -> bool {
-        self.postprocess_count > 0
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BuildCallbacksPrepareResponse {
-    failed: usize,
-    #[serde(default)]
-    errors: Vec<String>,
-    #[serde(default)]
-    preprocess_count: usize,
-    #[serde(default)]
-    postprocess_count: usize,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunBuildCallbacksResponse {
-    #[serde(default)]
-    invoked: Vec<String>,
-}
-
 fn ensure_managed_runtime(
     slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<&unbound_host::ManagedRuntime> {
-    if slot.is_none() {
-        *slot = Some(unbound_host::ManagedRuntime::start()?);
-    }
-    Ok(slot.as_ref().expect("managed runtime initialized"))
-}
-
-const IOS_BUILD_CALLBACK_MARKERS: &[&str] = &[
-    "IPreprocessBuildWithReport",
-    "IPreprocessBuild",
-    "IPostprocessBuildWithReport",
-    "IPostprocessBuild",
-    "PostProcessBuild",
-];
-
-fn graph_mentions_build_callbacks(graph: &unbound_project::assemblies::Graph) -> bool {
-    for asm in &graph.assemblies {
-        for src in &asm.sources {
-            if let Ok(content) = fs::read_to_string(&src.file)
-                && IOS_BUILD_CALLBACK_MARKERS
-                    .iter()
-                    .any(|m| content.contains(m))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    crate::build_callbacks::ensure_managed_runtime(slot)
 }
 
 fn prepare_ios_build_callbacks(
     project: &Project,
     args: &IosBuildArgs,
+    sdk: IosSdk,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-) -> Result<IosBuildCallbacksState> {
-    if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
-        return Ok(IosBuildCallbacksState::default());
-    }
-
-    let plugins = unbound_runtime::prepare_plugins(project);
-    let graph = project.script_graph_with_plugins(CompileMode::EditorPlayMode, "iOS", &plugins)?;
-    if graph.assemblies.is_empty() {
-        return Ok(IosBuildCallbacksState::default());
-    }
-    if !args.run_build_callbacks && !graph_mentions_build_callbacks(&graph) {
-        return Ok(IosBuildCallbacksState::default());
-    }
-
-    let request = project.compile_request(
-        &graph,
-        CompileMode::EditorPlayMode,
-        true,
-        unbound_project::CodeOptimization::Debug,
-    );
-    if request.assemblies.is_empty() {
-        return Ok(IosBuildCallbacksState::default());
-    }
-
-    println!(
-        "Discovering Editor iOS build callbacks across {} assemblies...",
-        request.assemblies.len()
-    );
-    let runtime = ensure_managed_runtime(runtime_slot)?;
-    let facade_dir = unbound_project::cache_root()
-        .join("facades")
-        .join(project.version.to_string());
-    let facades: serde_json::Value = runtime.call(
-        "facades",
-        &json!({
-            "unityManagedEngineDir": project.install.managed_engine_dir(),
-            "platformModules": project.install.platform_modules(),
-            "outputDir": facade_dir,
-        }),
-    )?;
-    let packages_json: Vec<serde_json::Value> = project
-        .packages
-        .iter()
-        .map(|p| {
-            let source = match p.source {
-                unbound_project::PackageSource::Registry => 1,
-                unbound_project::PackageSource::BuiltIn => 2,
-                unbound_project::PackageSource::Embedded => 3,
-                unbound_project::PackageSource::Local => 4,
-                unbound_project::PackageSource::Git => 5,
-                unbound_project::PackageSource::LocalTarball => 6,
-            };
-            json!({
-                "name": p.name,
-                "version": p.version,
-                "source": source,
-                "resolvedPath": p.root,
-            })
-        })
-        .collect();
-    let view_dir = unbound_runtime::view::build(project).ok();
-    let prep: BuildCallbacksPrepareResponse = runtime.call(
-        "prepare-build-callbacks",
-        &json!({
-            "compilation": request,
-            "release": project.version.to_string(),
-            "facadeDir": facades["outputDir"],
-            "unboundDir": project.unbound_dir(),
-            "workingDirectory": view_dir,
-            "packages": packages_json,
-        }),
-    )?;
-    if prep.failed > 0 {
-        for err in &prep.errors {
-            eprintln!("  {err}");
-        }
-        bail!(
-            "{} Editor assembly(s) failed to compile while preparing iOS build callbacks",
-            prep.failed
-        );
-    }
-
-    Ok(IosBuildCallbacksState {
-        preprocess_count: prep.preprocess_count,
-        postprocess_count: prep.postprocess_count,
-    })
+    native_api_slot: &mut Option<Box<unbound_runtime::native_api::NativeApi>>,
+) -> Result<crate::build_callbacks::PreparedBuildCallbacks> {
+    crate::build_callbacks::prepare_editor_build_callbacks(
+        project,
+        "iOS",
+        Some(sdk.unity_sdk_version()),
+        &[],
+        args.run_build_callbacks,
+        args.no_build_callbacks,
+        args.skip_scripts,
+        runtime_slot,
+        native_api_slot,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_ios_build_callbacks(
     runtime: &unbound_host::ManagedRuntime,
     phase: &str,
+    sdk: IosSdk,
     output_path: &Path,
     release: bool,
     total_size: u64,
     elapsed_ms: f64,
     succeeded: bool,
 ) -> Result<Vec<String>> {
-    let resp: RunBuildCallbacksResponse = runtime
-        .call(
-            "run-build-callbacks",
-            &json!({
-                "phase": phase,
-                "platform": "iOS",
-                "outputPath": output_path,
-                "release": release,
-                "totalSize": total_size,
-                "elapsedMs": elapsed_ms,
-                "succeeded": succeeded,
-            }),
-        )
-        .with_context(|| format!("invoking iOS build callbacks ({phase})"))?;
-    Ok(resp.invoked)
+    crate::build_callbacks::invoke_build_callbacks(
+        runtime,
+        phase,
+        "iOS",
+        Some(sdk.unity_sdk_version()),
+        output_path,
+        None,
+        release,
+        false,
+        total_size,
+        elapsed_ms,
+        succeeded,
+    )
 }
 
 fn is_test_or_editor_assembly(name: &str) -> bool {
@@ -8565,6 +8452,98 @@ PluginImporter:
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_sdk_unity_sdk_version_and_plugin_rescan_after_meta_activation() {
+        assert_eq!(IosSdk::Simulator.unity_sdk_version(), "SimulatorSDK");
+        assert_eq!(IosSdk::Device.unity_sdk_version(), "DeviceSDK");
+
+        let dir =
+            std::env::temp_dir().join(format!("unbound-ios-plugin-rescan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sim_dir = dir.join("Assets/Audio/Plugins/iOS/iphonesimulator/Profile");
+        let dev_dir = dir.join("Assets/Audio/Plugins/iOS/iphoneos/Profile");
+        fs::create_dir_all(&sim_dir).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        let sim_lib = sim_dir.join("libSoundEngine.a");
+        let dev_lib = dev_dir.join("libSoundEngine.a");
+        fs::write(&sim_lib, b"!<arch>\n").unwrap();
+        fs::write(&dev_lib, b"!<arch>\n").unwrap();
+
+        let meta_for = |guid: &str, ios_enabled: u8| {
+            format!(
+                concat!(
+                    "fileFormatVersion: 2\n",
+                    "guid: {guid}\n",
+                    "PluginImporter:\n",
+                    "  externalObjects: {{}}\n",
+                    "  serializedVersion: 3\n",
+                    "  defineConstraints: []\n",
+                    "  isPreloaded: 0\n",
+                    "  isOverridable: 0\n",
+                    "  isExplicitlyReferenced: 0\n",
+                    "  platformData:\n",
+                    "    Any:\n",
+                    "      enabled: 0\n",
+                    "      settings: {{}}\n",
+                    "    iOS:\n",
+                    "      enabled: {ios_enabled}\n",
+                    "      settings:\n",
+                    "        CPU: AnyCPU\n",
+                    "  userData: \n",
+                    "  assetBundleName: \n",
+                    "  assetBundleVariant: \n",
+                ),
+                guid = guid,
+                ios_enabled = ios_enabled,
+            )
+        };
+
+        // Before preprocess: only device archive is enabled.
+        fs::write(
+            format!("{}.meta", sim_lib.display()),
+            meta_for("11111111111111111111111111111111", 0),
+        )
+        .unwrap();
+        fs::write(
+            format!("{}.meta", dev_lib.display()),
+            meta_for("22222222222222222222222222222222", 1),
+        )
+        .unwrap();
+
+        let (before, _) =
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false).unwrap();
+        assert_eq!(before.len(), 1);
+        assert!(
+            before[0]
+                .rel_path
+                .contains("iphoneos/Profile/libSoundEngine.a")
+        );
+
+        // After preprocess PluginImporter.SaveAndReimport(): simulator archive enabled, device deactivated.
+        fs::write(
+            format!("{}.meta", sim_lib.display()),
+            meta_for("11111111111111111111111111111111", 1),
+        )
+        .unwrap();
+        fs::write(
+            format!("{}.meta", dev_lib.display()),
+            meta_for("22222222222222222222222222222222", 0),
+        )
+        .unwrap();
+
+        let (after, _) =
+            scan_ios_plugins_with_skipped(&dir, &[], IosSdk::Simulator, false).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(
+            after[0]
+                .rel_path
+                .contains("iphonesimulator/Profile/libSoundEngine.a")
         );
 
         let _ = fs::remove_dir_all(&dir);

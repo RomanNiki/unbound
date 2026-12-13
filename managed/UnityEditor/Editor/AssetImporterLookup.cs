@@ -382,6 +382,8 @@ namespace UnityEditor
         internal override bool HasPendingInMemoryEdits =>
             base.HasPendingInMemoryEdits || m_InMemoryEdited || m_IncludeInBuildDelegate != null;
 
+        internal override bool UsesDirtyFlagForWrite => true;
+
         internal override void ClearModifiedState()
         {
             base.ClearModifiedState();
@@ -391,6 +393,7 @@ namespace UnityEditor
         void MarkInMemoryEdited()
         {
             m_InMemoryEdited = true;
+            m_SettingsChanged = true;
             PromoteCached();
         }
 
@@ -398,6 +401,7 @@ namespace UnityEditor
 
         internal override void ReadSettings(YNode body)
         {
+            m_Platforms.Clear();
             m_IsPreloaded = body.Bool("isPreloaded");
             m_IsOverridable = body.Bool("isOverridable");
             m_IsExplicitlyReferenced = body.Bool("isExplicitlyReferenced");
@@ -423,9 +427,64 @@ namespace UnityEditor
             }
             else if (data.Kind == YKind.Map)
             {
-                // Older layout: platformData: {Any: {enabled: 1, settings: {...}}, Editor: {...}}
+                // Modern layout (serializedVersion: 3): platformData: {Any: {enabled: 1, settings: {...}}, Editor: {...}}
                 for (int i = 0; i < data.Keys.Length; i++) Fill(data.Keys[i], data.Values[i]);
             }
+        }
+
+        internal override bool WriteCustomMeta(YText section)
+        {
+            // Unity 6000.0 serializes PluginImporter.platformData as a sorted map (serializedVersion: 3).
+            section.Set("serializedVersion", YText.Scalar("3"));
+            if (m_DefineConstraints == null || m_DefineConstraints.Length == 0)
+            {
+                section.Set("defineConstraints", YText.Seq(flow: true));
+            }
+            else
+            {
+                var seq = YText.Seq(flow: false);
+                foreach (var constraint in m_DefineConstraints)
+                    seq.Items.Add(YText.Scalar(UnityYamlWriter.Scalar(constraint ?? "")));
+                section.Set("defineConstraints", seq);
+            }
+            section.Set("isPreloaded", YText.Scalar(m_IsPreloaded ? "1" : "0"));
+            section.Set("isOverridable", YText.Scalar(m_IsOverridable ? "1" : "0"));
+            section.Set("isExplicitlyReferenced", YText.Scalar(m_IsExplicitlyReferenced ? "1" : "0"));
+            if (m_Platforms.Count == 0)
+            {
+                section.Set("platformData", YText.Map(flow: true));
+            }
+            else
+            {
+                var platformData = YText.Map(flow: false);
+                var names = new List<string>(m_Platforms.Keys);
+                names.Sort(StringComparer.Ordinal);
+                foreach (var platformName in names)
+                {
+                    var platform = m_Platforms[platformName];
+                    var entry = YText.Map(flow: false);
+                    entry.Add("enabled", YText.Scalar(platform.Enabled ? "1" : "0"));
+                    if (platform.Settings.Count == 0)
+                    {
+                        entry.Add("settings", YText.Map(flow: true));
+                    }
+                    else
+                    {
+                        var settings = YText.Map(flow: false);
+                        var settingKeys = new List<string>(platform.Settings.Keys);
+                        settingKeys.Sort(StringComparer.Ordinal);
+                        foreach (var key in settingKeys)
+                        {
+                            var val = platform.Settings[key] ?? "";
+                            settings.Add(ImporterMeta.QuoteYamlMapKey(key), YText.Scalar(val.Length == 0 ? "" : UnityYamlWriter.Scalar(val)));
+                        }
+                        entry.Add("settings", settings);
+                    }
+                    platformData.Add(ImporterMeta.QuoteYamlMapKey(platformName), entry);
+                }
+                section.Set("platformData", platformData);
+            }
+            return true;
         }
 
         void Fill(string name, YNode entry)

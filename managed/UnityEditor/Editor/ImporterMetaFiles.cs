@@ -92,6 +92,27 @@ namespace Unbound.Runtime
                 sectionType = importer.m_MetaSectionName;
                 section = root.Get(sectionType);
             }
+            if ((section == null || section.Kind != YKind.Map) && importer is PluginImporter)
+            {
+                if (!EditorUtility.IsDirty(importer) && !importer.m_SettingsChanged && !forceCustomWrite)
+                    return false;
+                sectionType = "PluginImporter";
+                section = YText.Map();
+                section.Add("externalObjects", YText.Map(flow: true));
+                section.Add("serializedVersion", YText.Scalar("3"));
+                section.Add("iconMap", YText.Map(flow: true));
+                section.Add("executionOrder", YText.Map(flow: true));
+                section.Add("defineConstraints", YText.Seq(flow: true));
+                section.Add("isPreloaded", YText.Scalar("0"));
+                section.Add("isOverridable", YText.Scalar("0"));
+                section.Add("isExplicitlyReferenced", YText.Scalar("0"));
+                section.Add("validateReferences", YText.Scalar("1"));
+                section.Add("platformData", YText.Map(flow: true));
+                section.Add("userData", YText.Scalar(""));
+                section.Add("assetBundleName", YText.Scalar(""));
+                section.Add("assetBundleVariant", YText.Scalar(""));
+                root.Set(sectionType, section);
+            }
             if (section == null || section.Kind != YKind.Map) return false;
             // (The importer holds the AssetBundle names in lower case already.)
             var common = (importer.userData, importer.assetBundleName, importer.assetBundleVariant);
@@ -109,6 +130,8 @@ namespace Unbound.Runtime
                 bool bundleChanged = importer.m_BundleFieldsChanged;
                 if (textChanged)
                 {
+                    importer.m_Settings = section.ToNode();
+                    importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
                     File.WriteAllText(meta, customWritten);
                     UnityEditor.ProjectImports.Wrote(meta);
                     ClearNativeImportSettings(path);
@@ -506,7 +529,7 @@ namespace Unbound.Runtime
             return false;
         }
 
-        static string QuoteYamlMapKey(string key)
+        internal static string QuoteYamlMapKey(string key)
         {
             if (string.IsNullOrEmpty(key)) return "''";
             bool needsDoubleQuotes = false;

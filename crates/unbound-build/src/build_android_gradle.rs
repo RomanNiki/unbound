@@ -434,16 +434,25 @@ pub fn collect_android_sdk_plugins(
     abis: &[AndroidAbi],
     aar_extract_root: &Path,
 ) -> Result<AndroidSdkPlugins> {
+    collect_android_sdk_plugins_for_roots(&project.root, &project.packages, abis, aar_extract_root)
+}
+
+pub fn collect_android_sdk_plugins_for_roots(
+    project_root: &Path,
+    packages: &[unbound_project::packages::Package],
+    abis: &[AndroidAbi],
+    aar_extract_root: &Path,
+) -> Result<AndroidSdkPlugins> {
     let mut out = AndroidSdkPlugins::default();
     let wanted_abis: BTreeSet<&str> = abis.iter().map(|a| a.android_name()).collect();
 
     // 1. Scan EDM4U `*Dependencies.xml` and local `m2repository` folders across `Assets/`,
     //    `Packages/`, and all resolved non-built-in UPM package roots.
-    let scan_roots = collect_android_scan_roots(&project.root, &project.packages);
-    out.edm = scan_edm4u_dependencies_in_roots(&project.root, &scan_roots)?;
+    let scan_roots = collect_android_scan_roots(project_root, packages);
+    out.edm = scan_edm4u_dependencies_in_roots(project_root, &scan_roots)?;
 
     // 2. Detect `google-services.json` anywhere under `Assets/`.
-    out.google_services_json = find_google_services_json(&project.root);
+    out.google_services_json = find_google_services_json(project_root);
 
     // 3. Discover `.androidlib` folders across `Assets/` and resolved packages (skipping `Editor/`).
     let mut androidlib_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -470,13 +479,13 @@ pub fn collect_android_sdk_plugins(
                     continue;
                 }
                 let rel = p
-                    .strip_prefix(&project.root)
+                    .strip_prefix(project_root)
                     .unwrap_or(p)
                     .to_string_lossy()
                     .replace('\\', "/");
                 if is_plugin_enabled_for_android(p, &rel) {
                     let lib = collect_androidlib_module(
-                        &project.root,
+                        project_root,
                         p,
                         &wanted_abis,
                         aar_extract_root,
@@ -502,7 +511,7 @@ pub fn collect_android_sdk_plugins(
     //    `.jar`, `.java`, `.kt`), skipping `Editor/`, `Tests/`, `Samples/`, `m2repository/`, and
     //    already-collected `.androidlib` subtrees.
     let mut aar_index = 0usize;
-    let android_dir = project.root.join("Assets/Plugins/Android");
+    let android_dir = project_root.join("Assets/Plugins/Android");
     if android_dir.is_dir() {
         let direct_res = android_dir.join("res");
         if direct_res.is_dir() {
@@ -605,7 +614,7 @@ pub fn collect_android_sdk_plugins(
             }
 
             let rel = path
-                .strip_prefix(&project.root)
+                .strip_prefix(project_root)
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -617,7 +626,7 @@ pub fn collect_android_sdk_plugins(
             match ext.as_str() {
                 "so" => {
                     if let Some((abi, is_preloaded)) =
-                        inspect_native_so_for_android(&project.root, path)
+                        inspect_native_so_for_android(project_root, path)
                         && wanted_abis.contains(abi)
                     {
                         out.native_libs
@@ -3850,6 +3859,91 @@ PluginImporter:
             .unwrap();
         assert!(compat_pos > sub_pos);
         assert!(compat_pos > edm_pos);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_plugin_rescan_reflects_meta_activation_and_deactivation() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-plugin-rescan-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let debug_dir = dir.join("Assets/Audio/Plugins/Android/arm64-v8a/Debug");
+        let profile_dir = dir.join("Assets/Audio/Plugins/Android/arm64-v8a/Profile");
+        let aar_extract = dir.join("aar-extract");
+        fs::create_dir_all(&debug_dir).unwrap();
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        let debug_so = debug_dir.join("libSoundEngine.so");
+        let profile_so = profile_dir.join("libSoundEngine.so");
+        fs::write(&debug_so, b"\x7fELF").unwrap();
+        fs::write(&profile_so, b"\x7fELF").unwrap();
+
+        let meta_for = |guid: &str, enabled: u8| {
+            format!(
+                concat!(
+                    "fileFormatVersion: 2\n",
+                    "guid: {guid}\n",
+                    "PluginImporter:\n",
+                    "  externalObjects: {{}}\n",
+                    "  serializedVersion: 3\n",
+                    "  defineConstraints: []\n",
+                    "  isPreloaded: 0\n",
+                    "  isOverridable: 0\n",
+                    "  isExplicitlyReferenced: 0\n",
+                    "  platformData:\n",
+                    "    Android:\n",
+                    "      enabled: {enabled}\n",
+                    "      settings:\n",
+                    "        CPU: ARM64\n",
+                    "    Any:\n",
+                    "      enabled: 0\n",
+                    "      settings: {{}}\n",
+                    "  userData: \n",
+                    "  assetBundleName: \n",
+                    "  assetBundleVariant: \n",
+                ),
+                guid = guid,
+                enabled = enabled,
+            )
+        };
+
+        fs::write(
+            format!("{}.meta", debug_so.display()),
+            meta_for("11111111111111111111111111111111", 1),
+        )
+        .unwrap();
+        fs::write(
+            format!("{}.meta", profile_so.display()),
+            meta_for("22222222222222222222222222222222", 0),
+        )
+        .unwrap();
+
+        let before =
+            collect_android_sdk_plugins_for_roots(&dir, &[], &[AndroidAbi::Arm64V8a], &aar_extract)
+                .unwrap();
+        let before_libs = before.direct_native_libs.get("arm64-v8a").unwrap();
+        assert_eq!(before_libs, &vec![debug_so.clone()]);
+
+        // Simulate preprocess PluginImporter.SaveAndReimport() activating Profile and deactivating Debug.
+        fs::write(
+            format!("{}.meta", debug_so.display()),
+            meta_for("11111111111111111111111111111111", 0),
+        )
+        .unwrap();
+        fs::write(
+            format!("{}.meta", profile_so.display()),
+            meta_for("22222222222222222222222222222222", 1),
+        )
+        .unwrap();
+
+        let after =
+            collect_android_sdk_plugins_for_roots(&dir, &[], &[AndroidAbi::Arm64V8a], &aar_extract)
+                .unwrap();
+        let after_libs = after.direct_native_libs.get("arm64-v8a").unwrap();
+        assert_eq!(after_libs, &vec![profile_so.clone()]);
 
         let _ = fs::remove_dir_all(&dir);
     }
