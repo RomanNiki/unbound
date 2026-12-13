@@ -1382,6 +1382,7 @@ namespace Unbound.Runtime
 
         /// <summary>Drops continuations posted from background threads belonging to any already
         /// unloaded collectible domain so late async completions cannot re-pin an unloading ALC.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         internal void RemoveStaleCollectibleItems()
         {
             static bool IsStaleType(Type type)

@@ -487,8 +487,8 @@ namespace UnityEngine
                 s_SettingsOwner = null;
                 s_PendingSun = null;
             }
-            if (s_Sun != null && s_Sun.m_Destroyed) s_Sun = null;
-            if (s_Skybox != null && s_Skybox.m_Destroyed) s_Skybox = null;
+            if (s_Sun is not null && s_Sun.m_Destroyed) s_Sun = null;
+            if (s_Skybox is not null && s_Skybox.m_Destroyed) s_Skybox = null;
         }
 
         static int StateIndex(string name) => Array.FindIndex(s_StateFields, f => f.Name == name);

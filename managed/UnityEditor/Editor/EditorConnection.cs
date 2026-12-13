@@ -128,7 +128,7 @@ namespace UnityEditor.Networking.PlayerConnection
             if (connectionNative != null && (oldContext == null || GameDomain.BelongsTo(connectionNative.GetType(), oldContext)))
                 connectionNative = null;
             var current = ExistingInstance;
-            if (current == null) return;
+            if (current is null) return;
             var native = Compat.EditorMenusEventsMeasured ? connectionNative : null;
             current.m_Messages.RemoveDomainListeners(oldContext, native != null ? native.UnregisterInternal : null);
             current.m_Connected.RemoveDomainListeners(oldContext);

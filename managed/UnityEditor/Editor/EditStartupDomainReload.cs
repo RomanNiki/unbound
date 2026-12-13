@@ -659,12 +659,16 @@ namespace UnityEditor
             if (slotArray == null || slotArray.Length == 0) return;
 
             var lsvValueField = slotArray.GetType().GetElementType()?.GetField("Value", k_AllInst);
-            var lsValueField = lsvValueField?.FieldType.GetField("_value", k_AllInst);
+            var lsType = lsvValueField?.FieldType;
+            var lsValueField = lsType?.GetField("_value", k_AllInst);
+            var lsNextField = lsType?.GetField("_next", k_AllInst);
+            var lsPrevField = lsType?.GetField("_previous", k_AllInst);
             var qArrayField = queueType.GetField("_array", k_AllInst);
             var qNextField = queueType.GetField("_nextQueue", k_AllInst);
             if (lsvValueField == null || lsValueField == null || qArrayField == null) return;
 
             var visitedQueues = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            var visitedSlots = new HashSet<object>(ReferenceEqualityComparer.Instance);
             void ScrubQueue(object queue)
             {
                 for (var q = queue; q != null && visitedQueues.Add(q); q = qNextField?.GetValue(q))
@@ -677,14 +681,19 @@ namespace UnityEditor
                     }
                 }
             }
+            void ScrubSlotChain(object slot)
+            {
+                if (slot == null || !visitedSlots.Add(slot)) return;
+                ScrubQueue(lsValueField.GetValue(slot));
+                if (lsNextField != null) ScrubSlotChain(lsNextField.GetValue(slot));
+                if (lsPrevField != null) ScrubSlotChain(lsPrevField.GetValue(slot));
+            }
 
             for (int i = 0; i < slotArray.Length; i++)
             {
                 var lsv = slotArray.GetValue(i);
                 if (lsv == null) continue;
-                var ls = lsvValueField.GetValue(lsv);
-                if (ls == null) continue;
-                ScrubQueue(lsValueField.GetValue(ls));
+                ScrubSlotChain(lsvValueField.GetValue(lsv));
             }
         }
 

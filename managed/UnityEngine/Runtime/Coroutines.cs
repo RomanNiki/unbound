@@ -336,21 +336,21 @@ namespace Unbound.Runtime
             lock (s_HandleLock)
             {
                 if (s_ByPtr.Count == 0) return;
-                List<IntPtr> remove = null;
+                List<(IntPtr Key, CoroutineState State)> remove = null;
                 foreach (var pair in s_ByPtr)
                 {
-                    var state = pair.Value;
-                    if (BelongsToDomain(state, oldContext))
-                    {
-                        state.Finish();
-                        state.Owner = null;
-                        (remove ??= new List<IntPtr>()).Add(pair.Key);
-                    }
+                    if (BelongsToDomain(pair.Value, oldContext))
+                        (remove ??= new List<(IntPtr, CoroutineState)>()).Add((pair.Key, pair.Value));
                 }
                 if (remove != null)
                 {
                     for (int i = 0; i < remove.Count; i++)
-                        s_ByPtr.Remove(remove[i]);
+                    {
+                        var (key, state) = remove[i];
+                        state.Finish();
+                        state.Owner = null;
+                        s_ByPtr.Remove(key);
+                    }
                 }
             }
         }

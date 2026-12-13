@@ -2348,21 +2348,37 @@ namespace Unbound.Runtime
             }
             var missing = file.DomainEvictedSubAssets;
             file.DomainEvictedSubAssets = null;
-            if (!Native.IsReady) return;
+            if (!Native.IsReady && InfoOverride == null) return;
             var (fresh, registered) = ReadFileAgain(file.Guid, suppressCallbacks: true);
             if (fresh == null) return;
             try
             {
+                // Map fresh copies of surviving objects back to the live instances in `file` so
+                // intra-file references from restored sub-assets never dangle into DestroyFresh.
+                var kept = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in fresh.Objects)
+                {
+                    if (missing.Contains(pair.Key) || pair.Value is null) continue;
+                    if (file.Objects.TryGetValue(pair.Key, out var surviving) && surviving is not null && !surviving.m_Destroyed)
+                        kept[pair.Value] = surviving;
+                }
+                Object RemapToSurviving(Object o) => o is not null && kept.TryGetValue(o, out var mine) ? mine : o;
+
                 var restored = new List<Object>();
                 foreach (var pair in fresh.Objects)
                 {
-                    if (!missing.Contains(pair.Key) || pair.Value == null) continue;
+                    if (!missing.Contains(pair.Key) || pair.Value is null) continue;
                     file.Objects[pair.Key] = pair.Value;
                     if (fresh.SourceObjects != null && fresh.SourceObjects.Contains(pair.Value))
                         (file.SourceObjects ??= new HashSet<Object>(ReferenceEqualityComparer.Instance)).Add(pair.Value);
                     RegisterObject(file.Guid, pair.Key, pair.Value);
                     registered[(file.Guid, pair.Key)] = pair.Value;
                     restored.Add(pair.Value);
+                }
+                if (kept.Count > 0)
+                {
+                    for (int i = 0; i < restored.Count; i++)
+                        RemapReferences(restored[i], RemapToSurviving);
                 }
                 RecordFileRoles(file);
                 if (restored.Count > 0)
@@ -2981,7 +2997,9 @@ namespace Unbound.Runtime
             var kept = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
             List<(long Key, Sprite Sprite)> addedSprites = null;
             List<(long Key, Sprite Sprite)> removedSprites = null;
+            List<(long Key, Object Obj)> restoredEvicted = null;
             bool allowSpriteDiff = Compat.ImporterReimportMeasured && texture != null;
+            var evictedSubAssets = loaded.DomainEvictedSubAssets;
             string refused = fresh == null ? "its file no longer imports" : null;
             // A failed import may have uploaded into the texture's handle: the texture takes what its
             // file imports to again, without postprocessors (said).
@@ -3015,7 +3033,9 @@ namespace Unbound.Runtime
                 foreach (var pair in fresh.Objects)
                 {
                     if (loaded.Objects.ContainsKey(pair.Key)) continue;
-                    if (allowSpriteDiff && pair.Value is Sprite newSprite && newSprite.m_AtlasBinding == null)
+                    if (evictedSubAssets != null && evictedSubAssets.Contains(pair.Key) && pair.Value is not null)
+                        (restoredEvicted ??= new List<(long, Object)>()).Add((pair.Key, pair.Value));
+                    else if (allowSpriteDiff && pair.Value is Sprite newSprite && newSprite.m_AtlasBinding == null)
                         (addedSprites ??= new List<(long, Sprite)>()).Add((pair.Key, newSprite));
                     else
                         refused ??= "its new import has objects the loaded one has not";
@@ -3030,9 +3050,23 @@ namespace Unbound.Runtime
                 return false;
             }
             TakeInPlace(kept, loaded.Path, changed);
+            Object Kept(Object o) => o is not null && kept.TryGetValue(o, out var mine) ? mine : o;
+            if (restoredEvicted != null)
+            {
+                foreach (var (key, freshObj) in restoredEvicted)
+                {
+                    RemapReferences(freshObj, Kept);
+                    loaded.Objects[key] = freshObj;
+                    if (fresh.SourceObjects != null && fresh.SourceObjects.Contains(freshObj))
+                        (loaded.SourceObjects ??= new HashSet<Object>(ReferenceEqualityComparer.Instance)).Add(freshObj);
+                    RegisterObject(guid, key, freshObj);
+                    registered[(guid, key)] = freshObj;
+                }
+                RecordFileRoles(loaded);
+            }
+            loaded.DomainEvictedSubAssets = null;
             if (addedSprites != null || removedSprites != null)
             {
-                Object Kept(Object o) => o != null && kept.TryGetValue(o, out var mine) ? mine : o;
                 var removedIds = new List<long>();
                 if (removedSprites != null)
                 {
@@ -3074,6 +3108,7 @@ namespace Unbound.Runtime
                 if (Native.IsReady) LoadFile(guid);
                 return;
             }
+            loaded.DomainEvictedSubAssets = null;
             ImportedInSession(guid);
             EditorHooks.Current.ForgetAssetPreprocessed(loaded.Path);
             var (fresh, registered) = ReadFileAgain(guid);
@@ -3614,8 +3649,9 @@ namespace Unbound.Runtime
         {
             if (s_Files.TryGetValue(guid, out var file))
                 return file != null
-                    && ((file.Objects.TryGetValue(fileId, out var obj) && obj != null && !obj.m_Destroyed)
-                        || (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId)));
+                    && ((file.Objects.TryGetValue(fileId, out var obj) && obj is not null && !obj.m_Destroyed)
+                        || (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId))
+                        || (file.DomainEvictedSubAssets != null && file.DomainEvictedSubAssets.Contains(fileId)));
             if (AssetExistsOverride != null) return AssetExistsOverride(guid);
             return Native.IsReady && EditorHooks.Current.AssetDatabaseLists(guid);
         }

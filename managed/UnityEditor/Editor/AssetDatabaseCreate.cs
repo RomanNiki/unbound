@@ -234,6 +234,7 @@ namespace UnityEditor
             var info = AssetDatabaseRuntime.Info(guid);
             var loaded = AssetDatabaseRuntime.LoadFile(guid);
             if (info == null || loaded == null || info.Kind != "yaml" || string.IsNullOrEmpty(info.File)) return null;
+            AssetDatabaseRuntime.ReloadDomainEvictedSubAssets(loaded);
             if (loaded.MainObject is not UnityEditor.Animations.AnimatorController && loaded.MainObject is not Material) return null;
             if (!Editable(info.Path) || IsImmutablePackagePath(info.Path) || !File.Exists(info.File)) return null;
             var stamp = (File.GetLastWriteTimeUtc(info.File), new FileInfo(info.File).Length);

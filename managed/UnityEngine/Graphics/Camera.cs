@@ -127,12 +127,12 @@ namespace UnityEngine
 
         internal static void ClearDomainState()
         {
-            if (s_Current != null && (s_Current.m_Destroyed || s_Current.m_GameObject == null || s_Current.m_GameObject.m_Destroyed))
+            if (s_Current is not null && (s_Current.m_Destroyed || s_Current.m_GameObject is null || s_Current.m_GameObject.m_Destroyed))
                 s_Current = null;
             for (int i = s_Enabled.Count - 1; i >= 0; i--)
             {
                 var c = s_Enabled[i];
-                if (c == null || c.m_Destroyed || c.m_GameObject == null || c.m_GameObject.m_Destroyed)
+                if (c is null || c.m_Destroyed || c.m_GameObject is null || c.m_GameObject.m_Destroyed)
                     s_Enabled.RemoveAt(i);
             }
         }

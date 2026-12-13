@@ -844,9 +844,9 @@ namespace Unbound.Runtime
             for (int i = s_Sources.Count - 1; i >= 0; i--)
             {
                 var s = s_Sources[i];
-                if (s == null || s.m_Destroyed)
+                if (s is null || s.m_Destroyed)
                 {
-                    if (s != null && s.m_TrackedFixedMode)
+                    if (s is not null && s.m_TrackedFixedMode)
                     {
                         s.m_TrackedFixedMode = false;
                         s_FixedModeSources = Math.Max(0, s_FixedModeSources - 1);
@@ -857,9 +857,9 @@ namespace Unbound.Runtime
             for (int i = s_Listeners.Count - 1; i >= 0; i--)
             {
                 var l = s_Listeners[i];
-                if (l == null || l.m_Destroyed)
+                if (l is null || l.m_Destroyed)
                 {
-                    if (l != null && l.m_TrackedFixedMode)
+                    if (l is not null && l.m_TrackedFixedMode)
                     {
                         l.m_TrackedFixedMode = false;
                         s_FixedModeListeners = Math.Max(0, s_FixedModeListeners - 1);
@@ -870,7 +870,7 @@ namespace Unbound.Runtime
             for (var node = s_ListenerConnections.First; node != null; )
             {
                 var next = node.Next;
-                if (node.Value == null || node.Value.m_Destroyed)
+                if (node.Value is null || node.Value.m_Destroyed)
                 {
                     s_ListenerConnections.Remove(node);
                     s_ListenerConnectionsChanged = true;
@@ -879,13 +879,13 @@ namespace Unbound.Runtime
             }
             PrepareListenerConnections();
             for (int i = s_ListenerEffects.Count - 1; i >= 0; i--)
-                if (s_ListenerEffects[i] == null || s_ListenerEffects[i].m_Destroyed)
+                if (s_ListenerEffects[i] is null || s_ListenerEffects[i].m_Destroyed)
                     s_ListenerEffects.RemoveAt(i);
             for (int i = s_Zones.Count - 1; i >= 0; i--)
-                if (s_Zones[i] == null || s_Zones[i].m_Destroyed)
+                if (s_Zones[i] is null || s_Zones[i].m_Destroyed)
                     s_Zones.RemoveAt(i);
             for (int i = s_InitializedZones.Count - 1; i >= 0; i--)
-                if (s_InitializedZones[i] == null || s_InitializedZones[i].m_Destroyed)
+                if (s_InitializedZones[i] is null || s_InitializedZones[i].m_Destroyed)
                     s_InitializedZones.RemoveAt(i);
             Array.Clear(s_Snapshot);
         }

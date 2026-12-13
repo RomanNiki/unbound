@@ -589,56 +589,53 @@ namespace Unbound.Runtime.Jobs
         internal static void Destroy(IntPtr array)
         {
             if (array == IntPtr.Zero) return;
-            var handle = GCHandle.FromIntPtr(array);
-            if (!handle.IsAllocated) return;
-            var data = handle.Target as TransformAccessArrayData;
-            if (data != null)
-            {
-                lock (s_LiveLock) s_Live.Remove(data);
-                data.ReleaseCachedSnapshot();
-                data.m_Transforms.Clear();
-                data.m_UniqueRectRoots.Clear();
-            }
-            handle.Free();
-        }
-
-        /// <summary>Drops all managed Transform references and cached snapshots held by
-        /// <see cref="TransformAccessArrayData"/> instances created during <paramref name="generation"/>
-        /// (or referencing destroyed Transforms) before GC verifies collectible domain unload.</summary>
-        internal static void ClearDomainState(int generation)
-        {
-            List<TransformAccessArrayData> snapshot = null;
             lock (s_LiveLock)
             {
-                if (s_Live.Count == 0) return;
-                snapshot = new List<TransformAccessArrayData>(s_Live);
-            }
-            for (int i = 0; i < snapshot.Count; i++)
-            {
-                var data = snapshot[i];
-                if (generation == 0 || data.m_DomainGeneration == generation)
+                var handle = GCHandle.FromIntPtr(array);
+                if (!handle.IsAllocated) return;
+                var data = handle.Target as TransformAccessArrayData;
+                if (data != null)
                 {
+                    s_Live.Remove(data);
                     data.ReleaseCachedSnapshot();
                     data.m_Transforms.Clear();
                     data.m_UniqueRectRoots.Clear();
-                    data.m_Dirty = true;
-                    continue;
                 }
-                bool removed = false;
-                for (int j = data.m_Transforms.Count - 1; j >= 0; j--)
+                handle.Free();
+            }
+        }
+
+        /// <summary>Drops all managed Transform references and cached snapshots held by
+        /// <see cref="TransformAccessArrayData"/> instances created during <paramref name="generation"/>,
+        /// and releases cached snapshots / destroyed transforms on surviving arrays before GC verifies
+        /// collectible domain unload.</summary>
+        internal static void ClearDomainState(int generation)
+        {
+            lock (s_LiveLock)
+            {
+                if (s_Live.Count == 0) return;
+                foreach (var data in s_Live)
                 {
-                    var t = data.m_Transforms[j];
-                    if (t == null || t.m_Destroyed)
+                    if (generation == 0 || data.m_DomainGeneration == generation)
                     {
-                        data.m_Transforms.RemoveAt(j);
-                        removed = true;
+                        data.ReleaseCachedSnapshot();
+                        data.m_Transforms.Clear();
+                        data.m_UniqueRectRoots.Clear();
+                        data.m_Dirty = true;
+                        continue;
                     }
-                }
-                if (removed)
-                {
+                    // Always drop the lazy snapshot cache and rect-root scratch on surviving arrays:
+                    // RemoveAtSwapBack/Set/SetTransforms only set m_Dirty without releasing the
+                    // previous snapshot's TransformsHandle, which could still pin a domain Transform.
                     data.ReleaseCachedSnapshot();
                     data.m_UniqueRectRoots.Clear();
                     data.m_Dirty = true;
+                    for (int j = data.m_Transforms.Count - 1; j >= 0; j--)
+                    {
+                        var t = data.m_Transforms[j];
+                        if (t is null || t.m_Destroyed)
+                            data.m_Transforms.RemoveAt(j);
+                    }
                 }
             }
         }
@@ -649,23 +646,24 @@ namespace Unbound.Runtime.Jobs
         internal static void FinishDomainUnload(int generation, bool freeHandles)
         {
             if (generation == 0) return;
-            List<TransformAccessArrayData> remaining = null;
             lock (s_LiveLock)
             {
                 if (s_Live.Count == 0) return;
+                List<TransformAccessArrayData> remaining = null;
                 foreach (var data in s_Live)
                     if (data.m_DomainGeneration == generation)
                         (remaining ??= new List<TransformAccessArrayData>()).Add(data);
-                if (remaining != null)
-                    for (int i = 0; i < remaining.Count; i++)
-                        s_Live.Remove(remaining[i]);
-            }
-            if (remaining == null || !freeHandles) return;
-            for (int i = 0; i < remaining.Count; i++)
-            {
-                var data = remaining[i];
-                data.ReleaseCachedSnapshot();
-                if (data.m_Self.IsAllocated) data.m_Self.Free();
+                if (remaining == null) return;
+                for (int i = 0; i < remaining.Count; i++)
+                {
+                    var data = remaining[i];
+                    s_Live.Remove(data);
+                    if (freeHandles)
+                    {
+                        data.ReleaseCachedSnapshot();
+                        if (data.m_Self.IsAllocated) data.m_Self.Free();
+                    }
+                }
             }
         }
 
@@ -683,12 +681,16 @@ namespace Unbound.Runtime.Jobs
 
         void ReleaseCachedSnapshot()
         {
-            var snap = m_CachedSnapshot;
-            if (snap == null) return;
-            m_CachedSnapshot = null;
-            m_CachedCount = 0;
-            m_CachedTopologyVersion = -1;
-            m_Dirty = true;
+            byte* snap;
+            lock (s_LiveLock)
+            {
+                snap = m_CachedSnapshot;
+                if (snap == null) return;
+                m_CachedSnapshot = null;
+                m_CachedCount = 0;
+                m_CachedTopologyVersion = -1;
+                m_Dirty = true;
+            }
             var header = (SnapshotHeader*)(snap + JobDataPairSize);
             if (Interlocked.Decrement(ref header->RefCount) == 0)
                 FreeSnapshot(header);

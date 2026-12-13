@@ -61,7 +61,7 @@ namespace Unbound.Runtime
             for (int i = s_All.Count - 1; i >= 0; i--)
             {
                 var r = s_All[i];
-                if (r.m_Key.Asset != null && r.m_Key.Asset.m_Destroyed)
+                if (r.m_Key.Asset is not null && r.m_Key.Asset.m_Destroyed)
                 {
                     s_Shared.Remove(r.m_Key);
                     s_All.RemoveAt(i);
@@ -71,7 +71,7 @@ namespace Unbound.Runtime
             {
                 List<(VisualEffectAsset, int)> stale = null;
                 foreach (var kv in s_Shared)
-                    if (kv.Key.Asset != null && kv.Key.Asset.m_Destroyed)
+                    if (kv.Key.Asset is not null && kv.Key.Asset.m_Destroyed)
                         (stale ??= new List<(VisualEffectAsset, int)>()).Add(kv.Key);
                 if (stale != null)
                     foreach (var key in stale)

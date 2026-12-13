@@ -2654,6 +2654,278 @@ public static class PartialSubBagHolder
             return (mainTex, resolvableClip);
         }
 
+        [Fact]
+        public void DomainReloadPartialSubAssetRehydrationPreservesInstanceIdRemapsIntraFileRefsAndAllowsReimport()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevInfo = AssetDatabaseRuntime.InfoOverride;
+            var prevDocLoader = Native.DocumentLoaderOverride;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-rehydrate-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            var asmName = "RehydrateSubProbe_" + Guid.NewGuid().ToString("N");
+            var dllPath = Path.Combine(tempDir, asmName + ".dll");
+            const string scriptGuid = "77777777777777777777777777777771";
+            const string assetGuid = "77777777777777777777777777777772";
+            var assetRel = "Assets/MultiObj.mat";
+            var assetDisk = Path.Combine(tempDir, assetRel);
+            Material mainMat = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                GameDomain.ImageFilter = null;
+
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using UnityEngine;
+public class RehydrateSubMeta : ScriptableObject
+{
+    public Material Owner;
+    public int Revision;
+}
+"));
+                static string BuildYaml(string sGuid, int revision) =>
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n" +
+                    "--- !u!21 &2100000\nMaterial:\n" +
+                    "  m_ObjectHideFlags: 0\n  m_Name: MainPureMat\n" +
+                    "--- !u!114 &11400001\nMonoBehaviour:\n" +
+                    "  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n" +
+                    "  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n" +
+                    "  m_GameObject: {fileID: 0}\n  m_Enabled: 1\n  m_EditorHideFlags: 0\n" +
+                    $"  m_Script: {{fileID: 11500000, guid: {sGuid}, type: 3}}\n" +
+                    "  m_Name: SubMeta\n  m_EditorClassIdentifier: \n" +
+                    "  Owner: {fileID: 2100000}\n" +
+                    $"  Revision: {revision}\n";
+
+                File.WriteAllText(assetDisk, BuildYaml(scriptGuid, 1));
+                AssetDatabaseRuntime.InfoOverride = g =>
+                    string.Equals(g, assetGuid, StringComparison.OrdinalIgnoreCase)
+                        ? new AssetDatabaseRuntime.AssetInfo { Guid = assetGuid, Path = assetRel, File = assetDisk, Kind = "yaml", MainFileId = 2100000 }
+                        : prevInfo?.Invoke(g);
+                Native.DocumentLoaderOverride = g =>
+                    string.Equals(g, assetGuid, StringComparison.OrdinalIgnoreCase)
+                        ? EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(assetDisk))
+                        : prevDocLoader?.Invoke(g);
+
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/RehydrateSubMeta.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/RehydrateSubMeta.cs" },
+                };
+                gameAsm.Scripts.Add(("RehydrateSubMeta", scriptGuid, "", "RehydrateSubMeta"));
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+
+                int subId;
+                (mainMat, subId) = LoadMultiObjInDomain1(assetGuid);
+
+                bool collected1 = EditStartupDomainReload.ReloadInProcess(collectible: true);
+                Assert.True(collected1);
+
+                // Surviving main asset kept identity; evicted sub-asset retains its persistent ID mapping.
+                var loaded = AssetDatabaseRuntime.LoadedOrNull(assetGuid);
+                Assert.NotNull(loaded);
+                Assert.Same(mainMat, loaded.MainObject);
+                Assert.False(mainMat.m_Destroyed);
+                Assert.DoesNotContain(11400001L, loaded.Objects.Keys);
+                Assert.NotNull(loaded.DomainEvictedSubAssets);
+                Assert.Contains(11400001L, loaded.DomainEvictedSubAssets);
+                Assert.True(AssetDatabaseRuntime.HasPersistentId(subId));
+                Assert.True(AssetDatabaseRuntime.TryGetPersistentLocation(subId, out var locGuid, out var locFileId));
+                Assert.Equal(assetGuid, locGuid);
+                Assert.Equal(11400001L, locFileId);
+
+                // Re-hydrating via FindOrReloadById restores the sub-asset with Domain 2's type,
+                // same stable instance ID, and intra-file reference remapped to the surviving mainMat.
+                VerifyRehydratedSubInDomain2(asmName, subId, mainMat);
+
+                // Second reload evicts the sub-asset again, then ReimportInPlace must succeed on
+                // the partially evicted file and restore the updated sub-asset pointing to mainMat.
+                bool collected2 = EditStartupDomainReload.Reload();
+                Assert.True(collected2);
+                Assert.NotNull(loaded.DomainEvictedSubAssets);
+                Assert.Contains(11400001L, loaded.DomainEvictedSubAssets);
+
+                File.WriteAllText(assetDisk, BuildYaml(scriptGuid, 2));
+                Assert.True(AssetDatabaseRuntime.ReimportInPlace(assetGuid));
+                Assert.Null(loaded.DomainEvictedSubAssets);
+                Assert.True(loaded.Objects.TryGetValue(11400001L, out var reimportedSub));
+                Assert.NotNull(reimportedSub);
+                Assert.False(reimportedSub.m_Destroyed);
+                Assert.Equal(subId, reimportedSub.GetInstanceID());
+                Assert.Equal(2, (int)reimportedSub.GetType().GetField("Revision").GetValue(reimportedSub));
+                Assert.Same(mainMat, reimportedSub.GetType().GetField("Owner").GetValue(reimportedSub));
+            }
+            finally
+            {
+                Native.DocumentLoaderOverride = prevDocLoader;
+                AssetDatabaseRuntime.InfoOverride = prevInfo;
+                AssetDatabaseRuntime.EvictForDomainReload(assetGuid);
+                if (mainMat is not null && !mainMat.m_Destroyed) Object.DestroyImmediate(mainMat);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void VerifyRehydratedSubInDomain2(string asmName, int subId, Material mainMat)
+        {
+            var restoredSub = AssetDatabaseRuntime.FindOrReloadById(subId);
+            Assert.NotNull(restoredSub);
+            Assert.False(restoredSub.m_Destroyed);
+            Assert.Equal(subId, restoredSub.GetInstanceID());
+            Assert.Same(GameDomain.Find(asmName), restoredSub.GetType().Assembly);
+            Assert.Equal(1, (int)restoredSub.GetType().GetField("Revision").GetValue(restoredSub));
+            var ownerAfterHydrate = (Material)restoredSub.GetType().GetField("Owner").GetValue(restoredSub);
+            Assert.Same(mainMat, ownerAfterHydrate);
+            Assert.False(ownerAfterHydrate.m_Destroyed);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (Material MainMat, int SubId) LoadMultiObjInDomain1(string assetGuid)
+        {
+            var loaded = AssetDatabaseRuntime.LoadFile(assetGuid);
+            Assert.NotNull(loaded);
+            var mainMat = Assert.IsType<Material>(loaded.MainObject);
+            Assert.True(loaded.Objects.TryGetValue(11400001L, out var sub));
+            Assert.NotNull(sub);
+            Assert.Same(mainMat, sub.GetType().GetField("Owner").GetValue(sub));
+            return (mainMat, sub.GetInstanceID());
+        }
+
+        [Fact]
+        public void ClearDomainStatePrunesDestroyedObjectsAndSurvivingTransformAccessArraySnapshot()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevCurrentCam = Camera.current;
+            var prevSun = RenderSettings.sun;
+            var prevSkybox = RenderSettings.skybox;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-destroyed-refs-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            var asmName = "DestroyedRefsProbe_" + Guid.NewGuid().ToString("N");
+            var dllPath = Path.Combine(tempDir, asmName + ".dll");
+            GameObject camGo = null;
+            GameObject lightGo = null;
+            GameObject audioGo = null;
+            GameObject hostGo = null;
+            var hostArray = new UnityEngine.Jobs.TransformAccessArray(2);
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                GameDomain.ImageFilter = null;
+
+                // Camera.current and RenderSettings.sun must be cleared even though UnityEngine.Object != null is false for destroyed objects.
+                camGo = new GameObject("DestroyedCamGo");
+                var cam = camGo.AddComponent<Camera>();
+                Camera.Internal_SetCurrent(cam);
+                Object.DestroyImmediate(camGo);
+                camGo = null;
+                Camera.ClearDomainState();
+                Assert.True(Camera.current is null);
+
+                lightGo = new GameObject("DestroyedSunGo");
+                var sun = lightGo.AddComponent<Light>();
+                RenderSettings.sun = sun;
+                Object.DestroyImmediate(lightGo);
+                lightGo = null;
+                RenderSettings.ClearDomainState();
+                Assert.True(RenderSettings.sun is null);
+
+                // AudioSystem.ClearDomainState must decrement fixed-mode counters for destroyed sources/listeners.
+                var fixedSourcesField = typeof(AudioSystem).GetField("s_FixedModeSources", BindingFlags.Static | BindingFlags.NonPublic);
+                var fixedListenersField = typeof(AudioSystem).GetField("s_FixedModeListeners", BindingFlags.Static | BindingFlags.NonPublic);
+                int beforeSources = (int)fixedSourcesField.GetValue(null);
+                int beforeListeners = (int)fixedListenersField.GetValue(null);
+                audioGo = new GameObject("DestroyedAudioGo");
+                var src = audioGo.AddComponent<AudioSource>();
+                var listener = audioGo.AddComponent<AudioListener>();
+                src.velocityUpdateMode = AudioVelocityUpdateMode.Fixed;
+                listener.velocityUpdateMode = AudioVelocityUpdateMode.Fixed;
+                AudioSystem.Add(src);
+                AudioSystem.Add(listener);
+                src.m_Destroyed = true;
+                listener.m_Destroyed = true;
+                AudioSystem.ClearDomainState();
+                Assert.Equal(beforeSources, (int)fixedSourcesField.GetValue(null));
+                Assert.Equal(beforeListeners, (int)fixedListenersField.GetValue(null));
+                src.m_Destroyed = false;
+                listener.m_Destroyed = false;
+                Object.DestroyImmediate(audioGo);
+                audioGo = null;
+
+                // Surviving host TransformAccessArray that removed a domain transform via RemoveAtSwapBack
+                // after building a cached snapshot must release its snapshot on reload so the ALC collects.
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using UnityEngine;
+public class SnapshotPinBehaviour : MonoBehaviour { }
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/SnapshotPinBehaviour.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/SnapshotPinBehaviour.cs" },
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                hostGo = new GameObject("HostSnapshotTransform");
+                SeedRemovedTransformSnapshotInDomain1(asmName, hostGo, hostArray);
+
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.True(collected);
+                Assert.Equal(1, hostArray.length);
+                Assert.Same(hostGo.transform, hostArray[0]);
+            }
+            finally
+            {
+                if (hostArray.isCreated) hostArray.Dispose();
+                if (hostGo) Object.DestroyImmediate(hostGo);
+                if (camGo) Object.DestroyImmediate(camGo);
+                if (lightGo) Object.DestroyImmediate(lightGo);
+                if (audioGo) Object.DestroyImmediate(audioGo);
+                Camera.Internal_SetCurrent(prevCurrentCam);
+                RenderSettings.sun = prevSun;
+                RenderSettings.skybox = prevSkybox;
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        struct NoOpTransformJob : UnityEngine.Jobs.IJobParallelForTransform
+        {
+            public void Execute(int index, UnityEngine.Jobs.TransformAccess transform) { }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedRemovedTransformSnapshotInDomain1(string asmName, GameObject hostGo, UnityEngine.Jobs.TransformAccessArray hostArray)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var behaviourType = asm.GetType("SnapshotPinBehaviour", throwOnError: true);
+            var domainGo = new GameObject("RemovedSnapshotDomainGo");
+            domainGo.AddComponent(behaviourType);
+            hostArray.Add(hostGo.transform);
+            hostArray.Add(domainGo.transform);
+            // Scheduling populates m_CachedSnapshot (with TransformsHandle holding domainGo.transform).
+            UnityEngine.Jobs.IJobParallelForTransformExtensions.Schedule(new NoOpTransformJob(), hostArray).Complete();
+            // RemoveAtSwapBack marks m_Dirty without releasing m_CachedSnapshot, then destroy domainGo.
+            hostArray.RemoveAtSwapBack(1);
+            Object.DestroyImmediate(domainGo);
+        }
+
         sealed class CapturingMessageLogHandler : ILogHandler
         {
             readonly List<string> m_ExceptionMessages;
