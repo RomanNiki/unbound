@@ -901,7 +901,8 @@ namespace UnityEngine
                 : s_PreviousMouse;
             s_MouseDelta = Time.frameCount <= 1 ? Vector2.zero : (Vector2)(s_MousePosition - deltaOrigin);
             // On mobile touch-to-mouse simulation, tapping at a new location starts with zero
-            // pointer delta rather than jumping from the previous tap's position.
+            // pointer delta and multi-touch primary handoff reports the active finger's delta
+            // rather than jumping from the previous finger's position.
             if (s_HasAndroidTouches && simulateMouseWithTouches && s_AndroidTouches.Count > 0)
             {
                 for (int i = 0; i < s_AndroidTouches.Count; i++)
@@ -909,7 +910,9 @@ namespace UnityEngine
                     var ph = s_AndroidTouches[i].phase;
                     if (ph is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary)
                     {
-                        if (ph == TouchPhase.Began) s_MouseDelta = Vector2.zero;
+                        s_MouseDelta = ph == TouchPhase.Began
+                            ? Vector2.zero
+                            : s_AndroidTouches[i].deltaPosition;
                         break;
                     }
                 }
@@ -1325,6 +1328,7 @@ namespace UnityEngine
                     s_Keys[mouse0] = false;
                     s_Held[mouse0] = false;
                     s_KeysUp[mouse0] = true;
+                    NativeInput.PushMobilePointer(new Vector2(s_MousePosition.x, s_MousePosition.y), Vector2.zero, leftPressed: false);
                 }
                 return;
             }
