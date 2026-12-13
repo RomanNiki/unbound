@@ -645,6 +645,20 @@ impl Router {
             .unwrap_or(true);
         let default_timeout = if name == "tests_run" {
             180_000
+        } else if name == "build" {
+            let action = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list_targets");
+            if action == "run" {
+                let secs = arguments
+                    .get("timeoutSeconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(crate::facade::DEFAULT_BUILD_TIMEOUT_SECONDS);
+                secs.saturating_mul(1000).saturating_add(10_000)
+            } else {
+                DEFAULT_COMMAND_TIMEOUT_MS
+            }
         } else {
             DEFAULT_COMMAND_TIMEOUT_MS
         };

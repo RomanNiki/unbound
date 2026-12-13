@@ -250,6 +250,27 @@ const DOMAINS: &[DomainInfo] = &[
             "material",
         ],
     },
+    DomainInfo {
+        id: "build",
+        summary: "Standalone player builds for desktop (macos .app, linux, windows) and mobile (ios, ios-sim, android): list available targets and run builds.",
+        domain_tool: Some("build"),
+        keywords: &[
+            "build",
+            "standalone",
+            "player",
+            "package",
+            "export",
+            "macos",
+            "app",
+            "linux",
+            "windows",
+            "ios",
+            "android",
+            "apk",
+            "ipa",
+            "targets",
+        ],
+    },
 ];
 
 struct DomainActionSpec {
@@ -276,6 +297,11 @@ const SETTINGS_DOMAINS: &[&str] = &[
 ];
 
 const SETTINGS_ACTIONS: &[&str] = &["get", "set"];
+const BUILD_ACTIONS: &[&str] = &["list_targets", "run"];
+const BUILD_TARGETS: &[&str] = &["macos", "linux", "windows", "ios", "ios-sim", "android"];
+pub const DEFAULT_BUILD_TIMEOUT_SECONDS: u64 = 300;
+pub const MIN_BUILD_TIMEOUT_SECONDS: u64 = 5;
+pub const MAX_BUILD_TIMEOUT_SECONDS: u64 = 1800;
 
 const ACTION_FACADES: &[DomainFacadeSpec] = &[
     DomainFacadeSpec {
@@ -659,7 +685,7 @@ fn build_meta_tools() -> Vec<ToolDefinition> {
 }
 
 fn build_domain_tools() -> Vec<ToolDefinition> {
-    let mut out = Vec::with_capacity(1 + ACTION_FACADES.len());
+    let mut out = Vec::with_capacity(2 + ACTION_FACADES.len());
     out.push(ToolDefinition {
         name: "settings".to_string(),
         description: "Unified Unity settings facade across project, tags_layers, build, quality, player, physics, render, and navmesh settings (action: 'get' | 'set').".to_string(),
@@ -694,6 +720,64 @@ fn build_domain_tools() -> Vec<ToolDefinition> {
                 }
             },
             "required": ["domain", "action"],
+            "additionalProperties": false
+        }),
+    });
+
+    out.push(ToolDefinition {
+        name: "build".to_string(),
+        description: "Standalone player build facade for desktop (macos .app, linux, windows) and mobile (ios, ios-sim, android). Actions: list_targets, run.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": BUILD_ACTIONS,
+                    "description": "Build operation: 'list_targets' to inspect host availability or 'run' to build a standalone player."
+                },
+                "target": {
+                    "type": "string",
+                    "enum": BUILD_TARGETS,
+                    "description": "Target platform for action 'run' (macos, linux, windows, ios, ios-sim, android)."
+                },
+                "outputPath": {
+                    "type": "string",
+                    "description": "Optional output directory or package path (.app, .apk, .ipa, or directory). Defaults inside Library/Unbound/Builds/<target>."
+                },
+                "development": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Build a development/debug player (defines DEVELOPMENT_BUILD and DEBUG) instead of a release build."
+                },
+                "scenes": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional override list of project-relative scene paths (Assets/.../*.unity). Defaults to enabled EditorBuildSettings scenes."
+                },
+                "timeoutSeconds": {
+                    "type": "integer",
+                    "minimum": MIN_BUILD_TIMEOUT_SECONDS,
+                    "maximum": MAX_BUILD_TIMEOUT_SECONDS,
+                    "default": DEFAULT_BUILD_TIMEOUT_SECONDS,
+                    "description": "Maximum build duration in seconds before terminating the build process."
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Optional nested object holding action-specific fields (target, outputPath, development, scenes, timeoutSeconds)."
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Wait for compilation or domain reload to finish before executing."
+                },
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 1800000,
+                    "description": "Maximum milliseconds to wait for command completion."
+                }
+            },
+            "required": ["action"],
             "additionalProperties": false
         }),
     });
@@ -819,7 +903,7 @@ pub fn is_meta_tool(name: &str) -> bool {
 }
 
 pub fn is_domain_tool(name: &str) -> bool {
-    name == "settings" || ACTION_FACADES.iter().any(|spec| spec.name == name)
+    matches!(name, "settings" | "build") || ACTION_FACADES.iter().any(|spec| spec.name == name)
 }
 
 pub fn is_registered_tool(name: &str) -> bool {
@@ -830,6 +914,9 @@ pub fn is_registered_tool(name: &str) -> bool {
 pub fn tool_domain(name: &str) -> &'static str {
     if name == "settings" {
         return "settings";
+    }
+    if name == "build" {
+        return "build";
     }
     if let Some(spec) = ACTION_FACADES.iter().find(|s| s.name == name) {
         return spec.domain;
@@ -1120,6 +1207,187 @@ fn extract_forwarded_params(
     Ok(Value::Object(forwarded))
 }
 
+fn resolve_build_domain_call(obj: &Map<String, Value>) -> Result<(&'static str, Value), String> {
+    const TOP_KEYS: &[&str] = &[
+        "action",
+        "target",
+        "outputPath",
+        "development",
+        "scenes",
+        "timeoutSeconds",
+        "params",
+        "wait",
+        "timeoutMs",
+    ];
+    const PARAM_KEYS: &[&str] = &[
+        "target",
+        "outputPath",
+        "development",
+        "scenes",
+        "timeoutSeconds",
+        "wait",
+        "timeoutMs",
+    ];
+
+    let unexpected_top: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !TOP_KEYS.contains(k))
+        .collect();
+    if !unexpected_top.is_empty() {
+        return Err(format!(
+            "Unknown parameter(s) [{}] for domain tool 'build'. Allowed parameters: {}",
+            unexpected_top.join(", "),
+            TOP_KEYS.join(", ")
+        ));
+    }
+
+    let action = obj.get("action").and_then(Value::as_str).ok_or_else(|| {
+        format!(
+            "Domain tool 'build' requires string 'action'. Allowed actions: {}",
+            BUILD_ACTIONS.join(", ")
+        )
+    })?;
+    if !BUILD_ACTIONS.contains(&action) {
+        return Err(format!(
+            "Invalid action '{action}' for domain tool 'build'. Allowed actions: {}",
+            BUILD_ACTIONS.join(", ")
+        ));
+    }
+
+    let mut merged = Map::new();
+    match obj.get("params") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            let unexpected_param: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !PARAM_KEYS.contains(k))
+                .collect();
+            if !unexpected_param.is_empty() {
+                return Err(format!(
+                    "Unknown parameter(s) [{}] inside 'params' for domain tool 'build'.",
+                    unexpected_param.join(", ")
+                ));
+            }
+            for (k, v) in map {
+                if !v.is_null() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Some(_) => {
+            return Err("Parameter 'params' for domain tool 'build' must be a JSON object.".into());
+        }
+    }
+
+    // Top-level fields take precedence over nested `params`.
+    for key in PARAM_KEYS {
+        if let Some(val) = obj.get(*key) {
+            if val.is_null() {
+                merged.remove(*key);
+            } else {
+                merged.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+
+    if let Some(wait) = merged.get("wait")
+        && !wait.is_boolean()
+    {
+        return Err("Parameter 'wait' for domain tool 'build' must be a boolean.".into());
+    }
+    if let Some(timeout_ms) = merged.get("timeoutMs") {
+        let ms = timeout_ms.as_u64().ok_or_else(|| {
+            "Parameter 'timeoutMs' for domain tool 'build' must be an integer between 100 and 1800000."
+                .to_string()
+        })?;
+        if !(100..=1_800_000).contains(&ms) {
+            return Err(
+                "Parameter 'timeoutMs' for domain tool 'build' must be between 100 and 1800000."
+                    .into(),
+            );
+        }
+    }
+
+    if action == "list_targets" {
+        for run_only in [
+            "target",
+            "outputPath",
+            "development",
+            "scenes",
+            "timeoutSeconds",
+        ] {
+            if merged.contains_key(run_only) {
+                return Err(format!(
+                    "Parameter '{run_only}' is only valid for build action 'run', not 'list_targets'."
+                ));
+            }
+        }
+    } else {
+        // action == "run"
+        let target = merged
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "build action 'run' requires string 'target'. Allowed targets: {}",
+                    BUILD_TARGETS.join(", ")
+                )
+            })?
+            .to_ascii_lowercase();
+        if !BUILD_TARGETS.contains(&target.as_str()) {
+            return Err(format!(
+                "Invalid build target '{target}'. Allowed targets: {}",
+                BUILD_TARGETS.join(", ")
+            ));
+        }
+        merged.insert("target".to_string(), Value::String(target));
+
+        if let Some(out) = merged.get("outputPath")
+            && !out.is_string()
+        {
+            return Err("Parameter 'outputPath' for build action 'run' must be a string.".into());
+        }
+        if let Some(dev) = merged.get("development")
+            && !dev.is_boolean()
+        {
+            return Err("Parameter 'development' for build action 'run' must be a boolean.".into());
+        }
+        if let Some(scenes) = merged.get("scenes") {
+            let arr = scenes.as_array().ok_or_else(|| {
+                "Parameter 'scenes' for build action 'run' must be an array of strings.".to_string()
+            })?;
+            for item in arr {
+                let s = item.as_str().map(str::trim).unwrap_or("");
+                if s.is_empty() {
+                    return Err(
+                        "Each entry in 'scenes' for build action 'run' must be a non-empty string."
+                            .into(),
+                    );
+                }
+            }
+        }
+        if let Some(secs) = merged.get("timeoutSeconds") {
+            let val = secs.as_u64().ok_or_else(|| {
+                format!(
+                    "Parameter 'timeoutSeconds' for build action 'run' must be an integer between {MIN_BUILD_TIMEOUT_SECONDS} and {MAX_BUILD_TIMEOUT_SECONDS}."
+                )
+            })?;
+            if !(MIN_BUILD_TIMEOUT_SECONDS..=MAX_BUILD_TIMEOUT_SECONDS).contains(&val) {
+                return Err(format!(
+                    "Parameter 'timeoutSeconds' for build action 'run' must be between {MIN_BUILD_TIMEOUT_SECONDS} and {MAX_BUILD_TIMEOUT_SECONDS}."
+                ));
+            }
+        }
+    }
+
+    merged.insert("action".to_string(), Value::String(action.to_string()));
+    Ok(("build", Value::Object(merged)))
+}
+
 /// Translates a domain-consolidated action tool invocation into its exact underlying
 /// `EditSession` tool name and forwarded JSON arguments object.
 pub fn resolve_domain_call(name: &str, arguments: Value) -> Result<(&'static str, Value), String> {
@@ -1153,6 +1421,10 @@ pub fn resolve_domain_call(name: &str, arguments: Value) -> Result<(&'static str
             &["domain", "action", "params", "wait", "timeoutMs"],
         )?;
         return Ok((target, forwarded));
+    }
+
+    if name == "build" {
+        return resolve_build_domain_call(&obj);
     }
 
     let spec = ACTION_FACADES
@@ -1231,11 +1503,11 @@ pub fn translate_batch_execute_arguments(
             });
         }
 
-        if is_meta_tool(&op_tool) {
+        if is_meta_tool(&op_tool) || op_tool == "build" {
             return Err(BatchTranslateError {
                 code: "disallowed_in_batch",
                 message: format!(
-                    "Tool '{op_tool}' at index {i} cannot be executed inside 'batch_execute'. Pass the target tool or domain tool name directly."
+                    "Tool '{op_tool}' at index {i} cannot be executed inside 'batch_execute'. Invoke '{op_tool}' directly."
                 ),
                 index: i,
                 tool: op_tool,
@@ -1566,8 +1838,12 @@ mod tests {
 
         assert_eq!(compact.len(), 17, "expected 15 core + 2 meta tools");
         assert!(compact.len() <= 18);
-        assert!(full.len() >= 148 + 11 + 2);
-        assert_eq!(full.len(), 161);
+        assert!(
+            !compact.iter().any(|t| t.name == "build"),
+            "build must live under Progressive Discovery, not eager compact tools/list"
+        );
+        assert!(full.len() >= 148 + 12 + 2);
+        assert_eq!(full.len(), 162);
 
         let compact_json = serde_json::to_string(&json!({ "tools": compact })).unwrap();
         let full_json = serde_json::to_string(&json!({ "tools": full })).unwrap();
@@ -1752,7 +2028,7 @@ mod tests {
         let dir = search_tools(&json!({})).unwrap();
         assert_eq!(dir["mode"], "directory");
         assert_eq!(dir["totalUnderlyingTools"], 148);
-        assert_eq!(dir["totalDomainTools"], 11);
+        assert_eq!(dir["totalDomainTools"], 12);
         let domains = dir["domains"].as_array().unwrap();
         assert_eq!(domains.len(), DOMAINS.len());
         let sum_underlying: u64 = domains
@@ -1761,7 +2037,7 @@ mod tests {
             .sum();
         assert_eq!(sum_underlying, 148);
 
-        for query in ["navmesh", "terrain", "prefab", "settings"] {
+        for query in ["navmesh", "terrain", "prefab", "settings", "build"] {
             let res = search_tools(&json!({ "query": query })).unwrap();
             assert_eq!(res["mode"], "search");
             let tools = res["tools"].as_array().unwrap();
@@ -1916,6 +2192,111 @@ mod tests {
         assert_eq!(bad_action.code, "invalid_argument");
         assert_eq!(bad_action.index, 0);
         assert!(bad_action.message.contains("instantiate"));
+
+        let build_in_batch = translate_batch_execute_arguments(json!({
+            "operations": [
+                { "tool": "build", "arguments": { "action": "list_targets" } }
+            ]
+        }))
+        .unwrap_err();
+        assert_eq!(build_in_batch.code, "disallowed_in_batch");
+        assert_eq!(build_in_batch.index, 0);
+    }
+
+    #[test]
+    fn build_domain_tool_discovery_schema_and_validation() {
+        // Must NOT be in eager compact tools/list, and MUST be discoverable via tool_search(query="build").
+        assert!(!compact_tools().iter().any(|t| t.name == "build"));
+        assert!(domain_tools().iter().any(|t| t.name == "build"));
+        assert!(is_domain_tool("build"));
+        assert!(is_registered_tool("build"));
+        assert_eq!(tool_domain("build"), "build");
+
+        let res = search_tools(&json!({ "query": "build" })).unwrap();
+        let tools = res["tools"].as_array().unwrap();
+        assert!(!tools.is_empty());
+        assert_eq!(tools[0]["name"], "build");
+        assert_eq!(tools[0]["kind"], "domain");
+        assert_eq!(tools[0]["domain"], "build");
+        let schema = tools[0]["inputSchema"].as_object().unwrap();
+        assert_eq!(
+            schema.get("additionalProperties").and_then(Value::as_bool),
+            Some(false)
+        );
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.contains(&json!("list_targets")));
+        assert!(actions.contains(&json!("run")));
+
+        // list_targets resolves cleanly and rejects run-only fields.
+        let (tool, args) =
+            resolve_domain_call("build", json!({ "action": "list_targets" })).unwrap();
+        assert_eq!(tool, "build");
+        assert_eq!(args["action"], "list_targets");
+        assert!(
+            resolve_domain_call(
+                "build",
+                json!({ "action": "list_targets", "target": "macos" })
+            )
+            .is_err()
+        );
+
+        // run accepts top-level args AND nested params (with top-level taking precedence).
+        let (tool, args) = resolve_domain_call(
+            "build",
+            json!({
+                "action": "run",
+                "target": "macOS",
+                "outputPath": "/tmp/out",
+                "development": true,
+                "scenes": ["Assets/Main.unity"],
+                "timeoutSeconds": 120
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "build");
+        assert_eq!(args["action"], "run");
+        assert_eq!(args["target"], "macos");
+        assert_eq!(args["outputPath"], "/tmp/out");
+        assert_eq!(args["development"], true);
+        assert_eq!(args["scenes"][0], "Assets/Main.unity");
+        assert_eq!(args["timeoutSeconds"], 120);
+
+        let (tool, args) = resolve_domain_call(
+            "build",
+            json!({
+                "action": "run",
+                "params": { "target": "linux", "development": false },
+                "target": "macos"
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "build");
+        assert_eq!(args["target"], "macos");
+        assert_eq!(args["development"], false);
+
+        // Validation errors.
+        assert!(resolve_domain_call("build", json!({ "action": "run" })).is_err());
+        assert!(
+            resolve_domain_call("build", json!({ "action": "run", "target": "webgl" })).is_err()
+        );
+        assert!(
+            resolve_domain_call(
+                "build",
+                json!({ "action": "run", "target": "macos", "timeoutSeconds": 1 })
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_domain_call(
+                "build",
+                json!({ "action": "run", "target": "macos", "timeoutSeconds": 9999 })
+            )
+            .is_err()
+        );
+        assert!(resolve_domain_call("build", json!({ "action": "unknown" })).is_err());
+        assert!(
+            resolve_domain_call("build", json!({ "action": "list_targets", "bogus": 1 })).is_err()
+        );
     }
 
     #[test]
