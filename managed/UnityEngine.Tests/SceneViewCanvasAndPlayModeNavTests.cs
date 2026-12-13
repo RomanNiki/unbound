@@ -455,6 +455,7 @@ namespace UnityEngine.Tests
                 int dfAfterPlayTick = (int)displayFrameField.GetValue(null);
                 Assert.Equal(dfBeforePlayTick + 1, dfAfterPlayTick);
 
+                EditorHooks.Current.TakeStep();
                 EditorHooks.Current.IsPaused = true;
                 int dfBeforePausedTick = (int)displayFrameField.GetValue(null);
                 Vector3 posBeforePauseOrbit = cam.transform.position;

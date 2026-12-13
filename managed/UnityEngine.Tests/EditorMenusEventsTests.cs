@@ -206,7 +206,11 @@ namespace UnityEngine.Tests
                     Assert.False(EditorApplication.isPaused);
                     Assert.Equal(new[] { PauseState.Paused, PauseState.Unpaused }, pauseEvents);
                 }
-                finally { EditorApplication.pauseStateChanged -= OnPause; }
+                finally
+                {
+                    EditorApplication.TakeStep();
+                    EditorApplication.pauseStateChanged -= OnPause;
+                }
 
                 // File/Save invokes fileMenuSaved.
                 int saved = 0;
