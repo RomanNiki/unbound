@@ -171,6 +171,17 @@ pub fn discover_mobile_assets(
     asset_db: &AssetDb,
     opts: AssetDiscoveryOptions,
 ) -> DiscoveredAssets {
+    discover_mobile_assets_with_scenes(project, asset_db, opts, None)
+}
+
+/// As [`discover_mobile_assets`], optionally overriding the seed scenes (e.g. for `--scene` /
+/// MCP `scenes` overrides) instead of using `EditorBuildSettings.asset`.
+pub fn discover_mobile_assets_with_scenes(
+    project: &Project,
+    asset_db: &AssetDb,
+    opts: AssetDiscoveryOptions,
+    override_scenes: Option<&[(String, PathBuf)]>,
+) -> DiscoveredAssets {
     let mut out = DiscoveredAssets::default();
 
     let builtin_pkg_prefixes: BTreeSet<String> = if opts.exclude_builtin_packages {
@@ -268,17 +279,24 @@ pub fn discover_mobile_assets(
         }
     }
 
-    // Enabled build scenes from `EditorBuildSettings.asset`.
-    let enabled_scenes: Vec<(String, PathBuf)> = project
-        .settings
-        .build_scenes
-        .iter()
-        .filter(|s| s.enabled && !s.path.is_empty())
-        .filter_map(|s| {
-            let p = project.root.join(&s.path);
-            p.is_file().then(|| (s.path.replace('\\', "/"), p))
-        })
-        .collect();
+    // Enabled build scenes: explicit caller override first, else `EditorBuildSettings.asset`.
+    let has_scene_override = override_scenes.is_some_and(|s| !s.is_empty());
+    let enabled_scenes: Vec<(String, PathBuf)> = if let Some(overrides) = override_scenes
+        && !overrides.is_empty()
+    {
+        overrides.to_vec()
+    } else {
+        project
+            .settings
+            .build_scenes
+            .iter()
+            .filter(|s| s.enabled && !s.path.is_empty())
+            .filter_map(|s| {
+                let p = project.root.join(&s.path);
+                p.is_file().then(|| (s.path.replace('\\', "/"), p))
+            })
+            .collect()
+    };
 
     out.has_enabled_scenes = !enabled_scenes.is_empty();
     if out.has_enabled_scenes {
@@ -324,6 +342,13 @@ pub fn discover_mobile_assets(
         if ps_dir.is_dir() {
             for entry in fs::read_dir(&ps_dir).into_iter().flatten().flatten() {
                 let p = entry.path();
+                if has_scene_override
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("EditorBuildSettings.asset"))
+                {
+                    continue;
+                }
                 if p.is_file()
                     && p.extension()
                         .and_then(|e| e.to_str())

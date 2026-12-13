@@ -1641,6 +1641,7 @@ impl EditSession {
 
         match action.as_str() {
             "list_targets" => {
+                let err_reply = reply.clone();
                 if let Err(e) = std::thread::Builder::new()
                     .name("unbound-mcp-build-targets".into())
                     .spawn(move || {
@@ -1653,6 +1654,10 @@ impl EditSession {
                     })
                 {
                     tracing::error!("failed to spawn build list_targets thread: {e}");
+                    let _ = err_reply.send(self.error_out(
+                        "build_spawn_failed",
+                        &format!("Failed to start build target probe worker: {e}"),
+                    ));
                 }
             }
             "run" => {
@@ -1688,7 +1693,7 @@ impl EditSession {
                     Some(Value::Array(arr)) => {
                         let mut out = Vec::with_capacity(arr.len());
                         for item in arr {
-                            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
                             else {
                                 let _ = reply.send(self.error_out(
                                     "invalid_argument",
@@ -1696,7 +1701,8 @@ impl EditSession {
                                 ));
                                 return;
                             };
-                            let p = std::path::Path::new(s);
+                            let normalized = raw.replace('\\', "/");
+                            let p = std::path::Path::new(&normalized);
                             if p.is_absolute()
                                 || p.components().any(|c| {
                                     matches!(
@@ -1709,11 +1715,11 @@ impl EditSession {
                             {
                                 let _ = reply.send(self.error_out(
                                     "invalid_argument",
-                                    &format!("Invalid scene path '{s}': must be project-relative without '..'."),
+                                    &format!("Invalid scene path '{raw}': must be project-relative without '..'."),
                                 ));
                                 return;
                             }
-                            out.push(s.to_string());
+                            out.push(normalized);
                         }
                         out
                     }
@@ -1733,9 +1739,14 @@ impl EditSession {
                         unbound_mcp::facade::MIN_BUILD_TIMEOUT_SECONDS,
                         unbound_mcp::facade::MAX_BUILD_TIMEOUT_SECONDS,
                     );
+                let mut effective_timeout = Duration::from_secs(timeout_seconds);
+                if let Some(timeout_ms) = args.get("timeoutMs").and_then(|v| v.as_u64()) {
+                    effective_timeout = effective_timeout.min(Duration::from_millis(timeout_ms));
+                }
 
                 let project_root = self.project_root.clone();
                 let unbound_dir = self.unbound_dir.clone();
+                let err_reply = reply.clone();
                 if let Err(e) = std::thread::Builder::new()
                     .name("unbound-mcp-build-run".into())
                     .spawn(move || {
@@ -1746,13 +1757,17 @@ impl EditSession {
                             output_path.as_deref(),
                             development,
                             &scenes,
-                            Duration::from_secs(timeout_seconds),
+                            effective_timeout,
                             &phase_str,
                         );
                         let _ = reply.send(out);
                     })
                 {
                     tracing::error!("failed to spawn build run thread: {e}");
+                    let _ = err_reply.send(self.error_out(
+                        "build_spawn_failed",
+                        &format!("Failed to start build worker thread: {e}"),
+                    ));
                 }
             }
             other => {
@@ -2447,7 +2462,6 @@ fn run_build_subprocess(
     timeout: Duration,
     phase: &str,
 ) -> ToolOutput {
-    use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
     let started = Instant::now();
@@ -2525,6 +2539,13 @@ fn run_build_subprocess(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Place the build subprocess in its own Unix process group so a timeout cleanly terminates
+    // any grandchildren (e.g. gradle, xcodebuild, iconutil) that inherited stdout/stderr pipes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -2546,24 +2567,24 @@ fn run_build_subprocess(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = std::thread::spawn(move || {
-        let mut lines = Vec::new();
-        if let Some(pipe) = stdout_pipe {
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                lines.push(line);
+    let stdout_handle =
+        std::thread::spawn(move || drain_bounded_pipe(stdout_pipe, MAX_BUILD_LOG_LINES));
+    let stderr_handle =
+        std::thread::spawn(move || drain_bounded_pipe(stderr_pipe, MAX_BUILD_LOG_LINES));
+
+    let terminate_child_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            let pid = child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
+                }
             }
         }
-        lines
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut lines = Vec::new();
-        if let Some(pipe) = stderr_pipe {
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                lines.push(line);
-            }
-        }
-        lines
-    });
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     let mut timed_out = false;
     let status = loop {
@@ -2572,22 +2593,20 @@ fn run_build_subprocess(
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_tree(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_tree(&mut child);
                 break None;
             }
         }
     };
 
-    let stdout_lines = stdout_handle.join().unwrap_or_default();
-    let stderr_lines = stderr_handle.join().unwrap_or_default();
+    let (stdout_lines, stdout_truncated) = stdout_handle.join().unwrap_or_default();
+    let (stderr_lines, stderr_truncated) = stderr_handle.join().unwrap_or_default();
     let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
     let ok = !timed_out && exit_code == 0;
@@ -2607,13 +2626,14 @@ fn run_build_subprocess(
     for line in &stderr_lines {
         combined_logs.push(line.clone());
     }
-    let (bounded_logs, logs_truncated) =
+    let (bounded_logs, combined_truncated) =
         bound_log_lines(combined_logs, MAX_BUILD_LOG_LINES, MAX_BUILD_LOG_BYTES);
+    let logs_truncated = stdout_truncated || stderr_truncated || combined_truncated;
 
     let error_message = if timed_out {
         Some(format!(
-            "`unbound build --target {target_name}` timed out after {}s.",
-            timeout.as_secs()
+            "`unbound build --target {target_name}` timed out after {:.1}s.",
+            timeout.as_secs_f64()
         ))
     } else if !ok {
         stderr_lines
@@ -2654,6 +2674,24 @@ fn run_build_subprocess(
     }))
 }
 
+fn drain_bounded_pipe<R: std::io::Read>(pipe: Option<R>, max_lines: usize) -> (Vec<String>, bool) {
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader};
+
+    let mut ring: VecDeque<String> = VecDeque::with_capacity(max_lines.min(64));
+    let mut truncated = false;
+    if let Some(pipe) = pipe {
+        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            if ring.len() >= max_lines {
+                ring.pop_front();
+                truncated = true;
+            }
+            ring.push_back(line);
+        }
+    }
+    (ring.into_iter().collect(), truncated)
+}
+
 fn bound_log_lines(lines: Vec<String>, max_lines: usize, max_bytes: usize) -> (Vec<String>, bool) {
     let mut truncated = false;
     let tail_slice = if lines.len() > max_lines {
@@ -2666,8 +2704,15 @@ fn bound_log_lines(lines: Vec<String>, max_lines: usize, max_bytes: usize) -> (V
     let mut total_bytes = 0usize;
     for line in tail_slice.iter().rev() {
         let len = line.len() + 1;
-        if total_bytes + len > max_bytes && !out.is_empty() {
+        if total_bytes + len > max_bytes {
             truncated = true;
+            if out.is_empty() && max_bytes > 0 {
+                let mut end = max_bytes.min(line.len());
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push(line[..end].to_string());
+            }
             break;
         }
         total_bytes += len;

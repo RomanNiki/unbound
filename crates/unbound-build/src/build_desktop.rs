@@ -11,7 +11,7 @@
 //!   `{managed,Assemblies,Game,Data}`)
 
 use crate::asset_discovery::{
-    AssetDiscoveryOptions, discover_mobile_assets, has_editor_segment, has_test_segment,
+    AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment, has_test_segment,
 };
 use crate::build_android_gradle::{resize_icon_to_png, resolve_icon_path_by_guid, xml_escape};
 use crate::build_ios::sanitize_bundle_id;
@@ -263,7 +263,8 @@ pub fn resolve_desktop_output_paths(
 }
 
 /// Ensures the requested bundle output path never overlaps the project's own source trees
-/// (`Assets/`, `Packages/`, `ProjectSettings/`) or the project root itself.
+/// (`Assets/`, `Packages/`, `ProjectSettings/`), the project root itself, or any ancestor of the
+/// project root (preventing accidental deletion of the project).
 pub fn validate_output_not_inside_project_sources(
     project_root: &Path,
     bundle_root: &Path,
@@ -272,9 +273,9 @@ pub fn validate_output_not_inside_project_sources(
         fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let resolved_bundle = resolve_lexically_against_existing_ancestor(bundle_root)?;
 
-    if resolved_bundle == canon_project {
+    if resolved_bundle == canon_project || canon_project.starts_with(&resolved_bundle) {
         bail!(
-            "output bundle path '{}' cannot be the Unity project root itself",
+            "output bundle path '{}' cannot be the Unity project root or an ancestor containing it",
             bundle_root.display()
         );
     }
@@ -296,34 +297,56 @@ fn resolve_lexically_against_existing_ancestor(path: &Path) -> Result<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut existing = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        existing = parent;
-    }
-    let mut base = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    // Normalize any remaining `.` or `..` segments cleanly.
-    let mut normalized = PathBuf::new();
-    for comp in base.components() {
+
+    // Walk components left-to-right, canonicalizing symlinks on existing segments before popping
+    // `..`, then normalize any remaining `.`/`..` segments and re-canonicalize the longest
+    // existing prefix so symlinked roots (e.g. `/tmp` -> `/private/tmp`) always match canonical paths.
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if cur.exists() {
+                    cur = fs::canonicalize(&cur).unwrap_or(cur);
+                }
+                cur.pop();
             }
-            other => normalized.push(other.as_os_str()),
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                    && let Ok(canon) = fs::canonicalize(&cur)
+                {
+                    cur = canon;
+                }
+            }
         }
     }
-    Ok(normalized)
+
+    // Peel trailing non-existent components via `components().next_back()` and canonicalize
+    // the longest existing ancestor.
+    let mut existing = cur.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(last) = existing.components().next_back() else {
+            break;
+        };
+        match last {
+            Component::Normal(seg) => {
+                tail.push(seg.to_os_string());
+                existing.pop();
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
 }
 
 /// Generates a standard macOS `Contents/Info.plist` for a standalone `.app` player bundle.
@@ -554,8 +577,14 @@ pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
         paths.bundle_root.display()
     );
 
-    // Prepare clean bundle directory tree.
-    if paths.bundle_root.exists() {
+    // Prepare clean bundle directory tree (refuse replacing a symlink target).
+    if let Ok(meta) = fs::symlink_metadata(&paths.bundle_root) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to remove symlink at output bundle path '{}'",
+                paths.bundle_root.display()
+            );
+        }
         fs::remove_dir_all(&paths.bundle_root).with_context(|| {
             format!(
                 "removing previous bundle at {}",
@@ -571,9 +600,27 @@ pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
     fs::create_dir_all(&paths.game_dir)?;
     fs::create_dir_all(&paths.data_dir)?;
 
-    // 1. Discover assets and resolve enabled build scenes (respecting explicit --scenes overrides).
+    // 1. Resolve explicit --scene overrides BEFORE asset discovery so transitive GUID reachability
+    //    follows the exact scenes being built (not excluded EditorBuildSettings scenes).
     let asset_db = project.asset_db();
-    let discovered = discover_mobile_assets(
+    let explicit_resolved = if !args.scenes.is_empty() {
+        Some(resolve_explicit_scenes(
+            &project_root,
+            &asset_db,
+            &args.scenes,
+        )?)
+    } else {
+        None
+    };
+    let override_discovery_scenes: Option<Vec<(String, PathBuf)>> =
+        explicit_resolved.as_ref().map(|scenes| {
+            scenes
+                .iter()
+                .map(|(rel, _)| (rel.clone(), project_root.join(rel)))
+                .collect()
+        });
+
+    let discovered = discover_mobile_assets_with_scenes(
         &project,
         &asset_db,
         AssetDiscoveryOptions {
@@ -583,15 +630,15 @@ pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
             seed_streaming_assets: true,
             seed_project_settings: true,
         },
+        override_discovery_scenes.as_deref(),
     );
 
-    let (resolved_scenes, rewrite_build_settings) = resolve_build_scenes(
-        &project_root,
-        &project,
-        &asset_db,
-        &discovered.scenes,
-        &args.scenes,
-    )?;
+    let (resolved_scenes, rewrite_build_settings) = match explicit_resolved {
+        Some(scenes) => (scenes, true),
+        None => {
+            resolve_default_build_scenes(&project_root, &project, &asset_db, &discovered.scenes)
+        }
+    };
     if resolved_scenes.is_empty() {
         bail!(
             "no scenes to include in standalone build: add at least one enabled scene to \
@@ -692,45 +739,48 @@ pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
     })
 }
 
-fn resolve_build_scenes(
+fn resolve_explicit_scenes(
+    project_root: &Path,
+    asset_db: &unbound_project::AssetDb,
+    explicit_scenes: &[String],
+) -> Result<Vec<(String, String)>> {
+    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let mut out = Vec::with_capacity(explicit_scenes.len());
+    let mut seen = BTreeSet::new();
+    for raw in explicit_scenes {
+        let unity_path = validate_relative_unity_path(raw)?;
+        if !unity_path.to_ascii_lowercase().ends_with(".unity") {
+            bail!("scene override '{raw}' must be a .unity scene path");
+        }
+        let abs = project_root.join(&unity_path);
+        if !abs.is_file() {
+            bail!("scene override '{unity_path}' does not exist in project");
+        }
+        let canon = fs::canonicalize(&abs)?;
+        if !canon.starts_with(&canon_root) {
+            bail!("scene override '{raw}' resolves outside the project root");
+        }
+        if !seen.insert(unity_path.clone()) {
+            continue;
+        }
+        let guid = asset_db
+            .by_path(&unity_path)
+            .map(|a| a.guid.to_string())
+            .or_else(|| {
+                read_meta_guid(Path::new(&format!("{}.meta", abs.display()))).map(|g| g.to_string())
+            })
+            .unwrap_or_else(|| synthetic_guid_for_path(&unity_path));
+        out.push((unity_path, guid));
+    }
+    Ok(out)
+}
+
+fn resolve_default_build_scenes(
     project_root: &Path,
     project: &Project,
     asset_db: &unbound_project::AssetDb,
     discovered_scenes: &[(String, PathBuf)],
-    explicit_scenes: &[String],
-) -> Result<(Vec<(String, String)>, bool)> {
-    if !explicit_scenes.is_empty() {
-        let mut out = Vec::with_capacity(explicit_scenes.len());
-        let mut seen = BTreeSet::new();
-        for raw in explicit_scenes {
-            let unity_path = validate_relative_unity_path(raw)?;
-            if !unity_path.to_ascii_lowercase().ends_with(".unity") {
-                bail!("scene override '{raw}' must be a .unity scene path");
-            }
-            let abs = project_root.join(&unity_path);
-            if !abs.is_file() {
-                bail!("scene override '{unity_path}' does not exist in project");
-            }
-            let canon = fs::canonicalize(&abs)?;
-            if !canon.starts_with(project_root) {
-                bail!("scene override '{raw}' resolves outside the project root");
-            }
-            if !seen.insert(unity_path.clone()) {
-                continue;
-            }
-            let guid = asset_db
-                .by_path(&unity_path)
-                .map(|a| a.guid.to_string())
-                .or_else(|| {
-                    read_meta_guid(Path::new(&format!("{}.meta", abs.display())))
-                        .map(|g| g.to_string())
-                })
-                .unwrap_or_else(|| synthetic_guid_for_path(&unity_path));
-            out.push((unity_path, guid));
-        }
-        return Ok((out, true));
-    }
-
+) -> (Vec<(String, String)>, bool) {
     let enabled_from_settings: Vec<(String, String)> = project
         .settings
         .build_scenes
@@ -739,7 +789,7 @@ fn resolve_build_scenes(
         .map(|s| (s.path.replace('\\', "/"), s.guid.to_string()))
         .collect();
     if !enabled_from_settings.is_empty() {
-        return Ok((enabled_from_settings, false));
+        return (enabled_from_settings, false);
     }
 
     let fallback: Vec<(String, String)> = discovered_scenes
@@ -756,7 +806,7 @@ fn resolve_build_scenes(
             (unity_path.clone(), guid)
         })
         .collect();
-    Ok((fallback, true))
+    (fallback, true)
 }
 
 fn validate_relative_unity_path(raw: &str) -> Result<String> {
@@ -818,6 +868,9 @@ fn stage_desktop_game_project(
     rewrite_build_settings: bool,
     game_dir: &Path,
 ) -> Result<usize> {
+    let project_root =
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let project_root = project_root.as_path();
     let mut copied_files: BTreeSet<PathBuf> = BTreeSet::new();
 
     // 1. Copy ProjectSettings/ (always needed by Project::open and runtime settings).
@@ -855,17 +908,12 @@ fn stage_desktop_game_project(
     }
 
     // 3. Copy runtime C# scripts, asmdefs, response files, shaders/includes, and desktop plugins
-    //    under Assets/ (skipping Editor/, Tests/, Test/, Samples~/, mobile-only Plugins/).
+    //    (including macOS `.bundle` / `.framework` / `.plugin` directory bundles) under Assets/
+    //    (skipping Editor/, Tests/, Test/, Samples~/, mobile-only Plugins/).
     let assets_dir = project_root.join("Assets");
     if assets_dir.is_dir() {
-        for entry in WalkDir::new(&assets_dir)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
+        let mut walk = WalkDir::new(&assets_dir).follow_links(false).into_iter();
+        while let Some(Ok(entry)) = walk.next() {
             let path = entry.path();
             let Ok(rel) = path.strip_prefix(project_root) else {
                 continue;
@@ -875,6 +923,9 @@ fn stage_desktop_game_project(
                 || has_test_segment(&rel_str, true)
                 || is_mobile_only_plugin_path(&rel_str)
             {
+                if entry.file_type().is_dir() {
+                    walk.skip_current_dir();
+                }
                 continue;
             }
             let ext = path
@@ -882,6 +933,32 @@ fn stage_desktop_game_project(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
+
+            if entry.file_type().is_dir() {
+                if matches!(ext.as_str(), "bundle" | "framework" | "plugin") {
+                    ensure_safe_relative_path(rel)?;
+                    copy_tree_filtered(
+                        project_root,
+                        path,
+                        &game_dir.join(rel),
+                        false,
+                        &mut copied_files,
+                    )?;
+                    copy_companion_and_ancestor_metas(
+                        project_root,
+                        path,
+                        rel,
+                        game_dir,
+                        &mut copied_files,
+                    )?;
+                    walk.skip_current_dir();
+                }
+                continue;
+            }
+
+            if !entry.file_type().is_file() {
+                continue;
+            }
             if matches!(
                 ext.as_str(),
                 "cs" | "asmdef"
@@ -953,12 +1030,29 @@ fn copy_project_file_with_meta(
         .strip_prefix(project_root)
         .with_context(|| format!("{} is outside {}", src.display(), project_root.display()))?;
     ensure_safe_relative_path(rel)?;
+    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    if let Ok(canon_src) = fs::canonicalize(src)
+        && !canon_src.starts_with(&canon_root)
+    {
+        return Ok(());
+    }
     let dst = game_dir.join(rel);
     copy_single_file_if_new(src, &dst, copied)?;
+    copy_companion_and_ancestor_metas(project_root, src, rel, game_dir, copied)?;
+    Ok(())
+}
 
+fn copy_companion_and_ancestor_metas(
+    project_root: &Path,
+    src: &Path,
+    rel: &Path,
+    game_dir: &Path,
+    copied: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let meta_src = PathBuf::from(format!("{}.meta", src.display()));
-    if meta_src.is_file() {
-        let meta_dst = PathBuf::from(format!("{}.meta", dst.display()));
+    if meta_src.is_file() && fs::canonicalize(&meta_src).is_ok_and(|c| c.starts_with(&canon_root)) {
+        let meta_dst = PathBuf::from(format!("{}.meta", game_dir.join(rel).display()));
         copy_single_file_if_new(&meta_src, &meta_dst, copied)?;
     }
 
@@ -969,7 +1063,9 @@ fn copy_project_file_with_meta(
             break;
         }
         let dir_meta_src = PathBuf::from(format!("{}.meta", project_root.join(dir_rel).display()));
-        if dir_meta_src.is_file() {
+        if dir_meta_src.is_file()
+            && fs::canonicalize(&dir_meta_src).is_ok_and(|c| c.starts_with(&canon_root))
+        {
             let dir_meta_dst = PathBuf::from(format!("{}.meta", game_dir.join(dir_rel).display()));
             copy_single_file_if_new(&dir_meta_src, &dir_meta_dst, copied)?;
         }
@@ -1143,7 +1239,7 @@ fn compile_and_stage_desktop_scripts(
     }
 
     if request.assemblies.is_empty() {
-        let _ = fs::remove_dir_all(staged_game_dir.join("Library/Unbound"));
+        cleanup_staged_unbound_dir(staged_game_dir, &staged_project);
         return Ok(Vec::new());
     }
 
@@ -1197,9 +1293,27 @@ fn compile_and_stage_desktop_scripts(
     })();
 
     let _ = fs::remove_dir_all(&temp_cache);
-    // Keep staged Game/ completely clean of any build-time Library/Unbound directory.
-    let _ = fs::remove_dir_all(staged_game_dir.join("Library/Unbound"));
+    cleanup_staged_unbound_dir(staged_game_dir, &staged_project);
     compile_result
+}
+
+/// Removes any per-project Unbound data directory created when opening the staged `Game/` project,
+/// and removes its parent directory if it is now empty (leaving any `PackageCache` untouched).
+fn cleanup_staged_unbound_dir(staged_game_dir: &Path, staged_project: &Project) {
+    let default_dir = unbound_project::unbound_dir_at(staged_game_dir, None);
+    let project_dir = staged_project.unbound_dir();
+    if project_dir.starts_with(staged_game_dir) {
+        let _ = fs::remove_dir_all(&project_dir);
+    }
+    if default_dir.starts_with(staged_game_dir) {
+        let _ = fs::remove_dir_all(&default_dir);
+        if let Some(parent) = default_dir.parent()
+            && parent != staged_game_dir
+        {
+            // `remove_dir` only removes an empty directory, so `PackageCache` stays intact.
+            let _ = fs::remove_dir(parent);
+        }
+    }
 }
 
 fn stage_runtime_binary_and_managed(paths: &DesktopOutputPaths) -> Result<()> {
@@ -1558,9 +1672,17 @@ mod tests {
         fs::create_dir_all(proj.join("ProjectSettings")).unwrap();
 
         assert!(validate_output_not_inside_project_sources(&proj, &proj).is_err());
+        assert!(validate_output_not_inside_project_sources(&proj, &base).is_err());
         assert!(
             validate_output_not_inside_project_sources(&proj, &proj.join("Assets/Out.app"))
                 .is_err()
+        );
+        assert!(
+            validate_output_not_inside_project_sources(
+                &proj,
+                &proj.join("nonexistent/../Assets/Out.app")
+            )
+            .is_err()
         );
         assert!(
             validate_output_not_inside_project_sources(&proj, &proj.join("Packages/Out.app"))
@@ -1573,15 +1695,169 @@ mod tests {
             )
             .is_err()
         );
+
+        #[cfg(unix)]
+        {
+            let link_proj = base.join("ProjLink");
+            std::os::unix::fs::symlink(&proj, &link_proj).unwrap();
+            assert!(
+                validate_output_not_inside_project_sources(
+                    &proj,
+                    &link_proj.join("nonexistent/../Assets/Out.app")
+                )
+                .is_err()
+            );
+        }
+
         assert!(
             validate_output_not_inside_project_sources(
                 &proj,
-                &proj.join("Library/Unbound/Builds/Out.app")
+                &unbound_project::unbound_dir_at(&proj, None).join("Builds/Out.app")
             )
             .is_ok()
         );
         assert!(
             validate_output_not_inside_project_sources(&proj, &base.join("Out/Game.app")).is_ok()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scene_override_discovery_and_bundle_plugin_staging_work() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-desktop-scene-override-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        fs::create_dir_all(proj_dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Materials")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Plugins/macOS/Native.bundle/Contents/MacOS"))
+            .unwrap();
+        fs::create_dir_all(proj_dir.join("Packages")).unwrap();
+        fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
+
+        fs::write(
+            proj_dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let guid_scene_a = "11111111111111111111111111111111";
+        let guid_scene_b = "22222222222222222222222222222222";
+        let guid_mat_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let guid_mat_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        fs::write(
+            proj_dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/SceneA.unity\n    guid: {guid_scene_a}\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("Assets/Scenes/SceneA.unity"),
+            format!("m_Material: {{fileID: 2100000, guid: {guid_mat_a}, type: 2}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scenes/SceneA.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_scene_a}\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scenes/SceneB.unity"),
+            format!("m_Material: {{fileID: 2100000, guid: {guid_mat_b}, type: 2}}\n"),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Scenes/SceneB.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_scene_b}\n"),
+        )
+        .unwrap();
+        fs::write(proj_dir.join("Assets/Materials/MatA.mat"), "Material: A\n").unwrap();
+        fs::write(
+            proj_dir.join("Assets/Materials/MatA.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_mat_a}\n"),
+        )
+        .unwrap();
+        fs::write(proj_dir.join("Assets/Materials/MatB.mat"), "Material: B\n").unwrap();
+        fs::write(
+            proj_dir.join("Assets/Materials/MatB.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {guid_mat_b}\n"),
+        )
+        .unwrap();
+
+        // Synthetic macOS `.bundle` directory plugin + companion `.meta`.
+        fs::write(
+            proj_dir.join("Assets/Plugins/macOS/Native.bundle/Contents/MacOS/Native"),
+            b"fake-macho",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Plugins/macOS/Native.bundle.meta"),
+            "fileFormatVersion: 2\nguid: cccccccccccccccccccccccccccccccc\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&proj_dir).unwrap();
+        let asset_db = project.asset_db();
+        let explicit =
+            resolve_explicit_scenes(&proj_dir, &asset_db, &["Assets/Scenes/SceneB.unity".into()])
+                .unwrap();
+        let override_paths: Vec<(String, PathBuf)> = explicit
+            .iter()
+            .map(|(rel, _)| (rel.clone(), proj_dir.join(rel)))
+            .collect();
+        let discovered = discover_mobile_assets_with_scenes(
+            &project,
+            &asset_db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+            Some(&override_paths),
+        );
+
+        let game_dir = base.join("StagedGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        stage_desktop_game_project(
+            &proj_dir,
+            &project,
+            &discovered.all_reachable_files,
+            &explicit,
+            true,
+            &game_dir,
+        )
+        .unwrap();
+
+        // Control: SceneB and its transitive MatB MUST be staged; SceneA's MatA MUST NOT be staged.
+        assert!(game_dir.join("Assets/Scenes/SceneB.unity").is_file());
+        assert!(game_dir.join("Assets/Materials/MatB.mat").is_file());
+        assert!(
+            !game_dir.join("Assets/Materials/MatA.mat").exists(),
+            "excluded EditorBuildSettings scene asset MatA should not be staged when --scene overrides it"
+        );
+        // Directory `.bundle` plugin and its `.meta` MUST be staged intact.
+        assert!(
+            game_dir
+                .join("Assets/Plugins/macOS/Native.bundle/Contents/MacOS/Native")
+                .is_file()
+        );
+        assert!(
+            game_dir
+                .join("Assets/Plugins/macOS/Native.bundle.meta")
+                .is_file()
         );
 
         let _ = fs::remove_dir_all(&base);

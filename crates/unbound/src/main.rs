@@ -902,6 +902,11 @@ fn main() -> anyhow::Result<()> {
             }
 
             if let Some(sub) = subcommand {
+                if let Some(ref flag_target) = target {
+                    anyhow::bail!(
+                        "cannot combine build target subcommand with `--target {flag_target}`; use either `unbound build <target> ...` or `unbound build --target <target> ...`"
+                    );
+                }
                 match sub {
                     BuildCommand::Macos(a) => {
                         let dev = a.development || a.debug;
