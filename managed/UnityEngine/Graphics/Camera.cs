@@ -1023,6 +1023,7 @@ namespace UnityEngine
             m_NearClipPlane = other.m_NearClipPlane;
             m_FarClipPlane = other.m_FarClipPlane;
             m_FieldOfView = other.m_FieldOfView;
+            m_SerializedProjectionMode = other.m_SerializedProjectionMode;
             m_UsePhysicalProperties = other.m_UsePhysicalProperties;
             m_FocalLength = other.m_FocalLength;
             m_SensorSize = other.m_SensorSize;
@@ -1103,14 +1104,24 @@ namespace UnityEngine
         /// physical properties): written back as read unless physical properties were turned on or off.</summary>
         int m_SerializedProjectionMode = 1;
 
+        internal int SerializedProjectionMatrixMode
+        {
+            get => m_UsePhysicalProperties ? 2 : m_SerializedProjectionMode == 2 ? 1 : m_SerializedProjectionMode;
+            set
+            {
+                m_SerializedProjectionMode = value;
+                m_UsePhysicalProperties = value == 2;
+                SyncPhysicalFieldOfView();
+            }
+        }
+
         /// <summary>The fields <see cref="ReadSerialized"/> reads, as a scene's Camera document has them.</summary>
         internal override void WriteSerialized(UnityYamlWriter.Writer w)
         {
-            int mode = m_UsePhysicalProperties ? 2 : m_SerializedProjectionMode == 2 ? 1 : m_SerializedProjectionMode;
             w.Bool("m_Enabled", m_Enabled);
             w.Int("m_ClearFlags", (int)m_ClearFlags);
             w.Color("m_BackGroundColor", m_BackgroundColor);
-            w.Int("m_projectionMatrixMode", mode);
+            w.Int("m_projectionMatrixMode", SerializedProjectionMatrixMode);
             w.Int("m_GateFitMode", (int)m_GateFit);
             w.Int("m_Iso", iso);
             w.Float("m_ShutterSpeed", shutterSpeed);

@@ -1089,6 +1089,33 @@ namespace Unbound.Runtime
                 };
                 yield return new NativeField
                 {
+                    Name = "m_projectionMatrixMode", Type = typeof(int), Shape = Shape.Int, TypeName = "int",
+                    Get = o => ((Camera)o).SerializedProjectionMatrixMode,
+                    Set = (o, v) => ((Camera)o).SerializedProjectionMatrixMode = Convert.ToInt32(v),
+                };
+                yield return new NativeField
+                {
+                    Name = "m_GateFitMode", Type = typeof(Camera.GateFitMode), Shape = Shape.Enum, TypeName = "int",
+                    Get = o => ((Camera)o).gateFit,
+                    Set = (o, v) => ((Camera)o).gateFit = v is Camera.GateFitMode e ? e : (Camera.GateFitMode)Convert.ToInt32(v),
+                };
+                yield return new NativeField
+                {
+                    Name = "m_FocalLength", Type = typeof(float), Shape = Shape.Float, TypeName = "float",
+                    Get = o => ((Camera)o).focalLength, Set = (o, v) => ((Camera)o).focalLength = (float)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_SensorSize", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                    Get = o => ((Camera)o).sensorSize, Set = (o, v) => ((Camera)o).sensorSize = (Vector2)v,
+                };
+                yield return new NativeField
+                {
+                    Name = "m_LensShift", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                    Get = o => ((Camera)o).lensShift, Set = (o, v) => ((Camera)o).lensShift = (Vector2)v,
+                };
+                yield return new NativeField
+                {
                     Name = "m_NormalizedViewPortRect", Type = typeof(Rect), Shape = Shape.Rect, TypeName = "Rectf",
                     Get = o => ((Camera)o).rect, Set = (o, v) => ((Camera)o).rect = (Rect)v,
                 };
