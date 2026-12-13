@@ -3881,8 +3881,14 @@ fn humanoid_model_does_not_emit_stale_no_retargeting_warning() {
 }
 
 /// Builds a minimal ASCII FBX with one animated bone having a single rotation keyframe at
-/// `key_time_sec` and an AnimStack spanning `local_start_sec..local_stop_sec` at 30 fps.
-fn single_keyframe_fbx(local_start_sec: f64, local_stop_sec: f64, key_time_sec: f64) -> Vec<u8> {
+/// `key_time_sec` and an AnimStack spanning `local_start_sec..local_stop_sec` at `time_mode`
+/// (FBX GlobalSettings TimeMode: 6 = 30 fps, 11 = 24 fps).
+fn single_keyframe_fbx_with_mode(
+    local_start_sec: f64,
+    local_stop_sec: f64,
+    key_time_sec: f64,
+    time_mode: u32,
+) -> Vec<u8> {
     const KTIME_SEC: f64 = 46_186_158_000.0;
     let ls = (local_start_sec * KTIME_SEC).round() as i64;
     let le = (local_stop_sec * KTIME_SEC).round() as i64;
@@ -3904,7 +3910,7 @@ GlobalSettings:  {{
 		P: "CoordAxis", "int", "Integer", "",0
 		P: "CoordAxisSign", "int", "Integer", "",1
 		P: "UnitScaleFactor", "double", "Number", "",100
-		P: "TimeMode", "enum", "", "",6
+		P: "TimeMode", "enum", "", "",{time_mode}
 	}}
 }}
 Definitions:  {{
@@ -3969,6 +3975,10 @@ Connections:  {{
 "#
     )
     .into_bytes()
+}
+
+fn single_keyframe_fbx(local_start_sec: f64, local_stop_sec: f64, key_time_sec: f64) -> Vec<u8> {
+    single_keyframe_fbx_with_mode(local_start_sec, local_stop_sec, key_time_sec, 6)
 }
 
 /// Single-keyframe FBX takes match Unity 6000.0.71f1:
@@ -4078,4 +4088,97 @@ fn single_keyframe_fbx_take_span_and_clip_range_match_unity() {
         let spine = preview.curves.iter().find(|c| c.path == "Spine").unwrap();
         assert_eq!(spine.rotations.len(), 2, "frame={frame}");
     }
+
+    // 5) Non-30fps control (24 fps, TimeMode=11): single key at t=0 expands to 1/24 s.
+    let one_frame_24 = 1.0f32 / 24.0;
+    let model_24 = ModelImporter::default()
+        .import(
+            Path::new("Pose24.fbx"),
+            &single_keyframe_fbx_with_mode(0.0, 1.0 / 24.0, 0.0, 11),
+            &new_model(3, 1),
+        )
+        .unwrap();
+    let clip_24 = model_24.clips.iter().find(|c| !c.preview).unwrap();
+    assert_eq!(clip_24.sample_rate, 24.0);
+    assert_eq!(clip_24.length, one_frame_24);
+    assert_eq!(
+        clip_24
+            .curves
+            .iter()
+            .find(|c| c.path == "Spine")
+            .unwrap()
+            .rotations
+            .len(),
+        2
+    );
+    assert!(model_24.warnings.is_empty(), "{:?}", model_24.warnings);
+
+    // 6) CopyFromOther avatar (avatarSetup: 2): imports 2-key 1-frame clip without stale warning.
+    let copy_meta = meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 2\n  lastHumanDescriptionAvatarSource: {fileID: 9000000, guid: a27eba44c20c79374a4695b6683fbfc6, type: 3}\n",
+    );
+    let copy_model = ModelImporter::default()
+        .import(
+            Path::new("PoseCopyAvatar.fbx"),
+            &single_keyframe_fbx(0.0, 1.0 / 30.0, 0.0),
+            &copy_meta,
+        )
+        .unwrap();
+    assert!(copy_model.avatar.is_none());
+    assert!(copy_model.settings.source_avatar.is_some());
+    let copy_clip = copy_model.clips.iter().find(|c| !c.preview).unwrap();
+    assert_eq!(copy_clip.length, one_frame);
+    assert!(copy_model.warnings.is_empty(), "{:?}", copy_model.warnings);
+
+    // 7) Single key at t = 5/30 inside LocalStart=0..LocalStop=10/30: extends to 6/30 (t + 1/fps).
+    let mid_model = ModelImporter::default()
+        .import(
+            Path::new("PoseMid.fbx"),
+            &single_keyframe_fbx(0.0, 10.0 / 30.0, 5.0 / 30.0),
+            &new_model(3, 1),
+        )
+        .unwrap();
+    let mid_clip = mid_model.clips.iter().find(|c| !c.preview).unwrap();
+    assert!(
+        (mid_clip.length - 6.0 / 30.0).abs() < 1e-6,
+        "{}",
+        mid_clip.length
+    );
+    assert!(mid_model.warnings.is_empty(), "{:?}", mid_model.warnings);
+
+    // 8) Explicit 0-frame clipAnimations on an empty take (key outside span) still emits the
+    // 0-frame warning, and whole-frame zero-span takes (e.g. frame 31) format cleanly without
+    // f64 roundoff noise.
+    let empty_take_clip_meta = meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 1\n  animations:\n    clipAnimations:\n    - name: ZeroOnEmpty\n      takeName: Pose\n      firstFrame: 5\n      lastFrame: 5\n",
+    );
+    let empty_take = ModelImporter::default()
+        .import(
+            Path::new("EmptyTakeZeroClip.fbx"),
+            &single_keyframe_fbx(0.0, 0.0, 0.25),
+            &empty_take_clip_meta,
+        )
+        .unwrap();
+    assert!(
+        empty_take.warnings.iter().any(|w| w.contains(
+            "contains animation clip 'ZeroOnEmpty' which has length of 0 frames (start=5, end=5). It will result in empty animation."
+        )),
+        "{:?}",
+        empty_take.warnings
+    );
+
+    let frame31 = ModelImporter::default()
+        .import(
+            Path::new("PoseFrame31.fbx"),
+            &single_keyframe_fbx(31.0 / 30.0, 31.0 / 30.0, 31.0 / 30.0),
+            &new_model(3, 1),
+        )
+        .unwrap();
+    assert!(
+        frame31.warnings.iter().any(|w| w.contains(
+            "which has length of 0 frames (start=31, end=31). It will result in empty animation."
+        )),
+        "{:?}",
+        frame31.warnings
+    );
 }

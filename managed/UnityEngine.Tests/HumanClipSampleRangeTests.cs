@@ -379,8 +379,23 @@ namespace UnityEngine.Tests
             Assert.False(zeroKeyCurveClip.humanMotion);
             Assert.False(zeroKeyCurveClip.HasHumanCurves);
 
+            foreach (float badTime in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+            {
+                var badClip = new AnimationClip { frameRate = 30f, m_HumanAvatar = animator.avatar };
+                m_Created.Add(badClip);
+                badClip.m_Curves.Add(new ClipCurve
+                {
+                    Binding = new CurveBinding { Path = "Hips", Attribute = "m_LocalPosition.y", ClassId = EngineTypes.TransformId },
+                    Curve = new AnimationCurve(new[] { new Keyframe(badTime, 1f) }),
+                });
+                Assert.False(badClip.humanMotion);
+                Assert.False(badClip.HasHumanCurves);
+            }
+
             Assert.Throws<ArgumentOutOfRangeException>(() => HumanClipImport.SampleTimes(1f, 0f, 30f, 1));
             Assert.Throws<ArgumentOutOfRangeException>(() => HumanClipImport.SampleTimes(float.NaN, 0f, 30f, 1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => HumanClipImport.SampleTimes(float.PositiveInfinity, float.PositiveInfinity, 30f, 1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => HumanClipImport.SampleTimes(float.NegativeInfinity, 0f, 30f, 1));
         }
     }
 }

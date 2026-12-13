@@ -2629,11 +2629,11 @@ impl<'a> Builder<'a> {
             // tests/projects/modelclips HumanSingle, GenericSingle, LegacySingle: no curves,
             // length 1; its events, parameter curves and root node motion curves are unmeasured).
             // A range ending before it starts is unmeasured and taken the same way.
-            let no_frames = !range.preview && !empty && range.last <= range.first;
+            let no_frames = !range.preview && !(take_clips && empty) && range.last <= range.first;
             if no_frames && range.last == range.first {
                 warnings.push(format!(
                     "Model '{}' contains animation clip '{}' which has length of 0 frames (start={}, end={}). It will result in empty animation.",
-                    self.name, range.name, range.first, range.last
+                    self.name, range.name, range.first as f32, range.last as f32
                 ));
             } else if no_frames {
                 warnings.push(format!(
@@ -4836,7 +4836,7 @@ impl<'a> Take<'a> {
             let zero_span = span_end <= begin;
             let end = match last {
                 None => begin,
-                Some(l) if zero_span => l,
+                Some(l) if zero_span => l.min(begin + frame),
                 Some(l) => l.min(span_end),
             };
             Self {
