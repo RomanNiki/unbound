@@ -170,26 +170,27 @@ namespace Unbound.Editor
             if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
             else if (dt > 0.1f) dt = 0.1f;
 
-            var mousePos = new Vector2(Input.mousePosition.x, Input.mousePosition.y);
+            var rawMouse = Input.RawMousePosition;
+            var mousePos = new Vector2(rawMouse.x, rawMouse.y);
             if (!IsFinite(mousePos)) mousePos = s_HasLastMousePos ? s_LastMousePos : Vector2.zero;
             Vector2 mouseDelta = s_HasLastMousePos ? (mousePos - s_LastMousePos) : Vector2.zero;
             s_LastMousePos = mousePos;
             s_HasLastMousePos = true;
 
-            bool lmb = Input.GetMouseButton(0);
-            bool lmbDown = Input.GetMouseButtonDown(0);
-            bool lmbUp = Input.GetMouseButtonUp(0);
-            bool rmb = Input.GetMouseButton(1);
-            bool rmbDown = Input.GetMouseButtonDown(1);
-            bool rmbUp = Input.GetMouseButtonUp(1);
-            bool mmb = Input.GetMouseButton(2);
-            bool mmbDown = Input.GetMouseButtonDown(2);
-            bool mmbUp = Input.GetMouseButtonUp(2);
+            bool lmb = Input.MouseButtonHeld(0);
+            bool lmbDown = Input.MouseButtonPressed(0);
+            bool lmbUp = Input.MouseButtonReleased(0);
+            bool rmb = Input.MouseButtonHeld(1);
+            bool rmbDown = Input.MouseButtonPressed(1);
+            bool rmbUp = Input.MouseButtonReleased(1);
+            bool mmb = Input.MouseButtonHeld(2);
+            bool mmbDown = Input.MouseButtonPressed(2);
+            bool mmbUp = Input.MouseButtonReleased(2);
 
-            bool alt = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
-            bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
-            bool cmdOrCtrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)
-                || Input.GetKey(KeyCode.LeftCommand) || Input.GetKey(KeyCode.RightCommand);
+            bool alt = Input.KeyHeld(KeyCode.LeftAlt) || Input.KeyHeld(KeyCode.RightAlt);
+            bool shift = Input.KeyHeld(KeyCode.LeftShift) || Input.KeyHeld(KeyCode.RightShift);
+            bool cmdOrCtrl = Input.KeyHeld(KeyCode.LeftControl) || Input.KeyHeld(KeyCode.RightControl)
+                || Input.KeyHeld(KeyCode.LeftCommand) || Input.KeyHeld(KeyCode.RightCommand);
 
             // 1. RMB Fly-look (3D) or Pan (2D) takes priority over tool hotkeys and scene picking.
             if (rmbDown)
@@ -216,9 +217,9 @@ namespace Unbound.Editor
                 }
                 else
                 {
-                    float mx = (Input.GetKey(KeyCode.D) ? 1f : 0f) - (Input.GetKey(KeyCode.A) ? 1f : 0f);
-                    float my = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
-                    float mz = (Input.GetKey(KeyCode.W) ? 1f : 0f) - (Input.GetKey(KeyCode.S) ? 1f : 0f);
+                    float mx = (Input.KeyHeld(KeyCode.D) ? 1f : 0f) - (Input.KeyHeld(KeyCode.A) ? 1f : 0f);
+                    float my = (Input.KeyHeld(KeyCode.E) ? 1f : 0f) - (Input.KeyHeld(KeyCode.Q) ? 1f : 0f);
+                    float mz = (Input.KeyHeld(KeyCode.W) ? 1f : 0f) - (Input.KeyHeld(KeyCode.S) ? 1f : 0f);
                     ComputeFlyStep(
                         camT.position,
                         s_Yaw,
@@ -240,7 +241,7 @@ namespace Unbound.Editor
             }
 
             // 2. Scroll wheel dolly / orthographic zoom (when not dragging a gizmo).
-            float scrollY = Input.mouseScrollDelta.y;
+            float scrollY = Input.RawMouseScrollDelta.y;
             if (float.IsFinite(scrollY) && Mathf.Abs(scrollY) > 1e-6f && s_DragMode != ViewportDragMode.Gizmo)
             {
                 ComputeDollyZoom(cam, s_Pivot, s_PivotDistance, scrollY, out var zoomPos, out var zoomDist, out var zoomOrtho);
@@ -258,44 +259,44 @@ namespace Unbound.Editor
             {
                 if (cmdOrCtrl && !alt)
                 {
-                    if (Input.GetKeyDown(KeyCode.Z))
+                    if (Input.KeyPressed(KeyCode.Z))
                     {
                         if (shift) Undo.PerformRedo();
                         else Undo.PerformUndo();
                     }
-                    else if (Input.GetKeyDown(KeyCode.Y))
+                    else if (Input.KeyPressed(KeyCode.Y))
                     {
                         Undo.PerformRedo();
                     }
-                    else if (!shift && Input.GetKeyDown(KeyCode.S))
+                    else if (!shift && Input.KeyPressed(KeyCode.S))
                     {
                         SaveOpenScenesShortcut();
                     }
-                    else if (!shift && Input.GetKeyDown(KeyCode.D))
+                    else if (!shift && Input.KeyPressed(KeyCode.D))
                     {
                         DuplicateSelectionShortcut();
                     }
-                    else if (!shift && Input.GetKeyDown(KeyCode.P))
+                    else if (!shift && Input.KeyPressed(KeyCode.P))
                     {
                         TogglePlayModeShortcut();
                         return;
                     }
-                    else if (!shift && Input.GetKeyDown(KeyCode.Backspace))
+                    else if (!shift && Input.KeyPressed(KeyCode.Backspace))
                     {
                         DeleteSelectionShortcut();
                     }
                 }
                 else if (!cmdOrCtrl && !alt)
                 {
-                    if (Input.GetKeyDown(KeyCode.Q)) Tools.current = Tool.View;
-                    else if (Input.GetKeyDown(KeyCode.W)) Tools.current = Tool.Move;
-                    else if (Input.GetKeyDown(KeyCode.E)) Tools.current = Tool.Rotate;
-                    else if (Input.GetKeyDown(KeyCode.R)) Tools.current = Tool.Scale;
-                    else if (Input.GetKeyDown(KeyCode.X))
+                    if (Input.KeyPressed(KeyCode.Q)) Tools.current = Tool.View;
+                    else if (Input.KeyPressed(KeyCode.W)) Tools.current = Tool.Move;
+                    else if (Input.KeyPressed(KeyCode.E)) Tools.current = Tool.Rotate;
+                    else if (Input.KeyPressed(KeyCode.R)) Tools.current = Tool.Scale;
+                    else if (Input.KeyPressed(KeyCode.X))
                         Tools.pivotRotation = Tools.pivotRotation == PivotRotation.Local ? PivotRotation.Global : PivotRotation.Local;
-                    else if (Input.GetKeyDown(KeyCode.F) && Selection.activeGameObject != null)
+                    else if (Input.KeyPressed(KeyCode.F) && Selection.activeGameObject != null)
                         Focus(Selection.activeGameObject, null, null, null);
-                    else if (!shift && (Input.GetKeyDown(KeyCode.Delete) || Input.GetKeyDown(KeyCode.Backspace)))
+                    else if (!shift && (Input.KeyPressed(KeyCode.Delete) || Input.KeyPressed(KeyCode.Backspace)))
                         DeleteSelectionShortcut();
                 }
             }

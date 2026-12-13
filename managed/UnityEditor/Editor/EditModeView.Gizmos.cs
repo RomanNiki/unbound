@@ -806,8 +806,8 @@ namespace Unbound.Editor
             if (s_DragTargets.Count == 0) { CancelGizmoDrag(); return; }
 
             var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
-            bool ctrlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)
-                || Input.GetKey(KeyCode.LeftCommand) || Input.GetKey(KeyCode.RightCommand);
+            bool ctrlHeld = Input.KeyHeld(KeyCode.LeftControl) || Input.KeyHeld(KeyCode.RightControl)
+                || Input.KeyHeld(KeyCode.LeftCommand) || Input.KeyHeld(KeyCode.RightCommand);
             bool snap = s_SnapEnabled || ctrlHeld;
 
             if (s_DragTool == Tool.Move || s_DragTool == Tool.Transform)

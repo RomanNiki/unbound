@@ -712,5 +712,41 @@ namespace UnityEngine.Tests
                 Undo.ClearAll();
             }
         }
+
+        [Fact]
+        public unsafe void ProcessInputSucceedsWhenLegacyInputManagerIsDisabled()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevDisabled = Input.s_InputManagerDisabled;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            Input.s_InputManagerDisabled = true;
+            try
+            {
+                // Control: public legacy Input API still throws when disabled.
+                Assert.Throws<InvalidOperationException>(() => _ = Input.mousePosition);
+
+                var frameInput = new FrameInput
+                {
+                    RealDeltaTime = 1.0 / 60.0,
+                    FixedStep = 1.0 / 60.0,
+                    ScreenWidth = 1280,
+                    ScreenHeight = 720,
+                    MouseX = 640f,
+                    MouseY = 360f,
+                    Focused = 1,
+                    PointerKnown = 1,
+                };
+                EditModeView.ProcessInput(&frameInput);
+            }
+            finally
+            {
+                Input.s_InputManagerDisabled = prevDisabled;
+                EditModeView.CancelInteraction();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
     }
 }

@@ -825,6 +825,12 @@ namespace UnityEngine
 
         /// <summary>Whether the window holds a key, for the engine's own use (never refuses).</summary>
         internal static bool KeyHeld(KeyCode key) => (int)key >= 0 && (int)key < KeyCount && s_Keys[(int)key];
+        internal static bool KeyPressed(KeyCode key) => (int)key >= 0 && (int)key < KeyCount && s_KeysDown[(int)key];
+        internal static bool MouseButtonHeld(int button) => button >= 0 && button < 7 && s_Keys[(int)KeyCode.Mouse0 + button];
+        internal static bool MouseButtonPressed(int button) => button >= 0 && button < 7 && s_KeysDown[(int)KeyCode.Mouse0 + button];
+        internal static bool MouseButtonReleased(int button) => button >= 0 && button < 7 && s_KeysUp[(int)KeyCode.Mouse0 + button];
+        internal static Vector3 RawMousePosition => s_MousePosition;
+        internal static Vector2 RawMouseScrollDelta => s_Scroll;
 
         static void CheckEnabled()
         {
