@@ -1,10 +1,12 @@
-//! Standalone mobile player builders (Android APK/AAB and iOS Xcode/IPA) with unified asset
-//! discovery and packing.
+//! Standalone desktop (`macos`, `linux`, `windows`) and mobile (`android`, `ios`, `ios-sim`)
+//! player builders with unified asset discovery, packaging, and host target availability checks.
 
 pub mod asset_discovery;
 pub mod build_android;
 pub mod build_android_gradle;
+pub mod build_desktop;
 pub mod build_ios;
 pub mod build_ios_assets;
 pub mod il_passes;
 pub mod shader_precompile;
+pub mod targets;

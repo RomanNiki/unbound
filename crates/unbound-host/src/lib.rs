@@ -76,6 +76,7 @@ pub fn managed_dir() -> Result<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("managed"));
+        candidates.push(dir.join("../Resources/managed"));
         candidates.push(dir.join("../managed"));
     }
     // Cargo may keep test executables in a separate build directory.

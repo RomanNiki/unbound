@@ -5913,7 +5913,7 @@ fn find_dotnet() -> Option<PathBuf> {
     find_on_path("dotnet")
 }
 
-fn sanitize_bundle_id(company: &str, product: &str) -> String {
+pub(crate) fn sanitize_bundle_id(company: &str, product: &str) -> String {
     let clean = |s: &str, fallback: &str| -> String {
         let filtered: String = s
             .chars()
