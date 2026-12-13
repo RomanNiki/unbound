@@ -154,12 +154,14 @@ public static unsafe class AndroidEntry
     static readonly MobileTouchTracker s_TouchTracker = new();
     static readonly Touch[] s_TouchOutScratch = new Touch[MobileTouchTracker.MaxTouches];
     static readonly AndroidTouchEvent[] s_RawTouchScratch = new AndroidTouchEvent[32];
-    static float s_LastPointerX;
-    static float s_LastPointerY;
+    // Cached in Unity bottom-left screen pixels so orientation/size changes never apply a stale height.
+    static Vector2 s_LastPointerPos;
     static bool s_HasPointerPos;
     static ulong s_LastDisplayMetricsVersion = ulong.MaxValue;
     static int s_LastDisplayMetricsWidth;
     static int s_LastDisplayMetricsHeight;
+    static int s_LastTargetFrameRate = int.MinValue;
+    static int s_LastBackButtonLeavesApp = -1;
     static bool s_Initialized;
 
     // ---- Native callbacks exported by libunbound.so ----
@@ -279,6 +281,9 @@ public static unsafe class AndroidEntry
 
     [DllImport(Lib, EntryPoint = "unbound_android_register_lifecycle_callback", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeRegisterLifecycleCallback(delegate* unmanaged<int, int, IntPtr, void> cb);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_display_metrics_version", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeDisplayMetricsVersion();
 
     [DllImport(Lib, EntryPoint = "unbound_android_get_display_metrics", CallingConvention = CallingConvention.Cdecl)]
     static extern int NativeGetDisplayMetrics(int screenWidth, int screenHeight, AndroidDisplayMetrics* outMetrics);
@@ -684,7 +689,12 @@ public static unsafe class AndroidEntry
 
             PollAndApplyTouches(w, h, (float)dt, out float mouseX, out float mouseY, out uint mouseButtons, out int pointerKnown);
             int keyEventCount = PollKeyEvents();
-            NativeSetBackButtonLeavesApp(Input.backButtonLeavesApp ? 1 : 0);
+            int backLeaves = Input.backButtonLeavesApp ? 1 : 0;
+            if (backLeaves != s_LastBackButtonLeavesApp)
+            {
+                s_LastBackButtonLeavesApp = backLeaves;
+                NativeSetBackButtonLeavesApp(backLeaves);
+            }
 
             fixed (byte* keysPtr = s_KeyBitmap)
             fixed (KeyEvent* keyEventsPtr = s_FrameKeyEventScratch)
@@ -702,12 +712,20 @@ public static unsafe class AndroidEntry
                     Keys = keysPtr,
                     KeyEvents = keyEventCount > 0 ? keyEventsPtr : null,
                     KeyEventCount = keyEventCount,
-                    Paced = 1,
+                    // Android's native loop owns swapchain vsync and targetFrameRate sleep after
+                    // presentation; enabling desktop PlayerLoopDriver.Pace() here slept BEFORE
+                    // present_frame() and halved Android Emulator throughput (~30 FPS instead of 60).
+                    Paced = 0,
                 };
                 PlayerLoopDriver.Tick(&input);
             }
 
-            NativeSetTargetFrameRate(Application.targetFrameRate);
+            int targetFps = Application.targetFrameRate;
+            if (targetFps != s_LastTargetFrameRate)
+            {
+                s_LastTargetFrameRate = targetFps;
+                NativeSetTargetFrameRate(targetFps);
+            }
             return PlayerLoopDriver.QuitRequested ? 1 : 0;
         }
         catch (Exception e)
@@ -719,6 +737,13 @@ public static unsafe class AndroidEntry
 
     static void SyncDisplayMetrics(int screenWidth, int screenHeight, bool force)
     {
+        if (!force
+            && screenWidth == s_LastDisplayMetricsWidth
+            && screenHeight == s_LastDisplayMetricsHeight
+            && NativeDisplayMetricsVersion() == s_LastDisplayMetricsVersion)
+        {
+            return;
+        }
         AndroidDisplayMetrics metrics = default;
         if (NativeGetDisplayMetrics(screenWidth, screenHeight, &metrics) == 0)
             return;
@@ -808,15 +833,14 @@ public static unsafe class AndroidEntry
         if (primaryIdx >= 0)
         {
             var primary = s_TouchOutScratch[primaryIdx];
-            s_LastPointerX = primary.position.x;
-            s_LastPointerY = screenHeight - primary.position.y;
+            s_LastPointerPos = primary.position;
             s_HasPointerPos = true;
         }
 
         if (Input.simulateMouseWithTouches && s_HasPointerPos)
         {
-            mouseX = s_LastPointerX;
-            mouseY = s_LastPointerY;
+            mouseX = Math.Clamp(s_LastPointerPos.x, 0f, screenWidth);
+            mouseY = screenHeight - Math.Clamp(s_LastPointerPos.y, 0f, screenHeight);
             mouseButtons = anyPrimaryDown ? 1u : 0u;
             pointerKnown = 1;
         }

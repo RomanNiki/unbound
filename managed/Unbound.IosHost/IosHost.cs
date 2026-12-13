@@ -213,10 +213,22 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern void unbound_ios_vibrate();
 
+        [DllImport("__Internal")]
+        static extern void unbound_ios_set_target_frame_rate(int fps);
+
         static bool s_Booted;
         static string s_DataDir = "";
         static readonly Rect[] s_CutoutScratch = new Rect[4];
+        static readonly Rect[] s_LastCutouts = new Rect[4];
         static readonly Touch[] s_TouchScratch = new Touch[16];
+        static int s_LastScreenWidth = -1;
+        static int s_LastScreenHeight = -1;
+        static float s_LastScreenDpi = -1f;
+        static Rect s_LastSafeArea;
+        static int s_LastOrientation = -1;
+        static int s_LastCutoutCount = -1;
+        static int s_LastLowPowerMode = -1;
+        static int s_LastTargetFrameRate = int.MinValue;
 
         [UnmanagedCallersOnly]
         static void ForwardLog(int level, byte* utf8, int length) =>
@@ -380,6 +392,9 @@ namespace Unbound.IosHost
                         safeArea,
                         new ReadOnlySpan<Rect>(s_CutoutScratch, 0, bootCutoutCount),
                         (ScreenOrientation)metrics->ScreenOrientation);
+                    CacheDisplayMetrics(w, h, metrics->ScreenDpi > 0f ? metrics->ScreenDpi : 326f, safeArea, metrics->ScreenOrientation, bootCutoutCount);
+                    s_LastLowPowerMode = metrics->LowPowerMode != 0 ? 1 : 0;
+                    s_LastTargetFrameRate = int.MinValue;
                 }
 
                 // Ensure the `UnityEngine` type-forwarding facade is present in AppDomain.GetAssemblies()
@@ -440,30 +455,56 @@ namespace Unbound.IosHost
                 {
                     int w = frame->ScreenWidth > 0 ? frame->ScreenWidth : Screen.width;
                     int h = frame->ScreenHeight > 0 ? frame->ScreenHeight : Screen.height;
+                    float dpi = frame->ScreenDpi > 0f ? frame->ScreenDpi : Screen.dpi;
                     Rect safeArea = frame->SafeAreaWidth > 0f && frame->SafeAreaHeight > 0f
                         ? new Rect(frame->SafeAreaX, frame->SafeAreaY, frame->SafeAreaWidth, frame->SafeAreaHeight)
                         : new Rect(0f, 0f, w, h);
                     int cutoutCount = frame->Cutouts != null && frame->CutoutCount > 0
                         ? Math.Min(frame->CutoutCount, s_CutoutScratch.Length)
                         : 0;
+                    bool metricsChanged = w != s_LastScreenWidth
+                        || h != s_LastScreenHeight
+                        || dpi != s_LastScreenDpi
+                        || safeArea != s_LastSafeArea
+                        || frame->ScreenOrientation != s_LastOrientation
+                        || cutoutCount != s_LastCutoutCount;
                     for (int i = 0; i < cutoutCount; i++)
                     {
                         ref readonly var c = ref frame->Cutouts[i];
-                        s_CutoutScratch[i] = new Rect(c.X, c.Y, c.Width, c.Height);
+                        var rect = new Rect(c.X, c.Y, c.Width, c.Height);
+                        s_CutoutScratch[i] = rect;
+                        if (!metricsChanged && rect != s_LastCutouts[i])
+                            metricsChanged = true;
                     }
-                    Screen.SetMobileDisplayMetrics(
-                        w,
-                        h,
-                        frame->ScreenDpi > 0f ? frame->ScreenDpi : Screen.dpi,
-                        safeArea,
-                        new ReadOnlySpan<Rect>(s_CutoutScratch, 0, cutoutCount),
-                        (ScreenOrientation)frame->ScreenOrientation);
-                    Device.UpdateIosLowPowerMode(frame->LowPowerMode != 0);
+                    if (metricsChanged)
+                    {
+                        Screen.SetMobileDisplayMetrics(
+                            w,
+                            h,
+                            dpi,
+                            safeArea,
+                            new ReadOnlySpan<Rect>(s_CutoutScratch, 0, cutoutCount),
+                            (ScreenOrientation)frame->ScreenOrientation);
+                        CacheDisplayMetrics(w, h, dpi, safeArea, frame->ScreenOrientation, cutoutCount);
+                    }
+                    int lowPower = frame->LowPowerMode != 0 ? 1 : 0;
+                    if (lowPower != s_LastLowPowerMode)
+                    {
+                        s_LastLowPowerMode = lowPower;
+                        Device.UpdateIosLowPowerMode(lowPower != 0);
+                    }
                     ApplyTouches(frame->Touches, frame->TouchCount);
                 }
 
                 double dt = deltaTime > 0.0 && deltaTime < 1.0 ? deltaTime : (1.0 / 60.0);
                 PlayerLoopDriver.StepStandaloneFrame(dt);
+
+                int targetFps = Application.targetFrameRate;
+                if (targetFps != s_LastTargetFrameRate)
+                {
+                    s_LastTargetFrameRate = targetFps;
+                    unbound_ios_set_target_frame_rate(targetFps);
+                }
 
                 return PlayerLoopDriver.QuitRequested ? 1 : 0;
             }
@@ -557,6 +598,18 @@ namespace Unbound.IosHost
             {
                 LogDirect(LogType.Exception, $"Unbound iOS managed shutdown failed: {e}");
             }
+        }
+
+        static void CacheDisplayMetrics(int width, int height, float dpi, Rect safeArea, int orientation, int cutoutCount)
+        {
+            s_LastScreenWidth = width;
+            s_LastScreenHeight = height;
+            s_LastScreenDpi = dpi;
+            s_LastSafeArea = safeArea;
+            s_LastOrientation = orientation;
+            s_LastCutoutCount = cutoutCount;
+            for (int i = 0; i < cutoutCount; i++)
+                s_LastCutouts[i] = s_CutoutScratch[i];
         }
 
         static void ApplyTouches(IosTouchPoint* nativeTouches, int count)

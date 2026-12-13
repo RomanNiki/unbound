@@ -259,6 +259,11 @@ pub extern "C" fn unbound_ios_render_frame() -> i32 {
         return -1;
     }
     state.frame_count += 1;
+    if state.frame_count == 1 {
+        // Re-anchor the frame clock after frame #1 finishes so initial shader compilation or
+        // boot work does not hand frame #2 a 250ms delta and trigger a FixedUpdate catch-up burst.
+        state.last_frame_at = Some(Instant::now());
+    }
     if state.frame_count == 1 || (dispatched > 0 && state.frame_count <= 5) {
         ios_log_info(&format!(
             "rendered Metal frame #{} (dispatched_messages={dispatched})",
@@ -290,10 +295,26 @@ pub extern "C" fn unbound_ios_resume() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if state.paused {
         state.paused = false;
+        // Clear the pre-pause timestamp so the first resumed tick does not accumulate background
+        // dwell time into a large delta_time / FixedUpdate spiral.
+        state.last_frame_at = None;
         drop(state);
         audio::resume_device();
         plugins::notify_after_reset();
     }
+}
+
+/// Records `Application.targetFrameRate` from managed C# so `UnityAppController` can update
+/// `CADisplayLink.preferredFramesPerSecond` / `preferredFrameRateRange`.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_set_target_frame_rate(fps: i32) {
+    unbound_mobile_runtime::input::set_target_frame_rate(fps);
+}
+
+/// Returns the latest `Application.targetFrameRate` requested by managed C# (`-1` = platform default).
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_target_frame_rate() -> i32 {
+    unbound_mobile_runtime::input::target_frame_rate()
 }
 
 /// Shuts down managed runtime, plugins, and Metal resources (`applicationWillTerminate`).

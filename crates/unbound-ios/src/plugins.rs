@@ -3,6 +3,7 @@
 //! and render-event dispatch.
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use unbound_plugin_api::{IUnityInterfaces, RENDERER_METAL, device_event};
 
@@ -31,6 +32,7 @@ enum QueuedRenderEvent {
 
 static REGISTRY: OnceLock<Mutex<PluginRegistryState>> = OnceLock::new();
 static RENDER_EVENTS: OnceLock<Mutex<VecDeque<QueuedRenderEvent>>> = OnceLock::new();
+static QUEUED_RENDER_EVENT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn registry() -> &'static Mutex<PluginRegistryState> {
     REGISTRY.get_or_init(|| Mutex::new(PluginRegistryState::default()))
@@ -175,6 +177,7 @@ pub fn issue_plugin_event(callback: Option<UnityRenderingEvent>, event_id: i32) 
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.push_back(QueuedRenderEvent::Simple(cb, event_id));
+        QUEUED_RENDER_EVENT_COUNT.store(queue.len(), Ordering::Release);
     }
 }
 
@@ -189,16 +192,27 @@ pub fn issue_plugin_event_and_data(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.push_back(QueuedRenderEvent::WithData(cb, event_id, data as usize));
+        QUEUED_RENDER_EVENT_COUNT.store(queue.len(), Ordering::Release);
     }
+}
+
+/// Lock-free check whether any native plugin render callbacks are waiting for the current frame.
+pub fn has_queued_render_events() -> bool {
+    QUEUED_RENDER_EVENT_COUNT.load(Ordering::Acquire) > 0
 }
 
 /// Executes all queued render events in FIFO order. Returns how many ran.
 pub fn execute_queued_render_events() -> usize {
+    if !has_queued_render_events() {
+        return 0;
+    }
     let events: Vec<QueuedRenderEvent> = {
         let mut queue = render_events()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.drain(..).collect()
+        let drained = queue.drain(..).collect();
+        QUEUED_RENDER_EVENT_COUNT.store(0, Ordering::Release);
+        drained
     };
     let count = events.len();
     for ev in events {

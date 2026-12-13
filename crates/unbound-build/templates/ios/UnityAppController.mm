@@ -6,6 +6,8 @@
 #import <TargetConditionals.h>
 #import <os/log.h>
 #include <sys/utsname.h>
+#include <math.h>
+#include <limits.h>
 #include <stdlib.h>
 
 extern "C" {
@@ -258,19 +260,34 @@ static int32_t UnboundCurrentScreenOrientation(UIView* view) {
     }
 }
 
-static void UnboundSyncViewMetrics(UIView* view) {
-    if (view == nil) {
-        return;
-    }
+static CGFloat UnboundViewScale(UIView* view) {
     CGFloat scale = view.window.screen.nativeScale;
+    if (scale <= 0.0) {
+        scale = [UIScreen mainScreen].nativeScale;
+    }
     if (scale <= 0.0) {
         scale = [UIScreen mainScreen].scale;
     }
     if (scale <= 0.0) {
         scale = 1.0;
     }
-    int32_t width = (int32_t)MAX(1.0, view.bounds.size.width * scale);
-    int32_t height = (int32_t)MAX(1.0, view.bounds.size.height * scale);
+    return scale;
+}
+
+static CGSize UnboundDrawableSizeForView(UIView* view, CGFloat scale) {
+    long widthPx = lround((double)view.bounds.size.width * (double)scale);
+    long heightPx = lround((double)view.bounds.size.height * (double)scale);
+    return CGSizeMake((CGFloat)(widthPx > 1 ? widthPx : 1), (CGFloat)(heightPx > 1 ? heightPx : 1));
+}
+
+static void UnboundSyncViewMetrics(UIView* view) {
+    if (view == nil) {
+        return;
+    }
+    CGFloat scale = UnboundViewScale(view);
+    CGSize drawableSize = UnboundDrawableSizeForView(view, scale);
+    int32_t width = (int32_t)drawableSize.width;
+    int32_t height = (int32_t)drawableSize.height;
     UIEdgeInsets insets = view.safeAreaInsets;
     int32_t lowPower = [NSProcessInfo processInfo].lowPowerModeEnabled ? 1 : 0;
     unbound_ios_update_display_metrics_from_insets(
@@ -349,6 +366,8 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_jobs_api,
     (const void*)&unbound_ios_world_api,
     (const void*)&unbound_ios_vibrate,
+    (const void*)&unbound_ios_set_target_frame_rate,
+    (const void*)&unbound_ios_target_frame_rate,
 };
 
 static void UnboundConfigureAudioSession(BOOL activate) {
@@ -446,10 +465,25 @@ typedef struct {
     self = [super initWithFrame:frame];
     if (self != nil) {
         self.multipleTouchEnabled = YES;
+        self.contentScaleFactor = UnboundViewScale(self);
         memset(_touchSlots, 0, sizeof(_touchSlots));
         _nextTouchOrder = 0;
     }
     return self;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window != nil) {
+        CGFloat scale = UnboundViewScale(self);
+        self.contentScaleFactor = scale;
+        CAMetalLayer* metalLayer = (CAMetalLayer*)self.layer;
+        metalLayer.contentsScale = scale;
+        CGSize drawableSize = UnboundDrawableSizeForView(self, scale);
+        metalLayer.drawableSize = drawableSize;
+        unbound_ios_resize((uint32_t)drawableSize.width, (uint32_t)drawableSize.height);
+        UnboundSyncViewMetrics(self);
+    }
 }
 
 - (int)unboundFindOrAllocTouchSlot:(UITouch*)touch rawX:(float)px rawY:(float)py isBegan:(BOOL)isBegan {
@@ -482,18 +516,11 @@ typedef struct {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat scale = self.window.screen.nativeScale;
-    if (scale <= 0.0) {
-        scale = [UIScreen mainScreen].scale;
-    }
-    if (scale <= 0.0) {
-        scale = 1.0;
-    }
+    CGFloat scale = UnboundViewScale(self);
+    self.contentScaleFactor = scale;
     CAMetalLayer* metalLayer = (CAMetalLayer*)self.layer;
     metalLayer.contentsScale = scale;
-    CGSize drawableSize = CGSizeMake(
-        MAX(1.0, self.bounds.size.width * scale),
-        MAX(1.0, self.bounds.size.height * scale));
+    CGSize drawableSize = UnboundDrawableSizeForView(self, scale);
     metalLayer.drawableSize = drawableSize;
     unbound_ios_resize((uint32_t)drawableSize.width, (uint32_t)drawableSize.height);
     UnboundSyncViewMetrics(self);
@@ -504,36 +531,42 @@ typedef struct {
     UnboundSyncViewMetrics(self);
 }
 
-- (void)unboundForwardTouches:(UIEvent*)event {
-    NSSet<UITouch*>* allTouches = event.allTouches;
-    if (allTouches.count == 0) {
+- (void)unboundForwardTouches:(NSSet<UITouch*>*)callbackTouches event:(UIEvent*)event {
+    NSSet<UITouch*>* viewTouches = [event touchesForView:self];
+    if (viewTouches == nil || viewTouches.count == 0) {
+        viewTouches = callbackTouches;
+    }
+    if (viewTouches.count == 0) {
         memset(_touchSlots, 0, sizeof(_touchSlots));
         unbound_ios_set_touches(NULL, 0);
         return;
     }
-    CGFloat scale = self.window.screen.nativeScale;
-    if (scale <= 0.0) {
-        scale = [UIScreen mainScreen].scale;
+    CGFloat scale = UnboundViewScale(self);
+    CGRect bounds = self.bounds;
+    CAMetalLayer* metalLayer = (CAMetalLayer*)self.layer;
+    CGSize drawableSize = metalLayer.drawableSize;
+    if (drawableSize.width <= 0.0 || drawableSize.height <= 0.0) {
+        drawableSize = UnboundDrawableSizeForView(self, scale);
     }
-    if (scale <= 0.0) {
-        scale = 1.0;
-    }
-    CGFloat viewHeightPx = MAX(1.0, self.bounds.size.height * scale);
+    CGFloat scaleX = (bounds.size.width > 0.0) ? (drawableSize.width / bounds.size.width) : scale;
+    CGFloat scaleY = (bounds.size.height > 0.0) ? (drawableSize.height / bounds.size.height) : scale;
+    CGFloat radiusScale = 0.5 * (scaleX + scaleY);
+    CGFloat viewHeightPx = MAX(1.0, drawableSize.height);
     UnboundIosTouchPoint points[16];
     uint64_t orders[16];
     BOOL seenInEvent[16];
     memset(seenInEvent, 0, sizeof(seenInEvent));
     int32_t count = 0;
-    for (UITouch* t in allTouches) {
+    for (UITouch* t in viewTouches) {
         if (count >= 16) {
             break;
         }
         CGPoint loc = [t locationInView:self];
         CGPoint prev = [t previousLocationInView:self];
-        float px = (float)(loc.x * scale);
-        float py = (float)(viewHeightPx - loc.y * scale);
-        float ppx = (float)(prev.x * scale);
-        float ppy = (float)(viewHeightPx - prev.y * scale);
+        float px = (float)((loc.x - bounds.origin.x) * scaleX);
+        float py = (float)(viewHeightPx - (loc.y - bounds.origin.y) * scaleY);
+        float ppx = (float)((prev.x - bounds.origin.x) * scaleX);
+        float ppy = (float)(viewHeightPx - (prev.y - bounds.origin.y) * scaleY);
         int32_t phase = 2; // Stationary
         switch (t.phase) {
             case UITouchPhaseBegan: phase = 0; break;
@@ -579,8 +612,8 @@ typedef struct {
         pt.phase = phase;
         pt.pressure = (float)t.force;
         pt.max_pressure = (float)t.maximumPossibleForce;
-        pt.radius = (float)(t.majorRadius * scale);
-        pt.radius_variance = (float)(t.majorRadiusTolerance * scale);
+        pt.radius = (float)(t.majorRadius * radiusScale);
+        pt.radius_variance = (float)(t.majorRadiusTolerance * radiusScale);
         pt.touch_type = (t.type == UITouchTypePencil) ? 2 : 0;
         points[count] = pt;
         orders[count] = order;
@@ -615,23 +648,19 @@ typedef struct {
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)touches;
-    [self unboundForwardTouches:event];
+    [self unboundForwardTouches:touches event:event];
 }
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)touches;
-    [self unboundForwardTouches:event];
+    [self unboundForwardTouches:touches event:event];
 }
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)touches;
-    [self unboundForwardTouches:event];
+    [self unboundForwardTouches:touches event:event];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    (void)touches;
-    [self unboundForwardTouches:event];
+    [self unboundForwardTouches:touches event:event];
 }
 
 @end
@@ -664,6 +693,7 @@ typedef struct {
 @interface UnityAppController ()
 @property (nonatomic, strong) CADisplayLink* displayLink;
 @property (nonatomic, assign) BOOL metalAttached;
+@property (nonatomic, assign) int32_t lastAppliedTargetFps;
 @end
 
 @implementation UnityAppController
@@ -737,18 +767,14 @@ typedef struct {
     if (self.metalAttached) {
         return;
     }
-    CGFloat scale = self.window.screen.nativeScale;
-    if (scale <= 0.0) {
-        scale = [UIScreen mainScreen].scale;
-    }
-    if (scale <= 0.0) {
-        scale = 1.0;
-    }
+    CGFloat scale = UnboundViewScale(self.unityView);
+    self.unityView.contentScaleFactor = scale;
     CAMetalLayer* metalLayer = (CAMetalLayer*)self.unityView.layer;
     metalLayer.contentsScale = scale;
-    uint32_t width = (uint32_t)MAX(1.0, self.unityView.bounds.size.width * scale);
-    uint32_t height = (uint32_t)MAX(1.0, self.unityView.bounds.size.height * scale);
-    metalLayer.drawableSize = CGSizeMake(width, height);
+    CGSize drawableSize = UnboundDrawableSizeForView(self.unityView, scale);
+    uint32_t width = (uint32_t)drawableSize.width;
+    uint32_t height = (uint32_t)drawableSize.height;
+    metalLayer.drawableSize = drawableSize;
 
     if (unbound_ios_attach_metal_layer((__bridge void*)metalLayer, width, height) == 0) {
         self.metalAttached = YES;
@@ -794,13 +820,37 @@ typedef struct {
         unbound_ios_render_frame();
     }
 
+    self.lastAppliedTargetFps = INT32_MIN;
     self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(repaintDisplayLink)];
+    [self unboundSyncDisplayLinkFrameRate];
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+}
+
+- (void)unboundSyncDisplayLinkFrameRate {
+    if (self.displayLink == nil) {
+        return;
+    }
+    int32_t requested = unbound_ios_target_frame_rate();
+    if (requested == self.lastAppliedTargetFps) {
+        return;
+    }
+    self.lastAppliedTargetFps = requested;
+    if (@available(iOS 15.0, *)) {
+        if (requested > 0) {
+            float fps = (float)MIN(requested, 120);
+            self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fps, fps, fps);
+        } else {
+            self.displayLink.preferredFrameRateRange = CAFrameRateRangeDefault;
+        }
+    } else {
+        self.displayLink.preferredFramesPerSecond = requested > 0 ? MIN(requested, 120) : 0;
+    }
 }
 
 - (void)repaintDisplayLink {
     if (self.metalAttached) {
         unbound_ios_render_frame();
+        [self unboundSyncDisplayLinkFrameRate];
     }
 }
 

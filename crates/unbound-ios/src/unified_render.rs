@@ -255,9 +255,11 @@ pub fn present_latest_frame() -> Result<()> {
     let mut st = render_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(presenter) = st.presenter.as_mut() {
         let _ = presenter.present_frame(frame.as_ref(), |tex| {
-            crate::metal_plugin::with_frame_scope(tex, || {
-                let _ = crate::plugins::execute_queued_render_events();
-            });
+            if crate::plugins::has_queued_render_events() {
+                crate::metal_plugin::with_frame_scope(tex, || {
+                    let _ = crate::plugins::execute_queued_render_events();
+                });
+            }
         });
     }
     Ok(())

@@ -159,6 +159,7 @@ mod app_loop {
         plugins_initialized: bool,
         last_frame: Instant,
         frame_count: u64,
+        view_size: (u32, u32),
     }
 
     impl UnboundAndroidApp {
@@ -173,6 +174,7 @@ mod app_loop {
                 plugins_initialized: false,
                 last_frame: Instant::now(),
                 frame_count: 0,
+                view_size: (0, 0),
             }
         }
         fn drain_and_dispatch_lifecycle(&self) {
@@ -207,6 +209,7 @@ mod app_loop {
 
     impl ApplicationHandler for UnboundAndroidApp {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            event_loop.set_control_flow(ControlFlow::Poll);
             let attrs = WindowAttributes::default().with_title(&self.manifest.product_name);
             let window = match event_loop.create_window(attrs) {
                 Ok(w) => Arc::new(w),
@@ -217,6 +220,10 @@ mod app_loop {
                     return;
                 }
             };
+            let win_size = window.inner_size();
+            if win_size.width > 0 && win_size.height > 0 {
+                self.view_size = (win_size.width, win_size.height);
+            }
             if let Some(renderer) = &mut self.renderer {
                 crate::audio::resume_device();
                 match renderer.recreate_surface(window.clone()) {
@@ -224,6 +231,7 @@ mod app_loop {
                         crate::android_log_info(
                             "Unbound: recreated Android surface after resume (preserved GPU device)",
                         );
+                        self.last_frame = Instant::now();
                         self.window = Some(window.clone());
                         window.request_redraw();
                         return;
@@ -287,7 +295,7 @@ mod app_loop {
             }
         }
 
-        fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        fn suspended(&mut self, event_loop: &ActiveEventLoop) {
             crate::android_log_info("Unbound: Android surface suspended");
             self.drain_and_dispatch_lifecycle();
             crate::audio::pause_device();
@@ -295,6 +303,7 @@ mod app_loop {
                 renderer.suspend_surface();
             }
             self.window = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
 
         fn window_event(
@@ -305,6 +314,9 @@ mod app_loop {
         ) {
             match event {
                 WindowEvent::Resized(size) => {
+                    if size.width > 0 && size.height > 0 {
+                        self.view_size = (size.width, size.height);
+                    }
                     if let Some(renderer) = &mut self.renderer {
                         renderer.resize(size.width, size.height);
                     }
@@ -316,12 +328,17 @@ mod app_loop {
                         TouchPhase::Ended => 3,
                         TouchPhase::Cancelled => 4,
                     };
-                    crate::managed_host::push_android_touch(
-                        touch.id as i32,
-                        phase,
-                        touch.location.x as f32,
-                        touch.location.y as f32,
-                    );
+                    let (raw_x, raw_y) = (touch.location.x as f32, touch.location.y as f32);
+                    let (tx, ty) = if let Some(renderer) = &self.renderer {
+                        let (sw, sh) = renderer.surface_size();
+                        let (vw, vh) = self.view_size;
+                        unbound_mobile_runtime::input::scale_view_to_surface_pixels(
+                            raw_x, raw_y, vw, vh, sw, sh,
+                        )
+                    } else {
+                        (raw_x, raw_y)
+                    };
+                    crate::managed_host::push_android_touch(touch.id as i32, phase, tx, ty);
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     // Android hardware Back (`KEYCODE_BACK` / Android(4) / GoBack) is forwarded
@@ -365,6 +382,11 @@ mod app_loop {
                             crate::android_log_error(&format!("Unbound: frame error: {err:#}"));
                         } else {
                             self.frame_count += 1;
+                            if self.frame_count == 1 {
+                                // Re-anchor frame clock after frame #1 finishes shader/pipeline
+                                // setup so frame #2 does not incur a 250ms FixedUpdate burst.
+                                self.last_frame = Instant::now();
+                            }
                             if self.frame_count == 1 || self.frame_count == 30 {
                                 crate::android_log_info(&format!(
                                     "Unbound: rendered frame {}",

@@ -6,7 +6,7 @@
 //! exports C-ABI `unbound_jni_*` hooks for managed P/Invoke.
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Global `JavaVM*` pointer captured at `JNI_OnLoad` or `android_main`.
@@ -53,6 +53,8 @@ pub enum AndroidLifecycleEvent {
 
 static MESSAGE_QUEUE: OnceLock<Mutex<VecDeque<UnityMessage>>> = OnceLock::new();
 static LIFECYCLE_QUEUE: OnceLock<Mutex<VecDeque<AndroidLifecycleEvent>>> = OnceLock::new();
+static MESSAGE_PENDING: AtomicUsize = AtomicUsize::new(0);
+static LIFECYCLE_PENDING: AtomicUsize = AtomicUsize::new(0);
 static LAST_INTENT_URI: OnceLock<Mutex<String>> = OnceLock::new();
 static SEND_MESSAGE_CALLBACK: Mutex<Option<UnitySendMessageCallback>> = Mutex::new(None);
 static PROXY_INVOKE_CALLBACK: Mutex<Option<ProxyInvokeCallback>> = Mutex::new(None);
@@ -78,6 +80,7 @@ pub fn enqueue_unity_message(game_object: String, method: String, message: Strin
             method,
             message,
         });
+        MESSAGE_PENDING.store(queue.len(), Ordering::Release);
     }
 }
 
@@ -124,15 +127,23 @@ pub extern "C" fn unbound_register_unity_send_message_callback(
 
 /// Drains queued `UnitySendMessage` calls.
 pub fn drain_unity_messages() -> Vec<UnityMessage> {
+    if MESSAGE_PENDING.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let Ok(mut queue) = message_queue().lock() else {
         return Vec::new();
     };
-    queue.drain(..).collect()
+    let drained = queue.drain(..).collect();
+    MESSAGE_PENDING.store(0, Ordering::Release);
+    drained
 }
 
 /// Drains queued `UnitySendMessage` entries and dispatches them to the registered managed sink
 /// (or logs them when no managed runtime callback is registered yet).
 pub fn dispatch_pending_unity_messages() -> usize {
+    if MESSAGE_PENDING.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let messages = drain_unity_messages();
     if messages.is_empty() {
         return 0;
@@ -202,15 +213,21 @@ pub fn enqueue_lifecycle_event(event: AndroidLifecycleEvent) {
     }
     if let Ok(mut queue) = lifecycle_queue().lock() {
         queue.push_back(event);
+        LIFECYCLE_PENDING.store(queue.len(), Ordering::Release);
     }
 }
 
 /// Drains queued Activity lifecycle events.
 pub fn drain_lifecycle_events() -> Vec<AndroidLifecycleEvent> {
+    if LIFECYCLE_PENDING.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let Ok(mut queue) = lifecycle_queue().lock() else {
         return Vec::new();
     };
-    queue.drain(..).collect()
+    let drained = queue.drain(..).collect();
+    LIFECYCLE_PENDING.store(0, Ordering::Release);
+    drained
 }
 
 /// Returns the most recent deep-link URI delivered via `onCreate` or `onNewIntent`.
