@@ -201,25 +201,31 @@ impl AtlasIndex {
 }
 
 /// Resolves the unique texture GUIDs referenced by an atlas's `packables` (including folder
-/// packables) using only the in-memory `AssetDb`.
-fn resolve_packable_texture_guids(db: &AssetDb, packables: &[(Guid, i64)]) -> Vec<Guid> {
+/// packables) using a pre-sorted `(asset_path, guid)` table of all texture assets in `AssetDb`
+/// (`O(log T + K)` per folder packable instead of scanning the full database).
+fn resolve_packable_texture_guids_indexed(
+    db: &AssetDb,
+    textures_by_path: &[(&str, Guid)],
+    packables: &[(Guid, i64)],
+) -> Vec<Guid> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut prefix = String::new();
     for &(guid, _) in packables {
         let Some(asset) = db.by_guid(guid) else {
             continue;
         };
         if asset.is_folder {
-            let prefix = format!("{}/", asset.path);
-            let mut inside: Vec<_> = db
-                .iter()
-                .filter(|a| !a.is_folder && a.path.starts_with(&prefix))
-                .filter(|a| AssetKind::from_path(&a.file) == Some(AssetKind::Texture))
-                .collect();
-            inside.sort_by(|a, b| a.path.cmp(&b.path));
-            for a in inside {
-                if seen.insert(a.guid) {
-                    out.push(a.guid);
+            prefix.clear();
+            prefix.push_str(&asset.path);
+            prefix.push('/');
+            let start = textures_by_path.partition_point(|(p, _)| *p < prefix.as_str());
+            for &(path, tex_guid) in &textures_by_path[start..] {
+                if !path.starts_with(prefix.as_str()) {
+                    break;
+                }
+                if seen.insert(tex_guid) {
+                    out.push(tex_guid);
                 }
             }
         } else if AssetKind::from_path(&asset.file) == Some(AssetKind::Texture)
@@ -231,53 +237,72 @@ fn resolve_packable_texture_guids(db: &AssetDb, packables: &[(Guid, i64)]) -> Ve
     out
 }
 
-/// Builds a lightweight [`AtlasIndex`] for `paths` by reading only atlas YAML and `.meta`
-/// definitions (no image decoding or texture compression).
+/// Builds a lightweight [`AtlasIndex`] for `paths` by reading only atlas YAML definitions in
+/// parallel (skipping `.spriteatlasv2.meta` since `m_IsVariant`, `m_MasterAtlas`, and `packables`
+/// live in the atlas file itself, and never decoding images or compressing atlas pages).
 pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
-    let mut index = AtlasIndex::default();
-    for path in paths {
-        let Some(asset) = db.by_path(path) else {
-            continue;
-        };
+    use rayon::prelude::*;
+    if paths.is_empty() {
+        return AtlasIndex::default();
+    }
+    let mut textures_by_path: Vec<(&str, Guid)> = db
+        .iter()
+        .filter(|a| !a.is_folder && AssetKind::from_path(&a.file) == Some(AssetKind::Texture))
+        .map(|a| (a.path.as_str(), a.guid))
+        .collect();
+    textures_by_path.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let parse_one = |path: &String| -> Option<IndexedAtlas> {
+        let asset = db.by_path(path)?;
         let is_v1 = !asset
             .file
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
-        let parsed = std::fs::read(&asset.file).ok().and_then(|bytes| {
-            let meta = if is_v1 {
-                Value::Null
-            } else {
-                std::fs::read_to_string(meta_path(&asset.file))
-                    .ok()
-                    .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
-                    .unwrap_or_default()
-            };
-            definition(&asset.file, &bytes, &meta).ok()
-        });
+        // For both V1 and V2, `m_IsVariant`, `m_MasterAtlas`, and `packables` live in the atlas
+        // document itself (not `.meta`), so passing `Value::Null` skips reading/parsing `.meta`.
+        let parsed = std::fs::read(&asset.file)
+            .ok()
+            .and_then(|bytes| definition(&asset.file, &bytes, &Value::Null).ok());
         let (master, textures) = match parsed {
             Some(def) => {
                 let master = def.variant.map(|(m, _)| m);
                 let textures = if master.is_some() || def.variant_without_master {
                     Vec::new()
                 } else {
-                    resolve_packable_texture_guids(db, &def.packables)
+                    resolve_packable_texture_guids_indexed(db, &textures_by_path, &def.packables)
                 };
                 (master, textures)
             }
             None => (None, Vec::new()),
         };
-        let idx = index.atlases.len();
-        index.by_guid.insert(asset.guid, idx);
-        if is_v1 {
-            index.v1_guids.push(asset.guid);
-        }
-        index.atlases.push(IndexedAtlas {
+        Some(IndexedAtlas {
             guid: asset.guid,
             path: path.clone(),
             is_v1,
             master,
             textures,
-        });
+        })
+    };
+
+    let entries: Vec<IndexedAtlas> = if paths.len() >= 2 {
+        paths.par_iter().filter_map(parse_one).collect()
+    } else {
+        paths.iter().filter_map(parse_one).collect()
+    };
+
+    let mut index = AtlasIndex {
+        atlases: Vec::with_capacity(entries.len()),
+        by_guid: HashMap::with_capacity(entries.len()),
+        by_texture: HashMap::new(),
+        v1_guids: Vec::new(),
+    };
+    for entry in entries {
+        let idx = index.atlases.len();
+        index.by_guid.insert(entry.guid, idx);
+        if entry.is_v1 {
+            index.v1_guids.push(entry.guid);
+        }
+        index.atlases.push(entry);
     }
     // Variants inherit their master's member textures so loading a sprite from the master's
     // textures discovers and packs the variant as well.
@@ -299,22 +324,12 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
         } else if let Some(master_asset) = db.by_guid(master_guid)
             && let Ok(bytes) = std::fs::read(&master_asset.file)
         {
-            let m_v1 = !master_asset
-                .file
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
-            let m_meta = if m_v1 {
-                Value::Null
-            } else {
-                std::fs::read_to_string(meta_path(&master_asset.file))
-                    .ok()
-                    .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
-                    .unwrap_or_default()
-            };
-            definition(&master_asset.file, &bytes, &m_meta)
+            definition(&master_asset.file, &bytes, &Value::Null)
                 .ok()
                 .filter(|d| d.variant.is_none() && !d.variant_without_master)
-                .map(|d| resolve_packable_texture_guids(db, &d.packables))
+                .map(|d| {
+                    resolve_packable_texture_guids_indexed(db, &textures_by_path, &d.packables)
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -332,6 +347,35 @@ pub fn build_index(paths: &[String], db: &AssetDb) -> AtlasIndex {
         }
     }
     index
+}
+
+/// Serializes [`AtlasIndex`] directly to JSON without building an intermediate `serde_json::Value`.
+pub fn index_to_json_string(index: &AtlasIndex) -> String {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct IndexAtlasDto {
+        guid: String,
+        is_v1: bool,
+        master: Option<String>,
+        textures: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct IndexDto {
+        atlases: Vec<IndexAtlasDto>,
+    }
+    let dto = IndexDto {
+        atlases: index
+            .atlases
+            .iter()
+            .map(|a| IndexAtlasDto {
+                guid: guid_text(a.guid.0),
+                is_v1: a.is_v1,
+                master: a.master.map(|m| guid_text(m.0)),
+                textures: a.textures.iter().map(|t| guid_text(t.0)).collect(),
+            })
+            .collect(),
+    };
+    serde_json::to_string(&dto).unwrap_or_else(|_| "{\"atlases\":[]}".into())
 }
 
 /// Lightweight JSON view of [`AtlasIndex`] sent to the managed side for lazy on-demand packing.
@@ -479,23 +523,9 @@ pub(crate) fn partition_masters_and_variants(
         .par_iter()
         .filter_map(|path| {
             let asset = db.by_path(path)?;
-            let is_v1 = !asset
-                .file
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("spriteatlasv2"));
             let is_variant = std::fs::read(&asset.file)
                 .ok()
-                .and_then(|bytes| {
-                    let meta = if is_v1 {
-                        Value::Null
-                    } else {
-                        std::fs::read_to_string(meta_path(&asset.file))
-                            .ok()
-                            .and_then(|t| unbound_yaml::parse_meta_value(&t).ok())
-                            .unwrap_or_default()
-                    };
-                    definition(&asset.file, &bytes, &meta).ok()
-                })
+                .and_then(|bytes| definition(&asset.file, &bytes, &Value::Null).ok())
                 .is_some_and(|def| def.variant.is_some());
             Some((path.clone(), is_variant))
         })
@@ -598,6 +628,132 @@ pub fn to_json(set: &AtlasSet) -> serde_json::Value {
 /// JSON view of only the atlases whose GUIDs are in `only` (or cancellation status if cancelled).
 pub fn to_json_subset(set: &AtlasSet, only: &HashSet<Guid>) -> serde_json::Value {
     to_json_filtered(set, Some(only))
+}
+
+/// Serializes `set` directly to JSON without building an intermediate `serde_json::Value` DOM.
+pub fn to_json_string(set: &AtlasSet) -> String {
+    to_json_filtered_string(set, None)
+}
+
+/// Serializes only the atlases in `only` directly to JSON without intermediate DOM allocations.
+pub fn to_json_subset_string(set: &AtlasSet, only: &HashSet<Guid>) -> String {
+    to_json_filtered_string(set, Some(only))
+}
+
+fn to_json_filtered_string(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> String {
+    #[derive(Serialize)]
+    struct SecondaryDto<'a> {
+        property: &'a str,
+        key: String,
+        name: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PageDto<'a> {
+        key: String,
+        name: &'a str,
+        width: u32,
+        height: u32,
+        uv_width: u32,
+        uv_height: u32,
+        secondary: Vec<SecondaryDto<'a>>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SpriteDto<'a> {
+        texture: String,
+        file_id: i64,
+        name: &'a str,
+        page: u32,
+        rect: [f32; 4],
+        uv_transform: [f32; 4],
+        rotation: u8,
+        secondary: &'a [String],
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AtlasDto<'a> {
+        guid: String,
+        name: &'a str,
+        tag: &'a str,
+        include_in_build: bool,
+        complete: bool,
+        tight: bool,
+        master: Option<String>,
+        scale: f32,
+        pages: Vec<PageDto<'a>>,
+        sprites: Vec<SpriteDto<'a>>,
+    }
+    #[derive(Serialize)]
+    struct ResponseDto<'a> {
+        cancelled: Option<&'a str>,
+        atlases: Vec<AtlasDto<'a>>,
+    }
+
+    let atlases: Vec<AtlasDto<'_>> = set
+        .atlases
+        .iter()
+        .filter(|(guid, _)| only.is_none_or(|wanted| wanted.contains(guid)))
+        .map(|(guid, atlas)| {
+            let guid_str = guid_text(guid.0);
+            let pages = atlas
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(i, page)| PageDto {
+                    key: format!("{PAGE_KEY_PREFIX}{guid_str}:{i}"),
+                    name: &page.name,
+                    width: page.width,
+                    height: page.height,
+                    uv_width: page.uv_size[0],
+                    uv_height: page.uv_size[1],
+                    secondary: page
+                        .secondary
+                        .iter()
+                        .map(|sec| SecondaryDto {
+                            property: &sec.property,
+                            key: format!(
+                                "{PAGE_KEY_PREFIX}{guid_str}:{i}{SECONDARY_SEPARATOR}{}",
+                                sec.property
+                            ),
+                            name: &sec.name,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let sprites = atlas
+                .sprites
+                .iter()
+                .map(|s| SpriteDto {
+                    texture: guid_text(s.texture),
+                    file_id: s.file_id,
+                    name: &s.name,
+                    page: s.page,
+                    rect: s.texture_rect,
+                    uv_transform: s.uv_transform,
+                    rotation: s.rotation,
+                    secondary: &s.secondary,
+                })
+                .collect();
+            AtlasDto {
+                guid: guid_str,
+                name: &atlas.name,
+                tag: &atlas.tag,
+                include_in_build: atlas.include_in_build,
+                complete: atlas.complete,
+                tight: atlas.tight,
+                master: atlas.master.map(guid_text),
+                scale: atlas.scale,
+                pages,
+                sprites,
+            }
+        })
+        .collect();
+    let resp = ResponseDto {
+        cancelled: set.cancelled.as_deref(),
+        atlases,
+    };
+    serde_json::to_string(&resp).unwrap_or_else(|_| "{\"cancelled\":null,\"atlases\":[]}".into())
 }
 
 fn to_json_filtered(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> serde_json::Value {
@@ -1208,8 +1364,9 @@ impl Importer for AtlasImporter<'_> {
             textures.push((guid, texture, sprite));
         }
         drop(loaded_textures);
-        // The sprites, each once.
+        // The sprites, each once (O(N) deduplication by `(texture_guid, file_id)`).
         let mut chosen: Vec<(usize, usize)> = Vec::new();
+        let mut seen_sprites: HashSet<(Guid, i64)> = HashSet::new();
         for (t, (guid, texture, only)) in textures.iter().enumerate() {
             if texture.format != unbound_assets::texture::TextureFormat::Rgba8 {
                 if !texture.sprites.is_empty() {
@@ -1225,10 +1382,7 @@ impl Importer for AtlasImporter<'_> {
                 if only.is_some_and(|id| id != sprite.file_id) {
                     continue;
                 }
-                let duplicate = chosen.iter().any(|&(ot, os)| {
-                    textures[ot].0 == *guid && textures[ot].1.sprites[os].file_id == sprite.file_id
-                });
-                if !duplicate {
+                if seen_sprites.insert((*guid, sprite.file_id)) {
                     chosen.push((t, s));
                 }
             }
@@ -2418,6 +2572,154 @@ mod tests {
         std::fs::write(&commented, &commented_yaml).unwrap();
         assert!(!has_only_empty_secondary_textures(&commented_yaml));
         assert_eq!(secondary_guids(&commented), expected);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_index_folder_prefix_boundary_parallel_and_json_string_equivalence() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-atlas-index-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sprites_dir = root.join("Assets/Sprites");
+        let sibling_dir = root.join("Assets/SpritesExtra");
+        let atlases_dir = root.join("Assets/Atlases");
+        std::fs::create_dir_all(&sprites_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&atlases_dir).unwrap();
+
+        let g_folder = "10000000000000000000000000000001";
+        let g_sibling = "10000000000000000000000000000002";
+        let g_tex_a = "20000000000000000000000000000001";
+        let g_tex_b = "20000000000000000000000000000002";
+        let g_tex_extra = "20000000000000000000000000000003";
+        let g_atlas_1 = "30000000000000000000000000000001";
+        let g_atlas_2 = "30000000000000000000000000000002";
+
+        std::fs::write(
+            root.join("Assets/Sprites.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_folder}\nfolderAsset: yes\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Assets/SpritesExtra.meta"),
+            format!("fileFormatVersion: 2\nguid: {g_sibling}\nfolderAsset: yes\n"),
+        )
+        .unwrap();
+
+        let write_tex = |dir: &Path, name: &str, guid: &str| {
+            let p = dir.join(name);
+            write_tga(&p, 8, 8, [255, 0, 0, 255]);
+            std::fs::write(
+                meta_path(&p),
+                format!("fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  spriteMode: 1\n"),
+            )
+            .unwrap();
+        };
+        write_tex(&sprites_dir, "A.tga", g_tex_a);
+        write_tex(&sprites_dir, "B.tga", g_tex_b);
+        write_tex(&sibling_dir, "Extra.tga", g_tex_extra);
+
+        let v2_body = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: FolderAtlas\n  m_ImporterData:\n    packables:\n    - {{fileID: 102900000, guid: {g_folder}, type: 3}}\n  m_MasterAtlas: {{fileID: 0}}\n  m_IsVariant: 0\n"
+        );
+        let a1 = atlases_dir.join("FolderAtlas.spriteatlasv2");
+        std::fs::write(&a1, &v2_body).unwrap();
+        std::fs::write(
+            meta_path(&a1),
+            format!("fileFormatVersion: 2\nguid: {g_atlas_1}\nSpriteAtlasImporter:\n"),
+        )
+        .unwrap();
+
+        let v2_var = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!612988286 &1\nSpriteAtlasAsset:\n  m_Name: FolderVariant\n  m_ImporterData:\n    packables: []\n  m_MasterAtlas: {{fileID: 100100200, guid: {g_atlas_1}, type: 3}}\n  m_IsVariant: 1\n"
+        );
+        let a2 = atlases_dir.join("FolderVariant.spriteatlasv2");
+        std::fs::write(&a2, &v2_var).unwrap();
+        std::fs::write(
+            meta_path(&a2),
+            format!("fileFormatVersion: 2\nguid: {g_atlas_2}\nSpriteAtlasImporter:\n"),
+        )
+        .unwrap();
+
+        let assets_root = root.join("Assets");
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets_root,
+            virtual_path: "Assets".into(),
+        }]);
+        let paths = vec![
+            "Assets/Atlases/FolderAtlas.spriteatlasv2".to_string(),
+            "Assets/Atlases/FolderVariant.spriteatlasv2".to_string(),
+        ];
+        let index = build_index(&paths, &db);
+        assert_eq!(index.atlases.len(), 2);
+        // Folder prefix "Assets/Sprites/" must match A.tga and B.tga in sorted path order and
+        // MUST NOT include sibling "Assets/SpritesExtra/Extra.tga".
+        let expected_tex = vec![Guid::parse(g_tex_a).unwrap(), Guid::parse(g_tex_b).unwrap()];
+        assert_eq!(index.atlases[0].textures, expected_tex);
+        assert_eq!(index.atlases[1].textures, expected_tex);
+        assert!(
+            !index
+                .by_texture
+                .contains_key(&Guid::parse(g_tex_extra).unwrap())
+        );
+
+        // Direct string serialization matches Value DOM serialization identically.
+        let via_value = index_to_json(&index);
+        let via_str: serde_json::Value =
+            serde_json::from_str(&index_to_json_string(&index)).unwrap();
+        assert_eq!(via_value, via_str);
+
+        let set = AtlasSet {
+            atlases: vec![(
+                Guid::parse(g_atlas_1).unwrap(),
+                PackedAtlas {
+                    name: "FolderAtlas".into(),
+                    tag: "FolderAtlas".into(),
+                    include_in_build: true,
+                    tight: false,
+                    master: None,
+                    scale: 1.0,
+                    pages: vec![PackedPage {
+                        name: "p0".into(),
+                        width: 64,
+                        height: 64,
+                        uv_size: [64, 64],
+                        compressed: false,
+                        blob: "blob0".into(),
+                        secondary: vec![PackedSecondaryPage {
+                            property: "_NormalMap".into(),
+                            name: "p0?_NormalMap".into(),
+                            blob: "sec0".into(),
+                        }],
+                    }],
+                    sprites: vec![PackedSprite {
+                        texture: Guid::parse(g_tex_a).unwrap().0,
+                        file_id: 21300000,
+                        name: "A".into(),
+                        page: 0,
+                        texture_rect: [0.0, 0.0, 8.0, 8.0],
+                        uv_transform: [100.0, 4.0, 100.0, 4.0],
+                        rotation: 0,
+                        secondary: vec!["_NormalMap".into()],
+                    }],
+                    oversize: None,
+                    warnings: Vec::new(),
+                    complete: true,
+                },
+            )],
+            cancelled: None,
+            failed: HashSet::new(),
+        };
+        let set_val = to_json(&set);
+        let set_str: serde_json::Value = serde_json::from_str(&to_json_string(&set)).unwrap();
+        assert_eq!(set_val, set_str);
+
+        let only: HashSet<Guid> = [Guid::parse(g_atlas_1).unwrap()].into_iter().collect();
+        let sub_val = to_json_subset(&set, &only);
+        let sub_str: serde_json::Value =
+            serde_json::from_str(&to_json_subset_string(&set, &only)).unwrap();
+        assert_eq!(sub_val, sub_str);
 
         let _ = std::fs::remove_dir_all(&root);
     }

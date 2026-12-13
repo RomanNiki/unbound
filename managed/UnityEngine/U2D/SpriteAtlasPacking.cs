@@ -40,6 +40,12 @@ namespace UnityEngine.U2D
             public Page[] Pages;
             public List<Binding> Sprites = new List<Binding>();
             public Dictionary<(string, long), Binding> ByKey = new Dictionary<(string, long), Binding>();
+            /// <summary>First binding in packed order for each sprite name (O(1) GetSprite lookup).</summary>
+            public Dictionary<string, Binding> ByName;
+            /// <summary>Extra bindings for duplicate sprite names, allocated only when collisions occur.</summary>
+            public Dictionary<string, List<Binding>> DuplicatesByName;
+            /// <summary>True if any packed binding had an empty name, falling back to loaded Sprite.name.</summary>
+            public bool HasEmptyBindingName;
             /// <summary>The loaded sprites in GetSprites order, once asked for.</summary>
             public List<Sprite> Loaded;
         }
@@ -86,6 +92,33 @@ namespace UnityEngine.U2D
             internal void Add(Sprite sprite)
             {
                 if (m_Added.Add(sprite)) Sprites.Add(sprite);
+            }
+
+            internal void RemoveDestroyed()
+            {
+                for (int i = Sprites.Count - 1; i >= 0; i--)
+                {
+                    var s = Sprites[i];
+                    if (s == null || s.m_Destroyed)
+                    {
+                        m_Added.Remove(s);
+                        Sprites.RemoveAt(i);
+                    }
+                }
+            }
+
+            internal void RemoveDestroyedOrTexture(string textureGuid)
+            {
+                for (int i = Sprites.Count - 1; i >= 0; i--)
+                {
+                    var s = Sprites[i];
+                    if (s == null || s.m_Destroyed
+                        || (s.m_AtlasBinding is (string tex, _) && string.Equals(tex, textureGuid, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        m_Added.Remove(s);
+                        Sprites.RemoveAt(i);
+                    }
+                }
             }
         }
 
@@ -177,6 +210,50 @@ namespace UnityEngine.U2D
             s_FailedGuids.Clear();
         }
 
+        /// <summary>Drops cached <see cref="Sprite"/> references for a reimported texture or atlas
+        /// GUID so subsequent lookups reload fresh assets and never retain destroyed objects.</summary>
+        internal static void ClearSpriteReferences(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            if (s_Atlases != null)
+            {
+                if (s_Atlases.TryGetValue(guid, out var direct))
+                    direct.Loaded = null;
+                foreach (var atlas in s_Atlases.Values)
+                {
+                    if (atlas.Loaded == null) continue;
+                    for (int i = 0; i < atlas.Sprites.Count; i++)
+                    {
+                        if (string.Equals(atlas.Sprites[i].Texture, guid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            atlas.Loaded = null;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (s_Waiting.Count > 0)
+            {
+                foreach (var waiting in s_Waiting.Values)
+                    waiting.RemoveDestroyedOrTexture(guid);
+            }
+        }
+
+        /// <summary>Drops all cached <see cref="Sprite"/> references across domain reloads so
+        /// evicted sprites (which may reference collectible domain ScriptableObjects) can never
+        /// pin an unloading <c>AssemblyLoadContext</c>.</summary>
+        internal static void ClearAllSpriteReferences()
+        {
+            if (s_Atlases != null)
+                foreach (var atlas in s_Atlases.Values)
+                    atlas.Loaded = null;
+            if (s_Waiting.Count > 0)
+            {
+                foreach (var waiting in s_Waiting.Values)
+                    waiting.RemoveDestroyed();
+            }
+        }
+
         /// <summary>Loads the lightweight YAML/meta atlas membership index from the native side
         /// without packing any atlas pages.</summary>
         static void EnsureIndex()
@@ -249,7 +326,7 @@ namespace UnityEngine.U2D
                 s_ExcludedBySprite.Clear();
                 return;
             }
-            bool addedAny = false;
+            List<Atlas> newlyAdded = null;
             var activeTarget = EditorHooks.Current.ActiveBuildTarget;
             if (json?.Atlases != null)
             {
@@ -262,13 +339,13 @@ namespace UnityEngine.U2D
                     s_Atlases[a.Guid] = atlas;
                     s_PackedTargets[a.Guid] = activeTarget;
                     s_PlayModePacked.Add(a.Guid);
-                    addedAny = true;
+                    (newlyAdded ??= new List<Atlas>(json.Atlases.Count)).Add(atlas);
                 }
             }
             for (int i = 0; i < missing.Count; i++)
                 if (!s_Atlases.ContainsKey(missing[i]))
                     s_FailedGuids.Add(missing[i]);
-            if (addedAny) RebuildSpriteTables();
+            if (newlyAdded != null) AddAtlasesToSpriteTables(newlyAdded);
         }
 
         static void EnsureAtlasPacked(SpriteAtlas spriteAtlas)
@@ -279,6 +356,36 @@ namespace UnityEngine.U2D
                 return;
             if (s_IndexedAtlases.ContainsKey(guid) && !s_Atlases.ContainsKey(guid) && !s_FailedGuids.Contains(guid))
                 EnsurePacked(new[] { guid });
+        }
+
+        /// <summary>Incrementally inserts newly packed Play-mode atlases into the per-sprite lookup
+        /// tables without clearing and re-scanning all previously packed atlases (O(new sprites)
+        /// instead of O(total atlases * total sprites)).</summary>
+        static void AddAtlasesToSpriteTables(List<Atlas> newlyAdded)
+        {
+            s_BuiltInBySprite ??= new Dictionary<(string, long), List<Binding>>();
+            s_ExcludedBySprite ??= new Dictionary<(string, long), List<Binding>>();
+            // Keep variant tags synced with their master atlas tag (master may have arrived now).
+            foreach (var atlas in s_Atlases.Values)
+                if (atlas.Master != null && s_Atlases.TryGetValue(atlas.Master, out var master) && !string.IsNullOrEmpty(master.Tag))
+                    atlas.Tag = master.Tag;
+            bool playModePacking = EditorHooks.Current.IsPlayModeAtlasPackingActive;
+            for (int a = 0; a < newlyAdded.Count; a++)
+            {
+                var atlas = newlyAdded[a];
+                if (!playModePacking && !s_PlayModePacked.Contains(atlas.Guid)) continue;
+                var target = atlas.IncludeInBuild ? s_BuiltInBySprite : s_ExcludedBySprite;
+                for (int i = 0; i < atlas.Sprites.Count; i++)
+                {
+                    var binding = atlas.Sprites[i];
+                    var key = (binding.Texture, binding.FileId);
+                    if (!target.TryGetValue(key, out var list))
+                        target[key] = list = new List<Binding>(1);
+                    list.Add(binding);
+                    if (atlas.IncludeInBuild && list.Count > 1)
+                        list.Sort(CompareBuiltInBinding);
+                }
+            }
         }
 
         /// <summary>Rebuilds the per-sprite built-in and excluded atlas lookup tables from
@@ -312,7 +419,7 @@ namespace UnityEngine.U2D
                 for (int i = 0; i < atlas.Sprites.Count; i++)
                 {
                     var binding = atlas.Sprites[i];
-                    var key = (binding.Texture.ToLowerInvariant(), binding.FileId);
+                    var key = (binding.Texture, binding.FileId);
                     if (!target.TryGetValue(key, out var list))
                         target[key] = list = new List<Binding>(1);
                     list.Add(binding);
@@ -357,17 +464,34 @@ namespace UnityEngine.U2D
                         ?? Array.Empty<Page>(),
                 }).ToArray(),
             };
-            foreach (var s in a.Sprites)
+            var spriteCount = a.Sprites?.Count ?? 0;
+            atlas.Sprites = new List<Binding>(spriteCount);
+            atlas.ByKey = new Dictionary<(string, long), Binding>(spriteCount);
+            atlas.ByName = new Dictionary<string, Binding>(spriteCount, StringComparer.Ordinal);
+            if (a.Sprites != null)
             {
-                var binding = new Binding
+                foreach (var s in a.Sprites)
                 {
-                    Atlas = atlas, Texture = s.Texture, FileId = s.FileId, Name = s.Name ?? "", Page = s.Page, Rotation = s.Rotation,
-                    Rect = new Rect(s.Rect[0], s.Rect[1], s.Rect[2], s.Rect[3]),
-                    Secondary = (IReadOnlyList<string>)s.Secondary ?? Array.Empty<string>(),
-                    UvTransform = new Vector4(s.UvTransform[0], s.UvTransform[1], s.UvTransform[2], s.UvTransform[3]),
-                };
-                atlas.Sprites.Add(binding);
-                atlas.ByKey[(s.Texture.ToLowerInvariant(), s.FileId)] = binding;
+                    var texLower = (s.Texture ?? "").ToLowerInvariant();
+                    var spriteName = s.Name ?? "";
+                    if (spriteName.Length == 0) atlas.HasEmptyBindingName = true;
+                    var binding = new Binding
+                    {
+                        Atlas = atlas, Texture = texLower, FileId = s.FileId, Name = spriteName, Page = s.Page, Rotation = s.Rotation,
+                        Rect = new Rect(s.Rect[0], s.Rect[1], s.Rect[2], s.Rect[3]),
+                        Secondary = (IReadOnlyList<string>)s.Secondary ?? Array.Empty<string>(),
+                        UvTransform = new Vector4(s.UvTransform[0], s.UvTransform[1], s.UvTransform[2], s.UvTransform[3]),
+                    };
+                    atlas.Sprites.Add(binding);
+                    atlas.ByKey[(texLower, s.FileId)] = binding;
+                    if (spriteName.Length > 0 && !atlas.ByName.TryAdd(spriteName, binding))
+                    {
+                        atlas.DuplicatesByName ??= new Dictionary<string, List<Binding>>(StringComparer.Ordinal);
+                        if (!atlas.DuplicatesByName.TryGetValue(spriteName, out var extra))
+                            atlas.DuplicatesByName[spriteName] = extra = new List<Binding>(1);
+                        extra.Add(binding);
+                    }
+                }
             }
             return atlas;
         }
@@ -391,12 +515,19 @@ namespace UnityEngine.U2D
                 new Vector2(page.UvWidth, page.UvHeight), binding.Atlas.Scale, reportAsPacked);
             // The sprite's packed secondary textures become the page's secondary pages of the same
             // properties (matches the Unity 6000.0.71f1 Editor, tests/projects/spriteatlassecondary).
-            sprite.BindAtlasSecondary(binding.Secondary, property =>
+            if (binding.Secondary.Count == 0)
             {
-                foreach (var secondary in page.Secondary)
-                    if (secondary.Property == property) return PageTexture(secondary);
-                return null;
-            });
+                sprite.BindAtlasSecondary(Array.Empty<string>(), null);
+            }
+            else
+            {
+                sprite.BindAtlasSecondary(binding.Secondary, property =>
+                {
+                    foreach (var secondary in page.Secondary)
+                        if (secondary.Property == property) return PageTexture(secondary);
+                    return null;
+                });
+            }
         }
 
         /// <summary>Binds an imported sprite (its texture's GUID and its file id) to its packed atlas
@@ -508,6 +639,119 @@ namespace UnityEngine.U2D
             return s_Atlases.TryGetValue(guid, out var atlas) ? atlas : null;
         }
 
+        static Sprite CloneBinding(Binding binding, Sprite sprite)
+        {
+            var copy = (Sprite)Object.Instantiate(sprite);
+            Bind(copy, binding, reportAsPacked: EditorHooks.Current.IsPlayModeAtlasPackingActive);
+            return copy;
+        }
+
+        /// <summary>Returns a packed atlas's sprite count in O(1) without eagerly loading every
+        /// source texture/sprite asset in the atlas.</summary>
+        internal static bool TryGetSpriteCount(SpriteAtlas spriteAtlas, out int count)
+        {
+            if (Active) EnsureAtlasPacked(spriteAtlas);
+            if (s_Atlases == null) { count = 0; return false; }
+            if (s_Cancelled) { count = 0; return true; }
+            var atlas = Find(spriteAtlas);
+            if (atlas == null) { count = 0; return false; }
+            count = atlas.Loaded != null ? atlas.Loaded.Count : atlas.Sprites.Count;
+            return true;
+        }
+
+        /// <summary>Checks whether <paramref name="sprite"/> belongs to a packed atlas in O(1)
+        /// via <see cref="Atlas.ByKey"/> without eagerly loading other sprites in the atlas.</summary>
+        internal static bool TryCanBindTo(SpriteAtlas spriteAtlas, Sprite sprite, out bool canBind)
+        {
+            if (Active) EnsureAtlasPacked(spriteAtlas);
+            if (s_Atlases == null) { canBind = false; return false; }
+            if (s_Cancelled) { canBind = false; return true; }
+            var atlas = Find(spriteAtlas);
+            if (atlas == null) { canBind = false; return false; }
+            if (sprite == null
+                || !AssetDatabaseRuntime.TryGetLocation(sprite, out var guid, out var fileId)
+                || string.IsNullOrEmpty(guid))
+            {
+                canBind = false;
+                return true;
+            }
+            canBind = atlas.ByKey.ContainsKey((guid.ToLowerInvariant(), fileId));
+            return true;
+        }
+
+        /// <summary>Looks up a single sprite by exact ordinal name in O(1), loading and cloning
+        /// only the matched sprite instead of eagerly importing every sprite in the atlas.</summary>
+        internal static bool TryGetSprite(SpriteAtlas spriteAtlas, string name, out Sprite result)
+        {
+            if (Active) EnsureAtlasPacked(spriteAtlas);
+            if (s_Atlases == null) { result = null; return false; }
+            if (s_Cancelled) { result = null; return true; }
+            var atlas = Find(spriteAtlas);
+            if (atlas == null || atlas.HasEmptyBindingName) { result = null; return false; }
+            if (name == null || atlas.ByName == null || !atlas.ByName.TryGetValue(name, out var binding))
+            {
+                result = null;
+                return true;
+            }
+            if (AssetDatabaseRuntime.Load(binding.Texture, binding.FileId, typeof(Sprite)) is Sprite sprite)
+            {
+                result = CloneBinding(binding, sprite);
+                return true;
+            }
+            if (atlas.DuplicatesByName != null && atlas.DuplicatesByName.TryGetValue(name, out var extras))
+            {
+                for (int i = 0; i < extras.Count; i++)
+                {
+                    var dup = extras[i];
+                    if (AssetDatabaseRuntime.Load(dup.Texture, dup.FileId, typeof(Sprite)) is Sprite dupSprite)
+                    {
+                        result = CloneBinding(dup, dupSprite);
+                        return true;
+                    }
+                }
+            }
+            result = null;
+            return true;
+        }
+
+        /// <summary>Fills <paramref name="sprites"/> with clones from a packed atlas without
+        /// scanning unrelated sprites when <paramref name="name"/> is specified.</summary>
+        internal static bool TryGetSprites(SpriteAtlas spriteAtlas, Sprite[] sprites, string name, out int count)
+        {
+            if (Active) EnsureAtlasPacked(spriteAtlas);
+            if (s_Atlases == null) { count = 0; return false; }
+            if (s_Cancelled) { count = 0; return true; }
+            var atlas = Find(spriteAtlas);
+            if (atlas == null || atlas.HasEmptyBindingName) { count = 0; return false; }
+            count = 0;
+            if (sprites.Length == 0) return true;
+            if (name != null)
+            {
+                if (atlas.ByName == null || !atlas.ByName.TryGetValue(name, out var first))
+                    return true;
+                if (AssetDatabaseRuntime.Load(first.Texture, first.FileId, typeof(Sprite)) is Sprite firstSprite)
+                    sprites[count++] = CloneBinding(first, firstSprite);
+                if (count < sprites.Length && atlas.DuplicatesByName != null
+                    && atlas.DuplicatesByName.TryGetValue(name, out var extras))
+                {
+                    for (int i = 0; i < extras.Count && count < sprites.Length; i++)
+                    {
+                        var dup = extras[i];
+                        if (AssetDatabaseRuntime.Load(dup.Texture, dup.FileId, typeof(Sprite)) is Sprite dupSprite)
+                            sprites[count++] = CloneBinding(dup, dupSprite);
+                    }
+                }
+                return true;
+            }
+            for (int i = 0; i < atlas.Sprites.Count && count < sprites.Length; i++)
+            {
+                var binding = atlas.Sprites[i];
+                if (AssetDatabaseRuntime.Load(binding.Texture, binding.FileId, typeof(Sprite)) is Sprite sprite)
+                    sprites[count++] = CloneBinding(binding, sprite);
+            }
+            return true;
+        }
+
         /// <summary>A packed atlas's sprites in GetSprites order (a variant's are its master's), or
         /// null when the atlas is not packed now.</summary>
         internal static List<Sprite> PackedSprites(SpriteAtlas spriteAtlas)
@@ -597,7 +841,7 @@ namespace UnityEngine.U2D
                 {
                     prevKeys = new List<(string, long)>(existing.Sprites.Count);
                     for (int k = 0; k < existing.Sprites.Count; k++)
-                        prevKeys.Add((existing.Sprites[k].Texture.ToLowerInvariant(), existing.Sprites[k].FileId));
+                        prevKeys.Add((existing.Sprites[k].Texture, existing.Sprites[k].FileId));
                 }
                 entriesByGuid[guid] = (sa, guid, path, wasDirty, hadPlayModePack, prevKeys);
                 uniquePaths.Add(path);
@@ -626,7 +870,7 @@ namespace UnityEngine.U2D
                         for (int k = 0; k < existing.Sprites.Count; k++)
                         {
                             var b = existing.Sprites[k];
-                            var key = (b.Texture.ToLowerInvariant(), b.FileId);
+                            var key = (b.Texture, b.FileId);
                             if (resetSprites.Contains(key) && CountBuiltInAtlasesContaining(key) > 1)
                             {
                                 var sprite = AssetDatabaseRuntime.Load(b.Texture, b.FileId, typeof(Sprite)) as Sprite;
@@ -707,7 +951,7 @@ namespace UnityEngine.U2D
             var names = new List<string>(atlas.Sprites.Count);
             foreach (var b in atlas.Sprites)
             {
-                var key = (b.Texture.ToLowerInvariant(), b.FileId);
+                var key = (b.Texture, b.FileId);
                 keys.Add(key);
                 refs.Add(new ObjectRef(b.FileId, key.Item1, 3));
                 names.Add(b.Name);
@@ -806,5 +1050,128 @@ namespace UnityEngine.U2D
                     return false;
             return true;
         }
+
+        internal static IDisposable ScopeForTests()
+        {
+            var saved = (
+                s_BuiltInBySprite, s_ExcludedBySprite, s_Atlases,
+                s_IndexLoaded, s_PlayModeV1Packed, s_Cancelled,
+                s_IndexedAtlases, s_IndexedMasters, s_IndexedByTexture,
+                s_IndexedTexturesByAtlas, s_IndexedV1Guids,
+                Failed: new HashSet<string>(s_FailedGuids, StringComparer.OrdinalIgnoreCase),
+                Registered: new Dictionary<string, List<Atlas>>(s_RegisteredByTag, StringComparer.Ordinal),
+                Targets: new Dictionary<string, int>(s_PackedTargets, StringComparer.OrdinalIgnoreCase),
+                PlayPacked: new HashSet<string>(s_PlayModePacked, StringComparer.OrdinalIgnoreCase),
+                Waiting: new Dictionary<string, Waiting>(s_Waiting, StringComparer.Ordinal),
+                Requests: new List<string>(s_Requests));
+            s_BuiltInBySprite = new Dictionary<(string, long), List<Binding>>();
+            s_ExcludedBySprite = new Dictionary<(string, long), List<Binding>>();
+            s_Atlases = new Dictionary<string, Atlas>(StringComparer.OrdinalIgnoreCase);
+            s_IndexLoaded = true;
+            s_PlayModeV1Packed = false;
+            s_Cancelled = false;
+            s_IndexedAtlases = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedMasters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedByTexture = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedTexturesByAtlas = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            s_IndexedV1Guids = new List<string>();
+            s_FailedGuids.Clear();
+            s_RegisteredByTag.Clear();
+            s_PackedTargets.Clear();
+            s_PlayModePacked.Clear();
+            s_Waiting.Clear();
+            s_Requests.Clear();
+            return new TestScope(saved);
+        }
+
+        sealed class TestScope : IDisposable
+        {
+            readonly (
+                Dictionary<(string, long), List<Binding>> BuiltIn,
+                Dictionary<(string, long), List<Binding>> Excluded,
+                Dictionary<string, Atlas> Atlases,
+                bool IndexLoaded, bool PlayV1, bool Cancelled,
+                Dictionary<string, bool> IndexedAtlases,
+                Dictionary<string, string> IndexedMasters,
+                Dictionary<string, List<string>> IndexedByTexture,
+                Dictionary<string, List<string>> IndexedTexturesByAtlas,
+                List<string> IndexedV1Guids,
+                HashSet<string> Failed,
+                Dictionary<string, List<Atlas>> Registered,
+                Dictionary<string, int> Targets,
+                HashSet<string> PlayPacked,
+                Dictionary<string, Waiting> Waiting,
+                List<string> Requests) m_Saved;
+
+            internal TestScope((
+                Dictionary<(string, long), List<Binding>>,
+                Dictionary<(string, long), List<Binding>>,
+                Dictionary<string, Atlas>,
+                bool, bool, bool,
+                Dictionary<string, bool>,
+                Dictionary<string, string>,
+                Dictionary<string, List<string>>,
+                Dictionary<string, List<string>>,
+                List<string>,
+                HashSet<string>,
+                Dictionary<string, List<Atlas>>,
+                Dictionary<string, int>,
+                HashSet<string>,
+                Dictionary<string, Waiting>,
+                List<string>) saved) => m_Saved = saved;
+
+            public void Dispose()
+            {
+                s_BuiltInBySprite = m_Saved.BuiltIn;
+                s_ExcludedBySprite = m_Saved.Excluded;
+                s_Atlases = m_Saved.Atlases;
+                s_IndexLoaded = m_Saved.IndexLoaded;
+                s_PlayModeV1Packed = m_Saved.PlayV1;
+                s_Cancelled = m_Saved.Cancelled;
+                s_IndexedAtlases = m_Saved.IndexedAtlases;
+                s_IndexedMasters = m_Saved.IndexedMasters;
+                s_IndexedByTexture = m_Saved.IndexedByTexture;
+                s_IndexedTexturesByAtlas = m_Saved.IndexedTexturesByAtlas;
+                s_IndexedV1Guids = m_Saved.IndexedV1Guids;
+                s_FailedGuids.Clear();
+                foreach (var g in m_Saved.Failed) s_FailedGuids.Add(g);
+                s_RegisteredByTag.Clear();
+                foreach (var kv in m_Saved.Registered) s_RegisteredByTag[kv.Key] = kv.Value;
+                s_PackedTargets.Clear();
+                foreach (var kv in m_Saved.Targets) s_PackedTargets[kv.Key] = kv.Value;
+                s_PlayModePacked.Clear();
+                foreach (var g in m_Saved.PlayPacked) s_PlayModePacked.Add(g);
+                s_Waiting.Clear();
+                foreach (var kv in m_Saved.Waiting) s_Waiting[kv.Key] = kv.Value;
+                s_Requests.Clear();
+                s_Requests.AddRange(m_Saved.Requests);
+            }
+        }
+
+        internal static void RegisterPackedAtlasForTests(string atlasJson, Texture2D pageTexture)
+        {
+            var dto = JsonSerializer.Deserialize<AtlasJson>(atlasJson, s_Options);
+            var atlas = BuildAtlas(dto);
+            if (pageTexture != null && atlas.Pages != null)
+                for (int i = 0; i < atlas.Pages.Length; i++)
+                    atlas.Pages[i].Texture = pageTexture;
+            s_Atlases ??= new Dictionary<string, Atlas>(StringComparer.OrdinalIgnoreCase);
+            s_Atlases[atlas.Guid] = atlas;
+            s_PlayModePacked.Add(atlas.Guid);
+            AddAtlasesToSpriteTables(new List<Atlas> { atlas });
+        }
+
+        internal static void AddWaitingSpriteForTests(string tag, Sprite sprite)
+        {
+            if (!s_Waiting.TryGetValue(tag, out var waiting))
+                s_Waiting[tag] = waiting = new Waiting();
+            waiting.Add(sprite);
+        }
+
+        internal static int WaitingCountForTests(string tag) =>
+            s_Waiting.TryGetValue(tag, out var waiting) ? waiting.Sprites.Count : 0;
+
+        internal static bool HasLoadedListForTests(string atlasGuid) =>
+            s_Atlases != null && s_Atlases.TryGetValue(atlasGuid, out var atlas) && atlas.Loaded != null;
     }
 }

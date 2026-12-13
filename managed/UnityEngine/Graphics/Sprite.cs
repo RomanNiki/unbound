@@ -65,8 +65,14 @@ namespace UnityEngine
             internal AssetGuid m_SpriteID;
             internal UnityEngine.U2D.SpriteMeshData m_MeshData;
             internal bool m_TexCoordsWritten;
+
+            internal SpriteState Clone() => (SpriteState)MemberwiseClone();
         }
-        readonly SpriteState m_State = new SpriteState();
+        readonly SpriteState m_State;
+
+        Sprite() : this(new SpriteState()) { }
+
+        Sprite(SpriteState state) { m_State = state; }
 
         internal Texture2D m_Texture { get => m_State.m_Texture; set => m_State.m_Texture = value; }
         internal Rect m_Rect { get => m_State.m_Rect; set => m_State.m_Rect = value; }
@@ -213,15 +219,10 @@ namespace UnityEngine
         SpritePackingRotation m_PackingRotation { get => m_State.m_PackingRotation; set => m_State.m_PackingRotation = value; }
         float m_AtlasScale { get => m_State.m_AtlasScale; set => m_State.m_AtlasScale = value; }
 
-        Sprite() { }
-
         /// <summary>A copy sharing the texture (what Instantiate and SpriteAtlas.GetSprite give).</summary>
         internal Object CloneObject()
         {
-            var copy = new Sprite();
-            foreach (var field in typeof(SpriteState).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public
-                         | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
-                field.SetValue(copy.m_State, field.GetValue(m_State));
+            var copy = new Sprite(m_State.Clone());
             copy.m_Mesh = null;
             // The copy builds its own data access view: writing through it must not change this one.
             copy.m_MeshData = null;

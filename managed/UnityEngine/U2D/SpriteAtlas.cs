@@ -68,6 +68,9 @@ namespace UnityEngine.U2D
         readonly List<string> m_SerializedPackedSpriteNames = new List<string>();
         bool m_PackedDataModified;
         List<Sprite> m_Sprites;
+        Dictionary<string, Sprite> m_SpritesByName;
+        Dictionary<string, List<Sprite>> m_DuplicateSpritesByName;
+        HashSet<Sprite> m_SpriteSet;
 
         public SpriteAtlas()
         {
@@ -78,15 +81,32 @@ namespace UnityEngine.U2D
 
         public string tag => string.IsNullOrEmpty(m_Tag) ? name : m_Tag;
 
-        public int spriteCount => Sprites().Count;
+        public int spriteCount => SpriteAtlasPacking.TryGetSpriteCount(this, out int packedCount)
+            ? packedCount
+            : Sprites().Count;
 
-        public bool CanBindTo(Sprite sprite) => sprite != null && Sprites().Contains(sprite);
+        public bool CanBindTo(Sprite sprite)
+        {
+            if (sprite == null) return false;
+            if (SpriteAtlasPacking.TryCanBindTo(this, sprite, out bool packedBind))
+                return packedBind;
+            var list = Sprites();
+            if (list.Count == 0) return false;
+            EnsureUnpackedIndices(list);
+            return m_SpriteSet.Contains(sprite);
+        }
 
         public Sprite GetSprite(string name)
         {
-            foreach (var sprite in Sprites())
-                if (sprite.name == name) return SpriteAtlasPacking.Clone(this, sprite);
-            return null;
+            if (SpriteAtlasPacking.TryGetSprite(this, name, out var packedSprite))
+                return packedSprite;
+            if (name == null) return null;
+            var list = Sprites();
+            if (list.Count == 0) return null;
+            EnsureUnpackedIndices(list);
+            return m_SpritesByName.TryGetValue(name, out var sprite)
+                ? SpriteAtlasPacking.Clone(this, sprite)
+                : null;
         }
 
         public int GetSprites(Sprite[] sprites) => GetSprites(sprites, null);
@@ -94,14 +114,62 @@ namespace UnityEngine.U2D
         public int GetSprites(Sprite[] sprites, string name)
         {
             if (sprites == null) throw new ArgumentNullException(nameof(sprites));
+            if (SpriteAtlasPacking.TryGetSprites(this, sprites, name, out int packedCount))
+                return packedCount;
+            if (sprites.Length == 0) return 0;
+            var list = Sprites();
+            if (list.Count == 0) return 0;
             int count = 0;
-            foreach (var sprite in Sprites())
+            if (name != null)
             {
-                if (count >= sprites.Length) break;
-                if (name != null && sprite.name != name) continue;
-                sprites[count++] = SpriteAtlasPacking.Clone(this, sprite);
+                EnsureUnpackedIndices(list);
+                if (!m_SpritesByName.TryGetValue(name, out var first)) return 0;
+                sprites[count++] = SpriteAtlasPacking.Clone(this, first);
+                if (count < sprites.Length && m_DuplicateSpritesByName != null
+                    && m_DuplicateSpritesByName.TryGetValue(name, out var extras))
+                {
+                    for (int i = 0; i < extras.Count && count < sprites.Length; i++)
+                        sprites[count++] = SpriteAtlasPacking.Clone(this, extras[i]);
+                }
+                return count;
             }
+            for (int i = 0; i < list.Count && count < sprites.Length; i++)
+                sprites[count++] = SpriteAtlasPacking.Clone(this, list[i]);
             return count;
+        }
+
+        void EnsureUnpackedIndices(List<Sprite> list)
+        {
+            if (m_SpritesByName != null) return;
+            var byName = new Dictionary<string, Sprite>(list.Count, StringComparer.Ordinal);
+            Dictionary<string, List<Sprite>> duplicates = null;
+            var set = new HashSet<Sprite>(list.Count);
+            for (int i = 0; i < list.Count; i++)
+            {
+                var sprite = list[i];
+                if (sprite == null) continue;
+                set.Add(sprite);
+                var spriteName = sprite.name;
+                if (spriteName == null) continue;
+                if (!byName.TryAdd(spriteName, sprite))
+                {
+                    duplicates ??= new Dictionary<string, List<Sprite>>(StringComparer.Ordinal);
+                    if (!duplicates.TryGetValue(spriteName, out var extra))
+                        duplicates[spriteName] = extra = new List<Sprite>(1);
+                    extra.Add(sprite);
+                }
+            }
+            m_SpritesByName = byName;
+            m_DuplicateSpritesByName = duplicates;
+            m_SpriteSet = set;
+        }
+
+        void ResetSpriteCache()
+        {
+            m_Sprites = null;
+            m_SpritesByName = null;
+            m_DuplicateSpritesByName = null;
+            m_SpriteSet = null;
         }
 
         List<Sprite> Sprites()
@@ -133,12 +201,12 @@ namespace UnityEngine.U2D
             m_SerializedPackedSpriteNames.Clear();
             if (names != null) m_SerializedPackedSpriteNames.AddRange(names);
             if (markModified) m_PackedDataModified = true;
-            m_Sprites = null;
+            ResetSpriteCache();
         }
 
         internal void ClearPackedDataModified() => m_PackedDataModified = false;
 
-        internal void InvalidateCachedSprites() => m_Sprites = null;
+        internal void InvalidateCachedSprites() => ResetSpriteCache();
 
         internal YText ToPackedRenderDataKeysYText()
         {
@@ -181,7 +249,7 @@ namespace UnityEngine.U2D
         /// tests/projects/spriteatlaseditor v1add/v2add).</summary>
         internal void AddPackables(Object[] objects)
         {
-            if (AddPackableItems(m_Packables, objects, "Sprite Atlas")) m_Sprites = null;
+            if (AddPackableItems(m_Packables, objects, "Sprite Atlas")) ResetSpriteCache();
             m_PackablesModified = true;
             EditorHooks.Current.SetDirty(this);
         }
@@ -222,7 +290,7 @@ namespace UnityEngine.U2D
         /// the Unity 6000.0.71f1 Editor, tests/projects/spriteatlaseditor v1remove/v2remove).</summary>
         internal void RemovePackables(Object[] objects)
         {
-            if (RemovePackableItems(m_Packables, objects, this)) m_Sprites = null;
+            if (RemovePackableItems(m_Packables, objects, this)) ResetSpriteCache();
             m_PackablesModified = true;
             EditorHooks.Current.SetDirty(this);
         }
@@ -354,7 +422,7 @@ namespace UnityEngine.U2D
             }
             ClampVariantScale();
             m_MasterAtlasModified = true;
-            m_Sprites = null;
+            ResetSpriteCache();
             EditorHooks.Current.SetDirty(this);
         }
 
@@ -384,7 +452,7 @@ namespace UnityEngine.U2D
                 m_Tag = name;
                 m_TagModified = true;
             }
-            m_Sprites = null;
+            ResetSpriteCache();
             EditorHooks.Current.SetDirty(this);
         }
 
@@ -448,7 +516,7 @@ namespace UnityEngine.U2D
             foreach (var packedName in body.Get("m_PackedSpriteNamesToIndex")?.Seq() ?? Array.Empty<YNode>())
                 m_SerializedPackedSpriteNames.Add(packedName.Scalar ?? "");
             m_PackedDataModified = false;
-            m_Sprites = null;
+            ResetSpriteCache();
             EditorHooks.Current.ClearDirty(this);
         }
     }
