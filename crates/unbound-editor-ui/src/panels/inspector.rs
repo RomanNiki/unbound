@@ -217,20 +217,18 @@ pub fn fuzzy_score_component(query: &str, item: &ComponentCatalogItem) -> Option
     }
 
     // CamelCase / word-boundary initials match (e.g. "bc" -> "BoxCollider", "mr" -> "MeshRenderer")
+    let mut prev_char: Option<char> = None;
     let initials: String = item
         .display_name
         .chars()
-        .enumerate()
-        .filter(|&(i, ch)| {
-            i == 0
+        .filter(|&ch| {
+            let keep = prev_char.is_none()
                 || ch.is_uppercase()
-                || item
-                    .display_name
-                    .as_bytes()
-                    .get(i.saturating_sub(1))
-                    .is_some_and(|&p| p == b' ' || p == b'_' || p == b'/')
+                || matches!(prev_char, Some(' ' | '_' | '/'));
+            prev_char = Some(ch);
+            keep
         })
-        .map(|(_, ch)| ch.to_ascii_lowercase())
+        .map(|ch| ch.to_ascii_lowercase())
         .collect();
     if !initials.is_empty() && initials.starts_with(&q) {
         return Some(7_000 - item.display_name.len() as i32);
@@ -886,14 +884,23 @@ fn show_gameobject_inspector(
 
                 // Name field (multi-object shows "N GameObjects" hint when names differ)
                 let edit_key = if is_multi {
-                    format!("multi:{}:{}", nodes.len(), go_id)
+                    format!(
+                        "multi:{}:{}:{}:{}",
+                        nodes.len(),
+                        go_id,
+                        name_mixed as u8,
+                        if name_mixed { "" } else { node.name.as_str() }
+                    )
                 } else {
-                    go_id.clone()
+                    format!("{}:{}", go_id, node.name)
                 };
-                let needs_sync = state
-                    .inspector_name_edit
-                    .as_ref()
-                    .is_none_or(|(id, _)| id != &edit_key);
+                let name_edit_id = ui.make_persistent_id(("inspector_go_name", &go_id));
+                let is_name_focused = ui.memory(|m| m.has_focus(name_edit_id));
+                let needs_sync = !is_name_focused
+                    && state
+                        .inspector_name_edit
+                        .as_ref()
+                        .is_none_or(|(id, _)| id != &edit_key);
                 if needs_sync {
                     state.inspector_name_edit = Some((
                         edit_key,
@@ -907,6 +914,7 @@ fn show_gameobject_inspector(
                 if let Some((_, ref mut name_buf)) = state.inspector_name_edit {
                     let name_w = (ui.available_width() - 80.0).max(40.0);
                     let mut edit = egui::TextEdit::singleline(name_buf)
+                        .id(name_edit_id)
                         .desired_width(name_w)
                         .clip_text(true)
                         .font(FontId::proportional(12.0));
@@ -1369,6 +1377,7 @@ fn show_gameobject_inspector(
                 vec2(add_btn_w, 30.0),
                 widgets::action_button(theme, "Add Component"),
             );
+            state.add_component_btn_rect = Some(btn_resp.rect);
             if btn_resp.clicked() {
                 state.add_component_open = !state.add_component_open;
                 if state.add_component_open {
@@ -1377,11 +1386,9 @@ fn show_gameobject_inspector(
                     state.add_component_selected_idx = 0;
                     state.add_component_anchor =
                         Some(pos2(btn_resp.rect.left(), btn_resp.rect.bottom() + 4.0));
-                    if state.component_catalog.is_empty()
-                        || state.component_catalog_generation != state.status.session_generation
-                    {
-                        bridge.request_native(NativeGuiRequest::ComponentCatalog);
-                    }
+                    // Always request the catalog on open; C# caches it by GameDomain.Generation,
+                    // ensuring post-domain-reload scripts are never stale.
+                    bridge.request_native(NativeGuiRequest::ComponentCatalog);
                 }
             }
         });
@@ -1535,11 +1542,9 @@ fn show_material_sub_inspector(
             state
                 .inspector_expanded_materials
                 .insert(mat_path.to_string());
-            if !state.inspector_material_props.contains_key(mat_path) {
-                bridge.request_native(NativeGuiRequest::MaterialProperties {
-                    path: mat_path.to_string(),
-                });
-            }
+            bridge.request_native(NativeGuiRequest::MaterialProperties {
+                path: mat_path.to_string(),
+            });
         }
     }
     if select_mat {
@@ -2923,10 +2928,14 @@ fn show_add_component_popup(
                 });
         });
 
-    // Close when clicking outside the anchored popover.
+    // Close when clicking outside the anchored popover (and outside the toggle button itself
+    // so clicking "Add Component" cleanly toggles the popup closed on click release).
     if ui.input(|i| i.pointer.any_pressed())
         && let Some(ptr) = ui.input(|i| i.pointer.interact_pos())
         && !area_resp.response.rect.contains(ptr)
+        && !state
+            .add_component_btn_rect
+            .is_some_and(|r| r.contains(ptr))
     {
         close_popup = true;
     }

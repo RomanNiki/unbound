@@ -1604,6 +1604,9 @@ public static unsafe partial class EditorGuiNativeBridge
                     try
                     {
                         tempGo = new GameObject("__UnboundResetScratch") { hideFlags = HideFlags.HideAndDontSave };
+                        // Deactivate before AddComponent so Play Mode or [ExecuteAlways]/[ExecuteInEditMode]
+                        // behaviours do not fire Awake/OnEnable/OnDisable/OnDestroy on the scratch instance.
+                        tempGo.SetActive(false);
                         if (comp.gameObject != null && comp.gameObject.transform is RectTransform)
                             tempGo.AddComponent<RectTransform>();
                         var fresh = tempGo.AddComponent(comp.GetType());

@@ -833,13 +833,9 @@ public static unsafe partial class EditorGuiNativeBridge
         if (s_EnumMetaCache.TryGetValue(enumType, out var cached))
             return (cached.IsFlags, cached.Values);
         bool isFlags = enumType.IsDefined(typeof(FlagsAttribute), false);
-        var fields = enumType.GetFields(BindingFlags.Public | BindingFlags.Static);
-        var vals = new long[fields.Length];
-        for (int i = 0; i < fields.Length; i++)
-        {
-            try { vals[i] = Convert.ToInt64(fields[i].GetRawConstantValue()); }
-            catch { vals[i] = i; }
-        }
+        // Reuse SerializedProperty's exact EnumFieldsInSerializedOrder + unchecked ulong->long conversion
+        // so enumValues aligns 1:1 with prop.enumNames for non-monotonic, negative, and ulong bit-63 enums.
+        var vals = SerializedProperty.EnumValuesForType(enumType);
         var entry = new EnumMetaEntry { IsFlags = isFlags, Values = vals };
         s_EnumMetaCache.AddOrUpdate(enumType, entry);
         return (entry.IsFlags, entry.Values);

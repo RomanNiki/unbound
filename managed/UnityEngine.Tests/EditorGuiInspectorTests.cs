@@ -22,6 +22,41 @@ namespace UnityEngine.Tests
         Climb = 1 << 3,
     }
 
+    [Flags]
+    public enum E011OutOfOrderFlags
+    {
+        Gamma = 1 << 2,
+        None = 0,
+        Alpha = 1 << 0,
+        Beta = 1 << 1,
+        Everything = -1,
+    }
+
+    [Flags]
+    public enum E011UlongFlags : ulong
+    {
+        None = 0UL,
+        Low = 1UL << 0,
+        HighBit = 1UL << 63,
+    }
+
+    [ExecuteAlways]
+    public class E011ExecuteAlwaysResetBehaviour : MonoBehaviour
+    {
+        public static int AwakeCalls;
+        public static int OnEnableCalls;
+        public float power = 10f;
+
+        void Awake() => AwakeCalls++;
+        void OnEnable() => OnEnableCalls++;
+    }
+
+    public class E011EnumAlignmentBehaviour : MonoBehaviour
+    {
+        public E011OutOfOrderFlags outOfOrderFlags = E011OutOfOrderFlags.Alpha | E011OutOfOrderFlags.Gamma;
+        public E011UlongFlags ulongFlags = E011UlongFlags.HighBit;
+    }
+
     [Serializable]
     public abstract class E011AbilityPayload { }
 
@@ -627,6 +662,72 @@ namespace UnityEngine.Tests
                 Assert.True(resp.Ok, resp.Err);
             }
             Assert.Null(EditModeView.EditingCollider);
+        }
+
+        [Fact]
+        public void Ubp2_EnumValuesAlignWithSortedEnumNamesForOutOfOrderAndUlongBit63Enums()
+        {
+            var go = MakeGo("EnumAlignGo");
+            var comp = go.AddComponent<E011EnumAlignmentBehaviour>();
+            var bytes = EditorGuiNativeBridge.ReadComponentPropertiesBytesForTests(new[] { comp.GetInstanceID() }, debugMode: false);
+            var decoded = DecodeUbp2(bytes);
+
+            var ooo = decoded.Props["outOfOrderFlags"];
+            Assert.True((ooo.PropFlags & (1 << 3)) != 0, "Expected isEnumFlags bit on outOfOrderFlags");
+            var oooDict = Assert.IsType<Dictionary<string, object?>>(ooo.Value);
+            var oooNames = Assert.IsType<List<object?>>(oooDict["enumNames"]);
+            var oooVals = Assert.IsType<List<object?>>(oooDict["enumValues"]);
+            Assert.Equal(oooNames.Count, oooVals.Count);
+            // Serialized order sorts by signed int ascending: Everything (-1), None (0), Alpha (1), Beta (2), Gamma (4).
+            Assert.Equal(new object?[] { "Everything", "None", "Alpha", "Beta", "Gamma" }, oooNames);
+            Assert.Equal(new object?[] { -1L, 0L, 1L, 2L, 4L }, oooVals);
+
+            var ul = decoded.Props["ulongFlags"];
+            Assert.True((ul.PropFlags & (1 << 3)) != 0, "Expected isEnumFlags bit on ulongFlags");
+            var ulDict = Assert.IsType<Dictionary<string, object?>>(ul.Value);
+            var ulNames = Assert.IsType<List<object?>>(ulDict["enumNames"]);
+            var ulVals = Assert.IsType<List<object?>>(ulDict["enumValues"]);
+            Assert.Equal(ulNames.Count, ulVals.Count);
+            for (int i = 0; i < ulNames.Count; i++)
+            {
+                string n = Assert.IsType<string>(ulNames[i]);
+                long v = Assert.IsType<long>(ulVals[i]);
+                long expected = n switch
+                {
+                    "None" => 0L,
+                    "Low" => 1L,
+                    "HighBit" => unchecked((long)(1UL << 63)),
+                    _ => throw new Xunit.Sdk.XunitException($"Unexpected enum name {n}")
+                };
+                Assert.Equal(expected, v);
+            }
+        }
+
+        [Fact]
+        public void OpComponentReset_DoesNotInvokeLifecycleOnScratchExecuteAlwaysBehaviour()
+        {
+            var go = MakeGo("ExecuteAlwaysGo");
+            var comp = go.AddComponent<E011ExecuteAlwaysResetBehaviour>();
+            comp.power = 99f;
+
+            // Reset counters after adding the real component so we only observe the reset operation.
+            E011ExecuteAlwaysResetBehaviour.AwakeCalls = 0;
+            E011ExecuteAlwaysResetBehaviour.OnEnableCalls = 0;
+
+            using (var ms = new MemoryStream())
+            {
+                using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+                {
+                    w.Write(MagicOpReq);
+                    WriteStrList(w, CompHandle(comp));
+                }
+                var resp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpComponentReset, ms.ToArray()));
+                Assert.True(resp.Ok, resp.Err);
+            }
+
+            Assert.Equal(10f, comp.power);
+            Assert.Equal(0, E011ExecuteAlwaysResetBehaviour.AwakeCalls);
+            Assert.Equal(0, E011ExecuteAlwaysResetBehaviour.OnEnableCalls);
         }
     }
 }

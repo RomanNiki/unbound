@@ -418,7 +418,11 @@ pub fn flags_enum_summary(mask: i64, names: &[String], values: &[i64]) -> String
     if mask == -1 {
         return "Everything".into();
     }
-    let all_bits: i64 = values.iter().copied().fold(0i64, |acc, v| acc | v);
+    let all_bits: i64 = values
+        .iter()
+        .copied()
+        .filter(|&v| v != -1)
+        .fold(0i64, |acc, v| acc | v);
     if all_bits != 0 && (mask & all_bits) == all_bits {
         return "Everything".into();
     }
@@ -429,7 +433,7 @@ pub fn flags_enum_summary(mask: i64, names: &[String], values: &[i64]) -> String
     }
     let mut matched = Vec::new();
     for (name, &val) in names.iter().zip(values.iter()) {
-        if val != 0 && (mask & val) == val {
+        if val != 0 && val != -1 && (mask & val) == val {
             matched.push(name.as_str());
         }
     }
@@ -1123,16 +1127,19 @@ pub(crate) fn draw_int_slider_prop(
     let overridden = is_path_overridden(overridden_paths, &prop.property_path);
     let mut pending_drag: Option<(Value, DragChange)> = None;
     widgets::property_row(ui, theme, label, overridden, |ui| {
-        let val_w = ui.available_width().max(72.0);
-        ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
-        let resp = ui.add(egui::Slider::new(&mut v, range));
-        let change = DragChange::from_response(&resp);
-        if change.changed || change.stopped {
-            pending_drag = Some((json!(v), change));
-        }
+        ui.add_enabled_ui(!prop.is_read_only, |ui| {
+            let val_w = ui.available_width().max(72.0);
+            ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
+            let resp = ui.add(egui::Slider::new(&mut v, range));
+            let change = DragChange::from_response(&resp);
+            if !prop.is_read_only && (change.changed || change.stopped) {
+                pending_drag = Some((json!(v), change));
+            }
+        });
     });
     if let Some((new_val, change)) = pending_drag {
         prop.value = new_val.clone();
+        prop.has_multiple_different_values = false;
         target.commit_coalesced(
             active_live_drag,
             bridge,
@@ -1191,16 +1198,18 @@ pub(crate) fn draw_serialized_prop_with_label(
             | "BoundsInt"
     );
     if prop.is_array || (!is_scalar_compound && prop.value.is_array()) {
-        draw_array_prop(
-            ui,
-            theme,
-            prop,
-            &label,
-            overridden,
-            target,
-            object_picker,
-            bridge,
-        );
+        ui.add_enabled_ui(!prop.is_read_only, |ui| {
+            draw_array_prop(
+                ui,
+                theme,
+                prop,
+                &label,
+                overridden,
+                target,
+                object_picker,
+                bridge,
+            );
+        });
         return;
     }
 
@@ -1208,9 +1217,17 @@ pub(crate) fn draw_serialized_prop_with_label(
     let mut pending_drag: Option<(Value, DragChange)> = None;
     let mut open_picker = false;
 
-    let row_resp = ui.scope(|ui| match prop.property_type.as_str() {
+    let row_resp = ui.add_enabled_ui(!prop.is_read_only, |ui| match prop.property_type.as_str() {
         "Integer" | "ArraySize" => {
-            let mut v = prop.value.as_i64().unwrap_or(0);
+            let server_val = prop.value.as_i64().unwrap_or(0);
+            let delayed_id =
+                egui::Id::NULL.with(("prop_delayed_i64", target.id_key(), &prop.property_path));
+            let mut v = if prop.is_delayed {
+                ui.data_mut(|d| d.get_temp::<i64>(delayed_id))
+                    .unwrap_or(server_val)
+            } else {
+                server_val
+            };
             if matches!(
                 target,
                 PropTarget::Component {
@@ -1242,6 +1259,8 @@ pub(crate) fn draw_serialized_prop_with_label(
                 let range_attr = prop
                     .range
                     .map(|(lo, hi)| (lo.round() as i64, hi.round() as i64));
+                let mut value_has_focus = false;
+                let mut value_lost_focus = false;
                 let change = widgets::property_row_scrub_i64(
                     ui,
                     theme,
@@ -1258,6 +1277,8 @@ pub(crate) fn draw_serialized_prop_with_label(
                         } else {
                             widgets::scalar_drag_i64_mixed(ui, theme, val, 1.0, mixed)
                         };
+                        value_has_focus = resp.has_focus();
+                        value_lost_focus = resp.lost_focus();
                         DragChange::from_response(&resp)
                     },
                 );
@@ -1267,18 +1288,40 @@ pub(crate) fn draw_serialized_prop_with_label(
                 if let Some(mn) = min_clamp {
                     v = v.max(mn);
                 }
-                if change.changed || change.stopped {
+                if prop.is_delayed {
+                    let enter = value_has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if change.stopped || value_lost_focus || enter {
+                        ui.data_mut(|d| d.remove::<i64>(delayed_id));
+                        if mixed || v != server_val {
+                            pending_commit = Some(json!(v));
+                        }
+                    } else if change.changed || change.dragging || value_has_focus {
+                        ui.data_mut(|d| d.insert_temp(delayed_id, v));
+                    } else {
+                        ui.data_mut(|d| d.remove::<i64>(delayed_id));
+                    }
+                } else if change.changed || change.stopped {
                     pending_drag = Some((json!(v), change));
                 }
             }
         }
         "Float" => {
-            let mut v = prop.value.as_f64().unwrap_or(0.0) as f32;
+            let server_val = prop.value.as_f64().unwrap_or(0.0) as f32;
+            let delayed_id =
+                egui::Id::NULL.with(("prop_delayed_f32", target.id_key(), &prop.property_path));
+            let mut v = if prop.is_delayed {
+                ui.data_mut(|d| d.get_temp::<f32>(delayed_id))
+                    .unwrap_or(server_val)
+            } else {
+                server_val
+            };
             let range_attr = prop.range;
             let min_clamp = prop.min_value;
             let use_unit_slider = range_attr.is_none()
                 && is_unit_range_prop_name(&prop.name)
                 && (-0.01..=1.01).contains(&v);
+            let mut value_has_focus = false;
+            let mut value_lost_focus = false;
             let change = widgets::property_row_scrub_f32(
                 ui,
                 theme,
@@ -1299,6 +1342,8 @@ pub(crate) fn draw_serialized_prop_with_label(
                     } else {
                         widgets::scalar_drag_f32_mixed(ui, theme, val, 0.05, 4, mixed)
                     };
+                    value_has_focus = resp.has_focus();
+                    value_lost_focus = resp.lost_focus();
                     DragChange::from_response(&resp)
                 },
             );
@@ -1308,7 +1353,19 @@ pub(crate) fn draw_serialized_prop_with_label(
             if let Some(mn) = min_clamp {
                 v = v.max(mn);
             }
-            if change.changed || change.stopped {
+            if prop.is_delayed {
+                let enter = value_has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if change.stopped || value_lost_focus || enter {
+                    ui.data_mut(|d| d.remove::<f32>(delayed_id));
+                    if mixed || v.to_bits() != server_val.to_bits() {
+                        pending_commit = Some(json!(v));
+                    }
+                } else if change.changed || change.dragging || value_has_focus {
+                    ui.data_mut(|d| d.insert_temp(delayed_id, v));
+                } else {
+                    ui.data_mut(|d| d.remove::<f32>(delayed_id));
+                }
+            } else if change.changed || change.stopped {
                 pending_drag = Some((json!(v), change));
             }
         }
@@ -1365,7 +1422,9 @@ pub(crate) fn draw_serialized_prop_with_label(
                                 && ui.input(|i| {
                                     i.modifiers.command && i.key_pressed(egui::Key::Enter)
                                 });
-                            if (resp.lost_focus() || ctrl_enter) && (mixed || buf != server_val) {
+                            if (resp.lost_focus() || ctrl_enter)
+                                && ((mixed && !buf.is_empty()) || (!mixed && buf != server_val))
+                            {
                                 committed = true;
                             }
                         });
@@ -1456,8 +1515,11 @@ pub(crate) fn draw_serialized_prop_with_label(
                             mask = 0;
                             pending_commit = Some(json!(mask));
                         }
-                        let all_bits: i64 =
-                            enum_values.iter().copied().fold(0i64, |acc, v| acc | v);
+                        let all_bits: i64 = enum_values
+                            .iter()
+                            .copied()
+                            .filter(|&v| v != -1)
+                            .fold(0i64, |acc, v| acc | v);
                         if ui
                             .selectable_label(
                                 !mixed
@@ -1472,7 +1534,7 @@ pub(crate) fn draw_serialized_prop_with_label(
                         }
                         ui.separator();
                         for (opt, &bit) in options.iter().zip(enum_values.iter()) {
-                            if bit == 0 {
+                            if bit == 0 || bit == -1 {
                                 continue;
                             }
                             let mut set = !mixed && (mask & bit) == bit;
@@ -1926,7 +1988,13 @@ pub(crate) fn draw_serialized_prop_with_label(
                         crate::theme::FIELD_HEIGHT,
                     ),
                 );
-                let pointer_over = pointer_pos.is_some_and(|p| next_rect.contains(p));
+                let visible_rect = next_rect.intersect(ui.clip_rect());
+                let pointer_over = !prop.is_read_only
+                    && pointer_pos.is_some_and(|p| {
+                        visible_rect.is_positive()
+                            && visible_rect.contains(p)
+                            && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+                    });
                 let drop_hl = match (pointer_over, drag_compatible) {
                     (true, Some(true)) => ObjectDropHighlight::Valid,
                     (true, Some(false)) => ObjectDropHighlight::Invalid,
@@ -2320,7 +2388,7 @@ pub(crate) fn draw_serialized_prop_with_label(
         });
     }
 
-    if open_picker {
+    if !prop.is_read_only && open_picker {
         open_picker_for(
             object_picker,
             bridge,
@@ -2330,8 +2398,13 @@ pub(crate) fn draw_serialized_prop_with_label(
         );
     }
 
+    if prop.is_read_only {
+        return;
+    }
+
     if let Some((new_val, change)) = pending_drag {
         prop.value = new_val.clone();
+        prop.has_multiple_different_values = false;
         target.commit_coalesced(
             active_live_drag,
             bridge,
@@ -2341,6 +2414,7 @@ pub(crate) fn draw_serialized_prop_with_label(
             change,
         );
     } else if let Some(new_val) = pending_commit {
+        prop.has_multiple_different_values = false;
         if prop.property_type == "Enum"
             && let Value::Object(map) = &mut prop.value
         {
@@ -4022,5 +4096,207 @@ mod tests {
         // Dragging D (3) to slot 3 or 4 -> no-op (index 3).
         assert_eq!(reorder_target_index(3, 3, 4), 3);
         assert_eq!(reorder_target_index(3, 4, 4), 3);
+    }
+
+    #[test]
+    fn flags_enum_summary_handles_explicit_everything_minus_one() {
+        let names: Vec<String> = ["Everything", "Nothing", "Alpha", "Beta", "Gamma"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let values = [-1i64, 0, 1, 2, 4];
+
+        assert_eq!(flags_enum_summary(0, &names, &values), "Nothing");
+        assert_eq!(flags_enum_summary(-1, &names, &values), "Everything");
+        // All individual positive bits set (1 | 2 | 4 = 7) must also report "Everything"
+        // even when Everything = -1 is in the enum value list.
+        assert_eq!(flags_enum_summary(7, &names, &values), "Everything");
+        assert_eq!(flags_enum_summary(1, &names, &values), "Alpha");
+        assert_eq!(flags_enum_summary(3, &names, &values), "Mixed...");
+    }
+
+    #[test]
+    fn mixed_textarea_blur_without_edit_does_not_wipe_values() {
+        let ctx = egui::Context::default();
+        let theme = crate::theme::Theme::from_preset(crate::theme::ThemePreset::Noir);
+        let bridge = EditorBridge::new(std::sync::Arc::default());
+        let mut prop = SerializedProp {
+            name: "bio".into(),
+            property_path: "bio".into(),
+            property_type: "String".into(),
+            value: json!("Original"),
+            has_multiple_different_values: true,
+            text_area: Some((2, 6)),
+            ..Default::default()
+        };
+        let mut picker = None;
+        let mut live_drag = None;
+        let target = PropTarget::Component {
+            go_id: "go:1",
+            comp_id: "comp:1",
+            comp_type: "TestScript",
+            extra_comp_ids: &[],
+            is_prefab_instance: false,
+        };
+
+        // Frame 1: render mixed TextArea and focus it by clicking inside it.
+        let mut text_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.0);
+            draw_serialized_prop(
+                ui,
+                &theme,
+                &mut prop,
+                target,
+                None,
+                &[],
+                &mut picker,
+                &mut live_drag,
+                &bridge,
+            );
+            text_rect = ui.min_rect();
+        });
+        out.textures_delta.clear();
+
+        let click_pos = text_rect.center();
+        let mut click_in = egui::RawInput::default();
+        click_in.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_in.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(click_in, |ui| {
+            ui.set_width(300.0);
+            draw_serialized_prop(
+                ui,
+                &theme,
+                &mut prop,
+                target,
+                None,
+                &[],
+                &mut picker,
+                &mut live_drag,
+                &bridge,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Frame 3: blur by clicking outside without typing anything.
+        let outside = egui::pos2(text_rect.right() + 100.0, text_rect.bottom() + 100.0);
+        let mut blur_in = egui::RawInput::default();
+        blur_in.events.push(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        blur_in.events.push(egui::Event::PointerButton {
+            pos: outside,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(blur_in, |ui| {
+            ui.set_width(300.0);
+            draw_serialized_prop(
+                ui,
+                &theme,
+                &mut prop,
+                target,
+                None,
+                &[],
+                &mut picker,
+                &mut live_drag,
+                &bridge,
+            );
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            bridge.pop_native_command().is_none(),
+            "blurring a mixed [TextArea] without editing must not emit a wipe command"
+        );
+    }
+
+    #[test]
+    fn read_only_boolean_prop_ignores_clicks() {
+        let ctx = egui::Context::default();
+        let theme = crate::theme::Theme::from_preset(crate::theme::ThemePreset::Noir);
+        let bridge = EditorBridge::new(std::sync::Arc::default());
+        let mut prop = SerializedProp {
+            name: "lockedFlag".into(),
+            property_path: "lockedFlag".into(),
+            property_type: "Boolean".into(),
+            value: json!(false),
+            is_read_only: true,
+            ..Default::default()
+        };
+        let mut picker = None;
+        let mut live_drag = None;
+        let target = PropTarget::Component {
+            go_id: "go:1",
+            comp_id: "comp:1",
+            comp_type: "TestScript",
+            extra_comp_ids: &[],
+            is_prefab_instance: false,
+        };
+
+        let mut row_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(300.0);
+            draw_serialized_prop(
+                ui,
+                &theme,
+                &mut prop,
+                target,
+                None,
+                &[],
+                &mut picker,
+                &mut live_drag,
+                &bridge,
+            );
+            row_rect = ui.min_rect();
+        });
+        out.textures_delta.clear();
+
+        let click_pos = egui::pos2(row_rect.center().x + 20.0, row_rect.center().y);
+        let mut click = egui::RawInput::default();
+        click.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(click, |ui| {
+            ui.set_width(300.0);
+            draw_serialized_prop(
+                ui,
+                &theme,
+                &mut prop,
+                target,
+                None,
+                &[],
+                &mut picker,
+                &mut live_drag,
+                &bridge,
+            );
+        });
+        out.textures_delta.clear();
+
+        assert_eq!(prop.value, json!(false));
+        assert!(bridge.pop_native_command().is_none());
     }
 }

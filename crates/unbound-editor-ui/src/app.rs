@@ -822,6 +822,12 @@ impl EditorApp {
                     }
                 }
             }
+            for mat_path in &self.state.inspector_expanded_materials {
+                self.bridge
+                    .request_native(NativeGuiRequest::MaterialProperties {
+                        path: mat_path.clone(),
+                    });
+            }
         } else if let Some(asset_path) = self.state.selected_asset_path.clone() {
             if self.state.inspected_asset_path.as_deref() != Some(asset_path.as_str()) {
                 self.state.inspected_asset_path = Some(asset_path.clone());

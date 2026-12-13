@@ -1612,6 +1612,8 @@ namespace UnityEditor
             return values;
         }
 
+        internal static long[] EnumValuesForType(Type type) => EnumValues(type);
+
         public int enumValueIndex
         {
             get

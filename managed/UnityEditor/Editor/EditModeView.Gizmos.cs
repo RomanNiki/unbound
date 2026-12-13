@@ -1541,7 +1541,13 @@ namespace Unbound.Editor
             if (col == null || idx < 0 || !TryComputeColliderFaceHandles(col, out _)) return false;
 
             Vector3 handleWorld = s_ColliderHandleWorldPositions[idx];
-            Vector3 axisWorld = (col.transform.rotation * s_ColliderLocalNormals[idx]).normalized;
+            Vector3 ls = col.transform.lossyScale;
+            Vector3 localNormal = s_ColliderLocalNormals[idx];
+            Vector3 signedNormal = new Vector3(
+                ls.x < 0f ? -localNormal.x : localNormal.x,
+                ls.y < 0f ? -localNormal.y : localNormal.y,
+                ls.z < 0f ? -localNormal.z : localNormal.z);
+            Vector3 axisWorld = (col.transform.rotation * signedNormal).normalized;
             var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
             if (!ComputeAxisRayParam(ray, handleWorld, axisWorld, out s_DragStartParam))
                 return false;
@@ -1593,9 +1599,12 @@ namespace Unbound.Editor
                 Vector3 size = s_ColStartSize;
                 Vector3 center = s_ColStartCenter;
                 float curDim = axisIdx == 0 ? size.x : axisIdx == 1 ? size.y : size.z;
+                if (!float.IsFinite(curDim)) curDim = 0.001f;
                 float newDim = Mathf.Max(0.001f, curDim + (altSym ? localDelta * 2f : localDelta));
+                if (!float.IsFinite(newDim)) return;
                 float applied = newDim - curDim;
                 float centerShift = altSym ? 0f : sign * applied * 0.5f;
+                if (!float.IsFinite(centerShift)) return;
                 if (axisIdx == 0) { size.x = newDim; center.x += centerShift; }
                 else if (axisIdx == 1) { size.y = newDim; center.y += centerShift; }
                 else { size.z = newDim; center.z += centerShift; }
@@ -1608,10 +1617,12 @@ namespace Unbound.Editor
             else if (col is SphereCollider sph)
             {
                 float maxS = Mathf.Max(1e-4f, Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))));
-                float newR = Mathf.Max(0.001f, s_ColStartRadius + worldDelta / maxS);
+                float baseR = float.IsFinite(s_ColStartRadius) ? s_ColStartRadius : 0.001f;
+                float newR = Mathf.Max(0.001f, baseR + worldDelta / maxS);
+                if (!float.IsFinite(newR)) return;
                 s_ColFinalRadius = newR;
                 sph.radius = newR;
-                if (Mathf.Abs(newR - s_ColStartRadius) > 1e-5f) s_DragModified = true;
+                if (Mathf.Abs(newR - baseR) > 1e-5f) s_DragModified = true;
             }
             else if (col is CapsuleCollider cap)
             {
@@ -1620,8 +1631,11 @@ namespace Unbound.Editor
                 {
                     float hScale = Mathf.Max(1e-4f, dir == 0 ? Mathf.Abs(ls.x) : dir == 1 ? Mathf.Abs(ls.y) : Mathf.Abs(ls.z));
                     float localDelta = worldDelta / hScale;
-                    float newH = Mathf.Max(cap.radius * 2f, s_ColStartHeight + (altSym ? localDelta * 2f : localDelta));
-                    float applied = newH - s_ColStartHeight;
+                    float baseR = float.IsFinite(cap.radius) ? cap.radius : 0.001f;
+                    float baseH = float.IsFinite(s_ColStartHeight) ? s_ColStartHeight : baseR * 2f;
+                    float newH = Mathf.Max(baseR * 2f, baseH + (altSym ? localDelta * 2f : localDelta));
+                    if (!float.IsFinite(newH)) return;
+                    float applied = newH - baseH;
                     Vector3 center = s_ColStartCenter;
                     if (!altSym)
                     {
@@ -1640,10 +1654,12 @@ namespace Unbound.Editor
                     float rScale = Mathf.Max(1e-4f, dir == 0 ? Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))
                         : dir == 1 ? Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z))
                         : Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y)));
-                    float newR = Mathf.Max(0.001f, s_ColStartRadius + worldDelta / rScale);
+                    float baseR = float.IsFinite(s_ColStartRadius) ? s_ColStartRadius : 0.001f;
+                    float newR = Mathf.Max(0.001f, baseR + worldDelta / rScale);
+                    if (!float.IsFinite(newR)) return;
                     s_ColFinalRadius = newR;
                     cap.radius = newR;
-                    if (Mathf.Abs(newR - s_ColStartRadius) > 1e-5f) s_DragModified = true;
+                    if (Mathf.Abs(newR - baseR) > 1e-5f) s_DragModified = true;
                 }
             }
         }
