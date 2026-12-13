@@ -1162,7 +1162,7 @@ public static unsafe partial class EditorGuiNativeBridge
             if (scene != null && !scene.IsPreview)
                 scene.IsDirty = true;
             if (ActivePreviewStage is PrefabStage ps && ps.scene.m_Handle == go.m_Scene.Value)
-                ps.MarkStageDirty(triggerAutoSave: true);
+                ps.MarkStageDirty(triggerAutoSave: !s_GuiUndoGroup.HasValue);
         }
     }
 

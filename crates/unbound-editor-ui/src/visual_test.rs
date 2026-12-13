@@ -2771,3 +2771,80 @@ fn prefab_stage_in_context_and_overrides_visual_proof() {
         let _ = label_rect(&out, "Revert All");
     }
 }
+
+#[test]
+fn prefab_stage_dirty_ancestor_prompts_on_breadcrumb_jump_even_when_top_stage_clean() {
+    let mut app = fixture();
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.phase = unbound_mcp::SessionPhase::Edit;
+        snap.prefab_stage_asset_path = Some("Assets/Prefabs/NestedChild.prefab".into());
+        snap.prefab_stage_read_only = false;
+        snap.prefab_stage_dirty = false; // top child stage is clean!
+        snap.prefab_stage_in_context = true;
+        snap.prefab_stage_auto_save = false;
+        snap.prefab_stage_context_mode = 1;
+        snap.stage_breadcrumbs = vec![
+            unbound_mcp::StageBreadcrumb {
+                name: "SampleScene".into(),
+                asset_path: "Assets/Scenes/SampleScene.unity".into(),
+                is_prefab: false,
+                is_read_only: false,
+                is_in_context: false,
+                is_dirty: false,
+            },
+            unbound_mcp::StageBreadcrumb {
+                name: "ParentPrefab".into(),
+                asset_path: "Assets/Prefabs/ParentPrefab.prefab".into(),
+                is_prefab: true,
+                is_read_only: false,
+                is_in_context: true,
+                is_dirty: true, // dirty ancestor!
+            },
+            unbound_mcp::StageBreadcrumb {
+                name: "NestedChild".into(),
+                asset_path: "Assets/Prefabs/NestedChild.prefab".into(),
+                is_prefab: true,
+                is_read_only: false,
+                is_in_context: true,
+                is_dirty: false,
+            },
+        ];
+    });
+    app.sync_from_shared_and_bridge(false);
+    let out = stable_frame(&mut app);
+    while app.bridge.pop_native_command().is_some() {}
+
+    // Jumping back to MainScene (index 0) pops dirty ParentPrefab -> must open confirmation modal!
+    let scene_crumb = label_rect(&out, "SampleScene");
+    interact_at(&mut app, scene_crumb.center());
+    assert_eq!(
+        app.state.pending_prefab_stage_exit,
+        Some(PrefabStageExitAction::NavigateTo(0))
+    );
+    let modal_out = stable_frame(&mut app);
+    let save_btn = modal_out
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Save" && t.pos.y > 200. => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("modal Save button");
+    while app.bridge.pop_native_command().is_some() {}
+    interact_at(&mut app, save_btn.center());
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert!(
+        cmds.contains(&NativeGuiCommand::StageNavigateTo {
+            index: 0,
+            save_before_exit: true,
+        }),
+        "Modal Save must emit atomic StageNavigateTo(0, save_before_exit: true), got {cmds:?}"
+    );
+    assert!(app.state.pending_prefab_stage_exit.is_none());
+}

@@ -1191,7 +1191,7 @@ namespace Unbound.Runtime
                     // 2) Native GPU desaturate/dim pass (color-only; depth preserved).
                     // 3) Active Prefab Stage pass (clearFlags = Nothing) + Scene View overlay -> blit to screen.
                     var ctxTarget = EnsureSrpSceneViewTarget(Screen.width, Screen.height);
-                    RenderGreyedInContextIntoTarget(editCamera, ctxTarget, contextMask, stageMask, prevWireframe, automatic: true);
+                    RenderGreyedInContextIntoTarget(editCamera, ctxTarget, contextMask, stageMask, automatic: true);
                     editCamera.targetTexture = prevTarget;
                     GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
                     Graphics.Blit(ctxTarget, (RenderTexture)null);
@@ -1354,7 +1354,6 @@ namespace Unbound.Runtime
             RenderTexture target,
             ulong contextMask,
             ulong stageMask,
-            bool prevWireframe,
             bool automatic)
         {
             bool prevAllowHdr = editCamera.allowHDR;
@@ -1456,7 +1455,7 @@ namespace Unbound.Runtime
                     {
                         RenderTexture.active = target;
                         GL.Clear(true, true, Color.clear);
-                        RenderGreyedInContextIntoTarget(cameras[0], target, contextMask, stageMask, GL.wireframe, automatic: false);
+                        RenderGreyedInContextIntoTarget(cameras[0], target, contextMask, stageMask, automatic: false);
                     }
                     else
                     {

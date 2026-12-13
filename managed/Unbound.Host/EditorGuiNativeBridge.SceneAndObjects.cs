@@ -274,7 +274,7 @@ public static unsafe partial class EditorGuiNativeBridge
         if (EditorSession.IsPlaying) return null;
         bool savePrefabBeforePlay = pos < req.Length && ReadBool(req, ref pos);
         if (savePrefabBeforePlay)
-            SaveActivePrefabStageIfDirtyOrThrow();
+            SaveDirtyPrefabStagesAboveOrThrow(0);
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
         CloseGuiPrefabStage();
@@ -362,6 +362,14 @@ public static unsafe partial class EditorGuiNativeBridge
         if (collapse) Undo.CollapseUndoOperations(groupId);
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
+        if (!EditorSession.IsPlaying
+            && StageNavigationManager.instance.autoSave
+            && ActivePreviewStage is PrefabStage ps
+            && ps.isValid
+            && ps.hasUnsavedChanges)
+        {
+            ps.Save();
+        }
         return null;
     }
 

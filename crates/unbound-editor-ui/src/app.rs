@@ -2579,28 +2579,65 @@ pub(crate) fn trigger_save_active_stage(state: &mut EditorState, bridge: &Editor
     }
 }
 
-/// Requests exiting, replacing, or navigating out of the active Prefab Stage.
-/// Opening a nested prefab `InContext` pushes onto the stage stack without discarding the parent
-/// stage, so it dispatches immediately; any stage-closing/replacing action while dirty with
-/// `Auto Save` disabled opens the confirmation modal.
-pub(crate) fn request_prefab_stage_exit(
-    state: &mut EditorState,
-    bridge: &EditorBridge,
-    action: PrefabStageExitAction,
-) {
+/// Returns the dirty editable prefab stage names that `action` will pop or replace.
+fn dirty_prefab_stages_closed_by(
+    state: &EditorState,
+    action: &PrefabStageExitAction,
+) -> Vec<String> {
+    if state.status.prefab_stage_asset_path.is_none() {
+        return Vec::new();
+    }
     let pushes_nested_in_context = matches!(
-        &action,
+        action,
         PrefabStageExitAction::OpenPrefab {
             opened_from_instance_id: Some(_),
             mode: 2,
             ..
         }
-    ) && state.status.prefab_stage_asset_path.is_some();
-    let needs_confirm = !pushes_nested_in_context
-        && state.status.prefab_stage_asset_path.is_some()
-        && !state.status.prefab_stage_read_only
-        && !state.status.prefab_stage_auto_save
-        && state.status.prefab_stage_dirty;
+    );
+    if pushes_nested_in_context {
+        return Vec::new();
+    }
+    let crumbs = &state.status.stage_breadcrumbs;
+    if crumbs.len() > 1 {
+        let start_idx = match action {
+            PrefabStageExitAction::CloseBack => crumbs.len() - 1,
+            PrefabStageExitAction::NavigateTo(index) => (*index as usize).saturating_add(1),
+            PrefabStageExitAction::OpenPrefab { .. } | PrefabStageExitAction::PlayEnter => 1,
+        };
+        if start_idx < crumbs.len() {
+            return crumbs[start_idx..]
+                .iter()
+                .filter(|b| b.is_prefab && !b.is_read_only && b.is_dirty)
+                .map(|b| b.name.clone())
+                .collect();
+        }
+        return Vec::new();
+    }
+    if !state.status.prefab_stage_read_only && state.status.prefab_stage_dirty {
+        let name = state
+            .status
+            .prefab_stage_asset_path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .unwrap_or("Prefab")
+            .to_string();
+        return vec![name];
+    }
+    Vec::new()
+}
+
+/// Requests exiting, replacing, or navigating out of the active Prefab Stage.
+/// Opening a nested prefab `InContext` pushes onto the stage stack without discarding the parent
+/// stage, so it dispatches immediately; any stage-closing/replacing action that would discard one
+/// or more dirty editable Prefab Stages while `Auto Save` is disabled opens the confirmation modal.
+pub(crate) fn request_prefab_stage_exit(
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    action: PrefabStageExitAction,
+) {
+    let needs_confirm = !state.status.prefab_stage_auto_save
+        && !dirty_prefab_stages_closed_by(state, &action).is_empty();
     if needs_confirm {
         state.pending_prefab_stage_exit = Some(action);
         return;
@@ -2689,18 +2726,13 @@ fn show_prefab_unsaved_exit_modal(
     let Some(action) = state.pending_prefab_stage_exit.clone() else {
         return;
     };
-    if state.status.prefab_stage_asset_path.is_none() || !state.status.prefab_stage_dirty {
+    let dirty_names = dirty_prefab_stages_closed_by(state, &action);
+    if dirty_names.is_empty() {
         state.pending_prefab_stage_exit = None;
         return;
     }
     let theme = state.theme.clone();
-    let stage_name = state
-        .status
-        .prefab_stage_asset_path
-        .as_deref()
-        .and_then(|p| p.rsplit('/').next())
-        .unwrap_or("Prefab")
-        .to_string();
+    let stage_name = dirty_names.join(", ");
 
     let mut close_modal = false;
     egui::Window::new("Unsaved Prefab Changes")

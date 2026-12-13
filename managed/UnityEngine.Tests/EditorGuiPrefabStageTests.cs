@@ -898,5 +898,92 @@ namespace UnityEngine.Tests
                 EditorSceneManager.ClosePreviewScene(previewScene);
             }
         }
+
+        [Fact]
+        public void PrefabStage_NestedBreadcrumbJumpSavesDirtyAncestorAndDragDefersAutoSave()
+        {
+            const int OpUndoBeginGroup = 22;
+            const int OpUndoEndGroup = 23;
+
+            // 1. Register NestedParent.prefab holding a nested StageHero instance.
+            const string parentPath = "Assets/NestedDirtyParent.prefab";
+            string parentGuid = Guid.NewGuid().ToString("N");
+            var parentFile = new LoadedFile { Path = parentPath, Guid = parentGuid };
+            using (ObjectRegistry.AsAssets())
+            {
+                var seedRoot = MakeAssetGo(parentFile, "NestedDirtyParent", null, 600);
+                parentFile.MainObject = seedRoot;
+                parentFile.Roots.Add(seedRoot);
+            }
+            AssetDatabaseRuntime.AddLoaded(parentFile);
+            m_Files.Add(parentFile);
+            Assert.True(PrefabAssets.Save(parentFile));
+            File.WriteAllText(Path.Combine(m_Project, parentPath + ".meta"), $"fileFormatVersion: 2\nguid: {parentGuid}\n");
+            AssetDatabase.Refresh();
+
+            var childAsset = AssetDatabase.LoadMainAssetAtPath(PrefabPath) as GameObject;
+            var parentProto = new GameObject("NestedDirtyParent");
+            var nestedInst = (GameObject)PrefabUtility.InstantiatePrefab(childAsset, parentProto.transform);
+            nestedInst.name = "NestedChildRef";
+            PrefabUtility.SaveAsPrefabAsset(parentProto, parentPath, out bool ok);
+            Object.DestroyImmediate(parentProto);
+            Assert.True(ok);
+
+            var parentAsset = AssetDatabase.LoadMainAssetAtPath(parentPath) as GameObject;
+            var mainParentInst = (GameObject)PrefabUtility.InstantiatePrefab(parentAsset);
+            m_Made.Add(mainParentInst);
+
+            // Turn Auto Save OFF, open Parent InContext, dirty it, then push clean NestedChild InContext.
+            StageNavigationManager.instance.autoSave = false;
+            var parentStage = PrefabStageUtility.OpenPrefab(parentPath, mainParentInst, PrefabStage.Mode.InContext);
+            Assert.NotNull(parentStage);
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCreate, BuildCreateChildReq("DirtyAncestorMarker"))).Ok);
+            Assert.True(parentStage.hasUnsavedChanges);
+
+            var nestedTr = parentStage.prefabContentsRoot.transform.Find("NestedChildRef");
+            Assert.NotNull(nestedTr);
+            var childStage = PrefabStageUtility.OpenPrefab(PrefabPath, nestedTr.gameObject, PrefabStage.Mode.InContext);
+            Assert.NotNull(childStage);
+            Assert.False(childStage.hasUnsavedChanges);
+
+            // Jumping directly to MainStage (index 0) with saveBeforeExit=true MUST save the dirty ancestor Parent!
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpStageNavigateTo, BuildNavigateToReq(0, saveBeforeExit: true))).Ok);
+            Assert.IsType<MainStage>(StageUtility.GetCurrentStage());
+            string parentDisk = File.ReadAllText(Path.Combine(m_Project, parentPath));
+            Assert.Contains("DirtyAncestorMarker", parentDisk);
+
+            // 2. With Auto Save ON, edits inside an active Undo drag group defer saving until OpUndoEndGroup.
+            StageNavigationManager.instance.autoSave = true;
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditOpen, BuildOpenReq(PrefabPath))).Ok);
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            Assert.NotNull(stage);
+
+            using (var msBegin = new MemoryStream())
+            {
+                using (var w = new BinaryWriter(msBegin, Encoding.UTF8, leaveOpen: true))
+                {
+                    w.Write(MagicOpReq);
+                    WriteStr(w, "Drag");
+                }
+                Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpUndoBeginGroup, msBegin.ToArray())).Ok);
+            }
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCreate, BuildCreateChildReq("DeferredDragChild"))).Ok);
+            // Still dirty during drag (Auto Save did NOT hit disk mid-drag).
+            Assert.True(stage.hasUnsavedChanges);
+            Assert.DoesNotContain("DeferredDragChild", File.ReadAllText(Path.Combine(m_Project, PrefabPath)));
+
+            using (var msEnd = new MemoryStream())
+            {
+                using (var w = new BinaryWriter(msEnd, Encoding.UTF8, leaveOpen: true))
+                {
+                    w.Write(MagicOpReq);
+                    w.Write((byte)1); // collapse = true
+                }
+                Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpUndoEndGroup, msEnd.ToArray())).Ok);
+            }
+            // Flushed once on drag release!
+            Assert.False(stage.hasUnsavedChanges);
+            Assert.Contains("DeferredDragChild", File.ReadAllText(Path.Combine(m_Project, PrefabPath)));
+        }
     }
 }

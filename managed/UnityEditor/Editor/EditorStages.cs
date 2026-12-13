@@ -599,7 +599,6 @@ namespace UnityEditor.SceneManagement
 
         StageNavigationHistory m_NavigationHistory;
         bool m_AutoSave = true;
-        bool m_ShowOverrides;
         StageUtility.ContextRenderMode m_ContextRenderMode = StageUtility.ContextRenderMode.GreyedOut;
         readonly Analytics m_Analytics = new Analytics();
 
@@ -697,7 +696,6 @@ namespace UnityEditor.SceneManagement
         internal MainStage mainStage => History.GetMainStage();
         internal List<Stage> stageHistory => History.GetHistory();
         internal bool autoSave { get => m_AutoSave; set => m_AutoSave = value; }
-        internal bool showOverrides { get => m_ShowOverrides; set => m_ShowOverrides = value; }
         internal StageUtility.ContextRenderMode contextRenderMode { get => m_ContextRenderMode; set => m_ContextRenderMode = value; }
         internal Analytics analytics => m_Analytics;
 

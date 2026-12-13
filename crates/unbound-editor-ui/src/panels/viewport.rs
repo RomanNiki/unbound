@@ -632,12 +632,12 @@ fn show_scene_prefab_stage_bar(
                         );
                     } else {
                         let save_enabled = dirty && !auto_save;
-                        let save_col = if dirty {
+                        let save_col = if save_enabled {
                             theme.sem_prefab
                         } else {
                             theme.text_2
                         };
-                        let save_stroke = if dirty {
+                        let save_stroke = if save_enabled {
                             theme.sem_prefab
                         } else {
                             theme.border

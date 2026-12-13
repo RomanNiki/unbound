@@ -617,7 +617,7 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("not_found", $"Prefab asset '{assetPath}' does not exist.");
 
         if (saveCurrentBeforeOpen)
-            SaveActivePrefabStageIfDirtyOrThrow();
+            SaveDirtyPrefabStagesAboveOrThrow(0);
 
         CaptureMainStageContextIfNeeded();
 
@@ -670,6 +670,14 @@ public static unsafe partial class EditorGuiNativeBridge
         return null;
     }
 
+    static void SavePrefabStageOrThrow(PrefabStage ps)
+    {
+        RequireEditModeOp("prefab_edit_save");
+        RequireWritableProjectOp("prefab_edit_save");
+        if (!ps.Save())
+            throw new GuiOpError("invalid_operation", $"Failed to save prefab '{ps.assetPath}'.");
+    }
+
     static void SaveActivePrefabStageOrThrow()
     {
         RequireEditModeOp("prefab_edit_save");
@@ -680,15 +688,23 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("read_only", $"Model asset '{stage.assetPath}' is read-only and cannot be saved from Prefab Stage.");
         if (stage is not PrefabStage ps)
             throw new GuiOpError("invalid_operation", "Current stage does not support saving.");
-        RequireWritableProjectOp("prefab_edit_save");
-        if (!ps.Save())
-            throw new GuiOpError("invalid_operation", $"Failed to save prefab '{ps.assetPath}'.");
+        SavePrefabStageOrThrow(ps);
     }
 
     static void SaveActivePrefabStageIfDirtyOrThrow()
     {
         if (ActivePreviewStage is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
-            SaveActivePrefabStageOrThrow();
+            SavePrefabStageOrThrow(ps);
+    }
+
+    static void SaveDirtyPrefabStagesAboveOrThrow(int keepIndex)
+    {
+        var history = StageNavigationManager.instance.stageHistory;
+        for (int i = history.Count - 1; i > keepIndex; i--)
+        {
+            if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+                SavePrefabStageOrThrow(ps);
+        }
     }
 
     static BinVal? OpPrefabEditSave()
@@ -729,7 +745,7 @@ public static unsafe partial class EditorGuiNativeBridge
         if (targetIndex < 0 || targetIndex >= history.Count)
             throw new GuiOpError("invalid_argument", $"Stage index {targetIndex} is out of range (count={history.Count}).");
         if (saveBeforeExit && !ReferenceEquals(snm.currentStage, history[targetIndex]))
-            SaveActivePrefabStageIfDirtyOrThrow();
+            SaveDirtyPrefabStagesAboveOrThrow(targetIndex);
         if (targetIndex == 0)
         {
             CloseGuiPrefabStage(restoreContext: true);
