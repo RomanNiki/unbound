@@ -139,10 +139,10 @@ public sealed class ILPostProcessing
             }
             return sb.ToString();
         }
-        var bclBlock = BuildSharedRefHashBlock(request.BclReferences);
-        var netStdBlock = BuildSharedRefHashBlock(request.NetStandardReferences);
-        var engineBlock = BuildSharedRefHashBlock(request.EngineReferences);
-        var runtimeEngineBlock = BuildSharedRefHashBlock(request.RuntimeEngineReferences);
+        var bclBlock = new Lazy<string>(() => BuildSharedRefHashBlock(request.BclReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+        var netStdBlock = new Lazy<string>(() => BuildSharedRefHashBlock(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+        var engineBlock = new Lazy<string>(() => BuildSharedRefHashBlock(request.EngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+        var runtimeEngineBlock = new Lazy<string>(() => BuildSharedRefHashBlock(request.RuntimeEngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
 
         var pending = new ConcurrentBag<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)>();
         System.Threading.Tasks.Parallel.ForEach(work, spec =>
@@ -203,9 +203,9 @@ public sealed class ILPostProcessing
             }
             if (hasStandardPrefix)
             {
-                AppendBlock(spec.NetStandard ? netStdBlock : bclBlock);
+                AppendBlock(spec.NetStandard ? netStdBlock.Value : bclBlock.Value);
                 if (engList != null)
-                    AppendBlock(spec.EditorOnly ? engineBlock : runtimeEngineBlock);
+                    AppendBlock(spec.EditorOnly ? engineBlock.Value : runtimeEngineBlock.Value);
                 for (int i = sharedPrefixCount; i < refs.Length; i++)
                 {
                     if (MemoizedRefHash(refs[i]) is { } entry)

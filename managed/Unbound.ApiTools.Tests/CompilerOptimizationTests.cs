@@ -79,9 +79,35 @@ public class CompilerOptimizationTests
         Assert.True(hasPropAlias);
         Assert.False(hasUxmlAlias);
 
-        // UTF-16 BOM conservatively enables all hints (including finalizer guard).
+        // Same-assembly custom attribute subclass deriving from UxmlElementAttribute is detected via BaseTypeSyntax.
+        var derivedCode = "public class MyAttr : UnityEngine.UIElements.UxmlElementAttribute {}\n[MyAttr] public partial class MyEl {}\n";
+        var derivedTree = CSharpSyntaxTree.ParseText(derivedCode);
+        var (hasPropDerived, hasUxmlDerived) = FinalizerGuard.ScanParsedTreesForGeneratorAttributes(
+            new[] { derivedTree }, checkPropertyBag: true, checkUxml: true);
+        Assert.False(hasPropDerived);
+        Assert.True(hasUxmlDerived);
+
+        // UTF-16 and UTF-32 BE BOMs conservatively enable all hints (including finalizer guard).
         var utf16 = Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes("public class F { ~F() {} }")).ToArray();
         Assert.Equal(SourceScanHints.All, FinalizerGuard.ScanSourceBytes(utf16));
+        var utf32Be = new byte[] { 0x00, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, (byte)'/' };
+        Assert.Equal(SourceScanHints.All, FinalizerGuard.ScanSourceBytes(utf32Be));
+    }
+
+    [Fact]
+    public void FinalizerGuardChunkedScanHandlesLargeFilesBeyondBufferBoundary()
+    {
+        var parseOptions = CSharpParseOptions.Default;
+        var padding = "// " + new string('x', 5000) + "\n";
+
+        var noTildeText = SourceText.From(padding + "public class LargeNoFinalizer { public int X => 1; }\n", Encoding.UTF8);
+        var noTildeTree = FinalizerGuard.Parse(noTildeText, parseOptions, "LargeNoFinalizer.cs", mayContainTilde: null);
+        Assert.DoesNotContain("catch(global::System.Exception)", noTildeTree.ToString());
+
+        var withTildeText = SourceText.From(padding + "public class LargeWithFinalizer { ~LargeWithFinalizer() { throw new System.Exception(); } }\n", Encoding.UTF8);
+        var withTildeTree = FinalizerGuard.Parse(withTildeText, parseOptions, "LargeWithFinalizer.cs", mayContainTilde: null);
+        Assert.Contains("try{", withTildeTree.ToString());
+        Assert.Contains("catch(global::System.Exception){}", withTildeTree.ToString());
     }
 
     [Fact]
@@ -188,18 +214,28 @@ public class CompilerOptimizationTests
             Assert.Equal(1, r1.Compiled);
             Assert.Equal(11, InvokeStaticInt(r1.Assemblies[0].Dll!, "Consumer", "Run", pluginPath));
 
-            // Prime FileRef cache through CurrentCompilation on the same CompilerService.
-            var (cur1, _) = compiler.CurrentCompilation(req.Assemblies[0], req);
+            // Prime _fileReferences cache through CurrentCompilation on the same CompilerService.
+            var (cur1, refs1) = compiler.CurrentCompilation(req.Assemblies[0], req);
             Assert.NotNull(cur1);
+            Assert.True(compiler.GetRetentionStats().FileReferences > 0, "CurrentCompilation must populate _fileReferences.");
 
-            // Immediately overwrite the plugin DLL on disk (within the 2s racy mtime window,
-            // preserving an identical mtime stamp to test content-hash invalidation too!).
+            // Immediately overwrite the plugin DLL on disk preserving both identical byte length
+            // and identical mtime within the 2-second racy window, then call CurrentCompilation
+            // BEFORE Compile (so _fileReferences is NOT cleared and FileRef's AddOrUpdate update
+            // callback is exercised directly!).
+            var originalLength = new FileInfo(pluginPath).Length;
             var originalWriteUtc = File.GetLastWriteTimeUtc(pluginPath);
             EmitPlugin(pluginSrcV2, pluginPath);
+            Assert.Equal(originalLength, new FileInfo(pluginPath).Length);
             File.SetLastWriteTimeUtc(pluginPath, originalWriteUtc);
             File.WriteAllText(consumerSrc, "public static class Consumer { public static int Run() => DynPlugin.GetV2(); }");
 
-            // Both CurrentCompilation (which uses FileRef) and Compile must observe the updated DLL.
+            var (_, refs2) = compiler.CurrentCompilation(req.Assemblies[0], req);
+            var pluginRef1 = refs1.OfType<PortableExecutableReference>().Single(r => r.FilePath == pluginPath);
+            var pluginRef2 = refs2.OfType<PortableExecutableReference>().Single(r => r.FilePath == pluginPath);
+            Assert.NotSame(pluginRef1, pluginRef2);
+
+            // Compile against the updated DLL and verify the new V2 method compiles and executes.
             var r2 = compiler.Compile(req);
             Assert.Equal(0, r2.Failed);
             Assert.Equal(1, r2.Compiled);

@@ -303,28 +303,37 @@ internal static class DefineSensitivityCache
             var typeDef = reader.GetTypeDefinition(handle);
             var baseType = typeDef.BaseType;
             if (baseType.IsNil) continue;
-            string? baseName = null;
-            string? baseNs = null;
+            StringHandle baseNameHandle;
+            StringHandle baseNsHandle;
             if (baseType.Kind == HandleKind.TypeReference)
             {
                 var tr = reader.GetTypeReference((TypeReferenceHandle)baseType);
-                baseName = reader.GetString(tr.Name);
-                baseNs = reader.GetString(tr.Namespace);
+                baseNameHandle = tr.Name;
+                baseNsHandle = tr.Namespace;
             }
             else if (baseType.Kind == HandleKind.TypeDefinition)
             {
                 var td = reader.GetTypeDefinition((TypeDefinitionHandle)baseType);
-                baseName = reader.GetString(td.Name);
-                baseNs = reader.GetString(td.Namespace);
+                baseNameHandle = td.Name;
+                baseNsHandle = td.Namespace;
             }
-            if (baseName == null) continue;
-            if (baseName.StartsWith("GeneratePropertyBag", StringComparison.Ordinal)
-                && string.Equals(baseNs, "Unity.Properties", StringComparison.Ordinal))
-                derivedPropBag = true;
-            else if (baseName.StartsWith("Uxml", StringComparison.Ordinal)
-                && baseName.EndsWith("Attribute", StringComparison.Ordinal)
-                && string.Equals(baseNs, "UnityEngine.UIElements", StringComparison.Ordinal))
-                derivedUxml = true;
+            else
+            {
+                continue;
+            }
+            if (!derivedPropBag && reader.StringComparer.Equals(baseNsHandle, "Unity.Properties"))
+            {
+                var baseName = reader.GetString(baseNameHandle);
+                if (baseName.StartsWith("GeneratePropertyBag", StringComparison.Ordinal))
+                    derivedPropBag = true;
+            }
+            else if (!derivedUxml && reader.StringComparer.Equals(baseNsHandle, "UnityEngine.UIElements"))
+            {
+                var baseName = reader.GetString(baseNameHandle);
+                if (baseName.StartsWith("Uxml", StringComparison.Ordinal)
+                    && baseName.EndsWith("Attribute", StringComparison.Ordinal))
+                    derivedUxml = true;
+            }
             if (derivedPropBag && derivedUxml) break;
         }
         return new PeMetadataHints(conditionals, derivedPropBag, derivedUxml);

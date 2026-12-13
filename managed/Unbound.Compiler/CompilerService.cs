@@ -80,6 +80,9 @@ public sealed partial class CompilerService
         public string? GeneratorsKey;
         /// <summary><see cref="Compilation"/> with the generated sources: what was emitted.</summary>
         public CSharpCompilation? Generated;
+        /// <summary>True when <see cref="DefinesDerivedPropBagAttr"/> and
+        /// <see cref="DefinesDerivedUxmlAttr"/> reflect the current <see cref="RefDll"/>.</summary>
+        public bool DefinesDerivedScanned;
         /// <summary>Transitive flag: this assembly or one of its dependencies declares a custom
         /// attribute deriving from <c>Unity.Properties.GeneratePropertyBag*Attribute</c>.</summary>
         public bool DefinesDerivedPropBagAttr;
@@ -123,6 +126,7 @@ public sealed partial class CompilerService
     sealed class FileReference
     {
         public required (long, long) Stamp;
+        public required bool WasRacy;
         public required string ContentHash;
         public required MetadataReference Reference;
     }
@@ -186,8 +190,10 @@ public sealed partial class CompilerService
             RequestAnalyzersDefineIndependent = DefineSensitivityCache.AreRequestAnalyzersEligible(request.Analyzers);
             IsWarmCache = hashCache.HasPersistedEntries;
             var existingAnalyzers = new List<string>(request.Analyzers.Count);
+            HashSet<string>? seenAnalyzers = request.Analyzers.Count > 1 ? new HashSet<string>(StringComparer.Ordinal) : null;
             foreach (var analyzer in request.Analyzers)
             {
+                if (seenAnalyzers != null && !seenAnalyzers.Add(analyzer)) continue;
                 if (!File.Exists(analyzer)) continue;
                 existingAnalyzers.Add(analyzer);
                 var fileName = Path.GetFileName(analyzer);
@@ -259,6 +265,9 @@ public sealed partial class CompilerService
             _peMetadataHints.GetOrAdd(path, static p => new Lazy<DefineSensitivityCache.PeMetadataHints>(
                 () => DefineSensitivityCache.ScanMetadataHintsFromFile(p),
                 LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+        public void RecordPeMetadataHints(string path, DefineSensitivityCache.PeMetadataHints hints) =>
+            _peMetadataHints[path] = new Lazy<DefineSensitivityCache.PeMetadataHints>(hints);
 
         public ImmutableArray<string> GetFileConditionalSymbols(string path) =>
             GetPeMetadataHints(path).ConditionalSymbols;
@@ -472,6 +481,9 @@ public sealed partial class CompilerService
                         state.Generators = null;
                     }
                     var sources = UpdateSources(state, spec.Sources, cmd.Parse, batch.HashCache, out long totalBytes);
+                    // Drop any raw file bytes read on dirty/racy warm misses immediately so pre-stat
+                    // never accumulates source buffers across all assemblies in RAM simultaneously.
+                    ClearPendingBytes(sources);
                     prewarmed[i] = (sources, totalBytes);
                 }
                 catch
@@ -732,6 +744,9 @@ public sealed partial class CompilerService
                 state.Interface = null;
                 state.Key = key;
                 state.Result = result;
+                state.DefinesDerivedScanned = false;
+                state.DefinesDerivedPropBagAttr = false;
+                state.DefinesDerivedUxmlAttr = false;
                 // The warm compilation is stale now; it is rebuilt on the next real compile.
                 state.Compilation = null;
                 state.Generated = null;
@@ -767,6 +782,9 @@ public sealed partial class CompilerService
                         state.Interface = null;
                         state.Key = key;
                         state.Result = result;
+                        state.DefinesDerivedScanned = false;
+                        state.DefinesDerivedPropBagAttr = false;
+                        state.DefinesDerivedUxmlAttr = false;
                         state.Compilation = null;
                         state.Generated = null;
                         return Done(result, "cached", watch);
@@ -807,12 +825,14 @@ public sealed partial class CompilerService
                     bool depDerivedUxml = false;
                     foreach (var dependency in dependencies)
                     {
-                        if (_states.TryGetValue(dependency.Name, out var depSt))
+                        bool depScanned = false;
+                        if (_states.TryGetValue(dependency.Name, out var depSt) && depSt.DefinesDerivedScanned)
                         {
+                            depScanned = true;
                             depDerivedPropBag |= depSt.DefinesDerivedPropBagAttr;
                             depDerivedUxml |= depSt.DefinesDerivedUxmlAttr;
                         }
-                        if (!depDerivedPropBag || !depDerivedUxml)
+                        if (!depScanned && (!depDerivedPropBag || !depDerivedUxml))
                         {
                             var depRefDll = GetRefDllPath(dependency.Name);
                             if (!string.IsNullOrEmpty(depRefDll))
@@ -939,17 +959,29 @@ public sealed partial class CompilerService
                 WriteAtomically(dll, peStream);
                 var refImage = refStream.ToArray();
                 var refHints = DefineSensitivityCache.ScanMetadataHintsFromStream(refStream);
+                batch.RecordPeMetadataHints(refDll, refHints);
                 bool anyDepPropBag = false, anyDepUxml = false;
                 foreach (var dep in dependencies)
                 {
-                    if (_states.TryGetValue(dep.Name, out var depSt))
+                    if (_states.TryGetValue(dep.Name, out var depSt) && depSt.DefinesDerivedScanned)
                     {
                         anyDepPropBag |= depSt.DefinesDerivedPropBagAttr;
                         anyDepUxml |= depSt.DefinesDerivedUxmlAttr;
                     }
+                    else if (!anyDepPropBag || !anyDepUxml)
+                    {
+                        var depRefDll = GetRefDllPath(dep.Name);
+                        if (!string.IsNullOrEmpty(depRefDll))
+                        {
+                            var depHints = batch.GetPeMetadataHints(depRefDll);
+                            anyDepPropBag |= depHints.DefinesDerivedPropertyBagAttribute;
+                            anyDepUxml |= depHints.DefinesDerivedUxmlAttribute;
+                        }
+                    }
                 }
                 state.DefinesDerivedPropBagAttr = anyDepPropBag || refHints.DefinesDerivedPropertyBagAttribute;
                 state.DefinesDerivedUxmlAttr = anyDepUxml || refHints.DefinesDerivedUxmlAttribute;
+                state.DefinesDerivedScanned = true;
                 state.RefDll = refDll;
                 state.Interface = MetadataReference.CreateFromImage(refImage);
                 result.InterfaceHash = Hash(refImage);
@@ -1286,25 +1318,44 @@ public sealed partial class CompilerService
     {
         var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
         var stamp = (ticks, length);
-        // Guard against same-tick, same-length DLL replacements by also hashing when the file was
-        // modified within the 2-second racy filesystem timestamp window.
-        bool racy = (DateTime.UtcNow.Ticks - ticks) < TimeSpan.TicksPerSecond * 2;
-        string? contentHash = racy ? Hash(File.ReadAllBytes(resolved)) : null;
+        // Guard against same-tick, same-length DLL replacements both when the file is currently
+        // within the 2-second racy filesystem mtime window AND when the cached entry was recorded
+        // while racy (even if a later lookup occurs after 2 seconds).
+        bool racyNow = (DateTime.UtcNow.Ticks - ticks) < TimeSpan.TicksPerSecond * 2;
+        string? contentHash = racyNow ? Hash(File.ReadAllBytes(resolved)) : null;
         var cached = _fileReferences.AddOrUpdate(
             path,
             p => new FileReference
             {
                 Stamp = stamp,
+                WasRacy = racyNow,
                 ContentHash = contentHash ?? "",
                 Reference = MetadataReference.CreateFromFile(p),
             },
             (p, existing) =>
             {
-                if (existing.Stamp == stamp && (!racy || (existing.ContentHash.Length > 0 && existing.ContentHash == contentHash)))
+                if (existing.Stamp == stamp && !existing.WasRacy && !racyNow)
                     return existing;
+                if (existing.Stamp == stamp)
+                {
+                    contentHash ??= Hash(File.ReadAllBytes(resolved));
+                    if (existing.ContentHash.Length > 0 && existing.ContentHash == contentHash)
+                    {
+                        return existing.WasRacy == racyNow
+                            ? existing
+                            : new FileReference
+                            {
+                                Stamp = stamp,
+                                WasRacy = racyNow,
+                                ContentHash = contentHash,
+                                Reference = existing.Reference,
+                            };
+                    }
+                }
                 return new FileReference
                 {
                     Stamp = stamp,
+                    WasRacy = racyNow,
                     ContentHash = contentHash ?? "",
                     Reference = MetadataReference.CreateFromFile(p),
                 };

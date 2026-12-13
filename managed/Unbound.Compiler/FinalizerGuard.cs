@@ -48,7 +48,8 @@ static class FinalizerGuard
     /// conservatively enable the generator hints so identifier escaping can never bypass a generator.</summary>
     internal static SourceScanHints ScanSourceBytes(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)))
+        if ((bytes.Length >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)))
+            || (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF))
             return SourceScanHints.All;
 
         SourceScanHints hints = SourceScanHints.None;
@@ -101,6 +102,11 @@ static class FinalizerGuard
                 else if (node is UsingDirectiveSyntax { Alias: not null, Name: { } usingName })
                 {
                     if (NameContains(usingName, checkPropertyBag && !foundPropBag, checkUxml && !foundUxml, ref foundPropBag, ref foundUxml))
+                        return (true, true);
+                }
+                else if (node is BaseTypeSyntax { Type: NameSyntax baseName })
+                {
+                    if (NameContains(baseName, checkPropertyBag && !foundPropBag, checkUxml && !foundUxml, ref foundPropBag, ref foundUxml))
                         return (true, true);
                 }
                 if ((!checkPropertyBag || foundPropBag) && (!checkUxml || foundUxml))
