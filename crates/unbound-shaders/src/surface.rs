@@ -415,17 +415,12 @@ impl Surface {
         })
     }
 
-    /// The generated `v2f_surf`, `vert_surf` and `frag_surf`.
-    fn pass(&self, a: &Analysis, add: bool) -> String {
-        let tangent = a.tangent_normal;
-        let gi = matches!(a.lighting, Lighting::Gi { .. });
-        let mut slot = 0;
-        let mut texcoord = || {
-            slot += 1;
-            slot - 1
-        };
-
-        // Interpolated input members, packed one per interpolator.
+    /// Packs interpolated `Input` fields (`uv*`, `COLOR`, `screenPos`, and custom 2-arg vertex
+    /// modifier members) into `v2f_surf` interpolators, returning `(v2f, custom, computed, unpack)`.
+    fn pack_input_fields(
+        a: &Analysis,
+        texcoord: &mut impl FnMut() -> u32,
+    ) -> (String, String, String, String) {
         let mut v2f = String::new();
         let mut custom = String::new(); // from the vertex modifier's data
         let mut computed = String::new(); // once the position is known
@@ -459,6 +454,98 @@ impl Surface {
             }
             let _ = writeln!(unpack, "  surfIN.{} = IN.pack{k};", f.name);
         }
+        (v2f, custom, computed, unpack)
+    }
+
+    fn world_normal_expr(a: &Analysis) -> &'static str {
+        if a.appdata_members.iter().any(|m| m == "normal") {
+            "UnityObjectToWorldNormal(v.normal)"
+        } else {
+            "float3(0, 0, 1)"
+        }
+    }
+
+    fn emit_vertex_start_and_modifier(&self, s: &mut String, a: &Analysis, custom: &str) {
+        let _ = write!(
+            s,
+            "\n// vertex shader\nv2f_surf {VERTEX_ENTRY} ({} v) {{\n  UNITY_SETUP_INSTANCE_ID(v);\n  v2f_surf o;\n  UNITY_INITIALIZE_OUTPUT(v2f_surf,o);\n  UNITY_TRANSFER_INSTANCE_ID(v,o);\n  UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);\n",
+            a.appdata
+        );
+        match &self.vertex {
+            Some(f) if a.custom_data => {
+                let _ = write!(
+                    s,
+                    "  {0} customInputData;\n  UNITY_INITIALIZE_OUTPUT({0}, customInputData);\n  {f} (v, customInputData);\n{custom}",
+                    a.input
+                );
+            }
+            Some(f) => {
+                let _ = writeln!(s, "  {f} (v);");
+            }
+            None => {}
+        }
+    }
+
+    fn emit_tbn(s: &mut String) {
+        s.push_str(
+            "  fixed3 worldTangent = UnityObjectToWorldDir(v.tangent.xyz);\n\
+             \x20 fixed tangentSign = v.tangent.w * unity_WorldTransformParams.w;\n\
+             \x20 fixed3 worldBinormal = cross(worldNormal, worldTangent) * tangentSign;\n\
+             \x20 o.tSpace0 = float4(worldTangent.x, worldBinormal.x, worldNormal.x, worldPos.x);\n\
+             \x20 o.tSpace1 = float4(worldTangent.y, worldBinormal.y, worldNormal.y, worldPos.y);\n\
+             \x20 o.tSpace2 = float4(worldTangent.z, worldBinormal.z, worldNormal.z, worldPos.z);\n",
+        );
+    }
+
+    fn emit_surface_body(&self, s: &mut String, a: &Analysis, use_tbn: bool) {
+        for f in &a.input_fields {
+            let value = match role(f) {
+                Role::ViewDir if use_tbn => "_unity_tbn_0 * worldViewDir.x + _unity_tbn_1 * worldViewDir.y  + _unity_tbn_2 * worldViewDir.z".to_string(),
+                Role::ViewDir => "worldViewDir".into(),
+                Role::WorldPos => "worldPos".into(),
+                Role::WorldNormal if use_tbn => "0.0".into(),
+                Role::WorldNormal => "IN.worldNormal".into(),
+                Role::WorldRefl if use_tbn => "-worldViewDir".into(),
+                Role::WorldRefl => "reflect(-worldViewDir, IN.worldNormal)".into(),
+                Role::Internal(i) if use_tbn => format!("_unity_tbn_{i}"),
+                Role::Facing => "facing".into(),
+                _ => continue,
+            };
+            let _ = writeln!(s, "  surfIN.{} = {value};", f.name);
+        }
+        let member = |m: &str| a.output_members.iter().any(|o| o == m);
+        let _ = writeln!(s, "  {0} o = ({0})0;", a.output);
+        if member("Occlusion") {
+            s.push_str("  o.Occlusion = 1.0;\n");
+        }
+        if member("Normal") {
+            s.push_str(if a.tangent_normal {
+                "  o.Normal = fixed3(0,0,1);\n"
+            } else {
+                "  o.Normal = IN.worldNormal;\n"
+            });
+        }
+        let _ = writeln!(
+            s,
+            "\n  // call surface function\n  {} (surfIN, o);",
+            self.surf
+        );
+        if let Some(cutoff) = &self.alpha_test {
+            let _ = writeln!(s, "\n  // alpha test\n  clip (o.Alpha - {cutoff});");
+        }
+    }
+
+    /// The generated `v2f_surf`, `vert_surf` and `frag_surf`.
+    fn pass(&self, a: &Analysis, add: bool) -> String {
+        let tangent = a.tangent_normal;
+        let gi = matches!(a.lighting, Lighting::Gi { .. });
+        let mut slot = 0;
+        let mut texcoord = || {
+            slot += 1;
+            slot - 1
+        };
+
+        let (mut v2f, custom, mut computed, unpack) = Self::pack_input_fields(a, &mut texcoord);
         if tangent {
             for i in 0..3 {
                 let _ = writeln!(v2f, "  float4 tSpace{i} : TEXCOORD{};", texcoord());
@@ -518,43 +605,14 @@ impl Surface {
             let _ = writeln!(s, "{d}");
         }
 
-        // The vertex shader.
-        let _ = write!(
-            s,
-            "\n// vertex shader\nv2f_surf {VERTEX_ENTRY} ({} v) {{\n  UNITY_SETUP_INSTANCE_ID(v);\n  v2f_surf o;\n  UNITY_INITIALIZE_OUTPUT(v2f_surf,o);\n  UNITY_TRANSFER_INSTANCE_ID(v,o);\n  UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);\n",
-            a.appdata
-        );
-        match &self.vertex {
-            Some(f) if a.custom_data => {
-                let _ = write!(
-                    s,
-                    "  {0} customInputData;\n  UNITY_INITIALIZE_OUTPUT({0}, customInputData);\n  {f} (v, customInputData);\n{custom}",
-                    a.input
-                );
-            }
-            Some(f) => {
-                let _ = writeln!(s, "  {f} (v);");
-            }
-            None => {}
-        }
-        let world_normal_expr = if a.appdata_members.iter().any(|m| m == "normal") {
-            "UnityObjectToWorldNormal(v.normal)"
-        } else {
-            "float3(0, 0, 1)"
-        };
+        self.emit_vertex_start_and_modifier(&mut s, a, &custom);
+        let world_normal_expr = Self::world_normal_expr(a);
         let _ = write!(
             s,
             "  o.pos = UnityObjectToClipPos(v.vertex);\n{computed}  float3 worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;\n  float3 worldNormal = {world_normal_expr};\n"
         );
         if tangent {
-            s.push_str(
-                "  fixed3 worldTangent = UnityObjectToWorldDir(v.tangent.xyz);\n\
-                 \x20 fixed tangentSign = v.tangent.w * unity_WorldTransformParams.w;\n\
-                 \x20 fixed3 worldBinormal = cross(worldNormal, worldTangent) * tangentSign;\n\
-                 \x20 o.tSpace0 = float4(worldTangent.x, worldBinormal.x, worldNormal.x, worldPos.x);\n\
-                 \x20 o.tSpace1 = float4(worldTangent.y, worldBinormal.y, worldNormal.y, worldPos.y);\n\
-                 \x20 o.tSpace2 = float4(worldTangent.z, worldBinormal.z, worldNormal.z, worldPos.z);\n",
-            );
+            Self::emit_tbn(&mut s);
         } else {
             s.push_str("  o.worldPos.xyz = worldPos;\n  o.worldNormal = worldNormal;\n");
         }
@@ -624,41 +682,8 @@ impl Surface {
         s.push_str(
             "  #ifndef USING_DIRECTIONAL_LIGHT\n    fixed3 lightDir = normalize(UnityWorldSpaceLightDir(worldPos));\n  #else\n    fixed3 lightDir = _WorldSpaceLightPos0.xyz;\n  #endif\n  float3 worldViewDir = normalize(UnityWorldSpaceViewDir(worldPos));\n",
         );
-        for f in &a.input_fields {
-            let value = match role(f) {
-                Role::ViewDir if tangent => "_unity_tbn_0 * worldViewDir.x + _unity_tbn_1 * worldViewDir.y  + _unity_tbn_2 * worldViewDir.z".to_string(),
-                Role::ViewDir => "worldViewDir".into(),
-                Role::WorldPos => "worldPos".into(),
-                Role::WorldNormal if tangent => "0.0".into(),
-                Role::WorldNormal => "IN.worldNormal".into(),
-                Role::WorldRefl if tangent => "-worldViewDir".into(),
-                Role::WorldRefl => "reflect(-worldViewDir, IN.worldNormal)".into(),
-                Role::Internal(i) if tangent => format!("_unity_tbn_{i}"),
-                Role::Facing => "facing".into(),
-                _ => continue,
-            };
-            let _ = writeln!(s, "  surfIN.{} = {value};", f.name);
-        }
+        self.emit_surface_body(&mut s, a, tangent);
         let member = |m: &str| a.output_members.iter().any(|o| o == m);
-        let _ = writeln!(s, "  {0} o = ({0})0;", a.output);
-        if member("Occlusion") {
-            s.push_str("  o.Occlusion = 1.0;\n");
-        }
-        if member("Normal") {
-            s.push_str(if tangent {
-                "  o.Normal = fixed3(0,0,1);\n"
-            } else {
-                "  o.Normal = IN.worldNormal;\n"
-            });
-        }
-        let _ = writeln!(
-            s,
-            "\n  // call surface function\n  {} (surfIN, o);",
-            self.surf
-        );
-        if let Some(cutoff) = &self.alpha_test {
-            let _ = writeln!(s, "\n  // alpha test\n  clip (o.Alpha - {cutoff});");
-        }
         if tangent {
             s.push_str(
                 "  float3 worldN;\n  worldN.x = dot(_unity_tbn_0, o.Normal);\n  worldN.y = dot(_unity_tbn_1, o.Normal);\n  worldN.z = dot(_unity_tbn_2, o.Normal);\n  worldN = normalize(worldN);\n  o.Normal = worldN;\n",
@@ -742,11 +767,7 @@ impl Surface {
             && has_role(|r| {
                 matches!(
                     r,
-                    Role::ViewDir
-                        | Role::WorldPos
-                        | Role::WorldNormal
-                        | Role::WorldRefl
-                        | Role::Internal(_)
+                    Role::ViewDir | Role::WorldNormal | Role::WorldRefl | Role::Internal(_)
                 )
             });
         let needs_view = has_role(|r| matches!(r, Role::ViewDir | Role::WorldRefl));
@@ -760,39 +781,7 @@ impl Surface {
             slot - 1
         };
 
-        let mut v2f = String::new();
-        let mut custom = String::new();
-        let mut computed = String::new();
-        let mut unpack = String::new();
-        for (k, f) in a.input_fields.iter().enumerate() {
-            let field = |v2f: &mut String, n: u32, what: &str| {
-                let _ = writeln!(v2f, "  {} pack{k} : TEXCOORD{n}; // {what}", f.ty);
-            };
-            match role(f) {
-                Role::Uv(set, texture) => {
-                    field(&mut v2f, texcoord(), &texture);
-                    let coord = ["texcoord", "texcoord1", "texcoord2", "texcoord3"][set];
-                    let _ = writeln!(
-                        computed,
-                        "  o.pack{k}.xy = TRANSFORM_TEX(v.{coord}, {texture});"
-                    );
-                }
-                Role::Color => {
-                    field(&mut v2f, texcoord(), "vertex color");
-                    let _ = writeln!(computed, "  o.pack{k} = v.color;");
-                }
-                Role::ScreenPos => {
-                    field(&mut v2f, texcoord(), "screen position");
-                    let _ = writeln!(computed, "  o.pack{k} = ComputeScreenPos(o.pos);");
-                }
-                Role::Custom if a.custom_data => {
-                    field(&mut v2f, texcoord(), &f.name);
-                    let _ = writeln!(custom, "  o.pack{k} = customInputData.{};", f.name);
-                }
-                _ => continue,
-            }
-            let _ = writeln!(unpack, "  surfIN.{} = IN.pack{k};", f.name);
-        }
+        let (mut v2f, custom, computed, unpack) = Self::pack_input_fields(a, &mut texcoord);
         if needs_tbn {
             for i in 0..3 {
                 let _ = writeln!(v2f, "  float4 tSpace{i} : TEXCOORD{};", texcoord());
@@ -817,29 +806,8 @@ impl Surface {
         }
 
         let has_normal = a.appdata_members.iter().any(|m| m == "normal");
-        let world_normal_expr = if has_normal {
-            "UnityObjectToWorldNormal(v.normal)"
-        } else {
-            "float3(0, 0, 1)"
-        };
-        let _ = write!(
-            s,
-            "\n// vertex shader\nv2f_surf {VERTEX_ENTRY} ({} v) {{\n  UNITY_SETUP_INSTANCE_ID(v);\n  v2f_surf o;\n  UNITY_INITIALIZE_OUTPUT(v2f_surf,o);\n  UNITY_TRANSFER_INSTANCE_ID(v,o);\n  UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);\n",
-            a.appdata
-        );
-        match &self.vertex {
-            Some(f) if a.custom_data => {
-                let _ = write!(
-                    s,
-                    "  {0} customInputData;\n  UNITY_INITIALIZE_OUTPUT({0}, customInputData);\n  {f} (v, customInputData);\n{custom}",
-                    a.input
-                );
-            }
-            Some(f) => {
-                let _ = writeln!(s, "  {f} (v);");
-            }
-            None => {}
-        }
+        let world_normal_expr = Self::world_normal_expr(a);
+        self.emit_vertex_start_and_modifier(&mut s, a, &custom);
         if has_normal {
             s.push_str("  TRANSFER_SHADOW_CASTER_NORMALOFFSET(o)\n");
         } else {
@@ -850,14 +818,9 @@ impl Surface {
             let _ = write!(
                 s,
                 "  float3 worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;\n\
-                 \x20 float3 worldNormal = {world_normal_expr};\n\
-                 \x20 fixed3 worldTangent = UnityObjectToWorldDir(v.tangent.xyz);\n\
-                 \x20 fixed tangentSign = v.tangent.w * unity_WorldTransformParams.w;\n\
-                 \x20 fixed3 worldBinormal = cross(worldNormal, worldTangent) * tangentSign;\n\
-                 \x20 o.tSpace0 = float4(worldTangent.x, worldBinormal.x, worldNormal.x, worldPos.x);\n\
-                 \x20 o.tSpace1 = float4(worldTangent.y, worldBinormal.y, worldNormal.y, worldPos.y);\n\
-                 \x20 o.tSpace2 = float4(worldTangent.z, worldBinormal.z, worldNormal.z, worldPos.z);\n"
+                 \x20 float3 worldNormal = {world_normal_expr};\n"
             );
+            Self::emit_tbn(&mut s);
         } else {
             if needs_world_pos {
                 s.push_str("  o.worldPos.xyz = mul(unity_ObjectToWorld, v.vertex).xyz;\n");
@@ -892,40 +855,7 @@ impl Surface {
         if needs_view {
             s.push_str("  float3 worldViewDir = normalize(UnityWorldSpaceViewDir(worldPos));\n");
         }
-        for f in &a.input_fields {
-            let value = match role(f) {
-                Role::ViewDir if needs_tbn => "_unity_tbn_0 * worldViewDir.x + _unity_tbn_1 * worldViewDir.y  + _unity_tbn_2 * worldViewDir.z".to_string(),
-                Role::ViewDir => "worldViewDir".into(),
-                Role::WorldPos => "worldPos".into(),
-                Role::WorldNormal if needs_tbn => "0.0".into(),
-                Role::WorldNormal => "IN.worldNormal".into(),
-                Role::WorldRefl if needs_tbn => "-worldViewDir".into(),
-                Role::WorldRefl => "reflect(-worldViewDir, IN.worldNormal)".into(),
-                Role::Internal(i) if needs_tbn => format!("_unity_tbn_{i}"),
-                Role::Facing => "facing".into(),
-                _ => continue,
-            };
-            let _ = writeln!(s, "  surfIN.{} = {value};", f.name);
-        }
-        let _ = writeln!(s, "  {0} o = ({0})0;", a.output);
-        if member("Occlusion") {
-            s.push_str("  o.Occlusion = 1.0;\n");
-        }
-        if member("Normal") {
-            s.push_str(if tangent {
-                "  o.Normal = fixed3(0,0,1);\n"
-            } else {
-                "  o.Normal = IN.worldNormal;\n"
-            });
-        }
-        let _ = writeln!(
-            s,
-            "\n  // call surface function\n  {} (surfIN, o);",
-            self.surf
-        );
-        if let Some(cutoff) = &self.alpha_test {
-            let _ = writeln!(s, "\n  // alpha test\n  clip (o.Alpha - {cutoff});");
-        }
+        self.emit_surface_body(&mut s, a, needs_tbn);
         s.push_str("  SHADOW_CASTER_FRAGMENT(IN)\n}\n");
         s
     }
@@ -1597,5 +1527,26 @@ void flat (Input IN, inout SurfaceOutput o) { o.Albedo = o.Normal; }
         let sc_no_normal = s1.shadow_pass(&no_normal);
         assert!(sc_no_normal.contains("TRANSFER_SHADOW_CASTER(o)"));
         assert!(!sc_no_normal.contains("TRANSFER_SHADOW_CASTER_NORMALOFFSET"));
+
+        // Control: tangent-normal ShadowCaster whose Input reads only worldPos uses a single
+        // worldPos interpolator instead of three tSpace interpolators.
+        let wpos_code = r#"
+struct SurfaceOutput { fixed3 Albedo; fixed3 Normal; fixed3 Emission; half Specular; fixed Gloss; fixed Alpha; };
+struct appdata_full { float4 vertex : POSITION; float4 tangent : TANGENT; float3 normal : NORMAL; float4 texcoord : TEXCOORD0; };
+inline fixed4 LightingLambert (SurfaceOutput s, UnityGI gi) { return 0; }
+inline void LightingLambert_GI (SurfaceOutput s, UnityGIInput data, inout UnityGI gi) { }
+struct Input { float3 worldPos; };
+void surf (Input IN, inout SurfaceOutput o) { o.Normal = fixed3(0, 0, 1); o.Alpha = frac(IN.worldPos.x); }
+"#;
+        let s_wpos = Surface::parse(&words("surf Lambert alphatest:_Cut addshadow")).unwrap();
+        let a_wpos = s_wpos.analyse(wpos_code).unwrap();
+        assert!(a_wpos.tangent_normal);
+        let sc_wpos = s_wpos.shadow_pass(&a_wpos);
+        assert!(
+            sc_wpos.contains("float3 worldPos : TEXCOORD1;"),
+            "{sc_wpos}"
+        );
+        assert!(!sc_wpos.contains("tSpace0"), "{sc_wpos}");
+        assert!(!sc_wpos.contains("UNITY_EXTRACT_TBN"), "{sc_wpos}");
     }
 }

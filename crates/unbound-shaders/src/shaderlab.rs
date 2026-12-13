@@ -1896,9 +1896,8 @@ fn surface_states(code: &str) -> States {
             .strip_prefix("alphatest:")
             .is_some_and(|v| !v.is_empty())
         {
-            // Unity's generated cutout pass preserves destination alpha (`ColorMask RGB`),
-            // even when combined with `keepalpha` (matches Unity 6000.0.71f1,
-            // tests/projects/surfaceshaderoptions).
+            // Unity 6000.0.71f1's generated cutout pass preserves destination alpha
+            // (`ColorMask RGB`), even when combined with `keepalpha`.
             states.color_mask = Some(word("RGB"));
         }
     }

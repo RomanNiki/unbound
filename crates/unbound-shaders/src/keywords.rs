@@ -211,7 +211,7 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
             }
             "multi_compile_fwdbase_fullshadows" => {
                 // Unity 6000.0.71f1 ignores trailing options on `multi_compile_fwdbase_fullshadows`
-                // and declares the full forward-base keyword set (tests/projects/surfaceshaderoptions).
+                // and declares the full forward-base keyword set.
                 out.push(light(&FWDBASE));
             }
             "multi_compile_fwdadd" => out.push(light(&FWDADD)),
