@@ -799,6 +799,11 @@ namespace UnityEngine.Tests
                 Assert.True((bool)plugin.GetType("TypeProbe").GetMethod("MissingThrowsWhenRequested").Invoke(null, null));
                 Assert.Equal(1, (int)plugin.GetType("TypeProbe").GetMethod("MissingDllSuffixedAssemblyResolveCount").Invoke(null, null));
             });
+
+            // NativeAOT with StackTraceSupport=false has no calling assembly; Resolve(null, ...) must still work.
+            Assert.Equal(typeof(UnityEngine.GameObject), Unbound.MonoType.Resolve(null, "UnityEngine.GameObject, UnityEngine.dll", false, false));
+            Assert.Equal(typeof(int), Unbound.MonoType.Resolve(null, "System.Int32", false, false));
+            Assert.Null(Unbound.MonoType.Resolve(null, "NonExistent.Type, NonExistent.Assembly", false, false));
         }
 
         [Fact]
