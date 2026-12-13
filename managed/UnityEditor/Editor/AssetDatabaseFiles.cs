@@ -379,6 +379,14 @@ namespace UnityEditor
             }
             Import(requests.Select(p => new ImportRequest { Path = p }), out var newMetas);
             foreach (var p in requests) ProjectImports.Wrote(p);
+            for (int i = 0; i < requests.Count; i++)
+            {
+                if (IsShaderSourcePath(requests[i]))
+                {
+                    InvalidateManagedShaderCaches();
+                    break;
+                }
+            }
             // The import runs the assets' preprocessors (with importSettingsMissing true for newly
             // created .meta files, so PresetManager default presets apply and their .meta keeps them).
             foreach (var path in paths)
@@ -434,8 +442,10 @@ namespace UnityEditor
         /// whose import fails is said and the others are imported.</summary>
         internal static void ReimportChanged(IEnumerable<string> paths)
         {
+            bool shadersChanged = false;
             foreach (var path in paths)
             {
+                if (IsShaderSourcePath(path)) shadersChanged = true;
                 var guid = AssetPathToGUID(path);
                 if (string.IsNullOrEmpty(guid)) continue;
                 InvalidateDependencyHash(guid, path);
@@ -504,6 +514,7 @@ namespace UnityEditor
                 ProjectImports.Wrote(path);
                 SessionImports.Imported(path);
             }
+            if (shadersChanged) InvalidateManagedShaderCaches();
         }
 
         /// <summary>Changed assets ImportAsset was asked for while StartAssetEditing held imports
@@ -518,6 +529,24 @@ namespace UnityEditor
         static bool CompilesScripts(string path) =>
             path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".asmref", StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsShaderSourcePath(string path) =>
+            !string.IsNullOrEmpty(path) && (
+                path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".cginc", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".hlsl", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".glslinc", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".compute", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".shadersubgraph", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".raytrace", StringComparison.OrdinalIgnoreCase));
+
+        internal static void InvalidateManagedShaderCaches()
+        {
+            Shader.InvalidateProjectCache();
+            ShaderDeclarations.InvalidateCache();
+            ShaderPassInfo.InvalidateCache();
+        }
 
         /// <summary>The listing brought up to date with what a refresh found changed.</summary>
         internal static void ApplyRefresh(string json) => ApplyRefresh(JsonSerializer.Deserialize<ImportResult>(json, s_Json)?.Assets, session: true);
@@ -541,6 +570,7 @@ namespace UnityEditor
         {
             using var write = SessionImports.Write();
             changes ??= Array.Empty<Imported>();
+            bool shadersChanged = false;
             foreach (var change in changes)
             {
                 // A path the engine could not import (a .meta without a GUID line, ...) keeps its
@@ -550,6 +580,8 @@ namespace UnityEditor
                     Debug.LogWarning("Unbound: " + change.Error);
                     continue;
                 }
+                if (IsShaderSourcePath(change.Path) || change.Kind is "shader" or "compute")
+                    shadersChanged = true;
                 SayConflict(change.Path, change);
                 AssetDatabaseRuntime.InvalidateInfo(change.Guid, change.Path);
                 if (!string.IsNullOrEmpty(change.Removed)) AssetDatabaseRuntime.InvalidateInfo(change.Removed, change.Path);
@@ -584,6 +616,7 @@ namespace UnityEditor
                 UnityEditor.Presets.Preset.ResetDefaultsCache();
                 UnityEngine.U2D.SpriteAtlasPacking.InvalidateIndex();
             }
+            if (shadersChanged) InvalidateManagedShaderCaches();
             WriteOwnSections(changes);
             foreach (var change in changes)
             {

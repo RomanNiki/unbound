@@ -896,6 +896,9 @@ pub trait RenderBackend: Send + Sync {
     fn shader_warmup(&self, _request: ShaderWarmupRequest) -> Result<String, String> {
         Err("no renderer".into())
     }
+    /// Rescans shader roots and invalidates compiled shader/material caches after live `.shader`,
+    /// `.cginc`, `.hlsl`, or `.compute` asset changes.
+    fn invalidate_shaders(&self) {}
     /// Runs `work` (a plugin's load or device events) with the native plugins' OpenGL context
     /// current on this thread, without it when there is none.
     fn with_plugin_context(&self, work: &mut dyn FnMut()) {

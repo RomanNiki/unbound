@@ -1853,3 +1853,61 @@ ENDCG
     assert_eq!(sc.states.zwrite, Some(Value::Word("On".into())));
     assert_eq!(sc.states.ztest, Some(Value::Word("LEqual".into())));
 }
+
+#[test]
+fn shader_index_and_resolver_reload_pick_up_added_modified_and_deleted_shaders() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-shaderlab-reload-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut resolver =
+        crate::materials::Resolver::new(ShaderIndex::scan(std::slice::from_ref(&dir)));
+    let before: serde_json::Value =
+        serde_json::from_str(&resolver.describe("Tests/LiveReload")).unwrap();
+    assert_eq!(before["found"], false);
+    assert_eq!(before["known"], false);
+
+    // Adding a .shader file and reloading resolves it immediately.
+    let file = dir.join("Live.shader");
+    std::fs::write(
+        &file,
+        r#"Shader "Tests/LiveReload" { SubShader { Tags { "Queue"="Transparent" } Pass { Name "LIVE_V1" } } }"#,
+    )
+    .unwrap();
+    resolver.reload_shaders();
+    let added: serde_json::Value =
+        serde_json::from_str(&resolver.describe("Tests/LiveReload")).unwrap();
+    assert_eq!(added["found"], true);
+    assert_eq!(added["known"], true);
+    assert_eq!(added["tags"]["Queue"], "Transparent");
+    assert_eq!(added["passes"][0]["name"], "LIVE_V1");
+
+    // Replacing the .shader file in place and reloading updates parsed passes.
+    std::fs::write(
+        &file,
+        r#"Shader "Tests/LiveReload" { SubShader { Tags { "Queue"="Geometry" } Pass { Name "LIVE_V2" } } }"#,
+    )
+    .unwrap();
+    resolver.reload_shaders();
+    let updated: serde_json::Value =
+        serde_json::from_str(&resolver.describe("Tests/LiveReload")).unwrap();
+    assert_eq!(updated["found"], true);
+    assert_eq!(updated["tags"]["Queue"], "Geometry");
+    assert_eq!(updated["passes"][0]["name"], "LIVE_V2");
+
+    // Removing the .shader file and reloading drops it cleanly.
+    std::fs::remove_file(&file).unwrap();
+    resolver.reload_shaders();
+    let removed: serde_json::Value =
+        serde_json::from_str(&resolver.describe("Tests/LiveReload")).unwrap();
+    assert_eq!(removed["found"], false);
+    assert_eq!(removed["known"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -90,6 +90,7 @@ trait Rendering: Send + 'static {
     /// staging buffers are reclaimed during bulk uploads between frames.
     fn flush_upload_staging(&mut self) {}
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String>;
+    fn invalidate_shaders(&mut self) {}
     #[cfg(target_os = "macos")]
     fn metal_timing_ring(&self) -> Option<Arc<crate::executor::metal_timing::MetalGpuTimingRing>> {
         None
@@ -123,6 +124,10 @@ impl Rendering for UnityRenderer {
 
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String> {
         UnityRenderer::shader_warmup(self, request)
+    }
+
+    fn invalidate_shaders(&mut self) {
+        UnityRenderer::invalidate_shaders(self);
     }
 
     #[cfg(target_os = "macos")]
@@ -1582,6 +1587,34 @@ impl RenderBackend for GpuBackend {
         }
     }
 
+    fn invalidate_shaders(&self) {
+        if self.0.is_direct_active() {
+            let _ = self.0.with_direct(Rendering::invalidate_shaders);
+            return;
+        }
+        let worker = {
+            let mut inner = self.0.inner.lock().unwrap();
+            match &inner.state {
+                BackendState::Threaded(w) => Arc::clone(w),
+                BackendState::Direct => {
+                    drop(inner);
+                    let _ = self.0.with_direct(Rendering::invalidate_shaders);
+                    return;
+                }
+                BackendState::Stopped => return,
+                BackendState::Pending => {
+                    if let Some(resolver) = inner.resolver.as_mut() {
+                        resolver.reload_shaders();
+                    }
+                    return;
+                }
+            }
+        };
+        if let Err(op) = worker.call(Rendering::invalidate_shaders) {
+            let _ = self.0.fallback_direct_after_closed(|r| op(r));
+        }
+    }
+
     fn kernel_threads(
         &self,
         file: &str,
@@ -2438,5 +2471,39 @@ SubShader {
         assert_eq!(flushes.load(Ordering::Acquire), 0);
         backend.upload(dummy_texture_upload(36, 2048, 2048, 1, 16));
         assert_eq!(flushes.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn gpu_backend_invalidate_shaders_reloads_pending_resolver() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-gpu-backend-shader-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let backend = GpuBackend::with_shader_roots(vec![dir.clone()]);
+        let before: serde_json::Value =
+            serde_json::from_str(&backend.shader_passes("Tests/BackendHot").unwrap()).unwrap();
+        assert_eq!(before["found"], false);
+        assert_eq!(before["known"], false);
+
+        std::fs::write(
+            dir.join("BackendHot.shader"),
+            r#"Shader "Tests/BackendHot" { SubShader { Pass { Name "HOT" } } }"#,
+        )
+        .unwrap();
+        backend.invalidate_shaders();
+
+        let after: serde_json::Value =
+            serde_json::from_str(&backend.shader_passes("Tests/BackendHot").unwrap()).unwrap();
+        assert_eq!(after["found"], true);
+        assert_eq!(after["known"], true);
+        assert_eq!(after["passes"][0]["name"], "HOT");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

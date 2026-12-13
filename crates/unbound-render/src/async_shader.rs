@@ -487,6 +487,17 @@ impl AsyncShaderPool {
         self.in_flight_variants.clear();
         self.in_flight_pipelines.clear();
     }
+
+    /// Cancels and joins any running background compiler workers, discards stale results, and
+    /// resets channels so subsequent async compilations spawn fresh workers with clean include
+    /// and program caches.
+    pub(crate) fn reset_for_shader_reload(&mut self) {
+        self.shutdown();
+        let (result_tx, result_rx) = mpsc::channel();
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.result_tx = result_tx;
+        self.result_rx = result_rx;
+    }
 }
 
 impl Drop for AsyncShaderPool {

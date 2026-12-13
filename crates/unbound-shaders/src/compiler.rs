@@ -403,6 +403,21 @@ impl ShaderCompiler {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Clears all in-memory compiled program, pragma, include, and file-hash caches so modified
+    /// `.shader`, `.cginc`, `.hlsl`, or `.compute` files recompile cleanly on next use.
+    pub fn clear_caches(&mut self) {
+        self.memory.clear();
+        self.pragmas.clear();
+        self.pragma_lines.clear();
+        self.compute_pragmas.clear();
+        self.compute_keywords.clear();
+        self.compute_workgroup_sizes.clear();
+        self.compute_memory.clear();
+        self.file_hashes.clear();
+        self.include_cache.clear();
+        self.warned.clear();
+    }
+
     /// The directory of this compiler's cache entries, claimed for the process on first use
     /// (marked used and held, its stale siblings pruned: [`unbound_source_identity::claim`]).
     pub(crate) fn cache_dir(&mut self) -> Option<PathBuf> {

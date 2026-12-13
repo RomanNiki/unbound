@@ -762,6 +762,25 @@ namespace UnityEngine
                 s_ByName.Remove(shader.m_Name);
         }
 
+        /// <summary>Drops cached project shader lookups (leaving built-in and non-persistent
+        /// in-memory shaders registered) so newly imported, renamed, or replaced project `.shader`
+        /// files resolve immediately via <see cref="Find"/>.</summary>
+        internal static void InvalidateProjectCache()
+        {
+            if (s_ByName.Count == 0) return;
+            List<string> evict = null;
+            foreach (var pair in s_ByName)
+            {
+                var shader = pair.Value;
+                if (shader == null || shader.m_Destroyed
+                    || (shader.IsPersistentAsset && !BuiltinShaders.IsBuiltin(pair.Key)))
+                    (evict ??= new List<string>()).Add(pair.Key);
+            }
+            if (evict != null)
+                for (int i = 0; i < evict.Count; i++)
+                    s_ByName.Remove(evict[i]);
+        }
+
         // ------------------------------------------------------------------ property ids
 
         public static int PropertyToID(string name)

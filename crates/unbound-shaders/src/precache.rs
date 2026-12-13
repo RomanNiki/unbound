@@ -223,6 +223,11 @@ pub struct FileHashCache {
 }
 
 impl FileHashCache {
+    /// Drops all cached file hashes so modified files on disk are re-hashed on next lookup.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub fn deps_valid(&mut self, deps: &Deps) -> bool {
         for path in &deps.absent {
             if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
@@ -338,6 +343,18 @@ pub(crate) struct IncludeCache {
 }
 
 impl IncludeCache {
+    /// Drops all cached include parses so edited `.cginc`/`.hlsl` files reload on next compile.
+    pub(crate) fn clear(&self) {
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.replay_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// Returns the parsed representation of `path`, or `None` if it is missing, not a regular
     /// file, or not valid UTF-8.
     pub(crate) fn get(&self, path: &Path) -> Option<Arc<ParsedInclude>> {

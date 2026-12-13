@@ -769,6 +769,25 @@ impl CompiledPrograms {
         self.compiler.as_mut()
     }
 
+    /// Drops compiled shader variants, pipelines, failure caches, and compiler/worker caches so
+    /// newly imported or edited `.shader`/`.cginc`/`.hlsl` files recompile cleanly on next draw.
+    pub fn invalidate_shaders(&mut self) {
+        #[cfg(feature = "runtime-shader-compile")]
+        if let Some(compiler) = self.compiler.as_mut() {
+            compiler.clear_caches();
+        }
+        self.async_pool.reset_for_shader_reload();
+        self.programs.clear();
+        self.ids.clear();
+        self.variant_cache.clear();
+        self.canonical_variants.clear();
+        self.failed.clear();
+        self.failed_pipelines.clear();
+        self.cyan_placeholder = None;
+        self.used_mask.clear();
+        self.used_list.clear();
+    }
+
     pub fn program(&self, id: u32) -> &Arc<Compiled> {
         &self.programs[id as usize].program
     }

@@ -937,6 +937,25 @@ pub(super) enum WarnKey {
     NamedFormat(WarnKind, PropName, u64, Option<wgpu::TextureFormat>),
 }
 
+impl WarnKey {
+    pub(super) fn kind(&self) -> WarnKind {
+        match *self {
+            Self::Tag(k)
+            | Self::One(k, _)
+            | Self::Two(k, _, _)
+            | Self::Three(k, _, _, _)
+            | Self::Six(k, _, _, _, _, _, _)
+            | Self::Format(k, _)
+            | Self::Named(k, _, _)
+            | Self::NamedPair(k, _, _, _)
+            | Self::NamedTwo(k, _, _)
+            | Self::NamedTwoHandle(k, _, _, _)
+            | Self::NamedIdx(k, _, _, _)
+            | Self::NamedFormat(k, _, _, _) => k,
+        }
+    }
+}
+
 impl Drop for UnityRenderer {
     fn drop(&mut self) {
         for dc in self.batch.pre_stage_direct_chunks.drain(..) {

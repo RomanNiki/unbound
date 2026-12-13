@@ -144,6 +144,14 @@ pub struct RuntimeState {
     texture_mip_biases: RwLock<HashMap<u64, f32>>,
     /// Project shaders by declared name, built on first use.
     shaders: RwLock<Option<HashMap<String, Guid>>>,
+    /// Process wall-clock time when this `RuntimeState` was constructed, used on the first
+    /// `refresh_assets()` call to detect in-place shader edits made since startup without reading
+    /// shader files during startup.
+    startup_time: std::time::SystemTime,
+    /// BLAKE3 fingerprint of shader/include source files under `scan_roots` observed at the most
+    /// recent `refresh_assets()` call, so in-place edits without `.meta` changes still invalidate
+    /// live shader caches while unrelated asset refreshes leave GPU shaders untouched.
+    shader_sources_fingerprint: RwLock<Option<[u8; 32]>>,
     /// The folders of the release's built-in shader sources (`DefaultResources`, ...).
     builtin_shader_roots: Vec<PathBuf>,
     /// Built-in shader sources by declared name, built on first use.
@@ -703,6 +711,7 @@ impl RuntimeState {
         let prefabs = entries
             .iter()
             .any(|(path, _)| path.to_ascii_lowercase().ends_with(".prefab"));
+        let shaders_changed = entries.iter().any(|(path, _)| is_shader_source_path(path));
         let had_entries = !entries.is_empty();
         self.update_db(resources, |db| {
             for (path, asset) in entries {
@@ -714,6 +723,9 @@ impl RuntimeState {
         });
         if prefabs {
             self.loader.invalidate(None);
+        }
+        if shaders_changed {
+            self.invalidate_shaders();
         }
         if had_entries {
             self.scene_prefetch.lock_or_recover().clear(0);
@@ -977,7 +989,9 @@ impl RuntimeState {
                 baked: false,
             })
             .collect();
+        let shaders_in_requests = requests.iter().any(|r| is_shader_source_path(&r.path));
         let results = self.import_paths(&requests);
+        self.sync_shader_sources_after_refresh(shaders_in_requests);
         requests
             .iter()
             .zip(results)
@@ -1029,7 +1043,9 @@ impl RuntimeState {
                 baked: false,
             })
             .collect();
+        let shaders_in_requests = requests.iter().any(|r| is_shader_source_path(&r.path));
         let results = self.import_paths(&requests);
+        self.sync_shader_sources_after_refresh(shaders_in_requests);
         let gone: HashMap<&str, Guid> = gone
             .iter()
             .map(|asset| (asset.path.as_str(), asset.guid))
@@ -1232,6 +1248,8 @@ pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static Run
         yaml_main_ids: RwLock::new(HashMap::new()),
         generated: RwLock::new(HashMap::new()),
         shaders: RwLock::new(None),
+        startup_time: std::time::SystemTime::now(),
+        shader_sources_fingerprint: RwLock::new(None),
         builtin_shader_roots: builtin_shader_roots(
             project.builtin_shaders().map(|b| b.shader_roots()),
             || {
@@ -6869,6 +6887,72 @@ impl RuntimeState {
             .ok_or_else(|| anyhow::anyhow!(crate::shader_declarations::UNAVAILABLE))
     }
 
+    /// Drops project shader lookup, declaration, and renderer shader/material caches so newly
+    /// imported, replaced, or deleted `.shader`/`.cginc`/`.hlsl`/`.compute` files take effect
+    /// immediately in a running session.
+    fn invalidate_shaders(&self) {
+        *self.shaders.write_or_recover() = None;
+        if let Some(decls) = self.shader_declarations() {
+            decls.invalidate();
+        }
+        self.backend.read_or_recover().invalidate_shaders();
+    }
+
+    /// Computes a deterministic content fingerprint of all shader/include source files under
+    /// `scan_roots` and whether any of them was modified since [`Self::startup_time`].
+    fn compute_shader_sources_fingerprint(&self) -> ([u8; 32], bool) {
+        let db = self.db();
+        let mut files: Vec<(&str, &Path)> = db
+            .iter()
+            .filter(|a| {
+                !a.is_folder
+                    && is_shader_source_path(&a.path)
+                    && self.scan_roots.iter().any(|root| a.file.starts_with(root))
+            })
+            .map(|a| (a.path.as_str(), a.file.as_path()))
+            .collect();
+        files.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"unbound-shader-sources-v1\0");
+        let cutoff = self
+            .startup_time
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let mut modified_since_startup = false;
+        for (path, file) in files {
+            hasher.update(&(path.len() as u32).to_le_bytes());
+            hasher.update(path.as_bytes());
+            if let Ok(meta) = std::fs::metadata(file) {
+                if meta.modified().is_ok_and(|t| t >= cutoff) {
+                    modified_since_startup = true;
+                }
+                hasher.update(&meta.len().to_le_bytes());
+            }
+            if let Ok(bytes) = std::fs::read(file) {
+                let digest = blake3::hash(&bytes);
+                hasher.update(digest.as_bytes());
+            }
+        }
+        (*hasher.finalize().as_bytes(), modified_since_startup)
+    }
+
+    /// Updates the stored shader source fingerprint after `refresh_assets()` and triggers
+    /// [`Self::invalidate_shaders`] when an existing shader/include file changed in place without
+    /// changing its `.meta`.
+    fn sync_shader_sources_after_refresh(&self, already_invalidated: bool) {
+        let (fp, modified_since_startup) = self.compute_shader_sources_fingerprint();
+        let mut guard = self.shader_sources_fingerprint.write_or_recover();
+        let changed = match *guard {
+            Some(prev) => prev != fp,
+            None => modified_since_startup,
+        };
+        *guard = Some(fp);
+        drop(guard);
+        if changed && !already_invalidated {
+            self.invalidate_shaders();
+        }
+    }
+
     fn set_render_pipeline_tag(&self, tag: &str) {
         let mut guard = self.render_pipeline.write_or_recover();
         if guard.as_str() != tag {
@@ -6963,6 +7047,22 @@ pub(crate) fn compute_db_fingerprint(db: &AssetDb) -> [u8; 32] {
         hasher.update(&guid.to_le_bytes());
     }
     *hasher.finalize().as_bytes()
+}
+
+/// Whether an asset path names a shader or shader-include source whose addition, modification, or
+/// removal invalidates live shader lookup, declaration, and renderer caches.
+fn is_shader_source_path(path: &str) -> bool {
+    matches!(
+        path_extension(path).as_str(),
+        "shader"
+            | "cginc"
+            | "hlsl"
+            | "glslinc"
+            | "compute"
+            | "shadergraph"
+            | "shadersubgraph"
+            | "raytrace"
+    )
 }
 
 /// The name a ShaderLab file declares: `Shader "Group/Name"` (case-insensitive, after any BOM,
@@ -9224,6 +9324,8 @@ mod tests {
             yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
+            startup_time: std::time::SystemTime::now(),
+            shader_sources_fingerprint: RwLock::new(None),
             builtin_shader_roots: Vec::new(),
             builtin_shaders: RwLock::new(None),
             audio_importer: RwLock::new(AudioImporter::default()),
@@ -9551,6 +9653,129 @@ mod tests {
         )
         .unwrap();
         assert_eq!(builtin["passes"][0]["name"], "BuiltinPass");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refresh_assets_hot_reloads_added_and_modified_shaders_and_invalidates_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend(Arc<AtomicUsize>);
+        impl RenderBackend for CountingBackend {
+            fn upload_mesh(&self, _: u64, _: owned::Mesh) {}
+            fn release_mesh(&self, _: u64) {}
+            fn upload_texture(&self, _: u64, _: owned::Texture) {}
+            fn release_texture(&self, _: u64) {}
+            fn update_material(&self, _: u64, _: owned::Material) {}
+            fn release_material(&self, _: u64) {}
+            fn submit_commands(&self, _: crate::render_commands::CommandBatch) {}
+            fn invalidate_shaders(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-shader-hot-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let state = test_runtime_state(&dir, false);
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        *state.backend.write_or_recover() = Arc::new(CountingBackend(invalidations.clone()));
+
+        let decls = Arc::new(crate::shader_declarations::ShaderDeclarations::new(
+            crate::shader_declarations::Inputs {
+                project_roots: vec![assets.clone()],
+                settings: unbound_shaders::Settings {
+                    includes: unbound_shaders::Includes {
+                        project: dir.clone(),
+                        ..Default::default()
+                    },
+                    unity_version: 6000071,
+                    ..Default::default()
+                },
+                install_cg_includes: dir.join("CGIncludes"),
+                unity_data: dir.join("UnityData"),
+                cache_root: dir.join("cache"),
+                declarations_cache_dir: None,
+                rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
+                release: "6000.0.71f1".into(),
+                builtin_sources: Arc::new(|| anyhow::bail!("offline")),
+            },
+        ));
+        state.set_shader_declarations(Some(decls.clone()));
+
+        // Prime caches before any shader exists.
+        assert_eq!(state.shader_guid("Tests/HotReload"), None);
+        let initial_decl: serde_json::Value = serde_json::from_str(
+            &decls
+                .shader_request(r#"{"name":"Tests/HotReload"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initial_decl["found"], false);
+
+        // Control: adding an unrelated non-shader asset does NOT invalidate shader caches.
+        std::fs::write(assets.join("Note.txt"), "hello").unwrap();
+        let _ = state.refresh_assets();
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
+
+        // 1. Adding a new .shader file + .meta and calling refresh_assets() makes it immediately
+        //    resolvable via shader_guid and ShaderDeclarations and invalidates the RenderBackend.
+        let shader_file = assets.join("Hot.shader");
+        let shader_guid = Guid::parse("aaaa1111bbbb2222cccc3333dddd4444").unwrap();
+        std::fs::write(
+            &shader_file,
+            r#"Shader "Tests/HotReload" { SubShader { Pass { Name "PASS_V1" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Hot.shader.meta"),
+            format!("fileFormatVersion: 2\nguid: {shader_guid}\nShaderImporter:\n  externalObjects: {{}}\n"),
+        )
+        .unwrap();
+        let _ = state.refresh_assets();
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+        assert_eq!(state.shader_guid("Tests/HotReload"), Some(shader_guid));
+        let v1_decl: serde_json::Value = serde_json::from_str(
+            &decls
+                .shader_request(r#"{"name":"Tests/HotReload"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v1_decl["found"], true);
+        assert_eq!(v1_decl["subshaders"][0]["passes"][0]["name"], "PASS_V1");
+
+        // 2. Modifying the .shader file in place WITHOUT touching its .meta still invalidates on
+        //    refresh_assets() and exposes the updated shader name and passes.
+        std::fs::write(
+            &shader_file,
+            r#"Shader "Tests/HotReloadV2" { SubShader { Pass { Name "PASS_V2" } } }"#,
+        )
+        .unwrap();
+        let _ = state.refresh_assets();
+        assert_eq!(invalidations.load(Ordering::SeqCst), 2);
+        assert_eq!(state.shader_guid("Tests/HotReload"), None);
+        assert_eq!(state.shader_guid("Tests/HotReloadV2"), Some(shader_guid));
+        let v2_decl: serde_json::Value = serde_json::from_str(
+            &decls
+                .shader_request(r#"{"name":"Tests/HotReloadV2"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v2_decl["found"], true);
+        assert_eq!(v2_decl["subshaders"][0]["passes"][0]["name"], "PASS_V2");
+
+        // Control: steady-state refresh with no changes does NOT spuriously invalidate shaders.
+        let _ = state.refresh_assets();
+        assert_eq!(invalidations.load(Ordering::SeqCst), 2);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -10607,6 +10832,8 @@ mod tests {
             yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
+            startup_time: std::time::SystemTime::now(),
+            shader_sources_fingerprint: RwLock::new(None),
             builtin_shader_roots: Vec::new(),
             builtin_shaders: RwLock::new(None),
             audio_importer: RwLock::new(AudioImporter::default()),

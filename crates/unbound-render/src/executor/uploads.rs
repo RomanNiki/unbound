@@ -1404,4 +1404,33 @@ impl UnityRenderer {
             self.evict_texture_groups(handle);
         }
     }
+
+    /// Rescans shader roots, clears compiled graphics/compute shader and program bind-group caches,
+    /// and re-resolves all live GPU materials so newly imported or modified shaders take effect
+    /// immediately without restarting the process.
+    pub fn invalidate_shaders(&mut self) {
+        self.shaders.resolver.reload_shaders();
+        self.shaders.compiled.invalidate_shaders();
+        self.shaders.error_program = None;
+        self.shaders.kernels.clear();
+        self.shaders.program_texture_groups.clear();
+        self.shaders.program_buffer_groups.clear();
+        self.shaders.fast_buffer_bgs.clear();
+        self.shaders.texture_group_epoch = self.shaders.texture_group_epoch.wrapping_add(1);
+        self.shaders.buffer_group_epoch = self.shaders.buffer_group_epoch.wrapping_add(1);
+        self.frame.warned.retain(|key| {
+            !matches!(
+                key.kind(),
+                WarnKind::ShaderPassError | WarnKind::ShaderPassMissing
+            )
+        });
+        let handles: Vec<u64> = self.resources.materials.keys().copied().collect();
+        for handle in handles {
+            let material = self.resources.materials[&handle].resolved.material.clone();
+            let resolved = self.shaders.resolver.resolve(&material);
+            self.resources
+                .materials
+                .insert(handle, GpuMaterial::new(resolved));
+        }
+    }
 }

@@ -244,6 +244,18 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Drops cached shader and compute declaration answers after live `.shader`,
+        /// `.cginc`, `.hlsl`, or `.compute` asset changes so subsequent queries read the updated
+        /// host declarations immediately.</summary>
+        internal static void InvalidateCache()
+        {
+            lock (s_Lock)
+            {
+                s_Kept.Clear();
+                s_Recent.Clear();
+            }
+        }
+
         /// <summary>A shader's declarations when they were read and kept already (null otherwise):
         /// nothing is asked.</summary>
         internal static ShaderDeclarations Kept(UnityEngine.Shader shader)

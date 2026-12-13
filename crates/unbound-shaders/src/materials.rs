@@ -344,6 +344,13 @@ impl Resolver {
         self.index.set_pipeline(tag)
     }
 
+    /// Rescans shader roots and clears cached parsed ShaderLab state and one-shot missing-shader
+    /// warnings so shaders added or edited during a live session resolve immediately.
+    pub fn reload_shaders(&mut self) {
+        self.index.reload();
+        self.logged.clear();
+    }
+
     /// The SubShader a shader draws with under the active pipeline (after its fallbacks; the
     /// error shader's when none), as JSON: `{ shader, found, known, tags, passes: [{ name, tags,
     /// lighting }] }`. `known`: the renderer has the shader's source, whatever it draws now.

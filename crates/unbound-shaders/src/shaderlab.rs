@@ -3012,6 +3012,9 @@ pub struct ShaderIndex {
     /// Recognizes a project's per-project Unbound directory (`unbound_project::is_unbound_dir`)
     /// so its [`GENERATED_SHADERS`] child is scanned and refreshed as a live generated root.
     is_unbound_dir: Option<fn(&Path) -> bool>,
+    /// Roots originally passed to [`Self::scan_with`], retained so live asset refreshes can
+    /// re-index added, modified, or removed `.shader` files without restarting the process.
+    roots: Vec<PathBuf>,
     /// In-memory stripped ShaderLab texts loaded from a precompiled mobile shader bundle.
     in_memory: HashMap<PathBuf, String>,
 }
@@ -3075,18 +3078,42 @@ impl ShaderIndex {
         let mut index = ShaderIndex {
             rules,
             is_unbound_dir,
+            roots: roots.to_vec(),
             ..Default::default()
         };
-        for root in roots {
-            if index.is_generated_root(root) {
-                index.scan_generated(root);
-                index.live.push((root.clone(), modified(root)));
-            } else {
-                scan_dir(root, &mut index.files);
-            }
-        }
+        index.scan_configured_roots();
         tracing::debug!("indexed {} project shaders", index.files.len());
         index
+    }
+
+    /// Rescans all configured disk roots and clears parsed ShaderLab caches so newly imported,
+    /// replaced, or deleted `.shader` files take effect immediately in a running session.
+    pub fn reload(&mut self) {
+        if self.roots.is_empty() && !self.in_memory.is_empty() {
+            return;
+        }
+        self.files.clear();
+        self.aliases.clear();
+        self.parsed.clear();
+        self.raw_parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.live.clear();
+        self.scan_configured_roots();
+        tracing::debug!("reloaded {} project shaders", self.files.len());
+    }
+
+    fn scan_configured_roots(&mut self) {
+        let roots = self.roots.clone();
+        for root in &roots {
+            if self.is_generated_root(root) {
+                self.scan_generated(root);
+                self.live.push((root.clone(), modified(root)));
+            } else {
+                scan_dir(root, &mut self.files);
+            }
+        }
     }
 
     /// Builds an in-memory shader index from `(shader_name, virtual_path, stripped_shaderlab)`
@@ -3198,6 +3225,8 @@ impl ShaderIndex {
     /// Clones the scanned file index (`files`, `aliases`, `live`, `rules`) and indexes additional
     /// lower-priority roots (`extra_roots`) without re-walking the original roots.
     pub fn clone_scanned_with_extra_roots(&self, extra_roots: &[PathBuf]) -> ShaderIndex {
+        let mut roots = self.roots.clone();
+        roots.extend_from_slice(extra_roots);
         let mut index = ShaderIndex {
             files: self.files.clone(),
             aliases: self.aliases.clone(),
@@ -3207,6 +3236,7 @@ impl ShaderIndex {
             live: self.live.clone(),
             rules: self.rules,
             is_unbound_dir: self.is_unbound_dir,
+            roots,
             in_memory: self.in_memory.clone(),
         };
         // Refresh live GeneratedShaders roots before scanning lower-priority extra roots so a

@@ -24,6 +24,14 @@ namespace Unbound.Runtime
         internal static Func<string, string> s_CallForTests;
         internal static void ResetForTests() { s_Cache.Clear(); s_CallForTests = null; s_Generation++; }
 
+        /// <summary>Drops cached shader pass lookups and bumps <see cref="s_Generation"/> so live
+        /// <see cref="Shader"/> instances re-query updated pass metadata on next use.</summary>
+        internal static void InvalidateCache()
+        {
+            s_Cache.Clear();
+            s_Generation++;
+        }
+
         /// <summary>Counts clears of the cache: a shader's own copy of its info (Shader.PassInfo)
         /// is stale once it changes.</summary>
         internal static int s_Generation;

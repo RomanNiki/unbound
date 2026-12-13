@@ -614,6 +614,26 @@ impl ShaderDeclarations {
         }
     }
 
+    /// Drops project shader/include indices and in-memory declaration, pass, and compiler caches
+    /// so newly imported, replaced, or deleted `.shader`/`.cginc`/`.hlsl`/`.compute` files take
+    /// effect immediately on the next query without restarting the process.
+    pub fn invalidate(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.project = None;
+        state.passes_resolver = None;
+        if let Some(compiler) = state.compiler.as_mut() {
+            compiler.clear_caches();
+        }
+        state.file_hashes.clear();
+        state.shader_decl_mem.clear();
+        state.shader_passes_mem.clear();
+        state.kernel_threads_mem.clear();
+        state.warned.clear();
+    }
+
     /// Creates lazy shader declaration inputs for `project` and build `target` without reading,
     /// downloading, or creating files.
     pub fn for_project(project: &unbound_project::Project, target: &str) -> ShaderDeclarations {
