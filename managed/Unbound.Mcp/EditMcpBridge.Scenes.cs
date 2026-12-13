@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -312,55 +315,400 @@ namespace Unbound.Mcp
             };
         }
 
+        static readonly MemoryStream s_HierarchyJsonScratch = new MemoryStream(65536);
+        static readonly PrefabUtility.PrefabHierarchyCache s_HierarchyPrefabCache = new PrefabUtility.PrefabHierarchyCache();
+        static readonly Dictionary<Type, (string FullName, string ShortName)> s_HierarchyTypeNames = new Dictionary<Type, (string, string)>();
+
+        static string[] CaptureLayerNames()
+        {
+            var names = new string[32];
+            for (int i = 0; i < 32; i++)
+                names[i] = LayerMask.LayerToName(i) ?? "";
+            return names;
+        }
+
+        static string ResolveSceneGuidString(SceneData scene)
+        {
+            if (scene == null || string.IsNullOrEmpty(scene.Path)) return null;
+            var raw = AssetDatabase.AssetPathToGUID(scene.Path);
+            return string.IsNullOrEmpty(raw) ? null : new GUID(raw).ToString();
+        }
+
+        static string ResolveSceneLabel(SceneData scene) => scene?.Path ?? scene?.Name ?? "";
+
+        static (string FullName, string ShortName) GetCachedTypeNames(Type ct)
+        {
+            if (!s_HierarchyTypeNames.TryGetValue(ct, out var names))
+            {
+                string shortName = ct.Name;
+                names = (ct.FullName ?? shortName, shortName);
+                s_HierarchyTypeNames[ct] = names;
+            }
+            return names;
+        }
+
+        static void WriteHandleProperty(Utf8JsonWriter w, string propName, string prefix, long gen, int instanceId)
+        {
+            Span<char> buf = stackalloc char[64];
+            prefix.AsSpan().CopyTo(buf);
+            int pos = prefix.Length;
+            buf[pos++] = ':';
+            gen.TryFormat(buf.Slice(pos), out int genLen, default, CultureInfo.InvariantCulture);
+            pos += genLen;
+            buf[pos++] = ':';
+            instanceId.TryFormat(buf.Slice(pos), out int idLen, default, CultureInfo.InvariantCulture);
+            pos += idLen;
+            w.WriteString(propName, buf.Slice(0, pos));
+        }
+
+        static void WriteGlobalObjectIdProperty(
+            Utf8JsonWriter w,
+            Object obj,
+            SceneData sceneData,
+            bool sceneIsInLoaded,
+            string sceneGuidStr)
+        {
+            if (obj == null || obj.m_Destroyed)
+            {
+                w.WriteNull("globalObjectId");
+                return;
+            }
+            if (!AssetDatabaseRuntime.TryGetLocation(obj, out _, out _))
+            {
+                if (sceneIsInLoaded && sceneData != null && sceneData.FileIds.TryGetValue(obj, out long fileId))
+                {
+                    if (!string.IsNullOrEmpty(sceneGuidStr))
+                    {
+                        Span<char> buf = stackalloc char[128];
+                        ReadOnlySpan<char> head = "GlobalObjectId_V1-2-";
+                        head.CopyTo(buf);
+                        int pos = head.Length;
+                        sceneGuidStr.AsSpan().CopyTo(buf.Slice(pos));
+                        pos += sceneGuidStr.Length;
+                        buf[pos++] = '-';
+                        unchecked((ulong)fileId).TryFormat(buf.Slice(pos), out int fidLen, default, CultureInfo.InvariantCulture);
+                        pos += fidLen;
+                        buf[pos++] = '-';
+                        buf[pos++] = '0';
+                        w.WriteString("globalObjectId", buf.Slice(0, pos));
+                    }
+                    else
+                    {
+                        w.WriteNull("globalObjectId");
+                    }
+                    return;
+                }
+                if (SceneRegistry.Loaded.Count <= 1)
+                {
+                    w.WriteNull("globalObjectId");
+                    return;
+                }
+            }
+            string gid = TryGlobalIdString(obj);
+            if (gid == null) w.WriteNull("globalObjectId");
+            else w.WriteString("globalObjectId", gid);
+        }
+
+        static void WriteGameObjectNodeJson(
+            Utf8JsonWriter w,
+            GameObject go,
+            int depth,
+            int maxDepth,
+            bool includeComponents,
+            long sessionGen,
+            string parentPath,
+            string sceneLabel,
+            SceneData sceneData,
+            bool sceneIsInLoaded,
+            string sceneGuidStr,
+            bool parentActiveInHierarchy,
+            int siblingIndex,
+            string[] layerNames)
+        {
+            string name = go.m_Name ?? "";
+            string path = parentPath == null ? name : string.Concat(parentPath, "/", name);
+            bool activeSelf = go.m_IsActive;
+            bool activeInHierarchy = parentActiveInHierarchy && !go.m_IsPrefabAsset && activeSelf && !go.m_AwaitingSceneAwake;
+
+            s_HierarchyPrefabCache.Resolve(go, out bool isPrefabInst, out bool isPrefabRoot, out string prefabAssetPath);
+
+            w.WriteStartObject();
+            WriteHandleProperty(w, "id", "go", sessionGen, go.m_InstanceID);
+            w.WriteNumber("instanceId", go.m_InstanceID);
+            WriteGlobalObjectIdProperty(w, go, sceneData, sceneIsInLoaded, sceneGuidStr);
+            w.WriteString("name", name);
+            w.WriteString("path", path);
+            w.WriteString("scene", sceneLabel);
+            w.WriteBoolean("activeSelf", activeSelf);
+            w.WriteBoolean("activeInHierarchy", activeInHierarchy);
+            w.WriteString("tag", go.m_Tag ?? "Untagged");
+            int layer = go.m_Layer;
+            w.WriteNumber("layer", layer);
+            string layerName = (uint)layer < 32u ? layerNames[layer] : (LayerMask.LayerToName(layer) ?? "");
+            w.WriteString("layerName", layerName);
+            w.WriteNumber("siblingIndex", siblingIndex);
+
+            if (includeComponents)
+            {
+                w.WriteStartArray("components");
+                var comps = go.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var c = comps[i];
+                    if (c == null || c.m_Destroyed) continue;
+                    var (fullType, shortType) = GetCachedTypeNames(c.GetType());
+                    w.WriteStartObject();
+                    WriteHandleProperty(w, "id", "comp", sessionGen, c.m_InstanceID);
+                    w.WriteNumber("instanceId", c.m_InstanceID);
+                    WriteGlobalObjectIdProperty(w, c, sceneData, sceneIsInLoaded, sceneGuidStr);
+                    w.WriteString("type", fullType);
+                    w.WriteString("shortType", shortType);
+                    w.WriteNumber("index", i);
+                    if (c is Behaviour b) w.WriteBoolean("enabled", b.m_Enabled);
+                    else if (c is Renderer r) w.WriteBoolean("enabled", r.m_Enabled);
+                    else if (c is Collider col) w.WriteBoolean("enabled", col.m_Enabled);
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+            }
+
+            w.WriteStartObject("prefab");
+            w.WriteBoolean("isPrefabInstance", isPrefabInst);
+            w.WriteBoolean("isPrefabRoot", isPrefabRoot);
+            if (prefabAssetPath == null) w.WriteNull("prefabAssetPath");
+            else w.WriteString("prefabAssetPath", prefabAssetPath);
+            w.WriteEndObject();
+
+            w.WriteStartArray("children");
+            if (depth < maxDepth)
+            {
+                var children = go.m_Transform.m_Children;
+                for (int i = 0; i < children.Count; i++)
+                {
+                    var childGo = children[i].m_GameObject;
+                    if (childGo == null || childGo.m_Destroyed) continue;
+                    WriteGameObjectNodeJson(
+                        w,
+                        childGo,
+                        depth + 1,
+                        maxDepth,
+                        includeComponents,
+                        sessionGen,
+                        path,
+                        sceneLabel,
+                        sceneData,
+                        sceneIsInLoaded,
+                        sceneGuidStr,
+                        activeInHierarchy,
+                        i,
+                        layerNames);
+                }
+            }
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+
+        static string HandleSceneHierarchyResponse(JsonElement args)
+        {
+            MainThreadCheck.EnsureRunningOnMainThread();
+            string sceneArg = GetString(args, "scene");
+            string rootId = GetString(args, "rootId");
+            int maxDepth = GetInt(args, "maxDepth") ?? int.MaxValue;
+            bool includeComponents = GetBool(args, "includeComponents") ?? true;
+
+            long sessionGen = EditorSession.SessionGeneration;
+            var layerNames = CaptureLayerNames();
+            s_HierarchyPrefabCache.Clear();
+            s_HierarchyTypeNames.Clear();
+
+            try
+            {
+                if (!string.IsNullOrEmpty(rootId))
+                {
+                    var rootGo = RequireGameObject(rootId, "rootId");
+                    var rootScene = SceneRegistry.Get(rootGo.m_Scene);
+                    bool inLoaded = rootScene != null && SceneRegistry.Loaded.Contains(rootScene);
+                    string sceneLabel = ResolveSceneLabel(rootScene);
+                    string sceneGuidStr = inLoaded ? ResolveSceneGuidString(rootScene) : null;
+                    var parentTr = rootGo.m_Transform?.m_Parent;
+                    string parentPath = parentTr != null ? HierarchyPath(parentTr) : null;
+                    bool parentActive = parentTr == null || parentTr.m_GameObject.ActiveInHierarchyNoThrow;
+                    int siblingIndex = rootGo.m_Transform.GetSiblingIndex();
+
+                    s_HierarchyJsonScratch.SetLength(0);
+                    using (var w = new Utf8JsonWriter(s_HierarchyJsonScratch))
+                    {
+                        w.WriteStartObject();
+                        w.WriteBoolean("ok", true);
+                        w.WriteStartObject("result");
+                        w.WriteNumber("sessionGeneration", sessionGen);
+                        w.WritePropertyName("root");
+                        WriteGameObjectNodeJson(
+                            w,
+                            rootGo,
+                            0,
+                            maxDepth,
+                            includeComponents,
+                            sessionGen,
+                            parentPath,
+                            sceneLabel,
+                            rootScene,
+                            inLoaded,
+                            sceneGuidStr,
+                            parentActive,
+                            siblingIndex,
+                            layerNames);
+                        w.WriteEndObject();
+                        w.WriteEndObject();
+                    }
+                    return Encoding.UTF8.GetString(s_HierarchyJsonScratch.GetBuffer(), 0, (int)s_HierarchyJsonScratch.Length);
+                }
+
+                List<SceneData> targetScenes;
+                if (string.IsNullOrEmpty(sceneArg))
+                {
+                    var loaded = SceneRegistry.Loaded;
+                    targetScenes = new List<SceneData>(loaded.Count);
+                    for (int i = 0; i < loaded.Count; i++)
+                    {
+                        var s = loaded[i];
+                        if (s != null && !SceneRegistry.IsDontDestroyOnLoad(s))
+                            targetScenes.Add(s);
+                    }
+                }
+                else
+                {
+                    targetScenes = new List<SceneData>(1) { ResolveScene(sceneArg, requireLoaded: false) };
+                }
+
+                s_HierarchyJsonScratch.SetLength(0);
+                using (var w = new Utf8JsonWriter(s_HierarchyJsonScratch))
+                {
+                    w.WriteStartObject();
+                    w.WriteBoolean("ok", true);
+                    w.WriteStartObject("result");
+                    w.WriteNumber("sessionGeneration", sessionGen);
+                    w.WriteStartArray("scenes");
+                    for (int si = 0; si < targetScenes.Count; si++)
+                    {
+                        var s = targetScenes[si];
+                        w.WriteStartObject();
+                        w.WriteString("name", s.Name ?? "");
+                        w.WriteString("path", s.Path ?? "");
+                        w.WriteBoolean("isLoaded", s.IsLoaded);
+                        w.WriteBoolean("isDirty", s.IsDirty);
+                        w.WriteBoolean("isActive", ReferenceEquals(s, SceneRegistry.Active));
+                        w.WriteStartArray("roots");
+                        if (s.IsLoaded)
+                        {
+                            string sceneLabel = ResolveSceneLabel(s);
+                            bool inLoaded = SceneRegistry.Loaded.Contains(s);
+                            string sceneGuidStr = inLoaded ? ResolveSceneGuidString(s) : null;
+                            for (int r = 0; r < s.Roots.Count; r++)
+                            {
+                                var root = s.Roots[r];
+                                if (root == null || root.m_Destroyed) continue;
+                                WriteGameObjectNodeJson(
+                                    w,
+                                    root,
+                                    0,
+                                    maxDepth,
+                                    includeComponents,
+                                    sessionGen,
+                                    parentPath: null,
+                                    sceneLabel,
+                                    s,
+                                    inLoaded,
+                                    sceneGuidStr,
+                                    parentActiveInHierarchy: true,
+                                    siblingIndex: r,
+                                    layerNames);
+                            }
+                        }
+                        w.WriteEndArray();
+                        w.WriteEndObject();
+                    }
+                    w.WriteEndArray();
+                    w.WriteEndObject();
+                    w.WriteEndObject();
+                }
+                return Encoding.UTF8.GetString(s_HierarchyJsonScratch.GetBuffer(), 0, (int)s_HierarchyJsonScratch.Length);
+            }
+            finally
+            {
+                // Release Type and PrefabInstanceData references so collectible game domains can unload cleanly.
+                s_HierarchyTypeNames.Clear();
+                s_HierarchyPrefabCache.Clear();
+            }
+        }
+
         static JsonNode HandleSceneHierarchy(JsonElement args)
         {
             string sceneArg = GetString(args, "scene");
             string rootId = GetString(args, "rootId");
             int maxDepth = GetInt(args, "maxDepth") ?? int.MaxValue;
             bool includeComponents = GetBool(args, "includeComponents") ?? true;
-
-            if (!string.IsNullOrEmpty(rootId))
+            var layerNames = CaptureLayerNames();
+            s_HierarchyPrefabCache.Clear();
+            try
             {
-                var rootGo = RequireGameObject(rootId, "rootId");
+                if (!string.IsNullOrEmpty(rootId))
+                {
+                    var rootGo = RequireGameObject(rootId, "rootId");
+                    var rootScene = SceneRegistry.Get(rootGo.m_Scene);
+                    var parentTr = rootGo.m_Transform?.m_Parent;
+                    string parentPath = parentTr != null ? HierarchyPath(parentTr) : null;
+                    bool parentActive = parentTr == null || parentTr.m_GameObject.ActiveInHierarchyNoThrow;
+                    return new JsonObject
+                    {
+                        ["sessionGeneration"] = EditorSession.SessionGeneration,
+                        ["root"] = SerializeGameObjectNode(
+                            rootGo, 0, maxDepth, includeComponents, parentPath, ResolveSceneLabel(rootScene),
+                            parentActive, rootGo.m_Transform.GetSiblingIndex(), layerNames, s_HierarchyPrefabCache),
+                    };
+                }
+
+                var scenesArr = new JsonArray();
+                IEnumerable<SceneData> targetScenes = string.IsNullOrEmpty(sceneArg)
+                    ? SceneRegistry.Loaded.Where(s => s != null && !SceneRegistry.IsDontDestroyOnLoad(s))
+                    : new[] { ResolveScene(sceneArg, requireLoaded: false) };
+
+                foreach (var s in targetScenes)
+                {
+                    var rootsArr = new JsonArray();
+                    if (s.IsLoaded)
+                    {
+                        string sceneLabel = ResolveSceneLabel(s);
+                        for (int r = 0; r < s.Roots.Count; r++)
+                        {
+                            var root = s.Roots[r];
+                            if (root == null || root.m_Destroyed) continue;
+                            rootsArr.Add(SerializeGameObjectNode(
+                                root, 0, maxDepth, includeComponents, parentPath: null, sceneLabel,
+                                parentActiveInHierarchy: true, siblingIndex: r, layerNames, s_HierarchyPrefabCache));
+                        }
+                    }
+                    scenesArr.Add(new JsonObject
+                    {
+                        ["name"] = s.Name ?? "",
+                        ["path"] = s.Path ?? "",
+                        ["isLoaded"] = s.IsLoaded,
+                        ["isDirty"] = s.IsDirty,
+                        ["isActive"] = ReferenceEquals(s, SceneRegistry.Active),
+                        ["roots"] = rootsArr,
+                    });
+                }
+
                 return new JsonObject
                 {
                     ["sessionGeneration"] = EditorSession.SessionGeneration,
-                    ["root"] = SerializeGameObjectNode(rootGo, 0, maxDepth, includeComponents),
+                    ["scenes"] = scenesArr,
                 };
             }
-
-            var scenesArr = new JsonArray();
-            IEnumerable<SceneData> targetScenes = string.IsNullOrEmpty(sceneArg)
-                ? SceneRegistry.Loaded.Where(s => s != null && !SceneRegistry.IsDontDestroyOnLoad(s))
-                : new[] { ResolveScene(sceneArg, requireLoaded: false) };
-
-            foreach (var s in targetScenes)
+            finally
             {
-                var rootsArr = new JsonArray();
-                if (s.IsLoaded)
-                {
-                    foreach (var root in s.Roots)
-                    {
-                        if (root == null || root.m_Destroyed) continue;
-                        rootsArr.Add(SerializeGameObjectNode(root, 0, maxDepth, includeComponents));
-                    }
-                }
-                scenesArr.Add(new JsonObject
-                {
-                    ["name"] = s.Name ?? "",
-                    ["path"] = s.Path ?? "",
-                    ["isLoaded"] = s.IsLoaded,
-                    ["isDirty"] = s.IsDirty,
-                    ["isActive"] = ReferenceEquals(s, SceneRegistry.Active),
-                    ["roots"] = rootsArr,
-                });
+                s_HierarchyPrefabCache.Clear();
             }
-
-            return new JsonObject
-            {
-                ["sessionGeneration"] = EditorSession.SessionGeneration,
-                ["scenes"] = scenesArr,
-            };
         }
 
         static JsonNode HandleSceneFind(JsonElement args)
@@ -398,22 +746,36 @@ namespace Unbound.Mcp
                 : new[] { ResolveScene(sceneArg, requireLoaded: true) };
 
             var matches = new List<GameObject>();
-            void Visit(Transform t, int depth)
+            bool needPath = !string.IsNullOrEmpty(pathFilter);
+            string pathSuffix = needPath ? "/" + pathFilter : null;
+            s_HierarchyPrefabCache.Clear();
+            void Visit(Transform t, int depth, string parentPath)
             {
                 var go = t.m_GameObject;
                 if (go == null || go.m_Destroyed) return;
-                if (MatchesFilter(go, nameFilter, matchMode, nameRegex, pathFilter, tagFilter, layerFilter, compTypeFilter, resolvedCompType, prefabFilter))
+                string curPath = needPath
+                    ? (parentPath == null ? (go.m_Name ?? "") : string.Concat(parentPath, "/", go.m_Name ?? ""))
+                    : null;
+                if (MatchesFilter(go, nameFilter, matchMode, nameRegex, pathFilter, pathSuffix, curPath, tagFilter, layerFilter, compTypeFilter, resolvedCompType, prefabFilter, s_HierarchyPrefabCache))
                     matches.Add(go);
                 if (depth < maxDepth)
                 {
                     for (int i = 0; i < t.m_Children.Count; i++)
-                        Visit(t.m_Children[i], depth + 1);
+                        Visit(t.m_Children[i], depth + 1, curPath);
                 }
             }
 
-            foreach (var s in scenes)
-                foreach (var root in s.Roots)
-                    if (root != null && !root.m_Destroyed) Visit(root.m_Transform, 0);
+            s_HierarchyPrefabCache.Clear();
+            try
+            {
+                foreach (var s in scenes)
+                    foreach (var root in s.Roots)
+                        if (root != null && !root.m_Destroyed) Visit(root.m_Transform, 0, null);
+            }
+            finally
+            {
+                s_HierarchyPrefabCache.Clear();
+            }
 
             var page = new JsonArray();
             int end = Math.Min(matches.Count, offset + limit);
@@ -436,11 +798,14 @@ namespace Unbound.Mcp
             string matchMode,
             Regex nameRegex,
             string pathFilter,
+            string pathSuffix,
+            string currentPath,
             string tagFilter,
             int? layerFilter,
             string compTypeFilter,
             Type resolvedCompType,
-            string prefabFilter)
+            string prefabFilter,
+            PrefabUtility.PrefabHierarchyCache prefabCache)
         {
             if (!string.IsNullOrEmpty(nameFilter))
             {
@@ -454,9 +819,9 @@ namespace Unbound.Mcp
             }
             if (!string.IsNullOrEmpty(pathFilter))
             {
-                var p = HierarchyPath(go.m_Transform);
+                var p = currentPath ?? HierarchyPath(go.m_Transform);
                 if (!string.Equals(p, pathFilter, StringComparison.Ordinal)
-                    && !p.EndsWith("/" + pathFilter, StringComparison.Ordinal))
+                    && !p.EndsWith(pathSuffix, StringComparison.Ordinal))
                     return false;
             }
             if (!string.IsNullOrEmpty(tagFilter) && !string.Equals(go.m_Tag, tagFilter, StringComparison.Ordinal))
@@ -483,7 +848,7 @@ namespace Unbound.Mcp
             }
             if (!string.IsNullOrEmpty(prefabFilter))
             {
-                var pPath = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go)?.Replace('\\', '/');
+                var pPath = prefabCache.ResolvePath(go, out _)?.Replace('\\', '/');
                 if (!string.Equals(pPath, prefabFilter, StringComparison.OrdinalIgnoreCase))
                     return false;
             }
@@ -507,48 +872,103 @@ namespace Unbound.Mcp
             };
         }
 
-        internal static JsonObject SerializeGameObjectSummary(GameObject go)
+        internal static JsonObject SerializeGameObjectSummary(GameObject go) =>
+            SerializeGameObjectSummary(go, includeComponents: true, pathOverride: null, sceneLabelOverride: null,
+                activeInHierarchyOverride: null, siblingIndexOverride: null, layerNames: null, prefabCache: null);
+
+        static JsonObject SerializeGameObjectSummary(
+            GameObject go,
+            bool includeComponents,
+            string pathOverride,
+            string sceneLabelOverride,
+            bool? activeInHierarchyOverride,
+            int? siblingIndexOverride,
+            string[] layerNames,
+            PrefabUtility.PrefabHierarchyCache prefabCache)
         {
-            var comps = new JsonArray();
-            for (int i = 0; i < go.m_Components.Count; i++)
+            bool isPrefabInst;
+            bool isPrefabRoot;
+            string prefabAssetPath;
+            if (prefabCache != null)
             {
-                var c = go.m_Components[i];
-                if (c == null || c.m_Destroyed) continue;
-                comps.Add(SerializeComponentSummary(c, i));
+                prefabCache.Resolve(go, out isPrefabInst, out isPrefabRoot, out prefabAssetPath);
+            }
+            else
+            {
+                isPrefabInst = PrefabUtility.IsPartOfPrefabInstance(go);
+                isPrefabRoot = PrefabUtility.IsAnyPrefabInstanceRoot(go);
+                prefabAssetPath = isPrefabInst ? PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go) : null;
             }
 
-            bool isPrefabInst = PrefabUtility.IsPartOfPrefabInstance(go);
-            bool isPrefabRoot = PrefabUtility.IsAnyPrefabInstanceRoot(go);
-            string prefabAssetPath = isPrefabInst ? PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go) : null;
+            string sceneLabel = sceneLabelOverride ?? ResolveSceneLabel(SceneRegistry.Get(go.m_Scene));
+            int layer = go.m_Layer;
+            string layerName = layerNames != null && (uint)layer < 32u
+                ? layerNames[layer]
+                : (LayerMask.LayerToName(layer) ?? "");
 
-            return new JsonObject
+            var node = new JsonObject
             {
                 ["id"] = MakeHandle(go),
                 ["instanceId"] = go.GetInstanceID(),
                 ["globalObjectId"] = TryGlobalIdString(go),
                 ["name"] = go.name ?? "",
-                ["path"] = HierarchyPath(go.m_Transform),
-                ["scene"] = SceneRegistry.Get(go.m_Scene)?.Path ?? SceneRegistry.Get(go.m_Scene)?.Name ?? "",
+                ["path"] = pathOverride ?? HierarchyPath(go.m_Transform),
+                ["scene"] = sceneLabel,
                 ["activeSelf"] = go.activeSelf,
-                ["activeInHierarchy"] = go.activeInHierarchy,
+                ["activeInHierarchy"] = activeInHierarchyOverride ?? go.activeInHierarchy,
                 ["tag"] = go.m_Tag ?? "Untagged",
-                ["layer"] = go.m_Layer,
-                ["layerName"] = LayerMask.LayerToName(go.m_Layer) ?? "",
-                ["siblingIndex"] = go.m_Transform.GetSiblingIndex(),
-                ["components"] = comps,
-                ["prefab"] = new JsonObject
-                {
-                    ["isPrefabInstance"] = isPrefabInst,
-                    ["isPrefabRoot"] = isPrefabRoot,
-                    ["prefabAssetPath"] = prefabAssetPath,
-                },
+                ["layer"] = layer,
+                ["layerName"] = layerName,
+                ["siblingIndex"] = siblingIndexOverride ?? go.m_Transform.GetSiblingIndex(),
             };
+            if (includeComponents)
+            {
+                var comps = new JsonArray();
+                for (int i = 0; i < go.m_Components.Count; i++)
+                {
+                    var c = go.m_Components[i];
+                    if (c == null || c.m_Destroyed) continue;
+                    comps.Add(SerializeComponentSummary(c, i));
+                }
+                node["components"] = comps;
+            }
+            node["prefab"] = new JsonObject
+            {
+                ["isPrefabInstance"] = isPrefabInst,
+                ["isPrefabRoot"] = isPrefabRoot,
+                ["prefabAssetPath"] = prefabAssetPath,
+            };
+            return node;
         }
 
         internal static JsonObject SerializeGameObjectNode(GameObject go, int depth, int maxDepth, bool includeComponents)
         {
-            var node = SerializeGameObjectSummary(go);
-            if (!includeComponents) node.Remove("components");
+            var scene = SceneRegistry.Get(go.m_Scene);
+            var parentTr = go.m_Transform?.m_Parent;
+            string parentPath = parentTr != null ? HierarchyPath(parentTr) : null;
+            bool parentActive = parentTr == null || parentTr.m_GameObject.ActiveInHierarchyNoThrow;
+            var cache = new PrefabUtility.PrefabHierarchyCache();
+            return SerializeGameObjectNode(
+                go, depth, maxDepth, includeComponents, parentPath, ResolveSceneLabel(scene),
+                parentActive, go.m_Transform.GetSiblingIndex(), CaptureLayerNames(), cache);
+        }
+
+        static JsonObject SerializeGameObjectNode(
+            GameObject go,
+            int depth,
+            int maxDepth,
+            bool includeComponents,
+            string parentPath,
+            string sceneLabel,
+            bool parentActiveInHierarchy,
+            int siblingIndex,
+            string[] layerNames,
+            PrefabUtility.PrefabHierarchyCache prefabCache)
+        {
+            string name = go.m_Name ?? "";
+            string path = parentPath == null ? name : string.Concat(parentPath, "/", name);
+            bool activeInHierarchy = parentActiveInHierarchy && !go.m_IsPrefabAsset && go.m_IsActive && !go.m_AwaitingSceneAwake;
+            var node = SerializeGameObjectSummary(go, includeComponents, path, sceneLabel, activeInHierarchy, siblingIndex, layerNames, prefabCache);
             var children = new JsonArray();
             if (depth < maxDepth)
             {
@@ -556,7 +976,9 @@ namespace Unbound.Mcp
                 {
                     var childGo = go.m_Transform.m_Children[i].m_GameObject;
                     if (childGo == null || childGo.m_Destroyed) continue;
-                    children.Add(SerializeGameObjectNode(childGo, depth + 1, maxDepth, includeComponents));
+                    children.Add(SerializeGameObjectNode(
+                        childGo, depth + 1, maxDepth, includeComponents, path, sceneLabel,
+                        activeInHierarchy, i, layerNames, prefabCache));
                 }
             }
             node["children"] = children;

@@ -68,6 +68,9 @@ namespace Unbound.Mcp
                 if (tool == "screenshot")
                     return HandleScreenshotResponse(args);
 
+                if (tool == "scene_hierarchy")
+                    return HandleSceneHierarchyResponse(args);
+
                 JsonNode result = Dispatch(tool, args);
                 var envelope = new JsonObject
                 {

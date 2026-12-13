@@ -117,14 +117,16 @@ namespace UnityEditor
             if (guid == null) return false;
             if (s_Kinds.ContainsKey(guid)) return true;
             if (AssetDatabaseRuntime.LoadedOrNull(guid) is LoadedFile loaded && loaded.MainObject != null && !loaded.MainObject.m_Destroyed) return true;
+            if (AssetDatabaseRuntime.InfoOverride == null && AssetDatabase.Lists(guid)) return true;
             try { return AssetDatabaseRuntime.Info(guid)?.Path is string path && path.Length > 0; }
             catch (Exception) { return false; }
         }
 
         /// <summary>An instance whose prefab is gone.</summary>
-        static bool Missing(Object o)
+        static bool Missing(Object o) => Missing(PrefabLinks.Of(o));
+
+        static bool Missing(PrefabLink link)
         {
-            var link = PrefabLinks.Of(o);
             if (link == null) return false;
             return link.Instance.SourceMissing || !Exists(link.Instance.SourceGuid ?? link.SourceGuid);
         }
@@ -222,17 +224,121 @@ namespace UnityEditor
         /// <summary>An instance's object whose source chain reaches a prefab's root.</summary>
         public static bool IsAnyPrefabInstanceRoot(GameObject gameObject)
         {
-            if (!InInstance(gameObject)) return false;
+            var link = PrefabLinks.Of(gameObject);
+            if (link == null) return false;
             // A missing prefab's instance has no source chain: its root is its topmost object.
-            if (Missing(gameObject))
+            if (Missing(link))
             {
-                var parent = gameObject.transform.parent;
-                return parent == null || PrefabLinks.Of(parent.m_GameObject)?.Instance != PrefabLinks.Of(gameObject).Instance;
+                var parent = gameObject.m_Transform?.m_Parent;
+                return parent == null || PrefabLinks.Of(parent.m_GameObject)?.Instance != link.Instance;
             }
-            Object current = gameObject;
-            for (int depth = 0; depth < 64 && (current = Source(current)) is GameObject source; depth++)
-                if (source.transform.parent == null) return true;
+            Object current = link.SourceGuid != null
+                ? AssetDatabaseRuntime.Load(link.SourceGuid, link.SourceFileId, typeof(GameObject))
+                : null;
+            for (int depth = 0; depth < 64 && current is GameObject source; depth++)
+            {
+                if (source.m_Transform?.m_Parent == null) return true;
+                current = Source(source);
+            }
             return false;
+        }
+
+        /// <summary>
+        /// Per-traversal lookup cache for hierarchy walks (<see cref="IsPartOfPrefabInstance"/>,
+        /// <see cref="IsAnyPrefabInstanceRoot"/>, <see cref="GetPrefabAssetPathOfNearestInstanceRoot"/>).
+        /// For non-asset, non-missing scene prefab instances, both root status and nearest asset path
+        /// depend solely on <c>(link.SourceGuid, link.SourceFileId)</c>, reducing O(N * chainDepth)
+        /// repeated prefab-asset walks to O(unique prefab nodes) with identical semantics across nested
+        /// prefabs, prefab variants, added GameObject overrides, and missing prefabs.
+        /// </summary>
+        internal sealed class PrefabHierarchyCache
+        {
+            readonly Dictionary<(string SourceGuid, long SourceFileId), string> m_Paths = new();
+            readonly Dictionary<(string SourceGuid, long SourceFileId), bool> m_Roots = new();
+            readonly Dictionary<PrefabInstanceData, bool> m_MissingInstances = new(ReferenceEqualityComparer.Instance);
+
+            internal void Clear()
+            {
+                m_Paths.Clear();
+                m_Roots.Clear();
+                m_MissingInstances.Clear();
+            }
+
+            bool IsMissingInstance(PrefabLink link)
+            {
+                if (m_MissingInstances.TryGetValue(link.Instance, out bool missing))
+                    return missing;
+                missing = Missing(link);
+                m_MissingInstances[link.Instance] = missing;
+                return missing;
+            }
+
+            internal string ResolvePath(GameObject go, out bool isPrefabInstance)
+            {
+                if (go == null)
+                {
+                    isPrefabInstance = false;
+                    return "";
+                }
+                var link = PrefabLinks.Of(go);
+                isPrefabInstance = link != null;
+                if (go.m_IsPrefabAsset)
+                    return GetPrefabAssetPathOfNearestInstanceRoot(go);
+                if (link == null)
+                    return "";
+                if (IsMissingInstance(link) || link.SourceGuid == null)
+                    return GetPrefabAssetPathOfNearestInstanceRoot(go);
+                var key = (link.SourceGuid, link.SourceFileId);
+                if (!m_Paths.TryGetValue(key, out string path))
+                {
+                    path = GetPrefabAssetPathOfNearestInstanceRoot(go);
+                    m_Paths[key] = path;
+                }
+                return path;
+            }
+
+            internal void Resolve(GameObject go, out bool isPrefabInstance, out bool isPrefabRoot, out string prefabAssetPath)
+            {
+                if (go == null)
+                {
+                    isPrefabInstance = false;
+                    isPrefabRoot = false;
+                    prefabAssetPath = null;
+                    return;
+                }
+                var link = PrefabLinks.Of(go);
+                isPrefabInstance = link != null;
+                if (!isPrefabInstance)
+                {
+                    isPrefabRoot = false;
+                    prefabAssetPath = null;
+                    return;
+                }
+                if (go.m_IsPrefabAsset)
+                {
+                    isPrefabRoot = IsAnyPrefabInstanceRoot(go);
+                    prefabAssetPath = GetPrefabAssetPathOfNearestInstanceRoot(go);
+                    return;
+                }
+                if (IsMissingInstance(link) || link.SourceGuid == null)
+                {
+                    var parent = go.m_Transform?.m_Parent;
+                    isPrefabRoot = parent == null || PrefabLinks.Of(parent.m_GameObject)?.Instance != link.Instance;
+                    prefabAssetPath = GetPrefabAssetPathOfNearestInstanceRoot(go);
+                    return;
+                }
+                var key = (link.SourceGuid, link.SourceFileId);
+                if (!m_Roots.TryGetValue(key, out isPrefabRoot))
+                {
+                    isPrefabRoot = IsAnyPrefabInstanceRoot(go);
+                    m_Roots[key] = isPrefabRoot;
+                }
+                if (!m_Paths.TryGetValue(key, out prefabAssetPath))
+                {
+                    prefabAssetPath = GetPrefabAssetPathOfNearestInstanceRoot(go);
+                    m_Paths[key] = prefabAssetPath;
+                }
+            }
         }
 
         public static bool IsOutermostPrefabInstanceRoot(GameObject gameObject) =>
