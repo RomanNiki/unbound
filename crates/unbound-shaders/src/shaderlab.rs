@@ -730,6 +730,11 @@ impl PassInfo {
                 self.light_mode(),
                 LightMode::ForwardBase | LightMode::ForwardAdd
             )
+            && !self
+                .states
+                .tags
+                .get("LightMode")
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("ShadowCaster"))
     }
 
     /// Whether the pass runs on the device its programs call `renderer` (`glcore`, `vulkan`,
@@ -1887,6 +1892,14 @@ fn surface_states(code: &str) -> States {
             if option.starts_with("decal") {
                 states.offset = Some([Value::Num(-1.0), Value::Num(-1.0)]);
             }
+        } else if option
+            .strip_prefix("alphatest:")
+            .is_some_and(|v| !v.is_empty())
+        {
+            // Unity's generated cutout pass preserves destination alpha (`ColorMask RGB`),
+            // even when combined with `keepalpha` (matches Unity 6000.0.71f1,
+            // tests/projects/surfaceshaderoptions).
+            states.color_mask = Some(word("RGB"));
         }
     }
     states.tags.insert("LightMode".into(), "ForwardBase".into());
@@ -1907,6 +1920,18 @@ fn surface_add_states(code: &str) -> Option<States> {
         matches!(w.as_str(), "alpha:fade" | "alpha:blend" | "decal:blend")
             || (!physical && matches!(w.as_str(), "alpha" | "alpha:auto"))
     });
+    let rgb_mask = words.iter().skip(2).any(|w| {
+        matches!(
+            w.as_str(),
+            "alpha"
+                | "alpha:auto"
+                | "alpha:fade"
+                | "alpha:blend"
+                | "alpha:premul"
+                | "decal:blend"
+                | "decal:add"
+        ) || w.strip_prefix("alphatest:").is_some_and(|v| !v.is_empty())
+    });
     let mut states = States::default();
     states.blend = Some(if fade {
         vec![word("SrcAlpha"), word("One")]
@@ -1914,8 +1939,24 @@ fn surface_add_states(code: &str) -> Option<States> {
         vec![word("One"), word("One")]
     });
     states.zwrite = Some(word("Off"));
+    if rgb_mask {
+        states.color_mask = Some(word("RGB"));
+    }
     states.tags.insert("LightMode".into(), "ForwardAdd".into());
     Some(states)
+}
+
+/// The states of a surface shader's generated `ShadowCaster` pass (`addshadow`): depth writes on
+/// and `LEqual` depth test, matching Unity 6000.0.71f1 even when the SubShader sets `ZWrite Off`.
+fn surface_shadow_states() -> States {
+    let word = |w: &str| Value::Word(w.into());
+    let mut states = States::default();
+    states.zwrite = Some(word("On"));
+    states.ztest = Some(word("LEqual"));
+    states
+        .tags
+        .insert("LightMode".into(), "ShadowCaster".into());
+    states
 }
 
 /// A ShaderLab command as Unbound matches it: Unity reads them case-insensitively (the screen-space
@@ -2487,6 +2528,7 @@ impl Parser<'_> {
                                     "ForwardAdd" => {
                                         surface_add_states(&program.code).unwrap_or_default()
                                     }
+                                    "ShadowCaster" => surface_shadow_states(),
                                     _ => States::default(),
                                 };
                                 pass_states

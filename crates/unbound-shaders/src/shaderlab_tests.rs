@@ -658,12 +658,11 @@ Pass { Name "TAIL" Tags { "LightMode"="Always" } }
     assert_eq!(shader.forward_passes(), [0, 5]);
     assert!(!shader.passes[0].unsupported_surface_pass());
     assert!(!shader.passes[1].unsupported_surface_pass());
-    assert!(
-        shader.passes[2..5]
-            .iter()
-            .all(PassInfo::unsupported_surface_pass)
-    );
+    assert!(shader.passes[2].unsupported_surface_pass()); // DEFERRED
+    assert!(!shader.passes[3].unsupported_surface_pass()); // ShadowCaster
+    assert!(shader.passes[4].unsupported_surface_pass()); // Meta
     assert!(!shader.passes[5].unsupported_surface_pass());
+    assert_eq!(shader.tagged_pass("ShadowCaster"), Some(3));
     let later = ShaderLab::parse(
         r#"Shader "S" { SubShader {
 CGPROGRAM
@@ -1773,4 +1772,84 @@ fn strip_shaderlab_preserves_utf8_and_pragma_after_line_comment_slash_star() {
         ShaderLab::parse_file(&stripped, Path::new("Utf8.shader")).expect("parse stripped");
     assert_eq!(parsed.name, "Custom/Тест — 日本語");
     assert_eq!(parsed.passes.len(), 1);
+}
+
+#[test]
+fn surface_pass_states_match_unity_colormask_and_shadow_zwrite() {
+    // alphatest:<prop> sets ColorMask RGB on both ForwardBase and ForwardAdd (even with keepalpha).
+    let at = ShaderLab::parse(
+        r#"Shader "S" { SubShader {
+CGPROGRAM
+#pragma surface surf Lambert alphatest:_MyCut keepalpha addshadow
+ENDCG
+} }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        at.passes[0].states.color_mask,
+        Some(Value::Word("RGB".into()))
+    );
+    assert_eq!(
+        at.passes[1].states.color_mask,
+        Some(Value::Word("RGB".into()))
+    );
+    assert_eq!(at.passes[3].name, "ShadowCaster");
+    assert_eq!(at.passes[3].states.zwrite, Some(Value::Word("On".into())));
+    assert_eq!(
+        at.passes[3].states.ztest,
+        Some(Value::Word("LEqual".into()))
+    );
+    assert!(!at.passes[3].unsupported_surface_pass());
+
+    // alpha:fade sets ColorMask RGB on both ForwardBase and ForwardAdd.
+    let fade = ShaderLab::parse(
+        r#"Shader "S" { SubShader {
+CGPROGRAM
+#pragma surface surf Lambert alpha:fade
+ENDCG
+} }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        fade.passes[0].states.color_mask,
+        Some(Value::Word("RGB".into()))
+    );
+    assert_eq!(
+        fade.passes[1].states.color_mask,
+        Some(Value::Word("RGB".into()))
+    );
+
+    // Control: opaque keepalpha leaves ColorMask default (RGBA) on both ForwardBase and ForwardAdd.
+    let ka = ShaderLab::parse(
+        r#"Shader "S" { SubShader {
+CGPROGRAM
+#pragma surface surf Lambert keepalpha
+ENDCG
+} }"#,
+    )
+    .unwrap();
+    assert_eq!(ka.passes[0].states.color_mask, None);
+    assert_eq!(ka.passes[1].states.color_mask, None);
+
+    // Control: generated ShadowCaster overrides SubShader-level ZWrite Off with ZWrite On.
+    let zoff = ShaderLab::parse(
+        r#"Shader "S" { SubShader {
+ZWrite Off
+CGPROGRAM
+#pragma surface surf Lambert addshadow
+ENDCG
+} }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        zoff.passes[0].states.zwrite,
+        Some(Value::Word("Off".into()))
+    );
+    let sc = zoff
+        .passes
+        .iter()
+        .find(|p| p.name == "ShadowCaster")
+        .unwrap();
+    assert_eq!(sc.states.zwrite, Some(Value::Word("On".into())));
+    assert_eq!(sc.states.ztest, Some(Value::Word("LEqual".into())));
 }

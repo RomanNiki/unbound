@@ -65,7 +65,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 95;
+pub const FORMAT_VERSION: u32 = 96;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -561,9 +561,16 @@ impl Pragmas {
                     // has them.
                     // A renderer with a realtime lightmap alone (DYNAMICLIGHTMAP_ON) samples no
                     // light probes; one with both lightmaps draws with both keywords.
+                    // Unity 6000.0.71f1 ignores trailing options on `multi_compile_fwdbase_fullshadows`.
+                    let opts: &[String] = if first == "multi_compile_fwdbase_fullshadows" {
+                        &[]
+                    } else {
+                        rest
+                    };
                     p.keyword_sets.push((words(&["DIRECTIONAL"]), false));
-                    let no_lightmap = rest.iter().any(|w| w == "nolightmap");
-                    let no_dyn_lightmap = rest.iter().any(|w| w == "nodynlightmap");
+                    let no_lightmap = opts.iter().any(|w| w == "nolightmap");
+                    let no_dyn_lightmap = opts.iter().any(|w| w == "nodynlightmap");
+                    let no_shadow = opts.iter().any(|w| w == "noshadow");
                     let mut gi_set = vec!["LIGHTPROBE_SH".to_string()];
                     if !no_lightmap {
                         gi_set.push("LIGHTMAP_ON".to_string());
@@ -575,22 +582,24 @@ impl Pragmas {
                     if !no_dyn_lightmap {
                         p.keyword_sets.push((words(&["DYNAMICLIGHTMAP_ON"]), true));
                     }
-                    if !rest.iter().any(|w| w == "nodirlightmap") {
+                    if !opts.iter().any(|w| w == "nodirlightmap") {
                         p.keyword_sets
                             .push((words(&["DIRLIGHTMAP_COMBINED"]), true));
                     }
-                    if !rest.iter().any(|w| w == "novertexlight") {
+                    if !opts.iter().any(|w| w == "novertexlight") {
                         p.keyword_sets.push((words(&["VERTEXLIGHT_ON"]), true));
                     }
                     // The main light's shadows, collected in screen space, and shadowmask.
-                    if !rest.iter().any(|w| w == "noshadow") {
+                    if !no_shadow {
                         p.keyword_sets.push((words(&["SHADOWS_SCREEN"]), true));
-                        if !rest.iter().any(|w| w == "noshadowmask") {
+                        if !opts.iter().any(|w| w == "noshadowmask") {
                             p.keyword_sets.push((words(&["SHADOWS_SHADOWMASK"]), true));
                         }
                     }
-                    p.keyword_sets
-                        .push((words(&["LIGHTMAP_SHADOW_MIXING"]), true));
+                    if !(no_lightmap && no_shadow) {
+                        p.keyword_sets
+                            .push((words(&["LIGHTMAP_SHADOW_MIXING"]), true));
+                    }
                 }
                 "multi_compile_prepassfinal" => {
                     // A Deferred pass: ambient from light probes or a lightmap, as a forward base
