@@ -751,6 +751,35 @@ namespace Unbound.Runtime
             if (s_Ready && fn != null) fn();
         }
 
+        /// <summary>Whether the active host session permits asynchronous shader compilation
+        /// (true in interactive Editor GUI; false in headless/batch/probe/player runs).</summary>
+        internal static bool AsyncShaderSessionAllowed()
+        {
+            var fn = s_Api.AsyncShaderSessionAllowed;
+            return s_Ready && fn != null && fn() != 0;
+        }
+
+        /// <summary>Whether asynchronous shader compilation is currently active on the native renderer.</summary>
+        internal static bool GetAsyncShaderCompilation()
+        {
+            var fn = s_Api.AsyncShaderCompilationGet;
+            return s_Ready && fn != null && fn() != 0;
+        }
+
+        /// <summary>Updates the live user/Editor asynchronous shader compilation toggle on the native renderer.</summary>
+        internal static void SetAsyncShaderCompilation(bool enabled)
+        {
+            var fn = s_Api.AsyncShaderCompilationSet;
+            if (s_Ready && fn != null) fn(enabled ? 1 : 0);
+        }
+
+        /// <summary>Number of shader variants / graphics pipelines currently compiling in the background.</summary>
+        internal static uint PendingAsyncShaderCompiles()
+        {
+            var fn = s_Api.AsyncShaderPendingCount;
+            return s_Ready && fn != null ? fn() : 0u;
+        }
+
         /// <summary>Checks and takes a completed asynchronous GPU readback without blocking:
         /// 0 pending, 1 ready (<paramref name="bytes"/> populated), -1 error.</summary>
         internal static int TryTakeAsyncReadback(ulong id, out byte[] bytes)

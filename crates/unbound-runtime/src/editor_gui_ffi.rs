@@ -122,6 +122,7 @@ pub enum GuiOpCode {
     ProjectSettingsSet = 123,
     PackagesList = 124,
     SceneValidate = 125,
+    AsyncShaderCompilationSet = 126,
 
     // Animation & Animator (130..139)
     AnimationClipGet = 130,

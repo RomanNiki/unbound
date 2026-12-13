@@ -1425,6 +1425,14 @@ public static unsafe partial class EditorGuiNativeBridge
 
     // ── Packages List & Scene Validate ────────────────────────────────────────────────────────
 
+    static BinVal OpAsyncShaderCompilationSet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        bool enabled = ReadBool(req, ref pos);
+        EditorSettings.asyncShaderCompilation = enabled;
+        SettingsAssets.Save();
+        return BinVal.Bool(EditorSettings.asyncShaderCompilation);
+    }
+
     static BinVal OpPackagesList()
     {
         if (string.IsNullOrEmpty(ProjectInfo.ProjectPath))

@@ -5,8 +5,8 @@
 pub use unbound_render::metal_pso_cache;
 pub use unbound_render::surface::PresentMode;
 pub use unbound_render::{
-    compiled, device, dots, executor, gl_interop, mipmaps, pipelines, resources,
-    vulkan_pipeline_cache,
+    async_shader, async_shader_config, compiled, device, dots, executor, gl_interop, mipmaps,
+    pipelines, resources, vulkan_pipeline_cache,
 };
 
 use crate::backend::GpuBackend;

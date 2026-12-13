@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 120;
+        internal const uint CurrentVersion = 121;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -347,5 +347,16 @@ namespace Unbound.Runtime
         /// error message in `*out_json`.
         /// </summary>
         internal delegate* unmanaged<byte*, int, byte*, int, byte*, long, NativeBuffer*, NativeBuffer*, int> CallBinary;
+        /// <summary>
+        /// Returns 1 when the current session allows asynchronous shader compilation (interactive
+        /// Editor GUI), 0 otherwise (headless, probes, standalone player).
+        /// </summary>
+        internal delegate* unmanaged<int> AsyncShaderSessionAllowed;
+        /// <summary>Returns 1 when asynchronous shader compilation is currently active, 0 otherwise.</summary>
+        internal delegate* unmanaged<int> AsyncShaderCompilationGet;
+        /// <summary>Updates the user/Editor preference (`EditorSettings.asyncShaderCompilation`) live.</summary>
+        internal delegate* unmanaged<int, void> AsyncShaderCompilationSet;
+        /// <summary>Returns the number of shader variants / graphics pipelines currently compiling in flight.</summary>
+        internal delegate* unmanaged<uint> AsyncShaderPendingCount;
     }
 }

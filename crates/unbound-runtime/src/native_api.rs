@@ -144,7 +144,7 @@ use std::ffi::c_void;
 /// 120: direct binary FFI (`texture_decode_blocks`, `texture_compress_blocks`,
 /// `light_transport_integrate`, `light_transport_dering`, `call_binary`) replacing Base64-in-JSON
 /// transfers for block textures, baked GI, and CPU light transport.
-pub const NATIVE_API_VERSION: u32 = 120;
+pub const NATIVE_API_VERSION: u32 = 121;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -567,6 +567,16 @@ pub struct NativeApi {
         *mut NativeBuffer,
         *mut NativeBuffer,
     ) -> i32,
+    // Version 121: lock-free asynchronous shader compilation configuration & telemetry.
+    /// Returns 1 when the current session allows asynchronous shader compilation (interactive
+    /// Editor GUI), 0 otherwise (headless, probes, standalone player).
+    pub async_shader_session_allowed: extern "C" fn() -> i32,
+    /// Returns 1 when asynchronous shader compilation is currently active, 0 otherwise.
+    pub async_shader_compilation_get: extern "C" fn() -> i32,
+    /// Updates the user/Editor preference (`EditorSettings.asyncShaderCompilation`) live.
+    pub async_shader_compilation_set: extern "C" fn(i32),
+    /// Returns the number of shader variants / graphics pipelines currently compiling in flight.
+    pub async_shader_pending_count: extern "C" fn() -> u32,
 }
 
 pub fn api() -> NativeApi {
@@ -664,6 +674,10 @@ pub fn api() -> NativeApi {
         light_transport_integrate,
         light_transport_dering,
         call_binary,
+        async_shader_session_allowed,
+        async_shader_compilation_get,
+        async_shader_compilation_set,
+        async_shader_pending_count,
     }
 }
 
@@ -1867,6 +1881,22 @@ extern "C" fn poll_async_readbacks() {
     ffi_guard!("poll_async_readbacks", (), {
         state::backend().poll_async_readbacks();
     })
+}
+
+extern "C" fn async_shader_session_allowed() -> i32 {
+    i32::from(unbound_render::async_shader_config::session_allows_async())
+}
+
+extern "C" fn async_shader_compilation_get() -> i32 {
+    i32::from(unbound_render::async_shader_config::effective_enabled())
+}
+
+extern "C" fn async_shader_compilation_set(enabled: i32) {
+    unbound_render::async_shader_config::set_user_enabled(enabled != 0);
+}
+
+extern "C" fn async_shader_pending_count() -> u32 {
+    unbound_render::async_shader_config::pending_count()
 }
 
 extern "C" fn try_take_async_readback(id: u64, out: *mut NativeBuffer) -> i32 {

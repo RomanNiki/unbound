@@ -40,7 +40,7 @@ fn matches_section(section: ProjectSettingsSection, query: &str) -> bool {
     }
     match section {
         Player=>"android ios macos linux webgl server windows scripting defines version company resolution color space fullscreen",
-        Editor => "enter play mode reload domain scene ram cache",
+        Editor => "enter play mode reload domain scene ram cache shader async compilation",
         Audio=>"volume voices sound speaker doppler",
         Time=>"fixed timestep scale particle",
         Graphics=>"ambient fog lighting",
@@ -172,8 +172,11 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         ProjectSettingsSection::Graphics => {
                             show_graphics(ui, state, bridge, &theme);
                         }
+                        ProjectSettingsSection::Editor => {
+                            super::settings_assets::show(ui, state, bridge, &theme);
+                            show_editor_shader_compilation(ui, bridge, &theme);
+                        }
                         ProjectSettingsSection::ScriptExecutionOrder
-                        | ProjectSettingsSection::Editor
                         | ProjectSettingsSection::Time
                         | ProjectSettingsSection::Audio
                         | ProjectSettingsSection::Memory
@@ -1745,6 +1748,67 @@ fn show_graphics(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge, th
                     }
                 });
             }
+        }
+    });
+}
+
+// ── Editor Shader Compilation (Typed Atomic + Binary FFI, Zero JSON) ────────────────────────────
+
+fn show_editor_shader_compilation(ui: &mut Ui, bridge: &EditorBridge, theme: &Theme) {
+    use unbound_app::render::async_shader_config as cfg;
+
+    let env_forced = cfg::env_override();
+    let mut enabled = cfg::user_enabled();
+    let pending = cfg::pending_count();
+
+    settings_card(ui, theme, "Shader Compilation", |ui| {
+        ui.add_enabled_ui(env_forced.is_none(), |ui| {
+            let resp = ui.checkbox(
+                &mut enabled,
+                RichText::new("Asynchronous Shader Compilation")
+                    .size(12.0)
+                    .color(theme.text),
+            );
+            if resp
+                .on_hover_text(
+                    "Compile shaders and graphics pipelines in the background while displaying a \
+                     cyan (#00FFFF) placeholder to avoid frame hitches in the Editor.",
+                )
+                .changed()
+            {
+                cfg::set_user_enabled(enabled);
+                bridge.send_command(
+                    NativeGuiCommand::SetAsyncShaderCompilation { enabled },
+                    "Toggle Asynchronous Shader Compilation",
+                    RefreshFlags::NONE,
+                );
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Compiles graphics shaders on background worker threads while rendering a cyan \
+                 placeholder, then swaps in the real shader on the next frame.",
+            )
+            .size(10.5)
+            .color(theme.text_3),
+        );
+        if let Some(forced) = env_forced {
+            let label = if forced {
+                "Overridden ON by UNBOUND_ASYNC_SHADERS environment variable."
+            } else {
+                "Overridden OFF by UNBOUND_ASYNC_SHADERS environment variable."
+            };
+            ui.label(RichText::new(label).size(10.5).color(theme.sem_warn));
+        }
+        if pending > 0 {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(11.0));
+                ui.label(
+                    RichText::new(format!("Compiling {pending} shader(s) in background..."))
+                        .size(11.0)
+                        .color(Color32::from_rgb(0, 215, 225)),
+                );
+            });
         }
     });
 }

@@ -356,7 +356,11 @@ namespace UnityEditor
         public static bool asyncShaderCompilation
         {
             get => ReadBool("m_AsyncShaderCompilation", true);
-            set => WriteBool("m_AsyncShaderCompilation", value);
+            set
+            {
+                WriteBool("m_AsyncShaderCompilation", value);
+                Native.SetAsyncShaderCompilation(value);
+            }
         }
 
         [Unbound.EditorFaithful("Unity 6000.0 always returns true and ignores writes (tests/projects/editorsettings es.set)")]

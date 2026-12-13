@@ -133,5 +133,77 @@ namespace UnityEngine.Tests
             Assert.Equal(defaults, Builtin("").GetPropertyCount());
             Assert.Equal(defaults, Builtin("Shader \"Hidden/Tests/Unread\" { Properties { ??? } SubShader { Pass { } } }").GetPropertyCount());
         }
+
+        static int s_MockSessionAllowed;
+        static int s_MockAsyncEnabled;
+        static uint s_MockPendingCount;
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly]
+        static int MockAsyncSessionAllowed() => s_MockSessionAllowed;
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly]
+        static int MockAsyncGet() => s_MockAsyncEnabled;
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly]
+        static void MockAsyncSet(int enabled) => s_MockAsyncEnabled = enabled != 0 ? 1 : 0;
+
+        [System.Runtime.InteropServices.UnmanagedCallersOnly]
+        static uint MockAsyncPending() => s_MockPendingCount;
+
+        [Fact]
+        public unsafe void AsyncShaderCompilationApisRespectSessionAndReportPendingStatus()
+        {
+            var apiField = typeof(global::Unbound.Runtime.Native).GetField("s_Api", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var readyField = typeof(global::Unbound.Runtime.Native).GetField("s_Ready", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var prevApi = apiField.GetValue(null);
+            var prevReady = readyField.GetValue(null);
+            bool prevAllow = ShaderUtil.allowAsyncCompilation;
+            try
+            {
+                var api = new global::Unbound.Runtime.NativeApi
+                {
+                    Version = global::Unbound.Runtime.NativeApi.CurrentVersion,
+                    AsyncShaderSessionAllowed = &MockAsyncSessionAllowed,
+                    AsyncShaderCompilationGet = &MockAsyncGet,
+                    AsyncShaderCompilationSet = &MockAsyncSet,
+                    AsyncShaderPendingCount = &MockAsyncPending,
+                };
+                global::Unbound.Runtime.Native.Initialize(&api);
+
+                // Control: headless/batch session defaults false and preserves round-trip.
+                s_MockSessionAllowed = 0;
+                s_MockAsyncEnabled = 1;
+                s_MockPendingCount = 0;
+                ShaderUtil.allowAsyncCompilation = false;
+                Assert.False(ShaderUtil.allowAsyncCompilation);
+                Assert.False(ShaderUtil.anythingCompiling);
+                ShaderUtil.allowAsyncCompilation = true;
+                Assert.True(ShaderUtil.allowAsyncCompilation);
+
+                // Interactive Editor session delegates allowAsyncCompilation and anythingCompiling to native atomics.
+                s_MockSessionAllowed = 1;
+                s_MockAsyncEnabled = 1;
+                Assert.True(ShaderUtil.allowAsyncCompilation);
+                ShaderUtil.allowAsyncCompilation = false;
+                Assert.Equal(0, s_MockAsyncEnabled);
+                Assert.False(ShaderUtil.allowAsyncCompilation);
+                ShaderUtil.allowAsyncCompilation = true;
+                Assert.Equal(1, s_MockAsyncEnabled);
+                Assert.True(ShaderUtil.allowAsyncCompilation);
+
+                s_MockPendingCount = 3;
+                Assert.True(ShaderUtil.anythingCompiling);
+                s_MockPendingCount = 0;
+                Assert.False(ShaderUtil.anythingCompiling);
+            }
+            finally
+            {
+                s_MockSessionAllowed = 0;
+                s_MockPendingCount = 0;
+                readyField.SetValue(null, prevReady);
+                apiField.SetValue(null, prevApi);
+                ShaderUtil.allowAsyncCompilation = prevAllow;
+            }
+        }
     }
 }

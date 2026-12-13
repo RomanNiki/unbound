@@ -1169,6 +1169,7 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                     });
                 } else {
                     let counts = &state.console_counts;
+                    let pending_shaders = unbound_app::render::async_shader_config::pending_count();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 7.;
                         for (icon, count, color) in [
@@ -1203,6 +1204,15 @@ pub fn show_status_bar(ui: &mut Ui, state: &mut EditorState, layout: &mut Editor
                             if resp.clicked() {
                                 layout.focus_or_open(EditorTab::Console);
                             }
+                        }
+                        if pending_shaders > 0 {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("Shaders ({pending_shaders})"))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(0, 215, 225)),
+                            );
+                            ui.add(egui::Spinner::new().size(11.0));
                         }
                     });
                 }

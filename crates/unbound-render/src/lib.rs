@@ -12,6 +12,7 @@
 //! With default features (`["gpu", "runtime-shader-compile", "desktop"]`), it also enables
 //! on-the-fly HLSL/ShaderLab compilation and desktop native plugin/interop hooks.
 
+pub mod async_shader_config;
 pub mod commands;
 pub mod protocol;
 pub mod stats;
@@ -19,6 +20,8 @@ pub mod stats;
 pub use stats::RenderStats;
 pub use unbound_shaders::{materials, shaderlab};
 
+#[cfg(feature = "gpu")]
+pub mod async_shader;
 #[cfg(feature = "gpu")]
 pub mod backend;
 #[cfg(feature = "gpu")]

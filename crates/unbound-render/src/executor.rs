@@ -6398,6 +6398,9 @@ impl UnityRenderer {
         // to the presenting thread well below wgpu-hal's context lock timeout.
         const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
 
+        if self.compiled.has_in_flight_async() {
+            self.compiled.drain_async_completions();
+        }
         let resuming = self.has_pending_work();
         self.last_prop_summary = None;
         if !resuming {
@@ -6469,6 +6472,9 @@ impl UnityRenderer {
                         } else if !passes.is_empty() {
                             self.sync_msaa_targets(None, &mut passes);
                             self.process_packed(&mut passes);
+                        }
+                        if self.compiled.has_in_flight_async() {
+                            self.compiled.drain_async_completions();
                         }
                         self.screen_size =
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
@@ -8417,6 +8423,66 @@ impl UnityRenderer {
     }
 
     /// Compile exactly the program a draw would use, including its existing error fallback.
+    /// Whether a graphics draw is eligible for asynchronous background shader/pipeline
+    /// compilation with a cyan (`#00FFFF`) placeholder while compiling.
+    ///
+    /// Always returns `false` (strictly synchronous) for compute shaders (handled elsewhere),
+    /// explicit shader warmup, `Graphics.Blit` / `CommandBuffer.Blit`, procedural draws without
+    /// vertex position streams (`DrawProcedural` / URP `Blitter`), and offscreen unit-quad blits
+    /// so game logic, procedural RTs, and immediate readbacks never observe cyan placeholders.
+    #[inline]
+    fn draw_allows_async_shader(
+        &self,
+        draw: &commands::Draw,
+        target: &Target,
+        vertex_sections: resources::VertexSections,
+    ) -> bool {
+        if !self.compiled.async_compilation_enabled() {
+            return false;
+        }
+        if draw.pass == -4 || draw.pass == -2 {
+            return false;
+        }
+        if self.state.draw_setup.is_some() || vertex_sections.vertices == 0 {
+            return false;
+        }
+        // Explicit-pass `Graphics.Blit(src, offscreenRt, mat, pass)` draws a 4-vertex unit quad
+        // with identity view/model matrices into an offscreen RT.
+        if draw.pass >= 0
+            && !target.screen_like
+            && vertex_sections.vertices == 4
+            && self.state.view == IDENTITY
+            && draw.model == IDENTITY
+        {
+            return false;
+        }
+        true
+    }
+
+    fn cyan_placeholder_pipeline_key(mut key: PipelineKey, target: &Target) -> PipelineKey {
+        key.state.blend = None;
+        key.state.targets = None;
+        key.state.color_mask = 15;
+        key.state.stencil = None;
+        key.state.alpha_to_mask = false;
+        if target.any_alpha_one {
+            let mut targets = [crate::materials::TargetState {
+                blend: None,
+                color_mask: 15,
+            }; crate::shaderlab::MAX_TARGETS];
+            if target.alpha_one {
+                targets[0].color_mask &= !1;
+            }
+            for (i, e) in target.extra.iter().enumerate() {
+                if e.alpha_one {
+                    targets[i + 1].color_mask &= !1;
+                }
+            }
+            key.state.targets = Some(targets);
+        }
+        key
+    }
+
     fn variant_or_error(
         &mut self,
         shader: &str,
@@ -9421,6 +9487,7 @@ impl UnityRenderer {
         // made for the first such pass).
         let mut untinted_offset = None;
         let linear = space == 1;
+        let allow_async = self.draw_allows_async_shader(draw, target, vertex_sections);
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
         if self.globals_index_revision != self.globals_revision {
             self.globals_index.refresh(&self.globals);
@@ -9518,6 +9585,53 @@ impl UnityRenderer {
                     })
                 }
             };
+            let flip = dots.is_some_and(|(d, _)| {
+                d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
+            });
+            // An added mesh instance keeps its call's winding (`multiplied_instances`).
+            let mirrored = match mesh_instance {
+                Some(slot) if slot.added > 0 => slot.mirrored,
+                _ => determinant3(&draw.model) < 0.0,
+            };
+            let winding_turned =
+                (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != flip;
+            let build_pipeline_key =
+                |renderer: &Self, base_state: crate::materials::RenderState, base_stencil: u32| {
+                    let (mut state, stencil_ref) =
+                        renderer.draw_state(base_state, base_stencil, winding_turned);
+                    if target.any_alpha_one {
+                        let mut targets = state.targets.unwrap_or(
+                            [crate::materials::TargetState {
+                                blend: state.blend,
+                                color_mask: state.color_mask,
+                            }; crate::shaderlab::MAX_TARGETS],
+                        );
+                        if target.alpha_one {
+                            targets[0].color_mask &= !1;
+                        }
+                        for (i, e) in target.extra.iter().enumerate() {
+                            if e.alpha_one {
+                                targets[i + 1].color_mask &= !1;
+                            }
+                        }
+                        state.targets = Some(targets);
+                    }
+                    (
+                        PipelineKey {
+                            state,
+                            topology: sub.topology,
+                            strip_index: strip_index(sub.topology, shape.index16),
+                            format: target.format,
+                            depth: target.depth_format,
+                            samples: target.samples,
+                            depth_bias: renderer.state.depth_bias.map(f32::to_bits),
+                            extra: target.extra_formats(),
+                            packed: target.packed_formats(),
+                        },
+                        stencil_ref,
+                    )
+                };
+            let mut is_async_placeholder = false;
             let (id, errored) = match cached {
                 Some(v) => v,
                 None => {
@@ -9545,67 +9659,165 @@ impl UnityRenderer {
                         InstancingMode::Dots => keywords.push(DOTS_INSTANCING_KEYWORD.into()),
                         InstancingMode::None => {}
                     }
-                    let (mut id, mut errored) = self.variant_or_error(
-                        &resolved.shader,
-                        &pass.program,
-                        &keywords,
-                        linear,
-                        &layout,
-                        &uav_key,
-                    );
-                    // A program reading its color targets draws into a multisampled one with
-                    // its variant that reads each fragment's own sample.
-                    if multisampled
-                        && !errored
-                        && id.is_some_and(|id| self.compiled.program(id).framebuffer_fetch != 0)
-                    {
-                        keywords.push(unbound_shaders::FETCH_MULTISAMPLED.into());
-                        (id, errored) = self.variant_or_error(
+                    let uav_formats: Vec<(u32, String)> = if uav_key.iter().any(Option::is_some) {
+                        uav_key
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(r, fmt)| {
+                                fmt.and_then(compute::storage_format_name)
+                                    .map(|name| (r as u32, name.to_string()))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let (mut id, mut errored) = if allow_async {
+                        let (initial_pk, _) =
+                            build_pipeline_key(self, pass.state, pass.stencil_ref);
+                        let device = self.device.clone();
+                        match self.compiled.variant_async(
+                            &device,
+                            &resolved.shader,
+                            &pass.program,
+                            &keywords,
+                            linear,
+                            &layout,
+                            &uav_formats,
+                            Some(initial_pk),
+                        ) {
+                            crate::async_shader::VariantLookup::Ready(ready_id) => {
+                                (Some(ready_id), false)
+                            }
+                            crate::async_shader::VariantLookup::Pending => {
+                                is_async_placeholder = true;
+                                (None, false)
+                            }
+                            crate::async_shader::VariantLookup::Failed => {
+                                let error = self.error_program();
+                                (
+                                    self.compiled.variant(
+                                        &device,
+                                        crate::materials::ERROR_SHADER_NAME,
+                                        &error,
+                                        &[],
+                                        linear,
+                                        &layout,
+                                    ),
+                                    true,
+                                )
+                            }
+                        }
+                    } else {
+                        self.variant_or_error(
                             &resolved.shader,
                             &pass.program,
                             &keywords,
                             linear,
                             &layout,
                             &uav_key,
-                        );
-                    }
-                    // A BatchRendererGroup draw of a pass without DOTS instancing (or that does
-                    // not compile) is skipped, decided once: its instances would all draw at the
-                    // draw's own place.
-                    if mode == InstancingMode::Dots
-                        && id.is_some_and(|id| errored || !self.compiled.dots_instanced(id))
+                        )
+                    };
+                    // A program reading its color targets draws into a multisampled one with
+                    // its variant that reads each fragment's own sample.
+                    if !is_async_placeholder
+                        && multisampled
+                        && !errored
+                        && id.is_some_and(|id| self.compiled.program(id).framebuffer_fetch != 0)
                     {
-                        id = None;
-                        let shader = resolved.shader.clone();
-                        self.warn_once(
-                            WarnKey::Named(WarnKind::DotsUnsupported, pass_index as u64, PropName::intern(&shader)),
-                            || {
-                            format!(
-                                "shader `{shader}` pass {pass_index} has no DOTS instancing variant: its BatchRendererGroup draws are skipped"
-                            )
-                        });
-                    }
-                    let no_uav_tex = !errored
-                        && id.is_some_and(|id| {
-                            self.compiled.program(id).storage_textures.is_empty()
-                        });
-                    if let Some(m) = self.materials.get_mut(&draw.material) {
-                        if uav_key == [None; 8] {
-                            m.variants_no_uav.insert(fast_key, (id, errored));
-                            m.last_variant = Some((fast_key, (id, errored)));
-                        } else {
-                            let key = (
-                                pass_index,
-                                self.keyword_set,
+                        keywords.push(unbound_shaders::FETCH_MULTISAMPLED.into());
+                        if allow_async {
+                            let (initial_pk, _) =
+                                build_pipeline_key(self, pass.state, pass.stencil_ref);
+                            let device = self.device.clone();
+                            match self.compiled.variant_async(
+                                &device,
+                                &resolved.shader,
+                                &pass.program,
+                                &keywords,
                                 linear,
-                                mode,
-                                multisampled,
-                                uav_key,
+                                &layout,
+                                &uav_formats,
+                                Some(initial_pk),
+                            ) {
+                                crate::async_shader::VariantLookup::Ready(ready_id) => {
+                                    id = Some(ready_id);
+                                    errored = false;
+                                }
+                                crate::async_shader::VariantLookup::Pending => {
+                                    is_async_placeholder = true;
+                                    id = None;
+                                    errored = false;
+                                }
+                                crate::async_shader::VariantLookup::Failed => {
+                                    let error = self.error_program();
+                                    id = self.compiled.variant(
+                                        &device,
+                                        crate::materials::ERROR_SHADER_NAME,
+                                        &error,
+                                        &[],
+                                        linear,
+                                        &layout,
+                                    );
+                                    errored = true;
+                                }
+                            }
+                        } else {
+                            (id, errored) = self.variant_or_error(
+                                &resolved.shader,
+                                &pass.program,
+                                &keywords,
+                                linear,
+                                &layout,
+                                &uav_key,
                             );
-                            m.variants.insert(key, (id, errored));
-                            if no_uav_tex {
+                        }
+                    }
+                    // Never cache a pending placeholder result in the material variant cache so
+                    // the next frame seamlessly picks up the compiled variant once ready.
+                    if !is_async_placeholder {
+                        // A BatchRendererGroup draw of a pass without DOTS instancing (or that does
+                        // not compile) is skipped, decided once: its instances would all draw at the
+                        // draw's own place.
+                        if mode == InstancingMode::Dots
+                            && id.is_some_and(|id| errored || !self.compiled.dots_instanced(id))
+                        {
+                            id = None;
+                            let shader = resolved.shader.clone();
+                            self.warn_once(
+                                WarnKey::Named(
+                                    WarnKind::DotsUnsupported,
+                                    pass_index as u64,
+                                    PropName::intern(&shader),
+                                ),
+                                || {
+                                    format!(
+                                        "shader `{shader}` pass {pass_index} has no DOTS instancing variant: its BatchRendererGroup draws are skipped"
+                                    )
+                                },
+                            );
+                        }
+                        let no_uav_tex = !errored
+                            && id.is_some_and(|id| {
+                                self.compiled.program(id).storage_textures.is_empty()
+                            });
+                        if let Some(m) = self.materials.get_mut(&draw.material) {
+                            if uav_key == [None; 8] {
                                 m.variants_no_uav.insert(fast_key, (id, errored));
                                 m.last_variant = Some((fast_key, (id, errored)));
+                            } else {
+                                let key = (
+                                    pass_index,
+                                    self.keyword_set,
+                                    linear,
+                                    mode,
+                                    multisampled,
+                                    uav_key,
+                                );
+                                m.variants.insert(key, (id, errored));
+                                if no_uav_tex {
+                                    m.variants_no_uav.insert(fast_key, (id, errored));
+                                    m.last_variant = Some((fast_key, (id, errored)));
+                                }
                             }
                         }
                     }
@@ -9620,105 +9832,129 @@ impl UnityRenderer {
                     resolved.shader,
                     pass_index,
                     pass.program.light_mode.as_deref().unwrap_or("-"),
-                    if !errored && id.is_some() {
+                    if is_async_placeholder {
+                        " -> async compiling (cyan placeholder)"
+                    } else if !errored && id.is_some() {
                         ""
                     } else {
                         " -> error shader"
                     }
                 );
             }
-            let Some(id) = id else {
-                if mode == InstancingMode::GpuBatch {
-                    *gpu_batch_fallback = true;
-                    self.pass_indices_scratch = pass_indices;
-                    return None;
+            let (id, pipeline, stencil_ref) = if is_async_placeholder {
+                if matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch) {
+                    continue;
                 }
-                continue;
-            };
-            // A hardware GPU instanced batch of a pass without a compatible `INSTANCING_ON`
-            // variant (or with unsupported instancing fields / insufficient array length) falls
-            // back to per-instance replay.
-            if mode == InstancingMode::GpuBatch {
-                let (inst_flags, inst_count) =
-                    instanced_batch.map_or((0, 0), |(inst, _)| (inst.flags, inst.count));
-                if errored || !self.compiled.gpu_instanced(id, inst_flags, inst_count) {
-                    *gpu_batch_fallback = true;
-                    self.pass_indices_scratch = pass_indices;
-                    return None;
-                }
-            }
-            let (mut state, mut stencil_ref) = if errored {
-                (Default::default(), 0)
+                let (key, stencil_ref) = build_pipeline_key(self, pass.state, pass.stencil_ref);
+                let layout = self.pipelines.texture_layout.clone();
+                let placeholder_id = self.compiled.cyan_placeholder(&self.device, &layout);
+                let placeholder_key = Self::cyan_placeholder_pipeline_key(key, target);
+                let Ok(pipeline) =
+                    self.compiled
+                        .pipeline(&self.device, placeholder_id, placeholder_key)
+                else {
+                    continue;
+                };
+                (placeholder_id, pipeline, stencil_ref)
             } else {
-                (pass.state, pass.stencil_ref)
-            };
-            // A draw command with FlipWinding draws mirrored instances (its matrices are in the
-            // batch's buffer, not the draw's).
-            let flip = dots.is_some_and(|(d, _)| {
-                d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
-            });
-            // An added mesh instance keeps its call's winding (`multiplied_instances`).
-            let mirrored = match mesh_instance {
-                Some(slot) if slot.added > 0 => slot.mirrored,
-                _ => determinant3(&draw.model) < 0.0,
-            };
-            (state, stencil_ref) = self.draw_state(
-                state,
-                stencil_ref,
-                (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != flip,
-            );
-            if target.any_alpha_one {
-                let mut targets = state.targets.unwrap_or(
-                    [crate::materials::TargetState {
-                        blend: state.blend,
-                        color_mask: state.color_mask,
-                    }; crate::shaderlab::MAX_TARGETS],
-                );
-                if target.alpha_one {
-                    targets[0].color_mask &= !1;
-                }
-                for (i, e) in target.extra.iter().enumerate() {
-                    if e.alpha_one {
-                        targets[i + 1].color_mask &= !1;
+                let Some(id) = id else {
+                    if mode == InstancingMode::GpuBatch {
+                        *gpu_batch_fallback = true;
+                        self.pass_indices_scratch = pass_indices;
+                        return None;
+                    }
+                    continue;
+                };
+                // A hardware GPU instanced batch of a pass without a compatible `INSTANCING_ON`
+                // variant (or with unsupported instancing fields / insufficient array length) falls
+                // back to per-instance replay.
+                if mode == InstancingMode::GpuBatch {
+                    let (inst_flags, inst_count) =
+                        instanced_batch.map_or((0, 0), |(inst, _)| (inst.flags, inst.count));
+                    if errored || !self.compiled.gpu_instanced(id, inst_flags, inst_count) {
+                        *gpu_batch_fallback = true;
+                        self.pass_indices_scratch = pass_indices;
+                        return None;
                     }
                 }
-                state.targets = Some(targets);
-            }
-            let key = PipelineKey {
-                state,
-                topology: sub.topology,
-                strip_index: strip_index(sub.topology, shape.index16),
-                format: target.format,
-                depth: target.depth_format,
-                samples: target.samples,
-                depth_bias: self.state.depth_bias.map(f32::to_bits),
-                extra: target.extra_formats(),
-                packed: target.packed_formats(),
-            };
-            if trace_render() {
-                tracing::info!(
-                    "[trace]   state cull {} zwrite {} ztest {} blend {:?} mirrored {}",
-                    key.state.cull,
-                    key.state.zwrite,
-                    key.state.ztest,
-                    key.state.blend,
-                    determinant3(&draw.model) < 0.0
-                );
-            }
-            let pipeline = match self.compiled.pipeline(&self.device, id, key) {
-                Ok(pipeline) => pipeline,
-                Err(why) => {
-                    let shader = resolved.shader.clone();
-                    self.warn_once(
-                        WarnKey::NamedFormat(
-                            WarnKind::OutputsFormat,
-                            PropName::intern(&shader),
-                            pass_index as u64,
-                            key.format,
-                        ),
-                        || format!("shader `{shader}` pass {pass_index} is not drawn: {why}"),
+                let (base_state, base_stencil) = if errored {
+                    (Default::default(), 0)
+                } else {
+                    (pass.state, pass.stencil_ref)
+                };
+                let (key, stencil_ref) = build_pipeline_key(self, base_state, base_stencil);
+                if trace_render() {
+                    tracing::info!(
+                        "[trace]   state cull {} zwrite {} ztest {} blend {:?} mirrored {}",
+                        key.state.cull,
+                        key.state.zwrite,
+                        key.state.ztest,
+                        key.state.blend,
+                        determinant3(&draw.model) < 0.0
                     );
-                    continue;
+                }
+                if allow_async && !errored {
+                    match self.compiled.pipeline_async(&self.device, id, key) {
+                        crate::async_shader::PipelineLookup::Ready(pipeline) => {
+                            (id, pipeline, stencil_ref)
+                        }
+                        crate::async_shader::PipelineLookup::Pending => {
+                            is_async_placeholder = true;
+                            if matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch) {
+                                continue;
+                            }
+                            let layout = self.pipelines.texture_layout.clone();
+                            let placeholder_id =
+                                self.compiled.cyan_placeholder(&self.device, &layout);
+                            let placeholder_key = Self::cyan_placeholder_pipeline_key(key, target);
+                            let Ok(pipeline) = self.compiled.pipeline(
+                                &self.device,
+                                placeholder_id,
+                                placeholder_key,
+                            ) else {
+                                continue;
+                            };
+                            (placeholder_id, pipeline, stencil_ref)
+                        }
+                        crate::async_shader::PipelineLookup::Failed(why) => {
+                            let shader = resolved.shader.clone();
+                            self.warn_once(
+                                WarnKey::NamedFormat(
+                                    WarnKind::OutputsFormat,
+                                    PropName::intern(&shader),
+                                    pass_index as u64,
+                                    key.format,
+                                ),
+                                || {
+                                    format!(
+                                        "shader `{shader}` pass {pass_index} is not drawn: {why}"
+                                    )
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    match self.compiled.pipeline(&self.device, id, key) {
+                        Ok(pipeline) => (id, pipeline, stencil_ref),
+                        Err(why) => {
+                            let shader = resolved.shader.clone();
+                            self.warn_once(
+                                WarnKey::NamedFormat(
+                                    WarnKind::OutputsFormat,
+                                    PropName::intern(&shader),
+                                    pass_index as u64,
+                                    key.format,
+                                ),
+                                || {
+                                    format!(
+                                        "shader `{shader}` pass {pass_index} is not drawn: {why}"
+                                    )
+                                },
+                            );
+                            continue;
+                        }
+                    }
                 }
             };
             let extra = if self.compiled.program(id).extra_vertex_inputs {
@@ -9736,7 +9972,7 @@ impl UnityRenderer {
             // A program reading its color targets (framebuffer fetch, Metal) reads a copy of each
             // made right before the draw (`unbound_shaders::fetch`).
             let reads = self.compiled.program(id).framebuffer_fetch;
-            if !errored && reads != 0 {
+            if !errored && !is_async_placeholder && reads != 0 {
                 // A color target the draw lacks: the macOS Editor does not draw (shadertargets
                 // `fetch.Second.missing`, `fetch.SecondHalf.missing`).
                 let lacking = (1..unbound_shaders::fetch::TARGETS)
@@ -9867,10 +10103,11 @@ impl UnityRenderer {
             ) else {
                 continue;
             };
-            if self
-                .materials
-                .get(&draw.material)
-                .is_none_or(|m| !m.blocks.contains_key(&id))
+            if !is_async_placeholder
+                && self
+                    .materials
+                    .get(&draw.material)
+                    .is_none_or(|m| !m.blocks.contains_key(&id))
             {
                 let b =
                     Arc::new(
@@ -10003,11 +10240,14 @@ impl UnityRenderer {
                     .acquire(device, bytes, frame_number)
                     .map(staging::AcquiredChunk::into_parts)
             });
-            let block = self
-                .materials
-                .get(&draw.material)
-                .and_then(|m| m.blocks.get(&id))
-                .map(|b| &**b);
+            let block = if is_async_placeholder {
+                None
+            } else {
+                self.materials
+                    .get(&draw.material)
+                    .and_then(|m| m.blocks.get(&id))
+                    .map(|b| &**b)
+            };
             let allow_identity = draw_instancing_mode != InstancingMode::GpuBatch
                 && draw_instancing_mode != InstancingMode::MeshReplay;
             let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
@@ -10081,6 +10321,7 @@ impl UnityRenderer {
                 && srp_cacheable_program
                 && pass_indices.len() == 1
                 && !errored
+                && !is_async_placeholder
                 && reads == 0
                 && !had_pre_work
                 && self.depth_reads.is_empty()
@@ -17219,5 +17460,258 @@ Shader "Tests/SrpCacheBuf" {
         assert_ne!(id_a, id_b);
         assert_ne!(id_a, id_ab);
         assert_eq!(sets.len(), 3);
+    }
+
+    #[test]
+    fn async_shader_queue_dedup_placeholder_ready_swap_blit_sync_and_shutdown() {
+        let _gpu_lock = crate::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-async-shader-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let write_solid_shader = |file: &str, name: &str, rgba: &str| {
+            std::fs::write(
+                tmp_dir.join(file),
+                format!(
+                    r#"Shader "{name}" {{
+    SubShader {{
+        Pass {{
+            Cull Off
+            ZTest Always
+            ZWrite Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata {{ float4 vertex : POSITION; }};
+            struct v2f {{ float4 pos : SV_POSITION; }};
+            v2f vert(appdata v) {{ v2f o; o.pos = v.vertex; return o; }}
+            float4 frag(v2f i) : SV_Target {{ return float4({rgba}); }}
+            ENDHLSL
+        }}
+    }}
+}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_solid_shader("Red.shader", "Tests/AsyncRed", "1, 0, 0, 1");
+        write_solid_shader("Green.shader", "Tests/AsyncGreen", "0, 1, 0, 1");
+        write_solid_shader("Blue.shader", "Tests/AsyncBlue", "0, 0, 1, 1");
+
+        let shader_settings = unbound_shaders::Settings {
+            unity_version: 6000071,
+            device: unbound_compat::GraphicsDevice::Vulkan,
+            ..Default::default()
+        };
+        let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+        let async_toggle = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut compiled = compiled::CompiledPrograms::new(Some(shader_settings.clone()));
+        compiled.set_async_enabled_override(Some(Arc::clone(&async_toggle)));
+        compiled.set_async_test_delay_ms(80);
+        let presented = Arc::new(Mutex::new(None));
+        let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+        let mut renderer = UnityRenderer::new(
+            adapter,
+            device.clone(),
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            false,
+            None,
+        );
+
+        let mesh_h = 9501u64;
+        let mat_red = 9511u64;
+        let mat_green = 9512u64;
+        let mat_blue = 9513u64;
+        let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+        // Fullscreen clip-space triangle covering [-1, 1] x [-1, 1].
+        renderer.apply(Upload::UploadMesh(
+            mesh_h,
+            owned::Mesh {
+                positions: vec![v3(-1.0, -1.0, 0.0), v3(3.0, -1.0, 0.0), v3(-1.0, 3.0, 0.0)],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: Default::default(),
+                indices: vec![0, 1, 2],
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        for (h, name) in [
+            (mat_red, "Tests/AsyncRed"),
+            (mat_green, "Tests/AsyncGreen"),
+            (mat_blue, "Tests/AsyncBlue"),
+        ] {
+            renderer.apply(Upload::UpdateMaterial(
+                h,
+                owned::Material {
+                    shader: name.into(),
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let draw_cmd = |material: u64, pass: i32| {
+            Command::Draw(commands::Draw {
+                mesh: mesh_h,
+                submesh: 0,
+                material,
+                pass,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                main_texture: 0,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                properties: commands::ArenaRange::EMPTY,
+            })
+        };
+        let render_frame = |r: &mut UnityRenderer, cmds: Vec<Command>| -> [u8; 4] {
+            let mut batch = Vec::with_capacity(cmds.len() + 5);
+            batch.push(Command::BeginFrame {
+                screen_width: 8,
+                screen_height: 8,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            batch.push(Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            });
+            batch.push(Command::Clear {
+                flags: 1 | 2,
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            });
+            batch.push(Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                clip_planes: Some([0.1, 100.0]),
+                flags: 0,
+            });
+            batch.extend(cmds);
+            batch.push(Command::EndFrame);
+            r.execute(batch.into());
+            let px = r
+                .read_pixels(0, [4, 4, 1, 1], false)
+                .expect("read back center pixel");
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        // Control 1: Synchronous mode (`async_enabled == false`) compiles and renders real red
+        // immediately on Frame 1 with zero in-flight background jobs.
+        let red_px = render_frame(&mut renderer, vec![draw_cmd(mat_red, -1)]);
+        assert_eq!(
+            red_px,
+            [255, 0, 0, 255],
+            "sync mode must render real red on frame 1"
+        );
+        assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+
+        // Test 2: Async mode (`async_enabled == true`) deduplicates repeated draws of an
+        // uncompiled shader and renders the solid cyan (#00FFFF) placeholder on Frame 1.
+        async_toggle.store(true, std::sync::atomic::Ordering::Release);
+        let cyan_px = render_frame(
+            &mut renderer,
+            vec![draw_cmd(mat_green, -1), draw_cmd(mat_green, -1)],
+        );
+        assert_eq!(
+            cyan_px,
+            [0, 255, 255, 255],
+            "async mode must render cyan placeholder while compiling"
+        );
+        assert_eq!(
+            renderer.compiled.in_flight_async_count(),
+            1,
+            "identical variant draws must deduplicate to a single background job"
+        );
+
+        // Wait for the background worker to complete, then verify Frame 2 seamlessly swaps
+        // from cyan placeholder to the real compiled green shader.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while renderer.compiled.in_flight_async_count() > 0 && std::time::Instant::now() < deadline
+        {
+            renderer.compiled.drain_async_completions();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+        let green_px = render_frame(&mut renderer, vec![draw_cmd(mat_green, -1)]);
+        assert_eq!(
+            green_px,
+            [0, 255, 0, 255],
+            "frame after completion must swap seamlessly to real green shader"
+        );
+        assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+
+        // Test 3: Synchronous boundary control — Graphics.Blit (`pass == -4`) compiles
+        // synchronously even while async mode is ON so offscreen/blit targets never capture cyan.
+        let blue_px = render_frame(&mut renderer, vec![draw_cmd(mat_blue, -4)]);
+        assert_eq!(
+            blue_px,
+            [0, 0, 255, 255],
+            "blit draws (pass == -4) must compile synchronously even when async mode is enabled"
+        );
+        assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+
+        // Test 4: Graceful shutdown — dropping a `CompiledPrograms` with an active background
+        // compile job cleanly cancels, joins workers, and releases global pending telemetry.
+        let pending_before = crate::async_shader_config::pending_count();
+        {
+            let shutdown_toggle = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let mut drop_compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+            drop_compiled.set_async_enabled_override(Some(shutdown_toggle));
+            drop_compiled.set_async_test_delay_ms(120);
+            let program = renderer.error_program();
+            let main_layout = renderer.pipelines.texture_layout.clone();
+            let res = drop_compiled.variant_async(
+                &device,
+                "Tests/ShutdownDrop",
+                &program,
+                &[],
+                false,
+                &main_layout,
+                &[],
+                None,
+            );
+            assert_eq!(res, crate::async_shader::VariantLookup::Pending);
+            assert!(crate::async_shader_config::pending_count() >= pending_before + 1);
+        }
+        assert_eq!(
+            crate::async_shader_config::pending_count(),
+            pending_before,
+            "dropping CompiledPrograms must cleanly release pending telemetry count"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

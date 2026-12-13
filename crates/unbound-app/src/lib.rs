@@ -532,6 +532,7 @@ pub fn init_headless_renderer(
         resources.adapter_info.backend,
     );
     backend.set_deterministic_readback_poll(true);
+    unbound_render::async_shader_config::set_session_allows_async(false);
     let captures = render::install_renderer(
         &resources,
         backend,
@@ -581,6 +582,11 @@ fn run_internal(
         resources.queue.clone(),
         resources.adapter_info.backend,
     );
+    let interactive_editor = overlay.is_some()
+        && options.screenshot.is_none()
+        && options.frames.is_none()
+        && options.snapshots.is_empty();
+    unbound_render::async_shader_config::set_session_allows_async(interactive_editor);
     let captures = render::install_renderer(
         &resources,
         &backend,

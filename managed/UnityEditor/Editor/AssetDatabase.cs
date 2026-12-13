@@ -2098,6 +2098,7 @@ namespace UnityEditor
             s_SpritePackerMode = body.Int("m_SpritePackerMode", 0);
             s_InspectorUseIMGUIDefaultInspector = body.Bool("m_InspectorUseIMGUIDefaultInspector");
             s_ForceAssetUnloadAndGCOnSceneLoad = body.Bool("m_ForceAssetUnloadAndGCOnSceneLoad", ForceAssetUnloadAndGCOnSceneLoadDefault);
+            Native.SetAsyncShaderCompilation(body.Bool("m_AsyncShaderCompilation", true));
         }
 
         static void ResetCachedFields()
@@ -2107,6 +2108,7 @@ namespace UnityEditor
             s_SpritePackerMode = 0;
             s_InspectorUseIMGUIDefaultInspector = false;
             s_ForceAssetUnloadAndGCOnSceneLoad = ForceAssetUnloadAndGCOnSceneLoadDefault;
+            Native.SetAsyncShaderCompilation(true);
         }
 
         /// <summary>Keeps cached fields synchronized when a <see cref="SerializedObject"/> applies
@@ -2125,6 +2127,7 @@ namespace UnityEditor
                     s_InspectorUseIMGUIDefaultInspector = body.Bool("m_InspectorUseIMGUIDefaultInspector", s_InspectorUseIMGUIDefaultInspector);
                     s_ForceAssetUnloadAndGCOnSceneLoad = body.Bool("m_ForceAssetUnloadAndGCOnSceneLoad", s_ForceAssetUnloadAndGCOnSceneLoad);
                 }
+                Native.SetAsyncShaderCompilation(body.Bool("m_AsyncShaderCompilation", true));
             }
         }
 

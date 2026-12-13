@@ -379,6 +379,7 @@ impl EditSession {
                 | NativeGuiCommand::QualitySettingsSet { .. }
                 | NativeGuiCommand::PlayerSettingsSet { .. }
                 | NativeGuiCommand::ProjectSettingsSet { .. }
+                | NativeGuiCommand::SetAsyncShaderCompilation { .. }
                 | NativeGuiCommand::MenuExecute { .. }
                 | NativeGuiCommand::CustomWindowClose { .. }
         );
@@ -3286,6 +3287,11 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
                 .write_opt_str(property_path.as_deref())
                 .write_value(values);
             (GuiOpCode::ProjectSettingsSet, w.finish())
+        }
+        NativeGuiCommand::SetAsyncShaderCompilation { enabled } => {
+            let mut w = BinOpWriter::new();
+            w.write_bool(*enabled);
+            (GuiOpCode::AsyncShaderCompilationSet, w.finish())
         }
         NativeGuiCommand::AnimationClipSetCurve { patch, .. } => {
             let mut w = BinOpWriter::new();

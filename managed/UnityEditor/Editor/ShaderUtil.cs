@@ -106,18 +106,29 @@ namespace UnityEditor
 
         static bool s_AllowAsyncCompilation;
 
-        /// <summary>Whether the Editor compiles shaders asynchronously (matches default false and
-        /// round-trip in tests/projects/graphicscore su.async.*); Unbound compiles shaders synchronously
-        /// on demand.</summary>
+        /// <summary>Whether the Editor compiles shaders asynchronously. In interactive Editor GUI
+        /// sessions this reflects and controls live background shader compilation; in headless/batch
+        /// runs it defaults to false and round-trips (matches tests/projects/graphicscore su.async.*).</summary>
         public static bool allowAsyncCompilation
         {
-            get => s_AllowAsyncCompilation;
+            get => Native.AsyncShaderSessionAllowed() ? Native.GetAsyncShaderCompilation() : s_AllowAsyncCompilation;
             set
             {
-                if (value) Stubs.Ignored("UnityEditor.ShaderUtil.allowAsyncCompilation", "async shader compilation is not simulated: Unbound compiles shaders synchronously on demand");
+                if (Native.AsyncShaderSessionAllowed())
+                {
+                    Native.SetAsyncShaderCompilation(value);
+                }
+                else if (value)
+                {
+                    Stubs.Ignored("UnityEditor.ShaderUtil.allowAsyncCompilation", "async shader compilation is disabled in headless/batch runs");
+                }
                 s_AllowAsyncCompilation = value;
             }
         }
+
+        /// <summary>True while any graphics shader variant or pipeline is compiling asynchronously
+        /// on the background worker pool.</summary>
+        public static bool anythingCompiling => Native.PendingAsyncShaderCompiles() > 0;
 
         /// <summary>Changes nothing Unbound answers: a pass compiled through CompilePass stays
         /// compiled (IsPassCompiled true after it); no shader: ArgumentNullException (matches the

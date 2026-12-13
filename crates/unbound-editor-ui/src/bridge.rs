@@ -400,6 +400,11 @@ pub enum NativeGuiCommand {
         property_path: Option<String>,
         values: Value,
     },
+    /// Persists `EditorSettings.asyncShaderCompilation` (`m_AsyncShaderCompilation`) over binary
+    /// FFI while the live atomic renderer toggle updates immediately.
+    SetAsyncShaderCompilation {
+        enabled: bool,
+    },
     AnimationClipSetCurve {
         path: String,
         patch: Value,
@@ -469,6 +474,7 @@ impl NativeGuiCommand {
             Self::QualitySettingsSet { .. } => "quality_settings_set",
             Self::PlayerSettingsSet { .. } => "player_settings_set",
             Self::ProjectSettingsSet { .. } => "project_settings_set",
+            Self::SetAsyncShaderCompilation { .. } => "set_async_shader_compilation",
             Self::AnimationClipSetCurve { .. } => "animation_clip_set_curve",
             Self::AnimatorControllerEdit { .. } => "animator_controller_edit",
         }

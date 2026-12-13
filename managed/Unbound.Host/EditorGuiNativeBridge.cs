@@ -115,6 +115,7 @@ public static unsafe partial class EditorGuiNativeBridge
         ProjectSettingsSet = 123,
         PackagesList = 124,
         SceneValidate = 125,
+        AsyncShaderCompilationSet = 126,
 
         AnimationClipGet = 130,
         AnimationClipSetCurve = 131,
@@ -2037,6 +2038,7 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.ProjectSettingsSet => OpProjectSettingsSet(req, ref pos),
         GuiOp.PackagesList => OpPackagesList(),
         GuiOp.SceneValidate => OpSceneValidate(),
+        GuiOp.AsyncShaderCompilationSet => OpAsyncShaderCompilationSet(req, ref pos),
 
         // Animation & Animator
         GuiOp.AnimationClipGet => OpAnimationClipGet(req, ref pos),

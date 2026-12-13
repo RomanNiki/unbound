@@ -476,22 +476,22 @@ impl ProgramBindings {
     }
 }
 
-struct ProgramGpu {
-    shader: String,
-    program: Arc<Compiled>,
+pub(crate) struct ProgramGpu {
+    pub(crate) shader: String,
+    pub(crate) program: Arc<Compiled>,
     /// Where each of the program's uniforms comes from, decided once (see [`Source`]).
     plan: Vec<Source>,
     /// Precomputed per-binding layout for packing and sharing constant buffers.
     bindings: ProgramBindings,
     /// Interned names for `Compiled::buffers` so draw-time bind group lookups compare `u32` IDs.
     buffer_names: Vec<PropName>,
-    vertex: wgpu::ShaderModule,
-    fragment: wgpu::ShaderModule,
+    pub(crate) vertex: wgpu::ShaderModule,
+    pub(crate) fragment: wgpu::ShaderModule,
     /// Native SPIR-V graphics stages for geometry/tessellation shaders (`None` for WGSL passes).
-    native_stages: Option<wgpu::NativeGraphicsStages>,
+    pub(crate) native_stages: Option<wgpu::NativeGraphicsStages>,
     /// The fragment program without its depth output ([`Depthless`]), made the first time a
     /// target without a depth buffer is drawn with a program that writes the depth.
-    depthless: Option<Result<Depthless, String>>,
+    pub(crate) depthless: Option<Result<Depthless, String>>,
     uniform_layout: wgpu::BindGroupLayout,
     /// Cached group-0 bind group keyed by `(self.buffer_gen, draws_gen)` so steady-state frames
     /// reuse the bind group without recreating it every submission.
@@ -499,16 +499,16 @@ struct ProgramGpu {
     pub texture_layout: wgpu::BindGroupLayout,
     /// Group 3: the program's buffers (none without any).
     buffer_layout: Option<wgpu::BindGroupLayout>,
-    layout: wgpu::PipelineLayout,
-    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    pub(crate) layout: wgpu::PipelineLayout,
+    pub(crate) pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     /// Two-slot MRU cache covering normal and mirrored winding of the active pass without hashing
     /// `PipelineKey` on consecutive draws.
-    last_pipelines: [Option<(PipelineKey, wgpu::RenderPipeline)>; 2],
+    pub(crate) last_pipelines: [Option<(PipelineKey, wgpu::RenderPipeline)>; 2],
     /// Whether the vertex program reads vertex inputs: one that reads none (built from its
     /// vertex and instance ids) draws without vertex buffers.
     vertex_inputs: bool,
     /// 5-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by the vertex shader.
-    vertex_stream_mask: u8,
+    pub(crate) vertex_stream_mask: u8,
     /// Whether the program declares `unity_SpriteColor` (a renderer's own color reaches it there,
     /// read or not: URP's shader library declares it for every program).
     sprite_color: bool,
@@ -693,7 +693,8 @@ impl GpuInstancingLayout {
 }
 
 /// A fragment program without its depth output: its module, entry point and WGSL.
-struct Depthless {
+#[derive(Clone)]
+pub(crate) struct Depthless {
     module: wgpu::ShaderModule,
     entry: String,
     wgsl: String,
@@ -1317,8 +1318,16 @@ pub struct CompiledPrograms {
     precompiled: Option<Arc<PrecompiledShaderIndex>>,
     programs: Vec<ProgramGpu>,
     ids: HashMap<usize, u32>,
+    /// Variant cache shared between synchronous and asynchronous compilation paths.
+    variant_cache: HashMap<crate::async_shader::VariantKey, u32>,
     /// Variants that failed (program, keywords, linear, uav texture formats).
-    failed: HashSet<(Program, Vec<String>, bool, Vec<(u32, String)>)>,
+    failed: HashSet<crate::async_shader::VariantKey>,
+    /// Pipelines that failed asynchronously for `(program_id, key)` (e.g. output scalar mismatch).
+    failed_pipelines: HashMap<(u32, PipelineKey), String>,
+    /// Lazily-created built-in cyan placeholder program ID used while variants/pipelines compile.
+    cyan_placeholder: Option<u32>,
+    /// Bounded background worker pool for asynchronous shader and pipeline compilation.
+    async_pool: crate::async_shader::AsyncShaderPool,
     caches: UniformCaches,
     /// Dense per-program used flags and list for O(1) push tracking without hashing.
     used_mask: Vec<bool>,
@@ -1511,8 +1520,373 @@ fn dynamic_uniform() -> wgpu::BindingType {
     }
 }
 
+/// Builds a [`ProgramGpu`] (bind group layouts, pipeline layout, WGSL/native shader modules, and
+/// uniform/instancing metadata) from a compiled shader variant. Shared by synchronous compilation
+/// and background async shader worker threads.
+pub(crate) fn build_program_gpu(
+    device: &wgpu::Device,
+    shader: &str,
+    program: Arc<Compiled>,
+    linear: bool,
+    main_texture_layout: &wgpu::BindGroupLayout,
+    native_placeholder: &mut Option<wgpu::ShaderModule>,
+) -> Result<ProgramGpu, String> {
+    let limits = device.limits();
+    if let Some(why) = uniform_bindings_refused(&program, &limits)
+        .or_else(|| texture_bindings_refused(&program, &limits))
+    {
+        return Err(why);
+    }
+    tracing::info!(
+        "shader `{shader}`: compiled its program ({}{})",
+        if program.keywords.is_empty() {
+            "no keywords".to_string()
+        } else {
+            program.keywords.join(" ")
+        },
+        if linear { ", linear" } else { "" }
+    );
+    let runtime_checks = shader_runtime_checks();
+    let module = |label: &str, wgsl: &str| {
+        // SAFETY: Shaders are compiled from trusted project HLSL/ShaderLab sources by
+        // `unbound-shaders`; see `shader_runtime_checks()` for per-backend bounds semantics.
+        unsafe {
+            device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                },
+                runtime_checks,
+            )
+        }
+    };
+    let further = program.uniform_bindings.len().saturating_sub(1);
+    let uniform_entries: Vec<_> = (0..2 + further as u32)
+        .map(|binding| layout_entry(binding, dynamic_uniform()))
+        .collect();
+    let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("unbound program uniforms"),
+        entries: &uniform_entries,
+    });
+    let mut texture_entries = Vec::new();
+    let mut slot_textures = Vec::with_capacity(program.textures.len());
+    for k in 0..program.textures.len() as u32 {
+        let dim = program
+            .texture_dims
+            .get(k as usize)
+            .copied()
+            .unwrap_or(TextureDim::D2);
+        let slot = program
+            .texture_slots
+            .get(k as usize)
+            .copied()
+            .unwrap_or_default();
+        let texture = layout_entry(
+            2 * k,
+            wgpu::BindingType::Texture {
+                sample_type: if slot.multisampled
+                    && slot.sample == unbound_shaders::SampleKind::Float
+                {
+                    wgpu::TextureSampleType::Float { filterable: false }
+                } else {
+                    sample_type(slot.sample)
+                },
+                view_dimension: view_dimension(dim),
+                multisampled: slot.multisampled,
+            },
+        );
+        texture_entries.push(texture);
+        slot_textures.push(texture);
+        if !slot.sampler {
+            continue;
+        }
+        texture_entries.push(layout_entry(
+            2 * k + 1,
+            wgpu::BindingType::Sampler(if slot.comparison {
+                wgpu::SamplerBindingType::Comparison
+            } else if slot.integer() || slot.multisampled {
+                wgpu::SamplerBindingType::NonFiltering
+            } else {
+                wgpu::SamplerBindingType::Filtering
+            }),
+        ));
+    }
+    let slots = program.textures.len() as u32;
+    for (j, &slot) in program.texture_aliases.iter().enumerate() {
+        texture_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 2 * slots + j as u32,
+            ..slot_textures[slot as usize]
+        });
+    }
+    let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("unbound program textures"),
+        entries: &texture_entries,
+    });
+    let buffer_layout =
+        (!program.buffers.is_empty() || !program.storage_textures.is_empty()).then(|| {
+            let mut entries: Vec<_> = program
+                .buffers
+                .iter()
+                .enumerate()
+                .map(|(k, b)| wgpu::BindGroupLayoutEntry {
+                    binding: k as u32,
+                    visibility: if b.read_only {
+                        wgpu::ShaderStages::VERTEX_FRAGMENT
+                    } else {
+                        wgpu::ShaderStages::FRAGMENT
+                    },
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage {
+                            read_only: b.read_only,
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+            let base = program.buffers.len() as u32;
+            for (j, st) in program.storage_textures.iter().enumerate() {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: base + j as u32,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: if st.write_only {
+                            wgpu::StorageTextureAccess::WriteOnly
+                        } else {
+                            wgpu::StorageTextureAccess::ReadWrite
+                        },
+                        format: super::executor::compute::wgpu_storage_format(&st.format),
+                        view_dimension: view_dimension(st.dim),
+                    },
+                    count: None,
+                });
+            }
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("unbound program buffers"),
+                entries: &entries,
+            })
+        });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("unbound program"),
+        bind_group_layouts: &[
+            Some(&uniform_layout),
+            Some(&texture_layout),
+            program.main_texture.then_some(main_texture_layout),
+            buffer_layout.as_ref(),
+        ],
+        immediate_size: 0,
+    });
+    let plan: Vec<Source> = program
+        .uniforms
+        .iter()
+        .map(|u| Source::of(&u.name))
+        .collect();
+    let bindings = ProgramBindings::of(&program, &plan);
+    let (vertex, fragment, native_stages) = if let Some(ns) = &program.native_stages {
+        let placeholder = native_placeholder
+            .get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("unbound native stages placeholder"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+                         @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+                            .into(),
+                    ),
+                })
+            })
+            .clone();
+        let to_stage = |s: &unbound_shaders::stages::NativeSpirv| wgpu::NativeSpirvStage {
+            words: s.words.clone(),
+            entry_point: s.entry_point.clone(),
+            gl_binding_remaps: s.gl_binding_remaps.clone(),
+        };
+        let native = wgpu::NativeGraphicsStages {
+            vertex: to_stage(&ns.vertex),
+            hull: ns.hull.as_ref().map(to_stage),
+            domain: ns.domain.as_ref().map(to_stage),
+            geometry: ns.geometry.as_ref().map(to_stage),
+            fragment: Some(to_stage(&ns.fragment)),
+            patch_control_points: ns.patch_control_points,
+            gl_sampler_pairs: ns.gl_sampler_pairs.clone(),
+        };
+        (placeholder.clone(), placeholder, Some(native))
+    } else {
+        (
+            module(&format!("{shader} (vertex)"), &program.vertex),
+            module(&format!("{shader} (fragment)"), &program.fragment),
+            None,
+        )
+    };
+    let vertex_stream_mask = crate::pipelines::vertex_stream_mask(
+        &program.vertex,
+        program.vertex_inputs,
+        program.extra_vertex_inputs,
+    );
+    let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
+    Ok(ProgramGpu {
+        shader: shader.into(),
+        plan,
+        bindings,
+        buffer_names: program
+            .buffers
+            .iter()
+            .map(|b| PropName::intern(&b.name))
+            .collect(),
+        vertex_inputs: program.vertex_inputs,
+        vertex_stream_mask,
+        sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
+        dots: super::dots::DotsLayout::of(&program),
+        gpu_instancing: GpuInstancingLayout::of(&program),
+        has_instancing_keyword,
+        vertex,
+        fragment,
+        native_stages,
+        depthless: None,
+        program,
+        uniform_layout,
+        uniform_group: None,
+        texture_layout,
+        buffer_layout,
+        layout,
+        pipelines: HashMap::default(),
+        last_pipelines: [None, None],
+    })
+}
+
+/// Builds a `wgpu::RenderPipeline` for a compiled program and `PipelineKey`, optionally creating
+/// a depth-stripped fragment module when drawing into a target without a depth buffer. Shared by
+/// synchronous pipeline creation and background async shader workers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_render_pipeline_for_program(
+    device: &wgpu::Device,
+    shader: &str,
+    layout: &wgpu::PipelineLayout,
+    vertex: &wgpu::ShaderModule,
+    fragment_module: &wgpu::ShaderModule,
+    program: &Compiled,
+    vertex_stream_mask: u8,
+    native_stages: Option<&wgpu::NativeGraphicsStages>,
+    existing_depthless: Option<&Result<Depthless, String>>,
+    key: PipelineKey,
+    pipeline_cache: Option<&crate::vulkan_pipeline_cache::VulkanPipelineCache>,
+) -> Result<
+    (wgpu::RenderPipeline, Option<Result<Depthless, String>>),
+    (String, Option<Result<Depthless, String>>),
+> {
+    if let Some(native) = native_stages {
+        let kinds = program_output_kinds(program, &program.fragment);
+        if let Some((location, kind, format)) =
+            crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
+        {
+            return Err((
+                format!(
+                    "its output {location} ({kind:?}) cannot be written into a {format:?} target"
+                ),
+                None,
+            ));
+        }
+        let pipeline = create_pipeline_native_stages(
+            device,
+            layout,
+            (vertex, "vs"),
+            (fragment_module, "fs"),
+            key,
+            vertex_stream_mask,
+            program.native_fragment_outputs,
+            native,
+            pipeline_cache,
+        )
+        .ok_or_else(|| {
+            (
+                "the active graphics backend does not support native geometry/tessellation pipelines"
+                    .to_string(),
+                None,
+            )
+        })?;
+        return Ok((pipeline, None));
+    }
+    let mut new_depthless: Option<Result<Depthless, String>> = None;
+    if key.depth.is_none()
+        && existing_depthless.is_none()
+        && crate::pipelines::writes_depth(&program.fragment)
+    {
+        let device_type = unbound_graphics::current_device();
+        new_depthless = Some(if device_type.draws_depth_output_without_depth_buffer() {
+            let stripped = if let Some((wgsl, entry)) = &program.fragment_without_depth {
+                Ok((wgsl.clone(), entry.clone()))
+            } else {
+                #[cfg(feature = "runtime-shader-compile")]
+                {
+                    unbound_shaders::without_depth_output(&program.fragment)
+                        .map_err(|e| format!("its depth output cannot be left out: {e:#}"))
+                        .and_then(|found| found.ok_or_else(|| "it has no depth output".to_string()))
+                }
+                #[cfg(not(feature = "runtime-shader-compile"))]
+                {
+                    Err("depth-stripped fragment variant was not precompiled".to_string())
+                }
+            };
+            stripped.map(|(wgsl, entry)| Depthless {
+                // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
+                // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
+                module: unsafe {
+                    device.create_shader_module_trusted(
+                        wgpu::ShaderModuleDescriptor {
+                            label: Some(&format!("{shader} (fragment, no depth)")),
+                            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                        },
+                        shader_runtime_checks(),
+                    )
+                },
+                entry,
+                wgsl,
+            })
+        } else {
+            Err(format!(
+                "it writes depth into a target without a depth buffer, for which the {device_type} device makes no pipeline"
+            ))
+        });
+    }
+    let active_depthless = existing_depthless.or(new_depthless.as_ref());
+    let (fragment, entry, wgsl) = match (active_depthless, key.depth) {
+        (Some(depthless), None) => match depthless {
+            Ok(d) => (&d.module, d.entry.as_str(), d.wgsl.as_str()),
+            Err(why) => return Err((why.clone(), new_depthless)),
+        },
+        _ => (
+            fragment_module,
+            program.fragment_entry.as_str(),
+            program.fragment.as_str(),
+        ),
+    };
+    let kinds = crate::pipelines::fragment_output_kinds(wgsl);
+    if let Some((location, kind, format)) =
+        crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
+    {
+        return Err((
+            format!("its output {location} ({kind:?}) cannot be written into a {format:?} target"),
+            new_depthless,
+        ));
+    }
+    let pipeline = create_pipeline(
+        device,
+        layout,
+        (vertex, &program.vertex_entry),
+        (fragment, entry),
+        key,
+        vertex_stream_mask,
+        crate::pipelines::fragment_outputs(wgsl),
+        crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
+        pipeline_cache,
+    );
+    Ok((pipeline, new_depthless))
+}
+
 impl CompiledPrograms {
     pub fn new(settings: Option<Settings>) -> CompiledPrograms {
+        #[cfg(feature = "runtime-shader-compile")]
+        let async_settings = settings.clone();
         #[cfg(feature = "runtime-shader-compile")]
         let compiler = settings.and_then(|s| match ShaderCompiler::new(s) {
             Ok(c) => Some(c),
@@ -1529,7 +1903,14 @@ impl CompiledPrograms {
             precompiled: None,
             programs: Vec::new(),
             ids: HashMap::default(),
+            variant_cache: HashMap::default(),
             failed: HashSet::default(),
+            failed_pipelines: HashMap::default(),
+            cyan_placeholder: None,
+            async_pool: crate::async_shader::AsyncShaderPool::new(
+                #[cfg(feature = "runtime-shader-compile")]
+                async_settings,
+            ),
             caches: UniformCaches::default(),
             used_mask: Vec::new(),
             used_list: Vec::new(),
@@ -1634,19 +2015,17 @@ impl CompiledPrograms {
         main_texture_layout: &wgpu::BindGroupLayout,
         uav_texture_formats: &[(u32, String)],
     ) -> Option<u32> {
-        let mut uav_formats = uav_texture_formats.to_vec();
-        uav_formats.sort();
-        let failure = (
-            source.clone(),
-            keywords.to_vec(),
-            linear,
-            uav_formats.clone(),
-        );
-        if self.failed.contains(&failure) {
+        let variant_key =
+            crate::async_shader::VariantKey::new(source, keywords, linear, uav_texture_formats);
+        if let Some(&id) = self.variant_cache.get(&variant_key) {
+            return Some(id);
+        }
+        if self.failed.contains(&variant_key) {
             return None;
         }
         let program = if let Some(bundle) = self.precompiled.as_ref() {
-            match bundle.lookup_graphics(shader, source, keywords, linear, &uav_formats) {
+            match bundle.lookup_graphics(shader, source, keywords, linear, &variant_key.uav_formats)
+            {
                 Some(p) => p,
                 None => {
                     #[cfg(feature = "runtime-shader-compile")]
@@ -1656,7 +2035,7 @@ impl CompiledPrograms {
                             source,
                             keywords,
                             linear,
-                            &uav_formats,
+                            &variant_key.uav_formats,
                         ) {
                             Ok(p) => p,
                             Err(e) => {
@@ -1668,7 +2047,7 @@ impl CompiledPrograms {
                                         keywords.join(" ")
                                     }
                                 );
-                                self.failed.insert(failure);
+                                self.failed.insert(variant_key);
                                 return None;
                             }
                         }
@@ -1683,7 +2062,7 @@ impl CompiledPrograms {
                                 keywords.join(" ")
                             }
                         );
-                        self.failed.insert(failure);
+                        self.failed.insert(variant_key);
                         return None;
                     }
                 }
@@ -1692,7 +2071,12 @@ impl CompiledPrograms {
             #[cfg(feature = "runtime-shader-compile")]
             {
                 let compiler = self.compiler.as_mut()?;
-                match compiler.compile_with_uav_formats(source, keywords, linear, &uav_formats) {
+                match compiler.compile_with_uav_formats(
+                    source,
+                    keywords,
+                    linear,
+                    &variant_key.uav_formats,
+                ) {
                     Ok(p) => p,
                     Err(e) => {
                         tracing::warn!(
@@ -1703,7 +2087,7 @@ impl CompiledPrograms {
                                 keywords.join(" ")
                             }
                         );
-                        self.failed.insert(failure);
+                        self.failed.insert(variant_key);
                         return None;
                     }
                 }
@@ -1713,254 +2097,292 @@ impl CompiledPrograms {
                 return None;
             }
         };
-        let key = Arc::as_ptr(&program) as usize;
-        if let Some(id) = self.ids.get(&key) {
-            return Some(*id);
+        let ptr_key = Arc::as_ptr(&program) as usize;
+        if let Some(&id) = self.ids.get(&ptr_key) {
+            self.variant_cache.insert(variant_key, id);
+            return Some(id);
         }
-        let limits = device.limits();
-        if let Some(why) = uniform_bindings_refused(&program, &limits)
-            .or_else(|| texture_bindings_refused(&program, &limits))
-        {
-            tracing::warn!(
-                "shader `{shader}` (keywords: {}): a pass cannot be bound on this device, so it draws with the error shader: {why}",
-                if keywords.is_empty() {
-                    "none".to_string()
-                } else {
-                    keywords.join(" ")
-                }
-            );
-            self.failed.insert(failure);
-            return None;
-        }
-        tracing::info!(
-            "shader `{shader}`: compiled its program ({}{})",
-            if program.keywords.is_empty() {
-                "no keywords".to_string()
-            } else {
-                program.keywords.join(" ")
-            },
-            if linear { ", linear" } else { "" }
-        );
-        let runtime_checks = shader_runtime_checks();
-        let module = |label: &str, wgsl: &str| {
-            // SAFETY: Shaders are compiled from trusted project HLSL/ShaderLab sources by
-            // `unbound-shaders`; see `shader_runtime_checks()` for per-backend bounds semantics.
-            unsafe {
-                device.create_shader_module_trusted(
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-                    },
-                    runtime_checks,
-                )
-            }
-        };
-        let further = program.uniform_bindings.len().saturating_sub(1);
-        let uniform_entries: Vec<_> = (0..2 + further as u32)
-            .map(|binding| layout_entry(binding, dynamic_uniform()))
-            .collect();
-        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("unbound program uniforms"),
-            entries: &uniform_entries,
-        });
-        let mut texture_entries = Vec::new();
-        // Each slot's texture entry (a further variable of the texture shows it too).
-        let mut slot_textures = Vec::with_capacity(program.textures.len());
-        for k in 0..program.textures.len() as u32 {
-            let dim = program
-                .texture_dims
-                .get(k as usize)
-                .copied()
-                .unwrap_or(TextureDim::D2);
-            let slot = program
-                .texture_slots
-                .get(k as usize)
-                .copied()
-                .unwrap_or_default();
-            let texture = layout_entry(
-                2 * k,
-                wgpu::BindingType::Texture {
-                    sample_type: if slot.multisampled
-                        && slot.sample == unbound_shaders::SampleKind::Float
-                    {
-                        wgpu::TextureSampleType::Float { filterable: false }
-                    } else {
-                        sample_type(slot.sample)
-                    },
-                    view_dimension: view_dimension(dim),
-                    multisampled: slot.multisampled,
-                },
-            );
-            texture_entries.push(texture);
-            slot_textures.push(texture);
-            // A sampler the program never samples through is no binding: it would count against
-            // the device's samplers of a stage ([`texture_bindings_refused`]).
-            if !slot.sampler {
-                continue;
-            }
-            // Integer textures are read unfiltered: their slot's sampler filters nothing.
-            texture_entries.push(layout_entry(
-                2 * k + 1,
-                wgpu::BindingType::Sampler(if slot.comparison {
-                    wgpu::SamplerBindingType::Comparison
-                } else if slot.integer() || slot.multisampled {
-                    wgpu::SamplerBindingType::NonFiltering
-                } else {
-                    wgpu::SamplerBindingType::Filtering
-                }),
-            ));
-        }
-        // A further variable of a texture (for another sampler than its own) shows its slot's
-        // texture.
-        let slots = program.textures.len() as u32;
-        for (j, &slot) in program.texture_aliases.iter().enumerate() {
-            texture_entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 2 * slots + j as u32,
-                ..slot_textures[slot as usize]
-            });
-        }
-        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("unbound program textures"),
-            entries: &texture_entries,
-        });
-        let buffer_layout = (!program.buffers.is_empty() || !program.storage_textures.is_empty())
-            .then(|| {
-                let mut entries: Vec<_> = program
-                    .buffers
-                    .iter()
-                    .enumerate()
-                    .map(|(k, b)| wgpu::BindGroupLayoutEntry {
-                        binding: k as u32,
-                        // Written buffers are the fragment program's only.
-                        visibility: if b.read_only {
-                            wgpu::ShaderStages::VERTEX_FRAGMENT
-                        } else {
-                            wgpu::ShaderStages::FRAGMENT
-                        },
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage {
-                                read_only: b.read_only,
-                            },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    })
-                    .collect();
-                let base = program.buffers.len() as u32;
-                for (j, st) in program.storage_textures.iter().enumerate() {
-                    entries.push(wgpu::BindGroupLayoutEntry {
-                        binding: base + j as u32,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: if st.write_only {
-                                wgpu::StorageTextureAccess::WriteOnly
-                            } else {
-                                wgpu::StorageTextureAccess::ReadWrite
-                            },
-                            format: super::executor::compute::wgpu_storage_format(&st.format),
-                            view_dimension: view_dimension(st.dim),
-                        },
-                        count: None,
-                    });
-                }
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("unbound program buffers"),
-                    entries: &entries,
-                })
-            });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("unbound program"),
-            bind_group_layouts: &[
-                Some(&uniform_layout),
-                Some(&texture_layout),
-                // A group a pipeline layout leaves out takes whatever the draw binds there.
-                program.main_texture.then_some(main_texture_layout),
-                buffer_layout.as_ref(),
-            ],
-            immediate_size: 0,
-        });
-        let plan: Vec<Source> = program
-            .uniforms
-            .iter()
-            .map(|u| Source::of(&u.name))
-            .collect();
-        let bindings = ProgramBindings::of(&program, &plan);
-        let (vertex, fragment, native_stages) = if let Some(ns) = &program.native_stages {
-            let placeholder = self
-                .native_placeholder
-                .get_or_insert_with(|| {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("unbound native stages placeholder"),
-                        source: wgpu::ShaderSource::Wgsl(
-                            "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
-                             @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
-                                .into(),
-                        ),
-                    })
-                })
-                .clone();
-            let to_stage = |s: &unbound_shaders::stages::NativeSpirv| wgpu::NativeSpirvStage {
-                words: s.words.clone(),
-                entry_point: s.entry_point.clone(),
-                gl_binding_remaps: s.gl_binding_remaps.clone(),
-            };
-            let native = wgpu::NativeGraphicsStages {
-                vertex: to_stage(&ns.vertex),
-                hull: ns.hull.as_ref().map(to_stage),
-                domain: ns.domain.as_ref().map(to_stage),
-                geometry: ns.geometry.as_ref().map(to_stage),
-                fragment: Some(to_stage(&ns.fragment)),
-                patch_control_points: ns.patch_control_points,
-                gl_sampler_pairs: ns.gl_sampler_pairs.clone(),
-            };
-            (placeholder.clone(), placeholder, Some(native))
-        } else {
-            (
-                module(&format!("{shader} (vertex)"), &program.vertex),
-                module(&format!("{shader} (fragment)"), &program.fragment),
-                None,
-            )
-        };
-        let vertex_stream_mask = crate::pipelines::vertex_stream_mask(
-            &program.vertex,
-            program.vertex_inputs,
-            program.extra_vertex_inputs,
-        );
-        let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
-        let gpu = ProgramGpu {
-            shader: shader.into(),
-            plan,
-            bindings,
-            buffer_names: program
-                .buffers
-                .iter()
-                .map(|b| PropName::intern(&b.name))
-                .collect(),
-            vertex_inputs: program.vertex_inputs,
-            vertex_stream_mask,
-            sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
-            dots: super::dots::DotsLayout::of(&program),
-            gpu_instancing: GpuInstancingLayout::of(&program),
-            has_instancing_keyword,
-            vertex,
-            fragment,
-            native_stages,
-            depthless: None,
+        let gpu = match build_program_gpu(
+            device,
+            shader,
             program,
-            uniform_layout,
-            uniform_group: None,
-            texture_layout,
-            buffer_layout,
-            layout,
-            pipelines: HashMap::default(),
-            last_pipelines: [None, None],
+            linear,
+            main_texture_layout,
+            &mut self.native_placeholder,
+        ) {
+            Ok(gpu) => gpu,
+            Err(why) => {
+                tracing::warn!(
+                    "shader `{shader}` (keywords: {}): a pass cannot be bound on this device, so it draws with the error shader: {why}",
+                    if keywords.is_empty() {
+                        "none".to_string()
+                    } else {
+                        keywords.join(" ")
+                    }
+                );
+                self.failed.insert(variant_key);
+                return None;
+            }
         };
+        let id = self.install_program_gpu(Some(ptr_key), Some(variant_key), gpu);
+        Some(id)
+    }
+
+    /// Non-blocking variant lookup when asynchronous shader compilation is enabled.
+    ///
+    /// Returns [`VariantLookup::Ready`] on cache hit, [`VariantLookup::Failed`] if compilation
+    /// previously failed, or enqueues a deduplicated background compile job (including optional
+    /// initial [`PipelineKey`] PSO creation on Vulkan/Metal/DX12) and returns
+    /// [`VariantLookup::Pending`]. When async compilation is disabled, falls back to synchronous
+    /// [`Self::variant_with_uav_formats`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn variant_async(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &str,
+        source: &Program,
+        keywords: &[String],
+        linear: bool,
+        main_texture_layout: &wgpu::BindGroupLayout,
+        uav_texture_formats: &[(u32, String)],
+        initial_pipeline_key: Option<PipelineKey>,
+    ) -> crate::async_shader::VariantLookup {
+        #[cfg(feature = "runtime-shader-compile")]
+        use crate::async_shader::VariantJob;
+        use crate::async_shader::{VariantKey, VariantLookup};
+        if !self.async_pool.is_enabled() || self.precompiled.is_some() {
+            return match self.variant_with_uav_formats(
+                device,
+                shader,
+                source,
+                keywords,
+                linear,
+                main_texture_layout,
+                uav_texture_formats,
+            ) {
+                Some(id) => VariantLookup::Ready(id),
+                None => VariantLookup::Failed,
+            };
+        }
+        let variant_key = VariantKey::new(source, keywords, linear, uav_texture_formats);
+        if let Some(&id) = self.variant_cache.get(&variant_key) {
+            return VariantLookup::Ready(id);
+        }
+        if self.failed.contains(&variant_key) {
+            return VariantLookup::Failed;
+        }
+        if self.async_pool.is_variant_in_flight(&variant_key) {
+            return VariantLookup::Pending;
+        }
+        #[cfg(not(feature = "runtime-shader-compile"))]
+        {
+            let _ = initial_pipeline_key;
+            return VariantLookup::Failed;
+        }
+        #[cfg(feature = "runtime-shader-compile")]
+        {
+            if self.compiler.is_none() {
+                return VariantLookup::Failed;
+            }
+            let create_gpu_on_worker =
+                unbound_graphics::current_device() != unbound_graphics::GraphicsDevice::OpenGLCore;
+            self.async_pool.enqueue_variant(VariantJob {
+                key: variant_key,
+                shader: shader.to_string(),
+                device: device.clone(),
+                main_texture_layout: main_texture_layout.clone(),
+                initial_pipeline_key: create_gpu_on_worker
+                    .then_some(initial_pipeline_key)
+                    .flatten(),
+                pipeline_cache: self.pipeline_cache.clone(),
+                create_gpu_on_worker,
+            });
+            VariantLookup::Pending
+        }
+    }
+
+    /// Returns whether asynchronous shader compilation is currently active on this renderer.
+    #[inline]
+    pub fn async_compilation_enabled(&self) -> bool {
+        self.async_pool.is_enabled() && self.precompiled.is_none()
+    }
+
+    /// Returns whether any background shader or pipeline compilations are currently in flight.
+    #[inline]
+    pub fn has_in_flight_async(&self) -> bool {
+        self.async_pool.has_in_flight()
+    }
+
+    /// Number of background shader/pipeline jobs currently in flight on this renderer.
+    #[inline]
+    pub fn in_flight_async_count(&self) -> u32 {
+        self.async_pool.in_flight_count()
+    }
+
+    /// Sets an isolated per-instance async compilation toggle (used by unit tests).
+    pub fn set_async_enabled_override(
+        &mut self,
+        toggle: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+        self.async_pool.set_enabled_override(toggle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_async_test_delay_ms(&self, ms: u64) {
+        self.async_pool.set_test_delay_ms(ms);
+    }
+
+    /// Drains all completed background shader variant and graphics pipeline jobs non-blockingly,
+    /// installing them into the ready maps for immediate use on the current frame.
+    pub fn drain_async_completions(&mut self) -> usize {
+        if !self.async_pool.has_in_flight() {
+            return 0;
+        }
+        let mut completed = Vec::new();
+        let count = self.async_pool.drain(|res| completed.push(res));
+        for res in completed {
+            match res {
+                #[cfg(feature = "runtime-shader-compile")]
+                crate::async_shader::AsyncResult::VariantGpuReady { key, gpu } => {
+                    if self.variant_cache.contains_key(&key) {
+                        continue;
+                    }
+                    let ptr_key = Arc::as_ptr(&gpu.program) as usize;
+                    self.install_program_gpu(Some(ptr_key), Some(key), *gpu);
+                }
+                #[cfg(feature = "runtime-shader-compile")]
+                crate::async_shader::AsyncResult::VariantCompiled {
+                    key,
+                    shader,
+                    program,
+                    device,
+                    main_texture_layout,
+                } => {
+                    if self.variant_cache.contains_key(&key) {
+                        continue;
+                    }
+                    let ptr_key = Arc::as_ptr(&program) as usize;
+                    if let Some(&id) = self.ids.get(&ptr_key) {
+                        self.variant_cache.insert(key, id);
+                        continue;
+                    }
+                    match build_program_gpu(
+                        &device,
+                        &shader,
+                        program,
+                        key.linear,
+                        &main_texture_layout,
+                        &mut self.native_placeholder,
+                    ) {
+                        Ok(gpu) => {
+                            self.install_program_gpu(Some(ptr_key), Some(key), gpu);
+                        }
+                        Err(why) => {
+                            tracing::warn!(
+                                "shader `{shader}` (keywords: {}): a pass cannot be bound on this device, so it draws with the error shader: {why}",
+                                if key.keywords.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    key.keywords.join(" ")
+                                }
+                            );
+                            self.failed.insert(key);
+                        }
+                    }
+                }
+                #[cfg(feature = "runtime-shader-compile")]
+                crate::async_shader::AsyncResult::VariantFailed {
+                    key,
+                    shader,
+                    reason,
+                } => {
+                    if !self.failed.contains(&key) {
+                        tracing::warn!(
+                            "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {reason}",
+                            if key.keywords.is_empty() {
+                                "none".to_string()
+                            } else {
+                                key.keywords.join(" ")
+                            }
+                        );
+                        self.failed.insert(key);
+                    }
+                }
+                crate::async_shader::AsyncResult::PipelineReady {
+                    id,
+                    key,
+                    pipeline,
+                    depthless,
+                } => {
+                    if let Some(gpu) = self.programs.get_mut(id as usize) {
+                        if let Some(d) = depthless {
+                            gpu.depthless = Some(d);
+                        }
+                        gpu.pipelines.entry(key).or_insert_with(|| pipeline.clone());
+                        gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
+                        gpu.last_pipelines[0] = Some((key, pipeline));
+                    }
+                }
+                crate::async_shader::AsyncResult::PipelineFailed {
+                    id,
+                    key,
+                    reason,
+                    depthless,
+                } => {
+                    if let Some(gpu) = self.programs.get_mut(id as usize)
+                        && let Some(d) = depthless
+                    {
+                        gpu.depthless = Some(d);
+                    }
+                    self.failed_pipelines.insert((id, key), reason);
+                }
+                crate::async_shader::AsyncResult::Cancelled => {}
+            }
+        }
+        count
+    }
+
+    fn install_program_gpu(
+        &mut self,
+        ptr_key: Option<usize>,
+        variant_key: Option<crate::async_shader::VariantKey>,
+        gpu: ProgramGpu,
+    ) -> u32 {
         let id = self.programs.len() as u32;
         self.programs.push(gpu);
         self.used_mask.push(false);
-        self.ids.insert(key, id);
-        Some(id)
+        if let Some(ptr) = ptr_key {
+            self.ids.insert(ptr, id);
+        }
+        if let Some(vk) = variant_key {
+            self.variant_cache.insert(vk, id);
+        }
+        id
+    }
+
+    /// Returns (lazily creating once) the built-in solid cyan (`#00FFFF`) placeholder program ID
+    /// used while real shader variants or graphics pipelines compile asynchronously.
+    pub fn cyan_placeholder(
+        &mut self,
+        device: &wgpu::Device,
+        main_texture_layout: &wgpu::BindGroupLayout,
+    ) -> u32 {
+        if let Some(id) = self.cyan_placeholder {
+            return id;
+        }
+        let program = Arc::new(crate::async_shader::cyan_placeholder_compiled());
+        let gpu = build_program_gpu(
+            device,
+            crate::async_shader::CYAN_PLACEHOLDER_SHADER_NAME,
+            program,
+            false,
+            main_texture_layout,
+            &mut self.native_placeholder,
+        )
+        .expect("built-in cyan async placeholder shader must always build");
+        let id = self.install_program_gpu(None, None, gpu);
+        self.cyan_placeholder = Some(id);
+        id
     }
 
     #[cfg(test)]
@@ -2146,116 +2568,98 @@ impl CompiledPrograms {
             gpu.last_pipelines[0] = Some((key, p.clone()));
             return Ok(p);
         }
-        let vertex_stream_mask = gpu.vertex_stream_mask;
-        if let Some(native) = &gpu.native_stages {
-            let kinds = program_output_kinds(&gpu.program, &gpu.program.fragment);
-            if let Some((location, kind, format)) =
-                crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
-            {
-                return Err(format!(
-                    "its output {location} ({kind:?}) cannot be written into a {format:?} target"
-                ));
-            }
-            let pipeline = create_pipeline_native_stages(
-                device,
-                &gpu.layout,
-                (&gpu.vertex, "vs"),
-                (&gpu.fragment, "fs"),
-                key,
-                vertex_stream_mask,
-                gpu.program.native_fragment_outputs,
-                native,
-                self.pipeline_cache.as_deref(),
-            )
-            .ok_or_else(|| {
-                "the active graphics backend does not support native geometry/tessellation pipelines"
-                    .to_string()
-            })?;
-            gpu.pipelines.insert(key, pipeline.clone());
-            gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
-            gpu.last_pipelines[0] = Some((key, pipeline.clone()));
-            return Ok(pipeline);
-        }
-        // A target without a depth buffer has nowhere to write a program's depth output: it is
-        // drawn with the program's colors alone, or not at all on a device that refuses it.
-        if key.depth.is_none()
-            && gpu.depthless.is_none()
-            && crate::pipelines::writes_depth(&gpu.program.fragment)
-        {
-            let device_type = unbound_graphics::current_device();
-            gpu.depthless = Some(if device_type.draws_depth_output_without_depth_buffer() {
-                let stripped = if let Some((wgsl, entry)) = &gpu.program.fragment_without_depth {
-                    Ok((wgsl.clone(), entry.clone()))
-                } else {
-                    #[cfg(feature = "runtime-shader-compile")]
-                    {
-                        unbound_shaders::without_depth_output(&gpu.program.fragment)
-                            .map_err(|e| format!("its depth output cannot be left out: {e:#}"))
-                            .and_then(|found| {
-                                found.ok_or_else(|| "it has no depth output".to_string())
-                            })
-                    }
-                    #[cfg(not(feature = "runtime-shader-compile"))]
-                    {
-                        Err("depth-stripped fragment variant was not precompiled".to_string())
-                    }
-                };
-                stripped.map(|(wgsl, entry)| Depthless {
-                    // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
-                    // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
-                    module: unsafe {
-                        device.create_shader_module_trusted(
-                            wgpu::ShaderModuleDescriptor {
-                                label: Some(&format!("{} (fragment, no depth)", gpu.shader)),
-                                source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                            },
-                            shader_runtime_checks(),
-                        )
-                    },
-                    entry,
-                    wgsl,
-                })
-            } else {
-                Err(format!(
-                    "it writes depth into a target without a depth buffer, for which the {device_type} device makes no pipeline"
-                ))
-            });
-        }
-        let (fragment, entry, wgsl) = match (&gpu.depthless, key.depth) {
-            (Some(depthless), None) => {
-                let depthless = depthless.as_ref().map_err(String::clone)?;
-                (&depthless.module, &depthless.entry, &depthless.wgsl)
-            }
-            _ => (
-                &gpu.fragment,
-                &gpu.program.fragment_entry,
-                &gpu.program.fragment,
-            ),
-        };
-        // Each output a target takes must be of its scalar type (an integer target integers).
-        let kinds = crate::pipelines::fragment_output_kinds(wgsl);
-        if let Some((location, kind, format)) =
-            crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
-        {
-            return Err(format!(
-                "its output {location} ({kind:?}) cannot be written into a {format:?} target"
-            ));
-        }
-        let pipeline = create_pipeline(
+        match build_render_pipeline_for_program(
             device,
+            &gpu.shader,
             &gpu.layout,
-            (&gpu.vertex, &gpu.program.vertex_entry),
-            (fragment, entry),
+            &gpu.vertex,
+            &gpu.fragment,
+            &gpu.program,
+            gpu.vertex_stream_mask,
+            gpu.native_stages.as_ref(),
+            gpu.depthless.as_ref(),
             key,
-            vertex_stream_mask,
-            crate::pipelines::fragment_outputs(wgsl),
-            crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
             self.pipeline_cache.as_deref(),
-        );
-        gpu.pipelines.insert(key, pipeline.clone());
-        gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
-        gpu.last_pipelines[0] = Some((key, pipeline.clone()));
-        Ok(pipeline)
+        ) {
+            Ok((pipeline, depthless)) => {
+                if let Some(d) = depthless {
+                    gpu.depthless = Some(d);
+                }
+                gpu.pipelines.insert(key, pipeline.clone());
+                gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
+                gpu.last_pipelines[0] = Some((key, pipeline.clone()));
+                Ok(pipeline)
+            }
+            Err((reason, depthless)) => {
+                if let Some(d) = depthless {
+                    gpu.depthless = Some(d);
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    /// Non-blocking pipeline lookup when asynchronous compilation is enabled.
+    ///
+    /// Hits the zero-allocation MRU / HashMap cache on steady-state draws; on a miss on backends
+    /// supporting thread-safe pipeline creation (Vulkan/Metal/DX12), enqueues a deduplicated
+    /// background pipeline creation job and returns [`PipelineLookup::Pending`].
+    pub fn pipeline_async(
+        &mut self,
+        device: &wgpu::Device,
+        id: u32,
+        key: PipelineKey,
+    ) -> crate::async_shader::PipelineLookup {
+        use crate::async_shader::{PipelineJob, PipelineLookup};
+        let gpu = &mut self.programs[id as usize];
+        if let Some((cached_key, p)) = &gpu.last_pipelines[0]
+            && *cached_key == key
+        {
+            return PipelineLookup::Ready(p.clone());
+        }
+        if let Some((cached_key, p)) = &gpu.last_pipelines[1]
+            && *cached_key == key
+        {
+            let p = p.clone();
+            gpu.last_pipelines.swap(0, 1);
+            return PipelineLookup::Ready(p);
+        }
+        if let Some(p) = gpu.pipelines.get(&key) {
+            let p = p.clone();
+            gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
+            gpu.last_pipelines[0] = Some((key, p.clone()));
+            return PipelineLookup::Ready(p);
+        }
+        if let Some(reason) = self.failed_pipelines.get(&(id, key)) {
+            return PipelineLookup::Failed(reason.clone());
+        }
+        let can_create_on_worker =
+            unbound_graphics::current_device() != unbound_graphics::GraphicsDevice::OpenGLCore;
+        if !self.async_pool.is_enabled() || !can_create_on_worker {
+            return match self.pipeline(device, id, key) {
+                Ok(p) => PipelineLookup::Ready(p),
+                Err(why) => PipelineLookup::Failed(why),
+            };
+        }
+        if self.async_pool.is_pipeline_in_flight(id, &key) {
+            return PipelineLookup::Pending;
+        }
+        let gpu = &self.programs[id as usize];
+        self.async_pool.enqueue_pipeline(PipelineJob {
+            id,
+            key,
+            shader: gpu.shader.clone(),
+            device: device.clone(),
+            layout: gpu.layout.clone(),
+            vertex: gpu.vertex.clone(),
+            fragment: gpu.fragment.clone(),
+            program: Arc::clone(&gpu.program),
+            vertex_stream_mask: gpu.vertex_stream_mask,
+            native_stages: gpu.native_stages.clone(),
+            existing_depthless: gpu.depthless.clone(),
+            pipeline_cache: self.pipeline_cache.clone(),
+        });
+        PipelineLookup::Pending
     }
 
     pub fn begin_frame(&mut self) {
