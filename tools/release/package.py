@@ -45,6 +45,30 @@ def archive_filename(platform_name):
     return f'unbound-{platform_name}.{ext}'
 
 
+REQUIRED_MANAGED_FILES = (
+    'Unbound.Host.dll',
+    'Unbound.Host.runtimeconfig.json',
+    'UnityEngine.CoreModule.dll',
+    'UnityEditor.CoreModule.dll',
+    'Unbound.Mcp.dll',
+    'Unbound.Compiler.dll',
+    'Unbound.ApiTools.dll',
+)
+
+
+def validate_managed_dir(managed, platform_name):
+    """Return missing required files/libraries under `managed` for `platform_name`."""
+    missing = [
+        str(managed / name)
+        for name in REQUIRED_MANAGED_FILES
+        if not (managed / name).exists()
+    ]
+    native_glob = native_library_glob(platform_name)
+    if not any(managed.glob(native_glob)):
+        missing.append(f'{managed / native_glob} (native library)')
+    return missing
+
+
 def write_zip_archive(package_dir, archive_path):
     with zipfile.ZipFile(
         archive_path,
@@ -86,12 +110,14 @@ def main():
     bin_name = binary_filename(args.platform)
     binary = target / 'release' / bin_name
     managed = target / 'managed'
-    for required in (binary, managed / 'Unbound.Host.dll', managed / 'Unbound.Host.runtimeconfig.json'):
-        if not required.exists():
-            sys.exit(f'package: {required} is missing; run a release build first')
-    native_glob = native_library_glob(args.platform)
-    if not any(managed.glob(native_glob)):
-        sys.exit(f'package: the native library ({native_glob}) is missing from {managed}')
+    if not binary.exists():
+        sys.exit(f'package: {binary} is missing; run a release build first')
+    missing_managed = validate_managed_dir(managed, args.platform)
+    if missing_managed:
+        sys.exit(
+            'package: required managed runtime output is missing '
+            f'({", ".join(missing_managed)}); run a release build first'
+        )
 
     out = args.out.resolve()
     stage = out / 'stage'

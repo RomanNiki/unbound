@@ -52,9 +52,8 @@ class SparseCheckoutCheckTests(unittest.TestCase):
     def test_repository_release_workflow_covers_embedded_test_resources(self):
         verified, errors = checker.check()
         self.assertEqual(errors, [])
-        self.assertIn('tests/projects/classids/Reference/unity-6000.0.71f1.jsonl', verified)
-        self.assertIn('tests/projects/propertyids/Reference/unity-6000.0.71f1/values.jsonl', verified)
-        self.assertIn('tests/projects/scenesave/Reference/unity-6000.0.71f1/defaults.unity', verified)
+        # Release build profile tables live under data/profiles/, so no tests/ inputs are required.
+        self.assertEqual(verified, [])
 
     def test_missing_sparse_rule_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

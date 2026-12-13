@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tests for tools/release/package.py Windows and Unix packaging helpers."""
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
 
-import package
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import package  # noqa: E402
 
 
 class PackageHelperTests(unittest.TestCase):
@@ -46,6 +48,38 @@ class PackageHelperTests(unittest.TestCase):
                 self.assertEqual(zf.read('unbound/VERSION'), b'6.0.0\n')
                 for name in names:
                     self.assertNotIn('\\', name)
+
+    def test_validate_managed_dir_requires_split_assemblies_and_native_lib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = Path(tmp) / 'managed'
+            managed.mkdir()
+            for name in package.REQUIRED_MANAGED_FILES:
+                (managed / name).write_bytes(b'ok')
+            (managed / 'libunbound_physx.so').write_bytes(b'elf')
+
+            with mock.patch.object(package.host, 'system', return_value='Linux'):
+                self.assertEqual(package.validate_managed_dir(managed, 'linux-x86_64'), [])
+                # Control: removing a split assembly or native library must fail validation.
+                (managed / 'UnityEditor.CoreModule.dll').unlink()
+                missing = package.validate_managed_dir(managed, 'linux-x86_64')
+                self.assertEqual(len(missing), 1)
+                self.assertIn('UnityEditor.CoreModule.dll', missing[0])
+
+                (managed / 'UnityEditor.CoreModule.dll').write_bytes(b'ok')
+                (managed / 'Unbound.Mcp.dll').unlink()
+                missing = package.validate_managed_dir(managed, 'linux-x86_64')
+                self.assertEqual(len(missing), 1)
+                self.assertIn('Unbound.Mcp.dll', missing[0])
+
+                (managed / 'Unbound.Mcp.dll').write_bytes(b'ok')
+                (managed / 'libunbound_physx.so').unlink()
+                missing = package.validate_managed_dir(managed, 'linux-x86_64')
+                self.assertEqual(len(missing), 1)
+                self.assertIn('libunbound_physx.*', missing[0])
+
+                # Windows expects unbound_physx.dll instead of libunbound_physx.*.
+                (managed / 'unbound_physx.dll').write_bytes(b'pe')
+                self.assertEqual(package.validate_managed_dir(managed, 'windows-x86_64'), [])
 
 
 if __name__ == '__main__':

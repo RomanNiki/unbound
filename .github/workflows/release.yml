@@ -39,8 +39,8 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
     steps:
-      # tests/ holds the probe projects (over a gigabyte); the build only embeds the reference
-      # files listed in managed/UnityEngine/UnityEngine.csproj (verified by
+      # tests/ holds the probe projects (over a gigabyte); the release build embeds its profile
+      # tables from data/profiles/ and needs nothing under tests/ (verified by
       # tools/release/check_sparse_checkout.py).
       - uses: actions/checkout@v7
         with:
@@ -48,9 +48,6 @@ jobs:
           sparse-checkout: |
             /*
             !/tests/
-            /tests/projects/classids/Reference/
-            /tests/projects/propertyids/Reference/unity-6000.0.71f1/values.jsonl
-            /tests/projects/scenesave/Reference/unity-6000.0.71f1/defaults.unity
       - name: Check the embedded test references are present
         if: runner.os != 'Windows'
         shell: bash
