@@ -680,7 +680,11 @@ namespace UnityEngine
             else
             {
                 if (!Directory.Exists(cachePath)) throw new ArgumentException("Cache path '" + cachePath + "' doesn't exist.");
-                if ((File.GetAttributes(cachePath) & FileAttributes.ReadOnly) == FileAttributes.ReadOnly) readOnly = true;
+                try
+                {
+                    if ((File.GetAttributes(cachePath) & FileAttributes.ReadOnly) == FileAttributes.ReadOnly) readOnly = true;
+                }
+                catch (OverflowException) { }
             }
             if (GetCacheByPath(cachePath).valid) throw new InvalidOperationException("Cache with path '" + cachePath + "' has already been added.");
             return new Cache(BundleCaches.Add(cachePath, readOnly).Handle);

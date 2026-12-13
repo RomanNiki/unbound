@@ -2097,6 +2097,22 @@ namespace Unbound.Runtime
         {
             var method = ScriptMessages.Find(type, name, new[] { argumentType }) ?? ScriptMessages.Find(type, name, Type.EmptyTypes);
             if (method == null) return null;
+            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            {
+                bool takesArg = method.GetParameters().Length == 1;
+                return (mb, arg) =>
+                {
+                    try
+                    {
+                        return method.Invoke(mb, takesArg ? new[] { arg } : null);
+                    }
+                    catch (System.Reflection.TargetInvocationException e) when (e.InnerException != null)
+                    {
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+                        throw;
+                    }
+                };
+            }
             var target = Expression.Parameter(typeof(MonoBehaviour));
             var argument = Expression.Parameter(typeof(object));
             var instance = Expression.Convert(target, method.DeclaringType);

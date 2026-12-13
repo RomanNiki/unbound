@@ -301,6 +301,7 @@ namespace Unbound.Runtime
                     }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
+                    catch (OverflowException) { }
                 }
                 Physical = physical;
                 SourceRoots = roots.ToArray();
@@ -417,6 +418,7 @@ namespace Unbound.Runtime
             }
             catch (IOException) { return file; }
             catch (UnauthorizedAccessException) { return file; }
+            catch (OverflowException) { return file; }
         }
     }
 }

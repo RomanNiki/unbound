@@ -62,23 +62,39 @@ namespace Unbound.Runtime
             if (s_Plans.TryGetValue(type, out var plan)) return plan;
             var ctor = EngineConstructor(type)
                 ?? throw new MissingMethodException(type.FullName, ".ctor");
-            // Anonymous hosted DynamicMethod (no non-collectible owner Module) stays collectible.
-            var dm = new DynamicMethod(
-                "UnboundCtor_" + type.Name,
-                typeof(void),
-                new[] { typeof(object) },
-                restrictedSkipVisibility: true);
-            var il = dm.GetILGenerator();
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Castclass, ctor.DeclaringType);
-            il.Emit(OpCodes.Call, ctor);
-            il.Emit(OpCodes.Ret);
-            var runCtor = (Action<object>)dm.CreateDelegate(typeof(Action<object>));
+            var runCtor = BuildConstructorInvoker(type, ctor, RuntimeFeature.IsDynamicCodeSupported);
             bool isEngineNonMono = typeof(UnityEngine.Component).IsAssignableFrom(type)
                 && !typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(type);
             plan = new ConstructorPlan(runCtor, isEngineNonMono);
             s_Plans.AddOrUpdate(type, plan);
             return plan;
+        }
+
+        internal static Action<object> BuildConstructorInvoker(Type type, ConstructorInfo ctor, bool useDynamicCode)
+        {
+            if (useDynamicCode)
+            {
+                try
+                {
+                    // Anonymous hosted DynamicMethod (no non-collectible owner Module) stays collectible.
+                    var dm = new DynamicMethod(
+                        "UnboundCtor_" + type.Name,
+                        typeof(void),
+                        new[] { typeof(object) },
+                        restrictedSkipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, ctor.DeclaringType);
+                    il.Emit(OpCodes.Call, ctor);
+                    il.Emit(OpCodes.Ret);
+                    return (Action<object>)dm.CreateDelegate(typeof(Action<object>));
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    // Fall back to reflection on runtimes without Reflection.Emit (e.g., NativeAOT).
+                }
+            }
+            return instance => ctor.Invoke(instance, BindingFlags.DoNotWrapExceptions, binder: null, parameters: null, culture: null);
         }
 
         /// <summary>An object of a class as the engine creates it (see <see cref="EngineConstructor"/>),
