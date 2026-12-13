@@ -206,7 +206,7 @@ namespace UnityEditor
         public bool DeleteAsset(string path) => AssetDatabase.DeleteAsset(path);
         public bool IsValidFolder(string path) => AssetDatabase.IsValidFolder(path);
         public string CreateFolder(string parent, string name) => AssetDatabase.CreateFolder(parent, name);
-        public string WriteBakedFile(string path, byte[] bytes, long mainFileId = 0) =>
+        public string WriteBakedFile(string path, byte[] bytes, long? mainFileId = null) =>
             AssetDatabase.WriteBakedFile(path, bytes, mainFileId);
         public bool IsAssetEditable(string path) => AssetDatabase.Editable(path);
         public void SaveDirtyAsset(Object asset, bool unchangedStays = false, bool muted = false)

@@ -133,7 +133,7 @@ namespace Unbound.Runtime
         bool DeleteAsset(string path);
         bool IsValidFolder(string path);
         string CreateFolder(string parent, string name);
-        string WriteBakedFile(string path, byte[] bytes, long mainFileId = 0);
+        string WriteBakedFile(string path, byte[] bytes, long? mainFileId = null);
         bool IsAssetEditable(string path);
         void SaveDirtyAsset(Object asset, bool unchangedStays = false, bool muted = false);
         void ConfigureLightmapTextureImporter(string path, int kind, int compression);
@@ -416,7 +416,7 @@ namespace Unbound.Runtime
         public bool DeleteAsset(string path) => false;
         public bool IsValidFolder(string path) => false;
         public string CreateFolder(string parent, string name) => "";
-        public string WriteBakedFile(string path, byte[] bytes, long mainFileId = 0) => "";
+        public string WriteBakedFile(string path, byte[] bytes, long? mainFileId = null) => "";
         public bool IsAssetEditable(string path) => false;
         public void SaveDirtyAsset(Object asset, bool unchangedStays = false, bool muted = false) { }
         public void ConfigureLightmapTextureImporter(string path, int kind, int compression) { }
