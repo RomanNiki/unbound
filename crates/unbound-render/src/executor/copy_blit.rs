@@ -458,13 +458,13 @@ pub(super) const CHANNEL_COPY_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = textureLoad(source, vec2<i32>(p.xy), 0);
     return texel;
 }
@@ -474,17 +474,17 @@ pub(super) const PACKED_BITS_COPY_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-pub(super) fn q(v: f32, max_val: f32) -> u32 {
+fn q(v: f32, max_val: f32) -> u32 {
     return u32(floor(clamp(v, 0.0, 1.0) * max_val + 0.5));
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let t = textureLoad(source, vec2<i32>(p.xy), 0);
     let word: u32 = SRC_PACK_EXPR;
     return DST_UNPACK_EXPR;
@@ -494,17 +494,17 @@ pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 // Resampling uses the same frame uniform buffer as draws. The screen field holds the
 // visible region's offset in the presentation rectangle and its reciprocal extent.
 pub(super) const FRAMEBUFFER_RESIZE_WGSL: &str = r#"
-pub(super) struct DisplayUniform {
-    pub(super) model: mat4x4<f32>,
-    pub(super) view: mat4x4<f32>,
-    pub(super) projection: mat4x4<f32>,
-    pub(super) color: vec4<f32>,
-    pub(super) viewport: vec4<f32>,
+struct DisplayUniform {
+    model: mat4x4<f32>,
+    view: mat4x4<f32>,
+    projection: mat4x4<f32>,
+    color: vec4<f32>,
+    viewport: vec4<f32>,
 }
 @group(0) @binding(1) var source_sampler: sampler;
 @group(1) @binding(0) var<uniform> display: DisplayUniform;
 
-pub(super) fn resample_display(pixel: vec2<f32>) -> vec4<f32> {
+fn resample_display(pixel: vec2<f32>) -> vec4<f32> {
     let uv = (pixel + display.viewport.xy) * display.viewport.zw;
     return textureSampleLevel(source, source_sampler, uv, 0.0);
 }
@@ -513,7 +513,7 @@ pub(super) fn resample_display(pixel: vec2<f32>) -> vec4<f32> {
 // The OpenGL Core framebuffer copy expands its normalized colors and truncates them when the
 // destination is half precision (Unity 6000.0.71f1, tests/projects/textureformats screenColor).
 pub(super) const FRAMEBUFFER_UNORM_COPY_WGSL: &str = r#"
-pub(super) fn expand_byte(byte: u32) -> f32 {
+fn expand_byte(byte: u32) -> f32 {
     if (byte == 0u) {
         return 0.0;
     }
@@ -525,7 +525,7 @@ pub(super) fn expand_byte(byte: u32) -> f32 {
     return bitcast<f32>((exponent << 23u) + significand - (1u << 23u));
 }
 
-pub(super) fn truncate_half(value: f32) -> f32 {
+fn truncate_half(value: f32) -> f32 {
     let bits = pack2x16float(vec2<f32>(value, 0.0));
     let nearest = unpack2x16float(bits).x;
     return select(nearest, unpack2x16float(bits - 1u).x, nearest > value);
@@ -614,12 +614,12 @@ pub(super) const PACKED_TEXELS_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-pub(super) fn keep(value: f32, bits: u32) -> f32 {
+fn keep(value: f32, bits: u32) -> f32 {
     if (bits == 0u) {
         return 1.0;
     }
@@ -642,7 +642,7 @@ pub(super) fn keep(value: f32, bits: u32) -> f32 {
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = textureLoad(source, vec2<i32>(p.xy), 0);
     let bits = BITS;
     return vec4<f32>(keep(texel.r, bits.x), keep(texel.g, bits.y), keep(texel.b, bits.z), keep(texel.w, bits.w));
@@ -653,13 +653,13 @@ pub(super) const BITS_COPY_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<SCALAR> {
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<SCALAR> {
     return bitcast<vec4<SCALAR>>(textureLoad(source, vec2<i32>(p.xy), 0));
 }
 "#;
@@ -672,13 +672,13 @@ pub(super) const DEPTH_COPY_WGSL: &str = r#"
 @group(0) @binding(0) var depth: texture_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     // The depth in red, green and blue: a one-channel copy keeps red alone.
     return vec4<f32>(textureLoad(depth, vec2<i32>(p.xy), 0).xxx, 1.0);
 }
@@ -689,13 +689,13 @@ pub(super) const DEPTH_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var depth: texture_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
     return textureLoad(depth, vec2<i32>(p.xy), 0).x;
 }
 "#;
@@ -705,13 +705,13 @@ pub(super) const DEPTH_BLIT_PER_SAMPLE_WGSL: &str = r#"
 @group(0) @binding(0) var depth: texture_multisampled_2d<f32>;
 
 @vertex
-pub(super) fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
 @fragment
-pub(super) fn fs(@builtin(position) p: vec4<f32>, @builtin(sample_index) s: u32) -> @builtin(frag_depth) f32 {
+fn fs(@builtin(position) p: vec4<f32>, @builtin(sample_index) s: u32) -> @builtin(frag_depth) f32 {
     return textureLoad(depth, vec2<i32>(p.xy), i32(s)).x;
 }
 "#;
@@ -983,32 +983,11 @@ impl UnityRenderer {
                 .clone()
         };
         let pipeline = self
-            .shaders.framebuffer_resolve_pipelines
+            .shaders
+            .framebuffer_resolve_pipelines
             .entry((format, native_packed, transfer))
             .or_insert_with(|| {
-                let shader = match transfer {
-                    FramebufferTransfer::LinearToDisplay => CHANNEL_COPY_WGSL.into(),
-                    FramebufferTransfer::ResizeToDisplay => CHANNEL_COPY_WGSL.replace(
-                        "textureLoad(source, vec2<i32>(p.xy), 0)", "resample_display(p.xy)",
-                    ) + FRAMEBUFFER_RESIZE_WGSL,
-                    FramebufferTransfer::SrgbToTexture => CHANNEL_COPY_WGSL
-                        .replace("return texel;", "return vec4<f32>(texel.rgb, 1.0);"),
-                    FramebufferTransfer::UnormToTexture => {
-                        let output = match format {
-                            wgpu::TextureFormat::R16Float
-                            | wgpu::TextureFormat::Rg16Float
-                            | wgpu::TextureFormat::Rgba16Float =>
-                                "vec3<f32>(truncate_half(rgb.r), truncate_half(rgb.g), truncate_half(rgb.b))",
-                            _ => "rgb",
-                        };
-                        CHANNEL_COPY_WGSL.replace(
-                            "return texel;",
-                            &format!("let bytes = vec3<u32>(round(clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
-                                      let rgb = vec3<f32>(expand_byte(bytes.r), expand_byte(bytes.g), expand_byte(bytes.b));
-                                      return vec4<f32>({output}, 1.0);"),
-                        ) + FRAMEBUFFER_UNORM_COPY_WGSL
-                    }
-                };
+                let shader = Self::framebuffer_transfer_shader_source(transfer, format);
                 let layouts = [Some(&layout), Some(&self.shaders.pipelines.draw_layout)];
                 let count = if resize { 2 } else { 1 };
                 Self::texture_copy_pipeline(
@@ -1063,38 +1042,48 @@ impl UnityRenderer {
         (pipeline, group)
     }
 
-    pub(super) fn channel_copy_group(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        source: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unbound channel copy"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(source),
-            }],
-        })
+    pub(super) fn framebuffer_transfer_shader_source(
+        transfer: FramebufferTransfer,
+        format: wgpu::TextureFormat,
+    ) -> String {
+        match transfer {
+            FramebufferTransfer::LinearToDisplay => CHANNEL_COPY_WGSL.into(),
+            FramebufferTransfer::ResizeToDisplay => {
+                CHANNEL_COPY_WGSL.replace(
+                    "textureLoad(source, vec2<i32>(p.xy), 0)",
+                    "resample_display(p.xy)",
+                ) + FRAMEBUFFER_RESIZE_WGSL
+            }
+            FramebufferTransfer::SrgbToTexture => {
+                CHANNEL_COPY_WGSL.replace("return texel;", "return vec4<f32>(texel.rgb, 1.0);")
+            }
+            FramebufferTransfer::UnormToTexture => {
+                let output = match format {
+                    wgpu::TextureFormat::R16Float
+                    | wgpu::TextureFormat::Rg16Float
+                    | wgpu::TextureFormat::Rgba16Float => {
+                        "vec3<f32>(truncate_half(rgb.r), truncate_half(rgb.g), truncate_half(rgb.b))"
+                    }
+                    _ => "rgb",
+                };
+                CHANNEL_COPY_WGSL.replace(
+                    "return texel;",
+                    &format!(
+                        "let bytes = vec3<u32>(round(clamp(texel.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
+                                      let rgb = vec3<f32>(expand_byte(bytes.r), expand_byte(bytes.g), expand_byte(bytes.b));
+                                      return vec4<f32>({output}, 1.0);"
+                    ),
+                ) + FRAMEBUFFER_UNORM_COPY_WGSL
+            }
+        }
     }
 
-    /// The pipeline that writes a depth buffer's depth into a float color texture (of four
-    /// channels when `filled`: [`resources::filled_depth_copy`]).
-    pub(super) fn depth_copy_pipeline(
-        &mut self,
+    pub(super) fn depth_copy_shader_source(
         kind: CopyKind,
         samples: u32,
-        filled: bool,
-    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-        let index = (kind.index() * COPY_SAMPLE_CLASSES
-            + samples.max(1).min(8).trailing_zeros() as usize)
-            * 2
-            + filled as usize;
-        if let Some(p) = &self.shaders.depth_copy_pipelines[index] {
-            return p.clone();
-        }
-        let device = &self.gpu.device;
-        let source = match kind {
+        conventions: DeviceConventions,
+    ) -> String {
+        match kind {
             CopyKind::Depth | CopyKind::Depth16 => DEPTH_COPY_WGSL.to_string(),
             CopyKind::DepthMultisampled | CopyKind::Depth16Multisampled => DEPTH_COPY_WGSL
                 .replace("texture_2d<f32>", "texture_multisampled_2d<f32>")
@@ -1102,7 +1091,7 @@ impl UnityRenderer {
                     "vec2<i32>(p.xy), 0)",
                     &format!(
                         "vec2<i32>(p.xy), {})",
-                        self.gpu.conventions.depth_resolve_sample(samples)
+                        conventions.depth_resolve_sample(samples)
                     ),
                 ),
             CopyKind::UintBits => BITS_COPY_WGSL.replace("SCALAR", "u32"),
@@ -1140,14 +1129,75 @@ impl UnityRenderer {
                     )
                     .replace(
                         "ROUNDS",
-                        if self.gpu.conventions.packed_writes_round {
+                        if conventions.packed_writes_round {
                             "true"
                         } else {
                             "false"
                         },
                     )
             }
+        }
+    }
+
+    pub(super) fn depth_blit_shader_source(
+        multisampled: bool,
+        per_sample: bool,
+        resolve_sample: u32,
+        flip: bool,
+    ) -> String {
+        let source = if per_sample {
+            DEPTH_BLIT_PER_SAMPLE_WGSL.to_string()
+        } else if multisampled {
+            DEPTH_BLIT_WGSL
+                .replace("texture_2d<f32>", "texture_multisampled_2d<f32>")
+                .replace(
+                    "vec2<i32>(p.xy), 0)",
+                    &format!("vec2<i32>(p.xy), {resolve_sample})"),
+                )
+        } else {
+            DEPTH_BLIT_WGSL.to_string()
         };
+        match flip {
+            true => source.replace(
+                "vec2<i32>(p.xy)",
+                "vec2<i32>(i32(p.x), i32(textureDimensions(depth).y) - 1 - i32(p.y))",
+            ),
+            false => source,
+        }
+    }
+
+    pub(super) fn channel_copy_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        source: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unbound channel copy"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(source),
+            }],
+        })
+    }
+
+    /// The pipeline that writes a depth buffer's depth into a float color texture (of four
+    /// channels when `filled`: [`resources::filled_depth_copy`]).
+    pub(super) fn depth_copy_pipeline(
+        &mut self,
+        kind: CopyKind,
+        samples: u32,
+        filled: bool,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let index = (kind.index() * COPY_SAMPLE_CLASSES
+            + samples.max(1).min(8).trailing_zeros() as usize)
+            * 2
+            + filled as usize;
+        if let Some(p) = &self.shaders.depth_copy_pipelines[index] {
+            return p.clone();
+        }
+        let device = &self.gpu.device;
+        let source = Self::depth_copy_shader_source(kind, samples, self.gpu.conventions);
         let target_format = match kind {
             CopyKind::Depth | CopyKind::DepthMultisampled => {
                 resources::float_depth_copy_format(device, filled)
@@ -1442,25 +1492,7 @@ impl UnityRenderer {
         if let Some(p) = self.shaders.depth_blit_pipelines.get(&key) {
             return p.clone();
         }
-        let source = if per_sample {
-            DEPTH_BLIT_PER_SAMPLE_WGSL.to_string()
-        } else if multisampled {
-            DEPTH_BLIT_WGSL
-                .replace("texture_2d<f32>", "texture_multisampled_2d<f32>")
-                .replace(
-                    "vec2<i32>(p.xy), 0)",
-                    &format!("vec2<i32>(p.xy), {resolve_sample})"),
-                )
-        } else {
-            DEPTH_BLIT_WGSL.to_string()
-        };
-        let source = match flip {
-            true => source.replace(
-                "vec2<i32>(p.xy)",
-                "vec2<i32>(i32(p.x), i32(textureDimensions(depth).y) - 1 - i32(p.y))",
-            ),
-            false => source,
-        };
+        let source = Self::depth_blit_shader_source(multisampled, per_sample, resolve_sample, flip);
         let device = &self.gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("unbound depth blit"),
@@ -2352,5 +2384,142 @@ impl UnityRenderer {
             },
             size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate_wgsl(label: &str, source: &str) {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| {
+            panic!("{label}: WGSL parse failed:\n{}", e.emit_to_string(source))
+        });
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{label}: WGSL validation failed:\n{}",
+                e.emit_to_string(source)
+            )
+        });
+    }
+
+    #[test]
+    fn copy_blit_embedded_wgsl_shaders_parse_and_validate() {
+        // Standalone embedded WGSL constants.
+        validate_wgsl("CHANNEL_COPY_WGSL", CHANNEL_COPY_WGSL);
+        validate_wgsl("DEPTH_COPY_WGSL", DEPTH_COPY_WGSL);
+        validate_wgsl("DEPTH_BLIT_WGSL", DEPTH_BLIT_WGSL);
+        validate_wgsl("DEPTH_BLIT_PER_SAMPLE_WGSL", DEPTH_BLIT_PER_SAMPLE_WGSL);
+
+        // Framebuffer transfer variants (covers CHANNEL_COPY_WGSL, FRAMEBUFFER_RESIZE_WGSL,
+        // and FRAMEBUFFER_UNORM_COPY_WGSL for both float16-truncating and full-precision targets).
+        for (transfer, format) in [
+            (
+                FramebufferTransfer::LinearToDisplay,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            (
+                FramebufferTransfer::ResizeToDisplay,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ),
+            (
+                FramebufferTransfer::SrgbToTexture,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            (
+                FramebufferTransfer::UnormToTexture,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+            (
+                FramebufferTransfer::UnormToTexture,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+        ] {
+            let source = UnityRenderer::framebuffer_transfer_shader_source(transfer, format);
+            validate_wgsl(&format!("framebuffer_transfer({format:?})"), &source);
+        }
+
+        // Depth/channel/bits/packed copy variants (covers DEPTH_COPY_WGSL, BITS_COPY_WGSL,
+        // CHANNEL_COPY_WGSL, and PACKED_TEXELS_WGSL under both rounding and truncating devices).
+        let kinds = [
+            CopyKind::Depth,
+            CopyKind::DepthMultisampled,
+            CopyKind::Depth16,
+            CopyKind::Depth16Multisampled,
+            CopyKind::UintBits,
+            CopyKind::SintBits,
+            CopyKind::ToR8,
+            CopyKind::ToRgba8,
+            CopyKind::ToBgra8,
+            CopyKind::AlphaToR8,
+            CopyKind::AlphaToRgba8,
+            CopyKind::Rg8ToRgba8Srgb,
+            CopyKind::Rgba8SrgbToRg8,
+            CopyKind::SwapRedBlue,
+            CopyKind::Packed565,
+            CopyKind::Packed5551,
+            CopyKind::Packed4444,
+            CopyKind::ToMetalB5g6r5,
+            CopyKind::ToMetalA1bgr5,
+            CopyKind::ToMetalAbgr4,
+        ];
+        assert_eq!(kinds.len(), CopyKind::COUNT);
+        for device in [
+            unbound_compat::GraphicsDevice::Vulkan,
+            unbound_compat::GraphicsDevice::Metal,
+            unbound_compat::GraphicsDevice::OpenGLCore,
+        ] {
+            let conventions = DeviceConventions::of(device);
+            for kind in kinds {
+                let source = UnityRenderer::depth_copy_shader_source(kind, 4, conventions);
+                validate_wgsl(&format!("depth_copy({device:?}, {kind:?})"), &source);
+            }
+        }
+
+        // Raw 16-bit packed word copy variants (covers PACKED_BITS_COPY_WGSL).
+        let packed_formats = [owned::PACKED_565, owned::PACKED_5551, owned::PACKED_4444];
+        for src in packed_formats {
+            for dst in packed_formats {
+                let source = UnityRenderer::packed_bits_shader_source(src, dst);
+                validate_wgsl(&format!("packed_bits({src}->{dst})"), &source);
+            }
+        }
+
+        // Depth blit variants (covers DEPTH_BLIT_WGSL and DEPTH_BLIT_PER_SAMPLE_WGSL,
+        // single-sample, multisampled, per-sample, and vertically flipped).
+        for (multisampled, per_sample, resolve_sample, flip) in [
+            (false, false, 0, false),
+            (false, false, 0, true),
+            (true, false, 0, false),
+            (true, false, 1, true),
+            (true, true, 0, false),
+            (true, true, 0, true),
+        ] {
+            let source = UnityRenderer::depth_blit_shader_source(
+                multisampled,
+                per_sample,
+                resolve_sample,
+                flip,
+            );
+            validate_wgsl(
+                &format!("depth_blit(ms={multisampled}, ps={per_sample}, flip={flip})"),
+                &source,
+            );
+        }
+
+        // Also validate async placeholder WGSL constants.
+        validate_wgsl(
+            "CYAN_PLACEHOLDER_WGSL_ZERO_TO_ONE",
+            crate::async_shader::CYAN_PLACEHOLDER_WGSL_ZERO_TO_ONE,
+        );
+        validate_wgsl(
+            "CYAN_PLACEHOLDER_WGSL_OPENGL",
+            crate::async_shader::CYAN_PLACEHOLDER_WGSL_OPENGL,
+        );
     }
 }
