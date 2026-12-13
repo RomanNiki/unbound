@@ -1318,8 +1318,11 @@ pub struct CompiledPrograms {
     precompiled: Option<Arc<PrecompiledShaderIndex>>,
     programs: Vec<ProgramGpu>,
     ids: HashMap<usize, u32>,
-    /// Variant cache shared between synchronous and asynchronous compilation paths.
+    /// Variant cache shared between synchronous and asynchronous compilation paths (raw sorted keywords).
     variant_cache: HashMap<crate::async_shader::VariantKey, u32>,
+    /// Canonical variant cache keyed by post-pragma selected keywords so different raw keyword sets
+    /// that resolve to the same compiled variant share one `ProgramGpu` and its pipelines.
+    canonical_variants: HashMap<crate::async_shader::VariantKey, u32>,
     /// Variants that failed (program, keywords, linear, uav texture formats).
     failed: HashSet<crate::async_shader::VariantKey>,
     /// Pipelines that failed asynchronously for `(program_id, key)` (e.g. output scalar mismatch).
@@ -1904,6 +1907,7 @@ impl CompiledPrograms {
             programs: Vec::new(),
             ids: HashMap::default(),
             variant_cache: HashMap::default(),
+            canonical_variants: HashMap::default(),
             failed: HashSet::default(),
             failed_pipelines: HashMap::default(),
             cyan_placeholder: None,
@@ -2102,6 +2106,17 @@ impl CompiledPrograms {
             self.variant_cache.insert(variant_key, id);
             return Some(id);
         }
+        let canonical_key = crate::async_shader::VariantKey::new(
+            source,
+            &program.keywords,
+            linear,
+            &variant_key.uav_formats,
+        );
+        if let Some(&id) = self.canonical_variants.get(&canonical_key) {
+            self.ids.insert(ptr_key, id);
+            self.variant_cache.insert(variant_key, id);
+            return Some(id);
+        }
         let gpu = match build_program_gpu(
             device,
             shader,
@@ -2124,7 +2139,8 @@ impl CompiledPrograms {
                 return None;
             }
         };
-        let id = self.install_program_gpu(Some(ptr_key), Some(variant_key), gpu);
+        let id =
+            self.install_program_gpu(Some(ptr_key), Some(variant_key), Some(canonical_key), gpu);
         Some(id)
     }
 
@@ -2247,8 +2263,18 @@ impl CompiledPrograms {
                     if self.variant_cache.contains_key(&key) {
                         continue;
                     }
+                    let canonical_key = crate::async_shader::VariantKey::new(
+                        &key.source,
+                        &gpu.program.keywords,
+                        key.linear,
+                        &key.uav_formats,
+                    );
+                    if let Some(&existing_id) = self.canonical_variants.get(&canonical_key) {
+                        self.variant_cache.insert(key, existing_id);
+                        continue;
+                    }
                     let ptr_key = Arc::as_ptr(&gpu.program) as usize;
-                    self.install_program_gpu(Some(ptr_key), Some(key), *gpu);
+                    self.install_program_gpu(Some(ptr_key), Some(key), Some(canonical_key), *gpu);
                 }
                 #[cfg(feature = "runtime-shader-compile")]
                 crate::async_shader::AsyncResult::VariantCompiled {
@@ -2261,9 +2287,20 @@ impl CompiledPrograms {
                     if self.variant_cache.contains_key(&key) {
                         continue;
                     }
+                    let canonical_key = crate::async_shader::VariantKey::new(
+                        &key.source,
+                        &program.keywords,
+                        key.linear,
+                        &key.uav_formats,
+                    );
+                    if let Some(&existing_id) = self.canonical_variants.get(&canonical_key) {
+                        self.variant_cache.insert(key, existing_id);
+                        continue;
+                    }
                     let ptr_key = Arc::as_ptr(&program) as usize;
                     if let Some(&id) = self.ids.get(&ptr_key) {
                         self.variant_cache.insert(key, id);
+                        self.canonical_variants.insert(canonical_key, id);
                         continue;
                     }
                     match build_program_gpu(
@@ -2275,7 +2312,12 @@ impl CompiledPrograms {
                         &mut self.native_placeholder,
                     ) {
                         Ok(gpu) => {
-                            self.install_program_gpu(Some(ptr_key), Some(key), gpu);
+                            self.install_program_gpu(
+                                Some(ptr_key),
+                                Some(key),
+                                Some(canonical_key),
+                                gpu,
+                            );
                         }
                         Err(why) => {
                             tracing::warn!(
@@ -2346,6 +2388,7 @@ impl CompiledPrograms {
         &mut self,
         ptr_key: Option<usize>,
         variant_key: Option<crate::async_shader::VariantKey>,
+        canonical_key: Option<crate::async_shader::VariantKey>,
         gpu: ProgramGpu,
     ) -> u32 {
         let id = self.programs.len() as u32;
@@ -2356,6 +2399,9 @@ impl CompiledPrograms {
         }
         if let Some(vk) = variant_key {
             self.variant_cache.insert(vk, id);
+        }
+        if let Some(ck) = canonical_key {
+            self.canonical_variants.insert(ck, id);
         }
         id
     }
@@ -2380,7 +2426,7 @@ impl CompiledPrograms {
             &mut self.native_placeholder,
         )
         .expect("built-in cyan async placeholder shader must always build");
-        let id = self.install_program_gpu(None, None, gpu);
+        let id = self.install_program_gpu(None, None, None, gpu);
         self.cyan_placeholder = Some(id);
         id
     }

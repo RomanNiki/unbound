@@ -8443,16 +8443,15 @@ impl UnityRenderer {
         if draw.pass == -4 || draw.pass == -2 {
             return false;
         }
-        if self.state.draw_setup.is_some() || vertex_sections.vertices == 0 {
-            return false;
-        }
-        // Explicit-pass `Graphics.Blit(src, offscreenRt, mat, pass)` draws a 4-vertex unit quad
-        // with identity view/model matrices into an offscreen RT.
+        // Explicit-pass procedural or offscreen unit-quad blits (URP Blitter, SSAO, Bloom,
+        // CopyColor, Graphics.Blit with explicit pass) stay synchronous so offscreen RTs and
+        // immediate readbacks never observe cyan placeholders.
         if draw.pass >= 0
-            && !target.screen_like
-            && vertex_sections.vertices == 4
-            && self.state.view == IDENTITY
-            && draw.model == IDENTITY
+            && (vertex_sections.vertices == 0
+                || (!target.screen_like
+                    && vertex_sections.vertices == 4
+                    && self.state.view == IDENTITY
+                    && draw.model == IDENTITY))
         {
             return false;
         }
@@ -9842,7 +9841,10 @@ impl UnityRenderer {
                 );
             }
             let (id, pipeline, stencil_ref) = if is_async_placeholder {
-                if matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch) {
+                if self.state.draw_setup.is_some()
+                    || vertex_sections.vertices == 0
+                    || matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch)
+                {
                     continue;
                 }
                 let (key, stencil_ref) = build_pipeline_key(self, pass.state, pass.stencil_ref);
@@ -9900,7 +9902,10 @@ impl UnityRenderer {
                         }
                         crate::async_shader::PipelineLookup::Pending => {
                             is_async_placeholder = true;
-                            if matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch) {
+                            if self.state.draw_setup.is_some()
+                                || vertex_sections.vertices == 0
+                                || matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch)
+                            {
                                 continue;
                             }
                             let layout = self.pipelines.texture_layout.clone();

@@ -129,11 +129,14 @@ impl VariantKey {
         linear: bool,
         uav_texture_formats: &[(u32, String)],
     ) -> Self {
+        let mut sorted_keywords = keywords.to_vec();
+        sorted_keywords.sort_unstable();
+        sorted_keywords.dedup();
         let mut uav_formats = uav_texture_formats.to_vec();
-        uav_formats.sort();
+        uav_formats.sort_unstable();
         Self {
             source: source.clone(),
-            keywords: keywords.to_vec(),
+            keywords: sorted_keywords,
             linear,
             uav_formats,
         }
