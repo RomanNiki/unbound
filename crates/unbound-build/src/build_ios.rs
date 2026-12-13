@@ -46,6 +46,14 @@ pub struct IosBuildArgs {
     pub no_pod_install: bool,
     pub run_build_callbacks: bool,
     pub no_build_callbacks: bool,
+    /// Optional explicit build scene paths (`Assets/.../*.unity`; defaults to enabled
+    /// `EditorBuildSettings.scenes`).
+    pub scenes: Vec<String>,
+    /// Extra C# preprocessor defines forwarded from `BuildPlayerOptions.extraScriptingDefines`.
+    pub extra_scripting_defines: Vec<String>,
+    /// Skip invoking registered `BuildPlayerWindow` handlers (set automatically during re-entrant
+    /// `BuildPipeline.BuildPlayer` execution).
+    pub no_build_player_handler: bool,
 }
 
 /// CLI arguments for `unbound build ios --build-exported-libs <XCODE_DIR>` on macOS.
@@ -2615,6 +2623,18 @@ struct IosRuntimeManifest {
 }
 
 pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
+    build_ios_with_runtime(
+        args,
+        crate::execute_method::RuntimeHandle::Owned(None),
+        false,
+    )
+}
+
+pub(crate) fn build_ios_with_runtime(
+    args: &IosBuildArgs,
+    mut managed_runtime: crate::execute_method::RuntimeHandle<'_>,
+    from_build_pipeline: bool,
+) -> Result<()> {
     let start = Instant::now();
     let host_os = crate::targets::current_host_os();
     let mode = validate_ios_build_host(host_os, args)?;
@@ -2624,6 +2644,49 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     let project_root = fs::canonicalize(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
     let project = Project::open(&project_root)?;
+
+    // Check for registered BuildPlayerWindow handlers before running the standard build.
+    if !from_build_pipeline
+        && !args.no_build_player_handler
+        && !args.no_build_callbacks
+        && !(args.skip_scripts && !args.run_build_callbacks)
+        && let crate::execute_method::RuntimeHandle::Owned(ref mut owned_slot) = managed_runtime
+    {
+        let overrides = crate::execute_method::BuildContextOverrides {
+            default_out: Some(args.out.clone()),
+            release: Some(args.release),
+            bundle_id: args.bundle_id.clone(),
+            skip_scripts: args.skip_scripts,
+            no_build_callbacks: args.no_build_callbacks,
+            run_build_callbacks: args.run_build_callbacks,
+            simulator: args.simulator,
+            device: args.device,
+            ipa: args.ipa,
+            deployment_target: args.deployment_target.clone(),
+            team_id: args.team_id.clone(),
+            export_xcode: args.export_xcode,
+            no_xcodebuild: args.no_xcodebuild,
+            pod_install: args.pod_install,
+            no_pod_install: args.no_pod_install,
+            ..Default::default()
+        };
+        if crate::execute_method::try_run_build_player_handler(
+            &project,
+            "iOS",
+            crate::execute_method::BUILD_TARGET_IOS,
+            crate::execute_method::BUILD_TARGET_GROUP_IOS,
+            &args.out,
+            &args.scenes,
+            !args.release,
+            &args.extra_scripting_defines,
+            overrides,
+            owned_slot,
+        )?
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
 
     let product_name = if project.settings.product_name.trim().is_empty() {
         project_root
@@ -2696,10 +2759,9 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     //    [InitializeOnLoad] / [InitializeOnLoadMethod] before preprocess hooks so SDKs that
     //    dynamically activate iOS native libraries via PluginImporter update .meta files prior to
     //    plugin scanning.
-    let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
     let callbacks = prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?;
     if callbacks.has_preprocess() {
-        let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = managed_runtime.get_or_init()?;
         let invoked = invoke_ios_build_callbacks(
             rt,
             "preprocess",
@@ -2762,7 +2824,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     }
     fs::create_dir_all(&scenes_out_dir)?;
 
-    let (packed_scenes, clear_color) = pack_ios_scenes(&project, &scenes_out_dir)?;
+    let (packed_scenes, clear_color) = pack_ios_scenes(&project, &scenes_out_dir, &args.scenes)?;
     let streaming_src = project_root.join("Assets/StreamingAssets");
     let raw_dst = data_dir.join("Raw");
     if streaming_src.is_dir() {
@@ -2801,7 +2863,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             }
         }
     }
-    let asset_summary = if let Some(ref runtime) = managed_runtime {
+    let asset_summary = if let Some(runtime) = managed_runtime.as_ref() {
         let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -2856,6 +2918,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             &scenes_out_dir,
             &asset_summary.reachable_guids,
             args.release,
+            &args.extra_scripting_defines,
             &mut managed_runtime,
         )?
     };
@@ -3123,7 +3186,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         }
     }
     if callbacks.has_postprocess() {
-        let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = managed_runtime.get_or_init()?;
         let invoked = invoke_ios_build_callbacks(
             rt,
             "postprocess",
@@ -5212,19 +5275,38 @@ fn reanchor_nativeaot_archive_relocs(archive_path: &Path) -> Result<usize> {
     }
 }
 
-fn pack_ios_scenes(project: &Project, scenes_out_dir: &Path) -> Result<(Vec<String>, [f32; 4])> {
+fn pack_ios_scenes(
+    project: &Project,
+    scenes_out_dir: &Path,
+    override_scenes: &[String],
+) -> Result<(Vec<String>, [f32; 4])> {
     let mut packed = Vec::new();
     let mut clear_color = [0.192f32, 0.302, 0.475, 1.0];
     let mut clear_found = false;
 
-    let enabled_scenes: Vec<PathBuf> = project
-        .settings
-        .build_scenes
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| project.root.join(&s.path))
-        .filter(|p| p.is_file())
-        .collect();
+    let enabled_scenes: Vec<PathBuf> = if !override_scenes.is_empty() {
+        override_scenes
+            .iter()
+            .map(|s| {
+                let p = PathBuf::from(s);
+                if p.is_absolute() {
+                    p
+                } else {
+                    project.root.join(p)
+                }
+            })
+            .filter(|p| p.is_file())
+            .collect()
+    } else {
+        project
+            .settings
+            .build_scenes
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| project.root.join(&s.path))
+            .filter(|p| p.is_file())
+            .collect()
+    };
 
     let scene_paths = if enabled_scenes.is_empty() {
         find_first_unity_scene(&project.root).into_iter().collect()
@@ -5296,18 +5378,32 @@ fn prepare_ios_build_callbacks(
     project: &Project,
     args: &IosBuildArgs,
     sdk: IosSdk,
-    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+    runtime_slot: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<crate::build_callbacks::PreparedBuildCallbacks> {
-    crate::build_callbacks::prepare_editor_build_callbacks(
-        project,
-        "iOS",
-        Some(sdk.unity_sdk_version()),
-        &[],
-        args.run_build_callbacks,
-        args.no_build_callbacks,
-        args.skip_scripts,
-        runtime_slot,
-    )
+    if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
+        return Ok(crate::build_callbacks::PreparedBuildCallbacks::default());
+    }
+    match runtime_slot {
+        crate::execute_method::RuntimeHandle::Shared(_) => {
+            Ok(crate::build_callbacks::PreparedBuildCallbacks {
+                preprocess_count: 1,
+                post_generate_gradle_count: 0,
+                postprocess_count: 1,
+            })
+        }
+        crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
+            crate::build_callbacks::prepare_editor_build_callbacks(
+                project,
+                "iOS",
+                Some(sdk.unity_sdk_version()),
+                &[],
+                args.run_build_callbacks,
+                args.no_build_callbacks,
+                args.skip_scripts,
+                owned_slot,
+            )
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5434,7 +5530,8 @@ fn compile_ios_scripts(
     scenes_out_dir: &Path,
     extra_reachable_guids: &BTreeSet<String>,
     is_release: bool,
-    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+    extra_scripting_defines: &[String],
+    runtime_slot: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<IosCompiledManaged> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
@@ -5711,6 +5808,12 @@ fn compile_ios_scripts(
         {
             asm.defines.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
         }
+        for define in extra_scripting_defines {
+            let trimmed = define.trim();
+            if !trimmed.is_empty() && !asm.defines.iter().any(|d| d == trimmed) {
+                asm.defines.push(trimmed.to_string());
+            }
+        }
     }
 
     let mut compiled_assemblies: Vec<String> = Vec::new();
@@ -5719,7 +5822,7 @@ fn compile_ios_scripts(
             "Compiling {} managed script assemblies for iOS...",
             request.assemblies.len()
         );
-        let runtime = ensure_managed_runtime(runtime_slot)?;
+        let runtime = runtime_slot.get_or_init()?;
         let facade_dir = unbound_project::cache_root()
             .join("facades")
             .join(project.version.to_string());
@@ -5828,7 +5931,7 @@ fn compile_ios_scripts(
     // Apply all 8 desktop Cecil IL compatibility passes to staged iOS game and precompiled plugin
     // assemblies before NativeAOT compilation (and emit `Unbound.EngineMath.dll` when widened).
     if !result.dll_paths.is_empty() {
-        let runtime = ensure_managed_runtime(runtime_slot)?;
+        let runtime = runtime_slot.get_or_init()?;
         if result.facade_dir.is_none()
             && let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime)
         {
@@ -5867,7 +5970,7 @@ fn compile_ios_scripts(
     // Component subclasses so runtime `AddComponent<T>()` / `CreateInstance<T>()` work under
     // NativeAOT without trimming their constructors or lifecycle callbacks.
     if !plugin_dll_paths.is_empty()
-        && let Ok(runtime) = ensure_managed_runtime(runtime_slot)
+        && let Ok(runtime) = runtime_slot.get_or_init()
     {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -8928,6 +9031,9 @@ PluginImporter:
             no_pod_install: false,
             run_build_callbacks: false,
             no_build_callbacks: false,
+            scenes: Vec::new(),
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: false,
         };
 
         // Full compile fails loudly on Linux and Windows with actionable export instructions.

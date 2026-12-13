@@ -23,6 +23,19 @@ internal sealed class BuildCallbackScriptInfo
     public string FileName { get; set; } = "";
 }
 
+internal sealed class BuildCallbackAssemblyMeta
+{
+    public string? Asmdef { get; set; }
+    public bool Editor { get; set; }
+    public List<string> Sources { get; set; } = new();
+    public List<string> Defines { get; set; } = new();
+    public List<string> References { get; set; } = new();
+    public string? RootNamespace { get; set; }
+    public bool AllowUnsafe { get; set; }
+    public string? ResponseFile { get; set; }
+    public List<string>? ResponseFileDefines { get; set; }
+}
+
 internal sealed class BuildCallbacksSetup
 {
     public CompileRequest Compilation { get; set; } = new();
@@ -34,7 +47,9 @@ internal sealed class BuildCallbacksSetup
     public string? IosSdk { get; set; }
     public List<string> NativePlugins { get; set; } = new();
     public List<string> PreloadedNativePlugins { get; set; } = new();
+    public string FrameworkDir { get; set; } = "";
     public Dictionary<string, List<BuildCallbackScriptInfo>> Scripts { get; set; } = new();
+    public Dictionary<string, BuildCallbackAssemblyMeta> AssemblyMeta { get; set; } = new();
     public List<PackageConfig> Packages { get; set; } = new();
 }
 
@@ -171,12 +186,12 @@ public static class BuildCallbacksHost
             return new BuildCallbacksPrepareResponse { Failed = compiled.Failed, Errors = errors };
         }
 
-        ProjectInfo.ProjectPath = setup.Compilation.ProjectPath;
-        ProjectInfo.ProjectRootPath = setup.Compilation.ProjectPath;
         s_WorkingDirectory = !string.IsNullOrEmpty(setup.WorkingDirectory) && Directory.Exists(setup.WorkingDirectory)
             ? setup.WorkingDirectory
             : setup.Compilation.ProjectPath;
-        ProjectInfo.AssetsPath = Path.Combine(setup.Compilation.ProjectPath, "Assets");
+        ProjectInfo.ProjectPath = s_WorkingDirectory;
+        ProjectInfo.ProjectRootPath = setup.Compilation.ProjectPath;
+        ProjectInfo.AssetsPath = Path.Combine(s_WorkingDirectory, "Assets");
         if (!string.IsNullOrEmpty(setup.UnboundDir))
             ProjectInfo.UnboundDirectoryPath = setup.UnboundDir;
         ProjectInfo.UnityVersion = setup.Release;
@@ -197,7 +212,9 @@ public static class BuildCallbacksHost
             AssetDatabase.RegisterOfflinePackages(setup.Packages.Select(p =>
                 (p.Name, p.ResolvedPath, p.Source is 3 or 4)));
         }
-        GameDomain.FrameworkDir = setup.Compilation.BclReferences.Select(Path.GetDirectoryName).FirstOrDefault();
+        GameDomain.FrameworkDir = !string.IsNullOrEmpty(setup.FrameworkDir)
+            ? setup.FrameworkDir
+            : setup.Compilation.BclReferences.Select(Path.GetDirectoryName).FirstOrDefault();
         GameDomain.NativePlugins = setup.NativePlugins ?? new List<string>();
         GameDomain.PreloadedNativePlugins = setup.PreloadedNativePlugins ?? new List<string>();
         ApplyTargetBuildContext(setup.Platform, setup.IosSdk);
@@ -209,6 +226,18 @@ public static class BuildCallbacksHost
             if (result.Dll == null) continue;
             var spec = setup.Compilation.Assemblies.First(a => a.Name == result.Name);
             var assembly = new GameAssembly { Name = result.Name, Dll = result.Dll, Pdb = result.Pdb };
+            if (setup.AssemblyMeta != null && setup.AssemblyMeta.TryGetValue(result.Name, out var meta))
+            {
+                assembly.Asmdef = meta.Asmdef ?? "";
+                assembly.Editor = meta.Editor;
+                assembly.Sources = meta.Sources?.ToArray() ?? Array.Empty<string>();
+                assembly.Defines = meta.Defines?.ToArray() ?? Array.Empty<string>();
+                assembly.References = meta.References?.ToArray() ?? Array.Empty<string>();
+                assembly.RootNamespace = meta.RootNamespace ?? "";
+                assembly.AllowUnsafe = meta.AllowUnsafe;
+                assembly.ResponseFile = meta.ResponseFile;
+                assembly.ResponseFileDefines = meta.ResponseFileDefines?.ToArray();
+            }
             if (setup.Scripts.TryGetValue(result.Name, out var scriptList) && scriptList.Count > 0)
             {
                 foreach (var sc in scriptList)
@@ -236,7 +265,29 @@ public static class BuildCallbacksHost
                     assemblies.Add(new GameAssembly { Name = name, Dll = plugin, PluginGuid = GuidOf(plugin + ".meta") });
             }
         }
+        if (GameDomain.ImageFilter != null)
+        {
+            // Keep CoreCLR's runtime directory as the single BCL source for Cecil resolution so
+            // Unity's NetStandard shim assemblies cannot form cross-directory type-forwarding cycles
+            // (e.g., System.dll <-> System.Text.RegularExpressions.dll).
+            var searchDirectories = new List<string>
+            {
+                Path.GetDirectoryName(typeof(UnityEngine.Object).Assembly.Location)!,
+                setup.FacadeDir,
+            };
+            foreach (var a in assemblies)
+            {
+                var dir = Path.GetDirectoryName(a.Dll);
+                if (!string.IsNullOrEmpty(dir)) searchDirectories.Add(dir);
+            }
+            searchDirectories.Add(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
+            AccessChecks.SetSearchDirectories(
+                searchDirectories.Where(d => !string.IsNullOrEmpty(d)).Distinct(),
+                assemblies.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
+        }
+
         GameDomain.Load(assemblies, setup.FacadeDir);
+        AccessChecks.ReleaseResolved();
         ConfigureHeadlessAssetBridge();
         AssetImporters.EnsureRegistered();
         ScriptedImports.RegisterExtensions(rewriteStale: false);

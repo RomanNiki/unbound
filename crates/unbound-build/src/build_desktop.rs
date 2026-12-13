@@ -86,6 +86,11 @@ pub struct DesktopBuildArgs {
     pub min_macos_version: Option<String>,
     pub scenes: Vec<String>,
     pub skip_scripts: bool,
+    /// Extra C# preprocessor defines forwarded from `BuildPlayerOptions.extraScriptingDefines`.
+    pub extra_scripting_defines: Vec<String>,
+    /// Skip invoking registered `BuildPlayerWindow` handlers (set automatically during re-entrant
+    /// `BuildPipeline.BuildPlayer` execution).
+    pub no_build_player_handler: bool,
 }
 
 /// Structured result produced by [`build_desktop`].
@@ -508,6 +513,18 @@ if not exist \"%PROJECT_DATA%\" mkdir \"%PROJECT_DATA%\"\r\n\
 
 /// Builds a standalone desktop player package for the native host OS.
 pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
+    build_desktop_with_runtime(
+        args,
+        crate::execute_method::RuntimeHandle::Owned(None),
+        false,
+    )
+}
+
+pub(crate) fn build_desktop_with_runtime(
+    args: &DesktopBuildArgs,
+    mut managed_runtime: crate::execute_method::RuntimeHandle<'_>,
+    from_build_pipeline: bool,
+) -> Result<DesktopBuildReport> {
     let started = Instant::now();
     args.target.validate_host(current_host_os())?;
 
@@ -517,6 +534,60 @@ pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
     let project_root = fs::canonicalize(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
     let project = Project::open(&project_root)?;
+
+    // Check for registered BuildPlayerWindow handlers before running the standard build.
+    if !from_build_pipeline
+        && !args.no_build_player_handler
+        && !args.skip_scripts
+        && let crate::execute_method::RuntimeHandle::Owned(ref mut owned_slot) = managed_runtime
+    {
+        let unity_target = match args.target {
+            DesktopTarget::Macos => crate::execute_method::BUILD_TARGET_STANDALONE_OSX,
+            DesktopTarget::Linux => crate::execute_method::BUILD_TARGET_STANDALONE_LINUX64,
+            DesktopTarget::Windows => crate::execute_method::BUILD_TARGET_STANDALONE_WINDOWS64,
+        };
+        let overrides = crate::execute_method::BuildContextOverrides {
+            default_out: Some(args.out.clone()),
+            release: Some(!is_dev),
+            bundle_id: args.bundle_id.clone(),
+            product_name: args.product_name.clone(),
+            min_macos_version: args.min_macos_version.clone(),
+            skip_scripts: args.skip_scripts,
+            ..Default::default()
+        };
+        if let Some(outcome) = crate::execute_method::try_run_build_player_handler(
+            &project,
+            "Standalone",
+            unity_target,
+            crate::execute_method::BUILD_TARGET_GROUP_STANDALONE,
+            &args.out,
+            &args.scenes,
+            is_dev,
+            &args.extra_scripting_defines,
+            overrides,
+            owned_slot,
+        )? {
+            let artifact_path = outcome.last_output_path.unwrap_or_else(|| args.out.clone());
+            let product_name = args
+                .product_name
+                .clone()
+                .unwrap_or_else(|| project.settings.product_name.trim().to_string());
+            let bundle_id = args.bundle_id.clone().unwrap_or_default();
+            return Ok(DesktopBuildReport {
+                target: args.target.as_str().to_string(),
+                executable_path: artifact_path.clone(),
+                artifact_path,
+                product_name,
+                bundle_id,
+                version: project.settings.bundle_version.clone(),
+                development: is_dev,
+                scenes: args.scenes.clone(),
+                compiled_assemblies: Vec::new(),
+                packed_assets: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    }
 
     let product_name = args
         .product_name
@@ -662,7 +733,13 @@ pub fn build_desktop(args: &DesktopBuildArgs) -> Result<DesktopBuildReport> {
     let compiled_assemblies = if args.skip_scripts {
         Vec::new()
     } else {
-        compile_and_stage_desktop_scripts(&paths.game_dir, &paths.assemblies_dir, is_dev)?
+        compile_and_stage_desktop_scripts(
+            &paths.game_dir,
+            &paths.assemblies_dir,
+            is_dev,
+            &args.extra_scripting_defines,
+            &mut managed_runtime,
+        )?
     };
 
     // 4. Copy host `unbound` runtime binary and `managed/` engine runtime files into the bundle.
@@ -1203,6 +1280,8 @@ fn compile_and_stage_desktop_scripts(
     staged_game_dir: &Path,
     assemblies_dir: &Path,
     development: bool,
+    extra_scripting_defines: &[String],
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<Vec<String>> {
     let staged_project = Project::open(staged_game_dir).with_context(|| {
         format!(
@@ -1236,6 +1315,12 @@ fn compile_and_stage_desktop_scripts(
             asm.defines
                 .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
         }
+        for define in extra_scripting_defines {
+            let trimmed = define.trim();
+            if !trimmed.is_empty() && !asm.defines.iter().any(|d| d == trimmed) {
+                asm.defines.push(trimmed.to_string());
+            }
+        }
     }
 
     if request.assemblies.is_empty() {
@@ -1259,7 +1344,8 @@ fn compile_and_stage_desktop_scripts(
         request.assemblies.len()
     );
     let compile_result = (|| -> Result<Vec<String>> {
-        let runtime = unbound_host::ManagedRuntime::start()
+        let runtime = managed_runtime
+            .get_or_init()
             .context("starting CoreCLR to compile standalone player scripts")?;
         let compiled: CompileResponse = runtime.call("compile", &request)?;
         if compiled.failed > 0 {

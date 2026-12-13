@@ -441,6 +441,19 @@ enum Command {
         /// Export a portable iOS Xcode project without invoking `xcodebuild` (valid with `--target ios`/`ios-sim`/`ios-xcode` on any host OS).
         #[arg(long, visible_aliases = ["xcode-only", "project-only"])]
         export_xcode: bool,
+        /// Execute a static C# Editor method (`Namespace.Type.Method`) with `BuildPipeline.BuildPlayer` wired to Unbound's builders (Unity `-executeMethod` parity).
+        #[arg(
+            long = "execute-method",
+            visible_alias = "executeMethod",
+            value_name = "CLASS.METHOD"
+        )]
+        execute_method: Option<String>,
+        /// Skip invoking registered `BuildPlayerWindow.RegisterBuildPlayerHandler` custom build pipelines.
+        #[arg(long)]
+        no_build_player_handler: bool,
+        /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
+        #[arg(last = true)]
+        unity_args: Vec<String>,
     },
 }
 
@@ -449,9 +462,9 @@ struct DesktopBuildCliArgs {
     /// The Unity project directory.
     #[arg(long, short, default_value = ".")]
     project: PathBuf,
-    /// Output directory (or `.app` path for `macos`).
+    /// Output directory (or `.app` path for `macos`). Required unless `--execute-method` is given.
     #[arg(long, short)]
-    out: PathBuf,
+    out: Option<PathBuf>,
     /// Size-optimized release build (default when `--development`/`--debug` is not given).
     #[arg(long, conflicts_with_all = ["debug", "development"])]
     release: bool,
@@ -476,6 +489,19 @@ struct DesktopBuildCliArgs {
     /// Skip managed C# script compilation.
     #[arg(long)]
     skip_scripts: bool,
+    /// Execute a static C# Editor method (`Namespace.Type.Method`) with `BuildPipeline.BuildPlayer` wired to Unbound's builders.
+    #[arg(
+        long = "execute-method",
+        visible_alias = "executeMethod",
+        value_name = "CLASS.METHOD"
+    )]
+    execute_method: Option<String>,
+    /// Skip invoking registered `BuildPlayerWindow` custom build handlers.
+    #[arg(long)]
+    no_build_player_handler: bool,
+    /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
+    #[arg(last = true)]
+    unity_args: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -492,9 +518,9 @@ enum BuildCommand {
         /// The Unity project directory.
         #[arg(long, short, default_value = ".")]
         project: PathBuf,
-        /// Output `.apk` (or `.aab`) path.
+        /// Output `.apk` (or `.aab`) path. Required unless `--execute-method` is given.
         #[arg(long, short)]
-        out: PathBuf,
+        out: Option<PathBuf>,
         /// Target Android ABI(s), repeatable (`arm64-v8a`, `x86_64`, `armeabi-v7a`).
         #[arg(long = "abi", default_value = "arm64-v8a")]
         abis: Vec<String>,
@@ -546,6 +572,19 @@ enum BuildCommand {
         /// Key password.
         #[arg(long)]
         key_pass: Option<String>,
+        /// Execute a static C# Editor method (`Namespace.Type.Method`) with `BuildPipeline.BuildPlayer` wired to Unbound's builders.
+        #[arg(
+            long = "execute-method",
+            visible_alias = "executeMethod",
+            value_name = "CLASS.METHOD"
+        )]
+        execute_method: Option<String>,
+        /// Skip invoking registered `BuildPlayerWindow` custom build handlers.
+        #[arg(long)]
+        no_build_player_handler: bool,
+        /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
+        #[arg(last = true)]
+        unity_args: Vec<String>,
     },
     /// Build a standalone iOS Xcode project, `.app` bundle, and optional `.ipa` directly from the
     /// Unity project (or export a portable Xcode project on Linux/Windows/macOS with `--export-xcode`).
@@ -604,6 +643,19 @@ enum BuildCommand {
         /// Disable Editor iOS build callbacks even if Editor scripts implement them.
         #[arg(long)]
         no_build_callbacks: bool,
+        /// Execute a static C# Editor method (`Namespace.Type.Method`) with `BuildPipeline.BuildPlayer` wired to Unbound's builders.
+        #[arg(
+            long = "execute-method",
+            visible_alias = "executeMethod",
+            value_name = "CLASS.METHOD"
+        )]
+        execute_method: Option<String>,
+        /// Skip invoking registered `BuildPlayerWindow` custom build handlers.
+        #[arg(long)]
+        no_build_player_handler: bool,
+        /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
+        #[arg(last = true)]
+        unity_args: Vec<String>,
     },
 }
 
@@ -651,6 +703,189 @@ fn exit_after(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
+/// Normalizes Unity batchmode single-dash flags (`-executeMethod`, `-projectPath`, `-buildTarget`,
+/// `-batchmode`, `-quit`, `-nographics`) before clap parses arguments, preserving any trailing
+/// custom flags after `--` (or in top-level Unity batchmode form) for
+/// `Environment.GetCommandLineArgs()`.
+fn normalize_cli_args<I, S>(args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    if raw.len() <= 1 {
+        return raw;
+    }
+
+    const SUBCOMMANDS: &[&str] = &[
+        "crunch-blocks",
+        "info",
+        "graph",
+        "run",
+        "edit",
+        "compile",
+        "shaders",
+        "test",
+        "doctor",
+        "dump",
+        "api-gaps",
+        "api-check",
+        "api-defaults",
+        "gen-stubs",
+        "build",
+        "help",
+    ];
+
+    // Scan past program name & global options to see whether a known subcommand is present.
+    let mut i = 1;
+    let mut global_args: Vec<std::ffi::OsString> = Vec::new();
+    let mut subcommand_idx: Option<usize> = None;
+    while i < raw.len() {
+        let s = raw[i].to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if matches!(s.as_ref(), "--unity" | "--packages" | "--project-data") {
+            global_args.push(raw[i].clone());
+            if let Some(val) = raw.get(i + 1) {
+                global_args.push(val.clone());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if s.starts_with("--unity=")
+            || s.starts_with("--packages=")
+            || s.starts_with("--project-data=")
+        {
+            global_args.push(raw[i].clone());
+            i += 1;
+            continue;
+        }
+        if SUBCOMMANDS.contains(&s.as_ref()) {
+            subcommand_idx = Some(i);
+            break;
+        }
+        break;
+    }
+
+    // Case 1: Top-level Unity batchmode syntax (`unbound -batchmode -projectPath ... -executeMethod ...`).
+    if subcommand_idx.is_none() {
+        let rest = &raw[i..];
+        let has_execute_method = rest.iter().any(|a| {
+            let s = a.to_string_lossy();
+            s.eq_ignore_ascii_case("-executeMethod")
+                || s == "--execute-method"
+                || s == "--executeMethod"
+        });
+        if has_execute_method {
+            let mut out = vec![raw[0].clone()];
+            out.extend(global_args);
+            out.push("build".into());
+            let mut forwarded: Vec<std::ffi::OsString> = Vec::new();
+            let mut j = 0;
+            while j < rest.len() {
+                let s = rest[j].to_string_lossy();
+                if s == "--" {
+                    forwarded.extend(rest[j + 1..].iter().cloned());
+                    break;
+                }
+                if s.eq_ignore_ascii_case("-executeMethod")
+                    || s == "--execute-method"
+                    || s == "--executeMethod"
+                {
+                    out.push("--execute-method".into());
+                    forwarded.push("-executeMethod".into());
+                    if let Some(v) = rest.get(j + 1) {
+                        out.push(v.clone());
+                        forwarded.push(v.clone());
+                        j += 2;
+                        continue;
+                    }
+                } else if s.eq_ignore_ascii_case("-projectPath") || s == "--project" || s == "-p" {
+                    out.push("--project".into());
+                    forwarded.push("-projectPath".into());
+                    if let Some(v) = rest.get(j + 1) {
+                        out.push(v.clone());
+                        forwarded.push(v.clone());
+                        j += 2;
+                        continue;
+                    }
+                } else if s.eq_ignore_ascii_case("-buildTarget") || s == "--target" {
+                    out.push("--target".into());
+                    forwarded.push("-buildTarget".into());
+                    if let Some(v) = rest.get(j + 1) {
+                        out.push(v.clone());
+                        forwarded.push(v.clone());
+                        j += 2;
+                        continue;
+                    }
+                } else if s == "--export-xcode" || s == "--xcode-only" || s == "--project-only" {
+                    out.push(rest[j].clone());
+                } else if s == "--out" || s == "-o" {
+                    out.push("--out".into());
+                    if let Some(v) = rest.get(j + 1) {
+                        out.push(v.clone());
+                        j += 2;
+                        continue;
+                    }
+                } else {
+                    forwarded.push(rest[j].clone());
+                }
+                j += 1;
+            }
+            if !forwarded.is_empty() {
+                out.push("--".into());
+                out.extend(forwarded);
+            }
+            return out;
+        }
+        return raw;
+    }
+
+    // Case 2: Inside `unbound build ...`, rewrite Unity single-dash aliases before `--`.
+    let sub_idx = subcommand_idx.unwrap();
+    if raw[sub_idx].to_string_lossy() != "build" {
+        return raw;
+    }
+
+    let mut out = raw[..=sub_idx].to_vec();
+    let mut extra_unity: Vec<std::ffi::OsString> = Vec::new();
+    let mut explicit_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut saw_double_dash = false;
+    let mut j = sub_idx + 1;
+    while j < raw.len() {
+        let s = raw[j].to_string_lossy();
+        if s == "--" {
+            saw_double_dash = true;
+            explicit_tail.extend(raw[j + 1..].iter().cloned());
+            break;
+        }
+        if s.eq_ignore_ascii_case("-executeMethod") {
+            out.push("--execute-method".into());
+        } else if s.eq_ignore_ascii_case("-projectPath") {
+            out.push("--project".into());
+        } else if s.eq_ignore_ascii_case("-buildTarget") {
+            out.push("--target".into());
+        } else if s.eq_ignore_ascii_case("-batchmode")
+            || s.eq_ignore_ascii_case("-quit")
+            || s.eq_ignore_ascii_case("-nographics")
+        {
+            extra_unity.push(raw[j].clone());
+        } else {
+            out.push(raw[j].clone());
+        }
+        j += 1;
+    }
+    if saw_double_dash || !extra_unity.is_empty() {
+        out.push("--".into());
+        out.extend(extra_unity);
+        out.extend(explicit_tail);
+    }
+    out
+}
+
 fn main() -> anyhow::Result<()> {
     commands::remember_start_directory();
     tracing_subscriber::fmt()
@@ -660,7 +895,7 @@ fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     // Before any thread starts: the project is opened again in-process (by the runtime), and
     // reads these.
     if let Some(unity) = &cli.unity {
@@ -897,6 +1132,9 @@ fn main() -> anyhow::Result<()> {
             scenes,
             skip_scripts,
             export_xcode,
+            execute_method,
+            no_build_player_handler,
+            unity_args,
         } => {
             if list_targets {
                 let host_os = unbound_build::targets::current_host_os();
@@ -941,54 +1179,153 @@ fn main() -> anyhow::Result<()> {
                 match sub {
                     BuildCommand::Macos(a) => {
                         let dev = a.development || a.debug;
+                        let is_release = if dev { false } else { a.release || !dev };
+                        if let Some(method) = a.execute_method {
+                            let report = unbound_build::execute_method::run_execute_method(
+                                &unbound_build::execute_method::ExecuteMethodArgs {
+                                    project: a.project,
+                                    method,
+                                    target: Some("macos".into()),
+                                    unity_args: a.unity_args,
+                                    overrides:
+                                        unbound_build::execute_method::BuildContextOverrides {
+                                            default_out: a.out,
+                                            release: Some(is_release),
+                                            bundle_id: a.bundle_id,
+                                            product_name: a.product_name,
+                                            min_macos_version: a.min_macos_version,
+                                            skip_scripts: a.skip_scripts,
+                                            ..Default::default()
+                                        },
+                                },
+                            )?;
+                            if let Some(path) = report.last_output_path {
+                                let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                                println!("Artifact: {}", resolved.display());
+                            }
+                            return Ok(());
+                        }
+                        let out = a.out.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing required output path `--out <PATH>` for `unbound build macos`"
+                            )
+                        })?;
                         let _ = unbound_build::build_desktop::build_desktop(
                             &unbound_build::build_desktop::DesktopBuildArgs {
                                 target: unbound_build::build_desktop::DesktopTarget::Macos,
                                 project: a.project,
-                                out: a.out,
-                                release: if dev { false } else { a.release || !dev },
+                                out,
+                                release: is_release,
                                 development: dev,
                                 bundle_id: a.bundle_id,
                                 product_name: a.product_name,
                                 min_macos_version: a.min_macos_version,
                                 scenes: a.scenes,
                                 skip_scripts: a.skip_scripts,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler: a.no_build_player_handler,
                             },
                         )?;
                         Ok(())
                     }
                     BuildCommand::Linux(a) => {
                         let dev = a.development || a.debug;
+                        let is_release = if dev { false } else { a.release || !dev };
+                        if let Some(method) = a.execute_method {
+                            let report = unbound_build::execute_method::run_execute_method(
+                                &unbound_build::execute_method::ExecuteMethodArgs {
+                                    project: a.project,
+                                    method,
+                                    target: Some("linux".into()),
+                                    unity_args: a.unity_args,
+                                    overrides:
+                                        unbound_build::execute_method::BuildContextOverrides {
+                                            default_out: a.out,
+                                            release: Some(is_release),
+                                            bundle_id: a.bundle_id,
+                                            product_name: a.product_name,
+                                            min_macos_version: a.min_macos_version,
+                                            skip_scripts: a.skip_scripts,
+                                            ..Default::default()
+                                        },
+                                },
+                            )?;
+                            if let Some(path) = report.last_output_path {
+                                let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                                println!("Artifact: {}", resolved.display());
+                            }
+                            return Ok(());
+                        }
+                        let out = a.out.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing required output path `--out <PATH>` for `unbound build linux`"
+                            )
+                        })?;
                         let _ = unbound_build::build_desktop::build_desktop(
                             &unbound_build::build_desktop::DesktopBuildArgs {
                                 target: unbound_build::build_desktop::DesktopTarget::Linux,
                                 project: a.project,
-                                out: a.out,
-                                release: if dev { false } else { a.release || !dev },
+                                out,
+                                release: is_release,
                                 development: dev,
                                 bundle_id: a.bundle_id,
                                 product_name: a.product_name,
                                 min_macos_version: a.min_macos_version,
                                 scenes: a.scenes,
                                 skip_scripts: a.skip_scripts,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler: a.no_build_player_handler,
                             },
                         )?;
                         Ok(())
                     }
                     BuildCommand::Windows(a) => {
                         let dev = a.development || a.debug;
+                        let is_release = if dev { false } else { a.release || !dev };
+                        if let Some(method) = a.execute_method {
+                            let report = unbound_build::execute_method::run_execute_method(
+                                &unbound_build::execute_method::ExecuteMethodArgs {
+                                    project: a.project,
+                                    method,
+                                    target: Some("windows".into()),
+                                    unity_args: a.unity_args,
+                                    overrides:
+                                        unbound_build::execute_method::BuildContextOverrides {
+                                            default_out: a.out,
+                                            release: Some(is_release),
+                                            bundle_id: a.bundle_id,
+                                            product_name: a.product_name,
+                                            min_macos_version: a.min_macos_version,
+                                            skip_scripts: a.skip_scripts,
+                                            ..Default::default()
+                                        },
+                                },
+                            )?;
+                            if let Some(path) = report.last_output_path {
+                                let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                                println!("Artifact: {}", resolved.display());
+                            }
+                            return Ok(());
+                        }
+                        let out = a.out.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing required output path `--out <PATH>` for `unbound build windows`"
+                            )
+                        })?;
                         let _ = unbound_build::build_desktop::build_desktop(
                             &unbound_build::build_desktop::DesktopBuildArgs {
                                 target: unbound_build::build_desktop::DesktopTarget::Windows,
                                 project: a.project,
-                                out: a.out,
-                                release: if dev { false } else { a.release || !dev },
+                                out,
+                                release: is_release,
                                 development: dev,
                                 bundle_id: a.bundle_id,
                                 product_name: a.product_name,
                                 min_macos_version: a.min_macos_version,
                                 scenes: a.scenes,
                                 skip_scripts: a.skip_scripts,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler: a.no_build_player_handler,
                             },
                         )?;
                         Ok(())
@@ -1013,14 +1350,59 @@ fn main() -> anyhow::Result<()> {
                         keystore_pass,
                         key_alias,
                         key_pass,
+                        execute_method,
+                        no_build_player_handler,
+                        unity_args,
                     } => {
+                        let is_release = if debug { false } else { release || !debug };
+                        if let Some(method) = execute_method {
+                            let report = unbound_build::execute_method::run_execute_method(
+                                &unbound_build::execute_method::ExecuteMethodArgs {
+                                    project,
+                                    method,
+                                    target: Some("android".into()),
+                                    unity_args,
+                                    overrides:
+                                        unbound_build::execute_method::BuildContextOverrides {
+                                            default_out: out,
+                                            release: Some(is_release),
+                                            bundle_id: package_name,
+                                            skip_scripts,
+                                            no_build_callbacks,
+                                            run_build_callbacks,
+                                            abis,
+                                            min_sdk,
+                                            target_sdk,
+                                            export_gradle,
+                                            gradle,
+                                            aab,
+                                            texture_compression: Some(texture_compression),
+                                            keystore,
+                                            keystore_pass,
+                                            key_alias,
+                                            key_pass,
+                                            ..Default::default()
+                                        },
+                                },
+                            )?;
+                            if let Some(path) = report.last_output_path {
+                                let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                                println!("Artifact: {}", resolved.display());
+                            }
+                            return Ok(());
+                        }
+                        let out = out.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing required output path `--out <PATH>` for `unbound build android`"
+                            )
+                        })?;
                         let artifact = out.clone();
                         unbound_build::build_android::build_android(
                             &unbound_build::build_android::AndroidBuildArgs {
                                 project,
                                 out,
                                 abis,
-                                release: if debug { false } else { release || !debug },
+                                release: is_release,
                                 min_sdk,
                                 target_sdk,
                                 package_name,
@@ -1035,6 +1417,9 @@ fn main() -> anyhow::Result<()> {
                                 keystore_pass,
                                 key_alias,
                                 key_pass,
+                                scenes: Vec::new(),
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -1060,6 +1445,9 @@ fn main() -> anyhow::Result<()> {
                         no_pod_install,
                         run_build_callbacks,
                         no_build_callbacks,
+                        execute_method,
+                        no_build_player_handler,
+                        unity_args,
                     } => {
                         if let Some(xcode_dir) = build_exported_libs {
                             unbound_build::build_ios::build_exported_ios_libs(
@@ -1078,6 +1466,50 @@ fn main() -> anyhow::Result<()> {
                             )?;
                             return Ok(());
                         }
+                        let is_release = if debug { false } else { release || !debug };
+                        if let Some(method) = execute_method {
+                            let report = unbound_build::execute_method::run_execute_method(
+                                &unbound_build::execute_method::ExecuteMethodArgs {
+                                    project,
+                                    method,
+                                    target: Some(
+                                        if export_xcode {
+                                            "ios-xcode"
+                                        } else if simulator {
+                                            "ios-sim"
+                                        } else {
+                                            "ios"
+                                        }
+                                        .into(),
+                                    ),
+                                    unity_args,
+                                    overrides:
+                                        unbound_build::execute_method::BuildContextOverrides {
+                                            default_out: out,
+                                            release: Some(is_release),
+                                            bundle_id,
+                                            skip_scripts,
+                                            no_build_callbacks,
+                                            run_build_callbacks,
+                                            simulator,
+                                            device,
+                                            ipa,
+                                            deployment_target,
+                                            team_id,
+                                            export_xcode,
+                                            no_xcodebuild,
+                                            pod_install,
+                                            no_pod_install,
+                                            ..Default::default()
+                                        },
+                                },
+                            )?;
+                            if let Some(path) = report.last_output_path {
+                                let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                                println!("Artifact: {}", resolved.display());
+                            }
+                            return Ok(());
+                        }
                         let out = out.ok_or_else(|| {
                             anyhow::anyhow!(
                                 "missing required output path `--out <PATH>` for `unbound build ios`"
@@ -1091,7 +1523,7 @@ fn main() -> anyhow::Result<()> {
                                 simulator,
                                 device,
                                 ipa,
-                                release: if debug { false } else { release || !debug },
+                                release: is_release,
                                 bundle_id,
                                 deployment_target,
                                 team_id,
@@ -1102,6 +1534,9 @@ fn main() -> anyhow::Result<()> {
                                 no_pod_install,
                                 run_build_callbacks,
                                 no_build_callbacks,
+                                scenes: Vec::new(),
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -1109,6 +1544,41 @@ fn main() -> anyhow::Result<()> {
                         Ok(())
                     }
                 }
+            } else if let Some(method) = execute_method {
+                let dev = development || debug;
+                let is_release = if dev { false } else { release || !dev };
+                let is_ios_sim = target
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("ios-sim"));
+                let is_ios_export = export_xcode
+                    || target
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("ios-xcode"));
+                let report = unbound_build::execute_method::run_execute_method(
+                    &unbound_build::execute_method::ExecuteMethodArgs {
+                        project,
+                        method,
+                        target,
+                        unity_args,
+                        overrides: unbound_build::execute_method::BuildContextOverrides {
+                            default_out: out,
+                            release: Some(is_release),
+                            bundle_id,
+                            product_name,
+                            min_macos_version,
+                            skip_scripts,
+                            simulator: is_ios_sim,
+                            device: !is_ios_sim,
+                            export_xcode: is_ios_export,
+                            ..Default::default()
+                        },
+                    },
+                )?;
+                if let Some(path) = report.last_output_path {
+                    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+                    println!("Artifact: {}", resolved.display());
+                }
+                Ok(())
             } else if let Some(target_raw) = target {
                 let target_id = unbound_build::targets::BuildTargetId::parse(&target_raw)?;
                 let out = out.ok_or_else(|| {
@@ -1146,6 +1616,8 @@ fn main() -> anyhow::Result<()> {
                                 min_macos_version,
                                 scenes,
                                 skip_scripts,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         Ok(())
@@ -1163,6 +1635,8 @@ fn main() -> anyhow::Result<()> {
                                 min_macos_version,
                                 scenes,
                                 skip_scripts,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         Ok(())
@@ -1180,16 +1654,13 @@ fn main() -> anyhow::Result<()> {
                                 min_macos_version,
                                 scenes,
                                 skip_scripts,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         Ok(())
                     }
                     unbound_build::targets::BuildTargetId::Android => {
-                        if !scenes.is_empty() {
-                            anyhow::bail!(
-                                "--scene override is currently supported for desktop targets (macos, linux, windows); configure scenes via EditorBuildSettings for android"
-                            );
-                        }
                         let artifact = out.clone();
                         unbound_build::build_android::build_android(
                             &unbound_build::build_android::AndroidBuildArgs {
@@ -1211,6 +1682,9 @@ fn main() -> anyhow::Result<()> {
                                 keystore_pass: None,
                                 key_alias: None,
                                 key_pass: None,
+                                scenes,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -1220,11 +1694,6 @@ fn main() -> anyhow::Result<()> {
                     unbound_build::targets::BuildTargetId::Ios
                     | unbound_build::targets::BuildTargetId::IosSim
                     | unbound_build::targets::BuildTargetId::IosXcode => {
-                        if !scenes.is_empty() {
-                            anyhow::bail!(
-                                "--scene override is currently supported for desktop targets (macos, linux, windows); configure scenes via EditorBuildSettings for ios"
-                            );
-                        }
                         let is_sim = target_id == unbound_build::targets::BuildTargetId::IosSim;
                         let is_export = export_xcode
                             || target_id == unbound_build::targets::BuildTargetId::IosXcode;
@@ -1247,6 +1716,9 @@ fn main() -> anyhow::Result<()> {
                                 no_pod_install: false,
                                 run_build_callbacks: false,
                                 no_build_callbacks: false,
+                                scenes,
+                                extra_scripting_defines: Vec::new(),
+                                no_build_player_handler,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -1256,7 +1728,7 @@ fn main() -> anyhow::Result<()> {
                 }
             } else {
                 anyhow::bail!(
-                    "specify a build target subcommand (`macos`, `linux`, `windows`, `ios`, `android`), `--target <TARGET>`, or `--list-targets` (see `unbound build --help`)"
+                    "specify a build target subcommand (`macos`, `linux`, `windows`, `ios`, `android`), `--target <TARGET>`, `--execute-method <CLASS.METHOD>`, or `--list-targets` (see `unbound build --help`)"
                 );
             }
         }
@@ -1633,5 +2105,123 @@ mod cli_tests {
         // Controls: windowed --screenshot and plain --headless both validate cleanly.
         assert!(validate_run_flags(None, Some(std::path::Path::new("foo.png")), &[]).is_ok());
         assert!(validate_run_flags(Some(4), None, &[]).is_ok());
+    }
+
+    #[test]
+    fn build_execute_method_and_unity_batchmode_cli_parsing() {
+        let exec_build = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "build",
+            "--project",
+            "/tmp/demo",
+            "--target",
+            "ios-xcode",
+            "--execute-method",
+            "MyGame.Editor.BuildTools.BuildIOS",
+            "--",
+            "-customFlag",
+            "value1",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            exec_build.command,
+            Some(Command::Build {
+                subcommand: None,
+                target: Some(ref t),
+                execute_method: Some(ref m),
+                ref unity_args,
+                ..
+            }) if t == "ios-xcode"
+                && m == "MyGame.Editor.BuildTools.BuildIOS"
+                && unity_args == &vec!["-customFlag".to_string(), "value1".to_string()]
+        ));
+
+        // Single-dash Unity flags inside `unbound build`.
+        let single_dash = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "build",
+            "-batchmode",
+            "-projectPath",
+            "/tmp/demo",
+            "-buildTarget",
+            "iOS",
+            "-executeMethod",
+            "MyGame.Builder.Build",
+            "--",
+            "-outputPath",
+            "/tmp/out",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            single_dash.command,
+            Some(Command::Build {
+                subcommand: None,
+                target: Some(ref t),
+                execute_method: Some(ref m),
+                ref unity_args,
+                ..
+            }) if t == "iOS"
+                && m == "MyGame.Builder.Build"
+                && unity_args.contains(&"-batchmode".to_string())
+                && unity_args.contains(&"-outputPath".to_string())
+        ));
+
+        // Top-level Unity batchmode CLI syntax (`unbound -batchmode -projectPath ... -executeMethod ...`).
+        let unity_top = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "-batchmode",
+            "-quit",
+            "-projectPath",
+            "/tmp/demo",
+            "-buildTarget",
+            "iOS",
+            "-executeMethod",
+            "MyGame.Builder.Build",
+            "-customArg",
+            "42",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            unity_top.command,
+            Some(Command::Build {
+                subcommand: None,
+                ref project,
+                target: Some(ref t),
+                execute_method: Some(ref m),
+                ref unity_args,
+                ..
+            }) if project == std::path::Path::new("/tmp/demo")
+                && t == "iOS"
+                && m == "MyGame.Builder.Build"
+                && unity_args.contains(&"-customArg".to_string())
+                && unity_args.contains(&"42".to_string())
+        ));
+
+        // Target subcommand with --execute-method and --no-build-player-handler.
+        let ios_exec = Cli::try_parse_from(normalize_cli_args([
+            "unbound",
+            "build",
+            "ios",
+            "--export-xcode",
+            "-p",
+            "/tmp/demo",
+            "--execute-method",
+            "MyGame.Builder.BuildIOS",
+            "--no-build-player-handler",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            ios_exec.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Ios {
+                    export_xcode: true,
+                    out: None,
+                    execute_method: Some(ref m),
+                    no_build_player_handler: true,
+                    ..
+                }),
+                ..
+            }) if m == "MyGame.Builder.BuildIOS"
+        ));
     }
 }

@@ -571,6 +571,7 @@ namespace UnityEditor
     {
         internal static BuildTarget ActiveBuildTarget = BuildTarget.StandaloneLinux64;
         internal static BuildTargetGroup ActiveGroup = BuildTargetGroup.Standalone;
+        internal static bool AllowHeadlessTargetSwitch;
 
         internal static void SetTargetGroup(string group)
         {

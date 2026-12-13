@@ -411,6 +411,32 @@ namespace UnityEditor
         static DomainCallbackScan s_CachedScan;
         static int s_CachedScanGeneration = -1;
         static int s_CachedScanAssemblyCount = -1;
+        static int s_HeadlessInitGeneration = -1;
+
+        /// <summary>Runs <c>[InitializeOnLoad]</c> static constructors,
+        /// <c>[InitializeOnLoadMethod]</c>, <c>[DidReloadScripts]</c>, and
+        /// <see cref="AssemblyReloadEvents.afterAssemblyReload"/> once per loaded
+        /// <see cref="GameDomain"/> generation during headless build / <c>--execute-method</c>
+        /// sessions.</summary>
+        internal static void RunHeadlessInitializeOnLoad()
+        {
+            int gen = GameDomain.Generation;
+            if (s_HeadlessInitGeneration == gen) return;
+            s_HeadlessInitGeneration = gen;
+            EditorSession.AsEditMode(() =>
+            {
+                var scan = GetOrCollectScan();
+                DomainLoading = true;
+                try
+                {
+                    RunInitializeOnLoad(scan);
+                    foreach (var method in scan.InitializeOnLoadMethods) Invoke(method);
+                    foreach (var m in scan.DidReloadScripts) Invoke(m.Method);
+                }
+                finally { DomainLoading = false; }
+                UnityEditor.AssemblyReloadEvents.RaiseAfter();
+            });
+        }
 
         static DomainCallbackScan GetOrCollectScan()
         {

@@ -8,6 +8,7 @@ pub(crate) mod build_callbacks;
 pub mod build_desktop;
 pub mod build_ios;
 pub mod build_ios_assets;
+pub mod execute_method;
 pub mod il_passes;
 pub mod shader_precompile;
 pub mod targets;

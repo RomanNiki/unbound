@@ -48,6 +48,14 @@ pub struct AndroidBuildArgs {
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
     pub key_pass: Option<String>,
+    /// Optional explicit build scene paths (`Assets/.../*.unity`; defaults to enabled
+    /// `EditorBuildSettings.scenes`).
+    pub scenes: Vec<String>,
+    /// Extra C# preprocessor defines forwarded from `BuildPlayerOptions.extraScriptingDefines`.
+    pub extra_scripting_defines: Vec<String>,
+    /// Skip invoking registered `BuildPlayerWindow` handlers (set automatically during re-entrant
+    /// `BuildPipeline.BuildPlayer` execution).
+    pub no_build_player_handler: bool,
 }
 
 /// Supported Android ABIs and their corresponding Rust target triples and NDK Clang prefixes.
@@ -591,6 +599,18 @@ struct PackedScript {
 
 /// Entry point for `unbound build android`.
 pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
+    build_android_with_runtime(
+        args,
+        crate::execute_method::RuntimeHandle::Owned(None),
+        false,
+    )
+}
+
+pub(crate) fn build_android_with_runtime(
+    args: &AndroidBuildArgs,
+    mut managed_runtime: crate::execute_method::RuntimeHandle<'_>,
+    from_build_pipeline: bool,
+) -> Result<()> {
     let started = Instant::now();
     let abis: Vec<AndroidAbi> = {
         let mut set = BTreeSet::new();
@@ -612,6 +632,51 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
 
     let project = Project::open(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
+
+    // Check for registered BuildPlayerWindow handlers before running the standard build.
+    if !from_build_pipeline
+        && !args.no_build_player_handler
+        && !args.no_build_callbacks
+        && !(args.skip_scripts && !args.run_build_callbacks)
+        && let crate::execute_method::RuntimeHandle::Owned(ref mut owned_slot) = managed_runtime
+    {
+        let overrides = crate::execute_method::BuildContextOverrides {
+            default_out: Some(args.out.clone()),
+            release: Some(args.release),
+            bundle_id: args.package_name.clone(),
+            skip_scripts: args.skip_scripts,
+            no_build_callbacks: args.no_build_callbacks,
+            run_build_callbacks: args.run_build_callbacks,
+            abis: args.abis.clone(),
+            min_sdk: args.min_sdk,
+            target_sdk: args.target_sdk,
+            export_gradle: args.export_gradle.clone(),
+            gradle: args.gradle,
+            aab: args.aab,
+            texture_compression: Some(args.texture_compression.clone()),
+            keystore: args.keystore.clone(),
+            keystore_pass: args.keystore_pass.clone(),
+            key_alias: args.key_alias.clone(),
+            key_pass: args.key_pass.clone(),
+            ..Default::default()
+        };
+        if crate::execute_method::try_run_build_player_handler(
+            &project,
+            "Android",
+            crate::execute_method::BUILD_TARGET_ANDROID,
+            crate::execute_method::BUILD_TARGET_GROUP_ANDROID,
+            &args.out,
+            &args.scenes,
+            !args.release,
+            &args.extra_scripting_defines,
+            overrides,
+            owned_slot,
+        )?
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
 
     let settings = &project.settings;
     let product_name = if settings.product_name.trim().is_empty() {
@@ -669,10 +734,9 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     );
 
     // Shared CoreCLR host (started lazily at most once per process for callbacks + script compile).
-    let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
     let callbacks_state = prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?;
     if callbacks_state.has_preprocess() {
-        let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = managed_runtime.get_or_init()?;
         let invoked = invoke_build_callbacks(
             rt,
             "preprocess",
@@ -739,11 +803,12 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             compile_android_scripts_and_facades(
                 &project,
                 args.release,
+                &args.extra_scripting_defines,
                 &unbound_assets.join("game"),
                 &unbound_assets.join("facades"),
                 &mut managed_runtime,
             )?;
-        if let Some(rt) = managed_runtime.as_mut() {
+        if let Ok(rt) = managed_runtime.get_or_init() {
             let mut search_dirs = vec![
                 unbound_assets.join("facades"),
                 unbound_assets.join("managed"),
@@ -804,12 +869,12 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     // 4. Pack reachable build scenes + assets (never copying .meta or Editor/).
     let asset_db = project.asset_db();
     let (packed_scenes, mut packed_assets, mut asset_index, clear_color) =
-        pack_reachable_scenes_and_assets(&project, &asset_db, &unbound_assets)?;
+        pack_reachable_scenes_and_assets(&project, &asset_db, &unbound_assets, &args.scenes)?;
 
     // 4a. Bake ScriptedImporter assets (e.g. custom ScriptableObjects generated by Editor
     //     ScriptedImporters) into standard Unity YAML documents so the Android player loads them
     //     with their exact class and fileID without needing Editor assemblies on device.
-    if let Some(rt) = managed_runtime.as_mut() {
+    if let Some(rt) = managed_runtime.as_ref() {
         bake_scripted_importer_assets(rt, &project.root, &unbound_assets, &mut asset_index)?;
     }
 
@@ -993,7 +1058,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             }),
         })?;
         if callbacks_state.has_post_generate_gradle() {
-            let rt = ensure_managed_runtime(&mut managed_runtime)?;
+            let rt = managed_runtime.get_or_init()?;
             let module_dir = gradle_out.join("app");
             let invoked = invoke_build_callbacks(
                 rt,
@@ -1089,7 +1154,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             if callbacks_state.has_post_generate_gradle()
                 && post_generate_gradle_ran_on.as_deref() != Some(gradle_work_dir.as_path())
             {
-                let rt = ensure_managed_runtime(&mut managed_runtime)?;
+                let rt = managed_runtime.get_or_init()?;
                 let module_dir = gradle_work_dir.join("app");
                 let invoked = invoke_build_callbacks(
                     rt,
@@ -1118,7 +1183,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                 &args.out,
             )?;
             if callbacks_state.has_postprocess() {
-                let rt = ensure_managed_runtime(&mut managed_runtime)?;
+                let rt = managed_runtime.get_or_init()?;
                 let out_size = fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
                 let invoked = invoke_build_callbacks(
                     rt,
@@ -1238,7 +1303,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     )?;
 
     if callbacks_state.has_postprocess() {
-        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = managed_runtime.get_or_init()?;
         let out_size = fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
         let invoked = invoke_build_callbacks(
             rt,
@@ -1358,18 +1423,32 @@ fn build_unbound_android_so(
 fn prepare_editor_build_callbacks(
     project: &Project,
     args: &AndroidBuildArgs,
-    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+    runtime_slot: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<crate::build_callbacks::PreparedBuildCallbacks> {
-    crate::build_callbacks::prepare_editor_build_callbacks(
-        project,
-        "Android",
-        None,
-        &["IPostGenerateGradleAndroidProject"],
-        args.run_build_callbacks,
-        args.no_build_callbacks,
-        args.skip_scripts,
-        runtime_slot,
-    )
+    if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
+        return Ok(crate::build_callbacks::PreparedBuildCallbacks::default());
+    }
+    match runtime_slot {
+        crate::execute_method::RuntimeHandle::Shared(_) => {
+            Ok(crate::build_callbacks::PreparedBuildCallbacks {
+                preprocess_count: 1,
+                post_generate_gradle_count: 1,
+                postprocess_count: 1,
+            })
+        }
+        crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
+            crate::build_callbacks::prepare_editor_build_callbacks(
+                project,
+                "Android",
+                None,
+                &["IPostGenerateGradleAndroidProject"],
+                args.run_build_callbacks,
+                args.no_build_callbacks,
+                args.skip_scripts,
+                owned_slot,
+            )
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2201,9 +2280,10 @@ fn stage_android_physx(
 fn compile_android_scripts_and_facades(
     project: &Project,
     is_release: bool,
+    extra_scripting_defines: &[String],
     game_out_dir: &Path,
     facades_out_dir: &Path,
-    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+    runtime_slot: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<(
     Vec<PackedAssembly>,
     Vec<String>,
@@ -2212,7 +2292,7 @@ fn compile_android_scripts_and_facades(
 )> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
-    let runtime = ensure_managed_runtime(runtime_slot)?;
+    let runtime = runtime_slot.get_or_init()?;
 
     // Ensure UnityEngine module facades exist and pack all non-Editor UnityEngine*.dll facades.
     let mut packed_facades = Vec::new();
@@ -2266,6 +2346,12 @@ fn compile_android_scripts_and_facades(
                 .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS")
             {
                 asm.defines.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
+            }
+            for define in extra_scripting_defines {
+                let trimmed = define.trim();
+                if !trimmed.is_empty() && !asm.defines.iter().any(|d| d == trimmed) {
+                    asm.defines.push(trimmed.to_string());
+                }
             }
         }
         if !request.assemblies.is_empty() {
@@ -2413,13 +2499,27 @@ fn pack_reachable_scenes_and_assets(
     project: &Project,
     asset_db: &unbound_project::AssetDb,
     unbound_assets: &Path,
+    override_scenes: &[String],
 ) -> Result<(
     Vec<PackedScene>,
     Vec<String>,
     Vec<PackedAssetEntry>,
     [f32; 4],
 )> {
-    let discovered = crate::asset_discovery::discover_mobile_assets(
+    let resolved_override_scenes: Vec<(String, PathBuf)> = override_scenes
+        .iter()
+        .map(|s| {
+            let normalized = s.replace('\\', "/");
+            let p = PathBuf::from(&normalized);
+            let full = if p.is_absolute() {
+                p
+            } else {
+                project.root.join(&normalized)
+            };
+            (normalized, full)
+        })
+        .collect();
+    let discovered = crate::asset_discovery::discover_mobile_assets_with_scenes(
         project,
         asset_db,
         crate::asset_discovery::AssetDiscoveryOptions {
@@ -2429,6 +2529,7 @@ fn pack_reachable_scenes_and_assets(
             seed_streaming_assets: true,
             seed_project_settings: true,
         },
+        (!resolved_override_scenes.is_empty()).then_some(resolved_override_scenes.as_slice()),
     );
 
     let scenes_dir = unbound_assets.join("scenes");
@@ -3038,7 +3139,7 @@ struct BakeScriptedAssetsResponse {
 /// with Unity YAML documents (`kind = "yaml"`) so the Android player deserializes the exact
 /// `ScriptableObject` types and `fileID`s at runtime.
 fn bake_scripted_importer_assets(
-    runtime: &mut unbound_host::ManagedRuntime,
+    runtime: &unbound_host::ManagedRuntime,
     project_root: &Path,
     unbound_assets: &Path,
     asset_index: &mut [PackedAssetEntry],

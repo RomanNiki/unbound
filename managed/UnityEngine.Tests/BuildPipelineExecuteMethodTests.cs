@@ -1,0 +1,475 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Threading;
+using Unbound.Host;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEditor.Build.Reporting;
+using UnityEngine;
+using UnityEngine.Networking;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Serial")]
+    public class BuildPipelineExecuteMethodTests
+    {
+        class SampleBuildEntryPoints
+        {
+            public static string LastTempDependenciesPath;
+            public static bool DependencyFileExistedDuringBuild;
+            public static string[] CapturedCommandLineArgs;
+            public static int SyncCalls;
+            public static int AsyncTicks;
+            public static int NestedCalls;
+
+            public static void Reset()
+            {
+                LastTempDependenciesPath = null;
+                DependencyFileExistedDuringBuild = false;
+                CapturedCommandLineArgs = null;
+                SyncCalls = 0;
+                AsyncTicks = 0;
+                NestedCalls = 0;
+            }
+
+            public static void BuildWithTemporaryDependenciesXml()
+            {
+                SyncCalls++;
+                CapturedCommandLineArgs = Unbound.EditorProcess.GetCommandLineArgs();
+                string tempDir = Path.Combine(Path.GetTempPath(), "unbound-exec-deps-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tempDir);
+                string depsPath = Path.Combine(tempDir, "Dependencies.xml");
+                LastTempDependenciesPath = depsPath;
+                try
+                {
+                    File.WriteAllText(depsPath, "<dependencies><iosPods><iosPod name=\"SamplePod\" version=\"1.0.0\" /></iosPods></dependencies>");
+                    var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                    {
+                        scenes = new[] { "Assets/Scenes/Main.unity" },
+                        locationPathName = Path.Combine(tempDir, "XcodeOut"),
+                        target = BuildTarget.iOS,
+                        targetGroup = BuildTargetGroup.iOS,
+                        options = BuildOptions.None,
+                        extraScriptingDefines = new[] { "CUSTOM_BUILD_DEFINE" },
+                    });
+                    Assert.Equal(BuildResult.Succeeded, report.summary.result);
+                }
+                finally
+                {
+                    if (File.Exists(depsPath)) File.Delete(depsPath);
+                    if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+                }
+            }
+
+            public static void AsyncUpdatePipelineWithCleanup()
+            {
+                string tempDir = Path.Combine(Path.GetTempPath(), "unbound-async-pipe-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tempDir);
+                string depsPath = Path.Combine(tempDir, "Dependencies.xml");
+                LastTempDependenciesPath = depsPath;
+                int stage = 0;
+
+                EditorApplication.CallbackFunction tick = null;
+                tick = () =>
+                {
+                    AsyncTicks++;
+                    stage++;
+                    if (stage == 1)
+                    {
+                        File.WriteAllText(depsPath, "<dependencies><iosPods><iosPod name=\"AsyncPod\" /></iosPods></dependencies>");
+                    }
+                    else if (stage == 2)
+                    {
+                        var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                        {
+                            scenes = new[] { "Assets/Scenes/Main.unity" },
+                            locationPathName = Path.Combine(tempDir, "Out"),
+                            target = BuildTarget.iOS,
+                        });
+                        Assert.Equal(BuildResult.Succeeded, report.summary.result);
+                    }
+                    else
+                    {
+                        if (File.Exists(depsPath)) File.Delete(depsPath);
+                        if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+                        EditorApplication.update -= tick;
+                    }
+                };
+                EditorApplication.update += tick;
+            }
+
+            public static void ExitWithCustomCode()
+            {
+                EditorApplication.CallbackFunction tick = null;
+                tick = () =>
+                {
+                    AsyncTicks++;
+                    EditorApplication.update -= tick;
+                    EditorApplication.Exit(42);
+                };
+                EditorApplication.update += tick;
+            }
+
+            private static void PrivateStaticMethodWithOptionalParam(int optional = 7)
+            {
+                SyncCalls += optional;
+            }
+
+            public void InstanceMethod() { }
+            public static void MethodWithRequiredParam(string required) { }
+
+            public static class NestedBuilder
+            {
+                public static void Run() => NestedCalls++;
+            }
+        }
+
+        static BuildReport SucceededReport(BuildPlayerOptions opts, ulong totalSize = 4096)
+        {
+            var summary = BuildSummary.Create(
+                platform: opts.target,
+                platformGroup: opts.targetGroup,
+                outputPath: opts.locationPathName ?? string.Empty,
+                options: opts.options,
+                result: BuildResult.Succeeded,
+                totalSize: totalSize,
+                totalTime: TimeSpan.FromMilliseconds(25),
+                startedAt: DateTime.UtcNow);
+            return BuildReport.Create(summary, new[] { new BuildFile(1, opts.locationPathName ?? "", "Player", totalSize) });
+        }
+
+        [Fact]
+        public void BuildPlayerWindowHandler_InvokesDefaultBuildMethodsWithoutRecursion()
+        {
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            var prevCompletion = BuildPlayerWindow.buildCompletionHandler;
+            BuildPlayerOptions? receivedByNative = null;
+            BuildReport completedReport = null;
+            int handlerCalls = 0;
+            bool wasBuildingInsideNative = false;
+            BuildResult recursiveAttemptResult = BuildResult.Unknown;
+
+            try
+            {
+                BuildPlayerWindow.RegisterBuildPlayerHandler(null);
+                BuildPlayerWindow.RegisterGetBuildPlayerOptionsHandler(null);
+
+                BuildPipeline.s_NativeBuildPlayer = opts =>
+                {
+                    wasBuildingInsideNative = BuildPipeline.isBuildingPlayer;
+                    receivedByNative = opts;
+                    // Control: recursive BuildPipeline.BuildPlayer while already building must fail cleanly instead of recursing.
+                    recursiveAttemptResult = BuildPipeline.BuildPlayer(opts).summary.result;
+                    return SucceededReport(opts, totalSize: 12345);
+                };
+
+                BuildPlayerWindow.buildCompletionHandler = report => completedReport = report;
+
+                BuildPlayerWindow.RegisterGetBuildPlayerOptionsHandler(opts =>
+                {
+                    opts.extraScriptingDefines = new[] { "FROM_OPTIONS_HANDLER" };
+                    return opts;
+                });
+
+                BuildPlayerWindow.RegisterBuildPlayerHandler(opts =>
+                {
+                    handlerCalls++;
+                    // Calling DefaultBuildMethods.BuildPlayer must invoke native build without re-entering this handler.
+                    BuildPlayerWindow.DefaultBuildMethods.BuildPlayer(opts);
+                });
+
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                BuildPlayerWindow.InvokeBuildPlayerHandler(new BuildPlayerOptions
+                {
+                    target = BuildTarget.iOS,
+                    locationPathName = "/tmp/unbound-handler-test-out",
+                    scenes = new[] { "Assets/Scenes/Main.unity" },
+                    options = BuildOptions.Development,
+                });
+
+                Assert.Equal(1, handlerCalls);
+                Assert.True(wasBuildingInsideNative);
+                Assert.False(BuildPipeline.isBuildingPlayer);
+                Assert.Equal(BuildResult.Failed, recursiveAttemptResult);
+                Assert.True(receivedByNative.HasValue);
+                Assert.Equal(BuildTarget.iOS, receivedByNative.Value.target);
+                Assert.Equal(BuildTargetGroup.iOS, receivedByNative.Value.targetGroup);
+                Assert.Equal("/tmp/unbound-handler-test-out", receivedByNative.Value.locationPathName);
+                Assert.Equal(new[] { "FROM_OPTIONS_HANDLER" }, receivedByNative.Value.extraScriptingDefines);
+                Assert.NotNull(completedReport);
+                Assert.Equal(BuildResult.Succeeded, completedReport.summary.result);
+                Assert.Equal(12345UL, completedReport.summary.totalSize);
+            }
+            finally
+            {
+                BuildPlayerWindow.RegisterBuildPlayerHandler(null);
+                BuildPlayerWindow.RegisterGetBuildPlayerOptionsHandler(null);
+                BuildPlayerWindow.buildCompletionHandler = prevCompletion;
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
+        }
+
+        [Fact]
+        public void ExecuteMethod_GeneratesTemporaryDependenciesXml_VisibleDuringBuild_AndCleansUp()
+        {
+            SampleBuildEntryPoints.Reset();
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            var prevCmd = Unbound.EditorProcess.s_CommandLine;
+            var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
+            var prevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            var prevSwitch = EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch;
+
+            try
+            {
+                BuildPipelineHost.ConfigureSession(new ConfigureBuildSessionRequest
+                {
+                    ActiveBuildTarget = (int)BuildTarget.iOS,
+                    Development = false,
+                    CommandLineArgs = new List<string>
+                    {
+                        "/opt/Unity/Editor/Unity",
+                        "-batchmode",
+                        "-executeMethod",
+                        typeof(SampleBuildEntryPoints).FullName + ".BuildWithTemporaryDependenciesXml",
+                        "-customArg",
+                        "hello-build",
+                    },
+                    RunInitializeOnLoad = false,
+                });
+
+                BuildPipeline.s_NativeBuildPlayer = opts =>
+                {
+                    SampleBuildEntryPoints.DependencyFileExistedDuringBuild =
+                        !string.IsNullOrEmpty(SampleBuildEntryPoints.LastTempDependenciesPath)
+                        && File.Exists(SampleBuildEntryPoints.LastTempDependenciesPath)
+                        && File.ReadAllText(SampleBuildEntryPoints.LastTempDependenciesPath).Contains("SamplePod", StringComparison.Ordinal);
+                    Assert.Equal(new[] { "CUSTOM_BUILD_DEFINE" }, opts.extraScriptingDefines);
+                    return SucceededReport(opts);
+                };
+
+                var resp = BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+                {
+                    MethodName = typeof(SampleBuildEntryPoints).FullName + ".BuildWithTemporaryDependenciesXml",
+                });
+
+                Assert.Equal(1, SampleBuildEntryPoints.SyncCalls);
+                Assert.True(SampleBuildEntryPoints.DependencyFileExistedDuringBuild);
+                Assert.False(File.Exists(SampleBuildEntryPoints.LastTempDependenciesPath));
+                Assert.Equal(1, resp.BuildInvokedCount);
+                Assert.True(resp.LastBuildSucceeded);
+                Assert.False(resp.QuitRequested);
+                Assert.Equal(0, resp.ExitCode);
+                Assert.Contains("-customArg", SampleBuildEntryPoints.CapturedCommandLineArgs);
+                Assert.Contains("hello-build", SampleBuildEntryPoints.CapturedCommandLineArgs);
+            }
+            finally
+            {
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+                Unbound.EditorProcess.s_CommandLine = prevCmd;
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
+                EditorUserBuildSettingsInfo.ActiveGroup = prevGroup;
+                EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch = prevSwitch;
+            }
+        }
+
+        [Fact]
+        public void ExecuteMethod_PumpsAsyncEditorUpdatePipeline_AndIgnoresPreexistingPermanentListeners()
+        {
+            SampleBuildEntryPoints.Reset();
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            int backgroundTicks = 0;
+            EditorApplication.CallbackFunction permanentBackground = () => backgroundTicks++;
+            EditorApplication.update += permanentBackground;
+
+            try
+            {
+                BuildPipeline.s_NativeBuildPlayer = opts =>
+                {
+                    SampleBuildEntryPoints.DependencyFileExistedDuringBuild =
+                        File.Exists(SampleBuildEntryPoints.LastTempDependenciesPath)
+                        && File.ReadAllText(SampleBuildEntryPoints.LastTempDependenciesPath).Contains("AsyncPod", StringComparison.Ordinal);
+                    return SucceededReport(opts);
+                };
+
+                var resp = BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+                {
+                    MethodName = typeof(SampleBuildEntryPoints).FullName + ".AsyncUpdatePipelineWithCleanup",
+                    TimeoutMs = 10_000,
+                });
+
+                Assert.Equal(3, SampleBuildEntryPoints.AsyncTicks);
+                Assert.True(backgroundTicks >= 3);
+                Assert.True(SampleBuildEntryPoints.DependencyFileExistedDuringBuild);
+                Assert.False(File.Exists(SampleBuildEntryPoints.LastTempDependenciesPath));
+                Assert.Equal(1, resp.BuildInvokedCount);
+                Assert.True(resp.LastBuildSucceeded);
+            }
+            finally
+            {
+                EditorApplication.update -= permanentBackground;
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
+        }
+
+        [Fact]
+        public void ExecuteMethod_HonorsEditorApplicationExitCode_AndResolvesNestedAndPrivateStaticMethods()
+        {
+            SampleBuildEntryPoints.Reset();
+
+            var exitResp = BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+            {
+                MethodName = typeof(SampleBuildEntryPoints).FullName + ".ExitWithCustomCode",
+                TimeoutMs = 5_000,
+            });
+            Assert.True(exitResp.QuitRequested);
+            Assert.Equal(42, exitResp.ExitCode);
+            Assert.Equal(1, SampleBuildEntryPoints.AsyncTicks);
+
+            // Private static method with optional parameter.
+            BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+            {
+                MethodName = typeof(SampleBuildEntryPoints).FullName + ".PrivateStaticMethodWithOptionalParam",
+            });
+            Assert.Equal(7, SampleBuildEntryPoints.SyncCalls);
+
+            // Nested type written in dot syntax (`Outer.Inner.Method`).
+            string dotNested = typeof(SampleBuildEntryPoints).FullName.Replace('+', '.') + ".NestedBuilder.Run";
+            BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest { MethodName = dotNested });
+            Assert.Equal(1, SampleBuildEntryPoints.NestedCalls);
+
+            // Negative controls: instance method, required parameter, and missing method fail loudly.
+            Assert.Throws<InvalidOperationException>(() =>
+                BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".InstanceMethod"));
+            Assert.Throws<InvalidOperationException>(() =>
+                BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".MethodWithRequiredParam"));
+            Assert.Throws<InvalidOperationException>(() =>
+                BuildPipelineHost.ResolveStaticMethod("NoSuchNamespace.NoSuchType.Build"));
+        }
+
+        [Fact]
+        public void BuildPipelineOverloads_ForwardScenesAndReturnValidBuildReport()
+        {
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            BuildPlayerOptions? captured = null;
+            try
+            {
+                BuildPipeline.s_NativeBuildPlayer = opts =>
+                {
+                    captured = opts;
+                    return SucceededReport(opts, totalSize: 2048);
+                };
+
+                var scenes = new[]
+                {
+                    new EditorBuildSettingsScene("Assets/Scenes/Boot.unity", true),
+                    new EditorBuildSettingsScene("Assets/Scenes/Disabled.unity", false),
+                    new EditorBuildSettingsScene("Assets/Scenes/Game.unity", true),
+                };
+
+                var report = BuildPipeline.BuildPlayer(scenes, "/tmp/out.apk", BuildTarget.Android, BuildOptions.Development);
+                Assert.Equal(BuildResult.Succeeded, report.summary.result);
+                Assert.Equal("/tmp/out.apk", report.summary.outputPath);
+                Assert.Equal(2048UL, report.summary.totalSize);
+                Assert.True(captured.HasValue);
+                Assert.Equal(new[] { "Assets/Scenes/Boot.unity", "Assets/Scenes/Game.unity" }, captured.Value.scenes);
+                Assert.Equal(BuildTarget.Android, captured.Value.target);
+                Assert.Equal(BuildTargetGroup.Android, captured.Value.targetGroup);
+
+                var stringOverload = BuildPipeline.BuildPlayer(new[] { "Assets/Scenes/Only.unity" }, "/tmp/out-linux", BuildTarget.StandaloneLinux64, BuildOptions.None);
+                Assert.Equal(BuildResult.Succeeded, stringOverload.summary.result);
+                Assert.Equal(new[] { "Assets/Scenes/Only.unity" }, captured.Value.scenes);
+                Assert.Equal(BuildTargetGroup.Standalone, captured.Value.targetGroup);
+            }
+            finally
+            {
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
+        }
+
+        [Fact]
+        public void UnityWebRequestAsyncOperation_SpinPollIsDone_CompletesWithoutPlayerLoop()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), "unbound-uwr-spin-" + Guid.NewGuid().ToString("N") + ".txt");
+            const string payload = "postprocess-web-request-ok";
+            File.WriteAllText(tempFile, payload);
+            try
+            {
+                PlayerLoopDriver.SetMainThreadToCurrent();
+                using var request = UnityWebRequest.Get(new Uri(tempFile).AbsoluteUri);
+                var op = request.SendWebRequest();
+
+                // First poll must not synchronously complete inside SendWebRequest.
+                Assert.False(op.isDone);
+
+                var sw = Stopwatch.StartNew();
+                while (!op.isDone)
+                {
+                    Assert.True(sw.ElapsedMilliseconds < 5_000, "UnityWebRequestAsyncOperation.isDone spin-wait timed out.");
+                    Thread.Sleep(5);
+                }
+
+                Assert.Equal(UnityWebRequest.Result.Success, request.result);
+                Assert.Equal(payload, request.downloadHandler.text);
+            }
+            finally
+            {
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+            }
+        }
+
+        [Fact]
+        public void MonoAppDomainGetAssemblies_ExcludesTemporaryIlppCollectibleContexts_AndKeepsUserContexts()
+        {
+            byte[] ilppBytes = CompileTinyAssembly("UnboundTestIlppTemp");
+            byte[] userBytes = CompileTinyAssembly("UnboundTestUserCollectible");
+
+            var ilppAlc = new AssemblyLoadContext("ILPP context 999999", isCollectible: true);
+            var userAlc = new AssemblyLoadContext("UserCustomCollectible", isCollectible: true);
+            try
+            {
+                var ilppAsm = ilppAlc.LoadFromStream(new MemoryStream(ilppBytes));
+                var userAsm = userAlc.LoadFromStream(new MemoryStream(userBytes));
+
+                // Control: raw AppDomain.CurrentDomain.GetAssemblies() includes both collectible contexts.
+                var raw = AppDomain.CurrentDomain.GetAssemblies();
+                Assert.Contains(ilppAsm, raw);
+                Assert.Contains(userAsm, raw);
+
+                // Filtered MonoAppDomain.GetAssemblies excludes temporary ILPP contexts while keeping user contexts.
+                var filtered = Unbound.MonoAppDomain.GetAssemblies(AppDomain.CurrentDomain);
+                Assert.DoesNotContain(ilppAsm, filtered);
+                Assert.Contains(userAsm, filtered);
+                Assert.Contains(typeof(BuildPipelineExecuteMethodTests).Assembly, filtered);
+            }
+            finally
+            {
+                ilppAlc.Unload();
+                userAlc.Unload();
+            }
+        }
+
+        static byte[] CompileTinyAssembly(string name)
+        {
+            var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText($"public static class {name}Marker {{ }}");
+            var refs = new Microsoft.CodeAnalysis.MetadataReference[]
+            {
+                Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            };
+            var comp = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                name,
+                new[] { tree },
+                refs,
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+            using var ms = new MemoryStream();
+            var emit = comp.Emit(ms);
+            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+            return ms.ToArray();
+        }
+    }
+}

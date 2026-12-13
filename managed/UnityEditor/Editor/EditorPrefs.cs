@@ -185,6 +185,20 @@ namespace UnityEditor
         public static bool SwitchActiveBuildTarget(BuildTargetGroup targetGroup, BuildTarget target)
         {
             if (target == activeBuildTarget) return true;
+            if (EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch && target != BuildTarget.NoTarget)
+            {
+                var expectedGroup = BuildPipeline.GetBuildTargetGroup(target);
+                if (targetGroup != BuildTargetGroup.Unknown && expectedGroup != BuildTargetGroup.Unknown && targetGroup != expectedGroup)
+                {
+                    Debug.LogError($"Build target '{target}' must be part of build target group '{expectedGroup}', not '{targetGroup}'.");
+                    return false;
+                }
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = target;
+                EditorUserBuildSettingsInfo.ActiveGroup = expectedGroup != BuildTargetGroup.Unknown ? expectedGroup : targetGroup;
+                selectedBuildTargetGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+                activeBuildTargetChanged?.Invoke();
+                return true;
+            }
             Debug.LogError("[Unbound] Switching the build target while playing is not supported; restart with --target.");
             return false;
         }
@@ -224,7 +238,6 @@ namespace UnityEditor
             }
         }
 
-        [Unbound.EditorFaithful("no player is built while playing")]
-        public static bool isBuildingPlayer => false;
+        public static bool isBuildingPlayer => s_IsBuildingPlayer;
     }
 }

@@ -139,6 +139,23 @@ public static unsafe class Entry
                 var cbRun = JsonSerializer.Deserialize<RunBuildCallbacksRequest>(body, Json)
                     ?? throw new ArgumentException("empty run-build-callbacks request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.Run(cbRun), Json);
+            case "install-editor-build-shims":
+                var shimsReq = JsonSerializer.Deserialize<InstallEditorShimsRequest>(body, Json)
+                    ?? throw new ArgumentException("empty install-editor-build-shims request");
+                BuildPipelineHost.InstallEditorBuildShims(shimsReq);
+                return "{}";
+            case "configure-build-session":
+                var cfgBuild = JsonSerializer.Deserialize<ConfigureBuildSessionRequest>(body, Json)
+                    ?? throw new ArgumentException("empty configure-build-session request");
+                return JsonSerializer.Serialize(BuildPipelineHost.ConfigureSession(cfgBuild), Json);
+            case "execute-method":
+                var execMethod = JsonSerializer.Deserialize<ExecuteMethodRequest>(body, Json)
+                    ?? throw new ArgumentException("empty execute-method request");
+                return JsonSerializer.Serialize(BuildPipelineHost.ExecuteMethod(execMethod), Json);
+            case "run-build-player-handler":
+                var runHandler = JsonSerializer.Deserialize<RunBuildPlayerHandlerRequest>(body, Json)
+                    ?? throw new ArgumentException("empty run-build-player-handler request");
+                return JsonSerializer.Serialize(BuildPipelineHost.RunBuildPlayerHandler(runHandler), Json);
             case "bake-scripted-assets":
                 var bakeReq = JsonSerializer.Deserialize<BakeScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty bake-scripted-assets request");
