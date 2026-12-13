@@ -669,13 +669,25 @@ public static unsafe partial class EditorGuiNativeBridge
                 var names = prop.enumNames;
                 int idx = prop.enumValueIndex;
                 string? name = (names != null && idx >= 0 && idx < names.Length) ? names[idx] : null;
+                bool hasNames = names != null && names.Length > 0;
                 w.Write(ValObject);
-                w.Write((uint)3);
+                w.Write((uint)(hasNames ? 4 : 3));
                 WriteKVI64(w, "index", idx);
                 WriteKVI64(w, "value", prop.intValue);
                 WriteUtf8(w, "name");
                 if (name == null) w.Write(ValNull);
                 else { w.Write(ValString); WriteUtf8(w, name); }
+                if (hasNames)
+                {
+                    WriteUtf8(w, "enumNames");
+                    w.Write(ValArray);
+                    w.Write((uint)names!.Length);
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        w.Write(ValString);
+                        WriteUtf8(w, names[i] ?? "");
+                    }
+                }
                 break;
             }
             case SerializedPropertyType.Vector2:

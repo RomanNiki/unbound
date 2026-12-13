@@ -2,6 +2,7 @@
 
 pub mod build_packages_validator;
 pub mod build_profiles;
+pub mod builtin_inspectors;
 pub mod chrome;
 pub mod console;
 pub mod gizmo_overlay;

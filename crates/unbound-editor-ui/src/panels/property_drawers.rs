@@ -152,11 +152,33 @@ pub enum PropTarget<'a> {
 }
 
 impl<'a> PropTarget<'a> {
-    fn id_key(self) -> &'a str {
+    pub(crate) fn id_key(self) -> &'a str {
         match self {
             Self::Component { comp_id, .. } => comp_id,
             Self::Asset { asset_path } => asset_path,
         }
+    }
+
+    pub(crate) fn commit_drag(
+        self,
+        active_live_drag: &mut Option<LiveDragUndoState>,
+        bridge: &EditorBridge,
+        prop_path: &str,
+        value: Value,
+        label: &str,
+        change: DragChange,
+    ) {
+        self.commit_coalesced(active_live_drag, bridge, prop_path, value, label, change);
+    }
+
+    pub(crate) fn commit_value(
+        self,
+        bridge: &EditorBridge,
+        prop_path: &str,
+        value: Value,
+        label: &str,
+    ) {
+        self.commit(bridge, prop_path, value, label);
     }
 
     fn picker_target(self) -> PickerTarget {
@@ -648,7 +670,110 @@ pub fn draw_serialized_prop(
     active_live_drag: &mut Option<LiveDragUndoState>,
     bridge: &EditorBridge,
 ) {
-    let label = pretty_prop_label(&prop.name);
+    draw_serialized_prop_with_label(
+        ui,
+        theme,
+        prop,
+        None,
+        target,
+        overridden_paths,
+        available_layers,
+        object_picker,
+        active_live_drag,
+        bridge,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_float_slider_prop(
+    ui: &mut Ui,
+    theme: &Theme,
+    prop: &mut SerializedProp,
+    label: &str,
+    range: std::ops::RangeInclusive<f32>,
+    target: PropTarget<'_>,
+    overridden_paths: Option<&HashSet<String>>,
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    bridge: &EditorBridge,
+) {
+    let mut v = prop.value.as_f64().unwrap_or(*range.start() as f64) as f32;
+    let overridden = is_path_overridden(overridden_paths, &prop.property_path);
+    let mut pending_drag: Option<(Value, DragChange)> = None;
+    widgets::property_row(ui, theme, label, overridden, |ui| {
+        let val_w = ui.available_width().max(72.0);
+        ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
+        let resp = ui.add(egui::Slider::new(&mut v, range).max_decimals(3));
+        let change = DragChange::from_response(&resp);
+        if change.changed || change.stopped {
+            pending_drag = Some((json!(v), change));
+        }
+    });
+    if let Some((new_val, change)) = pending_drag {
+        prop.value = new_val.clone();
+        target.commit_coalesced(
+            active_live_drag,
+            bridge,
+            &prop.property_path,
+            new_val,
+            &format!("Edit {label}"),
+            change,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_int_slider_prop(
+    ui: &mut Ui,
+    theme: &Theme,
+    prop: &mut SerializedProp,
+    label: &str,
+    range: std::ops::RangeInclusive<i64>,
+    target: PropTarget<'_>,
+    overridden_paths: Option<&HashSet<String>>,
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    bridge: &EditorBridge,
+) {
+    let mut v = prop.value.as_i64().unwrap_or(*range.start());
+    let overridden = is_path_overridden(overridden_paths, &prop.property_path);
+    let mut pending_drag: Option<(Value, DragChange)> = None;
+    widgets::property_row(ui, theme, label, overridden, |ui| {
+        let val_w = ui.available_width().max(72.0);
+        ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
+        let resp = ui.add(egui::Slider::new(&mut v, range));
+        let change = DragChange::from_response(&resp);
+        if change.changed || change.stopped {
+            pending_drag = Some((json!(v), change));
+        }
+    });
+    if let Some((new_val, change)) = pending_drag {
+        prop.value = new_val.clone();
+        target.commit_coalesced(
+            active_live_drag,
+            bridge,
+            &prop.property_path,
+            new_val,
+            &format!("Edit {label}"),
+            change,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_serialized_prop_with_label(
+    ui: &mut Ui,
+    theme: &Theme,
+    prop: &mut SerializedProp,
+    label_override: Option<&str>,
+    target: PropTarget<'_>,
+    overridden_paths: Option<&HashSet<String>>,
+    available_layers: &[(i32, String)],
+    object_picker: &mut Option<ObjectPickerState>,
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    bridge: &EditorBridge,
+) {
+    let label = label_override
+        .map(str::to_string)
+        .unwrap_or_else(|| pretty_prop_label(&prop.name));
     let overridden = is_path_overridden(overridden_paths, &prop.property_path);
 
     let is_scalar_compound = matches!(
@@ -1518,6 +1643,11 @@ pub fn draw_serialized_prop(
     }
 }
 
+/// Unity `ReorderableList`-style drawer for serialized arrays/lists:
+/// - Clean header row: foldout + label on left, right-aligned `Size` integer box on right.
+/// - Framed list container with drag-reorder grip (`≡`), element label, and exact remaining-width
+///   value control so `ObjectField` + `◎` picker NEVER overlap at any Inspector width.
+/// - Compact bottom-right `[ + | - ]` footer tab attached to the list frame.
 #[allow(clippy::too_many_arguments)]
 fn draw_array_prop(
     ui: &mut Ui,
@@ -1531,45 +1661,71 @@ fn draw_array_prop(
 ) {
     let mut items: Vec<Value> = prop.value.as_array().cloned().unwrap_or_default();
     let fold_id = egui::Id::NULL.with(("prop_array", target.id_key(), &prop.property_path));
-    let mut open = ui.data_mut(|d| d.get_temp::<bool>(fold_id).unwrap_or(false));
+    let sel_id = fold_id.with("selected_idx");
+    let drag_id = fold_id.with("dragging_idx");
+    let default_open = prop.name == "m_Materials" && items.len() <= 8;
+    let mut open = ui.data_mut(|d| d.get_temp::<bool>(fold_id).unwrap_or(default_open));
+    let mut selected_idx: Option<usize> = ui.data_mut(|d| d.get_temp::<usize>(sel_id));
+    if selected_idx.is_some_and(|i| i >= items.len()) {
+        selected_idx = None;
+    }
     let mut dirty = false;
 
+    let full_w = ui.available_width().max(120.0);
     let row_start = ui.cursor().min;
+
+    // 1. Header Row: [v] Label                                     [Size]
     let hdr_resp = ui.horizontal(|ui| {
+        ui.set_min_width(full_w);
+        ui.set_max_width(full_w);
+        ui.spacing_mut().item_spacing.x = 5.0;
         let ico = if open {
             IconKind::ChevronDown
         } else {
             IconKind::ChevronRight
         };
         let chev = widgets::icon_widget(ui, 11.0, ico, theme.text_3).interact(Sense::click());
-        let lbl_rt = if overridden {
-            RichText::new(label).size(11.5).strong().color(theme.text)
-        } else {
-            RichText::new(label).size(11.5).color(theme.text_2)
-        };
-        let lbl = ui.add(egui::Label::new(lbl_rt).truncate().sense(Sense::click()));
+
+        let size_box_w = 48.0;
+        let lbl_w = (full_w - 11.0 - 5.0 - size_box_w - 8.0).max(40.0);
+        let lbl = ui
+            .allocate_ui_with_layout(
+                vec2(lbl_w, crate::theme::FIELD_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(lbl_w);
+                    let lbl_rt = if overridden {
+                        RichText::new(label)
+                            .size(crate::theme::LABEL_FONT)
+                            .strong()
+                            .color(theme.text)
+                    } else {
+                        RichText::new(label)
+                            .size(crate::theme::LABEL_FONT)
+                            .color(theme.text_2)
+                    };
+                    ui.add(egui::Label::new(lbl_rt).truncate().sense(Sense::click()))
+                },
+            )
+            .inner;
         if chev.clicked() || lbl.clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_temp(fold_id, open));
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("+").on_hover_text("Add Element").clicked() {
-                let sample = default_array_element(&items, &prop.type_name);
-                items.push(sample);
-                open = true;
-                ui.data_mut(|d| d.insert_temp(fold_id, true));
-                dirty = true;
-            }
             let mut size = items.len() as i64;
             let sz_changed = ui
                 .allocate_ui_with_layout(
-                    vec2(52.0, 22.0),
+                    vec2(size_box_w, crate::theme::FIELD_HEIGHT),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| widgets::scalar_drag_i64(ui, theme, &mut size, 0.2).changed(),
+                    |ui| {
+                        widgets::scalar_drag_i64(ui, theme, &mut size, 0.2)
+                            .on_hover_text("Array Size")
+                            .changed()
+                    },
                 )
                 .inner;
-            ui.label(RichText::new("Size").size(10.5).color(theme.text_3));
             if sz_changed {
                 let target_len = size.clamp(0, 512) as usize;
                 while items.len() < target_len {
@@ -1591,85 +1747,326 @@ fn draw_array_prop(
     }
 
     if open {
-        let mut move_up: Option<usize> = None;
-        let mut move_down: Option<usize> = None;
+        let mut move_from_to: Option<(usize, usize)> = None;
+        let mut duplicate_idx: Option<usize> = None;
         let mut remove_idx: Option<usize> = None;
+        let mut clear_ref_idx: Option<usize> = None;
         let len = items.len();
 
-        ui.indent(fold_id, |ui| {
-            ui.set_max_width(ui.available_width().max(80.0));
-            if items.is_empty() {
-                ui.label(
-                    RichText::new("List is Empty")
-                        .size(10.5)
-                        .italics()
-                        .color(theme.text_3),
-                );
-            }
-            for (i, item) in items.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(
-                        RichText::new(format!("Element {i}"))
-                            .size(10.5)
-                            .color(theme.text_3),
-                    );
-                    if draw_array_element_inline(
-                        ui,
-                        theme,
-                        item,
-                        target,
-                        &prop.property_path,
-                        i,
-                        &prop.type_name,
-                        object_picker,
-                        bridge,
-                    ) {
-                        dirty = true;
+        let mut dragging_idx: Option<usize> = ui.data_mut(|d| d.get_temp::<usize>(drag_id));
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        let pointer_released = ui.input(|i| i.pointer.primary_released());
+        let mut row_rects: Vec<egui::Rect> = Vec::with_capacity(len);
+
+        // 2. Framed List Body + 3. Flush Unity-style bottom-right `[ + | - ]` footer tab
+        let body_frame_w = full_w;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::Frame::NONE
+                .fill(theme.panel_alt)
+                .stroke(egui::Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius {
+                    nw: 4,
+                    ne: 4,
+                    sw: 4,
+                    se: 0,
+                })
+                .inner_margin(Margin::symmetric(6, 5))
+                .show(ui, |ui| {
+                    let inner_w = (body_frame_w - 12.0).max(100.0);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                    if items.is_empty() {
+                        ui.allocate_ui_with_layout(
+                            vec2(inner_w, crate::theme::FIELD_HEIGHT),
+                            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("List is Empty")
+                                        .size(11.0)
+                                        .italics()
+                                        .color(theme.text_3),
+                                );
+                            },
+                        );
+                    } else {
+                        let grip_w = 14.0;
+                        let spacing = 5.0;
+                        let elem_lbl_w = (inner_w * 0.24).round().clamp(48.0, 64.0);
+                        let val_w = (inner_w - grip_w - elem_lbl_w - spacing * 2.0).max(52.0);
+
+                        for (i, item) in items.iter_mut().enumerate() {
+                            let is_selected = selected_idx == Some(i);
+                            let row_top = ui.cursor().min;
+                            let row_bg_rect = egui::Rect::from_min_size(
+                                row_top - vec2(3.0, 1.0),
+                                vec2(inner_w + 6.0, crate::theme::FIELD_HEIGHT + 2.0),
+                            );
+                            if is_selected {
+                                ui.painter().rect_filled(
+                                    row_bg_rect,
+                                    CornerRadius::same(3),
+                                    theme.selected,
+                                );
+                            }
+
+                            let row_out = ui.horizontal(|ui| {
+                                ui.set_min_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.spacing_mut().item_spacing.x = spacing;
+
+                                // Left: Reorder drag grip (≡)
+                                let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                                    vec2(grip_w, crate::theme::FIELD_HEIGHT),
+                                    Sense::click_and_drag(),
+                                );
+                                let grip_col = if grip_resp.hovered() || dragging_idx == Some(i) {
+                                    theme.text
+                                } else {
+                                    theme.text_3
+                                };
+                                let cy = grip_rect.center().y;
+                                let x0 = grip_rect.left() + 2.0;
+                                let x1 = grip_rect.right() - 2.0;
+                                ui.painter().line_segment(
+                                    [pos2(x0, cy - 2.5), pos2(x1, cy - 2.5)],
+                                    egui::Stroke::new(1.25, grip_col),
+                                );
+                                ui.painter().line_segment(
+                                    [pos2(x0, cy + 2.5), pos2(x1, cy + 2.5)],
+                                    egui::Stroke::new(1.25, grip_col),
+                                );
+                                if grip_resp.drag_started() {
+                                    dragging_idx = Some(i);
+                                    selected_idx = Some(i);
+                                    ui.data_mut(|d| d.insert_temp(drag_id, i));
+                                }
+                                if grip_resp.clicked() {
+                                    selected_idx = Some(i);
+                                }
+
+                                // Middle: Compact Element label
+                                let lbl_resp = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(elem_lbl_w, crate::theme::FIELD_HEIGHT),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(elem_lbl_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("Element {i}"))
+                                                        .size(11.0)
+                                                        .color(if is_selected {
+                                                            theme.text
+                                                        } else {
+                                                            theme.text_2
+                                                        }),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                        },
+                                    )
+                                    .inner;
+                                if lbl_resp.clicked() {
+                                    selected_idx = Some(i);
+                                }
+
+                                // Right: Value control inside EXACT remaining width (zero overlap!)
+                                let changed = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(val_w, crate::theme::FIELD_HEIGHT),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(val_w);
+                                            ui.set_max_width(val_w);
+                                            draw_array_element_inline(
+                                                ui,
+                                                theme,
+                                                item,
+                                                val_w,
+                                                target,
+                                                &prop.property_path,
+                                                i,
+                                                &prop.type_name,
+                                                object_picker,
+                                                bridge,
+                                                &mut clear_ref_idx,
+                                            )
+                                        },
+                                    )
+                                    .inner;
+                                if changed {
+                                    selected_idx = Some(i);
+                                    dirty = true;
+                                }
+
+                                grip_resp.union(lbl_resp)
+                            });
+
+                            row_rects.push(row_out.response.rect);
+
+                            // Right-click context menu for Move Up / Move Down / Duplicate / Delete
+                            row_out.inner.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(i > 0, egui::Button::new("Move Up"))
+                                    .clicked()
+                                {
+                                    move_from_to = Some((i, i - 1));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(i + 1 < len, egui::Button::new("Move Down"))
+                                    .clicked()
+                                {
+                                    move_from_to = Some((i, i + 1));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Duplicate Array Element").clicked() {
+                                    duplicate_idx = Some(i);
+                                    ui.close();
+                                }
+                                if ui.button("Delete Array Element").clicked() {
+                                    remove_idx = Some(i);
+                                    ui.close();
+                                }
+                            });
+                        }
+
+                        // Live drag-to-reorder drop indicator & commit
+                        if let Some(src) = dragging_idx
+                            && src < row_rects.len()
+                        {
+                            if let Some(pos) = pointer_pos {
+                                let mut dest = len.saturating_sub(1);
+                                let mut indicator_y = row_rects[dest].bottom();
+                                for (idx, r) in row_rects.iter().enumerate() {
+                                    if pos.y < r.center().y {
+                                        dest = idx;
+                                        indicator_y = r.top();
+                                        break;
+                                    }
+                                }
+                                let line_x0 = row_rects[0].left();
+                                let line_x1 = row_rects[0].right();
+                                ui.painter().line_segment(
+                                    [pos2(line_x0, indicator_y), pos2(line_x1, indicator_y)],
+                                    egui::Stroke::new(2.0, theme.sem_prefab),
+                                );
+                                if pointer_released {
+                                    if dest != src {
+                                        move_from_to = Some((src, dest));
+                                    }
+                                    ui.data_mut(|d| d.remove::<usize>(drag_id));
+                                }
+                            } else if pointer_released {
+                                ui.data_mut(|d| d.remove::<usize>(drag_id));
+                            }
+                        }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("-").on_hover_text("Remove").clicked() {
-                            remove_idx = Some(i);
-                        }
-                        if ui
-                            .add_enabled(i + 1 < len, egui::Button::new("Dn").small())
-                            .on_hover_text("Move Down")
-                            .clicked()
-                        {
-                            move_down = Some(i);
-                        }
-                        if ui
-                            .add_enabled(i > 0, egui::Button::new("Up").small())
-                            .on_hover_text("Move Up")
-                            .clicked()
-                        {
-                            move_up = Some(i);
-                        }
-                    });
                 });
-            }
+
+            // 3. Unity-style compact bottom-right `[ + | - ]` footer tab attached to the frame
+            ui.horizontal(|ui| {
+                ui.set_min_width(full_w);
+                ui.set_max_width(full_w);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .stroke(egui::Stroke::new(1.0, theme.border))
+                        .corner_radius(CornerRadius {
+                            nw: 0,
+                            ne: 0,
+                            sw: 4,
+                            se: 4,
+                        })
+                        .inner_margin(Margin::symmetric(3, 1))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let remove_btn = ui
+                                .add_enabled(
+                                    !items.is_empty(),
+                                    egui::Button::new(RichText::new("−").size(12.0).color(
+                                        if items.is_empty() {
+                                            theme.text_3
+                                        } else {
+                                            theme.text
+                                        },
+                                    ))
+                                    .frame(false)
+                                    .min_size(vec2(20.0, 17.0)),
+                                )
+                                .on_hover_text("Remove Selected or Last Element");
+                            if remove_btn.clicked() {
+                                remove_idx = Some(selected_idx.unwrap_or(items.len() - 1));
+                            }
+                            let add_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("+").size(12.0).color(theme.text),
+                                    )
+                                    .frame(false)
+                                    .min_size(vec2(20.0, 17.0)),
+                                )
+                                .on_hover_text("Add Element to List");
+                            if add_btn.clicked() {
+                                let sample = default_array_element(&items, &prop.type_name);
+                                items.push(sample);
+                                selected_idx = Some(items.len() - 1);
+                                dirty = true;
+                            }
+                        });
+                });
+            });
         });
 
-        if let Some(idx) = move_up
-            && idx > 0
+        if let Some(idx) = clear_ref_idx
             && idx < items.len()
         {
-            items.swap(idx, idx - 1);
+            items[idx] = Value::Null;
             dirty = true;
         }
-        if let Some(idx) = move_down
-            && idx + 1 < items.len()
+        if let Some((from, to)) = move_from_to
+            && from < items.len()
+            && to < items.len()
+            && from != to
         {
-            items.swap(idx, idx + 1);
+            let elem = items.remove(from);
+            items.insert(to, elem);
+            selected_idx = Some(to);
+            dirty = true;
+        }
+        if let Some(idx) = duplicate_idx
+            && idx < items.len()
+        {
+            let cloned = items[idx].clone();
+            items.insert(idx + 1, cloned);
+            selected_idx = Some(idx + 1);
             dirty = true;
         }
         if let Some(idx) = remove_idx
             && idx < items.len()
         {
             items.remove(idx);
+            selected_idx = if items.is_empty() {
+                None
+            } else {
+                Some(idx.min(items.len() - 1))
+            };
             dirty = true;
         }
     }
+
+    ui.data_mut(|d| {
+        if let Some(idx) = selected_idx {
+            d.insert_temp(sel_id, idx);
+        } else {
+            d.remove::<usize>(sel_id);
+        }
+    });
 
     if dirty {
         let new_val = Value::Array(items);
@@ -1688,38 +2085,27 @@ fn draw_array_element_inline(
     ui: &mut Ui,
     theme: &Theme,
     item: &mut Value,
+    width: f32,
     target: PropTarget<'_>,
     parent_path: &str,
     index: usize,
     type_name: &str,
     object_picker: &mut Option<ObjectPickerState>,
     bridge: &EditorBridge,
+    clear_ref_idx: &mut Option<usize>,
 ) -> bool {
     match item {
         Value::Bool(b) => ui.checkbox(b, "").changed(),
         Value::Number(n) => {
-            let num_w = (ui.available_width() - 82.0).clamp(48.0, 140.0);
             if let Some(mut iv) = n.as_i64() {
-                let changed = ui
-                    .allocate_ui_with_layout(
-                        vec2(num_w, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| widgets::scalar_drag_i64(ui, theme, &mut iv, 1.0).changed(),
-                    )
-                    .inner;
+                let changed = widgets::scalar_drag_i64(ui, theme, &mut iv, 1.0).changed();
                 if changed {
                     *item = json!(iv);
                     return true;
                 }
             } else if let Some(fv) = n.as_f64() {
                 let mut f = fv as f32;
-                let changed = ui
-                    .allocate_ui_with_layout(
-                        vec2(num_w, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| widgets::scalar_drag_f32(ui, theme, &mut f, 0.05, 3).changed(),
-                    )
-                    .inner;
+                let changed = widgets::scalar_drag_f32(ui, theme, &mut f, 0.05, 3).changed();
                 if changed {
                     *item = json!(f);
                     return true;
@@ -1728,21 +2114,24 @@ fn draw_array_element_inline(
             false
         }
         Value::String(s) => {
-            let str_w = (ui.available_width() - 82.0).max(40.0);
-            let resp = ui.add(widgets::field_edit(s).desired_width(str_w));
+            let resp = ui.add(widgets::field_edit(s).desired_width(width.max(40.0)));
             resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         }
         Value::Null => {
             let elem_path = format!("{parent_path}.Array.data[{index}]");
-            if widgets::object_field(ui, theme, ui.available_width() - 82., "None", false, false)
-                .clicked()
-            {
+            let expected = clean_object_type_name(type_name);
+            let display = if expected.is_empty() || expected == "Object" {
+                "None".to_string()
+            } else {
+                format!("None ({expected})")
+            };
+            if widgets::object_field(ui, theme, width, &display, false, false).clicked() {
                 open_picker_for(
                     object_picker,
                     bridge,
                     target.picker_target(),
                     elem_path,
-                    clean_object_type_name(type_name),
+                    expected,
                 );
             }
             false
@@ -1765,30 +2154,32 @@ fn draw_array_element_inline(
             } else if let Some(name) = map.get("name").and_then(|v| v.as_str()) {
                 let elem_path = format!("{parent_path}.Array.data[{index}]");
                 let missing = map.get("missing").and_then(Value::as_bool).unwrap_or(false);
+                let assigned = !name.is_empty() || missing;
+                let expected = clean_object_type_name(type_name);
                 let display = if missing {
-                    "Missing"
+                    format!("Missing ({expected})")
                 } else if name.is_empty() {
-                    "None"
+                    format!("None ({expected})")
                 } else {
-                    name
+                    name.to_string()
                 };
-                if widgets::object_field(
-                    ui,
-                    theme,
-                    ui.available_width() - 82.,
-                    display,
-                    missing,
-                    !name.is_empty(),
-                )
-                .clicked()
-                {
+                let field = widgets::object_field(ui, theme, width, &display, missing, assigned);
+                if field.clicked() {
                     open_picker_for(
                         object_picker,
                         bridge,
                         target.picker_target(),
                         elem_path,
-                        clean_object_type_name(type_name),
+                        expected,
                     );
+                }
+                if assigned {
+                    field.context_menu(|ui| {
+                        if ui.button("Clear Reference").clicked() {
+                            *clear_ref_idx = Some(index);
+                            ui.close();
+                        }
+                    });
                 }
                 false
             } else {
@@ -1804,10 +2195,13 @@ fn draw_array_element_inline(
             }
         }
         _ => {
-            ui.label(
-                RichText::new(compact_value_preview(item))
-                    .size(10.5)
-                    .color(theme.text_3),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(compact_value_preview(item))
+                        .size(10.5)
+                        .color(theme.text_3),
+                )
+                .truncate(),
             );
             false
         }
@@ -2249,7 +2643,11 @@ fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
     }
     let lower_name = prop.name.to_ascii_lowercase();
     let lower_type = prop.type_name.to_ascii_lowercase();
-    let static_opts: &[&str] = if lower_type.contains("lighttype") || lower_name == "m_type" {
+    let static_opts: &[&str] = if lower_type.contains("shadowcastingmode")
+        || lower_name.contains("castshadows")
+    {
+        &["Off", "On", "TwoSided", "ShadowsOnly"]
+    } else if lower_type.contains("lighttype") {
         &["Spot", "Directional", "Point", "Area"]
     } else if lower_type.contains("lightshadows") || lower_name.contains("shadows") {
         &["None", "Hard", "Soft"]
@@ -2268,8 +2666,6 @@ fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
         ]
     } else if lower_type.contains("rigidbodyinterpolation") || lower_name.contains("interpolate") {
         &["None", "Interpolate", "Extrapolate"]
-    } else if lower_type.contains("shadowcastingmode") || lower_name.contains("castshadows") {
-        &["Off", "On", "TwoSided", "ShadowsOnly"]
     } else if lower_type.contains("rolloffmode") || lower_name.contains("rolloffmode") {
         &["Logarithmic", "Linear", "Custom"]
     } else if lower_type.contains("wrapmode") || lower_name.contains("wrapmode") {
@@ -2280,6 +2676,26 @@ fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
             "ScaleWithScreenSize",
             "ConstantPhysicalSize",
         ]
+    } else if lower_name.contains("screenmatchmode") {
+        &["MatchWidthOrHeight", "Expand", "Shrink"]
+    } else if lower_name.contains("cullingmode") {
+        &["AlwaysAnimate", "CullUpdateTransforms", "CullCompletely"]
+    } else if lower_name.contains("updatemode") {
+        &["Normal", "Fixed", "UnscaledTime"]
+    } else if lower_name.contains("drawmode") {
+        &["Simple", "Sliced", "Tiled"]
+    } else if lower_name.contains("maskinteraction") {
+        &["None", "VisibleInsideMask", "VisibleOutsideMask"]
+    } else if lower_name.contains("fillmethod") {
+        &[
+            "Horizontal",
+            "Vertical",
+            "Radial90",
+            "Radial180",
+            "Radial360",
+        ]
+    } else if lower_name == "m_type" {
+        &["Spot", "Directional", "Point", "Area"]
     } else {
         &[]
     };

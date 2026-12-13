@@ -1679,3 +1679,446 @@ fn prefab_stage_hierarchy_header_emits_save_and_close_and_handles_readonly_model
         Some("Assets/Models/Character.fbx")
     );
 }
+
+fn render_inspector_panel_standalone(
+    app: &mut EditorApp,
+    width: f32,
+    height: f32,
+) -> egui::FullOutput {
+    let mut raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, height))),
+        time: Some(1.),
+        ..Default::default()
+    };
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(2.0);
+    let mut out = egui::FullOutput::default();
+    for _ in 0..3 {
+        let step = app.ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(app.state.theme.panel))
+                .show(ui, |ui| {
+                    crate::panels::inspector::show(ui, &mut app.state, &app.bridge);
+                });
+        });
+        out.append(step);
+    }
+    out
+}
+
+fn assert_no_horizontal_text_overlap(out: &egui::FullOutput, context: &str) {
+    let texts: Vec<(String, Rect)> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if !t.galley.text().trim().is_empty() => Some((
+                t.galley.text().to_owned(),
+                Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            _ => None,
+        })
+        .collect();
+    for i in 0..texts.len() {
+        for j in (i + 1)..texts.len() {
+            let (ref a_txt, a) = texts[i];
+            let (ref b_txt, b) = texts[j];
+            let inter = a.intersect(b);
+            if inter.width() > 1.5 && inter.height() > 2.0 {
+                panic!(
+                    "{context}: text overlap between {:?} ({a:?}) and {:?} ({b:?}) -> inter={inter:?}",
+                    a_txt, b_txt
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inspector_parity_rect_transform_reorderable_list_and_builtins() {
+    let capture_dir =
+        std::env::var_os("UNBOUND_UI_INSPECTOR_CAPTURE_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &capture_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let make_prop = |name: &str, kind: &str, type_name: &str, value: Value| SerializedProp {
+        name: name.into(),
+        property_path: name.into(),
+        property_type: kind.into(),
+        type_name: type_name.into(),
+        is_array: value.is_array(),
+        value,
+    };
+
+    // 1. Materials ReorderableList + MeshRenderer at narrow (280px/288px) and wide (480px) widths.
+    for (tag, width, can_capture) in [
+        ("narrow_280", 280.0f32, false),
+        ("narrow_288", 288.0f32, true),
+        ("wide_480", 480.0f32, true),
+    ] {
+        let mut app = fixture();
+        let mut prop_go = node("MeshProp", vec![]);
+        prop_go.components = vec![
+            component("Transform"),
+            component("MeshFilter"),
+            component("MeshRenderer"),
+        ];
+        app.state.scenes = vec![SceneTree {
+            name: "DemoScene".into(),
+            is_active: true,
+            is_loaded: true,
+            roots: vec![prop_go],
+            ..Default::default()
+        }];
+        app.state.selected_ids = vec!["MeshProp".into()];
+        app.state.active_selection_id = Some("MeshProp".into());
+        app.state.inspected_component_props.clear();
+        app.state.inspected_component_props.insert(
+            "MeshFilter".into(),
+            vec![make_prop(
+                "m_Mesh",
+                "ObjectReference",
+                "PPtr<Mesh>",
+                json!({ "name": "PropMesh_LOD0" }),
+            )],
+        );
+        app.state.inspected_component_props.insert(
+            "MeshRenderer".into(),
+            vec![
+                make_prop(
+                    "m_Materials",
+                    "Generic",
+                    "PPtr<Material>",
+                    json!([
+                        { "name": "StandardMetalShader" },
+                        { "name": "RimGlowOverlay" }
+                    ]),
+                ),
+                make_prop(
+                    "m_CastShadows",
+                    "Enum",
+                    "ShadowCastingMode",
+                    json!({ "index": 1, "value": 1, "name": "On", "enumNames": ["Off", "On", "TwoSided", "ShadowsOnly"] }),
+                ),
+                make_prop("m_ReceiveShadows", "Boolean", "bool", json!(true)),
+            ],
+        );
+
+        let mut out = render_inspector_panel_standalone(&mut app, width, 420.0);
+        let elem0 = label_rect(&out, "Element 0");
+        let mat0 = label_rect(&out, "StandardMetalShader");
+        assert!(
+            mat0.left() >= elem0.right() - 0.5,
+            "Materials Element 0 overlaps Material field at width={width}: elem0={elem0:?}, mat0={mat0:?}"
+        );
+        let _ = label_rect(&out, "+");
+        assert_no_horizontal_text_overlap(&out, &format!("Materials {tag}"));
+        if can_capture && let Some(dir) = &capture_dir {
+            capture(
+                &mut app,
+                out,
+                (width as u32) * 2,
+                420 * 2,
+                &dir.join(format!("materials_{tag}.png")),
+            );
+        } else {
+            out.textures_delta.clear();
+        }
+    }
+
+    // 2. RectTransform (both anchored & stretched modes) — never duplicates Transform card!
+    for (tag, anchor_min, anchor_max, expect_labels) in [
+        (
+            "rect_anchored",
+            [0.5, 0.5],
+            [0.5, 0.5],
+            vec![
+                "Rect Transform",
+                "Pos X",
+                "Pos Y",
+                "Pos Z",
+                "Width",
+                "Height",
+                "Pivot",
+            ],
+        ),
+        (
+            "rect_stretched",
+            [0.0, 0.0],
+            [1.0, 1.0],
+            vec![
+                "Rect Transform",
+                "Left",
+                "Top",
+                "Pos Z",
+                "Right",
+                "Bottom",
+                "stretch",
+            ],
+        ),
+    ] {
+        let mut app = fixture();
+        let mut ui_go = node("HudBanner", vec![]);
+        ui_go.components = vec![
+            component("RectTransform"),
+            ComponentSummary {
+                id: "Image".into(),
+                short_name: "Image".into(),
+                type_name: "UnityEngine.UI.Image".into(),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        ];
+        app.state.scenes = vec![SceneTree {
+            name: "DemoScene".into(),
+            is_active: true,
+            is_loaded: true,
+            roots: vec![ui_go],
+            ..Default::default()
+        }];
+        app.state.selected_ids = vec!["HudBanner".into()];
+        app.state.active_selection_id = Some("HudBanner".into());
+        app.state.inspected_transform = Some(TransformData {
+            go_id: "HudBanner".into(),
+            local_position: [0.0, 0.0, 0.0],
+            local_euler_angles: [0.0, 0.0, 0.0],
+            local_scale: [1.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        app.state.inspected_component_props.clear();
+        app.state.inspected_component_props.insert(
+            "RectTransform".into(),
+            vec![
+                make_prop(
+                    "m_AnchorMin",
+                    "Vector2",
+                    "Vector2f",
+                    json!({"x": anchor_min[0], "y": anchor_min[1]}),
+                ),
+                make_prop(
+                    "m_AnchorMax",
+                    "Vector2",
+                    "Vector2f",
+                    json!({"x": anchor_max[0], "y": anchor_max[1]}),
+                ),
+                make_prop(
+                    "m_AnchoredPosition",
+                    "Vector2",
+                    "Vector2f",
+                    json!({"x": 16.0, "y": -24.0}),
+                ),
+                make_prop(
+                    "m_SizeDelta",
+                    "Vector2",
+                    "Vector2f",
+                    json!({"x": 240.0, "y": 64.0}),
+                ),
+                make_prop(
+                    "m_Pivot",
+                    "Vector2",
+                    "Vector2f",
+                    json!({"x": 0.5, "y": 0.5}),
+                ),
+            ],
+        );
+        app.state.inspected_component_props.insert(
+            "Image".into(),
+            vec![
+                make_prop("m_Sprite", "ObjectReference", "PPtr<Sprite>", json!({"name": "UI_Panel_9Slice"})),
+                make_prop("m_Color", "Color", "ColorRGBA", json!({"r": 0.2, "g": 0.6, "b": 1.0, "a": 0.9})),
+                make_prop("m_RaycastTarget", "Boolean", "bool", json!(true)),
+                make_prop("m_Type", "Enum", "Image.Type", json!({"index": 3, "value": 3, "name": "Filled", "enumNames": ["Simple", "Sliced", "Tiled", "Filled"]})),
+                make_prop("m_FillMethod", "Enum", "Image.FillMethod", json!({"index": 0, "value": 0, "name": "Horizontal"})),
+                make_prop("m_FillAmount", "Float", "float", json!(0.75)),
+            ],
+        );
+
+        let mut out = render_inspector_panel_standalone(&mut app, 384.0, 560.0);
+        for lbl in expect_labels {
+            let _ = label_rect(&out, lbl);
+        }
+        // Verify Transform card was replaced (no duplicate "Transform" heading).
+        let dup_tf = out
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Transform"));
+        assert!(
+            !dup_tf,
+            "RectTransform must replace Transform card, not duplicate it"
+        );
+        assert_no_horizontal_text_overlap(&out, tag);
+        if let Some(dir) = &capture_dir {
+            capture(
+                &mut app,
+                out,
+                384 * 2,
+                560 * 2,
+                &dir.join(format!("{tag}.png")),
+            );
+        } else {
+            out.textures_delta.clear();
+        }
+    }
+
+    // 3. Camera + Light + Rigidbody + AudioSource built-in inspectors.
+    {
+        let mut app = fixture();
+        let mut rig = node("SceneRig", vec![]);
+        rig.components = vec![
+            component("Transform"),
+            component("Camera"),
+            component("Light"),
+            component("Rigidbody"),
+            component("AudioSource"),
+        ];
+        app.state.scenes = vec![SceneTree {
+            name: "DemoScene".into(),
+            is_active: true,
+            is_loaded: true,
+            roots: vec![rig],
+            ..Default::default()
+        }];
+        app.state.selected_ids = vec!["SceneRig".into()];
+        app.state.active_selection_id = Some("SceneRig".into());
+        app.state.inspector_collapsed_comps.clear();
+        app.state.inspected_component_props.clear();
+        app.state.inspected_component_props.insert(
+            "Camera".into(),
+            vec![
+                make_prop(
+                    "m_ClearFlags",
+                    "Enum",
+                    "CameraClearFlags",
+                    json!({"index": 0, "value": 1, "name": "Skybox"}),
+                ),
+                make_prop(
+                    "m_BackGroundColor",
+                    "Color",
+                    "ColorRGBA",
+                    json!({"r": 0.19, "g": 0.3, "b": 0.47, "a": 1.0}),
+                ),
+                make_prop("m_CullingMask", "LayerMask", "BitField", json!(-1)),
+                make_prop("orthographic", "Boolean", "bool", json!(false)),
+                make_prop("field of view", "Float", "float", json!(60.0)),
+                make_prop("near clip plane", "Float", "float", json!(0.3)),
+                make_prop("far clip plane", "Float", "float", json!(1000.0)),
+                make_prop("m_Depth", "Float", "float", json!(-1.0)),
+                make_prop("m_HDR", "Boolean", "bool", json!(true)),
+                make_prop("m_AllowMSAA", "Boolean", "bool", json!(true)),
+            ],
+        );
+        app.state.inspected_component_props.insert(
+            "Light".into(),
+            vec![
+                make_prop(
+                    "m_Type",
+                    "Enum",
+                    "LightType",
+                    json!({"index": 0, "value": 0, "name": "Spot"}),
+                ),
+                make_prop("m_Range", "Float", "float", json!(18.0)),
+                make_prop("m_SpotAngle", "Float", "float", json!(42.0)),
+                make_prop(
+                    "m_Color",
+                    "Color",
+                    "ColorRGBA",
+                    json!({"r": 1.0, "g": 0.94, "b": 0.82, "a": 1.0}),
+                ),
+                make_prop("m_Intensity", "Float", "float", json!(2.5)),
+            ],
+        );
+        app.state.inspected_component_props.insert(
+            "Rigidbody".into(),
+            vec![
+                make_prop("m_Mass", "Float", "float", json!(1.5)),
+                make_prop("m_Drag", "Float", "float", json!(0.2)),
+                make_prop("m_AngularDrag", "Float", "float", json!(0.05)),
+                make_prop("m_UseGravity", "Boolean", "bool", json!(true)),
+                make_prop("m_IsKinematic", "Boolean", "bool", json!(false)),
+                make_prop(
+                    "m_Interpolate",
+                    "Enum",
+                    "RigidbodyInterpolation",
+                    json!({"index": 1, "value": 1, "name": "Interpolate"}),
+                ),
+                make_prop(
+                    "m_CollisionDetection",
+                    "Enum",
+                    "CollisionDetectionMode",
+                    json!({"index": 1, "value": 1, "name": "Continuous"}),
+                ),
+                make_prop("m_Constraints", "Integer", "int", json!(112)), // FreezeRotation X|Y|Z
+            ],
+        );
+        app.state.inspected_component_props.insert(
+            "AudioSource".into(),
+            vec![
+                make_prop(
+                    "m_Resource",
+                    "ObjectReference",
+                    "PPtr<AudioResource>",
+                    json!({"name": "AmbienceLoop"}),
+                ),
+                make_prop("m_PlayOnAwake", "Boolean", "bool", json!(true)),
+                make_prop("Loop", "Boolean", "bool", json!(true)),
+                make_prop("Priority", "Integer", "int", json!(128)),
+                make_prop("m_Volume", "Float", "float", json!(0.8)),
+                make_prop("m_Pitch", "Float", "float", json!(1.0)),
+                make_prop("Pan2D", "Float", "float", json!(0.0)),
+            ],
+        );
+
+        let mut out = render_inspector_panel_standalone(&mut app, 384.0, 1280.0);
+        for lbl in [
+            "Projection",
+            "Field of View",
+            "Clipping Planes",
+            "Spot Angle",
+            "Freeze Position",
+            "Freeze Rotation",
+            "Audio Resource",
+            "Stereo Pan",
+        ] {
+            let _ = label_rect(&out, lbl);
+        }
+        assert_no_horizontal_text_overlap(&out, "builtins_camera_light_rb_audio");
+        if let Some(dir) = &capture_dir {
+            capture(
+                &mut app,
+                out,
+                384 * 2,
+                1280 * 2,
+                &dir.join("builtins_camera_light_rb_audio.png"),
+            );
+        } else {
+            out.textures_delta.clear();
+        }
+    }
+
+    // 4. Prefab Stage Hierarchy + Inspector full workspace screenshot capture.
+    if let Some(dir) = &capture_dir {
+        let mut app = fixture();
+        app.bridge.shared().update_snapshot(|snap| {
+            snap.phase = unbound_mcp::SessionPhase::Edit;
+            snap.prefab_stage_asset_path = Some("Assets/Prefabs/Player.prefab".into());
+            snap.prefab_stage_read_only = false;
+            snap.prefab_stage_dirty = true;
+            snap.selected_ids = vec!["Player".into()];
+            snap.active_selection_id = Some("Player".into());
+        });
+        app.sync_from_shared_and_bridge(false);
+        let mut out = frame(&mut app, 2);
+        for _ in 0..2 {
+            out.append(frame(&mut app, 2));
+        }
+        capture(
+            &mut app,
+            out,
+            1344 * 2,
+            840 * 2,
+            &dir.join("prefab_stage_workspace.png"),
+        );
+    }
+}

@@ -714,6 +714,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpGameObjectModify(ReadOnlySpan<byte> req, ref int pos)
     {
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot modify objects inside a read-only Model Asset preview.");
         string? newName = ReadOptStr(req, ref pos);
         bool? active = ReadOptBool(req, ref pos);
         string? tag = ReadOptStr(req, ref pos);
@@ -757,6 +759,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpTransformSet(ReadOnlySpan<byte> req, ref int pos)
     {
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot edit Transform inside a read-only Model Asset preview.");
         string space = ReadUtf8(req, ref pos);
         Vector3? position = ReadOptVec3(req, ref pos);
         Vector3? localPosition = ReadOptVec3(req, ref pos);
@@ -794,6 +798,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpComponentAdd(ReadOnlySpan<byte> req, ref int pos)
     {
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos), "gameObjectId");
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot add components inside a read-only Model Asset preview.");
         string typeName = ReadUtf8(req, ref pos);
         var type = ResolveManagedType(typeName, typeof(Component));
         if (type.IsAbstract)
@@ -813,6 +819,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpComponentRemove(ReadOnlySpan<byte> req, ref int pos)
     {
         var comp = RequireComponentHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(comp))
+            throw new GuiOpError("read_only", "Cannot remove components inside a read-only Model Asset preview.");
         if (comp is Transform)
             throw new GuiOpError("invalid_operation", "Cannot remove Transform component.");
         var go = comp.gameObject;
@@ -832,6 +840,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpComponentSetEnabled(ReadOnlySpan<byte> req, ref int pos)
     {
         var comp = RequireComponentHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(comp))
+            throw new GuiOpError("read_only", "Cannot modify components inside a read-only Model Asset preview.");
         bool enabled = ReadBool(req, ref pos);
         if (comp is not Behaviour && comp is not Renderer && comp is not Collider)
             throw new GuiOpError("invalid_operation", $"Component '{comp.GetType().Name}' has no 'enabled' property.");
@@ -851,6 +861,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpComponentReorder(ReadOnlySpan<byte> req, ref int pos)
     {
         var comp = RequireComponentHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(comp))
+            throw new GuiOpError("read_only", "Cannot reorder components inside a read-only Model Asset preview.");
         string dir = ReadUtf8(req, ref pos).ToLowerInvariant();
         if (comp is Transform)
             throw new GuiOpError("invalid_operation", "Transform cannot be reordered.");
@@ -890,10 +902,25 @@ public static unsafe partial class EditorGuiNativeBridge
         var val = ReadBinVal(req, ref pos);
         string? undoName = pos < req.Length ? ReadOptStr(req, ref pos) : null;
 
+        if (IsObjectInReadOnlyPrefabStage(target))
+            throw new GuiOpError("read_only", "Cannot edit properties inside a read-only Model Asset preview.");
+
         int undoGroup = BeginGuiUndo(undoName, $"Set {propPath}");
         try
         {
-            WriteSerializedPropertyBin(target, propPath, val, withUndo: !EditorSession.IsPlaying);
+            if (propPath == "__SetNativeSize" && target is Component comp)
+            {
+                var mi = comp.GetType().GetMethod("SetNativeSize", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (mi == null)
+                    throw new GuiOpError("invalid_operation", $"Component '{comp.GetType().Name}' does not support SetNativeSize.");
+                if (!EditorSession.IsPlaying && comp.gameObject.transform is RectTransform rt)
+                    Undo.RecordObject(rt, EffectiveGuiUndoName(undoName, "Set Native Size"));
+                mi.Invoke(comp, null);
+            }
+            else
+            {
+                WriteSerializedPropertyBin(target, propPath, val, withUndo: !EditorSession.IsPlaying);
+            }
         }
         finally { EndGuiUndo(undoGroup); }
         MarkObjectSceneDirty(target);

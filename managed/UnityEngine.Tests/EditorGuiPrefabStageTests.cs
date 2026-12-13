@@ -183,7 +183,7 @@ namespace UnityEngine.Tests
                 uint rootCount = r.ReadUInt32();
                 if (s == 0) firstScene = sName;
                 for (uint i = 0; i < rootCount; i++)
-                    ReadGameObjectSummary(r, roots, topLevel: s == 0);
+                    ReadGameObjectSummary(r, roots, topLevel: true);
             }
             return (firstScene, roots);
         }

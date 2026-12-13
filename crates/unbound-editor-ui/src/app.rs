@@ -2063,7 +2063,7 @@ impl EditorApp {
         mut encoder: wgpu::CommandEncoder,
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
-        full_output: egui::FullOutput,
+        mut full_output: egui::FullOutput,
     ) {
         let pixels_per_point = full_output.pixels_per_point;
         let tris = self.ctx.tessellate(full_output.shapes, pixels_per_point);
@@ -2116,6 +2116,7 @@ impl EditorApp {
         for id in &full_output.textures_delta.free {
             renderer.free_texture(id);
         }
+        full_output.textures_delta.clear();
     }
 }
 

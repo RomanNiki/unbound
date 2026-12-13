@@ -6,7 +6,10 @@ use crate::{
     bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     imgui_stream,
     layout::EditorTab,
-    panels::property_drawers::{self, PropTarget},
+    panels::{
+        builtin_inspectors,
+        property_drawers::{self, PropTarget},
+    },
     state::{ComponentSummary, EditorState, GameObjectNode, SerializedProp},
     theme::Theme,
     widgets::{self, IconKind},
@@ -446,22 +449,38 @@ fn show_gameobject_inspector(
         show_prefab_bar(ui, state, bridge, theme, node);
     }
 
-    // 3. Transform Card
-    let transform_comp_id = node
+    // 3. Transform / RectTransform Card (Unity replaces Transform with RectTransform on UI objects)
+    let rect_transform_comp_id = node
         .components
         .iter()
-        .find(|c| c.short_name == "Transform" || c.short_name == "RectTransform")
+        .find(|c| c.short_name == "RectTransform")
         .map(|c| c.id.as_str());
-    property_drawers::draw_transform_card(
-        ui,
-        state,
-        bridge,
-        &go_id,
-        transform_comp_id,
-        node.is_prefab_instance,
-    );
+    if let Some(rect_id) = rect_transform_comp_id {
+        builtin_inspectors::draw_rect_transform_card(
+            ui,
+            state,
+            bridge,
+            &go_id,
+            rect_id,
+            node.is_prefab_instance,
+        );
+    } else {
+        let transform_comp_id = node
+            .components
+            .iter()
+            .find(|c| c.short_name == "Transform")
+            .map(|c| c.id.as_str());
+        property_drawers::draw_transform_card(
+            ui,
+            state,
+            bridge,
+            &go_id,
+            transform_comp_id,
+            node.is_prefab_instance,
+        );
+    }
 
-    // 4. Component Cards (excluding Transform, which has its dedicated card above)
+    // 4. Component Cards (excluding Transform/RectTransform, which have their dedicated card above)
     let overridden_paths: Option<HashSet<String>> = if node.is_prefab_instance {
         state
             .inspected_prefab_overrides
@@ -475,7 +494,7 @@ fn show_gameobject_inspector(
     let total_comps = node.components.len();
 
     for (comp_idx, comp) in node.components.iter().enumerate() {
-        if comp.short_name == "Transform" {
+        if comp.short_name == "Transform" || comp.short_name == "RectTransform" {
             continue;
         }
         show_component_card(
@@ -854,19 +873,6 @@ fn show_component_card(
         .filter(|g| g.has_custom_editor && g.error.is_none() && !g.commands.is_empty())
         .cloned();
     let has_custom = custom_gui.is_some();
-    let animator = !has_custom && comp.type_name == "UnityEngine.Animator";
-    let collider = !has_custom
-        && matches!(
-            comp.type_name.as_str(),
-            "UnityEngine.BoxCollider"
-                | "UnityEngine.SphereCollider"
-                | "UnityEngine.CapsuleCollider"
-                | "UnityEngine.MeshCollider"
-        );
-    let has_advanced = animator || collider;
-    let advanced_id = ui.make_persistent_id(("component_advanced", &comp_id));
-    let mut advanced =
-        has_advanced && ui.data(|d| d.get_temp::<bool>(advanced_id).unwrap_or(false));
 
     let can_move_up = comp_idx > 1;
     let can_move_down = comp_idx + 1 < total_comps;
@@ -963,21 +969,6 @@ fn show_component_card(
                         }
 
                         egui::Popup::menu(&button).show(|ui| {
-                            if has_advanced {
-                                if ui
-                                    .checkbox(&mut advanced, "Advanced")
-                                    .on_hover_text(if animator {
-                                        "Advanced update, culling and state settings"
-                                    } else {
-                                        "Advanced layer overrides and contact settings"
-                                    })
-                                    .changed()
-                                {
-                                    ui.data_mut(|d| d.insert_temp(advanced_id, advanced));
-                                    ui.close();
-                                }
-                                ui.separator();
-                            }
                             if ui.button("Reset").clicked() {
                                 action_reset = true;
                                 ui.close();
@@ -1077,61 +1068,37 @@ fn show_component_card(
                                 comp_type: &comp.type_name,
                                 is_prefab_instance,
                             };
-                            let mut draw = |ui: &mut Ui, prop: &mut SerializedProp| {
-                                property_drawers::draw_serialized_prop(
-                                    ui,
-                                    theme,
-                                    prop,
-                                    target,
-                                    overridden_paths,
-                                    available_layers,
-                                    &mut state.object_picker,
-                                    &mut state.active_live_drag,
-                                    bridge,
-                                );
-                            };
-                            const PRIMARY: [&str; 3] =
-                                ["m_Controller", "m_Avatar", "m_ApplyRootMotion"];
-                            if animator {
-                                for name in PRIMARY {
-                                    if let Some(prop) = props.iter_mut().find(|p| p.name == name) {
-                                        draw(ui, prop);
-                                    }
-                                }
-                            }
-                            for prop in props.iter_mut() {
-                                if matches!(prop.name.as_str(), "m_Enabled" | "m_GameObject")
-                                    || (animator && PRIMARY.contains(&prop.name.as_str()))
-                                {
-                                    continue;
-                                }
-                                let secondary = (animator
-                                    && matches!(
+                            if !builtin_inspectors::try_draw_builtin_component_body(
+                                ui,
+                                theme,
+                                &comp.type_name,
+                                props,
+                                target,
+                                overridden_paths,
+                                available_layers,
+                                &mut state.object_picker,
+                                &mut state.active_live_drag,
+                                bridge,
+                            ) {
+                                for prop in props.iter_mut() {
+                                    if matches!(
                                         prop.name.as_str(),
-                                        "m_CullingMode"
-                                            | "m_UpdateMode"
-                                            | "m_AnimatePhysics"
-                                            | "m_KeepAnimatorStateOnDisable"
-                                            | "m_WriteDefaultValuesOnDisable"
-                                    ))
-                                    || (collider
-                                        && matches!(
-                                            prop.name.as_str(),
-                                            "m_IncludeLayers"
-                                                | "m_ExcludeLayers"
-                                                | "m_LayerOverridePriority"
-                                                | "m_ProvidesContacts"
-                                        ));
-                                if secondary
-                                    && !advanced
-                                    && !property_drawers::is_path_overridden(
+                                        "m_Enabled" | "m_GameObject" | "m_Script"
+                                    ) {
+                                        continue;
+                                    }
+                                    property_drawers::draw_serialized_prop(
+                                        ui,
+                                        theme,
+                                        prop,
+                                        target,
                                         overridden_paths,
-                                        &prop.property_path,
-                                    )
-                                {
-                                    continue;
+                                        available_layers,
+                                        &mut state.object_picker,
+                                        &mut state.active_live_drag,
+                                        bridge,
+                                    );
                                 }
-                                draw(ui, prop);
                             }
                         }
                     } else {
