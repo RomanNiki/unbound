@@ -141,11 +141,24 @@ namespace UnityEngine
         /// <summary>The size of the display the canvas is shown on: the game view; a world-space
         /// canvas's own rectangle (Unity 6000.0.71f1, tests/projects/defaultcontrols canvas.*:
         /// overlay and camera without a camera answer the game view, world space the canvas's
-        /// size, also resized; other releases keep the game view, unmeasured).</summary>
-        public Vector2 renderingDisplaySize =>
-            Compat.DefaultConstructorStateMeasured && renderMode == RenderMode.WorldSpace && transform is RectTransform rect
-                ? rect.rect.size
-                : new Vector2(Screen.width, Screen.height);
+        /// size, also resized; other releases keep the game view, unmeasured); and for
+        /// ScreenSpaceCamera with a camera, that camera's pixelRect size when non-empty.</summary>
+        public Vector2 renderingDisplaySize
+        {
+            get
+            {
+                if (Compat.DefaultConstructorStateMeasured && renderMode == RenderMode.WorldSpace && transform is RectTransform rect)
+                    return rect.rect.size;
+                var root = rootCanvas;
+                if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera != null)
+                {
+                    var pr = root.m_Camera.pixelRect;
+                    if (pr.width > 0f && pr.height > 0f)
+                        return new Vector2(pr.width, pr.height);
+                }
+                return new Vector2(Screen.width, Screen.height);
+            }
+        }
 
         public float scaleFactor
         {
@@ -155,6 +168,7 @@ namespace UnityEngine
                 if (!isRootCanvas || value <= 0f) return;
                 if (Mathf.Approximately(m_ScaleFactor, value)) return;
                 m_ScaleFactor = value;
+                CanvasSystem.DriveRootRect(this);
                 CanvasSystem.MarkLayoutDirty(this);
                 UiMessages.DimensionsChanged((RectTransform)transform);
             }

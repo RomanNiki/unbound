@@ -224,7 +224,7 @@ namespace Unbound.Runtime
 
         /// <summary>Overlay and camera canvases cover the screen: their rect is the screen size divided
         /// by the scale factor, placed in front of the camera (or in pixel space).</summary>
-        static void DriveRootRect(Canvas canvas)
+        internal static void DriveRootRect(Canvas canvas)
         {
             if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) return;
             if (!(canvas.transform is RectTransform drivenRect)) return;

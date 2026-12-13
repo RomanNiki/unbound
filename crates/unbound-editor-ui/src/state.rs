@@ -201,6 +201,16 @@ impl GameAspect {
             Self::Portrait9x16 => Some(9.0 / 16.0),
         }
     }
+
+    /// Fixed render target resolution when the Game View preset names an explicit pixel size
+    /// (independent of OS HiDPI scale factor); `None` for free or aspect-only presets.
+    pub const fn fixed_resolution(self) -> Option<(u32, u32)> {
+        match self {
+            Self::FullHd1920x1080 => Some((1920, 1080)),
+            Self::Hd1280x720 => Some((1280, 720)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

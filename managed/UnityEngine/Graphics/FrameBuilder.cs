@@ -1141,11 +1141,28 @@ namespace Unbound.Runtime
                 if (EditModeView.ShadingMode == 1)
                     GL.wireframe = true;
 
-                // Ensure root Canvas RectTransforms and uGUI meshes are laid out before Scene View
-                // renders (including in Edit mode before Game View has rendered).
-                CanvasSystem.DriveRootRects();
-                Canvas.ForceUpdateCanvases();
-                CanvasSystem.UpdateDepths();
+                // In Edit mode, lay out root Canvas RectTransforms and uGUI meshes before Scene View
+                // renders using the Game View's resolution when known (matching the Unity Editor so
+                // Scene View shows Canvases at Game View proportions). In Play mode, the Play loop
+                // already laid out Canvases at Game View resolution; never re-drive them at Scene
+                // View's size.
+                if (!Application.isPlaying)
+                {
+                    int gvW = EditModeView.GameViewportWidth;
+                    int gvH = EditModeView.GameViewportHeight;
+                    bool pushGameSize = gvW >= 64 && gvH >= 64 && (gvW != Screen.width || gvH != Screen.height);
+                    var prevCanvasScreen = pushGameSize ? Screen.PushTemporarySize(gvW, gvH) : default;
+                    try
+                    {
+                        CanvasSystem.DriveRootRects();
+                        Canvas.ForceUpdateCanvases();
+                        CanvasSystem.UpdateDepths();
+                    }
+                    finally
+                    {
+                        if (pushGameSize) Screen.PopTemporarySize(prevCanvasScreen);
+                    }
+                }
 
                 // URP/HDRP SceneView cameras (CameraType.SceneView) expect a non-null targetTexture
                 // (mirroring the Unity Editor's offscreen SceneView RenderTexture).
@@ -1314,9 +1331,14 @@ namespace Unbound.Runtime
                     savedTargets[i] = cameras[i].targetTexture;
                     cameras[i].targetTexture = target;
                 }
+                bool isSingleEditorCam = cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]);
+                bool resizedScreen = drawOverlayCanvases && (target.width != Screen.width || target.height != Screen.height);
+                var prevScreenSize = resizedScreen ? Screen.PushTemporarySize(target.width, target.height) : default;
+                bool driveCanvases = drawOverlayCanvases || (isSingleEditorCam && !Application.isPlaying)
+                    || (!isSingleEditorCam && cameras.Count > 0);
                 try
                 {
-                    if (drawOverlayCanvases || (cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0])))
+                    if (driveCanvases)
                     {
                         CanvasSystem.DriveRootRects();
                         Canvas.ForceUpdateCanvases();
@@ -1337,7 +1359,7 @@ namespace Unbound.Runtime
                         bool srp = RenderPipelineCameras(cameras);
                         if (srp)
                         {
-                            if (cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]))
+                            if (isSingleEditorCam)
                             {
                                 var editCam = cameras[0];
                                 var savedGizmoState = GfxStream.Current;
@@ -1364,6 +1386,14 @@ namespace Unbound.Runtime
                 {
                     for (int i = 0; i < cameras.Count; i++)
                         cameras[i].targetTexture = savedTargets[i];
+                    if (resizedScreen)
+                        Screen.PopTemporarySize(prevScreenSize);
+                    if (driveCanvases && !isSingleEditorCam)
+                    {
+                        CanvasSystem.DriveRootRects();
+                        Canvas.ForceUpdateCanvases();
+                        CanvasSystem.UpdateDepths();
+                    }
                 }
                 GfxStream.Flush();
                 Immediate.Queued.Clear();

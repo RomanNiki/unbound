@@ -105,6 +105,8 @@ namespace Unbound.Runtime
         // --- EditModeView ---
         int EditModeViewShadingMode { get; }
         int EditModeViewGameViewDisplay { get; }
+        int EditModeViewGameViewportWidth { get; }
+        int EditModeViewGameViewportHeight { get; }
         bool EditModeViewRenderSceneInPlayMode { get; }
         bool EditModeViewNativeOverlayOwnsShortcuts { get; }
         bool IsRenderingEditorCamera(Camera camera);
@@ -384,6 +386,8 @@ namespace Unbound.Runtime
 
         public int EditModeViewShadingMode => 0;
         public int EditModeViewGameViewDisplay => 0;
+        public int EditModeViewGameViewportWidth => 0;
+        public int EditModeViewGameViewportHeight => 0;
         public bool EditModeViewRenderSceneInPlayMode => false;
         public bool EditModeViewNativeOverlayOwnsShortcuts => false;
         public bool IsRenderingEditorCamera(Camera camera) => false;
@@ -613,6 +617,8 @@ namespace Unbound.Runtime
     {
         internal static int ShadingMode => EditorHooks.Current.EditModeViewShadingMode;
         internal static int GameViewDisplay => EditorHooks.Current.EditModeViewGameViewDisplay;
+        internal static int GameViewportWidth => EditorHooks.Current.EditModeViewGameViewportWidth;
+        internal static int GameViewportHeight => EditorHooks.Current.EditModeViewGameViewportHeight;
         internal static bool RenderSceneInPlayMode => EditorHooks.Current.EditModeViewRenderSceneInPlayMode;
         internal static bool NativeOverlayOwnsShortcuts => EditorHooks.Current.EditModeViewNativeOverlayOwnsShortcuts;
         internal static bool IsRenderingEditorCamera(Camera camera) =>

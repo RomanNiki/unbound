@@ -457,6 +457,10 @@ public static unsafe partial class EditorGuiNativeBridge
         if (patch.GetBool("muteAudio") is bool mute) EditModeView.MuteAudio = mute;
         if (patch.GetBool("gameViewGizmos") is bool gvg) Gizmos.GameViewEnabled = gvg;
         if (patch.GetInt("gameViewDisplay") is int gvd) EditModeView.GameViewDisplay = gvd;
+        if (patch.GetInt("gameViewportWidth") is int gvw && gvw >= 0) EditModeView.GameViewportWidth = gvw;
+        if (patch.GetInt("gameViewportHeight") is int gvh && gvh >= 0) EditModeView.GameViewportHeight = gvh;
+        if (patch.GetInt("sceneViewportWidth") is int svw && svw >= 0) EditModeView.SceneViewportWidth = svw;
+        if (patch.GetInt("sceneViewportHeight") is int svh && svh >= 0) EditModeView.SceneViewportHeight = svh;
         if (patch.GetStr("tool") is string toolName && !string.IsNullOrEmpty(toolName))
             EditModeView.SetToolByName(toolName);
         if (patch.GetStr("pivotSpace") is string spaceName && !string.IsNullOrEmpty(spaceName))

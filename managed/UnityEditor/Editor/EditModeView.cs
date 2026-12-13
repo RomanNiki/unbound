@@ -112,6 +112,12 @@ namespace Unbound.Editor
         internal static bool RenderBothViewports { get; set; }
         internal static bool RenderSceneInPlayMode { get; set; }
         internal static bool NativeOverlayOwnsShortcuts { get; set; }
+        /// <summary>Target pixel size of the Editor Game View panel (0 = inherit Screen.width/height).</summary>
+        internal static int GameViewportWidth { get; set; }
+        internal static int GameViewportHeight { get; set; }
+        /// <summary>Target pixel size of the Editor Scene View panel (0 = inherit Screen.width/height).</summary>
+        internal static int SceneViewportWidth { get; set; }
+        internal static int SceneViewportHeight { get; set; }
         internal static Vector3 Pivot { get => s_Pivot; set => s_Pivot = value; }
         internal static float PivotDistance { get => s_PivotDistance; set => s_PivotDistance = Mathf.Clamp(value, 0.25f, 50000f); }
 
@@ -341,17 +347,29 @@ namespace Unbound.Editor
             if (RenderBothViewports)
             {
                 RenderSceneViewOnly();
-                try { FrameBuilder.RenderEditGameView(); }
-                catch (Exception e) { Debug.LogException(e); }
+                RenderGameViewOnly();
                 return;
             }
             if (RenderGameViewInEditMode)
             {
-                try { FrameBuilder.RenderEditGameView(); }
-                catch (Exception e) { Debug.LogException(e); }
+                RenderGameViewOnly();
                 return;
             }
             RenderSceneViewOnly();
+        }
+
+        internal static void RenderGameViewOnly()
+        {
+            if (!Native.IsReady) return;
+            bool overrideSize = GameViewportWidth >= 64 && GameViewportHeight >= 64
+                && (GameViewportWidth != Screen.width || GameViewportHeight != Screen.height);
+            var prevSize = overrideSize ? Screen.PushTemporarySize(GameViewportWidth, GameViewportHeight) : default;
+            try { FrameBuilder.RenderEditGameView(); }
+            catch (Exception e) { Debug.LogException(e); }
+            finally
+            {
+                if (overrideSize) Screen.PopTemporarySize(prevSize);
+            }
         }
 
         internal static void RenderSceneViewOnly()
@@ -359,11 +377,18 @@ namespace Unbound.Editor
             if (!Native.IsReady) return;
             var cam = EnsureCamera();
             UpdateDynamicClipPlanes(cam);
+            bool overrideSize = SceneViewportWidth >= 64 && SceneViewportHeight >= 64
+                && (SceneViewportWidth != Screen.width || SceneViewportHeight != Screen.height);
+            var prevSize = overrideSize ? Screen.PushTemporarySize(SceneViewportWidth, SceneViewportHeight) : default;
             bool prev = s_RenderingEditCamera;
             s_RenderingEditCamera = true;
             try { FrameBuilder.RenderEditView(cam); }
             catch (Exception e) { Debug.LogException(e); }
-            finally { s_RenderingEditCamera = prev; }
+            finally
+            {
+                s_RenderingEditCamera = prev;
+                if (overrideSize) Screen.PopTemporarySize(prevSize);
+            }
         }
 
         internal static void DrawOverlay(Camera camera)

@@ -177,6 +177,8 @@ namespace UnityEditor
         // --- EditModeView ---
         public int EditModeViewShadingMode => Unbound.Editor.EditModeView.ShadingMode;
         public int EditModeViewGameViewDisplay => Unbound.Editor.EditModeView.GameViewDisplay;
+        public int EditModeViewGameViewportWidth => Unbound.Editor.EditModeView.GameViewportWidth;
+        public int EditModeViewGameViewportHeight => Unbound.Editor.EditModeView.GameViewportHeight;
         public bool EditModeViewRenderSceneInPlayMode => Unbound.Editor.EditModeView.RenderSceneInPlayMode;
         public bool EditModeViewNativeOverlayOwnsShortcuts => Unbound.Editor.EditModeView.NativeOverlayOwnsShortcuts;
         public bool IsRenderingEditorCamera(Camera camera) => Unbound.Editor.EditModeView.IsRenderingEditorCamera(camera);

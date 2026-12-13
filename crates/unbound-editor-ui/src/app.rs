@@ -67,6 +67,8 @@ pub struct EditorApp {
     last_scene_window_mode: ActiveViewportKind,
     last_render_both_viewports: bool,
     last_render_scene_in_play: bool,
+    last_synced_game_viewport_size: (u32, u32),
+    last_synced_scene_viewport_size: (u32, u32),
     native_shortcuts_synced: bool,
     maximized_for_play: bool,
     rmb_held: bool,
@@ -150,6 +152,8 @@ impl EditorApp {
             last_scene_window_mode: ActiveViewportKind::Scene,
             last_render_both_viewports: false,
             last_render_scene_in_play: false,
+            last_synced_game_viewport_size: (0, 0),
+            last_synced_scene_viewport_size: (0, 0),
             native_shortcuts_synced: false,
             maximized_for_play: false,
             rmb_held: false,
@@ -662,22 +666,48 @@ impl EditorApp {
         }
 
         // Sync native overlay shortcut ownership once on startup, plus Scene/Game dual-viewport
-        // flags directly from live dock visibility (never stale rects from the previous frame).
+        // flags and pixel dimensions whenever dock visibility or panel sizes change.
         let scene_tab_visible = self.layout.is_tab_visible(&EditorTab::Scene);
         let game_tab_visible = self.layout.is_tab_visible(&EditorTab::Game);
         let both_visible = !self.state.status.is_playing && scene_tab_visible && game_tab_visible;
         let want_scene_in_play = self.state.status.is_playing && scene_tab_visible;
         let viewport_mode_changed = !self.state.status.is_playing
             && self.state.active_viewport_kind != self.last_scene_window_mode;
+        let ctx_ppp = self.ctx.pixels_per_point();
+        let ppp = if ctx_ppp.is_finite() && ctx_ppp > 0.0 {
+            ctx_ppp
+        } else {
+            1.0
+        };
+        let game_vp_px = self
+            .state
+            .game_viewport_rect
+            .map(|r| {
+                self.state
+                    .game_aspect
+                    .fixed_resolution()
+                    .unwrap_or_else(|| compute_viewport_routing_rect(r, ppp).1)
+            })
+            .unwrap_or((0, 0));
+        let scene_vp_px = self
+            .state
+            .scene_viewport_rect
+            .map(|r| compute_viewport_routing_rect(r, ppp).1)
+            .unwrap_or((0, 0));
+        let viewport_size_changed = game_vp_px != self.last_synced_game_viewport_size
+            || scene_vp_px != self.last_synced_scene_viewport_size;
         if !self.native_shortcuts_synced
             || both_visible != self.last_render_both_viewports
             || want_scene_in_play != self.last_render_scene_in_play
             || viewport_mode_changed
+            || viewport_size_changed
         {
             self.native_shortcuts_synced = true;
             self.last_render_both_viewports = both_visible;
             self.last_render_scene_in_play = want_scene_in_play;
             self.last_scene_window_mode = self.state.active_viewport_kind;
+            self.last_synced_game_viewport_size = game_vp_px;
+            self.last_synced_scene_viewport_size = scene_vp_px;
             let mode = match self.state.active_viewport_kind {
                 ActiveViewportKind::Scene => "scene",
                 ActiveViewportKind::Game => "game",
@@ -689,6 +719,10 @@ impl EditorApp {
                         "viewportMode": mode,
                         "renderBothViewports": both_visible,
                         "renderSceneInPlayMode": want_scene_in_play,
+                        "gameViewportWidth": game_vp_px.0,
+                        "gameViewportHeight": game_vp_px.1,
+                        "sceneViewportWidth": scene_vp_px.0,
+                        "sceneViewportHeight": scene_vp_px.1,
                     }),
                 },
                 "Sync Viewport",
@@ -1772,7 +1806,12 @@ impl EditorOverlay for EditorApp {
         let game_desired = self
             .state
             .game_viewport_rect
-            .map(|r| compute_viewport_routing_rect(r, ppp).1)
+            .map(|r| {
+                self.state
+                    .game_aspect
+                    .fixed_resolution()
+                    .unwrap_or_else(|| compute_viewport_routing_rect(r, ppp).1)
+            })
             .unwrap_or_else(|| {
                 if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
                     ctx.game_frame_size
@@ -1915,7 +1954,15 @@ impl EditorApp {
         };
 
         let vp_rect_px = pointer_rect.map(|r| compute_viewport_routing_rect(r, ppp).0);
-        let vp_size_px = if let Some(r) = size_rect {
+        let game_size_is_primary = self.state.status.is_playing
+            || self.state.active_viewport_kind == ActiveViewportKind::Game;
+        let vp_size_px = if game_size_is_primary && self.state.game_viewport_rect.is_some() {
+            let r = self.state.game_viewport_rect.expect("checked above");
+            self.state
+                .game_aspect
+                .fixed_resolution()
+                .unwrap_or_else(|| compute_viewport_routing_rect(r, ppp).1)
+        } else if let Some(r) = size_rect {
             compute_viewport_routing_rect(r, ppp).1
         } else {
             (window_size.0.max(64), window_size.1.max(64))

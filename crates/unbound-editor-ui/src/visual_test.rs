@@ -2298,3 +2298,63 @@ fn play_mode_hovering_scene_view_dispatches_scene_shortcuts_even_when_game_was_f
         "Hovering Game View in Play Mode must suppress Scene tool shortcuts so keys reach the game"
     );
 }
+
+#[test]
+fn game_view_routing_respects_panel_size_fixed_presets_and_hidpi_scale() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared);
+    let mut app = EditorApp::new(bridge, ThemePreset::Noir, Arc::new(AtomicBool::new(false)));
+
+    let scene_rect = Rect::from_min_size(pos2(10.0, 40.0), vec2(900.0, 600.0));
+    let game_rect = Rect::from_min_size(pos2(920.0, 40.0), vec2(640.0, 360.0));
+    app.state.scene_viewport_rect = Some(scene_rect);
+    app.state.game_viewport_rect = Some(game_rect);
+
+    // 1. Edit mode with Game View active (Free Aspect) inside a larger outer Editor window:
+    //    uses Game View panel dimensions (never the outer window size), scaling cleanly at 1x and 2x HiDPI.
+    app.state.status.is_playing = false;
+    app.state.active_viewport_kind = ActiveViewportKind::Game;
+    app.state.game_aspect = crate::state::GameAspect::Free;
+    assert_eq!(
+        app.compute_viewport_routing(1.0, (1920, 1080))
+            .viewport_size_px,
+        (640, 360)
+    );
+    assert_eq!(
+        app.compute_viewport_routing(2.0, (3840, 2160))
+            .viewport_size_px,
+        (1280, 720)
+    );
+
+    // 2. Fixed resolution presets (1280x720 / 1920x1080) keep exact pixel resolution independent
+    //    of both outer Editor window size and 2x Retina/HiDPI scaleFactor (Edit and Play mode).
+    app.state.game_aspect = crate::state::GameAspect::Hd1280x720;
+    assert_eq!(
+        app.compute_viewport_routing(1.0, (1920, 1080))
+            .viewport_size_px,
+        (1280, 720)
+    );
+    assert_eq!(
+        app.compute_viewport_routing(2.0, (3840, 2160))
+            .viewport_size_px,
+        (1280, 720)
+    );
+    app.state.status.is_playing = true;
+    app.state.game_aspect = crate::state::GameAspect::FullHd1920x1080;
+    assert_eq!(
+        app.compute_viewport_routing(2.0, (3840, 2160))
+            .viewport_size_px,
+        (1920, 1080)
+    );
+
+    // 3. Control: Scene View active in Edit mode still routes Scene View's own dimensions while
+    //    poll_bridge syncs both gameViewportWidth/Height and sceneViewportWidth/Height once per resize.
+    app.state.status.is_playing = false;
+    app.state.active_viewport_kind = ActiveViewportKind::Scene;
+    app.state.game_aspect = crate::state::GameAspect::Free;
+    assert_eq!(
+        app.compute_viewport_routing(1.0, (1920, 1080))
+            .viewport_size_px,
+        (900, 600)
+    );
+}
