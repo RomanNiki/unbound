@@ -1909,21 +1909,20 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     let launch_storyboard_path = xcode_dir.join("LaunchScreen.storyboard");
     fs::write(&launch_storyboard_path, LAUNCH_SCREEN_STORYBOARD)?;
     generate_ios_app_icon_catalog(&project_root, &xcode_dir)?;
-    let (compile_launch_storyboard, compile_asset_catalog) = match mode {
-        IosBuildMode::ExportXcodeProject => (true, true),
-        IosBuildMode::FullMacOsBuild => {
-            let storyboard_ok =
-                can_compile_launch_storyboard(&launch_storyboard_path, &deployment_target);
-            if !storyboard_ok {
-                tracing::warn!(
-                    "ibtool cannot compile LaunchScreen.storyboard with the installed Xcode SDK runtime; \
-                     falling back to UILaunchScreen dictionary in Info.plist"
-                );
-            }
-            let catalog_ok =
-                can_compile_asset_catalog(&xcode_dir.join("Images.xcassets"), &deployment_target);
-            (storyboard_ok, catalog_ok)
+    let (compile_launch_storyboard, compile_asset_catalog) = if host_os == "macos" {
+        let storyboard_ok =
+            can_compile_launch_storyboard(&launch_storyboard_path, &deployment_target);
+        if !storyboard_ok {
+            tracing::warn!(
+                "ibtool cannot compile LaunchScreen.storyboard with the installed Xcode SDK runtime; \
+                 falling back to UILaunchScreen dictionary in Info.plist"
+            );
         }
+        let catalog_ok =
+            can_compile_asset_catalog(&xcode_dir.join("Images.xcassets"), &deployment_target);
+        (storyboard_ok, catalog_ok)
+    } else {
+        (true, true)
     };
     let fallback_bundle_icons = if compile_asset_catalog {
         Vec::new()
@@ -2436,6 +2435,98 @@ fn resolve_output_paths(
     }
 }
 
+/// Strips Xcode Run Script build phase SDK/toolchain/MSBuild-colliding variables from host-invoked
+/// `cargo` / `dotnet` subprocesses. Xcode's `PhaseScriptExecution` exports hundreds of build
+/// settings into the environment (including `SDKROOT` and `TARGETNAME`, which MSBuild imports
+/// case-insensitively as `$(TargetName)`), so when running inside an Xcode build phase we rebuild
+/// a clean host environment from an allow-list of system, Rust, .NET, proxy, and Unbound variables.
+const XCODE_PHASE_ENV_VARS_TO_CLEAR: &[&str] = &[
+    "SDKROOT",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "PLATFORM_NAME",
+    "TARGETNAME",
+    "TARGET_NAME",
+    "ARCHS",
+    "VALID_ARCHS",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+];
+
+fn is_preserved_host_env_var(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TMPDIR"
+            | "TERM"
+            | "TZ"
+            | "LANG"
+            | "DEVELOPER_DIR"
+            | "SSH_AUTH_SOCK"
+            | "RUSTFLAGS"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "http_proxy"
+            | "https_proxy"
+            | "all_proxy"
+            | "no_proxy"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "REQUESTS_CA_BUNDLE"
+            | "CURL_CA_BUNDLE"
+            | "MSBuildEnableWorkloadResolver"
+    ) || key.starts_with("LC_")
+        || key.starts_with("XDG_")
+        || key.starts_with("CARGO_")
+        || key.starts_with("RUSTUP_")
+        || key.starts_with("RUSTC")
+        || key.starts_with("DOTNET_")
+        || key.starts_with("NUGET_")
+        || key.starts_with("MSBUILDSDKRESOLVER_")
+        || key.starts_with("UNBOUND_")
+        || key.starts_with("FORGE_")
+        || key.starts_with("KACHE_")
+        || key.starts_with("SCCACHE_")
+}
+
+fn clear_xcode_phase_env(cmd: &mut Command) {
+    clear_xcode_phase_env_from(cmd, std::env::vars_os());
+}
+
+fn clear_xcode_phase_env_from<I>(cmd: &mut Command, parent_env: I)
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = parent_env.into_iter().collect();
+    let in_xcode_phase = vars.iter().any(|(k, _)| {
+        let k = k.to_string_lossy();
+        k == "XCODE_VERSION_ACTUAL" || k == "TARGETNAME" || k == "XCODE_PRODUCT_BUILD_VERSION"
+    });
+    if in_xcode_phase {
+        cmd.env_clear();
+        for (k, v) in vars {
+            if is_preserved_host_env_var(&k.to_string_lossy()) {
+                cmd.env(k, v);
+            }
+        }
+    } else {
+        for key in XCODE_PHASE_ENV_VARS_TO_CLEAR {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 fn build_unbound_ios_staticlib(
     toolchain: &IosToolchain,
     sdk: IosSdk,
@@ -2448,10 +2539,12 @@ fn build_unbound_ios_staticlib(
 
     println!("Cross-compiling crates/unbound-ios for {target} (profile={profile})...");
     let mut cmd = Command::new(&toolchain.cargo_bin);
-    cmd.arg("build")
+    cmd.current_dir(&repo_root)
+        .arg("build")
         .arg("--manifest-path")
         .arg(repo_root.join("Cargo.toml"))
         .args(["-p", "unbound-ios", "--target", target, "--locked"]);
+    clear_xcode_phase_env(&mut cmd);
     if release {
         cmd.args(["--profile", "ios-release"]);
     }
@@ -3490,7 +3583,7 @@ if [ -n "${UNBOUND_IOS_LIBS_DIR:-}" ]; then
 fi
 
 if [ -n "${HOME:-}" ]; then
-  export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin:${HOME}/.dotnet:/usr/local/share/dotnet:${PATH:-/usr/bin:/bin}"
+  export PATH="${HOME}/.cargo/bin:${HOME}/.dotnet:/opt/homebrew/bin:/usr/local/bin:/usr/local/share/dotnet:${PATH:-/usr/bin:/bin}"
 else
   export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/local/share/dotnet:${PATH:-/usr/bin:/bin}"
 fi
@@ -3515,6 +3608,7 @@ fi
 
 if [ -n "${UNBOUND_REPO_ROOT:-}" ] && [ -f "$UNBOUND_REPO_ROOT/Cargo.toml" ]; then
   echo "Building Unbound iOS native libraries ($SDK, $CONFIG) via UNBOUND_REPO_ROOT=$UNBOUND_REPO_ROOT..."
+  cd "$UNBOUND_REPO_ROOT"
   exec cargo run --manifest-path "$UNBOUND_REPO_ROOT/Cargo.toml" --release --locked -p unbound -- \
     build ios --build-exported-libs "$XCODE_DIR" "$SDK_FLAG" "$CONFIG_FLAG"
 fi
@@ -3554,11 +3648,13 @@ fn publish_unbound_ios_host_from_props(
 
     let run_publish = |disable_scanner: bool| -> Result<std::process::Output> {
         let mut cmd = Command::new(dotnet);
-        cmd.arg("publish")
+        cmd.current_dir(&repo_root)
+            .arg("publish")
             .arg(&host_csproj)
             .args(["-r", rid, "-c", config, "-v", "minimal"])
             .arg(format!("-p:UnboundIosPropsFile={}", props_path.display()))
             .arg(format!("-p:UnboundIosLibsOutputDir={}", libs_dir.display()));
+        clear_xcode_phase_env(&mut cmd);
         if disable_scanner {
             cmd.arg("-p:UnboundIosDisableScanner=true");
         }
@@ -6079,6 +6175,18 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         )
     };
     let shell_script_phase_section = if spec.needs_native_lib_build_phase {
+        let mut phase_outputs = vec!["$(SRCROOT)/Libraries/libunbound_ios.a"];
+        if spec.has_managed_aot {
+            phase_outputs.push("$(SRCROOT)/Libraries/libunbound_managed.a");
+            phase_outputs.push("$(SRCROOT)/Libraries/libunbound_managed_bootstrap.a");
+        }
+        if spec.has_physx {
+            phase_outputs.push("$(SRCROOT)/Libraries/libunbound_physx.a");
+        }
+        let output_paths_pbx: String = phase_outputs
+            .iter()
+            .map(|p| format!("\t\t\t\t\"{p}\",\n"))
+            .collect();
         format!(
             "\n/* Begin PBXShellScriptBuildPhase section */\n\
              \t\t{prepare_libs_phase_id} /* Prepare Unbound iOS Native Libraries */ = {{\n\
@@ -6095,6 +6203,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
              \t\t\toutputFileListPaths = (\n\
              \t\t\t);\n\
              \t\t\toutputPaths = (\n\
+             {output_paths_pbx}\
              \t\t\t);\n\
              \t\t\trunOnlyForDeploymentPostprocessing = 0;\n\
              \t\t\tshellPath = /bin/sh;\n\
@@ -8041,7 +8150,57 @@ PluginImporter:
         assert!(pbx.contains("isa = PBXShellScriptBuildPhase;"));
         assert!(pbx.contains("ENABLE_USER_SCRIPT_SANDBOXING = NO;"));
         assert!(pbx.contains("Scripts/build_unbound_ios_libs.sh"));
+        assert!(pbx.contains("\"$(SRCROOT)/Libraries/libunbound_ios.a\","));
+        assert!(pbx.contains("\"$(SRCROOT)/Libraries/libunbound_managed.a\","));
+        assert!(pbx.contains("\"$(SRCROOT)/Libraries/libunbound_managed_bootstrap.a\","));
+        assert!(pbx.contains("\"$(SRCROOT)/Libraries/libunbound_physx.a\","));
         assert!(pbx.contains("PRODUCT_NAME = \"Space & Time\";"));
+        let cargo_bin_pos = script
+            .find("${HOME}/.cargo/bin")
+            .expect("script must include rustup cargo bin on PATH");
+        let brew_bin_pos = script
+            .find("/opt/homebrew/bin")
+            .expect("script must include homebrew bin on PATH");
+        assert!(
+            cargo_bin_pos < brew_bin_pos,
+            "rustup cargo bin must precede Homebrew on PATH"
+        );
+        assert!(
+            script.contains("cd \"$UNBOUND_REPO_ROOT\"\n  exec cargo run"),
+            "repo fallback must cd to UNBOUND_REPO_ROOT so rustup resolves rust-toolchain.toml"
+        );
+        let mut sanitized = Command::new("env");
+        clear_xcode_phase_env_from(
+            &mut sanitized,
+            [
+                ("XCODE_VERSION_ACTUAL".into(), "2620".into()),
+                ("TARGETNAME".into(), "Unity-iPhone".into()),
+                ("SDKROOT".into(), "/fake/iPhoneSimulator.sdk".into()),
+                ("IPHONEOS_DEPLOYMENT_TARGET".into(), "15.0".into()),
+                ("PLATFORM_NAME".into(), "iphonesimulator".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("DOTNET_ROOT".into(), "/usr/local/share/dotnet".into()),
+                ("UNBOUND_REPO_ROOT".into(), "/repo".into()),
+            ],
+        );
+        let kept: Vec<(String, Option<String>)> = sanitized
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(kept.iter().any(|(k, v)| k == "PATH" && v.is_some()));
+        assert!(kept.iter().any(|(k, v)| k == "DOTNET_ROOT" && v.is_some()));
+        assert!(
+            kept.iter()
+                .any(|(k, v)| k == "UNBOUND_REPO_ROOT" && v.is_some())
+        );
+        assert!(!kept.iter().any(|(k, _)| k == "TARGETNAME"));
+        assert!(!kept.iter().any(|(k, _)| k == "SDKROOT"));
+        assert!(!kept.iter().any(|(k, _)| k == "PLATFORM_NAME"));
         assert!(pbx.contains("path = \"Libraries/Plugins/Bridge & Helper.mm\";"));
         assert!(scheme.contains("BuildableName = \"Space &amp; Time.app\""));
 
