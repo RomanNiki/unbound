@@ -192,10 +192,20 @@ jobs:
       - name: Check the unpacked archive runs outside the checkout (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
         run: |
           $unpacked = Join-Path $env:RUNNER_TEMP "unpacked"
           if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
           Expand-Archive -Path "dist/unbound-${{ matrix.platform }}.zip" -DestinationPath $unpacked -Force
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke-project"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          New-Item -ItemType Directory -Force -Path (Join-Path $smoke "Assets"), (Join-Path $smoke "Packages"), (Join-Path $smoke "ProjectSettings") | Out-Null
+          Set-Content -NoNewline -Encoding UTF8 -Path (Join-Path $smoke "ProjectSettings\ProjectVersion.txt") -Value "m_EditorVersion: 6000.0.71f1`n"
+          Set-Content -NoNewline -Encoding UTF8 -Path (Join-Path $smoke "Packages\manifest.json") -Value "{`"dependencies`":{}}`n"
+          Set-Content -NoNewline -Encoding UTF8 -Path (Join-Path $smoke "Assets\Smoke.cs") -Value "using UnityEngine;`npublic class Smoke : MonoBehaviour {}`n"
+          Set-Content -NoNewline -Encoding UTF8 -Path (Join-Path $smoke "Assets\Smoke.cs.meta") -Value "fileFormatVersion: 2`nguid: 11111111111111111111111111111111`nMonoImporter:`n  externalObjects: {}`n  serializedVersion: 2`n  defaultReferences: []`n  executionOrder: 0`n  icon: {instanceID: 0}`n  userData: `n  assetBundleName: `n  assetBundleVariant: `n"
           Push-Location $env:RUNNER_TEMP
           try {
             $exe = Join-Path $unpacked "unbound\bin\unbound.exe"
@@ -203,8 +213,13 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $exe --help | Out-Null
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe info -p $smoke
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe compile -p $smoke
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
+            if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
           }
 
       - uses: actions/upload-artifact@v7
