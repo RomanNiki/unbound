@@ -2567,40 +2567,53 @@ fn compile_android_scripts_and_facades(
         }
     }
 
-    // Also copy Android-compatible precompiled managed plugin DLLs (skipping Editor/test DLLs).
+    // Also copy Android-compatible precompiled managed plugin DLLs (skipping analyzers and
+    // Editor/test DLLs), deduplicated with the same version + release-profile GUID rules as script
+    // compilation so the APK ships the exact copy compiled against.
+    let eligible_plugins: Vec<&unbound_project::plugins::Plugin> = plugins
+        .iter()
+        .filter(|plugin| {
+            if plugin.analyzer
+                || !plugin.compatible_with("Android")
+                || is_editor_path(&plugin.file)
+                || !plugin.file.is_file()
+                || !plugin
+                    .file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                return false;
+            }
+            let file_name = plugin.file_name();
+            let asm_stem = file_name.trim_end_matches(".dll");
+            !file_name.is_empty() && !is_excluded_player_assembly(asm_stem)
+        })
+        .collect();
+    let selected_plugins = unbound_project::assemblies::select_staged_plugins(
+        eligible_plugins,
+        &graph,
+        &project.profile,
+    );
     let mut plugin_dll_names = Vec::new();
-    for plugin in &plugins {
-        if plugin.compatible_with("Android")
-            && !is_editor_path(&plugin.file)
-            && plugin
-                .file
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-            && let Some(name) = plugin.file.file_name()
-        {
-            let name_str = name.to_string_lossy().into_owned();
-            let asm_stem = name_str.trim_end_matches(".dll");
-            if is_excluded_player_assembly(asm_stem) {
-                continue;
-            }
-            fs::create_dir_all(game_out_dir)?;
-            fs::copy(&plugin.file, game_out_dir.join(&name_str))?;
-            plugin_dll_names.push(name_str.clone());
-            let asm_name = name_str.trim_end_matches(".dll").to_string();
-            let plugin_meta = PathBuf::from(format!("{}.meta", plugin.file.display()));
-            let plugin_guid = fs::read_to_string(&plugin_meta)
-                .ok()
-                .and_then(|t| parse_meta_guid(&t))
-                .map(|g| g.to_string());
-            if !packed_assemblies.iter().any(|a| a.name == asm_name) {
-                packed_assemblies.push(PackedAssembly {
-                    name: asm_name,
-                    pack_path: format!("game/{name_str}"),
-                    plugin_guid,
-                    scripts: Vec::new(),
-                });
-            }
+    for plugin in selected_plugins {
+        let name_str = plugin.file_name().to_string();
+        let asm_name = name_str.trim_end_matches(".dll").to_string();
+        fs::create_dir_all(game_out_dir)?;
+        fs::copy(&plugin.file, game_out_dir.join(&name_str))?;
+        plugin_dll_names.push(name_str.clone());
+        let plugin_meta = PathBuf::from(format!("{}.meta", plugin.file.display()));
+        let plugin_guid = fs::read_to_string(&plugin_meta)
+            .ok()
+            .and_then(|t| parse_meta_guid(&t))
+            .map(|g| g.to_string());
+        if !packed_assemblies.iter().any(|a| a.name == asm_name) {
+            packed_assemblies.push(PackedAssembly {
+                name: asm_name,
+                pack_path: format!("game/{name_str}"),
+                plugin_guid,
+                scripts: Vec::new(),
+            });
         }
     }
 

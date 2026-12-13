@@ -778,6 +778,41 @@ fn one_per_file_name<'p>(
     (plugins, lower)
 }
 
+/// Select one precompiled managed plugin per file name for staging into a Player build, matching
+/// the script assembly graph's selection (highest assembly version first, then asset GUID order
+/// under [`MeasuredFamily::Unity6000_0`]).
+///
+/// When `graph` already resolved a copy for a file name (respecting per-assembly
+/// `defineConstraints`), only copies referenced by `graph` remain eligible for that file name so
+/// the staged player DLL always matches the assembly compiled against.
+pub fn select_staged_plugins<'p>(
+    candidates: impl IntoIterator<Item = &'p Plugin>,
+    graph: &Graph,
+    profile: &Profile,
+) -> Vec<&'p Plugin> {
+    let candidates: Vec<&'p Plugin> = candidates.into_iter().collect();
+    let graph_paths: HashSet<&Path> = graph
+        .assemblies
+        .iter()
+        .flat_map(|asm| asm.plugins.iter().map(PathBuf::as_path))
+        .collect();
+    let graph_names: HashSet<&str> = candidates
+        .iter()
+        .filter(|plugin| graph_paths.contains(plugin.file.as_path()))
+        .map(|plugin| plugin.file_name())
+        .collect();
+    let measured_plugin_ties =
+        profile.version.measured_family() == Some(MeasuredFamily::Unity6000_0);
+    let (kept, _) = one_per_file_name(
+        candidates.into_iter().filter(|plugin| {
+            !graph_names.contains(plugin.file_name()) || graph_paths.contains(plugin.file.as_path())
+        }),
+        measured_plugin_ties,
+        |_, _| {},
+    );
+    kept
+}
+
 /// Keep the original selection if the equal-version group has an unresolved GUID.
 fn select_equal_version<'p>(
     first: &'p Plugin,
@@ -1411,5 +1446,115 @@ mod tests {
             parse_lenient_json("{\"name\": \"X\", \"references\": [\"A\"], \"references\": []}")
                 .unwrap();
         assert_eq!(v.references, ["A"]);
+    }
+
+    #[test]
+    fn select_staged_plugins_prefers_higher_version_then_measured_guid_then_graph_choice() {
+        use crate::{assembly_identity::AssemblyIdentity, plugins::plugin_from_meta};
+        use unbound_compat::UnityVersion;
+
+        let make_plugin = |path: &str, guid_hex: &str, ver: [u16; 4]| {
+            let meta = unbound_yaml::parse_value(&format!(
+                "fileFormatVersion: 2\nguid: {guid_hex}\nPluginImporter:\n  platformData:\n    Any:\n      enabled: 1\n"
+            ))
+            .unwrap();
+            let mut plugin = plugin_from_meta(Path::new(path), path.to_string(), &meta);
+            plugin.identity = Some(AssemblyIdentity {
+                name: Path::new(path)
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                version: ver,
+            });
+            plugin
+        };
+
+        // 1. Higher version wins regardless of discovery order.
+        let low_ver = make_plugin(
+            "Assets/Plugins/Ver.dll",
+            "00000000000000000000000000000001",
+            [1, 0, 0, 0],
+        );
+        let high_ver = make_plugin(
+            "Packages/com.example/Ver.dll",
+            "ffffffffffffffffffffffffffffffff",
+            [2, 0, 0, 0],
+        );
+
+        // 2. Equal-version tie breaks by measured GUID order on 6000.0, keeping first-seen on an
+        //    unmeasured release family.
+        let higher_guid = make_plugin(
+            "Assets/Plugins/Tied.dll",
+            "7b07d1f0000000000000000000000000",
+            [0, 0, 0, 0],
+        );
+        let lower_guid = make_plugin(
+            "Library/PackageCache/com.example/Tied.dll",
+            "700aed09000000000000000000000000",
+            [0, 0, 0, 0],
+        );
+
+        // 3. When the compiled graph explicitly referenced a specific copy (e.g. via
+        //    defineConstraints), staging preserves that exact copy.
+        let graph_copy = make_plugin(
+            "Assets/Plugins/Constrained.dll",
+            "ffffffffffffffffffffffffffffffff",
+            [1, 0, 0, 0],
+        );
+        let other_copy = make_plugin(
+            "Packages/com.example/Constrained.dll",
+            "00000000000000000000000000000001",
+            [2, 0, 0, 0],
+        );
+
+        let graph = Graph {
+            assemblies: vec![ScriptAssembly {
+                name: "Game".into(),
+                asmdef: None,
+                predefined: Some(Predefined::Main),
+                sources: Vec::new(),
+                defines: Vec::new(),
+                references: Vec::new(),
+                plugins: vec![graph_copy.file.clone()],
+                analyzers: Vec::new(),
+                allow_unsafe: false,
+                no_engine_references: false,
+                editor_only: false,
+                net_standard: false,
+                root_namespace: String::new(),
+                response_file: None,
+            }],
+            ..Graph::default()
+        };
+
+        let measured = Profile::for_version(UnityVersion::new(6000, 0, 71)).unwrap();
+        let selected = select_staged_plugins(
+            [
+                &low_ver,
+                &high_ver,
+                &higher_guid,
+                &lower_guid,
+                &other_copy,
+                &graph_copy,
+            ],
+            &graph,
+            &measured,
+        );
+        let paths: Vec<&str> = selected.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "Packages/com.example/Ver.dll",
+                "Library/PackageCache/com.example/Tied.dll",
+                "Assets/Plugins/Constrained.dll",
+            ]
+        );
+
+        let unmeasured = Profile::for_version(UnityVersion::new(6000, 3, 0)).unwrap();
+        let selected_unmeasured =
+            select_staged_plugins([&higher_guid, &lower_guid], &Graph::default(), &unmeasured);
+        assert_eq!(selected_unmeasured.len(), 1);
+        assert_eq!(selected_unmeasured[0].path, "Assets/Plugins/Tied.dll");
     }
 }
