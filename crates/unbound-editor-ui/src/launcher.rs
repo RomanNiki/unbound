@@ -11,9 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use unbound_compat::UnityVersion;
+use unbound_project::editor_archive::{DownloadPlan, DownloadProgress};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -22,10 +28,55 @@ use winit::{
     window::{Window, WindowId},
 };
 
+/// Download page for the .NET 10 Runtime shown when preflight detects .NET 10 is missing.
+pub const DOTNET_DOWNLOAD_URL: &str = "https://dotnet.microsoft.com/en-us/download/dotnet/10.0";
+
 /// Outcome returned when the Unbound Hub window exits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherOutcome {
-    OpenProject(PathBuf),
+    OpenProject {
+        path: PathBuf,
+        unity_override: Option<PathBuf>,
+    },
+}
+
+/// Strips surrounding whitespace and matching quotes (such as from Windows Explorer "Copy as path")
+/// and removes Windows verbatim prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\host\share` -> `\\host\share`).
+pub fn sanitize_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    strip_windows_verbatim(Path::new(unquoted))
+}
+
+/// Removes Windows verbatim UNC prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\host\share` -> `\\host\share`) so stored and spawned paths work cleanly across
+/// Rust, CoreCLR, Roslyn, and Unity APIs.
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(plain) = text.strip_prefix(r"\\?\")
+        && plain.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(plain);
+    }
+    path.to_path_buf()
+}
+
+fn canonical_clean(path: &Path) -> PathBuf {
+    unbound_project::canonical(path)
+        .map(|p| strip_windows_verbatim(&p))
+        .unwrap_or_else(|_| strip_windows_verbatim(path))
 }
 
 /// Built-in templates offered in the `New Project` screen.
@@ -110,6 +161,8 @@ pub struct InstalledEditor {
 pub struct ProjectsStore {
     #[serde(default)]
     pub projects: Vec<ProjectEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_unity_path: Option<PathBuf>,
 }
 
 impl ProjectsStore {
@@ -155,10 +208,17 @@ impl ProjectsStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut store = std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for proj in &mut store.projects {
+            proj.path = strip_windows_verbatim(&proj.path);
+        }
+        if let Some(custom) = &mut store.custom_unity_path {
+            *custom = strip_windows_verbatim(custom);
+        }
+        store
     }
 
     pub fn load_default() -> Self {
@@ -170,9 +230,15 @@ impl ProjectsStore {
             std::fs::create_dir_all(parent)?;
         }
         let body = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, path)?;
+        #[cfg(windows)]
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
         Ok(())
     }
 
@@ -182,8 +248,7 @@ impl ProjectsStore {
 
     /// Inspects `project_dir`, updates or inserts its entry with the current timestamp, and saves.
     pub fn record_opened(&mut self, project_dir: &Path) -> Result<ProjectEntry, String> {
-        let canonical =
-            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let canonical = canonical_clean(project_dir);
         let mut entry = inspect_unity_project(&canonical)?;
         if let Some(existing) = self.projects.iter_mut().find(|p| p.path == canonical) {
             entry.pinned = existing.pinned;
@@ -196,15 +261,13 @@ impl ProjectsStore {
     }
 
     pub fn remove_path(&mut self, project_dir: &Path) {
-        let canonical =
-            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let canonical = canonical_clean(project_dir);
         self.projects
             .retain(|p| p.path != project_dir && p.path != canonical);
     }
 
     pub fn toggle_pin(&mut self, project_dir: &Path) {
-        let canonical =
-            std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+        let canonical = canonical_clean(project_dir);
         if let Some(entry) = self
             .projects
             .iter_mut()
@@ -332,13 +395,13 @@ fn scan_installed_editors_in(
 ) -> Vec<InstalledEditor> {
     let mut found = Vec::new();
     let mut seen_roots = std::collections::HashSet::new();
-    let mut scan_root = |root: &Path, source: &'static str| {
-        let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for dir in hub_dirs {
+        let key = canonical_clean(dir);
         if !seen_roots.insert(key) {
-            return;
+            continue;
         }
-        let Ok(entries) = std::fs::read_dir(root) else {
-            return;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
         };
         for entry in entries.flatten() {
             let p = entry.path();
@@ -348,17 +411,20 @@ fn scan_installed_editors_in(
             {
                 found.push(InstalledEditor {
                     version: ver.to_string(),
-                    path: p,
-                    source,
+                    path: strip_windows_verbatim(&p),
+                    source: "Unity Hub",
                 });
             }
         }
-    };
-
-    for dir in hub_dirs {
-        scan_root(dir, "Unity Hub");
     }
-    scan_root(cache_editors_dir, "Unbound Cache");
+
+    for (ver, root_dir) in unbound_project::editor_archive::cached_versions_in(cache_editors_dir) {
+        found.push(InstalledEditor {
+            version: ver.to_string(),
+            path: strip_windows_verbatim(&root_dir),
+            source: "Unbound Cache",
+        });
+    }
 
     found.sort_by(|a, b| b.version.cmp(&a.version).then_with(|| a.path.cmp(&b.path)));
     found
@@ -1392,6 +1458,50 @@ enum SortMode {
     Name,
 }
 
+/// Optional callback checking whether the required .NET 10 runtime is installed.
+pub type DotnetChecker = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderPickTarget {
+    AddProject,
+    NewProjectLocation,
+    LocateUnity,
+}
+
+enum SetupModal {
+    DotnetMissing {
+        pending_project: Option<PathBuf>,
+        error: String,
+    },
+    CheckingPlan {
+        pending_project: Option<PathBuf>,
+        release: UnityVersion,
+        rx: mpsc::Receiver<Result<DownloadPlan, String>>,
+    },
+    UnityConsent {
+        pending_project: Option<PathBuf>,
+        plan: DownloadPlan,
+        locate_error: Option<String>,
+    },
+    Downloading {
+        pending_project: Option<PathBuf>,
+        release: UnityVersion,
+        plan: DownloadPlan,
+        progress: Arc<Mutex<DownloadProgress>>,
+        cancel: Arc<AtomicBool>,
+        cancelling: bool,
+        last_sample_at: Instant,
+        last_sample_bytes: u64,
+        speed_bps: f64,
+        rx: mpsc::Receiver<Result<PathBuf, (bool, String)>>,
+    },
+    UnityError {
+        pending_project: Option<PathBuf>,
+        release: UnityVersion,
+        message: String,
+    },
+}
+
 /// Interactive state for the Unbound Hub launcher window.
 pub struct LauncherState {
     pub theme: Theme,
@@ -1399,6 +1509,7 @@ pub struct LauncherState {
     pub store: ProjectsStore,
     pub installs: Vec<InstalledEditor>,
     exists_cache: HashMap<PathBuf, bool>,
+    unity_ready_cache: HashMap<PathBuf, bool>,
     section: HubSection,
     sort_mode: SortMode,
     search_query: String,
@@ -1415,30 +1526,37 @@ pub struct LauncherState {
     // Theme JSON path
     custom_theme_path: String,
     status_banner: Option<String>,
+    // Background folder picker + Unity/.NET preflight & download modal
+    dotnet_checker: Option<DotnetChecker>,
+    folder_picker_rx: Option<(FolderPickTarget, mpsc::Receiver<Option<PathBuf>>)>,
+    setup_modal: Option<SetupModal>,
     pub outcome: Option<LauncherOutcome>,
 }
 
 impl LauncherState {
     pub fn new(initial_theme: ThemePreset) -> Self {
+        Self::new_with_dotnet_checker(initial_theme, None)
+    }
+
+    pub fn new_with_dotnet_checker(
+        initial_theme: ThemePreset,
+        dotnet_checker: Option<DotnetChecker>,
+    ) -> Self {
         let mut store = ProjectsStore::load_default();
         store.sort_by_recent();
-        let exists_cache = store
-            .projects
-            .iter()
-            .map(|p| (p.path.clone(), p.exists_on_disk()))
-            .collect();
         let home = unbound_project::install::home();
         let default_loc = if !home.as_os_str().is_empty() && home != Path::new(".") {
             home.join("UnityProjects")
         } else {
             std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
         };
-        Self {
+        let mut state = Self {
             theme: Theme::from_preset(initial_theme),
             theme_dirty: true,
             store,
             installs: detect_installed_editors(),
-            exists_cache,
+            exists_cache: HashMap::new(),
+            unity_ready_cache: HashMap::new(),
             section: HubSection::Projects,
             sort_mode: SortMode::LastOpened,
             search_query: String::new(),
@@ -1455,8 +1573,13 @@ impl LauncherState {
                 .display()
                 .to_string(),
             status_banner: None,
+            dotnet_checker,
+            folder_picker_rx: None,
+            setup_modal: None,
             outcome: None,
-        }
+        };
+        state.refresh_exists_cache();
+        state
     }
 
     pub fn refresh_exists_cache(&mut self) {
@@ -1464,10 +1587,390 @@ impl LauncherState {
         for p in &self.store.projects {
             self.exists_cache.insert(p.path.clone(), p.exists_on_disk());
         }
+        self.refresh_unity_ready_cache();
+    }
+
+    fn refresh_unity_ready_cache(&mut self) {
+        self.unity_ready_cache.clear();
+        let custom = self.store.custom_unity_path.as_deref();
+        for p in &self.store.projects {
+            let ready = check_project_unity_ready(&p.unity_version, custom);
+            self.unity_ready_cache.insert(p.path.clone(), ready);
+        }
+    }
+
+    fn has_active_background_work(&self) -> bool {
+        self.folder_picker_rx.is_some()
+            || matches!(
+                self.setup_modal,
+                Some(SetupModal::CheckingPlan { .. } | SetupModal::Downloading { .. })
+            )
+    }
+
+    fn cancel_background_tasks(&mut self) {
+        if let Some(SetupModal::Downloading { cancel, .. }) = &self.setup_modal {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_folder_pick(&mut self, target: FolderPickTarget, prompt: &str) {
+        if self.folder_picker_rx.is_some() {
+            return;
+        }
+        let prompt = prompt.to_string();
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("unbound-hub-folder-picker".into())
+            .spawn(move || {
+                let picked = pick_folder_native(&prompt);
+                let _ = tx.send(picked);
+            });
+        self.folder_picker_rx = Some((target, rx));
+    }
+
+    fn poll_background_tasks(&mut self) {
+        // 1. Poll non-blocking native folder picker.
+        let mut picker_result = None;
+        if let Some((target, rx)) = &self.folder_picker_rx {
+            match rx.try_recv() {
+                Ok(picked) => picker_result = Some((*target, picked)),
+                Err(mpsc::TryRecvError::Disconnected) => picker_result = Some((*target, None)),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((target, picked)) = picker_result {
+            self.folder_picker_rx = None;
+            if let Some(dir) = picked {
+                let cleaned = strip_windows_verbatim(&dir);
+                match target {
+                    FolderPickTarget::AddProject => {
+                        self.add_path_input = cleaned.display().to_string();
+                        self.add_error = None;
+                    }
+                    FolderPickTarget::NewProjectLocation => {
+                        self.new_location = cleaned.display().to_string();
+                        self.new_error = None;
+                    }
+                    FolderPickTarget::LocateUnity => {
+                        self.apply_located_unity(cleaned);
+                    }
+                }
+            }
+        }
+
+        // 2. Poll plan check or active Unity download.
+        let mut next_modal: Option<Option<SetupModal>> = None;
+        let mut completed_open: Option<PathBuf> = None;
+        let mut banner_update: Option<String> = None;
+        let mut should_refresh_installs = false;
+
+        match &mut self.setup_modal {
+            Some(SetupModal::CheckingPlan {
+                pending_project,
+                release,
+                rx,
+            }) => match rx.try_recv() {
+                Ok(Ok(plan)) => {
+                    if plan.is_empty() {
+                        should_refresh_installs = true;
+                        completed_open = pending_project.clone();
+                        next_modal = Some(None);
+                        if completed_open.is_none() {
+                            banner_update =
+                                Some(format!("Unity {release} files are already ready."));
+                        }
+                    } else {
+                        next_modal = Some(Some(SetupModal::UnityConsent {
+                            pending_project: pending_project.clone(),
+                            plan,
+                            locate_error: None,
+                        }));
+                    }
+                }
+                Ok(Err(message)) => {
+                    next_modal = Some(Some(SetupModal::UnityError {
+                        pending_project: pending_project.clone(),
+                        release: *release,
+                        message,
+                    }));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    next_modal = Some(Some(SetupModal::UnityError {
+                        pending_project: pending_project.clone(),
+                        release: *release,
+                        message: "Background package check stopped unexpectedly.".into(),
+                    }));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            },
+            Some(SetupModal::Downloading {
+                pending_project,
+                release,
+                progress,
+                last_sample_at,
+                last_sample_bytes,
+                speed_bps,
+                rx,
+                ..
+            }) => {
+                // Smooth throughput estimate roughly every 400ms.
+                let now = Instant::now();
+                let elapsed = now.duration_since(*last_sample_at).as_secs_f64();
+                if elapsed >= 0.4 {
+                    let current_bytes = progress
+                        .lock()
+                        .map(|p| p.overall_bytes)
+                        .unwrap_or(*last_sample_bytes);
+                    let delta = current_bytes.saturating_sub(*last_sample_bytes);
+                    let instant_bps = delta as f64 / elapsed;
+                    *speed_bps = if *speed_bps <= 0.0 {
+                        instant_bps
+                    } else {
+                        *speed_bps * 0.65 + instant_bps * 0.35
+                    };
+                    *last_sample_at = now;
+                    *last_sample_bytes = current_bytes;
+                }
+
+                match rx.try_recv() {
+                    Ok(Ok(_data_dir)) => {
+                        should_refresh_installs = true;
+                        completed_open = pending_project.clone();
+                        next_modal = Some(None);
+                        if completed_open.is_none() {
+                            banner_update =
+                                Some(format!("Unity {release} files downloaded and ready."));
+                        }
+                    }
+                    Ok(Err((cancelled, message))) => {
+                        if cancelled {
+                            next_modal = Some(None);
+                            banner_update = Some("Unity download cancelled.".into());
+                        } else {
+                            next_modal = Some(Some(SetupModal::UnityError {
+                                pending_project: pending_project.clone(),
+                                release: *release,
+                                message,
+                            }));
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        next_modal = Some(Some(SetupModal::UnityError {
+                            pending_project: pending_project.clone(),
+                            release: *release,
+                            message: "Download worker stopped unexpectedly.".into(),
+                        }));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(updated) = next_modal {
+            self.setup_modal = updated;
+        }
+        if let Some(msg) = banner_update {
+            self.status_banner = Some(msg);
+        }
+        if should_refresh_installs {
+            self.installs = detect_installed_editors();
+            self.refresh_unity_ready_cache();
+        }
+        if let Some(project_path) = completed_open {
+            self.outcome = Some(LauncherOutcome::OpenProject {
+                path: project_path,
+                unity_override: None,
+            });
+        }
+    }
+
+    fn apply_located_unity(&mut self, picked: PathBuf) {
+        self.apply_located_unity_inner(picked, true);
+    }
+
+    fn apply_located_unity_inner(&mut self, picked: PathBuf, persist: bool) {
+        let cleaned = canonical_clean(&picked);
+        let target_release = match &self.setup_modal {
+            Some(SetupModal::UnityConsent { plan, .. }) => plan.release,
+            Some(SetupModal::UnityError { release, .. }) => *release,
+            _ => default_unity_version(),
+        };
+        match unbound_project::UnityInstall::at(&cleaned, target_release) {
+            Ok(_) => {
+                self.store.custom_unity_path = Some(cleaned.clone());
+                if persist {
+                    let _ = self.store.save_default();
+                }
+                self.installs = detect_installed_editors();
+                self.refresh_unity_ready_cache();
+                let pending = match self.setup_modal.take() {
+                    Some(
+                        SetupModal::UnityConsent {
+                            pending_project, ..
+                        }
+                        | SetupModal::UnityError {
+                            pending_project, ..
+                        },
+                    ) => pending_project,
+                    _ => None,
+                };
+                if let Some(project_path) = pending {
+                    self.outcome = Some(LauncherOutcome::OpenProject {
+                        path: project_path,
+                        unity_override: Some(cleaned),
+                    });
+                } else {
+                    self.status_banner = Some(format!(
+                        "Configured Unity installation at {}",
+                        cleaned.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                match &mut self.setup_modal {
+                    Some(SetupModal::UnityConsent { locate_error, .. }) => {
+                        *locate_error = Some(msg);
+                    }
+                    Some(SetupModal::UnityError { message, .. }) => {
+                        *message = msg;
+                    }
+                    _ => {
+                        self.status_banner = Some(format!("Invalid Unity folder: {msg}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_open_project(&mut self, project_path: PathBuf) {
+        let project_path = canonical_clean(&project_path);
+
+        // 1. Check .NET 10 Runtime availability (fast local check, never blocks).
+        if let Some(checker) = &self.dotnet_checker
+            && let Err(error) = checker()
+        {
+            self.setup_modal = Some(SetupModal::DotnetMissing {
+                pending_project: Some(project_path),
+                error,
+            });
+            return;
+        }
+
+        let (project_ver, profile_release) = resolve_project_versions(&project_path);
+
+        // 2. Check saved custom Unity path first (if configured and valid).
+        if let Some(custom) = self.store.custom_unity_path.clone()
+            && unbound_project::UnityInstall::at(&custom, project_ver).is_ok()
+        {
+            self.outcome = Some(LauncherOutcome::OpenProject {
+                path: project_path,
+                unity_override: Some(custom),
+            });
+            return;
+        }
+
+        // 3. Check standard Hub locations, UNBOUND_UNITY, and complete Unbound cache (non-blocking).
+        match unbound_project::UnityInstall::find_existing(project_ver, profile_release) {
+            Ok(Some(_)) => {
+                self.outcome = Some(LauncherOutcome::OpenProject {
+                    path: project_path,
+                    unity_override: None,
+                });
+            }
+            Ok(None) => {
+                self.start_unity_plan_check(Some(project_path), profile_release);
+            }
+            Err(err) => {
+                self.setup_modal = Some(SetupModal::UnityError {
+                    pending_project: Some(project_path),
+                    release: profile_release,
+                    message: format!("{err:#}"),
+                });
+            }
+        }
+    }
+
+    fn start_unity_plan_check(&mut self, pending_project: Option<PathBuf>, release: UnityVersion) {
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("unbound-hub-unity-plan".into())
+            .spawn(move || {
+                let res = unbound_project::editor_archive::plan_download(release)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+        self.setup_modal = Some(SetupModal::CheckingPlan {
+            pending_project,
+            release,
+            rx,
+        });
+    }
+
+    fn start_unity_download(&mut self, pending_project: Option<PathBuf>, plan: DownloadPlan) {
+        let release = plan.release;
+        let first_label = plan
+            .parts
+            .first()
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| format!("Unity {release} Editor archive"));
+        let first_total = plan.parts.first().and_then(|p| p.size_bytes);
+        let progress = Arc::new(Mutex::new(DownloadProgress {
+            part_index: 0,
+            part_count: plan.parts.len().max(1),
+            part_label: first_label,
+            part_bytes: 0,
+            part_total_bytes: first_total,
+            overall_bytes: 0,
+            overall_total_bytes: plan.total_bytes,
+            unpacked_files: 0,
+            stage: "Starting download".into(),
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let progress_bg = Arc::clone(&progress);
+        let cancel_bg = Arc::clone(&cancel);
+        let _ = std::thread::Builder::new()
+            .name("unbound-hub-unity-download".into())
+            .spawn(move || {
+                let res = unbound_project::editor_archive::fetch_with_progress(
+                    release,
+                    |snapshot| {
+                        if let Ok(mut guard) = progress_bg.lock() {
+                            *guard = snapshot.clone();
+                        }
+                    },
+                    &cancel_bg,
+                )
+                .map_err(|err| {
+                    let cancelled = unbound_project::editor_archive::is_cancelled_error(&err)
+                        || cancel_bg.load(Ordering::Relaxed);
+                    (cancelled, format!("{err:#}"))
+                });
+                let _ = tx.send(res);
+            });
+        let now = Instant::now();
+        self.setup_modal = Some(SetupModal::Downloading {
+            pending_project,
+            release,
+            plan,
+            progress,
+            cancel,
+            cancelling: false,
+            last_sample_at: now,
+            last_sample_bytes: 0,
+            speed_bps: 0.0,
+            rx,
+        });
     }
 
     pub fn ui(&mut self, root_ui: &mut egui::Ui) {
+        self.poll_background_tasks();
         let ctx = root_ui.ctx().clone();
+        if self.has_active_background_work() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if self.theme_dirty {
             self.theme.apply_to_egui(&ctx);
             self.theme_dirty = false;
@@ -1636,6 +2139,11 @@ impl LauncherState {
         // Add Existing Project modal
         if self.add_modal_open {
             self.show_add_modal(&ctx, &theme);
+        }
+
+        // Preflight / Unity Download / .NET 10 setup modal
+        if self.setup_modal.is_some() {
+            self.show_setup_modal(&ctx, &theme);
         }
     }
 
@@ -1821,6 +2329,23 @@ impl LauncherState {
                                                 "Missing",
                                                 true,
                                             );
+                                        } else if !self
+                                            .unity_ready_cache
+                                            .get(&proj.path)
+                                            .copied()
+                                            .unwrap_or(true)
+                                        {
+                                            widgets::pill_badge(
+                                                ui,
+                                                theme.sem_warn_bg,
+                                                theme.sem_warn,
+                                                theme.sem_warn,
+                                                "Setup needed",
+                                                true,
+                                            )
+                                            .on_hover_text(
+                                                "Unity reference files for this version are not installed yet — Unbound will prompt to download or locate them when opening.",
+                                            );
                                         }
                                     });
                                     ui.horizontal(|ui| {
@@ -1931,7 +2456,7 @@ impl LauncherState {
         if let Some(p) = open_target {
             let _ = self.store.record_opened(&p);
             let _ = self.store.save_default();
-            self.outcome = Some(LauncherOutcome::OpenProject(p));
+            self.request_open_project(p);
         }
     }
 
@@ -2102,11 +2627,22 @@ impl LauncherState {
                                     .desired_width(w)
                                     .clip_text(true),
                             );
-                            if ui.button("Browse...").clicked()
-                                && let Some(picked) =
-                                    pick_folder_native("Select Project Parent Folder")
+                            let picker_busy = self.folder_picker_rx.is_some();
+                            if ui
+                                .add_enabled(
+                                    !picker_busy,
+                                    egui::Button::new(if picker_busy {
+                                        "Opening..."
+                                    } else {
+                                        "Browse..."
+                                    }),
+                                )
+                                .clicked()
                             {
-                                self.new_location = picked.display().to_string();
+                                self.start_folder_pick(
+                                    FolderPickTarget::NewProjectLocation,
+                                    "Select Project Parent Folder",
+                                );
                             }
                         });
                         widgets::property_row(ui, theme, "Engine", false, |ui| {
@@ -2118,7 +2654,7 @@ impl LauncherState {
                             );
                         });
                         let preview_path =
-                            PathBuf::from(self.new_location.trim()).join(self.new_name.trim());
+                            sanitize_user_path(&self.new_location).join(self.new_name.trim());
                         let preview_str = preview_path.display().to_string();
                         widgets::property_row(ui, theme, "Target Folder", false, |ui| {
                             ui.add(
@@ -2156,7 +2692,7 @@ impl LauncherState {
                         )
                         .clicked()
                     {
-                        let parent = PathBuf::from(self.new_location.trim());
+                        let parent = sanitize_user_path(&self.new_location);
                         match scaffold_project(
                             &parent,
                             &self.new_name,
@@ -2166,7 +2702,8 @@ impl LauncherState {
                             Ok(created) => {
                                 let _ = self.store.record_opened(&created);
                                 let _ = self.store.save_default();
-                                self.outcome = Some(LauncherOutcome::OpenProject(created));
+                                self.refresh_exists_cache();
+                                self.request_open_project(created);
                             }
                             Err(e) => {
                                 self.new_error = Some(e.to_string());
@@ -2181,6 +2718,7 @@ impl LauncherState {
     }
 
     fn show_installs(&mut self, ui: &mut Ui, theme: &Theme) {
+        let picker_busy = self.folder_picker_rx.is_some();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Detected Installs & Cached Releases")
@@ -2189,19 +2727,171 @@ impl LauncherState {
                     .color(theme.text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if ui.button("Refresh").clicked() {
                     self.installs = detect_installed_editors();
+                    self.refresh_unity_ready_cache();
+                }
+                if ui
+                    .add_enabled(
+                        !picker_busy,
+                        egui::Button::new(if picker_busy {
+                            "Opening..."
+                        } else {
+                            "Locate Existing Unity..."
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.start_folder_pick(
+                        FolderPickTarget::LocateUnity,
+                        "Select Unity Editor Installation Folder",
+                    );
                 }
             });
         });
         ui.add_space(10.0);
+
+        // Optional user-configured custom Unity path.
+        let mut clear_custom = false;
+        if let Some(custom_path) = self.store.custom_unity_path.clone() {
+            let valid = unbound_project::install::data_dir(&custom_path).is_some();
+            egui::Frame::NONE
+                .fill(theme.panel_alt)
+                .stroke(Stroke::new(
+                    1.0,
+                    if valid { theme.border } else { theme.sem_err },
+                ))
+                .corner_radius(theme.corner_radius())
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Custom Unity Installation")
+                                .size(13.0)
+                                .strong()
+                                .color(theme.text),
+                        );
+                        widgets::pill_badge(
+                            ui,
+                            if valid {
+                                theme.elevated
+                            } else {
+                                theme.sem_err_bg
+                            },
+                            if valid { theme.text_2 } else { theme.sem_err },
+                            if valid { theme.border } else { theme.sem_err },
+                            if valid { "Custom Path" } else { "Invalid" },
+                            true,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear").clicked() {
+                                clear_custom = true;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(custom_path.display().to_string())
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(theme.text_3),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+        if clear_custom {
+            self.store.custom_unity_path = None;
+            let _ = self.store.save_default();
+            self.refresh_unity_ready_cache();
+        }
+
+        // Offer a one-click download when no 6000.0 release is detected.
+        let default_release = default_unity_version();
+        let default_family_prefix = format!("{}.{}.", default_release.major, default_release.minor);
+        let has_default_install = self
+            .installs
+            .iter()
+            .any(|i| i.version.starts_with(&default_family_prefix))
+            || self
+                .store
+                .custom_unity_path
+                .as_deref()
+                .is_some_and(|p| unbound_project::install::data_dir(p).is_some());
+        if !has_default_install {
+            egui::Frame::NONE
+                .fill(theme.panel_alt)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(theme.corner_radius())
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        widgets::icon_widget(ui, 20.0, IconKind::Download, theme.sem_play);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("Unity {default_release} Reference Files"))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme.text),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "No Unity 6000.0 installation was detected. Unbound reads Unity's reference assemblies, built-in packages, and default shaders (read-only; the Unity Editor is never executed).",
+                                    )
+                                    .size(11.5)
+                                    .color(theme.text_2),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Download Unity {default_release} Files"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme.sem_play)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .clicked()
+                        {
+                            self.start_unity_plan_check(None, default_release);
+                        }
+                        if ui
+                            .add_enabled(!picker_busy, egui::Button::new("Locate Existing Unity..."))
+                            .clicked()
+                        {
+                            self.start_folder_pick(
+                                FolderPickTarget::LocateUnity,
+                                "Select Unity Editor Installation Folder",
+                            );
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
+
         if self.installs.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No local Unity Hub installs or cached Unbound reference releases detected.",
-                )
-                .color(theme.text_2),
-            );
+            if has_default_install {
+                ui.label(
+                    RichText::new(
+                        "No Unity Hub installs or cached Unbound reference releases detected.",
+                    )
+                    .color(theme.text_2),
+                );
+            }
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2230,11 +2920,14 @@ impl LauncherState {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.label(
-                                        RichText::new(inst.path.display().to_string())
-                                            .size(10.5)
-                                            .monospace()
-                                            .color(theme.text_3),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(inst.path.display().to_string())
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(theme.text_3),
+                                        )
+                                        .truncate(),
                                     );
                                 },
                             );
@@ -2312,64 +3005,764 @@ impl LauncherState {
 
     fn show_add_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
         let mut open = self.add_modal_open;
-        egui::Window::new("Add Project from Disk")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
+        let picker_busy = self.folder_picker_rx.is_some();
+        let mut trigger_browse = false;
+        let mut add_only = false;
+        let mut add_and_open = false;
+
+        let screen = ctx.viewport_rect();
+        egui::Area::new(egui::Id::NULL.with("hub_add_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if theme.dark_mode { 160 } else { 85 }),
+                );
+                if resp.clicked() {
+                    open = false;
+                }
+            });
+
+        let modal_w = (screen.width() - 64.0).clamp(360.0, 480.0);
+        egui::Area::new(egui::Id::NULL.with("hub_add_modal_dialog"))
+            .order(egui::Order::Tooltip)
+            .fade_in(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.label(
-                    RichText::new("Select a folder containing Assets/ and ProjectSettings/:")
-                        .size(11.5)
-                        .color(theme.text_2),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.add_path_input).desired_width(340.0),
-                    );
-                    if ui.button("Browse...").clicked()
-                        && let Some(picked) = pick_folder_native("Add Existing Unity Project")
-                    {
-                        self.add_path_input = picked.display().to_string();
-                    }
-                });
-                if let Some(err) = &self.add_error {
-                    ui.add_space(6.0);
-                    ui.colored_label(theme.sem_err, err);
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Add Project").clicked() {
-                        let p = PathBuf::from(self.add_path_input.trim());
-                        match self.store.record_opened(&p) {
-                            Ok(_) => {
-                                let _ = self.store.save_default();
-                                self.add_modal_open = false;
-                                self.add_error = None;
+                egui::Frame::NONE
+                    .fill(theme.elevated)
+                    .stroke(Stroke::new(1.0, theme.border_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if theme.dark_mode { 180 } else { 70 }),
+                    })
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Add Project from Disk")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(theme.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Select a folder containing Assets/ and ProjectSettings/:",
+                            )
+                            .size(11.5)
+                            .color(theme.text_2),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let input_w = (modal_w - 104.0).max(180.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.add_path_input)
+                                    .desired_width(input_w),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !picker_busy,
+                                    egui::Button::new(if picker_busy {
+                                        "Opening..."
+                                    } else {
+                                        "Browse..."
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                trigger_browse = true;
                             }
-                            Err(e) => {
-                                self.add_error = Some(e);
-                            }
+                        });
+                        if let Some(err) = &self.add_error {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err).size(11.5).color(theme.sem_err),
+                                )
+                                .wrap(),
+                            );
                         }
-                    }
-                    if ui.button("Add & Open").clicked() {
-                        let p = PathBuf::from(self.add_path_input.trim());
-                        match self.store.record_opened(&p) {
-                            Ok(entry) => {
-                                let _ = self.store.save_default();
-                                self.add_modal_open = false;
-                                self.outcome = Some(LauncherOutcome::OpenProject(entry.path));
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spacing_mut().button_padding = vec2(12., 6.);
+                            if ui.button("Add Project").clicked() {
+                                add_only = true;
                             }
-                            Err(e) => {
-                                self.add_error = Some(e);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Add & Open")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(theme.sem_play)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(theme.small_radius()),
+                                )
+                                .clicked()
+                            {
+                                add_and_open = true;
                             }
-                        }
-                    }
-                });
+                        });
+                    });
             });
         self.add_modal_open = open;
+
+        if trigger_browse {
+            self.start_folder_pick(FolderPickTarget::AddProject, "Add Existing Unity Project");
+        }
+        if add_only || add_and_open {
+            let p = sanitize_user_path(&self.add_path_input);
+            match self.store.record_opened(&p) {
+                Ok(entry) => {
+                    let _ = self.store.save_default();
+                    self.refresh_exists_cache();
+                    self.add_modal_open = false;
+                    self.add_error = None;
+                    if add_and_open {
+                        self.request_open_project(entry.path);
+                    }
+                }
+                Err(e) => {
+                    self.add_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn show_setup_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
+        enum ModalAction {
+            None,
+            Dismiss,
+            OpenDotnetUrl,
+            RecheckDotnet(Option<PathBuf>),
+            StartDownload(Option<PathBuf>, DownloadPlan),
+            LocateUnity,
+            CancelDownload,
+            RetryPlan(Option<PathBuf>, UnityVersion),
+        }
+
+        let picker_busy = self.folder_picker_rx.is_some();
+        let mut action = ModalAction::None;
+
+        let title = match self.setup_modal.as_ref() {
+            Some(SetupModal::DotnetMissing { .. }) => ".NET 10 Runtime Required".to_string(),
+            Some(SetupModal::CheckingPlan { release, .. }) => {
+                format!("Checking Unity {release} Packages")
+            }
+            Some(SetupModal::UnityConsent { plan, .. }) => {
+                format!("Unity {} Files Required", plan.release)
+            }
+            Some(SetupModal::Downloading { release, .. }) => {
+                format!("Downloading Unity {release} Files")
+            }
+            Some(SetupModal::UnityError { .. }) => "Unity Setup Error".to_string(),
+            None => return,
+        };
+
+        let screen = ctx.viewport_rect();
+        egui::Area::new(egui::Id::NULL.with("hub_setup_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(if theme.dark_mode { 160 } else { 85 }),
+                );
+            });
+
+        let modal_w = (screen.width() - 64.0).clamp(380.0, 540.0);
+        egui::Area::new(egui::Id::NULL.with("hub_setup_modal_dialog"))
+            .order(egui::Order::Tooltip)
+            .fade_in(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.elevated)
+                    .stroke(Stroke::new(1.0, theme.border_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if theme.dark_mode { 180 } else { 70 }),
+                    })
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.label(
+                            RichText::new(&title)
+                                .size(16.0)
+                                .strong()
+                                .color(theme.text),
+                        );
+                        ui.add_space(10.0);
+                        match self.setup_modal.as_mut() {
+                Some(SetupModal::DotnetMissing {
+                    pending_project,
+                    error,
+                }) => {
+                    ui.horizontal(|ui| {
+                        widgets::icon_widget(ui, 20.0, IconKind::Warning, theme.sem_warn);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Unbound requires the .NET 10 Runtime to compile and run Unity C# scripts.",
+                                )
+                                .size(13.0)
+                                .strong()
+                                .color(theme.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(theme.small_radius())
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(DOTNET_DOWNLOAD_URL)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(theme.sem_prefab),
+                            );
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error.as_str()).size(11.0).color(theme.text_3),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().button_padding = vec2(12., 6.);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open Download Page")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme.sem_play)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .clicked()
+                        {
+                            action = ModalAction::OpenDotnetUrl;
+                        }
+                        if ui.button("Re-check").clicked() {
+                            action = ModalAction::RecheckDotnet(pending_project.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = ModalAction::Dismiss;
+                        }
+                    });
+                }
+                Some(SetupModal::CheckingPlan { release, .. }) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("Checking Unity {release} packages..."))
+                                .size(13.0)
+                                .color(theme.text),
+                        );
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding = vec2(12., 6.);
+                        if ui.button("Cancel").clicked() {
+                            action = ModalAction::Dismiss;
+                        }
+                    });
+                }
+                Some(SetupModal::UnityConsent {
+                    pending_project,
+                    plan,
+                    locate_error,
+                }) => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Unbound reads Unity's reference assemblies, built-in packages, resources, and default shaders (read-only; the Unity Editor is never executed).",
+                            )
+                            .size(12.5)
+                            .color(theme.text_2),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(theme.small_radius())
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Packages to download")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme.text_3),
+                            );
+                            ui.add_space(6.0);
+                            for part in &plan.parts {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&part.label).size(12.0).color(theme.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let sz = part
+                                                .size_bytes
+                                                .map(format_bytes)
+                                                .unwrap_or_else(|| "Unknown size".into());
+                                            ui.label(
+                                                RichText::new(sz)
+                                                    .size(11.5)
+                                                    .monospace()
+                                                    .color(theme.text_2),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                            if let Some(total) = plan.total_bytes
+                                && total > 0
+                            {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Total download")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme.text),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format_bytes(total))
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(theme.text),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Cache destination")
+                                    .size(10.5)
+                                    .color(theme.text_3),
+                            );
+                            let dest_str = plan.target_dir.display().to_string();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&dest_str)
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(theme.text_2),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Unity's files are downloaded directly from Unity's servers and remain subject to Unity's terms.",
+                            )
+                            .size(11.0)
+                            .color(theme.text_3),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(err) = locate_error {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err.as_str()).size(11.5).color(theme.sem_err),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().button_padding = vec2(12., 6.);
+                        let primary_label = if pending_project.is_some() {
+                            "Download & Open"
+                        } else {
+                            "Download Files"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(primary_label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme.sem_play)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .clicked()
+                        {
+                            action =
+                                ModalAction::StartDownload(pending_project.clone(), plan.clone());
+                        }
+                        if ui
+                            .add_enabled(
+                                !picker_busy,
+                                egui::Button::new(if picker_busy {
+                                    "Opening..."
+                                } else {
+                                    "Locate Existing Unity..."
+                                }),
+                            )
+                            .clicked()
+                        {
+                            action = ModalAction::LocateUnity;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = ModalAction::Dismiss;
+                        }
+                    });
+                }
+                Some(SetupModal::Downloading {
+                    plan,
+                    progress,
+                    cancelling,
+                    speed_bps,
+                    ..
+                }) => {
+                    let snap = progress.lock().ok().map(|p| p.clone());
+                    let (
+                        part_idx,
+                        part_count,
+                        part_label,
+                        overall_bytes,
+                        overall_total,
+                        unpacked,
+                        stage,
+                    ) = match snap {
+                        Some(p) => (
+                            p.part_index + 1,
+                            p.part_count.max(1),
+                            p.part_label,
+                            p.overall_bytes,
+                            p.overall_total_bytes,
+                            p.unpacked_files,
+                            p.stage,
+                        ),
+                        None => (
+                            1,
+                            plan.parts.len().max(1),
+                            format!("Unity {} Editor archive", plan.release),
+                            0,
+                            plan.total_bytes,
+                            0,
+                            "Downloading".into(),
+                        ),
+                    };
+
+                    ui.label(
+                        RichText::new(format!("{stage} {part_label} ({part_idx}/{part_count})"))
+                            .size(12.5)
+                            .strong()
+                            .color(theme.text),
+                    );
+                    ui.add_space(10.0);
+
+                    if let Some(total) = overall_total.filter(|&t| t > 0) {
+                        let frac = (overall_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_height(18.0)
+                                .fill(theme.sem_play)
+                                .corner_radius(theme.small_radius())
+                                .text(format!("{:.0}%", frac * 100.0)),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Streaming archive...")
+                                    .size(11.5)
+                                    .color(theme.text_2),
+                            );
+                        });
+                    }
+                    ui.add_space(10.0);
+
+                    let mut stats = Vec::new();
+                    if let Some(total) = overall_total.filter(|&t| t > 0) {
+                        stats.push(format!(
+                            "{} / {}",
+                            format_bytes(overall_bytes),
+                            format_bytes(total)
+                        ));
+                    } else {
+                        stats.push(format_bytes(overall_bytes));
+                    }
+                    if *speed_bps >= 1024.0 {
+                        stats.push(format_speed(*speed_bps));
+                    }
+                    stats.push(format!("{unpacked} files unpacked"));
+
+                    ui.label(
+                        RichText::new(stats.join("  ·  "))
+                            .size(11.5)
+                            .monospace()
+                            .color(theme.text_2),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(plan.target_dir.display().to_string())
+                                .size(10.5)
+                                .monospace()
+                                .color(theme.text_3),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().button_padding = vec2(12., 6.);
+                        if ui
+                            .add_enabled(
+                                !*cancelling,
+                                egui::Button::new(if *cancelling {
+                                    "Cancelling..."
+                                } else {
+                                    "Cancel"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            action = ModalAction::CancelDownload;
+                        }
+                    });
+                }
+                Some(SetupModal::UnityError {
+                    pending_project,
+                    release,
+                    message,
+                }) => {
+                    ui.horizontal(|ui| {
+                        widgets::icon_widget(ui, 20.0, IconKind::Error, theme.sem_err);
+                        ui.label(
+                            RichText::new(format!("Could not prepare Unity {release} files"))
+                                .size(13.0)
+                                .strong()
+                                .color(theme.text),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(theme.panel_alt)
+                        .stroke(Stroke::new(1.0, theme.border))
+                        .corner_radius(theme.small_radius())
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(message.as_str())
+                                        .size(11.5)
+                                        .color(theme.sem_err),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().button_padding = vec2(12., 6.);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Retry")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme.sem_play)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .clicked()
+                        {
+                            action = ModalAction::RetryPlan(pending_project.clone(), *release);
+                        }
+                        if ui
+                            .add_enabled(
+                                !picker_busy,
+                                egui::Button::new(if picker_busy {
+                                    "Opening..."
+                                } else {
+                                    "Locate Existing Unity..."
+                                }),
+                            )
+                            .clicked()
+                        {
+                            action = ModalAction::LocateUnity;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = ModalAction::Dismiss;
+                        }
+                    });
+                }
+                None => {}
+                        }
+                    });
+            });
+
+        match action {
+            ModalAction::None => {}
+            ModalAction::Dismiss => {
+                self.setup_modal = None;
+            }
+            ModalAction::OpenDotnetUrl => {
+                open_url_in_browser(DOTNET_DOWNLOAD_URL);
+            }
+            ModalAction::RecheckDotnet(pending_project) => {
+                let check = self
+                    .dotnet_checker
+                    .as_ref()
+                    .map(|f| f())
+                    .unwrap_or_else(|| Ok(PathBuf::new()));
+                match check {
+                    Ok(_) => {
+                        self.setup_modal = None;
+                        if let Some(project_path) = pending_project {
+                            self.request_open_project(project_path);
+                        }
+                    }
+                    Err(error) => {
+                        self.setup_modal = Some(SetupModal::DotnetMissing {
+                            pending_project,
+                            error,
+                        });
+                    }
+                }
+            }
+            ModalAction::StartDownload(pending_project, plan) => {
+                self.start_unity_download(pending_project, plan);
+            }
+            ModalAction::LocateUnity => {
+                self.start_folder_pick(
+                    FolderPickTarget::LocateUnity,
+                    "Select Unity Editor Installation Folder",
+                );
+            }
+            ModalAction::CancelDownload => {
+                if let Some(SetupModal::Downloading {
+                    cancel, cancelling, ..
+                }) = &mut self.setup_modal
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                    *cancelling = true;
+                }
+            }
+            ModalAction::RetryPlan(pending_project, release) => {
+                self.start_unity_plan_check(pending_project, release);
+            }
+        }
+    }
+}
+
+fn default_unity_version() -> UnityVersion {
+    unbound_compat::DEFAULT_RELEASE
+        .parse()
+        .expect("DEFAULT_RELEASE is a valid UnityVersion")
+}
+
+fn resolve_project_versions(project_dir: &Path) -> (UnityVersion, UnityVersion) {
+    let project_ver = read_project_version(project_dir)
+        .and_then(|v| v.parse::<UnityVersion>().ok())
+        .unwrap_or_else(default_unity_version);
+    let profile_release = unbound_compat::Profile::for_version(project_ver)
+        .map(|p| p.release())
+        .unwrap_or_else(|_| default_unity_version());
+    (project_ver, profile_release)
+}
+
+fn check_project_unity_ready(unity_version: &str, custom_unity: Option<&Path>) -> bool {
+    let project_ver = unity_version
+        .parse::<UnityVersion>()
+        .unwrap_or_else(|_| default_unity_version());
+    if let Some(custom) = custom_unity
+        && unbound_project::UnityInstall::at(custom, project_ver).is_ok()
+    {
+        return true;
+    }
+    let profile_release = unbound_compat::Profile::for_version(project_ver)
+        .map(|p| p.release())
+        .unwrap_or_else(|_| default_unity_version());
+    unbound_project::UnityInstall::find_existing(project_ver, profile_release)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1e3)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_speed(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1e6 {
+        format!("{:.1} MB/s", bytes_per_sec / 1e6)
+    } else if bytes_per_sec >= 1e3 {
+        format!("{:.0} KB/s", bytes_per_sec / 1e3)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
     }
 }
 
@@ -2398,12 +3791,67 @@ fn pin_star_button(ui: &mut Ui, theme: &Theme, pinned: bool) -> egui::Response {
 }
 
 fn pick_folder_native(prompt: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::{
+            Win32::{
+                Foundation::RPC_E_CHANGED_MODE,
+                System::Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+                    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                },
+                UI::Shell::{
+                    FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
+                    IFileOpenDialog, SIGDN_FILESYSPATH,
+                },
+            },
+            core::HSTRING,
+        };
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let need_uninit = hr.is_ok();
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            // Declared before all COM interfaces so Rust drops `dialog` and `item` before
+            // `CoUninitialize` runs on every return path (success, cancel, or error).
+            let _com_guard = ComGuard(need_uninit);
+
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            let title = HSTRING::from(prompt);
+            let _ = dialog.SetTitle(&title);
+            if dialog.Show(None).is_err() {
+                return None;
+            }
+            let item = dialog.GetResult().ok()?;
+            let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path_str = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+            let s = path_str?;
+            if s.is_empty() {
+                None
+            } else {
+                Some(sanitize_user_path(&s))
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "POSIX path of (choose folder with prompt \"{}\")",
-            prompt.replace('"', "")
-        );
+        let escaped = prompt.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!("POSIX path of (choose folder with prompt \"{escaped}\")");
         let out = std::process::Command::new("osascript")
             .args(["-e", &script])
             .output()
@@ -2418,22 +3866,62 @@ fn pick_folder_native(prompt: &str) -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        let out = std::process::Command::new("zenity")
+        match std::process::Command::new("zenity")
             .args(["--file-selection", "--directory", "--title", prompt])
             .output()
-            .ok()?;
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(PathBuf::from(s));
+                    }
+                }
+                None
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let start = unbound_project::install::home();
+                let out = std::process::Command::new("kdialog")
+                    .arg("--getexistingdirectory")
+                    .arg(start)
+                    .args(["--title", prompt])
+                    .output()
+                    .ok()?;
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(PathBuf::from(s));
+                    }
+                }
+                None
+            }
+            Err(_) => None,
         }
-        None
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = prompt;
         None
+    }
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
     }
 }
 
@@ -2473,20 +3961,32 @@ fn reveal_in_file_manager(path: &Path) {
 }
 
 /// Options for running the standalone Unbound Hub launcher window.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LauncherOptions {
     pub initial_theme: ThemePreset,
     pub screenshot: Option<PathBuf>,
     pub frames: Option<u32>,
+    /// Optional runtime checker invoked before opening a project (wired to `unbound_host::dotnet_root`).
+    pub dotnet_checker: Option<DotnetChecker>,
 }
 
 /// Runs the standalone native GPU Unbound Hub window and returns the chosen project (if any).
 pub fn run_launcher(options: LauncherOptions) -> Result<Option<LauncherOutcome>> {
+    let state = LauncherState::new_with_dotnet_checker(
+        options.initial_theme,
+        options.dotnet_checker.clone(),
+    );
+    run_launcher_with_state(options, state)
+}
+
+fn run_launcher_with_state(
+    options: LauncherOptions,
+    state: LauncherState,
+) -> Result<Option<LauncherOutcome>> {
     let event_loop = EventLoop::new().context("creating Unbound Hub event loop")?;
-    let initial_theme = options.initial_theme;
     let mut app = LauncherWindowApp {
         options,
-        state: LauncherState::new(initial_theme),
+        state,
         ctx: egui::Context::default(),
         window: None,
         winit_state: None,
@@ -2494,6 +3994,7 @@ pub fn run_launcher(options: LauncherOptions) -> Result<Option<LauncherOutcome>>
         frame_count: 0,
         screenshot_saved: false,
         next_repaint: Some(Instant::now()),
+        exiting: false,
         error: None,
     };
     event_loop
@@ -2524,10 +4025,16 @@ struct LauncherWindowApp {
     frame_count: u32,
     screenshot_saved: bool,
     next_repaint: Option<Instant>,
+    exiting: bool,
     error: Option<anyhow::Error>,
 }
 
 impl LauncherWindowApp {
+    fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.exiting = true;
+        event_loop.exit();
+    }
+
     fn init_gpu(&mut self, window: Arc<Window>) -> Result<()> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
@@ -2539,6 +4046,14 @@ impl LauncherWindowApp {
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
+        .or_else(|_| {
+            pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+        })
         .context("requesting GPU adapter for Unbound Hub")?;
         let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("unbound hub device"),
@@ -2590,6 +4105,9 @@ impl LauncherWindowApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        if self.exiting {
+            return;
+        }
         let (Some(window), Some(ws), Some(gpu)) = (
             self.window.clone(),
             self.winit_state.as_mut(),
@@ -2599,7 +4117,7 @@ impl LauncherWindowApp {
         };
 
         let raw_input = ws.take_egui_input(&window);
-        let full_output = self.ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.ctx.run_ui(raw_input, |ui| {
             self.state.ui(ui);
         });
         ws.handle_platform_output(&window, full_output.platform_output);
@@ -2694,6 +4212,7 @@ impl LauncherWindowApp {
         for id in &full_output.textures_delta.free {
             gpu.renderer.free_texture(id);
         }
+        full_output.textures_delta.clear();
 
         let repaint_after = full_output
             .viewport_output
@@ -2718,17 +4237,16 @@ impl LauncherWindowApp {
             && (self.options.screenshot.is_none() || self.screenshot_saved);
 
         if self.state.outcome.is_some() || finished_frames {
-            self.gpu = None;
-            self.winit_state = None;
-            self.window = None;
-            event_loop.exit();
+            // Defer dropping `gpu`, `winit_state`, and `window` until `ApplicationHandler::exiting`
+            // so Windows never calls `DestroyWindow` re-entrantly inside `WM_PAINT`.
+            self.request_exit(event_loop);
         }
     }
 }
 
 impl ApplicationHandler for LauncherWindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.exiting || self.window.is_some() {
             return;
         }
         let attrs = Window::default_attributes()
@@ -2739,7 +4257,7 @@ impl ApplicationHandler for LauncherWindowApp {
             Ok(w) => Arc::new(w),
             Err(e) => {
                 self.error = Some(anyhow::anyhow!("creating Unbound Hub window: {e}"));
-                event_loop.exit();
+                self.request_exit(event_loop);
                 return;
             }
         };
@@ -2754,22 +4272,22 @@ impl ApplicationHandler for LauncherWindowApp {
         self.winit_state = Some(ws);
         if let Err(e) = self.init_gpu(window.clone()) {
             self.error = Some(e);
-            event_loop.exit();
+            self.request_exit(event_loop);
             return;
         }
         self.window = Some(window);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.exiting {
+            return;
+        }
         if let (Some(w), Some(ws)) = (self.window.as_ref(), self.winit_state.as_mut()) {
             let _ = ws.on_window_event(w, &event);
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.gpu = None;
-                self.winit_state = None;
-                self.window = None;
-                event_loop.exit();
+                self.request_exit(event_loop);
             }
             WindowEvent::Focused(true) => {
                 self.state.refresh_exists_cache();
@@ -2810,6 +4328,16 @@ impl ApplicationHandler for LauncherWindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.exiting {
+            return;
+        }
+        if self.state.has_active_background_work() {
+            let poll_at = Instant::now() + Duration::from_millis(100);
+            self.next_repaint = Some(match self.next_repaint {
+                Some(existing) => existing.min(poll_at),
+                None => poll_at,
+            });
+        }
         if let Some(deadline) = self.next_repaint {
             let now = Instant::now();
             if now >= deadline {
@@ -2825,10 +4353,42 @@ impl ApplicationHandler for LauncherWindowApp {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.state.cancel_background_tasks();
+        // Drop wgpu Surface before egui_winit::State and winit::Window, all on the main thread
+        // outside `window_event` (`WM_PAINT` / `WM_CLOSE`).
+        self.gpu = None;
+        self.winit_state = None;
+        self.window = None;
+    }
 }
 
 fn capture_hub_png(
     gpu: &mut LauncherGpu,
+    tris: &[egui::ClippedPrimitive],
+    screen_desc: &egui_wgpu::ScreenDescriptor,
+    bg: Color32,
+    path: &Path,
+) {
+    capture_hub_png_with_device(
+        &gpu.device,
+        &gpu.queue,
+        gpu.format,
+        &mut gpu.renderer,
+        tris,
+        screen_desc,
+        bg,
+        path,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_hub_png_with_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    renderer: &mut egui_wgpu::Renderer,
     tris: &[egui::ClippedPrimitive],
     screen_desc: &egui_wgpu::ScreenDescriptor,
     bg: Color32,
@@ -2841,32 +4401,28 @@ fn capture_hub_png(
         height: h,
         depth_or_array_layers: 1,
     };
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("unbound hub capture"),
         size: extent,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: gpu.format,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     let row_bytes = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("unbound hub capture buf"),
         size: u64::from(row_bytes) * u64::from(h),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut enc = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("unbound hub capture enc"),
-        });
-    let mut submits =
-        gpu.renderer
-            .update_buffers(&gpu.device, &gpu.queue, &mut enc, tris, screen_desc);
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("unbound hub capture enc"),
+    });
+    let mut submits = renderer.update_buffers(device, queue, &mut enc, tris, screen_desc);
     {
         let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("unbound hub capture pass"),
@@ -2889,8 +4445,7 @@ fn capture_hub_png(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        gpu.renderer
-            .render(&mut pass.forget_lifetime(), tris, screen_desc);
+        renderer.render(&mut pass.forget_lifetime(), tris, screen_desc);
     }
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -2910,16 +4465,16 @@ fn capture_hub_png(
         extent,
     );
     submits.push(enc.finish());
-    gpu.queue.submit(submits);
+    queue.submit(submits);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     if let Ok(Ok(())) = rx.recv() {
         if let Ok(mapped) = buf.slice(..).get_mapped_range() {
             let is_bgra = matches!(
-                gpu.format,
+                format,
                 wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
             );
             let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -2994,13 +4549,41 @@ mod tests {
         store.sort_by_recent();
         store.save_to(&store_path).unwrap();
 
+        // Repeated save_to overwrites cleanly (including on Windows) and persists custom_unity_path.
+        store.custom_unity_path = Some(PathBuf::from(r"\\?\C:\Unity\6000.0.71f1"));
+        store.save_to(&store_path).unwrap();
+
         let loaded = ProjectsStore::load_from(&store_path);
         assert_eq!(loaded.projects.len(), 2);
         assert!(loaded.projects[0].pinned);
         assert_eq!(loaded.projects[0].name, "AlphaGame");
         assert_eq!(loaded.projects[1].render_pipeline, "URP");
+        assert_eq!(
+            loaded.custom_unity_path,
+            Some(PathBuf::from(r"C:\Unity\6000.0.71f1"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_user_path_strips_quotes_and_windows_verbatim_prefixes() {
+        assert_eq!(
+            sanitize_user_path(r#"  "C:\Users\Dev\My Project"  "#),
+            PathBuf::from(r"C:\Users\Dev\My Project")
+        );
+        assert_eq!(
+            sanitize_user_path(r"'/tmp/demo'"),
+            PathBuf::from("/tmp/demo")
+        );
+        assert_eq!(
+            sanitize_user_path(r"\\?\C:\Projects\Demo"),
+            PathBuf::from(r"C:\Projects\Demo")
+        );
+        assert_eq!(
+            sanitize_user_path(r"\\?\UNC\server\share\Demo"),
+            PathBuf::from(r"\\server\share\Demo")
+        );
     }
 
     #[test]
@@ -3053,7 +4636,10 @@ mod tests {
         std::fs::create_dir_all(hub_a.join("6000.0.71f1")).unwrap();
         std::fs::create_dir_all(hub_a.join(".hidden")).unwrap();
         std::fs::create_dir_all(hub_b.join("6000.1.0f1")).unwrap();
-        std::fs::create_dir_all(cache.join("6000.0.50f1")).unwrap();
+        // Real cache layout: `<cache>/editors/v3/<release>/.complete`.
+        let cached_rel = cache.join("v3/6000.0.50f1");
+        std::fs::create_dir_all(&cached_rel).unwrap();
+        std::fs::write(cached_rel.join(".complete"), b"").unwrap();
 
         let editors =
             scan_installed_editors_in(&[hub_a.clone(), hub_a.clone(), hub_b.clone()], &cache);
@@ -3069,7 +4655,336 @@ mod tests {
                 ("6000.0.50f1", "Unbound Cache"),
             ]
         );
+        assert!(!editors.iter().any(|e| e.version == "v3"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_opens_dotnet_missing_modal_when_runtime_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-hub-dotnet-preflight-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = scaffold_project(&dir, "Demo", "6000.0.71f1", ProjectTemplate::Empty).unwrap();
+
+        let checker: DotnetChecker = Arc::new(|| Err("no .NET 10 runtime found".into()));
+        let mut state = LauncherState::new_with_dotnet_checker(ThemePreset::Noir, Some(checker));
+        state.request_open_project(proj.clone());
+
+        assert!(state.outcome.is_none());
+        assert!(matches!(
+            state.setup_modal,
+            Some(SetupModal::DotnetMissing { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locate_unity_validates_and_sets_override_outcome() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-hub-locate-unity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = scaffold_project(&dir, "Demo", "6000.0.71f1", ProjectTemplate::Empty).unwrap();
+        let bad_dir = dir.join("not-unity");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let good_unity = dir.join("Unity6000");
+        std::fs::create_dir_all(good_unity.join("Editor/Data/Managed")).unwrap();
+        std::fs::create_dir_all(good_unity.join("Editor/Data/Resources")).unwrap();
+
+        let release: UnityVersion = "6000.0.71f1".parse().unwrap();
+        let mut state = LauncherState::new(ThemePreset::Noir);
+        state.setup_modal = Some(SetupModal::UnityConsent {
+            pending_project: Some(proj.clone()),
+            plan: DownloadPlan {
+                release,
+                target_dir: dir.join("cache"),
+                parts: Vec::new(),
+                total_bytes: Some(0),
+            },
+            locate_error: None,
+        });
+
+        // Invalid folder keeps modal open and records locate_error.
+        state.apply_located_unity_inner(bad_dir, false);
+        assert!(state.outcome.is_none());
+        assert!(matches!(
+            &state.setup_modal,
+            Some(SetupModal::UnityConsent {
+                locate_error: Some(_),
+                ..
+            })
+        ));
+
+        // Valid folder sets custom_unity_path and launches with unity_override.
+        state.apply_located_unity_inner(good_unity.clone(), false);
+        let expected_unity = canonical_clean(&good_unity);
+        assert_eq!(
+            state.outcome,
+            Some(LauncherOutcome::OpenProject {
+                path: proj,
+                unity_override: Some(expected_unity.clone()),
+            })
+        );
+        assert!(state.setup_modal.is_none());
+        assert_eq!(state.store.custom_unity_path, Some(expected_unity));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_setup_modals_layout_and_optional_gpu_capture() {
+        let out_dir = std::env::var_os("UNBOUND_HUB_MODAL_OUT_DIR").map(PathBuf::from);
+        if let Some(dir) = &out_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let release: UnityVersion = "6000.0.71f1".parse().unwrap();
+        let plan = DownloadPlan {
+            release,
+            target_dir: PathBuf::from(r"C:\Users\Dev\AppData\Local\unbound\editors\v3\6000.0.71f1"),
+            parts: vec![
+                unbound_project::editor_archive::DownloadPart {
+                    id: "editor".into(),
+                    label: "Unity 6000.0.71f1 Editor archive".into(),
+                    cli_name: "its Editor archive".into(),
+                    size_bytes: Some(2_650_000_000),
+                },
+                unbound_project::editor_archive::DownloadPart {
+                    id: "android".into(),
+                    label: "Android module".into(),
+                    cli_name: "its android module".into(),
+                    size_bytes: Some(420_000_000),
+                },
+                unbound_project::editor_archive::DownloadPart {
+                    id: "ios".into(),
+                    label: "iOS module".into(),
+                    cli_name: "its ios module".into(),
+                    size_bytes: Some(310_000_000),
+                },
+            ],
+            total_bytes: Some(3_380_000_000),
+        };
+
+        let run_case = |state: &mut LauncherState, expected_texts: &[&str], png_name: &str| {
+            let ctx = egui::Context::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1160.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            // Run 3 frames so egui centers the modal cleanly after measuring its layout.
+            let mut full_output = None;
+            for _ in 0..3 {
+                let mut frame_out = ctx.run_ui(raw_input.clone(), |ui| {
+                    state.ui(ui);
+                });
+                frame_out.textures_delta.clear();
+                full_output = Some(frame_out);
+            }
+            let output = full_output.unwrap();
+            let texts: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            for needle in expected_texts {
+                assert!(
+                    texts.iter().any(|t| t.contains(needle)),
+                    "modal `{png_name}` missing `{needle}`; texts={texts:?}"
+                );
+            }
+            if let Some(dir) = &out_dir {
+                let instance =
+                    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let adapter =
+                    pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                        apply_limit_buckets: false,
+                    }))
+                    .or_else(|_| {
+                        pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::LowPower,
+                            compatible_surface: None,
+                            force_fallback_adapter: true,
+                            apply_limit_buckets: false,
+                        }))
+                    })
+                    .expect("GPU adapter for offscreen Hub screenshot");
+                let (device, queue) = pollster_block(adapter.request_device(&Default::default()))
+                    .expect("GPU device for offscreen Hub screenshot");
+                let format = wgpu::TextureFormat::Rgba8Unorm;
+                let mut renderer = egui_wgpu::Renderer::new(
+                    &device,
+                    format,
+                    egui_wgpu::RendererOptions {
+                        msaa_samples: 1,
+                        depth_stencil_format: None,
+                        dithering: false,
+                        predictable_texture_filtering: false,
+                    },
+                );
+                // Run 3 frames on a fresh context, uploading every texture delta so font/icon atlases are loaded.
+                let fresh_ctx = egui::Context::default();
+                let mut cap_out = None;
+                for _ in 0..3 {
+                    let mut frame_out = fresh_ctx.run_ui(raw_input.clone(), |ui| state.ui(ui));
+                    for (id, deltas) in &frame_out.textures_delta.set {
+                        for delta in deltas {
+                            renderer.update_texture(&device, &queue, *id, delta);
+                        }
+                    }
+                    for id in &frame_out.textures_delta.free {
+                        renderer.free_texture(id);
+                    }
+                    frame_out.textures_delta.clear();
+                    cap_out = Some(frame_out);
+                }
+                let cap_out = cap_out.unwrap();
+                let tris = fresh_ctx.tessellate(cap_out.shapes, 1.0);
+                let screen_desc = egui_wgpu::ScreenDescriptor {
+                    size_in_pixels: [1160, 760],
+                    pixels_per_point: 1.0,
+                };
+                capture_hub_png_with_device(
+                    &device,
+                    &queue,
+                    format,
+                    &mut renderer,
+                    &tris,
+                    &screen_desc,
+                    state.theme.bg,
+                    &dir.join(png_name),
+                );
+            }
+        };
+
+        let sample_state = || {
+            let mut state = LauncherState::new(ThemePreset::Noir);
+            state.store = ProjectsStore {
+                projects: vec![ProjectEntry {
+                    name: "SampleProject".into(),
+                    path: PathBuf::from(r"C:\Projects\SampleProject"),
+                    unity_version: "6000.0.71f1".into(),
+                    render_pipeline: "Built-in".into(),
+                    last_opened_unix: 0,
+                    pinned: true,
+                }],
+                custom_unity_path: None,
+            };
+            state.exists_cache.clear();
+            state
+                .exists_cache
+                .insert(PathBuf::from(r"C:\Projects\SampleProject"), true);
+            state.unity_ready_cache.clear();
+            state
+                .unity_ready_cache
+                .insert(PathBuf::from(r"C:\Projects\SampleProject"), false);
+            state
+        };
+
+        // 1. Unity Files Required consent modal
+        let mut state = sample_state();
+        state.setup_modal = Some(SetupModal::UnityConsent {
+            pending_project: Some(PathBuf::from(r"C:\Projects\SampleProject")),
+            plan: plan.clone(),
+            locate_error: None,
+        });
+        run_case(
+            &mut state,
+            &[
+                "Unity 6000.0.71f1 Files Required",
+                "Unity 6000.0.71f1 Editor archive",
+                "Android module",
+                "iOS module",
+                "3.38 GB",
+                "Download & Open",
+                "Locate Existing Unity...",
+                "Cancel",
+            ],
+            "hub-consent-modal.png",
+        );
+
+        // 2. Live download & unpack progress modal
+        let mut state = sample_state();
+        let (_tx, rx) = mpsc::channel();
+        let progress = Arc::new(Mutex::new(DownloadProgress {
+            part_index: 0,
+            part_count: 3,
+            part_label: "Unity 6000.0.71f1 Editor archive".into(),
+            part_bytes: 1_420_000_000,
+            part_total_bytes: Some(2_650_000_000),
+            overall_bytes: 1_420_000_000,
+            overall_total_bytes: Some(3_380_000_000),
+            unpacked_files: 1_248,
+            stage: "Downloading".into(),
+        }));
+        state.setup_modal = Some(SetupModal::Downloading {
+            pending_project: Some(PathBuf::from(r"C:\Projects\SampleProject")),
+            release,
+            plan,
+            progress,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancelling: false,
+            last_sample_at: Instant::now(),
+            last_sample_bytes: 1_420_000_000,
+            speed_bps: 42_500_000.0,
+            rx,
+        });
+        run_case(
+            &mut state,
+            &[
+                "Downloading Unity 6000.0.71f1 Files",
+                "Downloading Unity 6000.0.71f1 Editor archive (1/3)",
+                "1.42 GB / 3.38 GB",
+                "42.5 MB/s",
+                "1248 files unpacked",
+                "Cancel",
+            ],
+            "hub-progress-modal.png",
+        );
+
+        // 3. .NET 10 Runtime missing modal
+        let mut state = sample_state();
+        state.setup_modal = Some(SetupModal::DotnetMissing {
+            pending_project: Some(PathBuf::from(r"C:\Projects\SampleProject")),
+            error:
+                "no .NET 10 runtime found: looked in DOTNET_ROOT, %ProgramFiles%\\dotnet and PATH"
+                    .into(),
+        });
+        run_case(
+            &mut state,
+            &[
+                ".NET 10 Runtime Required",
+                DOTNET_DOWNLOAD_URL,
+                "Open Download Page",
+                "Re-check",
+                "Cancel",
+            ],
+            "hub-dotnet-modal.png",
+        );
+
+        // 4. Installs tab with no 6000.0 installs detected (shows Download button)
+        let mut state = sample_state();
+        state.installs.clear();
+        state.store.custom_unity_path = None;
+        state.section = HubSection::Installs;
+        run_case(
+            &mut state,
+            &[
+                "Detected Installs & Cached Releases",
+                "Download Unity 6000.0.71f1 Files",
+                "Locate Existing Unity...",
+            ],
+            "hub-installs-empty.png",
+        );
     }
 }

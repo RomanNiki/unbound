@@ -22,5 +22,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 wgpu = { version = "30", default-features = false, features = ["std"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+
 [build-dependencies]
 resvg = { version = "0.51", default-features = false }

@@ -2395,11 +2395,23 @@ pub fn launch_hub(
         initial_theme,
         screenshot,
         frames,
+        dotnet_checker: Some(std::sync::Arc::new(|| {
+            unbound_host::dotnet_root().map_err(|e| format!("{e:#}"))
+        })),
     })?;
-    if let Some(unbound_editor_ui::LauncherOutcome::OpenProject(project_path)) = outcome {
+    if let Some(unbound_editor_ui::LauncherOutcome::OpenProject {
+        path,
+        unity_override,
+    }) = outcome
+    {
+        let project_path = unbound_editor_ui::launcher::strip_windows_verbatim(&path);
         let exe = std::env::current_exe().context("locate unbound executable")?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("edit").arg("-p").arg(&project_path);
+        if let Some(unity) = unity_override {
+            let unity = unbound_editor_ui::launcher::strip_windows_verbatim(&unity);
+            cmd.arg("--unity").arg(unity);
+        }
         if let Some(t) = theme {
             cmd.arg("--theme").arg(t);
         }
@@ -2407,7 +2419,8 @@ pub fn launch_hub(
             .status()
             .context("launching Unbound Editor for selected project")?;
         if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
+            let code = status.code().unwrap_or(1);
+            anyhow::bail!("Unbound Editor exited with status {code}");
         }
     }
     Ok(())
