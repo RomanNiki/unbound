@@ -3869,6 +3869,36 @@ void surf (Input IN, inout SurfaceOutput o)
         .unwrap();
     assert!(uses(&shad_c, "_Offset"));
 
+    // End-to-end ShadowCaster with tangent-space Normal + INTERNAL_DATA + viewDir + screenPos
+    // validates UNITY_EXTRACT_TBN(IN) and ComputeScreenPos(o.pos) through the full compiler.
+    let sc_tbn_src = r#"
+#pragma surface surf Lambert alphatest:_MyCut addshadow
+sampler2D _MainTex;
+struct Input { float2 uv_MainTex; float3 viewDir; float4 screenPos; float3 worldNormal; INTERNAL_DATA };
+void surf (Input IN, inout SurfaceOutput o)
+{
+    o.Albedo = tex2D(_MainTex, IN.uv_MainTex).rgb;
+    o.Normal = fixed3(0, 0, 1);
+    float3 wn = WorldNormalVector(IN, o.Normal);
+    o.Alpha = saturate(dot(wn, IN.viewDir) + IN.screenPos.w);
+}
+"#;
+    let mut sc_tbn_prog = program(sc_tbn_src, true);
+    sc_tbn_prog.light_mode = Some("ShadowCaster".into());
+    for kw in ["SHADOWS_DEPTH", "SHADOWS_CUBE"] {
+        let compiled = compiler
+            .compile(&sc_tbn_prog, &[kw.to_string()], false)
+            .unwrap_or_else(|e| panic!("ShadowCaster TBN {kw} failed: {e:#}"));
+        assert!(
+            uses(&compiled, "_MyCut"),
+            "ShadowCaster TBN {kw} missing _MyCut"
+        );
+        assert!(
+            uses(&compiled, "_ProjectionParams"),
+            "ShadowCaster TBN {kw} missing screenPos uniform"
+        );
+    }
+
     // Control: multi_compile_fwdbase_fullshadows ignores trailing options in Pragmas::read.
     let fwdbase_full = Pragmas::read(&[preprocess::Pragma {
         words: words(&[
