@@ -20,6 +20,8 @@ namespace UnityEngine.Tests
         {
             bool prevAndroid = ProjectInfo.IsAndroidPlayer;
             bool prevIos = ProjectInfo.IsIosPlayer;
+            int prevWidth = Screen.width;
+            int prevHeight = Screen.height;
 
             GameObject camGo = null;
             GameObject cubeGo = null;
@@ -66,6 +68,7 @@ namespace UnityEngine.Tests
                 if (camGo != null) Object.DestroyImmediate(camGo);
                 if (mesh != null) Object.DestroyImmediate(mesh);
                 if (mat != null) Object.DestroyImmediate(mat);
+                Screen.SetInitialSize(prevWidth, prevHeight);
                 ProjectInfo.IsAndroidPlayer = prevAndroid;
                 ProjectInfo.IsIosPlayer = prevIos;
             }
