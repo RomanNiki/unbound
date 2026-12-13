@@ -210,8 +210,9 @@ pub struct ModelSettings {
     pub use_srgb_material_color: bool,
     /// 0 None, 1 Legacy, 2 Generic, 3 Humanoid.
     pub animation_type: i32,
-    /// `avatarSetup` (Generic/Humanoid): 0 no avatar and no Animator, 1 an Avatar created from
-    /// the model, 2 another model's (`sourceAvatar`).
+    /// `avatarSetup` (Generic/Humanoid): 0 `NoAvatar` (no Avatar, no Animator), 1
+    /// `CreateFromThisModel` (creates an Avatar sub-asset and a root Animator), 2 `CopyFromOther`
+    /// (uses `source_avatar` for clip conversion; emits neither an Avatar nor a root Animator).
     pub avatar_setup: i64,
     pub source_avatar: Option<ObjectRef>,
     pub import_animation: bool,

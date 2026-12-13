@@ -306,6 +306,50 @@ namespace UnityEngine.Tests
             Assert.Equal(ModelImporterSecondaryUVMarginMethod.Manual, legacy.secondaryUVMarginMethod);
             Assert.Equal(MeshOptimizationFlags.PolygonOrder, legacy.meshOptimizationFlags);
             Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, legacy.avatarSetup);
+
+            // Legacy copyAvatar upgrade and animationType consistency match crates/unbound-assets/src/model.rs
+            var rigAvatar = (Avatar)ObjectConstruction.CreateWithBacking(typeof(Avatar));
+            rigAvatar.name = "LegacyRigAvatar";
+            m_Objects.Add(rigAvatar);
+            AssetDatabaseRuntime.Adopt(RigGuid, RigPath, rigAvatar, 9000000);
+            m_AdoptedGuids.Add(RigGuid);
+
+            string legacyCopy1Meta =
+                "fileFormatVersion: 2\n" +
+                $"guid: {FbxGuid}\n" +
+                "ModelImporter:\n" +
+                "  serializedVersion: 23\n" +
+                "  animationType: 3\n" +
+                "  copyAvatar: 1\n" +
+                $"  lastHumanDescriptionAvatarSource: {{fileID: 9000000, guid: {RigGuid}, type: 3}}\n";
+            var legacyCopy1 = CreateModelImporter(FbxPath, FbxGuid, legacyCopy1Meta);
+            Assert.Equal(ModelImporterAvatarSetup.CopyFromOther, legacyCopy1.avatarSetup);
+            Assert.Same(rigAvatar, legacyCopy1.sourceAvatar);
+            legacyCopy1.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+            Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, legacyCopy1.avatarSetup);
+            Assert.Null(legacyCopy1.sourceAvatar);
+
+            string legacyNoneMeta =
+                "fileFormatVersion: 2\n" +
+                $"guid: {FbxGuid}\n" +
+                "ModelImporter:\n" +
+                "  serializedVersion: 23\n" +
+                "  animationType: 0\n" +
+                "  copyAvatar: 0\n";
+            var legacyNone = CreateModelImporter(FbxPath, FbxGuid, legacyNoneMeta);
+            Assert.Equal(ModelImporterAvatarSetup.NoAvatar, legacyNone.avatarSetup);
+
+            string v27GenericCopy1Meta =
+                "fileFormatVersion: 2\n" +
+                $"guid: {FbxGuid}\n" +
+                "ModelImporter:\n" +
+                "  serializedVersion: 27\n" +
+                "  animationType: 2\n" +
+                "  copyAvatar: 1\n" +
+                $"  lastHumanDescriptionAvatarSource: {{fileID: 9000000, guid: {RigGuid}, type: 3}}\n";
+            var v27Generic = CreateModelImporter(FbxPath, FbxGuid, v27GenericCopy1Meta);
+            Assert.Equal(ModelImporterAvatarSetup.NoAvatar, v27Generic.avatarSetup);
+            Assert.Null(v27Generic.sourceAvatar);
         }
 
         [Fact]

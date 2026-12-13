@@ -258,10 +258,10 @@ fn documents_inner(
         docs.push(document);
     }
 
-    // The Animator's avatar: the model's own, or another model's. It carries its model's root
-    // and the model's transforms in the file's order, from which the managed side builds the
-    // avatar's skeleton as the importer does; a humanoid one also the meta's human description
-    // (AvatarBuilder over the imported hierarchy).
+    // The model's own Avatar sub-asset (created only when `avatarSetup == 1`, `CreateFromThisModel`,
+    // which is also the only Generic/Humanoid case that adds a root Animator). It carries the
+    // model's root and transforms in file order, from which the managed side builds the avatar's
+    // skeleton; a humanoid one also carries the meta's human description.
     let avatar = if let Some(own) = model.avatar {
         let mut body = vec![
             ("m_Name", scalar(format!("{}Avatar", model.name))),
@@ -292,8 +292,6 @@ fn documents_inner(
         }
         docs.push(doc(AVATAR, own.id, "Avatar", map(body)));
         local(own.id)
-    } else if let Some(source) = &model.settings.source_avatar {
-        external(source.file_id, &source.guid.to_string(), 3)
     } else {
         local(0)
     };

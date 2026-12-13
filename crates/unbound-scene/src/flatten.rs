@@ -187,7 +187,7 @@ pub fn flatten_owned(
     // Ids the file gave instance objects it references (legacy files keep explicit ones),
     // grouped by PrefabInstance id so instances without stripped entries avoid hashing per ref.
     let mut stripped: HashMap<i64, HashMap<i64, i64>> = HashMap::new();
-    let mut stripped_gos: HashSet<i64> = HashSet::new();
+    let mut stripped_go_instance: HashMap<i64, i64> = HashMap::new();
     let mut has_prefab_instance = false;
     for d in docs {
         if d.stripped {
@@ -199,7 +199,7 @@ pub fn flatten_owned(
                     .or_default()
                     .insert(source, d.file_id);
                 if d.class_id == 1 {
-                    stripped_gos.insert(d.file_id);
+                    stripped_go_instance.insert(d.file_id, instance);
                 }
             }
             stripped_docs.push(d);
@@ -219,22 +219,26 @@ pub fn flatten_owned(
     let initial_len = out.len();
     // Legacy prefabs and scenes (predating `m_AddedComponents`) store components added to a
     // `PrefabInstance` as standalone component documents whose `m_GameObject` targets a stripped
-    // `GameObject` of the instance. Index them once by stripped `GameObject` id so `apply_instance`
-    // records them in `m_Component` and `ADDED_COMPONENT_LAYERS` just like `m_AddedComponents`
-    // (matches the Unity 6000.0.71f1 Editor).
-    let mut legacy_added_by_go: HashMap<i64, Vec<i64>> = HashMap::new();
-    if !stripped_gos.is_empty() {
+    // `GameObject` of the instance. Index them once per `PrefabInstance` and stripped `GameObject`
+    // so only affected instances pay lookup work in `apply_instance` (matches the Unity 6000.0.71f1
+    // Editor).
+    let mut legacy_added_by_instance: HashMap<i64, HashMap<i64, Vec<i64>>> = HashMap::new();
+    if !stripped_go_instance.is_empty() {
         for d in &out[..initial_len] {
             if d.class_id == 1 || d.class_id == PREFAB_INSTANCE || is_transform(d.class_id) {
                 continue;
             }
             let owner = file_id(d.body.get("m_GameObject"));
-            if owner != 0 && stripped_gos.contains(&owner) {
-                legacy_added_by_go.entry(owner).or_default().push(d.file_id);
+            if let Some(&instance) = stripped_go_instance.get(&owner) {
+                legacy_added_by_instance
+                    .entry(instance)
+                    .or_default()
+                    .entry(owner)
+                    .or_default()
+                    .push(d.file_id);
             }
         }
     }
-    let legacy_added_ref = (!legacy_added_by_go.is_empty()).then_some(&legacy_added_by_go);
     let mut used_ids: HashSet<i64> = HashSet::with_capacity(out.len() + stripped_docs.len());
     for d in &out {
         used_ids.insert(d.file_id);
@@ -324,7 +328,7 @@ pub fn flatten_owned(
             &mut objects,
             instance_modification(&out[idx].body),
             &map_id,
-            legacy_added_ref,
+            legacy_added_by_instance.get(&p),
         );
         out.extend(objects);
     }
@@ -1037,13 +1041,13 @@ fn apply_instance<F: Fn(i64) -> i64>(
                 }
             }
             if let Some(by_go) = legacy_added_by_go {
-                for (i, doc) in objects.iter().enumerate() {
-                    if doc.class_id != 1 {
-                        continue;
-                    }
-                    let Some(cids) = by_go.get(&doc.file_id) else {
+                for (&go_id, cids) in by_go {
+                    let Some(&i) = idx_map.get(&go_id) else {
                         continue;
                     };
+                    if objects[i].class_id != 1 {
+                        continue;
+                    }
                     for &cid in cids {
                         if cid == 0 {
                             continue;

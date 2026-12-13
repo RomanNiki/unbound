@@ -238,6 +238,18 @@ namespace UnityEngine.Tests
                 Assert.Equal(0f, earlier.GetFloat("Speed"), 3);
                 // Child-path Animator float parameter still bound to the child's Animator.
                 Assert.Equal(7.25f, childAnimator.GetFloat("ChildSpeed"), 3);
+
+                // Hashed (player-clip) root-path Animator binding also targets `owner` over `earlier`.
+                var hashedBinding = new Unbound.Runtime.CurveBinding
+                {
+                    Hashed = true,
+                    PathHash = 0,
+                    ClassId = 95,
+                    Attribute = "",
+                    AttributeHash = Unbound.Runtime.HashedBindings.Crc32("Speed"),
+                };
+                var hashedSpec = Unbound.Runtime.PropertyBinder.Resolve(root, root.transform, hashedBinding, false, null, offeredOnly: true, owner: owner);
+                Assert.Same(owner, hashedSpec.Target);
             }
             finally
             {
