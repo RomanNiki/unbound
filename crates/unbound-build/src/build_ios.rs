@@ -2557,7 +2557,15 @@ fn build_unbound_ios_staticlib(
     }
 
     let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .map(|td| {
+            if td.is_absolute() {
+                td
+            } else {
+                repo_root.join(td)
+            }
+        })
         .unwrap_or_else(|| repo_root.join("target"));
     let lib = target_root
         .join(target)
@@ -3609,6 +3617,7 @@ fi
 if [ -n "${UNBOUND_REPO_ROOT:-}" ] && [ -f "$UNBOUND_REPO_ROOT/Cargo.toml" ]; then
   echo "Building Unbound iOS native libraries ($SDK, $CONFIG) via UNBOUND_REPO_ROOT=$UNBOUND_REPO_ROOT..."
   cd "$UNBOUND_REPO_ROOT"
+  unset SDKROOT IPHONEOS_DEPLOYMENT_TARGET MACOSX_DEPLOYMENT_TARGET PLATFORM_NAME ARCHS VALID_ARCHS CC CXX CFLAGS CXXFLAGS LDFLAGS
   exec cargo run --manifest-path "$UNBOUND_REPO_ROOT/Cargo.toml" --release --locked -p unbound -- \
     build ios --build-exported-libs "$XCODE_DIR" "$SDK_FLAG" "$CONFIG_FLAG"
 fi
@@ -8166,8 +8175,10 @@ PluginImporter:
             "rustup cargo bin must precede Homebrew on PATH"
         );
         assert!(
-            script.contains("cd \"$UNBOUND_REPO_ROOT\"\n  exec cargo run"),
-            "repo fallback must cd to UNBOUND_REPO_ROOT so rustup resolves rust-toolchain.toml"
+            script.contains(
+                "cd \"$UNBOUND_REPO_ROOT\"\n  unset SDKROOT IPHONEOS_DEPLOYMENT_TARGET MACOSX_DEPLOYMENT_TARGET PLATFORM_NAME ARCHS VALID_ARCHS CC CXX CFLAGS CXXFLAGS LDFLAGS\n  exec cargo run"
+            ),
+            "repo fallback must cd to UNBOUND_REPO_ROOT and unset Xcode cross-SDK vars before cargo run"
         );
         let mut sanitized = Command::new("env");
         clear_xcode_phase_env_from(
@@ -8201,6 +8212,25 @@ PluginImporter:
         assert!(!kept.iter().any(|(k, _)| k == "TARGETNAME"));
         assert!(!kept.iter().any(|(k, _)| k == "SDKROOT"));
         assert!(!kept.iter().any(|(k, _)| k == "PLATFORM_NAME"));
+
+        // Control: outside an Xcode build phase, only explicit cross-SDK/compiler overrides are
+        // cleared while unrelated host environment variables remain inherited.
+        let mut outside_xcode = Command::new("env");
+        clear_xcode_phase_env_from(
+            &mut outside_xcode,
+            [
+                ("SDKROOT".into(), "/fake/iPhoneSimulator.sdk".into()),
+                ("CC".into(), "/fake/clang".into()),
+                ("CUSTOM_CI_VAR".into(), "keep-me".into()),
+            ],
+        );
+        let removed_outside: Vec<String> = outside_xcode
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k.to_string_lossy().into_owned()))
+            .collect();
+        assert!(removed_outside.iter().any(|k| k == "SDKROOT"));
+        assert!(removed_outside.iter().any(|k| k == "CC"));
+        assert!(!removed_outside.iter().any(|k| k == "CUSTOM_CI_VAR"));
         assert!(pbx.contains("path = \"Libraries/Plugins/Bridge & Helper.mm\";"));
         assert!(scheme.contains("BuildableName = \"Space &amp; Time.app\""));
 
