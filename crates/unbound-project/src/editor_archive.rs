@@ -884,7 +884,11 @@ fn execute_plan(
                 completed_bytes = completed_bytes.saturating_add(part_size.unwrap_or(downloaded));
                 part_idx += 1;
             }
-            Err(e) if is_cancelled_error(&e) => return Err(e),
+            Err(e)
+                if is_cancelled_error(&e) || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) =>
+            {
+                return Err(DownloadCancelled.into());
+            }
             Err(e) if required => {
                 return Err(e).with_context(|| format!("fetching Unity {release}'s {id} module"));
             }
@@ -897,6 +901,9 @@ fn execute_plan(
                 part_idx += 1;
             }
         }
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(DownloadCancelled.into());
     }
     Ok(root.join("Editor/Data"))
 }
@@ -1045,10 +1052,14 @@ fn fetch_editor(
     };
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&temp);
-        if is_cancelled_error(&e) {
-            return Err(e);
+        if is_cancelled_error(&e) || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(DownloadCancelled.into());
         }
         return Err(e).with_context(|| format!("unpacking {}", download.url));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(DownloadCancelled.into());
     }
     if let Some(rep) = reporter.as_deref_mut() {
         rep.emit(bytes_read, "Finalizing files", true);
@@ -1142,12 +1153,16 @@ fn fetch_module(
         Ok(count) => count,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&temp);
-            if is_cancelled_error(&e) {
-                return Err(e);
+            if is_cancelled_error(&e) || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(DownloadCancelled.into());
             }
             return Err(e).with_context(|| format!("unpacking {}", module.url));
         }
     };
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(DownloadCancelled.into());
+    }
     if let Some(rep) = reporter.as_deref_mut() {
         rep.emit(bytes_read, "Finalizing files", true);
     }
@@ -1876,5 +1891,18 @@ mod tests {
         assert!(is_cancelled_error(&err));
         assert!(!dir.join("Managed/UnityEngine/UnityEngine.dll").exists());
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Also test cancellation inside `unpack_cpio`.
+        let cpio_dir = temp_editors("cancel-cpio");
+        let err = unpack_cpio(
+            io::Cursor::new(b"070707"),
+            &cpio_dir,
+            &|p: &str| Some(p.to_string()),
+            Some(&cancel),
+            None,
+        )
+        .unwrap_err();
+        assert!(is_cancelled_error(&err));
+        let _ = std::fs::remove_dir_all(&cpio_dir);
     }
 }

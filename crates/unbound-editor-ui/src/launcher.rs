@@ -1510,6 +1510,7 @@ pub struct LauncherState {
     pub installs: Vec<InstalledEditor>,
     exists_cache: HashMap<PathBuf, bool>,
     unity_ready_cache: HashMap<PathBuf, bool>,
+    custom_unity_valid: bool,
     section: HubSection,
     sort_mode: SortMode,
     search_query: String,
@@ -1557,6 +1558,7 @@ impl LauncherState {
             installs: detect_installed_editors(),
             exists_cache: HashMap::new(),
             unity_ready_cache: HashMap::new(),
+            custom_unity_valid: false,
             section: HubSection::Projects,
             sort_mode: SortMode::LastOpened,
             search_query: String::new(),
@@ -1593,6 +1595,8 @@ impl LauncherState {
     fn refresh_unity_ready_cache(&mut self) {
         self.unity_ready_cache.clear();
         let custom = self.store.custom_unity_path.as_deref();
+        self.custom_unity_valid =
+            custom.is_some_and(|p| unbound_project::install::data_dir(p).is_some());
         for p in &self.store.projects {
             let ready = check_project_unity_ready(&p.unity_version, custom);
             self.unity_ready_cache.insert(p.path.clone(), ready);
@@ -1608,8 +1612,11 @@ impl LauncherState {
     }
 
     fn cancel_background_tasks(&mut self) {
-        if let Some(SetupModal::Downloading { cancel, .. }) = &self.setup_modal {
+        if let Some(SetupModal::Downloading { cancel, rx, .. }) = &self.setup_modal {
             cancel.store(true, Ordering::Relaxed);
+            // Wait briefly for the worker to abort and delete any `.unpacking-*` temp directory
+            // before the process exits.
+            let _ = rx.recv_timeout(Duration::from_secs(2));
         }
     }
 
@@ -1860,8 +1867,12 @@ impl LauncherState {
 
         let (project_ver, profile_release) = resolve_project_versions(&project_path);
 
-        // 2. Check saved custom Unity path first (if configured and valid).
-        if let Some(custom) = self.store.custom_unity_path.clone()
+        // 2. Saved custom Unity path applies only when no explicit `UNBOUND_UNITY` / `--unity` override is set.
+        if let Some(custom) = effective_custom_unity(
+            self.store.custom_unity_path.as_deref(),
+            has_explicit_unity_env(),
+        )
+        .map(Path::to_path_buf)
             && unbound_project::UnityInstall::at(&custom, project_ver).is_ok()
         {
             self.outcome = Some(LauncherOutcome::OpenProject {
@@ -1871,7 +1882,7 @@ impl LauncherState {
             return;
         }
 
-        // 3. Check standard Hub locations, UNBOUND_UNITY, and complete Unbound cache (non-blocking).
+        // 3. Check `UNBOUND_UNITY`, standard Hub locations, and complete Unbound cache (non-blocking).
         match unbound_project::UnityInstall::find_existing(project_ver, profile_release) {
             Ok(Some(_)) => {
                 self.outcome = Some(LauncherOutcome::OpenProject {
@@ -2752,10 +2763,10 @@ impl LauncherState {
         });
         ui.add_space(10.0);
 
-        // Optional user-configured custom Unity path.
+        // Optional user-configured custom Unity path (validity cached in `refresh_unity_ready_cache`).
         let mut clear_custom = false;
         if let Some(custom_path) = self.store.custom_unity_path.clone() {
-            let valid = unbound_project::install::data_dir(&custom_path).is_some();
+            let valid = self.custom_unity_valid;
             egui::Frame::NONE
                 .fill(theme.panel_alt)
                 .stroke(Stroke::new(
@@ -2815,11 +2826,7 @@ impl LauncherState {
             .installs
             .iter()
             .any(|i| i.version.starts_with(&default_family_prefix))
-            || self
-                .store
-                .custom_unity_path
-                .as_deref()
-                .is_some_and(|p| unbound_project::install::data_dir(p).is_some());
+            || self.custom_unity_valid;
         if !has_default_install {
             egui::Frame::NONE
                 .fill(theme.panel_alt)
@@ -3726,11 +3733,26 @@ fn resolve_project_versions(project_dir: &Path) -> (UnityVersion, UnityVersion) 
     (project_ver, profile_release)
 }
 
+fn has_explicit_unity_env() -> bool {
+    std::env::var_os("UNBOUND_UNITY").is_some_and(|v| !v.is_empty())
+}
+
+fn effective_custom_unity<'a>(
+    custom_unity: Option<&'a Path>,
+    explicit_unity_env: bool,
+) -> Option<&'a Path> {
+    if explicit_unity_env {
+        None
+    } else {
+        custom_unity
+    }
+}
+
 fn check_project_unity_ready(unity_version: &str, custom_unity: Option<&Path>) -> bool {
     let project_ver = unity_version
         .parse::<UnityVersion>()
         .unwrap_or_else(|_| default_unity_version());
-    if let Some(custom) = custom_unity
+    if let Some(custom) = effective_custom_unity(custom_unity, has_explicit_unity_env())
         && unbound_project::UnityInstall::at(custom, project_ver).is_ok()
     {
         return true;
@@ -3838,6 +3860,9 @@ fn pick_folder_native(prompt: &str) -> Option<PathBuf> {
             }
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            if raw.is_null() {
+                return None;
+            }
             let path_str = raw.to_string().ok();
             CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
             let s = path_str?;
@@ -4269,13 +4294,12 @@ impl ApplicationHandler for LauncherWindowApp {
             None,
             None,
         );
+        self.window = Some(window.clone());
         self.winit_state = Some(ws);
-        if let Err(e) = self.init_gpu(window.clone()) {
+        if let Err(e) = self.init_gpu(window) {
             self.error = Some(e);
             self.request_exit(event_loop);
-            return;
         }
-        self.window = Some(window);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -4729,7 +4753,18 @@ mod tests {
             })
         );
         assert!(state.setup_modal.is_none());
-        assert_eq!(state.store.custom_unity_path, Some(expected_unity));
+        assert_eq!(state.store.custom_unity_path, Some(expected_unity.clone()));
+        assert!(state.custom_unity_valid);
+
+        // Explicit `UNBOUND_UNITY` / `--unity` always takes precedence over persisted custom path.
+        assert_eq!(
+            effective_custom_unity(state.store.custom_unity_path.as_deref(), false),
+            Some(expected_unity.as_path())
+        );
+        assert_eq!(
+            effective_custom_unity(state.store.custom_unity_path.as_deref(), true),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
