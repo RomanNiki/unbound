@@ -255,6 +255,7 @@ namespace UnityEditor
             s_Entries.Add(entry);
             s_ByPath[path] = entry;
             s_ByGuid[asset.Guid] = entry;
+            BumpPathTableVersion();
             BundleListed(entry, replaced);
         }
 
@@ -549,6 +550,7 @@ namespace UnityEditor
                 {
                     s_DeletedGuidByPath[change.Path] = change.Removed;
                     s_DeletedPathByGuid[change.Removed] = change.Path;
+                    BumpPathTableVersion();
                     InvalidateDependencyHash(change.Removed, change.Path);
                     AssetDatabaseRuntime.Invalidate(change.Removed);
                     AssetDatabaseRuntime.ForgetPersistentIds(change.Removed);
@@ -1037,6 +1039,7 @@ namespace UnityEditor
                 if (string.IsNullOrEmpty(guid)) continue;
                 s_DeletedGuidByPath[p] = guid;
                 s_DeletedPathByGuid[guid] = p;
+                BumpPathTableVersion();
                 InvalidateDependencyHash(guid, p);
                 PrefabUtility.InvalidateAssetKind(guid);
                 AssetDatabaseRuntime.Invalidate(guid);

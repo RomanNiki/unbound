@@ -78,6 +78,7 @@ namespace UnityEditor
             s_ByGuid = null;
             s_ByPath = null;
             s_OfflinePackageRoots = null;
+            BumpPathTableVersion();
         }
 
         internal static string ResolveOfflinePackageFile(string assetPath)
@@ -207,6 +208,7 @@ namespace UnityEditor
                 s_ByGuid[e.Guid] = e;
                 s_ByPath[e.Path] = e;
             }
+            BumpPathTableVersion();
         }
 
         static string ReadGuidFromMetaFile(string metaPath) => ReadMetaSummary(metaPath).Guid;
@@ -265,14 +267,20 @@ namespace UnityEditor
                 previous?.TryGetValue(e.Path, out was);
                 BundleListed(e, was);
             }
+            BumpPathTableVersion();
         }
 
         static long s_AssetChangeGeneration = 1;
         internal static long AssetChangeGeneration => System.Threading.Volatile.Read(ref s_AssetChangeGeneration);
 
+        static long s_PathTableVersion = 1;
+        internal static long PathTableVersion => System.Threading.Volatile.Read(ref s_PathTableVersion);
+        static void BumpPathTableVersion() => System.Threading.Interlocked.Increment(ref s_PathTableVersion);
+
         internal static void Invalidate()
         {
             System.Threading.Interlocked.Increment(ref s_AssetChangeGeneration);
+            BumpPathTableVersion();
             s_Entries = null;
             s_UnicodeIconPaths = null;
             s_DependencyHashes.Clear();
@@ -300,6 +308,7 @@ namespace UnityEditor
                 (s_Entries, s_ByGuid, s_ByPath) = m_Saved;
                 s_UnicodeIconPaths = null;
                 s_DependencyHashes.Clear();
+                BumpPathTableVersion();
             }
         }
 

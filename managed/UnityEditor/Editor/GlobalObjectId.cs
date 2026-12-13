@@ -27,6 +27,31 @@ namespace UnityEditor
         public GUID assetGUID => m_UnboundGuid;
         public int identifierType => m_UnboundType;
 
+        static long s_CachedScenePathVersion = -1;
+        static string s_CachedScenePath;
+        static GUID s_CachedSceneGuid;
+        static bool s_CachedSceneHasGuid;
+        static long s_CachedAssetTypeVersion = -1;
+        static readonly Dictionary<string, int> s_AssetTypeCache = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        static bool TryGetSceneGuid(string scenePath, out GUID guid)
+        {
+            long ver = AssetDatabase.PathTableVersion;
+            if (ver == s_CachedScenePathVersion && string.Equals(scenePath, s_CachedScenePath, StringComparison.Ordinal))
+            {
+                guid = s_CachedSceneGuid;
+                return s_CachedSceneHasGuid;
+            }
+            var sceneGuid = AssetDatabase.AssetPathToGUID(scenePath);
+            bool hasGuid = !string.IsNullOrEmpty(sceneGuid);
+            guid = hasGuid ? new GUID(sceneGuid) : default;
+            s_CachedScenePathVersion = ver;
+            s_CachedScenePath = scenePath;
+            s_CachedSceneGuid = guid;
+            s_CachedSceneHasGuid = hasGuid;
+            return hasGuid;
+        }
+
         public static GlobalObjectId GetGlobalObjectIdSlow(Object targetObject)
         {
             var id = new GlobalObjectId { m_UnboundGuid = new GUID("") };
@@ -40,10 +65,9 @@ namespace UnityEditor
             }
             if (SceneRegistry.TryGetFileId(targetObject, out var scenePath, out var sceneFileId))
             {
-                var sceneGuid = AssetDatabase.AssetPathToGUID(scenePath);
-                if (!string.IsNullOrEmpty(sceneGuid))
+                if (TryGetSceneGuid(scenePath, out var sceneGuid))
                 {
-                    id.m_UnboundGuid = new GUID(sceneGuid);
+                    id.m_UnboundGuid = sceneGuid;
                     id.m_UnboundObject = unchecked((ulong)sceneFileId);
                     id.m_UnboundType = 2;
                 }
@@ -84,15 +108,32 @@ namespace UnityEditor
         static int AssetType(string guid)
         {
             if (guid.StartsWith("0000000000000000", StringComparison.Ordinal)) return 4;
+            bool cacheable = AssetDatabaseRuntime.InfoOverride == null;
+            if (cacheable)
+            {
+                long ver = AssetDatabase.PathTableVersion;
+                if (ver != s_CachedAssetTypeVersion)
+                {
+                    s_AssetTypeCache.Clear();
+                    s_CachedAssetTypeVersion = ver;
+                }
+                else if (s_AssetTypeCache.TryGetValue(guid, out int cached))
+                {
+                    return cached;
+                }
+            }
+            int type;
             try
             {
                 var kind = AssetDatabaseRuntime.Info(guid)?.Kind;
-                return kind == "yaml" || kind == "prefab" ? 3 : 1;
+                type = kind == "yaml" || kind == "prefab" ? 3 : 1;
             }
             catch (Exception)
             {
-                return 3;
+                type = 3;
             }
+            if (cacheable) s_AssetTypeCache[guid] = type;
+            return type;
         }
 
         public override string ToString() =>

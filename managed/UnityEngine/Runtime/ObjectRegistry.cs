@@ -473,6 +473,7 @@ namespace Unbound.Runtime
                 s_Objects.Set(id, weak);
             }
             if (obj is Transform tr) tr.SyncInstanceIdToNative(id);
+            AssetDatabaseRuntime.OnObjectIdReassigned(obj, oldId, id);
             ObjectDispatch.IdReassigned(obj, oldId, id);
         }
 

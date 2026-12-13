@@ -177,12 +177,38 @@ namespace Unbound.Runtime
         /// <summary>The scene file and file id an object was loaded from.</summary>
         internal static bool TryGetFileId(Object obj, out string scenePath, out long fileId)
         {
-            foreach (var scene in Loaded)
+            int count = Loaded.Count;
+            if (count == 1)
             {
-                if (scene.FileIds.TryGetValue(obj, out fileId))
+                var single = Loaded[0];
+                if (single.FileIds.TryGetValue(obj, out fileId))
                 {
-                    scenePath = scene.Path;
+                    scenePath = single.Path;
                     return true;
+                }
+                scenePath = null;
+                fileId = 0;
+                return false;
+            }
+            if (count > 1)
+            {
+                GameObject owner = obj as GameObject ?? (obj as Component)?.m_GameObject;
+                if (owner != null && s_Scenes.TryGetValue(owner.m_Scene.Value, out var ownScene)
+                    && !ownScene.IsPreview
+                    && ownScene.FileIds.TryGetValue(obj, out fileId)
+                    && Loaded.Contains(ownScene))
+                {
+                    scenePath = ownScene.Path;
+                    return true;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    var scene = Loaded[i];
+                    if (scene.FileIds.TryGetValue(obj, out fileId))
+                    {
+                        scenePath = scene.Path;
+                        return true;
+                    }
                 }
             }
             scenePath = null;
