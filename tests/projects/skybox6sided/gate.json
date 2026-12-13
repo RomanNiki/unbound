@@ -1,0 +1,13 @@
+{
+  "commands": [
+    "python3 tests/projects/skybox6sided/run.py gate"
+  ],
+  "summary": "skybox6sided: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/Material.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
+    "managed/UnityEngine/Graphics/EnvironmentLighting.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.Cubemaps.cs"
+  ]
+}

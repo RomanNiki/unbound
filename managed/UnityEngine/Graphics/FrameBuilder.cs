@@ -1688,26 +1688,150 @@ namespace Unbound.Runtime
         /// (set by VideoPlayer when configured under a render pipeline asset; null until then).</summary>
         internal static Action<CameraContext, uint, FilteringSettings, List<DrawItem>> SrpCameraPlanes;
 
-        /// <summary>The skybox (not drawn yet: the camera's clear color stands in).</summary>
+        /// <summary>The skybox sphere mesh (single-pass / procedural / cubemap / panoramic skyboxes).</summary>
         static Mesh s_SkyboxMesh;
+        /// <summary>The 6-submesh skybox cube mesh (6-pass background/skybox shaders such as Skybox/6 Sided).</summary>
+        static Mesh s_SkyboxCubeMesh;
 
-        /// <summary>The sky the camera sees (its Skybox's, else RenderSettings.skybox) drawn on a sphere around the
-        /// camera inside its far plane (skybox shaders read directions from the vertices; the
-        /// procedural sky computes its colors per vertex, so the sphere's triangles show: see
-        /// <see cref="SkyboxTriangles"/>).</summary>
-        internal static void DrawSkybox(Camera camera)
+        /// <summary>Whether <paramref name="material"/> qualifies as a background/skybox material
+        /// (renderQueue &lt;= Background, RenderType=Background, PreviewType=Skybox, or shader name
+        /// containing "Skybox"), matching Unity 6000.0.71f1.</summary>
+        internal static bool IsBackgroundSkyboxMaterial(Material material)
+        {
+            if (material == null) return false;
+            if (material.SilentRenderQueue() <= 1000) return true;
+            if (string.Equals(material.SilentSubShaderTag("RenderType"), "Background", StringComparison.Ordinal))
+                return true;
+            if (string.Equals(material.SilentSubShaderTag("PreviewType"), "Skybox", StringComparison.Ordinal))
+                return true;
+            var shader = material.shader;
+            return shader != null && shader.name != null && shader.name.Contains("Skybox", StringComparison.Ordinal);
+        }
+
+        /// <summary>Returns the active pass count of <paramref name="material"/> without emitting
+        /// stub warnings, and whether the skybox should be drawn as a 6-face cube (one pass per
+        /// face) rather than the skybox sphere mesh.</summary>
+        internal static bool UseSixFaceSkybox(Material material, out int passCount)
+        {
+            passCount = 0;
+            if (material == null) return false;
+            var shader = material.shader;
+            if (shader == null) return false;
+            var active = shader.ActiveSubShader(null, null);
+            passCount = active != null
+                ? active.Passes.Count
+                : Unbound.Runtime.ShaderPassInfo.Of(shader)?.Passes.Count ?? 1;
+            return passCount == 6 && IsBackgroundSkyboxMaterial(material);
+        }
+
+        /// <summary>Whether pass <paramref name="pass"/> of a non-6-face skybox shader is eligible
+        /// to draw in the skybox pass (untagged, Always, Vertex, or ForwardBase LightMode).</summary>
+        internal static bool IsSkyboxPassEligible(Shader shader, int pass)
+        {
+            if (shader == null) return false;
+            var active = shader.ActiveSubShader(null, null);
+            string lightMode = null;
+            if (active != null && (uint)pass < (uint)active.Passes.Count)
+            {
+                active.Passes[pass].TryGetValue("LightMode", out lightMode);
+            }
+            else
+            {
+                var info = Unbound.Runtime.ShaderPassInfo.Of(shader);
+                if (info != null && (uint)pass < (uint)info.Passes.Count)
+                    info.Passes[pass].Tags?.TryGetValue("LightMode", out lightMode);
+            }
+            return string.IsNullOrEmpty(lightMode)
+                || string.Equals(lightMode, "Always", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(lightMode, "Vertex", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(lightMode, "ForwardBase", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Builds the skybox projection matrix with infinite-far depth mapping so the sky
+        /// always renders at the far plane without clipping corners or occluding scene geometry
+        /// (matches Unity 6000.0.71f1).</summary>
+        internal static Matrix4x4 BuildSkyboxProjection(Camera camera, in Matrix4x4 currentProjection)
+        {
+            Matrix4x4 skyProj;
+            if (camera.orthographic)
+            {
+                skyProj = Matrix4x4.identity;
+            }
+            else
+            {
+                skyProj = (currentProjection.m00 == 0f && currentProjection.m11 == 0f)
+                    ? camera.projectionMatrix
+                    : currentProjection;
+            }
+            float skyNear = MathF.Max(camera.nearClipPlane, 1e-4f) * 0.01f;
+            skyProj.m20 = 0f;
+            skyProj.m21 = 0f;
+            skyProj.m22 = -1f;
+            skyProj.m23 = -2f * skyNear;
+            skyProj.m30 = 0f;
+            skyProj.m31 = 0f;
+            skyProj.m32 = -1f;
+            if (!camera.orthographic) skyProj.m33 = 0f;
+            return skyProj;
+        }
+
+        /// <summary>The sky the camera sees (its Skybox's, else RenderSettings.skybox). Background
+        /// materials with 6 passes (such as Skybox/6 Sided) draw one face of a unit cube per pass
+        /// (0=+Z, 1=-Z, 2=+X, 3=-X, 4=+Y, 5=-Y); other skybox materials draw on the subdivided sky
+        /// sphere (<see cref="SkyboxTriangles"/>).</summary>
+        internal static void DrawSkybox(Camera camera, Matrix4x4? customView = null, Matrix4x4? customProjection = null)
         {
             var material = Skybox.Of(camera);
             if (material == null || camera == null) return;
-            var mesh = s_SkyboxMesh ??= SkyboxMesh();
-            float radius = camera.farClipPlane * 0.9f;
+            bool sixFace = UseSixFaceSkybox(material, out int passCount);
+            var saved = GfxStream.Current;
+            var skyView = customView ?? saved.View;
+            var skyProj = BuildSkyboxProjection(camera, customProjection ?? saved.Projection);
+            float radius = MathF.Max(camera.farClipPlane, 1f) * 10f;
             var model = Matrix4x4.TRS(camera.transform.position, Quaternion.identity, new Vector3(radius, radius, radius));
-            ulong meshHandle = mesh.Sync();
             ulong materialHandle = material.Sync();
             var skyProps = SkyboxLightProperties(camera, material);
-            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
-            GfxStream.Draw(meshHandle, 0, materialHandle, 0, model, Color.white,
-                properties: skyProps);
+            GfxStream.Camera(skyView, skyProj, saved.Flags);
+            try
+            {
+                if (sixFace)
+                {
+                    var cube = s_SkyboxCubeMesh ??= SkyboxCubeMesh();
+                    ulong meshHandle = cube.Sync();
+                    for (int face = 0; face < 6; face++)
+                    {
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(cube, face);
+                        GfxStream.Draw(meshHandle, face, materialHandle, face, model, Color.white,
+                            properties: skyProps);
+                    }
+                }
+                else
+                {
+                    var mesh = s_SkyboxMesh ??= SkyboxMesh();
+                    ulong meshHandle = mesh.Sync();
+                    if (passCount <= 1)
+                    {
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
+                        GfxStream.Draw(meshHandle, 0, materialHandle, 0, model, Color.white,
+                            properties: skyProps);
+                    }
+                    else
+                    {
+                        var shader = material.shader;
+                        for (int pass = 0; pass < passCount; pass++)
+                        {
+                            if (!IsSkyboxPassEligible(shader, pass)) continue;
+                            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
+                            GfxStream.Draw(meshHandle, 0, materialHandle, pass, model, Color.white,
+                                properties: skyProps);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                GfxStream.Camera(saved.View, saved.Projection, saved.Flags, saved.NearClip, saved.FarClip, saved.HasClipPlanes);
+            }
         }
 
         /// <summary>The sky draw's light vectors, refilled for each draw (the stream reads them when
@@ -1837,6 +1961,56 @@ namespace Unbound.Runtime
             using (ObjectRegistry.AsAssets()) mesh = new Mesh { name = "Unbound Skybox", indexFormat = UnityEngine.Rendering.IndexFormat.UInt32 };
             mesh.SetVertices(vertices);
             mesh.SetTriangles(triangles, 0);
+            return mesh;
+        }
+
+        /// <summary>Six-submesh inward-facing unit cube for 6-pass skybox shaders (such as
+        /// Skybox/6 Sided), matching Unity 6000.0.71f1 face placement and UV orientation:
+        /// submesh 0 = Front (+Z), 1 = Back (-Z), 2 = Left (+X), 3 = Right (-X), 4 = Up (+Y),
+        /// 5 = Down (-Y).</summary>
+        internal static Mesh SkyboxCubeMesh()
+        {
+            var vertices = new Vector3[24]
+            {
+                // Submesh / Pass 0: Front (+Z)
+                new Vector3(-1f,  1f,  1f), new Vector3( 1f,  1f,  1f), new Vector3( 1f, -1f,  1f), new Vector3(-1f, -1f,  1f),
+                // Submesh / Pass 1: Back (-Z)
+                new Vector3( 1f,  1f, -1f), new Vector3(-1f,  1f, -1f), new Vector3(-1f, -1f, -1f), new Vector3( 1f, -1f, -1f),
+                // Submesh / Pass 2: Left (+X)
+                new Vector3( 1f,  1f,  1f), new Vector3( 1f,  1f, -1f), new Vector3( 1f, -1f, -1f), new Vector3( 1f, -1f,  1f),
+                // Submesh / Pass 3: Right (-X)
+                new Vector3(-1f,  1f, -1f), new Vector3(-1f,  1f,  1f), new Vector3(-1f, -1f,  1f), new Vector3(-1f, -1f, -1f),
+                // Submesh / Pass 4: Up (+Y)
+                new Vector3(-1f,  1f, -1f), new Vector3( 1f,  1f, -1f), new Vector3( 1f,  1f,  1f), new Vector3(-1f,  1f,  1f),
+                // Submesh / Pass 5: Down (-Y)
+                new Vector3(-1f, -1f,  1f), new Vector3( 1f, -1f,  1f), new Vector3( 1f, -1f, -1f), new Vector3(-1f, -1f, -1f),
+            };
+            var uvs = new Vector2[24];
+            var colors = new Color32[24];
+            var white = new Color32(255, 255, 255, 255);
+            for (int face = 0; face < 6; face++)
+            {
+                int b = face * 4;
+                uvs[b + 0] = new Vector2(0f, 1f);
+                uvs[b + 1] = new Vector2(1f, 1f);
+                uvs[b + 2] = new Vector2(1f, 0f);
+                uvs[b + 3] = new Vector2(0f, 0f);
+                colors[b + 0] = white;
+                colors[b + 1] = white;
+                colors[b + 2] = white;
+                colors[b + 3] = white;
+            }
+            Mesh mesh;
+            using (ObjectRegistry.AsAssets()) mesh = new Mesh { name = "Unbound Skybox Cube", subMeshCount = 6 };
+            mesh.vertices = vertices;
+            mesh.uv = uvs;
+            mesh.colors32 = colors;
+            for (int face = 0; face < 6; face++)
+            {
+                int b = face * 4;
+                mesh.SetTriangles(new[] { b, b + 1, b + 2, b, b + 2, b + 3 }, face, false);
+            }
+            mesh.bounds = new Bounds(Vector3.zero, new Vector3(2f, 2f, 2f));
             return mesh;
         }
 

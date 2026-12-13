@@ -1955,6 +1955,28 @@ namespace UnityEngine
             return info != null && info.DrawnShader == m_Shader.SourceName && info.Tags.TryGetValue(tag, out var drawn) ? drawn : null;
         }
 
+        /// <summary>Silent render queue lookup checking custom queue, active SubShader Queue tag,
+        /// resolved pass-info Queue tag, and fallback shader queue without emitting stub warnings.</summary>
+        internal int SilentRenderQueue()
+        {
+            int custom = Inherited().m_CustomRenderQueue;
+            if (custom >= 0) return custom;
+            if (m_Shader == null) return 2000;
+            var active = m_Shader.ActiveSubShader(null, null);
+            if (active != null)
+            {
+                if (Unbound.Runtime.ShaderDeclarations.Tag(active.Tags, "Queue") is string tag
+                    && Unbound.Runtime.ShaderLab.QueueTag(tag) is int q)
+                    return q;
+                return 2000;
+            }
+            var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
+            if (info != null && info.Tags.TryGetValue("Queue", out var infoTag)
+                && Unbound.Runtime.ShaderLab.QueueTag(infoTag) is int iq)
+                return iq;
+            return m_Shader.m_RenderQueue >= 0 ? m_Shader.m_RenderQueue : 2000;
+        }
+
         /// <summary>Silent SubShader tag lookup checking material tag overrides, declared active
         /// SubShader tags, and resolved pass-info tags without emitting stub warnings.</summary>
         internal string SilentSubShaderTag(string tag)

@@ -1304,8 +1304,8 @@ namespace UnityEngine.Rendering
         public RendererList CreateShadowRendererList(ref ShadowDrawingSettings settings) => RendererLists.Shadows(settings);
 
         public RendererList CreateSkyboxRendererList(Camera camera, Matrix4x4 projectionMatrixL, Matrix4x4 viewMatrixL, Matrix4x4 projectionMatrixR, Matrix4x4 viewMatrixR) =>
-            RendererLists.Skybox(camera);
-        public RendererList CreateSkyboxRendererList(Camera camera, Matrix4x4 projectionMatrix, Matrix4x4 viewMatrix) => RendererLists.Skybox(camera);
+            RendererLists.Skybox(camera, projectionMatrixL, viewMatrixL);
+        public RendererList CreateSkyboxRendererList(Camera camera, Matrix4x4 projectionMatrix, Matrix4x4 viewMatrix) => RendererLists.Skybox(camera, projectionMatrix, viewMatrix);
         public RendererList CreateSkyboxRendererList(Camera camera) => RendererLists.Skybox(camera);
 
         [Unbound.EditorFaithful("the Game view draws no gizmos unless its Gizmos toggle is on (off by default; batch mode has none)")]
@@ -2520,6 +2520,10 @@ namespace Unbound.Runtime
             /// takes the block of its material's tag value, else of the empty tag; null without.</summary>
             internal TaggedStates Tagged;
             internal Camera Camera;
+            /// <summary>Optional view/projection override for skybox renderer lists.</summary>
+            internal bool HasCustomSkyboxMatrices;
+            internal Matrix4x4 CustomSkyboxView;
+            internal Matrix4x4 CustomSkyboxProjection;
             /// <summary>A UI overlay list's part of the UI.</summary>
             internal UISubset UISubset;
             internal ShadowDrawingSettings ShadowSettings;
@@ -2545,6 +2549,8 @@ namespace Unbound.Runtime
 
         internal static RendererList Empty() => Add(new Entry { Kind = Kind.Empty });
         internal static RendererList Skybox(Camera camera) => Add(new Entry { Kind = Kind.Skybox, Camera = camera });
+        internal static RendererList Skybox(Camera camera, in Matrix4x4 projection, in Matrix4x4 view) =>
+            Add(new Entry { Kind = Kind.Skybox, Camera = camera, HasCustomSkyboxMatrices = true, CustomSkyboxProjection = projection, CustomSkyboxView = view });
         internal static RendererList UIOverlay(Camera camera, UISubset subset) => Add(new Entry { Kind = Kind.UIOverlay, Camera = camera, UISubset = subset });
         /// <summary>A light's shadow caster list. Settings without a split index (URP makes one
         /// list per cascade or cube face from the same settings) take the light's splits in the
@@ -2713,7 +2719,10 @@ namespace Unbound.Runtime
             {
                 case Kind.Renderers: DrawRenderers(in e); break;
                 case Kind.UIOverlay: DrawUIOverlay(e.Camera, e.UISubset); break;
-                case Kind.Skybox: FrameBuilder.DrawSkybox(e.Camera); break;
+                case Kind.Skybox:
+                    if (e.HasCustomSkyboxMatrices) FrameBuilder.DrawSkybox(e.Camera, e.CustomSkyboxView, e.CustomSkyboxProjection);
+                    else FrameBuilder.DrawSkybox(e.Camera);
+                    break;
                 case Kind.Shadows: DrawShadowCasters(e.ShadowSettings, e.Split); break;
             }
         }
