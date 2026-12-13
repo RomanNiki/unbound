@@ -170,7 +170,8 @@ pub fn install_unity_renderer(
     );
     let rendering_measured = backend.rendering_measured();
     let mut programs = compiled::CompiledPrograms::new(shader_compiler)
-        .with_pipeline_cache(resources.pipeline_cache.clone());
+        .with_pipeline_cache(resources.pipeline_cache.clone())
+        .with_worker_gpu_create(resources.adapter.get_info().backend != wgpu::Backend::Gl);
     if let Some(bundle) = precompiled {
         programs = programs.with_precompiled(bundle);
     }

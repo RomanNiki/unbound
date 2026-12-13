@@ -618,6 +618,9 @@ public static unsafe class Game
         Environment.SetEnvironmentVariable("UNBOUND_SESSION_STATE_FILE", null);
         if (!string.IsNullOrEmpty(c.SessionState))
             UnityEditor.SessionState.RestoreSnapshot(c.SessionState);
+        // Propagate any persisted m_AsyncShaderCompilation value from ProjectSettings/EditorSettings.asset
+        // into the native renderer before the first frame renders.
+        UnityEditor.EditorSettings.SyncNativeAsyncShaderCompilation();
     }
 
     static long s_LastReportedHierarchyRevision;

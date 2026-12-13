@@ -363,6 +363,11 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>Synchronizes the persisted <c>m_AsyncShaderCompilation</c> flag from
+        /// <c>ProjectSettings/EditorSettings.asset</c> into the native renderer toggle during startup.</summary>
+        internal static void SyncNativeAsyncShaderCompilation() =>
+            Native.SetAsyncShaderCompilation(asyncShaderCompilation);
+
         [Unbound.EditorFaithful("Unity 6000.0 always returns true and ignores writes (tests/projects/editorsettings es.set)")]
         public static bool cachingShaderPreprocessor
         {

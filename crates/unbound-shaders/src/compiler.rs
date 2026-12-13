@@ -1162,24 +1162,18 @@ impl ShaderCompiler {
         compiled.mesh_instance_stride = mesh_instance_stride;
         compiled.mesh_instance_uniform_scaling = mesh_instance_uniform_scaling;
         compiled.mesh_instance_max_count = mesh_instance_max_count;
-        if let Some(path) = &cached {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&temp, serde_json::to_vec(&compiled)?).is_ok() {
-                let _ = std::fs::rename(&temp, path);
-                if let Some(pre) = index_path {
-                    precache::write_json(
-                        pre,
-                        &precache::CachedGraphicsIndex {
-                            deps: deps.into_deps(),
-                            compiled_hash: hash,
-                            has_rw_texture,
-                        },
-                    );
-                }
-            }
+        if let Some(path) = &cached
+            && precache::write_json(path, &compiled)
+            && let Some(pre) = index_path
+        {
+            precache::write_json(
+                pre,
+                &precache::CachedGraphicsIndex {
+                    deps: deps.into_deps(),
+                    compiled_hash: hash,
+                    has_rw_texture,
+                },
+            );
         }
         let compiled = Arc::new(compiled);
         if let Some(ek) = effective_key {

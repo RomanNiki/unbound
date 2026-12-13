@@ -1327,8 +1327,11 @@ pub struct CompiledPrograms {
     failed: HashSet<crate::async_shader::VariantKey>,
     /// Pipelines that failed asynchronously for `(program_id, key)` (e.g. output scalar mismatch).
     failed_pipelines: HashMap<(u32, PipelineKey), String>,
-    /// Lazily-created built-in cyan placeholder program ID used while variants/pipelines compile.
-    cyan_placeholder: Option<u32>,
+    /// Lazily-created built-in cyan placeholder program ID (`(clip_depth_zero_to_one, id)`).
+    cyan_placeholder: Option<(bool, u32)>,
+    /// Whether the underlying `wgpu::Device` allows creating shader modules and pipelines on
+    /// background worker threads (`adapter.get_info().backend != wgpu::Backend::Gl`).
+    worker_gpu_create_allowed: bool,
     /// Bounded background worker pool for asynchronous shader and pipeline compilation.
     async_pool: crate::async_shader::AsyncShaderPool,
     caches: UniformCaches,
@@ -1911,6 +1914,8 @@ impl CompiledPrograms {
             failed: HashSet::default(),
             failed_pipelines: HashMap::default(),
             cyan_placeholder: None,
+            worker_gpu_create_allowed: unbound_graphics::current_device()
+                != unbound_graphics::GraphicsDevice::OpenGLCore,
             async_pool: crate::async_shader::AsyncShaderPool::new(
                 #[cfg(feature = "runtime-shader-compile")]
                 async_settings,
@@ -1937,6 +1942,17 @@ impl CompiledPrograms {
     ) -> Self {
         self.pipeline_cache = pipeline_cache;
         self
+    }
+
+    /// Configures whether worker threads may create `wgpu::ShaderModule` / `wgpu::RenderPipeline`
+    /// objects directly (`adapter.get_info().backend != wgpu::Backend::Gl`).
+    pub fn with_worker_gpu_create(mut self, allowed: bool) -> Self {
+        self.worker_gpu_create_allowed = allowed;
+        self
+    }
+
+    pub fn set_worker_gpu_create_allowed(&mut self, allowed: bool) {
+        self.worker_gpu_create_allowed = allowed;
     }
 
     /// Attaches a host-precompiled shader bundle (`shaders.ushader`) for zero-compiler mobile
@@ -2106,8 +2122,8 @@ impl CompiledPrograms {
             self.variant_cache.insert(variant_key, id);
             return Some(id);
         }
-        let canonical_key = crate::async_shader::VariantKey::new(
-            source,
+        let canonical_key = crate::async_shader::VariantKey::from_hash(
+            variant_key.program_hash,
             &program.keywords,
             linear,
             &variant_key.uav_formats,
@@ -2163,6 +2179,34 @@ impl CompiledPrograms {
         uav_texture_formats: &[(u32, String)],
         initial_pipeline_key: Option<PipelineKey>,
     ) -> crate::async_shader::VariantLookup {
+        self.variant_async_hashed(
+            device,
+            shader,
+            source,
+            source.content_hash(),
+            keywords,
+            linear,
+            main_texture_layout,
+            uav_texture_formats,
+            initial_pipeline_key,
+        )
+    }
+
+    /// Like [`Self::variant_async`], using a precomputed `program_hash` so repeated pending draws
+    /// never clone or re-hash multi-kilobyte HLSL source text on the render thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn variant_async_hashed(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &str,
+        source: &Program,
+        program_hash: [u8; 16],
+        keywords: &[String],
+        linear: bool,
+        main_texture_layout: &wgpu::BindGroupLayout,
+        uav_texture_formats: &[(u32, String)],
+        initial_pipeline_key: Option<PipelineKey>,
+    ) -> crate::async_shader::VariantLookup {
         #[cfg(feature = "runtime-shader-compile")]
         use crate::async_shader::VariantJob;
         use crate::async_shader::{VariantKey, VariantLookup};
@@ -2180,7 +2224,8 @@ impl CompiledPrograms {
                 None => VariantLookup::Failed,
             };
         }
-        let variant_key = VariantKey::new(source, keywords, linear, uav_texture_formats);
+        let variant_key =
+            VariantKey::from_hash(program_hash, keywords, linear, uav_texture_formats);
         if let Some(&id) = self.variant_cache.get(&variant_key) {
             return VariantLookup::Ready(id);
         }
@@ -2200,10 +2245,10 @@ impl CompiledPrograms {
             if self.compiler.is_none() {
                 return VariantLookup::Failed;
             }
-            let create_gpu_on_worker =
-                unbound_graphics::current_device() != unbound_graphics::GraphicsDevice::OpenGLCore;
+            let create_gpu_on_worker = self.worker_gpu_create_allowed;
             self.async_pool.enqueue_variant(VariantJob {
                 key: variant_key,
+                source: source.clone(),
                 shader: shader.to_string(),
                 device: device.clone(),
                 main_texture_layout: main_texture_layout.clone(),
@@ -2271,8 +2316,8 @@ impl CompiledPrograms {
                         }
                         continue;
                     }
-                    let canonical_key = crate::async_shader::VariantKey::new(
-                        &key.source,
+                    let canonical_key = crate::async_shader::VariantKey::from_hash(
+                        key.program_hash,
                         &gpu.program.keywords,
                         key.linear,
                         &key.uav_formats,
@@ -2303,8 +2348,8 @@ impl CompiledPrograms {
                     if self.variant_cache.contains_key(&key) {
                         continue;
                     }
-                    let canonical_key = crate::async_shader::VariantKey::new(
-                        &key.source,
+                    let canonical_key = crate::async_shader::VariantKey::from_hash(
+                        key.program_hash,
                         &program.keywords,
                         key.linear,
                         &key.uav_formats,
@@ -2428,11 +2473,16 @@ impl CompiledPrograms {
         &mut self,
         device: &wgpu::Device,
         main_texture_layout: &wgpu::BindGroupLayout,
+        clip_depth_zero_to_one: bool,
     ) -> u32 {
-        if let Some(id) = self.cyan_placeholder {
+        if let Some((cached_z01, id)) = self.cyan_placeholder
+            && cached_z01 == clip_depth_zero_to_one
+        {
             return id;
         }
-        let program = Arc::new(crate::async_shader::cyan_placeholder_compiled());
+        let program = Arc::new(crate::async_shader::cyan_placeholder_compiled(
+            clip_depth_zero_to_one,
+        ));
         let gpu = build_program_gpu(
             device,
             crate::async_shader::CYAN_PLACEHOLDER_SHADER_NAME,
@@ -2443,7 +2493,7 @@ impl CompiledPrograms {
         )
         .expect("built-in cyan async placeholder shader must always build");
         let id = self.install_program_gpu(None, None, None, gpu);
-        self.cyan_placeholder = Some(id);
+        self.cyan_placeholder = Some((clip_depth_zero_to_one, id));
         id
     }
 
@@ -2695,9 +2745,7 @@ impl CompiledPrograms {
         if let Some(reason) = self.failed_pipelines.get(&(id, key)) {
             return PipelineLookup::Failed(reason.clone());
         }
-        let can_create_on_worker =
-            unbound_graphics::current_device() != unbound_graphics::GraphicsDevice::OpenGLCore;
-        if !self.async_pool.is_enabled() || !can_create_on_worker {
+        if !self.async_pool.is_enabled() || !self.worker_gpu_create_allowed {
             return match self.pipeline(device, id, key) {
                 Ok(p) => PipelineLookup::Ready(p),
                 Err(why) => PipelineLookup::Failed(why),

@@ -1,3 +1,4 @@
+using Unbound.Runtime;
 using UnityEditor;
 using Xunit;
 
@@ -203,6 +204,70 @@ namespace UnityEngine.Tests
                 readyField.SetValue(null, prevReady);
                 apiField.SetValue(null, prevApi);
                 ShaderUtil.allowAsyncCompilation = prevAllow;
+            }
+        }
+
+        [Fact]
+        public unsafe void PersistedAsyncShaderCompilationDisabledSyncsToNativeOnStartup()
+        {
+            var apiField = typeof(global::Unbound.Runtime.Native).GetField("s_Api", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var readyField = typeof(global::Unbound.Runtime.Native).GetField("s_Ready", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var prevApi = apiField.GetValue(null);
+            var prevReady = readyField.GetValue(null);
+            string prevProject = ProjectInfo.ProjectPath;
+            string tempProject = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                "unbound-async-shader-settings-" + System.Guid.NewGuid().ToString("N"));
+            try
+            {
+                var api = new NativeApi
+                {
+                    Version = NativeApi.CurrentVersion,
+                    AsyncShaderSessionAllowed = &MockAsyncSessionAllowed,
+                    AsyncShaderCompilationGet = &MockAsyncGet,
+                    AsyncShaderCompilationSet = &MockAsyncSet,
+                    AsyncShaderPendingCount = &MockAsyncPending,
+                };
+                Native.Initialize(&api);
+                s_MockSessionAllowed = 1;
+                s_MockAsyncEnabled = 1;
+
+                string settingsDir = System.IO.Path.Combine(tempProject, "ProjectSettings");
+                System.IO.Directory.CreateDirectory(settingsDir);
+                string assetPath = System.IO.Path.Combine(settingsDir, "EditorSettings.asset");
+                System.IO.File.WriteAllText(
+                    assetPath,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!159 &1\nEditorSettings:\n  m_AsyncShaderCompilation: 0\n");
+
+                ProjectInfo.ProjectPath = tempProject;
+                SettingsAssets.Reset();
+                // Without calling EditorSettings.Load(), startup sync must propagate m_AsyncShaderCompilation: 0.
+                EditorSettings.SyncNativeAsyncShaderCompilation();
+                Assert.False(EditorSettings.asyncShaderCompilation);
+                Assert.Equal(0, s_MockAsyncEnabled);
+                Assert.False(ShaderUtil.allowAsyncCompilation);
+
+                // Control: m_AsyncShaderCompilation: 1 propagates true.
+                System.IO.File.WriteAllText(
+                    assetPath,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!159 &1\nEditorSettings:\n  m_AsyncShaderCompilation: 1\n");
+                SettingsAssets.Reset();
+                s_MockAsyncEnabled = 0;
+                EditorSettings.SyncNativeAsyncShaderCompilation();
+                Assert.True(EditorSettings.asyncShaderCompilation);
+                Assert.Equal(1, s_MockAsyncEnabled);
+                Assert.True(ShaderUtil.allowAsyncCompilation);
+            }
+            finally
+            {
+                s_MockSessionAllowed = 0;
+                s_MockPendingCount = 0;
+                readyField.SetValue(null, prevReady);
+                apiField.SetValue(null, prevApi);
+                ProjectInfo.ProjectPath = prevProject;
+                SettingsAssets.Reset();
+                if (System.IO.Directory.Exists(tempProject))
+                    System.IO.Directory.Delete(tempProject, recursive: true);
             }
         }
     }

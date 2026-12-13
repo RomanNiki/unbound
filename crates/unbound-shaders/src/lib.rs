@@ -102,6 +102,32 @@ pub struct Program {
     pub light_mode: Option<String>,
 }
 
+impl Program {
+    /// Stable 128-bit BLAKE3 content hash of this pass program (`file`, `source`, `cg`, `light_mode`).
+    pub fn content_hash(&self) -> [u8; 16] {
+        let mut h = blake3::Hasher::new();
+        let file_bytes = self.file.as_os_str().as_encoded_bytes();
+        h.update(&(file_bytes.len() as u64).to_le_bytes());
+        h.update(file_bytes);
+        h.update(&(self.source.len() as u64).to_le_bytes());
+        h.update(self.source.as_bytes());
+        h.update(&[u8::from(self.cg)]);
+        match &self.light_mode {
+            Some(lm) => {
+                h.update(&[1]);
+                h.update(&(lm.len() as u64).to_le_bytes());
+                h.update(lm.as_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        out
+    }
+}
+
 /// Where `#include`s are found.
 #[derive(Debug, Clone, Default)]
 pub struct Includes {

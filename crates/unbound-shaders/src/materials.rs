@@ -107,6 +107,8 @@ impl Default for RenderState {
 #[derive(Debug, Clone)]
 pub struct ResolvedPass {
     pub program: crate::Program,
+    /// Precomputed 128-bit BLAKE3 hash of `program` so async lookups avoid cloning/hashing HLSL.
+    pub program_hash: [u8; 16],
     pub state: RenderState,
     pub stencil_ref: u32,
     /// A `GrabPass`: the texture it copies the target into (it draws nothing).
@@ -480,13 +482,16 @@ impl Resolver {
             .iter()
             .map(|pass| {
                 if let Some(name) = &pass.grab {
+                    let program = crate::Program {
+                        file: lab.path.clone(),
+                        source: String::new(),
+                        cg: false,
+                        light_mode: None,
+                    };
+                    let program_hash = program.content_hash();
                     return Ok(ResolvedPass {
-                        program: crate::Program {
-                            file: lab.path.clone(),
-                            source: String::new(),
-                            cg: false,
-                            light_mode: None,
-                        },
+                        program,
+                        program_hash,
                         state: RenderState::default(),
                         stencil_ref: 0,
                         grab: Some(if name.is_empty() {
@@ -497,9 +502,11 @@ impl Resolver {
                     });
                 }
                 let program = self.pass_program(lab, pass)?;
+                let program_hash = program.content_hash();
                 let (state, stencil_ref) = render_state(&props, pass);
                 Ok(ResolvedPass {
                     program,
+                    program_hash,
                     state,
                     stencil_ref,
                     grab: None,

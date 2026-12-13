@@ -2360,13 +2360,14 @@ impl UnityRenderer {
         device: wgpu::Device,
         queue: wgpu::Queue,
         resolver: Resolver,
-        compiled: compiled::CompiledPrograms,
+        mut compiled: compiled::CompiledPrograms,
         presented: Arc<Mutex<Option<Presented>>>,
         conventions: DeviceConventions,
         rendering_measured: bool,
         pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
     ) -> Self {
         let adapter_info = adapter.get_info();
+        compiled.set_worker_gpu_create_allowed(adapter_info.backend != wgpu::Backend::Gl);
         let vulkan_timing = vulkan_timing::VulkanFrameTiming::new(&device, &queue, &adapter_info);
         let pipelines = Pipelines::new(&device, pipeline_cache.clone());
         let mipmaps = mipmaps::Mipmaps::with_pipeline_cache(pipeline_cache.clone());
@@ -9674,10 +9675,11 @@ impl UnityRenderer {
                         let (initial_pk, _) =
                             build_pipeline_key(self, pass.state, pass.stencil_ref);
                         let device = self.device.clone();
-                        match self.compiled.variant_async(
+                        match self.compiled.variant_async_hashed(
                             &device,
                             &resolved.shader,
                             &pass.program,
+                            pass.program_hash,
                             &keywords,
                             linear,
                             &layout,
@@ -9728,10 +9730,11 @@ impl UnityRenderer {
                             let (initial_pk, _) =
                                 build_pipeline_key(self, pass.state, pass.stencil_ref);
                             let device = self.device.clone();
-                            match self.compiled.variant_async(
+                            match self.compiled.variant_async_hashed(
                                 &device,
                                 &resolved.shader,
                                 &pass.program,
+                                pass.program_hash,
                                 &keywords,
                                 linear,
                                 &layout,
@@ -9849,7 +9852,11 @@ impl UnityRenderer {
                 }
                 let (key, stencil_ref) = build_pipeline_key(self, pass.state, pass.stencil_ref);
                 let layout = self.pipelines.texture_layout.clone();
-                let placeholder_id = self.compiled.cyan_placeholder(&self.device, &layout);
+                let placeholder_id = self.compiled.cyan_placeholder(
+                    &self.device,
+                    &layout,
+                    self.conventions.clip_depth_zero_to_one,
+                );
                 let placeholder_key = Self::cyan_placeholder_pipeline_key(key, target);
                 let Ok(pipeline) =
                     self.compiled
@@ -9909,8 +9916,11 @@ impl UnityRenderer {
                                 continue;
                             }
                             let layout = self.pipelines.texture_layout.clone();
-                            let placeholder_id =
-                                self.compiled.cyan_placeholder(&self.device, &layout);
+                            let placeholder_id = self.compiled.cyan_placeholder(
+                                &self.device,
+                                &layout,
+                                self.conventions.clip_depth_zero_to_one,
+                            );
                             let placeholder_key = Self::cyan_placeholder_pipeline_key(key, target);
                             let Ok(pipeline) = self.compiled.pipeline(
                                 &self.device,
@@ -17677,6 +17687,137 @@ Shader "Tests/SrpCacheBuf" {
             "frame after completion must swap seamlessly to real green shader"
         );
         assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+
+        // Test 2b: Worker-thread PSO path (`PipelineLookup::Pending -> PipelineReady`) on an
+        // already-compiled variant with a new target format, plus canonical-variant deduplication
+        // merging prebuilt pipelines when a different raw keyword set resolves to the same variant.
+        let green_program = renderer.materials.get(&mat_green).unwrap().resolved.passes[0]
+            .program
+            .clone();
+        let main_layout = renderer.pipelines.texture_layout.clone();
+        let green_id = match renderer.compiled.variant_async(
+            &device,
+            "Tests/AsyncGreen",
+            &green_program,
+            &[],
+            false,
+            &main_layout,
+            &[],
+            None,
+        ) {
+            crate::async_shader::VariantLookup::Ready(id) => id,
+            other => panic!("expected Tests/AsyncGreen to be ready, got {other:?}"),
+        };
+        if !renderer.is_gles {
+            let alt_pk = PipelineKey {
+                state: Default::default(),
+                topology: resources::Topology::Triangles,
+                strip_index: None,
+                format: Some(wgpu::TextureFormat::Rgba16Float),
+                depth: None,
+                samples: 1,
+                depth_bias: [0, 0],
+                extra: [None; 7],
+                packed: [wgpu::MetalPackedFormat::None; 8],
+            };
+            assert!(
+                matches!(
+                    renderer.compiled.pipeline_async(&device, green_id, alt_pk),
+                    crate::async_shader::PipelineLookup::Pending
+                ),
+                "new PipelineKey on non-GL backend must compile asynchronously on worker thread"
+            );
+            assert_eq!(renderer.compiled.in_flight_async_count(), 1);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while renderer.compiled.in_flight_async_count() > 0
+                && std::time::Instant::now() < deadline
+            {
+                renderer.compiled.drain_async_completions();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+            assert!(
+                matches!(
+                    renderer.compiled.pipeline_async(&device, green_id, alt_pk),
+                    crate::async_shader::PipelineLookup::Ready(_)
+                ),
+                "drained async pipeline must hit cache immediately"
+            );
+
+            // Canonical variant collision: an unused global keyword resolves to the same canonical
+            // variant ID and must merge its worker-prebuilt pipeline into the existing ProgramGpu.
+            let mut canonical_pk = alt_pk;
+            canonical_pk.format = Some(wgpu::TextureFormat::Bgra8Unorm);
+            let extra_kw = vec!["UNUSED_GLOBAL_KW".to_string()];
+            assert_eq!(
+                renderer.compiled.variant_async(
+                    &device,
+                    "Tests/AsyncGreen",
+                    &green_program,
+                    &extra_kw,
+                    false,
+                    &main_layout,
+                    &[],
+                    Some(canonical_pk),
+                ),
+                crate::async_shader::VariantLookup::Pending
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while renderer.compiled.in_flight_async_count() > 0
+                && std::time::Instant::now() < deadline
+            {
+                renderer.compiled.drain_async_completions();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(
+                renderer.compiled.variant_async(
+                    &device,
+                    "Tests/AsyncGreen",
+                    &green_program,
+                    &extra_kw,
+                    false,
+                    &main_layout,
+                    &[],
+                    None,
+                ),
+                crate::async_shader::VariantLookup::Ready(green_id),
+                "canonical variant hit must reuse existing program ID"
+            );
+            assert!(
+                matches!(
+                    renderer
+                        .compiled
+                        .pipeline_async(&device, green_id, canonical_pk),
+                    crate::async_shader::PipelineLookup::Ready(_)
+                ),
+                "prebuilt pipeline from canonical collision must be merged into existing ProgramGpu"
+            );
+            assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+        }
+
+        // Test 2c: OpenGL Core cyan placeholder clip-space transform control.
+        let gl_placeholder = crate::async_shader::cyan_placeholder_compiled(false);
+        let z01_placeholder = crate::async_shader::cyan_placeholder_compiled(true);
+        assert!(
+            gl_placeholder.vertex.contains("-clip.y")
+                && gl_placeholder
+                    .vertex
+                    .contains("clip.z * 0.5 + clip.w * 0.5"),
+            "OpenGL Core cyan placeholder must apply OpenGL-to-wgpu clip-space transform"
+        );
+        assert!(
+            !z01_placeholder.vertex.contains("-clip.y"),
+            "0..1 clip-space cyan placeholder must not apply OpenGL Y-flip"
+        );
+        let gl_placeholder_id = renderer
+            .compiled
+            .cyan_placeholder(&device, &main_layout, false);
+        assert_ne!(
+            gl_placeholder_id,
+            renderer
+                .compiled
+                .cyan_placeholder(&device, &main_layout, true)
+        );
 
         // Test 3: Synchronous boundary control — Graphics.Blit (`pass == -4`) compiles
         // synchronously even while async mode is ON so offscreen/blit targets never capture cyan.

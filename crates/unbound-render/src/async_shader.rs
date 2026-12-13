@@ -36,7 +36,7 @@ pub use crate::async_shader_config::{
 /// dependencies and uses only `VERTEX_STREAM_POS`, it compiles once in < 1 ms and pairs safely
 /// with any float/unorm/srgb/MRT/MSAA/depth-only target configuration via `create_pipeline`.
 pub(crate) const CYAN_PLACEHOLDER_SHADER_NAME: &str = "Hidden/UnboundAsyncCompilePlaceholder";
-pub(crate) const CYAN_PLACEHOLDER_WGSL: &str = r#"
+pub(crate) const CYAN_PLACEHOLDER_WGSL_ZERO_TO_ONE: &str = r#"
 struct PlaceholderUniforms {
     unity_ObjectToWorld: mat4x4<f32>,
     unity_MatrixVP: mat4x4<f32>,
@@ -56,11 +56,40 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 "#;
 
+/// OpenGL Core clip-space variant (`!clip_depth_zero_to_one`): matches `fit::ClipSpace::OpenGl`
+/// (`y = -y`, `z = z * 0.5 + w * 0.5`) since `DeviceConventions::gpu_projection` leaves OpenGL
+/// projection matrices in `[-w, w]` depth with unflipped Y.
+pub(crate) const CYAN_PLACEHOLDER_WGSL_OPENGL: &str = r#"
+struct PlaceholderUniforms {
+    unity_ObjectToWorld: mat4x4<f32>,
+    unity_MatrixVP: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: PlaceholderUniforms;
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    let world = u.unity_ObjectToWorld * vec4<f32>(pos, 1.0);
+    let clip = u.unity_MatrixVP * world;
+    return vec4<f32>(clip.x, -clip.y, clip.z * 0.5 + clip.w * 0.5, clip.w);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 1.0, 1.0);
+}
+"#;
+
 /// Constructs the `Compiled` metadata for the built-in cyan placeholder shader.
-pub(crate) fn cyan_placeholder_compiled() -> Compiled {
+pub(crate) fn cyan_placeholder_compiled(clip_depth_zero_to_one: bool) -> Compiled {
+    let wgsl = if clip_depth_zero_to_one {
+        CYAN_PLACEHOLDER_WGSL_ZERO_TO_ONE
+    } else {
+        CYAN_PLACEHOLDER_WGSL_OPENGL
+    };
     Compiled {
-        vertex: CYAN_PLACEHOLDER_WGSL.to_string(),
-        fragment: CYAN_PLACEHOLDER_WGSL.to_string(),
+        vertex: wgsl.to_string(),
+        fragment: wgsl.to_string(),
         vertex_entry: "vs_main".to_string(),
         fragment_entry: "fs_main".to_string(),
         uniforms: vec![
@@ -113,18 +142,21 @@ pub(crate) fn cyan_placeholder_compiled() -> Compiled {
     }
 }
 
-/// Exact deduplication key for a graphics shader variant compilation request.
+/// Compact deduplication key for a graphics shader variant compilation request.
+///
+/// Stores the precomputed 128-bit BLAKE3 `program_hash` instead of cloning and re-hashing
+/// multi-kilobyte HLSL `Program::source` strings on every pending draw or cache entry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VariantKey {
-    pub source: Program,
+    pub program_hash: [u8; 16],
     pub keywords: Vec<String>,
     pub linear: bool,
     pub uav_formats: Vec<(u32, String)>,
 }
 
 impl VariantKey {
-    pub fn new(
-        source: &Program,
+    pub fn from_hash(
+        program_hash: [u8; 16],
         keywords: &[String],
         linear: bool,
         uav_texture_formats: &[(u32, String)],
@@ -135,11 +167,20 @@ impl VariantKey {
         let mut uav_formats = uav_texture_formats.to_vec();
         uav_formats.sort_unstable();
         Self {
-            source: source.clone(),
+            program_hash,
             keywords: sorted_keywords,
             linear,
             uav_formats,
         }
+    }
+
+    pub fn new(
+        source: &Program,
+        keywords: &[String],
+        linear: bool,
+        uav_texture_formats: &[(u32, String)],
+    ) -> Self {
+        Self::from_hash(source.content_hash(), keywords, linear, uav_texture_formats)
     }
 }
 
@@ -167,6 +208,7 @@ pub enum PipelineLookup {
 #[cfg(feature = "runtime-shader-compile")]
 pub(crate) struct VariantJob {
     pub key: VariantKey,
+    pub source: Program,
     pub shader: String,
     pub device: wgpu::Device,
     pub main_texture_layout: wgpu::BindGroupLayout,
@@ -372,7 +414,10 @@ impl AsyncShaderPool {
             return false;
         }
         let tx = self.ensure_workers().clone();
-        if tx.send(AsyncJob::Variant(Box::new(job))).is_err() {
+        if let Err(mpsc::SendError(AsyncJob::Variant(returned))) =
+            tx.send(AsyncJob::Variant(Box::new(job)))
+        {
+            self.in_flight_variants.remove(&returned.key);
             return false;
         }
         self.local_pending = self.local_pending.saturating_add(1);
@@ -382,11 +427,13 @@ impl AsyncShaderPool {
 
     /// Enqueues a pipeline compilation job if not already in flight. Returns `true` if newly queued.
     pub(crate) fn enqueue_pipeline(&mut self, job: PipelineJob) -> bool {
-        if !self.in_flight_pipelines.insert((job.id, job.key)) {
+        let flight_key = (job.id, job.key);
+        if !self.in_flight_pipelines.insert(flight_key) {
             return false;
         }
         let tx = self.ensure_workers().clone();
         if tx.send(AsyncJob::Pipeline(Box::new(job))).is_err() {
+            self.in_flight_pipelines.remove(&flight_key);
             return false;
         }
         self.local_pending = self.local_pending.saturating_add(1);
@@ -485,18 +532,68 @@ fn worker_loop(
         }
         let result = match job {
             #[cfg(feature = "runtime-shader-compile")]
-            AsyncJob::Variant(job) => run_variant_job(
-                *job,
-                &cancelled,
-                &settings,
-                &mut compiler,
-                &mut compiler_init_attempted,
-            ),
-            AsyncJob::Pipeline(job) => run_pipeline_job(*job, &cancelled),
+            AsyncJob::Variant(job) => {
+                let panic_key = job.key.clone();
+                let panic_shader = job.shader.clone();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_variant_job(
+                        *job,
+                        &cancelled,
+                        &settings,
+                        &mut compiler,
+                        &mut compiler_init_attempted,
+                    )
+                })) {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        let msg = panic_message(payload.as_ref());
+                        tracing::error!(
+                            "async shader worker panicked compiling `{panic_shader}`: {msg}"
+                        );
+                        AsyncResult::VariantFailed {
+                            key: panic_key,
+                            shader: panic_shader,
+                            reason: format!("async shader worker panicked: {msg}"),
+                        }
+                    }
+                }
+            }
+            AsyncJob::Pipeline(job) => {
+                let panic_id = job.id;
+                let panic_key = job.key;
+                let panic_shader = job.shader.clone();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_pipeline_job(*job, &cancelled)
+                })) {
+                    Ok(res) => res,
+                    Err(payload) => {
+                        let msg = panic_message(payload.as_ref());
+                        tracing::error!(
+                            "async pipeline worker panicked building `{panic_shader}`: {msg}"
+                        );
+                        AsyncResult::PipelineFailed {
+                            id: panic_id,
+                            key: panic_key,
+                            reason: format!("async pipeline worker panicked: {msg}"),
+                            depthless: None,
+                        }
+                    }
+                }
+            }
         };
         if result_tx.send(result).is_err() {
             break;
         }
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "unknown panic"
     }
 }
 
@@ -528,7 +625,7 @@ fn run_variant_job(
             };
         };
         let program = match c.compile_with_uav_formats(
-            &job.key.source,
+            &job.source,
             &job.key.keywords,
             job.key.linear,
             &job.key.uav_formats,
