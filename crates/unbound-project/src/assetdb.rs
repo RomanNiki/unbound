@@ -755,7 +755,7 @@ impl AssetDb {
             }
             let index = db.assets.len();
             db.by_guid.insert(guid, index);
-            db.by_path.insert(path.to_ascii_lowercase(), index);
+            db.by_path.insert(normalize_path_key(&path), index);
             db.assets.push(Asset {
                 guid,
                 is_folder,
@@ -773,7 +773,7 @@ impl AssetDb {
     }
 
     fn meta_stamp_unchanged(&self, path: &str, meta: &Path) -> bool {
-        let Some(&index) = self.by_path.get(&path.to_ascii_lowercase()) else {
+        let Some(&index) = self.by_path.get(&normalize_path_key(path)) else {
             return false;
         };
         if self.assets[index].path != path {
@@ -802,10 +802,10 @@ impl AssetDb {
         self.by_guid.get(&guid).map(|&i| &self.assets[i])
     }
 
-    /// Unity paths compare case-insensitively.
+    /// Unity paths compare case-insensitively and normalize Windows backslashes to `/`.
     pub fn by_path(&self, path: &str) -> Option<&Asset> {
         self.by_path
-            .get(&path.to_ascii_lowercase())
+            .get(&normalize_path_key(path))
             .map(|&i| &self.assets[i])
     }
 
@@ -817,7 +817,7 @@ impl AssetDb {
     /// labels, importer section and AssetBundle name, as a rescan would read them (its GUID is
     /// kept); the asset, or None for a path of no asset.
     pub fn set_header(&mut self, path: &str, header: MetaHeader) -> Option<&Asset> {
-        let &i = self.by_path.get(&path.to_ascii_lowercase())?;
+        let &i = self.by_path.get(&normalize_path_key(path))?;
         let asset = &mut self.assets[i];
         asset.labels = header.labels;
         asset.importer = header.importer;
@@ -841,14 +841,14 @@ impl AssetDb {
         let stamp = meta_stamp_for_asset(&asset);
         let index = self.assets.len();
         self.by_guid.insert(asset.guid, index);
-        self.by_path.insert(asset.path.to_ascii_lowercase(), index);
+        self.by_path.insert(normalize_path_key(&asset.path), index);
         self.assets.push(asset);
         self.meta_stamps.push(stamp);
     }
 
     /// Drops the asset at `path` (Unity paths compare case-insensitively), if any.
     pub fn remove_path(&mut self, path: &str) {
-        let Some(index) = self.by_path.remove(&path.to_ascii_lowercase()) else {
+        let Some(index) = self.by_path.remove(&normalize_path_key(path)) else {
             return;
         };
         let removed = self.assets.swap_remove(index);
@@ -858,9 +858,18 @@ impl AssetDb {
         self.by_guid.remove(&removed.guid);
         if let Some(moved) = self.assets.get(index) {
             self.by_guid.insert(moved.guid, index);
-            self.by_path.insert(moved.path.to_ascii_lowercase(), index);
+            self.by_path.insert(normalize_path_key(&moved.path), index);
         }
     }
+}
+
+/// Normalizes a Unity asset path lookup key (ASCII lowercase, `\` converted to `/`).
+fn normalize_path_key(path: &str) -> String {
+    let mut key = path.to_ascii_lowercase();
+    if key.as_bytes().contains(&b'\\') {
+        key = key.replace('\\', "/");
+    }
+    key
 }
 
 /// What changed on disk under `roots` since `db` was made: the asset paths whose `.meta` is new or
@@ -1908,5 +1917,29 @@ mod db_tests {
         assert!(changes(&db, &roots, |_| false).0.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn by_path_normalizes_windows_backslashes_and_case() {
+        let mut db = AssetDb::default();
+        let guid = Guid(0x5555_6666_7777_8888_9999_aaaa_bbbb_cccc);
+        db.insert(Asset {
+            guid,
+            path: "Assets/Scenes/Main.unity".into(),
+            file: PathBuf::from("/proj/Assets/Scenes/Main.unity"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: None,
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+
+        assert_eq!(db.by_path(r"Assets\Scenes\Main.unity").unwrap().guid, guid);
+        assert_eq!(db.by_path(r"assets\SCENES\main.unity").unwrap().guid, guid);
+        assert!(db.by_path(r"Assets\Scenes\Missing.unity").is_none());
+
+        db.remove_path(r"Assets\Scenes\Main.unity");
+        assert!(db.by_path("Assets/Scenes/Main.unity").is_none());
     }
 }

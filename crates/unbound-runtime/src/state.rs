@@ -3529,6 +3529,35 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
     }
 }
 
+/// Returns true when `key` is an absolute filesystem path on POSIX or Windows
+/// (`/foo`, `C:\foo`, `C:/foo`, `\\server\share\foo`, `\\?\C:\foo`), as opposed to a
+/// Unity project-relative path (`Assets/...`, `Packages/...`), GUID, or prefixed key.
+pub(crate) fn is_absolute_filesystem_path(key: &str) -> bool {
+    if Path::new(key).is_absolute()
+        || key.starts_with('/')
+        || (key.starts_with("\\\\") && key.len() > 2)
+    {
+        return true;
+    }
+    let bytes = key.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Resolves a document key (32-hex GUID, absolute filesystem path, or project-relative
+/// asset path) to its file on disk and optional asset GUID.
+fn resolve_document_key(db: &AssetDb, key: &str) -> Option<(PathBuf, Option<Guid>)> {
+    if let Some(guid) = Guid::parse(key) {
+        db.by_guid(guid).map(|a| (a.file.clone(), Some(a.guid)))
+    } else if is_absolute_filesystem_path(key) {
+        Some((PathBuf::from(key), None))
+    } else {
+        db.by_path(key).map(|a| (a.file.clone(), Some(a.guid)))
+    }
+}
+
 /// The expanded documents of a file named by an `Assets/...` path, a 32-hex GUID or an
 /// absolute path, encoded for the managed side.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
@@ -3548,14 +3577,8 @@ pub fn load_documents(key: &str) -> Result<Vec<u8>> {
         let docs = s.loader.prefab_unprocessed(guid)?;
         return Ok(unbound_scene::encode_documents(&docs));
     }
-    let (file, guid) = if let Some(guid) = Guid::parse(key) {
-        s.db().by_guid(guid).map(|a| (a.file.clone(), Some(a.guid)))
-    } else if key.starts_with('/') {
-        Some((PathBuf::from(key), None))
-    } else {
-        s.db().by_path(key).map(|a| (a.file.clone(), Some(a.guid)))
-    }
-    .with_context(|| format!("no asset {key}"))?;
+    let (file, guid) =
+        resolve_document_key(&s.db(), key).with_context(|| format!("no asset {key}"))?;
     // A model loads as the prefab it imports to.
     if let Some(guid) = guid
         && file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
@@ -4709,13 +4732,7 @@ fn prefetch_scene_assets(
         return Ok((0, Vec::new(), Vec::new()));
     }
     let db = s.db();
-    let Some(scene_file) = (if let Some(guid) = Guid::parse(key) {
-        db.by_guid(guid).map(|a| a.file.clone())
-    } else if key.starts_with('/') {
-        Some(PathBuf::from(key))
-    } else {
-        db.by_path(key).map(|a| a.file.clone())
-    }) else {
+    let Some((scene_file, _)) = resolve_document_key(&db, key) else {
         return Ok((0, Vec::new(), Vec::new()));
     };
     if !scene_file.exists() {
@@ -5269,13 +5286,7 @@ fn load_documents_off_main(s: &RuntimeState, key: &str) -> Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     let db = s.db();
-    let Some(file) = (if let Some(guid) = Guid::parse(key) {
-        db.by_guid(guid).map(|a| a.file.clone())
-    } else if key.starts_with('/') {
-        Some(PathBuf::from(key))
-    } else {
-        db.by_path(key).map(|a| a.file.clone())
-    }) else {
+    let Some((file, _)) = resolve_document_key(&db, key) else {
         return Ok(Vec::new());
     };
     if !file.is_file() {
@@ -11183,5 +11194,72 @@ mod tests {
         assert!(!super::texture_meta_definitely_no_sprite_id(
             trailing_malformed
         ));
+    }
+
+    #[test]
+    fn is_absolute_filesystem_path_recognizes_posix_and_windows_paths() {
+        // Positive cases: POSIX, Windows drive backslash/forward-slash, UNC, and verbatim paths.
+        assert!(super::is_absolute_filesystem_path("/tmp/a.unity"));
+        assert!(super::is_absolute_filesystem_path(
+            r"C:\pdata\ProjectView\Assets\Scenes\Main.unity"
+        ));
+        assert!(super::is_absolute_filesystem_path("D:/proj/a.asset"));
+        assert!(super::is_absolute_filesystem_path(
+            r"z:\ProjectSettings\DynamicsManager.asset"
+        ));
+        assert!(super::is_absolute_filesystem_path(
+            r"\\server\share\a.unity"
+        ));
+        assert!(super::is_absolute_filesystem_path(r"\\?\C:\a.unity"));
+
+        // Negative controls: Unity project-relative paths, prefixed keys, GUIDs, drive-relative.
+        assert!(!super::is_absolute_filesystem_path(
+            "Assets/Scenes/Main.unity"
+        ));
+        assert!(!super::is_absolute_filesystem_path(
+            r"Assets\Scenes\Main.unity"
+        ));
+        assert!(!super::is_absolute_filesystem_path(
+            "ProjectSettings/DynamicsManager.asset"
+        ));
+        assert!(!super::is_absolute_filesystem_path("meta:abc"));
+        assert!(!super::is_absolute_filesystem_path(
+            "0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!super::is_absolute_filesystem_path(r"C:relative\a.unity"));
+        assert!(!super::is_absolute_filesystem_path("C:"));
+        assert!(!super::is_absolute_filesystem_path(r"\\"));
+        assert!(!super::is_absolute_filesystem_path(""));
+    }
+
+    #[test]
+    fn resolve_document_key_accepts_windows_absolute_and_backslash_relative_paths() {
+        let mut db = AssetDb::default();
+        let guid = Guid(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        db.insert(unbound_project::assetdb::Asset {
+            guid,
+            path: "Assets/Scenes/Main.unity".into(),
+            file: PathBuf::from("/proj/Assets/Scenes/Main.unity"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: None,
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+
+        let win_abs = r"C:\pdata\ProjectView\ProjectSettings\DynamicsManager.asset";
+        let (path, found_guid) = super::resolve_document_key(&db, win_abs).unwrap();
+        assert_eq!(path, PathBuf::from(win_abs));
+        assert_eq!(found_guid, None);
+
+        let (rel_path, rel_guid) =
+            super::resolve_document_key(&db, r"Assets\Scenes\Main.unity").unwrap();
+        assert_eq!(rel_path, PathBuf::from("/proj/Assets/Scenes/Main.unity"));
+        assert_eq!(rel_guid, Some(guid));
+
+        let (guid_path, guid_val) = super::resolve_document_key(&db, &guid.to_string()).unwrap();
+        assert_eq!(guid_path, PathBuf::from("/proj/Assets/Scenes/Main.unity"));
+        assert_eq!(guid_val, Some(guid));
     }
 }
