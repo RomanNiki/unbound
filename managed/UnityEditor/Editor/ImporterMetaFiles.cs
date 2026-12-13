@@ -167,6 +167,7 @@ namespace Unbound.Runtime
             try
             {
                 Native.Call("clear-import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + "}");
+                TextureImporter.InvalidateSourceCache(guid);
             }
             catch (Exception) { }
         }
@@ -296,6 +297,7 @@ namespace Unbound.Runtime
                 {
                     Native.Call("import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + ",\"importer\":"
                         + System.Text.Json.JsonSerializer.Serialize(importer.m_SettingsType) + ",\"settings\":" + MetaSettings.ToJson(importer.m_Settings) + "}");
+                    TextureImporter.InvalidateSourceCache(guid);
                 }
                 catch (Exception e)
                 {

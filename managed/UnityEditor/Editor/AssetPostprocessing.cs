@@ -654,6 +654,7 @@ namespace UnityEditor
             {
                 Native.Call("import-settings", "{\"guid\":" + JsonSerializer.Serialize(guid) + ",\"importer\":" + JsonSerializer.Serialize(importer.m_SettingsType)
                     + ",\"settings\":" + settings + "}");
+                TextureImporter.InvalidateSourceCache(guid);
             }
             catch (Exception e)
             {

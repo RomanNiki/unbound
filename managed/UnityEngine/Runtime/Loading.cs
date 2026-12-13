@@ -4350,9 +4350,9 @@ namespace Unbound.Runtime
         internal static void EvictForDomainReload(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return;
-            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             if (s_Files.TryGetValue(guid, out var file))
                 EvictFileObjectsForDomainReload(file);
+            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             if (s_Files.Remove(guid))
             {
                 var keys = new List<(string, long)>();
@@ -4367,7 +4367,6 @@ namespace Unbound.Runtime
         internal static void EvictForDomainReloadBatch(HashSet<string> guids)
         {
             if (guids == null || guids.Count == 0) return;
-            UnityEngine.U2D.SpriteAtlasPacking.ClearAllSpriteReferences();
             var lookup = ReferenceEquals(guids.Comparer, StringComparer.OrdinalIgnoreCase)
                 ? guids
                 : new HashSet<string>(guids, StringComparer.OrdinalIgnoreCase);
@@ -4380,6 +4379,7 @@ namespace Unbound.Runtime
                 if (s_Files.Remove(guid))
                     removedAny = true;
             }
+            UnityEngine.U2D.SpriteAtlasPacking.ClearAllSpriteReferences();
             if (!removedAny || s_Objects.Count == 0) return;
             var keys = new List<(string, long)>();
             foreach (var key in s_Objects.Keys)

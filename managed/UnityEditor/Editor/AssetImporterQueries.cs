@@ -187,6 +187,9 @@ namespace UnityEditor
                     Debug.LogError($"Unbound: writing the .meta of {path}: {e.Message}");
                     return;
                 }
+                if (Native.IsReady)
+                    try { Native.Call("asset-header", System.Text.Json.JsonSerializer.Serialize(new { path })); } catch (Exception) { }
+                AssetDatabaseRuntime.InvalidateInfo(guid, path);
             }
             // Imported again with its new importer: the objects loaded with the old one are dropped.
             AssetImporter.Evict(path);

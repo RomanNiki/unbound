@@ -378,22 +378,10 @@ pub fn index_to_json_string(index: &AtlasIndex) -> String {
     serde_json::to_string(&dto).unwrap_or_else(|_| "{\"atlases\":[]}".into())
 }
 
-/// Lightweight JSON view of [`AtlasIndex`] sent to the managed side for lazy on-demand packing.
+/// Lightweight JSON view of [`AtlasIndex`] for unit tests.
+#[cfg(test)]
 pub fn index_to_json(index: &AtlasIndex) -> serde_json::Value {
-    use serde_json::json;
-    let atlases: Vec<_> = index
-        .atlases
-        .iter()
-        .map(|a| {
-            json!({
-                "guid": guid_text(a.guid.0),
-                "isV1": a.is_v1,
-                "master": a.master.map(|m| guid_text(m.0)),
-                "textures": a.textures.iter().map(|t| guid_text(t.0)).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    json!({ "atlases": atlases })
+    serde_json::from_str(&index_to_json_string(index)).expect("valid atlas index json")
 }
 
 fn pack_concurrency(atlas_count: usize) -> usize {
@@ -620,14 +608,16 @@ fn guid_text(guid: u128) -> String {
     format!("{guid:032x}")
 }
 
-/// What the managed side binds sprites with.
+/// Parsed JSON view of [`to_json_string`] for unit tests.
+#[cfg(test)]
 pub fn to_json(set: &AtlasSet) -> serde_json::Value {
-    to_json_filtered(set, None)
+    serde_json::from_str(&to_json_string(set)).expect("valid atlas json")
 }
 
-/// JSON view of only the atlases whose GUIDs are in `only` (or cancellation status if cancelled).
+/// Parsed JSON view of [`to_json_subset_string`] for unit tests.
+#[cfg(test)]
 pub fn to_json_subset(set: &AtlasSet, only: &HashSet<Guid>) -> serde_json::Value {
-    to_json_filtered(set, Some(only))
+    serde_json::from_str(&to_json_subset_string(set, only)).expect("valid atlas subset json")
 }
 
 /// Serializes `set` directly to JSON without building an intermediate `serde_json::Value` DOM.
@@ -754,51 +744,6 @@ fn to_json_filtered_string(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> Stri
         atlases,
     };
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"cancelled\":null,\"atlases\":[]}".into())
-}
-
-fn to_json_filtered(set: &AtlasSet, only: Option<&HashSet<Guid>>) -> serde_json::Value {
-    use serde_json::json;
-    let atlases: Vec<_> = set
-        .atlases
-        .iter()
-        .filter(|(guid, _)| only.is_none_or(|wanted| wanted.contains(guid)))
-        .map(|(guid, atlas)| {
-            json!({
-                "guid": guid_text(guid.0),
-                "name": atlas.name,
-                "tag": atlas.tag,
-                "includeInBuild": atlas.include_in_build,
-                "complete": atlas.complete,
-                "tight": atlas.tight,
-                "master": atlas.master.map(guid_text),
-                "scale": atlas.scale,
-                "pages": atlas.pages.iter().enumerate().map(|(i, page)| json!({
-                    "key": format!("{PAGE_KEY_PREFIX}{}:{i}", guid_text(guid.0)),
-                    "name": page.name,
-                    "width": page.width,
-                    "height": page.height,
-                    "uvWidth": page.uv_size[0],
-                    "uvHeight": page.uv_size[1],
-                    "secondary": page.secondary.iter().map(|sec| json!({
-                        "property": sec.property,
-                        "key": format!("{PAGE_KEY_PREFIX}{}:{i}{SECONDARY_SEPARATOR}{}", guid_text(guid.0), sec.property),
-                        "name": sec.name,
-                    })).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
-                "sprites": atlas.sprites.iter().map(|s| json!({
-                    "texture": guid_text(s.texture),
-                    "fileId": s.file_id,
-                    "name": s.name,
-                    "page": s.page,
-                    "rect": s.texture_rect,
-                    "uvTransform": s.uv_transform,
-                    "rotation": s.rotation,
-                    "secondary": s.secondary,
-                })).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    json!({ "cancelled": set.cancelled, "atlases": atlases })
 }
 
 /// Metadata and cached pixel blob key for one packed atlas page (no pixel buffers kept in RAM).
@@ -2664,11 +2609,28 @@ mod tests {
                 .contains_key(&Guid::parse(g_tex_extra).unwrap())
         );
 
-        // Direct string serialization matches Value DOM serialization identically.
-        let via_value = index_to_json(&index);
+        // Direct string serialization produces the exact expected schema and values.
         let via_str: serde_json::Value =
             serde_json::from_str(&index_to_json_string(&index)).unwrap();
-        assert_eq!(via_value, via_str);
+        assert_eq!(
+            via_str,
+            serde_json::json!({
+                "atlases": [
+                    {
+                        "guid": g_atlas_1,
+                        "isV1": false,
+                        "master": null,
+                        "textures": [g_tex_a, g_tex_b],
+                    },
+                    {
+                        "guid": g_atlas_2,
+                        "isV1": false,
+                        "master": g_atlas_1,
+                        "textures": [g_tex_a, g_tex_b],
+                    },
+                ]
+            })
+        );
 
         let set = AtlasSet {
             atlases: vec![(
@@ -2711,15 +2673,65 @@ mod tests {
             cancelled: None,
             failed: HashSet::new(),
         };
-        let set_val = to_json(&set);
+        let expected_set = serde_json::json!({
+            "cancelled": null,
+            "atlases": [
+                {
+                    "guid": g_atlas_1,
+                    "name": "FolderAtlas",
+                    "tag": "FolderAtlas",
+                    "includeInBuild": true,
+                    "complete": true,
+                    "tight": false,
+                    "master": null,
+                    "scale": 1.0,
+                    "pages": [
+                        {
+                            "key": format!("{PAGE_KEY_PREFIX}{g_atlas_1}:0"),
+                            "name": "p0",
+                            "width": 64,
+                            "height": 64,
+                            "uvWidth": 64,
+                            "uvHeight": 64,
+                            "secondary": [
+                                {
+                                    "property": "_NormalMap",
+                                    "key": format!("{PAGE_KEY_PREFIX}{g_atlas_1}:0{SECONDARY_SEPARATOR}_NormalMap"),
+                                    "name": "p0?_NormalMap",
+                                }
+                            ],
+                        }
+                    ],
+                    "sprites": [
+                        {
+                            "texture": g_tex_a,
+                            "fileId": 21300000,
+                            "name": "A",
+                            "page": 0,
+                            "rect": [0.0, 0.0, 8.0, 8.0],
+                            "uvTransform": [100.0, 4.0, 100.0, 4.0],
+                            "rotation": 0,
+                            "secondary": ["_NormalMap"],
+                        }
+                    ],
+                }
+            ]
+        });
         let set_str: serde_json::Value = serde_json::from_str(&to_json_string(&set)).unwrap();
-        assert_eq!(set_val, set_str);
+        assert_eq!(set_str, expected_set);
 
         let only: HashSet<Guid> = [Guid::parse(g_atlas_1).unwrap()].into_iter().collect();
-        let sub_val = to_json_subset(&set, &only);
         let sub_str: serde_json::Value =
             serde_json::from_str(&to_json_subset_string(&set, &only)).unwrap();
-        assert_eq!(sub_val, sub_str);
+        assert_eq!(sub_str, expected_set);
+
+        let empty_only: HashSet<Guid> = [Guid::parse(g_atlas_2).unwrap()].into_iter().collect();
+        let empty_str: serde_json::Value =
+            serde_json::from_str(&to_json_subset_string(&set, &empty_only)).unwrap();
+        assert_eq!(
+            empty_str,
+            serde_json::json!({ "cancelled": null, "atlases": [] })
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

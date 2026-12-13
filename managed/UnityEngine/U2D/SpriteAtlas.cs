@@ -68,6 +68,7 @@ namespace UnityEngine.U2D
         readonly List<string> m_SerializedPackedSpriteNames = new List<string>();
         bool m_PackedDataModified;
         List<Sprite> m_Sprites;
+        List<Sprite> m_IndexedSprites;
         Dictionary<string, Sprite> m_SpritesByName;
         Dictionary<string, List<Sprite>> m_DuplicateSpritesByName;
         HashSet<Sprite> m_SpriteSet;
@@ -140,7 +141,7 @@ namespace UnityEngine.U2D
 
         void EnsureUnpackedIndices(List<Sprite> list)
         {
-            if (m_SpritesByName != null) return;
+            if (m_SpritesByName != null && ReferenceEquals(m_IndexedSprites, list)) return;
             var byName = new Dictionary<string, Sprite>(list.Count, StringComparer.Ordinal);
             Dictionary<string, List<Sprite>> duplicates = null;
             var set = new HashSet<Sprite>(list.Count);
@@ -159,6 +160,7 @@ namespace UnityEngine.U2D
                     extra.Add(sprite);
                 }
             }
+            m_IndexedSprites = list;
             m_SpritesByName = byName;
             m_DuplicateSpritesByName = duplicates;
             m_SpriteSet = set;
@@ -167,6 +169,7 @@ namespace UnityEngine.U2D
         void ResetSpriteCache()
         {
             m_Sprites = null;
+            m_IndexedSprites = null;
             m_SpritesByName = null;
             m_DuplicateSpritesByName = null;
             m_SpriteSet = null;

@@ -1548,6 +1548,69 @@ fn texture_source_json(s: &RuntimeState, request: &str) -> Result<String> {
     })?)
 }
 
+fn set_import_settings(s: &RuntimeState, request: &str) -> Result<String> {
+    // An AssetPostprocessor's preprocessor changed an asset's import settings: the asset
+    // imports with them for the rest of the session (the .meta is not written).
+    #[derive(Deserialize)]
+    struct Request {
+        guid: String,
+        importer: String,
+        settings: serde_json::Value,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let guid = Guid::parse(&r.guid).context("bad guid")?;
+    let db = s.db();
+    let asset = db.by_guid(guid).context("no such asset")?;
+    let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+    let mut meta = match std::fs::read_to_string(&meta_path) {
+        Ok(text) => unbound_yaml::parse_meta_value(&text)?,
+        Err(_) => unbound_yaml::Value::Map(Default::default()),
+    };
+    if let unbound_yaml::Value::Map(map) = &mut meta {
+        map.insert(&r.importer, json_to_yaml(&r.settings));
+    }
+    s.imports.set_settings(&meta_path, meta)?;
+    s.texture_source_by_guid.write_or_recover().remove(&guid);
+    // A model imported or expanded before keeps no stale import.
+    {
+        let mut cache = s.models.lock_or_recover();
+        cache.invalidate(guid);
+        if cache.is_empty() {
+            s.models_non_empty.store(false, Ordering::Release);
+        }
+    }
+    s.loader.invalidate(Some(guid));
+    s.scene_prefetch.lock_or_recover().clear(0);
+    s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
+    Ok("{}".to_string())
+}
+
+fn clear_import_settings(s: &RuntimeState, request: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Request {
+        guid: String,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let guid = Guid::parse(&r.guid).context("bad guid")?;
+    let db = s.db();
+    if let Some(asset) = db.by_guid(guid) {
+        let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+        s.imports.clear_settings(&meta_path);
+    }
+    s.texture_source_by_guid.write_or_recover().remove(&guid);
+    {
+        let mut cache = s.models.lock_or_recover();
+        cache.invalidate(guid);
+        if cache.is_empty() {
+            s.models_non_empty.store(false, Ordering::Release);
+        }
+    }
+    s.loader.invalidate(Some(guid));
+    s.scene_prefetch.lock_or_recover().clear(0);
+    s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
+    Ok("{}".to_string())
+}
+
 #[derive(Deserialize)]
 struct ResourcesRequest {
     path: String,
@@ -2795,65 +2858,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             crate::game::request_script_reload();
             Ok("{}".to_string())
         }
-        "import-settings" => {
-            // An AssetPostprocessor's preprocessor changed an asset's import settings: the asset
-            // imports with them for the rest of the session (the .meta is not written).
-            #[derive(Deserialize)]
-            struct Request {
-                guid: String,
-                importer: String,
-                settings: serde_json::Value,
-            }
-            let r: Request = serde_json::from_str(request)?;
-            let guid = Guid::parse(&r.guid).context("bad guid")?;
-            let db = s.db();
-            let asset = db.by_guid(guid).context("no such asset")?;
-            let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
-            let mut meta = match std::fs::read_to_string(&meta_path) {
-                Ok(text) => unbound_yaml::parse_meta_value(&text)?,
-                Err(_) => unbound_yaml::Value::Map(Default::default()),
-            };
-            if let unbound_yaml::Value::Map(map) = &mut meta {
-                map.insert(&r.importer, json_to_yaml(&r.settings));
-            }
-            s.imports.set_settings(&meta_path, meta)?;
-            // A model imported or expanded before keeps no stale import.
-            {
-                let mut cache = s.models.lock_or_recover();
-                cache.invalidate(guid);
-                if cache.is_empty() {
-                    s.models_non_empty.store(false, Ordering::Release);
-                }
-            }
-            s.loader.invalidate(Some(guid));
-            s.scene_prefetch.lock_or_recover().clear(0);
-            s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
-            Ok("{}".to_string())
-        }
-        "clear-import-settings" => {
-            #[derive(Deserialize)]
-            struct Request {
-                guid: String,
-            }
-            let r: Request = serde_json::from_str(request)?;
-            let guid = Guid::parse(&r.guid).context("bad guid")?;
-            let db = s.db();
-            if let Some(asset) = db.by_guid(guid) {
-                let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
-                s.imports.clear_settings(&meta_path);
-            }
-            {
-                let mut cache = s.models.lock_or_recover();
-                cache.invalidate(guid);
-                if cache.is_empty() {
-                    s.models_non_empty.store(false, Ordering::Release);
-                }
-            }
-            s.loader.invalidate(Some(guid));
-            s.scene_prefetch.lock_or_recover().clear(0);
-            s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
-            Ok("{}".to_string())
-        }
+        "import-settings" => set_import_settings(s, request),
+        "clear-import-settings" => clear_import_settings(s, request),
         "prefab-written" => {
             // Editor APIs wrote a prefab file: the prefabs and scenes nesting it expand it again.
             #[derive(Deserialize)]
@@ -10592,7 +10598,7 @@ mod tests {
         write_tga(&tex, 4, 8, 255);
         std::fs::write(
             &tex_meta,
-            format!("fileFormatVersion: 2\nguid: {g_tex}\nTextureImporter:\n  maxTextureSize: 2048\n  npotScale: 0\n  textureCompression: 0\n"),
+            format!("fileFormatVersion: 2\nguid: {g_tex}\nTextureImporter:\n  maxTextureSize: 2048\n  nPOTScale: 0\n  textureCompression: 0\n"),
         )
         .unwrap();
 
@@ -10642,7 +10648,32 @@ mod tests {
         assert_eq!(src2["height"].as_u64(), Some(12));
         assert_eq!(src2["alpha"].as_bool(), Some(true));
 
-        // 4. Control: update_db clears texture_source_by_guid and bumping texture_importer_rev
+        // 4. Control: in-memory import-settings / clear-import-settings overrides invalidate
+        // texture_source_by_guid even when the .meta file on disk is untouched.
+        let override_req = format!(
+            "{{\"guid\":\"{g_tex}\",\"importer\":\"TextureImporter\",\"settings\":{{\"maxTextureSize\":8,\"nPOTScale\":0,\"textureCompression\":0}}}}"
+        );
+        let _ = super::set_import_settings(&state, &override_req).unwrap();
+        assert!(
+            !state
+                .texture_source_by_guid
+                .read_or_recover()
+                .contains_key(&Guid::parse(g_tex).unwrap())
+        );
+        let src_override: serde_json::Value =
+            serde_json::from_str(&super::texture_source_json(&state, &tex_req).unwrap()).unwrap();
+        assert_eq!(src_override["width"].as_u64(), Some(16));
+        assert_eq!(src_override["height"].as_u64(), Some(12));
+        assert_eq!(src_override["importedWidth"].as_u64(), Some(8));
+        assert_eq!(src_override["importedHeight"].as_u64(), Some(6));
+
+        let _ = super::clear_import_settings(&state, &tex_req).unwrap();
+        let src_cleared: serde_json::Value =
+            serde_json::from_str(&super::texture_source_json(&state, &tex_req).unwrap()).unwrap();
+        assert_eq!(src_cleared["importedWidth"].as_u64(), Some(16));
+        assert_eq!(src_cleared["importedHeight"].as_u64(), Some(12));
+
+        // 5. Control: update_db clears texture_source_by_guid and bumping texture_importer_rev
         // invalidates cached entries.
         assert!(!state.texture_source_by_guid.read_or_recover().is_empty());
         state.update_db(false, |_| {});

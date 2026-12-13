@@ -911,6 +911,7 @@ pub fn changes(
                     && known.importer == header.importer
                     && known.bundle == header.bundle
                     && known.execution_order == header.execution_order
+                    && known.info == header.info
                     && known.path == path
             });
             (!same).then_some(path)
@@ -1860,5 +1861,52 @@ mod db_tests {
         let (ts, decoded) = decode_meta_cache(&encoded).expect("v2 cache decodes");
         assert_eq!(ts, 999_000_000_000);
         assert_eq!(decoded["Assets/Custom.ext.meta"].header.info, fields);
+
+        // Control: changes() must detect .meta edits that alter only MetaInfoFields
+        // (mainObjectFileID / importerOverride) while keeping guid, labels, importer, bundle,
+        // and execution_order unchanged.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-assetdb-meta-info-changes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let mat = assets.join("Item.mat");
+        let mat_meta = assets.join("Item.mat.meta");
+        std::fs::write(&mat, "%YAML 1.1\n").unwrap();
+        std::fs::write(
+            &mat_meta,
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nNativeFormatImporter:\n  mainObjectFileID: 2100000\n",
+        )
+        .unwrap();
+        let roots = [Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }];
+        let mut db = AssetDb::scan(&roots);
+        assert!(changes(&db, &roots, |_| false).0.is_empty());
+
+        std::fs::write(
+            &mat_meta,
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nNativeFormatImporter:\n  mainObjectFileID: 21000009\n",
+        )
+        .unwrap();
+        let (changed, gone) = changes(&db, &roots, |_| false);
+        assert_eq!(changed, vec!["Assets/Item.mat".to_string()]);
+        assert!(gone.is_empty());
+
+        let header = read_meta_header(&mat_meta);
+        db.set_header("Assets/Item.mat", header);
+        assert_eq!(
+            db.by_path("Assets/Item.mat")
+                .unwrap()
+                .info
+                .main_object_file_id,
+            Some(21000009)
+        );
+        assert!(changes(&db, &roots, |_| false).0.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -326,14 +326,22 @@ namespace UnityEngine.Tests
                 Assert.False(atlas.CanBindTo(null));
                 Assert.False(AssetDatabaseRuntime.IsFileLoaded(unloadedTexGuid));
 
-                // Domain reload cleanup drops waiting destroyed sprites and any cached Loaded list.
-                var waitingSprite = Sprite.Create(texA, new Rect(0, 0, 8, 8), new Vector2(0.5f, 0.5f));
-                SpriteAtlasPacking.AddWaitingSpriteForTests("LateTag", waitingSprite);
+                // Domain reload cleanup drops waiting sprites from evicted LoadedFiles even when
+                // they were still alive when EvictForDomainReload / EvictForDomainReloadBatch began.
+                var waitingSpriteBatch = Sprite.Create(texA, new Rect(0, 0, 8, 8), new Vector2(0.5f, 0.5f));
+                fileA.Objects[21300050] = waitingSpriteBatch;
+                SpriteAtlasPacking.AddWaitingSpriteForTests("LateTag", waitingSpriteBatch);
                 Assert.Equal(1, SpriteAtlasPacking.WaitingCountForTests("LateTag"));
-                Object.DestroyImmediate(waitingSprite);
-                SpriteAtlasPacking.ClearAllSpriteReferences();
+                AssetDatabaseRuntime.EvictForDomainReloadBatch(new HashSet<string> { texGuidA });
                 Assert.Equal(0, SpriteAtlasPacking.WaitingCountForTests("LateTag"));
                 Assert.False(SpriteAtlasPacking.HasLoadedListForTests(atlasGuid));
+
+                var waitingSpriteSingle = Sprite.Create(texB, new Rect(0, 0, 8, 8), new Vector2(0.5f, 0.5f));
+                fileB.Objects[21300051] = waitingSpriteSingle;
+                SpriteAtlasPacking.AddWaitingSpriteForTests("SingleLateTag", waitingSpriteSingle);
+                Assert.Equal(1, SpriteAtlasPacking.WaitingCountForTests("SingleLateTag"));
+                AssetDatabaseRuntime.EvictForDomainReload(texGuidB);
+                Assert.Equal(0, SpriteAtlasPacking.WaitingCountForTests("SingleLateTag"));
             }
             finally
             {

@@ -786,6 +786,7 @@ namespace Unbound.Runtime
                     s_OverridesByExtension = overrides;
                     s_ByOverrideHash = byHash;
                     s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
+                    s_AffectedExtensions = BuildAffectedExtensions(byExtension, overrides, selection.Rejected, unsupported);
                     SetNativeDeclared(Array.Empty<string>());
                     return;
                 }
@@ -803,12 +804,7 @@ namespace Unbound.Runtime
             s_OverridesByExtension = overrides;
             s_ByOverrideHash = byHash;
             s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
-            var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "uxml", "uss", "tss" };
-            foreach (var ext in byExtension.Keys) affected.Add(ext);
-            foreach (var ext in overrides.Keys) affected.Add(ext);
-            foreach (var ext in selection.Rejected) affected.Add(ext);
-            foreach (var ext in unsupported) affected.Add(ext);
-            s_AffectedExtensions = affected;
+            s_AffectedExtensions = BuildAffectedExtensions(byExtension, overrides, selection.Rejected, unsupported);
             SetNativeDeclared(nativeDeclared);
             // The files the project's opening left without a .meta, whose importer the scripts
             // decide, imported by the engine now (importerpick open/New.*).
@@ -917,12 +913,29 @@ namespace Unbound.Runtime
                 if (written == text) return;
                 System.IO.File.WriteAllText(meta, written);
                 UnityEditor.ProjectImports.Wrote(meta);
+                if (Native.IsReady)
+                    try { Native.Call("asset-header", System.Text.Json.JsonSerializer.Serialize(new { path })); } catch (Exception) { }
+                AssetDatabaseRuntime.InvalidateInfo(null, path);
             }
             catch (Exception e) when (e is System.IO.IOException || e is UnauthorizedAccessException)
             {
                 Debug.LogError($"Unbound: writing the .meta of {path}: {e.Message}");
             }
             UnityEditor.AssetImporter.Evict(path);
+        }
+
+        static HashSet<string> BuildAffectedExtensions(
+            Dictionary<string, Type> byExtension,
+            Dictionary<string, List<Type>> overrides,
+            IEnumerable<string> rejected,
+            IEnumerable<string> unsupported)
+        {
+            var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "uxml", "uss", "tss" };
+            foreach (var ext in byExtension.Keys) affected.Add(ext);
+            foreach (var ext in overrides.Keys) affected.Add(ext);
+            foreach (var ext in rejected) affected.Add(ext);
+            foreach (var ext in unsupported) affected.Add(ext);
+            return affected;
         }
 
         static bool IsBuiltinUiToolkitImporter(Type type)
