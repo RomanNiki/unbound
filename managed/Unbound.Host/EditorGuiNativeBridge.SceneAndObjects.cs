@@ -602,6 +602,12 @@ public static unsafe partial class EditorGuiNativeBridge
             primitive = parsedPrim;
         }
         GameObject? parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObjectHandle(parentId, "parentId") : null;
+        if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        {
+            if (s_GuiPrefabStageReadOnly)
+                throw new GuiOpError("read_only", "Cannot create GameObjects inside a read-only Model Asset preview.");
+            parentGo ??= s_GuiPrefabStageRoot;
+        }
         SceneData targetScene = parentGo != null
             ? SceneRegistry.Get(parentGo.m_Scene)!
             : ResolveSceneHandle(sceneArg, requireLoaded: true);
@@ -659,6 +665,10 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpGameObjectDuplicate(ReadOnlySpan<byte> req, ref int pos)
     {
         var src = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(src))
+            throw new GuiOpError("read_only", "Cannot duplicate objects inside a read-only Model Asset preview.");
+        if (HasActiveGuiPrefabStage && ReferenceEquals(src, s_GuiPrefabStageRoot))
+            throw new GuiOpError("invalid_operation", "Cannot duplicate the Prefab Stage root object.");
         var parentGo = src.transform.parent?.gameObject;
         int undoGroup = BeginGuiUndo(null, "Duplicate GameObject");
         GameObject clone;
@@ -678,7 +688,13 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpGameObjectDelete(ReadOnlySpan<byte> req, ref int pos)
     {
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot delete objects inside a read-only Model Asset preview.");
+        if (HasActiveGuiPrefabStage && ReferenceEquals(go, s_GuiPrefabStageRoot))
+            throw new GuiOpError("invalid_operation", "Cannot delete the Prefab Stage root object.");
         var scene = SceneRegistry.Get(go.m_Scene);
+        bool inEditablePrefabStage = HasActiveGuiPrefabStage && !s_GuiPrefabStageReadOnly
+            && s_GuiPrefabStageRoot != null && go.m_Scene == s_GuiPrefabStageRoot.m_Scene;
         int undoGroup = BeginGuiUndo(null, "Delete GameObject");
         try
         {
@@ -688,6 +704,8 @@ public static unsafe partial class EditorGuiNativeBridge
                 Undo.DestroyObjectImmediate(go);
         }
         finally { EndGuiUndo(undoGroup); }
+        if (inEditablePrefabStage)
+            s_GuiPrefabStageDirty = true;
         if (scene != null && !scene.IsPreview && !EditorSession.IsPlaying)
             EditorSceneManager.Dirty(scene);
         return null;
@@ -1153,6 +1171,12 @@ public static unsafe partial class EditorGuiNativeBridge
         string? sceneArg = ReadOptStr(req, ref pos);
 
         GameObject? parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObjectHandle(parentId, "parentId") : null;
+        if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        {
+            if (s_GuiPrefabStageReadOnly)
+                throw new GuiOpError("read_only", "Cannot create UI objects inside a read-only Model Asset preview.");
+            parentGo ??= s_GuiPrefabStageRoot;
+        }
         SceneData targetScene = parentGo != null
             ? SceneRegistry.Get(parentGo.m_Scene)!
             : ResolveSceneHandle(sceneArg, requireLoaded: true);

@@ -391,8 +391,58 @@ fn show_gameobject_inspector(
             });
         });
 
-    // 2. Prefab Instance Bar (styled with Prefab blue #63A4FF surface)
-    if node.is_prefab_instance {
+    // 2. Prefab Stage Read-Only Model Asset Banner OR Prefab Instance Bar
+    if let Some(stage_path) = state.status.prefab_stage_asset_path.clone()
+        && state.status.prefab_stage_read_only
+    {
+        egui::Frame::NONE
+            .fill(theme.sem_prefab_bg)
+            .stroke(Stroke::new(1.0, theme.sem_prefab.linear_multiply(0.45)))
+            .corner_radius(theme.small_radius())
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width().max(80.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    widgets::icon_widget(ui, 13.0, IconKind::Lock, theme.sem_prefab);
+                    ui.label(
+                        RichText::new("Read-Only Model Asset")
+                            .size(11.0)
+                            .strong()
+                            .color(theme.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open Model Importer")
+                                        .size(10.5)
+                                        .color(theme.text),
+                                )
+                                .fill(theme.panel)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .clicked()
+                        {
+                            state.selected_ids.clear();
+                            state.active_selection_id = None;
+                            state.selected_asset_path = Some(stage_path.clone());
+                            state.inspector_dirty = true;
+                            bridge.send_command(
+                                NativeGuiCommand::EditorSelectionSet {
+                                    clear: true,
+                                    ids: Vec::new(),
+                                    active_id: None,
+                                },
+                                "Select Model Importer",
+                                RefreshFlags::new(false, true, false),
+                            );
+                        }
+                    });
+                });
+            });
+    } else if node.is_prefab_instance {
         show_prefab_bar(ui, state, bridge, theme, node);
     }
 

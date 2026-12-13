@@ -85,6 +85,8 @@ pub enum GuiOpCode {
     PrefabOverrideApply = 74,
     PrefabOverrideRevert = 75,
     PrefabEditOpen = 76,
+    PrefabEditSave = 77,
+    PrefabEditClose = 78,
 
     // Assets (80..99)
     AssetFind = 80,
@@ -149,6 +151,9 @@ pub struct NativeStatusSnapshot {
     pub active_selection_id: Option<String>,
     pub editor_tool: String,
     pub pivot_space: String,
+    pub prefab_stage_asset_path: Option<String>,
+    pub prefab_stage_read_only: bool,
+    pub prefab_stage_dirty: bool,
 }
 
 type FreeBufferFn = unsafe extern "system" fn(*mut u8);
@@ -1123,6 +1128,18 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
     let active_str = r.read_str()?;
     let editor_tool = r.read_str()?;
     let pivot_space = r.read_str()?;
+    let (prefab_stage_asset_path, prefab_stage_read_only, prefab_stage_dirty) =
+        if r.pos < r.bytes.len() {
+            let path = r.read_str()?;
+            let ps_flags = r.read_u8()?;
+            (
+                (!path.is_empty()).then_some(path),
+                (ps_flags & 1) != 0,
+                (ps_flags & 2) != 0,
+            )
+        } else {
+            (None, false, false)
+        };
     Ok(NativeStatusSnapshot {
         phase,
         is_playing: (flags & 1) != 0,
@@ -1135,6 +1152,9 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
         active_selection_id: (!active_str.is_empty()).then_some(active_str),
         editor_tool,
         pivot_space,
+        prefab_stage_asset_path,
+        prefab_stage_read_only,
+        prefab_stage_dirty,
     })
 }
 
@@ -1459,6 +1479,8 @@ mod tests {
         push_str(&mut sbuf, "go:9:10");
         push_str(&mut sbuf, "rotate");
         push_str(&mut sbuf, "global");
+        push_str(&mut sbuf, "Assets/Prefabs/Hero.prefab");
+        sbuf.push(2); // dirty, writable
         let status = decode_status(&sbuf).expect("decode status");
         assert_eq!(status.phase, "Play");
         assert!(status.is_playing);
@@ -1471,6 +1493,12 @@ mod tests {
         assert_eq!(status.active_selection_id.as_deref(), Some("go:9:10"));
         assert_eq!(status.editor_tool, "rotate");
         assert_eq!(status.pivot_space, "global");
+        assert_eq!(
+            status.prefab_stage_asset_path.as_deref(),
+            Some("Assets/Prefabs/Hero.prefab")
+        );
+        assert!(!status.prefab_stage_read_only);
+        assert!(status.prefab_stage_dirty);
 
         // 3. decode_op_response Ok (with value + empty) + Err + malformed payloads
         let mut ok_buf = Vec::new();

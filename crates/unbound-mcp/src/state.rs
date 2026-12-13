@@ -419,6 +419,12 @@ pub struct StatusSnapshot {
     pub active_selection_id: Option<String>,
     pub editor_tool: String,
     pub pivot_space: String,
+    #[serde(default)]
+    pub prefab_stage_asset_path: Option<String>,
+    #[serde(default)]
+    pub prefab_stage_read_only: bool,
+    #[serde(default)]
+    pub prefab_stage_dirty: bool,
     pub http_url: Option<String>,
     pub stdio_active: bool,
 }
@@ -445,6 +451,9 @@ impl Default for StatusSnapshot {
             active_selection_id: None,
             editor_tool: "move".to_string(),
             pivot_space: "local".to_string(),
+            prefab_stage_asset_path: None,
+            prefab_stage_read_only: false,
+            prefab_stage_dirty: false,
             http_url: None,
             stdio_active: false,
         }

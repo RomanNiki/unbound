@@ -370,6 +370,8 @@ impl EditSession {
                 | NativeGuiCommand::PrefabOverrideApply { .. }
                 | NativeGuiCommand::PrefabOverrideRevert { .. }
                 | NativeGuiCommand::PrefabEditOpen { .. }
+                | NativeGuiCommand::PrefabEditSave
+                | NativeGuiCommand::PrefabEditClose
                 | NativeGuiCommand::TagsLayersSet { .. }
                 | NativeGuiCommand::RenderSettingsSet { .. }
                 | NativeGuiCommand::PhysicsSettingsSet { .. }
@@ -390,6 +392,7 @@ impl EditSession {
                     | NativeGuiCommand::AssetRefresh
                     | NativeGuiCommand::AssetReimport { .. }
                     | NativeGuiCommand::PrefabCreate { .. }
+                    | NativeGuiCommand::PrefabEditSave
             );
         let is_status_sync_only = matches!(
             command,
@@ -2094,6 +2097,9 @@ impl EditSession {
             snap.active_selection_id = status.active_selection_id;
             snap.editor_tool = status.editor_tool;
             snap.pivot_space = status.pivot_space;
+            snap.prefab_stage_asset_path = status.prefab_stage_asset_path;
+            snap.prefab_stage_read_only = status.prefab_stage_read_only;
+            snap.prefab_stage_dirty = status.prefab_stage_dirty;
         });
     }
 
@@ -2737,6 +2743,12 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
             let mut w = BinOpWriter::new();
             w.write_str(asset_path);
             (GuiOpCode::PrefabEditOpen, w.finish())
+        }
+        NativeGuiCommand::PrefabEditSave => {
+            (GuiOpCode::PrefabEditSave, BinOpWriter::new().finish())
+        }
+        NativeGuiCommand::PrefabEditClose => {
+            (GuiOpCode::PrefabEditClose, BinOpWriter::new().finish())
         }
         NativeGuiCommand::AssetPropertySet {
             path,

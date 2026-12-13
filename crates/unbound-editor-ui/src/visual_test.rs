@@ -1629,3 +1629,53 @@ fn hierarchy_click_selection_never_flickers_back_on_stale_status_snapshot() {
         Some("Follow Camera")
     );
 }
+
+#[test]
+fn prefab_stage_hierarchy_header_emits_save_and_close_and_handles_readonly_model() {
+    let mut app = fixture();
+    // 1. Editable .prefab stage (dirty): shows "<", "Player.prefab*", and "Save".
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.phase = unbound_mcp::SessionPhase::Edit;
+        snap.prefab_stage_asset_path = Some("Assets/Prefabs/Player.prefab".into());
+        snap.prefab_stage_read_only = false;
+        snap.prefab_stage_dirty = true;
+        snap.selected_ids = vec!["Player".into()];
+        snap.active_selection_id = Some("Player".into());
+    });
+    app.sync_from_shared_and_bridge(false);
+    let out = stable_frame(&mut app);
+    while app.bridge.pop_native_command().is_some() {}
+    let _ = label_rect(&out, "Player.prefab*");
+    let save_rect = label_rect(&out, "Save");
+    interact_at(&mut app, save_rect.center());
+    let save_cmd = app
+        .bridge
+        .pop_native_command()
+        .expect("Save button should emit PrefabEditSave");
+    assert_eq!(save_cmd.command, NativeGuiCommand::PrefabEditSave);
+
+    let back_rect = label_rect(&out, "<");
+    interact_at(&mut app, back_rect.center());
+    let close_cmd = app
+        .bridge
+        .pop_native_command()
+        .expect("< button should emit PrefabEditClose");
+    assert_eq!(close_cmd.command, NativeGuiCommand::PrefabEditClose);
+
+    // 2. Read-only Model (.fbx) stage: shows "Read-Only" & "Importer" instead of "Save".
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.prefab_stage_asset_path = Some("Assets/Models/Character.fbx".into());
+        snap.prefab_stage_read_only = true;
+        snap.prefab_stage_dirty = false;
+    });
+    app.sync_from_shared_and_bridge(false);
+    let out = stable_frame(&mut app);
+    let _ = label_rect(&out, "Character.fbx");
+    let _ = label_rect(&out, "Read-Only");
+    let importer_rect = label_rect(&out, "Importer");
+    interact_at(&mut app, importer_rect.center());
+    assert_eq!(
+        app.state.selected_asset_path.as_deref(),
+        Some("Assets/Models/Character.fbx")
+    );
+}

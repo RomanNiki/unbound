@@ -328,6 +328,8 @@ pub enum NativeGuiCommand {
     PrefabEditOpen {
         asset_path: String,
     },
+    PrefabEditSave,
+    PrefabEditClose,
 
     // Assets
     AssetPropertySet {
@@ -448,6 +450,8 @@ impl NativeGuiCommand {
             Self::PrefabOverrideApply { .. } => "prefab_override_apply",
             Self::PrefabOverrideRevert { .. } => "prefab_override_revert",
             Self::PrefabEditOpen { .. } => "prefab_edit_open",
+            Self::PrefabEditSave => "prefab_edit_save",
+            Self::PrefabEditClose => "prefab_edit_close",
             Self::AssetPropertySet { .. } => "asset_property_set",
             Self::AssetCreate { .. } => "asset_create",
             Self::AssetCopy { .. } => "asset_copy",

@@ -25,6 +25,7 @@ struct HierarchyCacheKey {
     scenes_len: usize,
     first_scene_roots: usize,
     expanded_len: usize,
+    in_prefab_stage: bool,
     query: String,
 }
 
@@ -65,6 +66,7 @@ impl HierarchyFlatCache {
         scenes_version: u64,
         expanded: &HashSet<String>,
         expanded_version: u64,
+        in_prefab_stage: bool,
         query: &str,
     ) {
         let scenes_len = scenes.len();
@@ -76,6 +78,7 @@ impl HierarchyFlatCache {
             && prev.scenes_len == scenes_len
             && prev.first_scene_roots == first_scene_roots
             && prev.expanded_len == expanded_len
+            && prev.in_prefab_stage == in_prefab_stage
             && prev.query == query
         {
             return;
@@ -86,6 +89,7 @@ impl HierarchyFlatCache {
             scenes_len,
             first_scene_roots,
             expanded_len,
+            in_prefab_stage,
             query: query.to_string(),
         };
         self.rows.clear();
@@ -94,13 +98,16 @@ impl HierarchyFlatCache {
         for (scene_idx, scene) in scenes.iter().enumerate() {
             let sref = scene_ref(scene);
             let collapsed_key = scene_collapsed_key(scene);
-            let is_collapsed = query.is_empty() && expanded.contains(&collapsed_key);
-            self.rows.push(FlatHierarchyRow::SceneHeader {
-                scene_idx,
-                scene_ref: sref,
-                collapsed_key,
-                is_collapsed,
-            });
+            let is_collapsed =
+                !in_prefab_stage && query.is_empty() && expanded.contains(&collapsed_key);
+            if !in_prefab_stage {
+                self.rows.push(FlatHierarchyRow::SceneHeader {
+                    scene_idx,
+                    scene_ref: sref,
+                    collapsed_key,
+                    is_collapsed,
+                });
+            }
             if !is_collapsed {
                 path_stack.clear();
                 append_matching_nodes(
@@ -306,6 +313,11 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let theme = state.theme.clone();
     let mut actions: Vec<HierarchyAction> = Vec::new();
 
+    let prefab_stage_path = state.status.prefab_stage_asset_path.clone();
+    let in_prefab_stage = prefab_stage_path.is_some();
+    let prefab_stage_read_only = in_prefab_stage && state.status.prefab_stage_read_only;
+    let prefab_stage_dirty = in_prefab_stage && state.status.prefab_stage_dirty;
+
     // Top subbar: `+` create dropdown + search field.
     egui::Panel::top(ui.scope_id().with("hierarchy_subbar"))
         .show_separator_line(false)
@@ -319,15 +331,180 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let default_parent = state.active_selection_id.clone();
-                widgets::icon_menu(ui, &theme, widgets::IconKind::Plus, "Create", false, |ui| {
-                    show_create_menu(ui, default_parent.as_deref(), None, &mut actions);
-                })
-                .response
-                .on_hover_text("Create GameObject");
+                ui.add_enabled_ui(!prefab_stage_read_only, |ui| {
+                    widgets::icon_menu(
+                        ui,
+                        &theme,
+                        widgets::IconKind::Plus,
+                        "Create",
+                        false,
+                        |ui| {
+                            show_create_menu(ui, default_parent.as_deref(), None, &mut actions);
+                        },
+                    )
+                    .response
+                    .on_hover_text(if prefab_stage_read_only {
+                        "Model Asset preview is read-only"
+                    } else {
+                        "Create GameObject"
+                    });
+                });
 
                 widgets::search_field(ui, &theme, &mut state.hierarchy_search, "Search Hierarchy");
             });
         });
+
+    // Unity-style Prefab Stage header bar (< Back | PrefabName[*] | Save / Read-Only Importer).
+    if let Some(stage_path) = prefab_stage_path.as_deref() {
+        let short_name = stage_path.rsplit('/').next().unwrap_or(stage_path);
+        let display_name = if prefab_stage_dirty && !prefab_stage_read_only {
+            format!("{short_name}*")
+        } else {
+            short_name.to_string()
+        };
+        let bar_h = if prefab_stage_read_only { 48.0 } else { 28.0 };
+        egui::Panel::top(ui.scope_id().with("hierarchy_prefab_stage_bar"))
+            .show_separator_line(false)
+            .exact_size(bar_h)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.sem_prefab_bg)
+                    .stroke(Stroke::new(1.0, theme.sem_prefab.linear_multiply(0.45)))
+                    .inner_margin(Margin::symmetric(6, 3)),
+            )
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let back_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("<")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme.text),
+                                )
+                                .fill(theme.panel)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(theme.small_radius())
+                                .min_size(vec2(20.0, 20.0)),
+                            )
+                            .on_hover_text("Exit Prefab Mode and return to Scene");
+                        if back_btn.clicked() {
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabEditClose,
+                                "Close Prefab Stage",
+                                RefreshFlags::new(true, true, false),
+                            );
+                        }
+
+                        widgets::icon_widget(ui, 14.0, IconKind::Prefab, theme.sem_prefab);
+
+                        let right_reserve = if prefab_stage_read_only { 118.0 } else { 54.0 };
+                        let title_w = (ui.available_width() - right_reserve).max(40.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(title_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(title_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&display_name)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme.text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(stage_path);
+                            },
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if prefab_stage_read_only {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Importer")
+                                                .size(10.0)
+                                                .color(theme.text),
+                                        )
+                                        .fill(theme.panel)
+                                        .stroke(Stroke::new(1.0, theme.border))
+                                        .corner_radius(theme.small_radius()),
+                                    )
+                                    .on_hover_text("Inspect Model Importer settings")
+                                    .clicked()
+                                {
+                                    state.selected_ids.clear();
+                                    state.active_selection_id = None;
+                                    state.selected_asset_path = Some(stage_path.to_string());
+                                    state.inspector_dirty = true;
+                                    state.open_tab(crate::layout::EditorTab::Inspector);
+                                    bridge.send_command(
+                                        NativeGuiCommand::EditorSelectionSet {
+                                            clear: true,
+                                            ids: Vec::new(),
+                                            active_id: None,
+                                        },
+                                        "Select Model Importer",
+                                        RefreshFlags::new(false, true, false),
+                                    );
+                                }
+                                ui.label(
+                                    egui::RichText::new("Read-Only")
+                                        .size(10.0)
+                                        .color(theme.text_3),
+                                );
+                            } else {
+                                let save_col = if prefab_stage_dirty {
+                                    theme.sem_prefab
+                                } else {
+                                    theme.text_2
+                                };
+                                let save_stroke = if prefab_stage_dirty {
+                                    theme.sem_prefab
+                                } else {
+                                    theme.border
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Save").size(10.5).color(save_col),
+                                        )
+                                        .fill(theme.panel)
+                                        .stroke(Stroke::new(1.0, save_stroke))
+                                        .corner_radius(theme.small_radius()),
+                                    )
+                                    .on_hover_text("Save Prefab asset changes to disk")
+                                    .clicked()
+                                {
+                                    bridge.send_command(
+                                        NativeGuiCommand::PrefabEditSave,
+                                        "Save Prefab",
+                                        RefreshFlags::new(true, true, true),
+                                    );
+                                    state.toast(format!("Saved {short_name}"));
+                                }
+                            }
+                        });
+                    });
+                    if prefab_stage_read_only {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Read-Only Model Asset — inspect hierarchy or open Importer",
+                                )
+                                .size(9.5)
+                                .color(theme.text_2),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
+    }
 
     let query = state.hierarchy_search.trim().to_ascii_lowercase();
     let pointer_down = ui.input(|i| i.pointer.primary_down());
@@ -351,6 +528,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         state.hierarchy_cache_version,
         &state.hierarchy_expanded,
         state.hierarchy_expanded_version,
+        in_prefab_stage,
         &query,
     );
 
@@ -1859,7 +2037,7 @@ mod tests {
 
         let mut cache = HierarchyFlatCache::default();
         for _ in 0..5 {
-            cache.ensure_fresh(&scenes, 1, &expanded, 1, "");
+            cache.ensure_fresh(&scenes, 1, &expanded, 1, false, "");
         }
         // 1 scene header + 50 groups + 50*49 children = 2501 rows, built exactly once.
         assert_eq!(cache.rebuild_count, 1);
@@ -1868,7 +2046,7 @@ mod tests {
 
         // Search query invalidates once and returns scene header + ancestor group + matching leaf.
         for _ in 0..5 {
-            cache.ensure_fresh(&scenes, 1, &expanded, 1, "specialbeacon");
+            cache.ensure_fresh(&scenes, 1, &expanded, 1, false, "specialbeacon");
         }
         assert_eq!(cache.rebuild_count, 2);
         assert_eq!(cache.rows.len(), 3);
@@ -1876,7 +2054,7 @@ mod tests {
 
         // Clearing search and collapsing one group invalidates via expanded_version.
         expanded.remove("grp:0");
-        cache.ensure_fresh(&scenes, 1, &expanded, 2, "");
+        cache.ensure_fresh(&scenes, 1, &expanded, 2, false, "");
         assert_eq!(cache.rebuild_count, 3);
         assert_eq!(cache.rows.len(), 2501 - 49);
     }

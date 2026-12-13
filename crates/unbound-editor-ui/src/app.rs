@@ -413,6 +413,14 @@ impl EditorApp {
             }
             self.state.inspector_dirty = true;
         }
+        if snap.prefab_stage_asset_path != self.state.status.prefab_stage_asset_path {
+            self.state.hierarchy_dirty = true;
+            self.hierarchy_force_immediate = true;
+            self.state.inspector_dirty = true;
+            if snap.prefab_stage_asset_path.is_some() {
+                self.state.selected_asset_path = None;
+            }
+        }
         self.state.status = snap;
 
         // 2. Sync Console directly from SharedState (zero JSON, exact monotonic seq checks for
