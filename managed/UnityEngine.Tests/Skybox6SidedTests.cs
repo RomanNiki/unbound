@@ -109,6 +109,7 @@ namespace UnityEngine.Tests
             RegisterShader("Custom/SixPassQueueBg", 6, ("Queue", "Background"));
             RegisterShader("Custom/SixPassRenderTypeBg", 6, ("Queue", "Geometry"), ("RenderType", "Background"));
             RegisterShader("Custom/SixPassPreviewSky", 6, ("Queue", "Geometry"), ("PreviewType", "Skybox"));
+            RegisterShader("Custom/SkyboxNameOnly", 6, ("Queue", "Geometry"), ("RenderType", "Opaque"));
             RegisterShader("Custom/SixPassOpaque", 6, ("Queue", "Geometry"), ("RenderType", "Opaque"));
             RegisterShader("Custom/OnePassBg", 1, ("Queue", "Background"), ("RenderType", "Background"));
             RegisterShader("Custom/FourPassBg", 4, ("Queue", "Background"), ("RenderType", "Background"));
@@ -116,6 +117,7 @@ namespace UnityEngine.Tests
             var queueBg = new Material(Shader.Create("Custom/SixPassQueueBg", 1000));
             var rtBg = new Material(Shader.Create("Custom/SixPassRenderTypeBg", 2000));
             var previewSky = new Material(Shader.Create("Custom/SixPassPreviewSky", 2000));
+            var skyboxName = new Material(Shader.Create("Custom/SkyboxNameOnly", 2000));
             var opaqueSix = new Material(Shader.Create("Custom/SixPassOpaque", 2000));
             var onePassBg = new Material(Shader.Create("Custom/OnePassBg", 1000));
             var fourPassBg = new Material(Shader.Create("Custom/FourPassBg", 1000));
@@ -132,6 +134,11 @@ namespace UnityEngine.Tests
                 Assert.True(FrameBuilder.UseSixFaceSkybox(previewSky, out int p3));
                 Assert.Equal(6, p3);
 
+                // Name containing "Skybox" with 6 passes also selects 6-face cube (verified in Unity 6000.0.71f1
+                // tests/projects/skybox6sided classify.skyName.* vs classify.nonSky.*).
+                Assert.True(FrameBuilder.UseSixFaceSkybox(skyboxName, out int pName));
+                Assert.Equal(6, pName);
+
                 // Control: 6-pass non-background shader does NOT select 6-face cube.
                 Assert.False(FrameBuilder.UseSixFaceSkybox(opaqueSix, out int p4));
                 Assert.Equal(6, p4);
@@ -147,6 +154,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(queueBg);
                 Object.DestroyImmediate(rtBg);
                 Object.DestroyImmediate(previewSky);
+                Object.DestroyImmediate(skyboxName);
                 Object.DestroyImmediate(opaqueSix);
                 Object.DestroyImmediate(onePassBg);
                 Object.DestroyImmediate(fourPassBg);
@@ -187,13 +195,23 @@ namespace UnityEngine.Tests
                 Assert.InRange(cornerZ, 0.99f, 1f);
                 Assert.True(faceZ > objZ, $"skybox faceZ ({faceZ}) must be behind object at 0.85*far ({objZ})");
 
-                // Orthographic control: produces valid symmetric perspective-like projection at far plane.
+                // Custom perspective projection (e.g. 45-deg FOV via CreateSkyboxRendererList) preserves m00/m11.
+                var fov45Proj = Matrix4x4.Perspective(45f, 1f, 0.3f, 100f);
+                var customSkyProj = FrameBuilder.BuildSkyboxProjection(cam, fov45Proj);
+                Assert.Equal(fov45Proj.m00, customSkyProj.m00);
+                Assert.Equal(fov45Proj.m11, customSkyProj.m11);
+                Assert.Equal(0f, customSkyProj.m33);
+
+                // Orthographic control: Unity 6000.0.71f1 starts from identity (m00=1, m11=1, m33=1) even for
+                // non-square aspect or custom projection (tests/projects/skybox6sided ortho.far1.*, ortho.wide.*,
+                // srp.customMatrices.orthoCam.*).
                 cam.orthographic = true;
-                var orthoSkyProj = FrameBuilder.BuildSkyboxProjection(cam, Matrix4x4.Ortho(-5f, 5f, -5f, 5f, 0.3f, 100f));
+                var orthoSkyProj = FrameBuilder.BuildSkyboxProjection(cam, fov45Proj);
                 Assert.Equal(1f, orthoSkyProj.m00);
                 Assert.Equal(1f, orthoSkyProj.m11);
                 Assert.Equal(-1f, orthoSkyProj.m22);
                 Assert.Equal(-1f, orthoSkyProj.m32);
+                Assert.Equal(1f, orthoSkyProj.m33);
             }
             finally
             {

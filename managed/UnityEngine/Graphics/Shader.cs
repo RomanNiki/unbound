@@ -537,6 +537,38 @@ namespace UnityEngine
             return queue;
         }
 
+        /// <summary>Cached silent queue lookup for hot-path rendering (no stub warnings, no regex
+        /// allocations on steady-state frames).</summary>
+        internal int? SilentSelectedQueue()
+        {
+            var name = m_Name;
+            if (m_Variant || string.IsNullOrEmpty(name)) return null;
+            var pipeline = s_GlobalRenderPipeline;
+            if (m_SelectedQueueKept && m_SelectedQueueEpoch == s_LodEpoch
+                && string.Equals(m_SelectedQueueName, name, StringComparison.Ordinal)
+                && string.Equals(m_SelectedQueuePipeline, pipeline, StringComparison.Ordinal))
+                return m_SelectedQueue;
+            bool asked = Unbound.Runtime.ShaderDeclarations.s_CallForTests != null || Unbound.Runtime.Native.IsReady;
+            var d = Unbound.Runtime.ShaderDeclarations.Of(this);
+            if (!d.SubShadersKnown || d.SubShaders.Count == 0) return null;
+            int? queue = null;
+            if (ActiveSubShader(null, null) is { } sub)
+                queue = Unbound.Runtime.ShaderDeclarations.Tag(sub.Tags, "Queue") is string tag
+                    ? Unbound.Runtime.ShaderLab.QueueTag(tag)
+                    : 2000;
+            else if (Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured && AllSubShadersUnsupported(d))
+                queue = 2000;
+            if (queue.HasValue && asked && !d.Transient)
+            {
+                m_SelectedQueue = queue;
+                m_SelectedQueueKept = true;
+                m_SelectedQueueName = name;
+                m_SelectedQueuePipeline = pipeline;
+                m_SelectedQueueEpoch = s_LodEpoch;
+            }
+            return queue;
+        }
+
         internal static bool AllSubShadersUnsupported(Unbound.Runtime.ShaderDeclarations d)
         {
             if (d.SubShaders.Count == 0) return false;

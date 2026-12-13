@@ -672,7 +672,6 @@ namespace Unbound.Runtime
             @"""(?:\\.|[^""\\])*""|/\*[\s\S]*?\*/|//[^\r\n]*|\b(?:HLSL|CG|GLSL)(?:PROGRAM|INCLUDE)\b[\s\S]*?\bEND(?:HLSL|CG|GLSL)\b|[A-Za-z_]\w*|[{}=]");
         // A queue name with an optional signed offset right after it, and nothing but whitespace
         // after that.
-        static readonly Regex s_QueueValue = new Regex(@"^(?<name>[A-Za-z]+)(?:(?<sign>[+-])(?<offset>\d+))?\s*$");
         static readonly Regex s_Property = new Regex(
             @"(?<attributes>(?:\[[^\]]*\]\s*)*)(\w+)\s*\(\s*""([^""]*)""\s*,\s*(\w+)[^)]*?(?:\(([^)]*)\))?\s*\)\s*=\s*(""[^""]*""(?:\s*\{[^{}]*\})?|\([^()]*\)|[^\s{}()""]+)",
             RegexOptions.Multiline);
@@ -747,22 +746,38 @@ namespace Unbound.Runtime
         /// </summary>
         internal static int? QueueValue(string value)
         {
-            if (value == null) return null;
-            var m = s_QueueValue.Match(value);
-            if (!m.Success) return null;
-            int? queue = m.Groups["name"].Value.ToLowerInvariant() switch
+            if (string.IsNullOrEmpty(value)) return null;
+            int len = value.Length;
+            int i = 0;
+            while (i < len && ((uint)(value[i] - 'A') <= 'Z' - 'A' || (uint)(value[i] - 'a') <= 'z' - 'a')) i++;
+            if (i == 0) return null;
+            var name = value.AsSpan(0, i);
+            int queue;
+            if (name.Equals("background", StringComparison.OrdinalIgnoreCase)) queue = 1000;
+            else if (name.Equals("geometry", StringComparison.OrdinalIgnoreCase)) queue = 2000;
+            else if (name.Equals("alphatest", StringComparison.OrdinalIgnoreCase)) queue = 2450;
+            else if (name.Equals("transparent", StringComparison.OrdinalIgnoreCase)) queue = 3000;
+            else if (name.Equals("overlay", StringComparison.OrdinalIgnoreCase)) queue = 4000;
+            else return null;
+
+            if (i < len && (value[i] == '+' || value[i] == '-'))
             {
-                "background" => 1000,
-                "geometry" => 2000,
-                "alphatest" => 2450,
-                "transparent" => 3000,
-                "overlay" => 4000,
-                _ => null,
-            };
-            if (queue == null || !m.Groups["offset"].Success) return queue;
-            if (!int.TryParse(m.Groups["offset"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var offset)) return null;
-            long sum = (long)queue.Value + (m.Groups["sign"].Value == "-" ? -offset : offset);
-            return sum < int.MinValue || sum > int.MaxValue ? null : (int)sum;
+                bool neg = value[i++] == '-';
+                int start = i;
+                while (i < len && (uint)(value[i] - '0') <= 9u) i++;
+                if (i == start) return null;
+                if (!int.TryParse(value.AsSpan(start, i - start), NumberStyles.None, CultureInfo.InvariantCulture, out var offset))
+                    return null;
+                long sum = (long)queue + (neg ? -offset : offset);
+                if (sum < int.MinValue || sum > int.MaxValue) return null;
+                queue = (int)sum;
+            }
+            while (i < len)
+            {
+                if (!char.IsWhiteSpace(value[i])) return null;
+                i++;
+            }
+            return queue;
         }
 
         /// <summary>A `Queue` tag's value as a render queue ("AlphaTest+10": 2460); Geometry (2000)

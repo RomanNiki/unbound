@@ -1729,17 +1729,19 @@ namespace Unbound.Runtime
         internal static bool IsSkyboxPassEligible(Shader shader, int pass)
         {
             if (shader == null) return false;
-            var active = shader.ActiveSubShader(null, null);
+            return IsSkyboxPassEligible(shader.ActiveSubShader(null, null), Unbound.Runtime.ShaderPassInfo.Of(shader), pass);
+        }
+
+        static bool IsSkyboxPassEligible(Unbound.Runtime.ShaderDeclarations.SubShader active, Unbound.Runtime.ShaderPassInfo info, int pass)
+        {
             string lightMode = null;
             if (active != null && (uint)pass < (uint)active.Passes.Count)
             {
                 active.Passes[pass].TryGetValue("LightMode", out lightMode);
             }
-            else
+            else if (info != null && (uint)pass < (uint)info.Passes.Count)
             {
-                var info = Unbound.Runtime.ShaderPassInfo.Of(shader);
-                if (info != null && (uint)pass < (uint)info.Passes.Count)
-                    info.Passes[pass].Tags?.TryGetValue("LightMode", out lightMode);
+                info.Passes[pass].Tags?.TryGetValue("LightMode", out lightMode);
             }
             return string.IsNullOrEmpty(lightMode)
                 || string.Equals(lightMode, "Always", StringComparison.OrdinalIgnoreCase)
@@ -1747,9 +1749,11 @@ namespace Unbound.Runtime
                 || string.Equals(lightMode, "ForwardBase", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>Builds the skybox projection matrix with infinite-far depth mapping so the sky
-        /// always renders at the far plane without clipping corners or occluding scene geometry
-        /// (matches Unity 6000.0.71f1).</summary>
+        /// <summary>Builds the skybox projection matrix with infinite-far depth mapping so perspective
+        /// skies render at the far plane without clipping corners or occluding scene geometry.
+        /// Orthographic cameras start from identity (keeping m00=1, m11=1, m33=1 regardless of
+        /// aspect or custom projection), matching Unity 6000.0.71f1 (tests/projects/skybox6sided
+        /// ortho.far1.*, ortho.wide.*, srp.customMatrices.orthoCam.*).</summary>
         internal static Matrix4x4 BuildSkyboxProjection(Camera camera, in Matrix4x4 currentProjection)
         {
             Matrix4x4 skyProj;
@@ -1778,14 +1782,16 @@ namespace Unbound.Runtime
         /// <summary>The sky the camera sees (its Skybox's, else RenderSettings.skybox). Background
         /// materials with 6 passes (such as Skybox/6 Sided) draw one face of a unit cube per pass
         /// (0=+Z, 1=-Z, 2=+X, 3=-X, 4=+Y, 5=-Y); other skybox materials draw on the subdivided sky
-        /// sphere (<see cref="SkyboxTriangles"/>).</summary>
+        /// sphere (<see cref="SkyboxTriangles"/>). Non-stereo skybox draws keep the active device
+        /// view matrix and apply <paramref name="customProjection"/> when non-orthographic
+        /// (tests/projects/skybox6sided srp.customMatrices.*).</summary>
         internal static void DrawSkybox(Camera camera, Matrix4x4? customView = null, Matrix4x4? customProjection = null)
         {
             var material = Skybox.Of(camera);
             if (material == null || camera == null) return;
             bool sixFace = UseSixFaceSkybox(material, out int passCount);
             var saved = GfxStream.Current;
-            var skyView = customView ?? saved.View;
+            var skyView = saved.View;
             var skyProj = BuildSkyboxProjection(camera, customProjection ?? saved.Projection);
             float radius = MathF.Max(camera.farClipPlane, 1f) * 10f;
             var model = Matrix4x4.TRS(camera.transform.position, Quaternion.identity, new Vector3(radius, radius, radius));
@@ -1818,9 +1824,11 @@ namespace Unbound.Runtime
                     else
                     {
                         var shader = material.shader;
+                        var active = shader?.ActiveSubShader(null, null);
+                        var info = active == null && shader != null ? Unbound.Runtime.ShaderPassInfo.Of(shader) : null;
                         for (int pass = 0; pass < passCount; pass++)
                         {
-                            if (!IsSkyboxPassEligible(shader, pass)) continue;
+                            if (!IsSkyboxPassEligible(active, info, pass)) continue;
                             Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
                             GfxStream.Draw(meshHandle, 0, materialHandle, pass, model, Color.white,
                                 properties: skyProps);

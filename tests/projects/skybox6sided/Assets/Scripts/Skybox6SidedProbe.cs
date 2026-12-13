@@ -87,6 +87,9 @@ public sealed class Skybox6SidedProbe : MonoBehaviour
     sealed class MinimalSkyPipelineAsset : RenderPipelineAsset<MinimalSkyPipeline>
     {
         public bool UseRendererList;
+        public bool UseCustomMatrices;
+        public Matrix4x4 CustomProjection;
+        public Matrix4x4 CustomView;
         protected override RenderPipeline CreatePipeline() => new MinimalSkyPipeline(this);
     }
 
@@ -110,7 +113,9 @@ public sealed class Skybox6SidedProbe : MonoBehaviour
                 cmd.Clear();
                 if (m_Asset.UseRendererList)
                 {
-                    var list = context.CreateSkyboxRendererList(cam);
+                    var list = m_Asset.UseCustomMatrices
+                        ? context.CreateSkyboxRendererList(cam, m_Asset.CustomProjection, m_Asset.CustomView)
+                        : context.CreateSkyboxRendererList(cam);
                     cmd.DrawRendererList(list);
                     context.ExecuteCommandBuffer(cmd);
                 }
@@ -211,10 +216,61 @@ public sealed class Skybox6SidedProbe : MonoBehaviour
         DestroyImmediate(quad);
         DestroyImmediate(quadMat);
 
-        // 5. Orthographic camera control.
+        // 5. Orthographic camera controls: default far=100, small far=1 with near-far quad and edge sample,
+        // and non-square 128x64 (aspect=2) viewport.
         m_Camera.orthographic = true;
         m_Camera.orthographicSize = 5f;
         RenderAndSample("ortho.posZ", Quaternion.LookRotation(Vector3.forward, Vector3.up));
+
+        // 5b. Orthographic small farClipPlane=1 with opaque quad at z=0.98 and edge pixel (2, 32).
+        m_Camera.nearClipPlane = 0.1f;
+        m_Camera.farClipPlane = 1.0f;
+        var orthoQuad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        orthoQuad.layer = 30;
+        orthoQuad.transform.position = new Vector3(0f, 0f, 0.98f);
+        orthoQuad.transform.localScale = new Vector3(2f, 2f, 1f);
+        var orthoQuadMat = new Material(Shader.Find("Unlit/Color"));
+        orthoQuadMat.color = new Color(1f, 0f, 1f, 1f);
+        orthoQuad.GetComponent<Renderer>().sharedMaterial = orthoQuadMat;
+        m_Camera.cullingMask = 1 << 30;
+        m_Camera.transform.SetPositionAndRotation(Vector3.zero, Quaternion.LookRotation(Vector3.forward, Vector3.up));
+        m_Camera.Render();
+        var prevRt = RenderTexture.active;
+        RenderTexture.active = m_Target;
+        m_Read.ReadPixels(new Rect(0, 0, Size, Size), 0, 0, false);
+        m_Read.Apply(false, false);
+        RenderTexture.active = prevRt;
+        Sample("ortho.far1.center", 32, 32);
+        Sample("ortho.far1.edgeL", 2, 32);
+        Sample("ortho.far1.tl", 12, 52);
+        m_Camera.cullingMask = 0;
+        DestroyImmediate(orthoQuad);
+        DestroyImmediate(orthoQuadMat);
+        m_Camera.nearClipPlane = 0.3f;
+        m_Camera.farClipPlane = 100f;
+
+        // 5c. Orthographic non-square 128x64 (aspect = 2.0).
+        var wideTarget = new RenderTexture(128, 64, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+        wideTarget.Create();
+        var wideRead = new Texture2D(128, 64, TextureFormat.RGBA32, false, false);
+        m_Camera.targetTexture = wideTarget;
+        m_Camera.aspect = 2f;
+        m_Camera.transform.SetPositionAndRotation(Vector3.zero, Quaternion.LookRotation(Vector3.forward, Vector3.up));
+        m_Camera.Render();
+        RenderTexture.active = wideTarget;
+        wideRead.ReadPixels(new Rect(0, 0, 128, 64), 0, 0, false);
+        wideRead.Apply(false, false);
+        RenderTexture.active = prevRt;
+        Color wc = wideRead.GetPixel(64, 32); RecFloats("ortho.wide.center", wc.r, wc.g, wc.b);
+        Color wl = wideRead.GetPixel(16, 32); RecFloats("ortho.wide.left", wl.r, wl.g, wl.b);
+        Color wr = wideRead.GetPixel(112, 32); RecFloats("ortho.wide.right", wr.r, wr.g, wr.b);
+        Color wt = wideRead.GetPixel(64, 56); RecFloats("ortho.wide.top", wt.r, wt.g, wt.b);
+        Color wb = wideRead.GetPixel(64, 8); RecFloats("ortho.wide.bottom", wb.r, wb.g, wb.b);
+        m_Camera.targetTexture = m_Target;
+        m_Camera.aspect = 1f;
+        wideTarget.Release();
+        DestroyImmediate(wideTarget);
+        DestroyImmediate(wideRead);
         m_Camera.orthographic = false;
 
         // 6. DynamicGI.UpdateEnvironment ambient SH capture from 6-sided skybox.
@@ -255,13 +311,61 @@ public sealed class Skybox6SidedProbe : MonoBehaviour
             RenderAndSample("srp.drawSkybox.posZ", Quaternion.LookRotation(Vector3.forward, Vector3.up));
             RenderAndSample("srp.drawSkybox.posX", Quaternion.LookRotation(Vector3.right, Vector3.up));
             rpAsset.UseRendererList = true;
+            rpAsset.UseCustomMatrices = false;
             RenderAndSample("srp.rendererList.posZ", Quaternion.LookRotation(Vector3.forward, Vector3.up));
             RenderAndSample("srp.rendererList.posX", Quaternion.LookRotation(Vector3.right, Vector3.up));
+
+            // 8b. 3-arg CreateSkyboxRendererList(cam, customProj, customView): custom 45-deg FOV looking +X.
+            rpAsset.UseCustomMatrices = true;
+            rpAsset.CustomProjection = Matrix4x4.Perspective(45f, 1f, 0.3f, 100f);
+            rpAsset.CustomView = Matrix4x4.Scale(new Vector3(1f, 1f, -1f))
+                * Matrix4x4.TRS(Vector3.zero, Quaternion.LookRotation(Vector3.right, Vector3.up), Vector3.one).inverse;
+            RenderAndSample("srp.customMatrices.fov45PosX", Quaternion.LookRotation(Vector3.forward, Vector3.up));
+
+            // 8c. 3-arg CreateSkyboxRendererList with translated view origin (500, 0, 0) while camera sits at (0, 0, 0).
+            rpAsset.CustomProjection = Matrix4x4.Perspective(90f, 1f, 0.3f, 100f);
+            rpAsset.CustomView = Matrix4x4.Scale(new Vector3(1f, 1f, -1f))
+                * Matrix4x4.TRS(new Vector3(500f, 0f, 0f), Quaternion.LookRotation(Vector3.forward, Vector3.up), Vector3.one).inverse;
+            RenderAndSample("srp.customMatrices.translatedView", Quaternion.LookRotation(Vector3.forward, Vector3.up));
+
+            // 8d. 3-arg CreateSkyboxRendererList on orthographic camera with custom perspective projection.
+            m_Camera.orthographic = true;
+            rpAsset.CustomProjection = Matrix4x4.Perspective(45f, 1f, 0.3f, 100f);
+            rpAsset.CustomView = Matrix4x4.Scale(new Vector3(1f, 1f, -1f))
+                * Matrix4x4.TRS(Vector3.zero, Quaternion.LookRotation(Vector3.right, Vector3.up), Vector3.one).inverse;
+            RenderAndSample("srp.customMatrices.orthoCam", Quaternion.LookRotation(Vector3.forward, Vector3.up));
+            m_Camera.orthographic = false;
+            rpAsset.UseCustomMatrices = false;
         }
         finally
         {
             GraphicsSettings.defaultRenderPipeline = prevRp;
             DestroyImmediate(rpAsset);
+        }
+
+        // 9. Shader classification controls: 6-pass Queue=Geometry/RenderType=Opaque with vs without "Skybox" in name.
+        var skyNameShader = Shader.Find("Custom/SkyboxNameControl");
+        var nonSkyShader = Shader.Find("Custom/SixPassOpaqueControl");
+        if (skyNameShader != null && nonSkyShader != null)
+        {
+            var skyNameMat = new Material(skyNameShader);
+            var nonSkyMat = new Material(nonSkyShader);
+            try
+            {
+                RenderSettings.skybox = skyNameMat;
+                RenderAndSample("classify.skyName.posZ", Quaternion.LookRotation(Vector3.forward, Vector3.up));
+                RenderAndSample("classify.skyName.posX", Quaternion.LookRotation(Vector3.right, Vector3.up));
+
+                RenderSettings.skybox = nonSkyMat;
+                RenderAndSample("classify.nonSky.posZ", Quaternion.LookRotation(Vector3.forward, Vector3.up));
+                RenderAndSample("classify.nonSky.posX", Quaternion.LookRotation(Vector3.right, Vector3.up));
+            }
+            finally
+            {
+                RenderSettings.skybox = m_Sky;
+                DestroyImmediate(skyNameMat);
+                DestroyImmediate(nonSkyMat);
+            }
         }
 
         RenderSettings.skybox = prevSky;
