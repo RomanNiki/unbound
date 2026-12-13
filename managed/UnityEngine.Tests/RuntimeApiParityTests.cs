@@ -1,6 +1,7 @@
 #define ENABLE_UNITY_COLLECTIONS_CHECKS
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using Unbound.Runtime;
 using Unity.Collections.LowLevel.Unsafe;
@@ -367,6 +368,7 @@ namespace UnityEngine.Tests
         }
     }
 
+    [Collection("Serial")]
     public class ScriptingDefineSymbolsTests
     {
         [Fact]
@@ -458,6 +460,51 @@ namespace UnityEngine.Tests
             {
                 if (hadOverride) PlayerSettings.s_SetDefines[androidKey] = prevOverride;
                 else PlayerSettings.s_SetDefines.Remove(androidKey);
+            }
+        }
+
+        [Fact]
+        public void GetAndSetScriptingDefineSymbols_MissingTargetKeyAndLinqUpdatePattern()
+        {
+            var prevProjectDefines = new Dictionary<string, string[]>(ProjectInfo.DefinesByGroup, StringComparer.Ordinal);
+            var prevOverrides = new Dictionary<string, string>(PlayerSettings.s_SetDefines, StringComparer.Ordinal);
+            try
+            {
+                PlayerSettings.s_SetDefines.Clear();
+                ProjectInfo.DefinesByGroup = new Dictionary<string, string[]>(StringComparer.Ordinal)
+                {
+                    [NamedBuildTarget.Android.TargetName] = new[] { "EXISTING_ANDROID", "LEGACY_DISABLED" },
+                };
+
+                var targets = new[] { NamedBuildTarget.iOS, NamedBuildTarget.Android };
+                var enabled = new[] { "FEATURE_ENABLED" };
+                var disabled = new[] { "LEGACY_DISABLED" };
+
+                // Mirrors multi-target LINQ Union/Except define updates where one target key is absent from ProjectSettings.
+                foreach (var target in targets)
+                {
+                    PlayerSettings.GetScriptingDefineSymbols(target, out var current);
+                    Assert.NotNull(current);
+
+                    var updated = current
+                        .Union(enabled)
+                        .Except(disabled)
+                        .ToArray();
+
+                    try { PlayerSettings.SetScriptingDefineSymbols(target, updated); }
+                    catch (InvalidOperationException) when (!Native.IsReady) { }
+                }
+
+                PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.iOS, out var iosDefines);
+                PlayerSettings.GetScriptingDefineSymbols(NamedBuildTarget.Android, out var androidDefines);
+                Assert.Equal(new[] { "FEATURE_ENABLED" }, iosDefines);
+                Assert.Equal(new[] { "EXISTING_ANDROID", "FEATURE_ENABLED" }, androidDefines);
+            }
+            finally
+            {
+                ProjectInfo.DefinesByGroup = prevProjectDefines;
+                PlayerSettings.s_SetDefines.Clear();
+                foreach (var kv in prevOverrides) PlayerSettings.s_SetDefines[kv.Key] = kv.Value;
             }
         }
     }
