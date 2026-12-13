@@ -75,5 +75,7 @@ PATCHES.append('native-vulkan-fb-and-validation-opt.patch')
 PATCHES.append('gl-float-targets.patch')
 # Disk-persisted Metal MTLLibrary (.mlib) cache under the per-device binary archive directory.
 PATCHES.append('native-metal-lib-disk-cache.patch')
+# Make offline Metal CLI .mlib disk cache opt-in and cap Metal binary archive dirty-flush age during bursts.
+PATCHES.append('native-metal-pso-flush-and-lib-optin.patch')
 
 if __name__ == '__main__': main()
