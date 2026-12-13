@@ -41,6 +41,7 @@ ModelImporter:
     normalImportMode: 0
     tangentImportMode: 2
   importAnimation: 0
+  copyAvatar: 0
   animationType: 2
 "#;
 
@@ -586,7 +587,15 @@ fn omitted_settings_take_the_defaults_of_the_meta_version() {
     let old = ModelSettings::read(&meta("ModelImporter:\n  serializedVersion: 19\n"));
     assert_eq!(old.material_import, MaterialImportMode::Legacy);
     assert_eq!(old.material_location, MaterialLocation::External);
-    assert_eq!(old.avatar_setup, 1);
+    assert_eq!(old.avatar_setup, 0);
+    let old_copy0 = ModelSettings::read(&meta(
+        "ModelImporter:\n  serializedVersion: 19\n  copyAvatar: 0\n",
+    ));
+    assert_eq!(old_copy0.avatar_setup, 1);
+    let old_copy1 = ModelSettings::read(&meta(
+        "ModelImporter:\n  serializedVersion: 19\n  copyAvatar: 1\n",
+    ));
+    assert_eq!(old_copy1.avatar_setup, 2);
 }
 
 #[test]
@@ -4125,6 +4134,7 @@ fn single_keyframe_fbx_take_span_and_clip_range_match_unity() {
         )
         .unwrap();
     assert!(copy_model.avatar.is_none());
+    assert!(copy_model.animator.is_none());
     assert!(copy_model.settings.source_avatar.is_some());
     let copy_clip = copy_model.clips.iter().find(|c| !c.preview).unwrap();
     assert_eq!(copy_clip.length, one_frame);
@@ -4181,4 +4191,106 @@ fn single_keyframe_fbx_take_span_and_clip_range_match_unity() {
         "{:?}",
         frame31.warnings
     );
+}
+
+#[test]
+fn legacy_copy_avatar_and_avatar_setup_rules() {
+    let src_ref = "{fileID: 9000000, guid: a27eba44c20c79374a4695b6683fbfc6, type: 3}";
+    let fbx = single_keyframe_fbx(0.0, 1.0 / 30.0, 0.0);
+
+    // 1) Legacy meta (serializedVersion <= 26, no avatarSetup) with copyAvatar: 1 -> CopyFromOther (2),
+    // no self-generated Avatar or Animator, and source_avatar preserved.
+    let legacy_copy1_meta = meta(&format!(
+        "ModelImporter:\n  serializedVersion: 23\n  animationType: 3\n  copyAvatar: 1\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+    ));
+    let legacy_copy1 = ModelImporter::default()
+        .import(Path::new("LegacyCopy1.fbx"), &fbx, &legacy_copy1_meta)
+        .unwrap();
+    assert_eq!(legacy_copy1.settings.avatar_setup, 2);
+    assert!(legacy_copy1.avatar.is_none());
+    assert!(legacy_copy1.animator.is_none());
+    assert!(legacy_copy1.human_description.is_none());
+    let src = legacy_copy1
+        .settings
+        .source_avatar
+        .expect("source_avatar preserved for legacy copyAvatar: 1");
+    assert_eq!(src.file_id, 9000000);
+    assert_eq!(src.guid.to_string(), "a27eba44c20c79374a4695b6683fbfc6");
+
+    // 2) Control: legacy meta (serializedVersion <= 26, no avatarSetup) with copyAvatar: 0 ->
+    // CreateFromThisModel (1), own Avatar and Animator generated, source_avatar cleared.
+    let legacy_copy0_meta = meta(&format!(
+        "ModelImporter:\n  serializedVersion: 23\n  animationType: 3\n  copyAvatar: 0\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+    ));
+    let legacy_copy0 = ModelImporter::default()
+        .import(Path::new("LegacyCopy0.fbx"), &fbx, &legacy_copy0_meta)
+        .unwrap();
+    assert_eq!(legacy_copy0.settings.avatar_setup, 1);
+    assert!(legacy_copy0.avatar.is_some());
+    assert!(legacy_copy0.animator.is_some());
+    assert!(legacy_copy0.human_description.is_some());
+    assert!(legacy_copy0.settings.source_avatar.is_none());
+
+    // 3) Version boundary: serializedVersion 26 honors copyAvatar, 27 ignores it (Generic stays NoAvatar).
+    let v26 = ModelSettings::read(&meta(&format!(
+        "ModelImporter:\n  serializedVersion: 26\n  animationType: 2\n  copyAvatar: 1\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+    )));
+    assert_eq!(v26.avatar_setup, 2);
+    assert!(v26.source_avatar.is_some());
+    let v27 = ModelSettings::read(&meta(&format!(
+        "ModelImporter:\n  serializedVersion: 27\n  animationType: 2\n  copyAvatar: 1\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+    )));
+    assert_eq!(v27.avatar_setup, 0);
+    assert!(v27.source_avatar.is_none());
+
+    // 4) Control: modern meta (fileIdsGeneration: 2) with explicit avatarSetup takes precedence over copyAvatar.
+    let modern_setup1 = ModelImporter::default()
+        .import(
+            Path::new("ModernSetup1.fbx"),
+            &fbx,
+            &meta(&format!(
+                "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    fileIdsGeneration: 2\n  animationType: 3\n  avatarSetup: 1\n  copyAvatar: 1\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+            )),
+        )
+        .unwrap();
+    assert_eq!(modern_setup1.settings.avatar_setup, 1);
+    assert!(modern_setup1.avatar.is_some());
+    assert!(modern_setup1.animator.is_some());
+    assert!(modern_setup1.settings.source_avatar.is_none());
+
+    let modern_generic_setup0 = ModelSettings::read(&meta(&format!(
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    fileIdsGeneration: 2\n  animationType: 2\n  avatarSetup: 0\n  copyAvatar: 1\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+    )));
+    assert_eq!(modern_generic_setup0.avatar_setup, 0);
+    assert!(modern_generic_setup0.source_avatar.is_none());
+
+    // 5) Humanoid consistency: avatarSetup 0 promotes to CopyFromOther when source_avatar is set,
+    // else CreateFromThisModel; None/Legacy animationType forces avatarSetup 0.
+    let human_promoted_copy = ModelSettings::read(&meta(&format!(
+        "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 0\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+    )));
+    assert_eq!(human_promoted_copy.avatar_setup, 2);
+    assert!(human_promoted_copy.source_avatar.is_some());
+    let human_promoted_create = ModelSettings::read(&meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 0\n",
+    ));
+    assert_eq!(human_promoted_create.avatar_setup, 1);
+    let none_rig = ModelSettings::read(&meta(
+        "ModelImporter:\n  serializedVersion: 23\n  animationType: 0\n  copyAvatar: 0\n",
+    ));
+    assert_eq!(none_rig.avatar_setup, 0);
+
+    // 6) Generic CopyFromOther (avatarSetup: 2) also omits Avatar and Animator.
+    let generic_copy = ModelImporter::default()
+        .import(
+            Path::new("GenericCopy.fbx"),
+            &fbx,
+            &meta(&format!(
+                "ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  avatarSetup: 2\n  lastHumanDescriptionAvatarSource: {src_ref}\n"
+            )),
+        )
+        .unwrap();
+    assert_eq!(generic_copy.settings.avatar_setup, 2);
+    assert!(generic_copy.avatar.is_none());
+    assert!(generic_copy.animator.is_none());
 }

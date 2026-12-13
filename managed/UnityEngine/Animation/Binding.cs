@@ -1483,8 +1483,13 @@ namespace Unbound.Runtime
         internal Transform PathRoot()
         {
             if (Root == null) return null;
-            if (!CurvesOnly && m_PathAnimator == null) m_PathAnimator = Root.GetComponent<Animator>();
-            return m_PathAnimator != null ? m_PathAnimator.AvatarRootTransform() : Root.transform;
+            if (!CurvesOnly)
+            {
+                if (Owner != null) return Owner.AvatarRootTransform();
+                if (m_PathAnimator == null) m_PathAnimator = Root.GetComponent<Animator>();
+                return m_PathAnimator != null ? m_PathAnimator.AvatarRootTransform() : Root.transform;
+            }
+            return Root.transform;
         }
 
         /// <summary>The root's Animator, looked up once it has one (masks ask for the path root on
@@ -1513,7 +1518,8 @@ namespace Unbound.Runtime
             // A humanoid clip is a whole human pose, whatever curves it has: on a humanoid
             // Animator every humanoid curve is bound with it, the body's and each goal's in
             // curve order.
-            if (!m_HumanCurvesBound && clip.HasHumanCurves && Root != null && Root.GetComponent<Animator>() is { isHuman: true }) BindHumanCurves();
+            var rootAnimator = Owner ?? (Root != null ? Root.GetComponent<Animator>() : null);
+            if (!m_HumanCurvesBound && clip.HasHumanCurves && Root != null && rootAnimator is { isHuman: true }) BindHumanCurves();
             bound = Map(clip, create: true);
             m_Clips[clip] = bound;
             ClipEpoch++;
@@ -1750,7 +1756,7 @@ namespace Unbound.Runtime
             try
             {
                 // Only the Animator and playables bind by the Editor's offered properties (measured there).
-                var spec = PropertyBinder.Resolve(Root, PathRoot(), binding, objectValued, clip, offeredOnly: !CurvesOnly);
+                var spec = PropertyBinder.Resolve(Root, PathRoot(), binding, objectValued, clip, offeredOnly: !CurvesOnly, owner: Owner);
                 if (spec.Factory == null)
                 {
                     // An Animator curve no controller here claims yet (see NowOwned).
@@ -2375,31 +2381,31 @@ namespace Unbound.Runtime
 
         static readonly HashSet<string> s_Warned = new HashSet<string>();
 
-        internal static Spec Resolve(GameObject root, Transform pathRoot, CurveBinding binding, bool objectValued, AnimationClip clip, bool offeredOnly = false)
+        internal static Spec Resolve(GameObject root, Transform pathRoot, CurveBinding binding, bool objectValued, AnimationClip clip, bool offeredOnly = false, Animator owner = null)
         {
             var spec = default(Spec);
             if (root == null) return spec;
-            if (!objectValued && SkeletonNode(root, binding, out var skeleton, out int node))
+            if (!objectValued && SkeletonNode(root, owner, binding, out var skeleton, out int node))
             {
                 var s = ResolveSkeleton(skeleton, node, binding.Attribute);
                 if (s.Factory != null) return s;
             }
-            if (binding.Hashed) return ResolveHashed(root, pathRoot, binding, objectValued, clip, offeredOnly);
+            if (binding.Hashed) return ResolveHashed(root, pathRoot, binding, objectValued, clip, offeredOnly, owner);
             var t = binding.Path.Length == 0 ? root.transform : pathRoot.Find(binding.Path);
             if (t == null) return spec; // a missing path is not animated (Unity shows it as missing)
-            return Resolve(root, t, binding, binding.Attribute, objectValued, clip, offeredOnly);
+            return Resolve(root, t, binding, binding.Attribute, objectValued, clip, offeredOnly, owner);
         }
 
         /// <summary>A player clip's binding: the path by its hash below the root, then the
         /// attribute by its hash among the target's properties (Transforms' are named already).</summary>
-        static Spec ResolveHashed(GameObject root, Transform pathRoot, CurveBinding binding, bool objectValued, AnimationClip clip, bool offeredOnly)
+        static Spec ResolveHashed(GameObject root, Transform pathRoot, CurveBinding binding, bool objectValued, AnimationClip clip, bool offeredOnly, Animator owner)
         {
             var t = binding.PathHash == 0 ? root.transform : HashedBindings.Find(pathRoot, binding.PathHash);
             if (t == null) return default;
             var attribute = binding.Attribute;
             if (attribute.Length == 0)
             {
-                attribute = HashedBindings.Attribute(t.m_GameObject, binding, out var component);
+                attribute = HashedBindings.Attribute(t.m_GameObject, binding, out var component, owner);
                 if (attribute == null)
                 {
                     Warn($"{clip?.name}: hashed {binding.ClassId}:{binding.AttributeHash}",
@@ -2410,14 +2416,14 @@ namespace Unbound.Runtime
                 {
                     // The matching component's own type (a script found by its fields).
                     var named = CurveBinding.ForType("", attribute, component.GetType());
-                    return Resolve(root, t, named, attribute, objectValued, clip, offeredOnly);
+                    return Resolve(root, t, named, attribute, objectValued, clip, offeredOnly, owner);
                 }
-                return Resolve(root, t, CurveBinding.ForType("", attribute, typeof(GameObject)), attribute, objectValued, clip, offeredOnly);
+                return Resolve(root, t, CurveBinding.ForType("", attribute, typeof(GameObject)), attribute, objectValued, clip, offeredOnly, owner);
             }
-            return Resolve(root, t, binding, attribute, objectValued, clip, offeredOnly);
+            return Resolve(root, t, binding, attribute, objectValued, clip, offeredOnly, owner);
         }
 
-        static Spec Resolve(GameObject root, Transform t, CurveBinding binding, string attribute, bool objectValued, AnimationClip clip, bool offeredOnly)
+        static Spec Resolve(GameObject root, Transform t, CurveBinding binding, string attribute, bool objectValued, AnimationClip clip, bool offeredOnly, Animator owner)
         {
             var spec = default(Spec);
             Animator missedAnimator = null;
@@ -2441,7 +2447,12 @@ namespace Unbound.Runtime
             }
 
             // The engine's own lookup: a class that is no component binds nothing.
-            var component = go.FindComponent(type);
+            // Root-path Animator curves target the evaluating Animator (`owner`) when it lives on
+            // `go`, so an earlier Animator on the same GameObject cannot intercept humanoid or
+            // parameter curves. Child-path Animator curves still resolve via `go.FindComponent`.
+            var component = type == typeof(Animator) && owner != null && ReferenceEquals(go, owner.m_GameObject)
+                ? (Component)owner
+                : go.FindComponent(type);
             if (component == null) return spec;
 
             if (objectValued) return ResolveObject(component, binding, clip);
@@ -2650,13 +2661,13 @@ namespace Unbound.Runtime
 
         /// <summary>A Transform curve of a path the root's Animator animates as a skeleton node
         /// (an Animator without its transform hierarchy binds every such curve to its skeleton).</summary>
-        static bool SkeletonNode(GameObject root, CurveBinding binding, out AnimatorSkeleton skeleton, out int node)
+        static bool SkeletonNode(GameObject root, Animator owner, CurveBinding binding, out AnimatorSkeleton skeleton, out int node)
         {
             skeleton = null;
             node = -1;
             if (binding.Hashed ? binding.PathHash == 0 : binding.Path.Length == 0) return false;
             if (!(binding.Type != null ? typeof(Transform).IsAssignableFrom(binding.Type) : binding.ClassId == EngineTypes.TransformId)) return false;
-            var animator = root.GetComponent<Animator>();
+            var animator = owner ?? root.GetComponent<Animator>();
             if (animator == null || !animator.m_NoHierarchy) return false;
             skeleton = animator.Skeleton;
             if (skeleton == null) return false;

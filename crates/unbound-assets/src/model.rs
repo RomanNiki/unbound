@@ -115,6 +115,11 @@ pub const ROOT_NODE_NAME: &str = "//RootNode";
 /// The class ID of the legacy `Animation` component.
 const ANIMATION: i32 = 111;
 
+/// The newest `ModelImporter` serializedVersion whose metas still map a serialized `copyAvatar`
+/// boolean into `avatarSetup` (`0 -> CreateFromThisModel (1)`, `1 -> CopyFromOther (2)`); newer
+/// metas read `avatarSetup` directly (matches the Unity 6000.0.71f1 Editor).
+const LAST_COPY_AVATAR_IMPORTER_VERSION: i64 = 26;
+
 /// The newest `ModelImporter` serializedVersion whose metas, when they omit `fileIdsGeneration`,
 /// keep name-hashed hierarchy ids (generation 1).
 const LAST_NAME_HASH_IMPORTER_VERSION: i64 = 20100;
@@ -330,10 +335,43 @@ impl SecondaryUvSettings {
 impl ModelSettings {
     pub fn read(meta: &Value) -> Self {
         let imp = importer(meta, "ModelImporter");
+        let serialized_version = int(imp, "serializedVersion");
         // Metas written since 2019.3 (serializedVersion 19300) take the current defaults for the
-        // settings they omit; older ones upgrade to the legacy material import with external
-        // materials and an avatar created from the model (measured: tests/projects/modelimport).
-        let current = int(imp, "serializedVersion").unwrap_or(0) >= 19300;
+        // material settings they omit; older ones upgrade to legacy external materials
+        // (measured: tests/projects/modelimport).
+        let current = serialized_version.unwrap_or(0) >= 19300;
+        let animation_type = int(imp, "animationType").unwrap_or(2) as i32;
+        let mut source_avatar = imp
+            .get("lastHumanDescriptionAvatarSource")
+            .and_then(Value::as_ref)
+            .filter(|r| !r.is_null())
+            .or_else(|| {
+                imp.get("sourceAvatar")
+                    .and_then(Value::as_ref)
+                    .filter(|r| !r.is_null())
+            });
+        // `avatarSetup` defaults to 0 (`NoAvatar`). Legacy metas (`serializedVersion <= 26`) with
+        // an explicit `copyAvatar` boolean upgrade it to `CreateFromThisModel` (1) or
+        // `CopyFromOther` (2). Humanoid rigs cannot keep `NoAvatar` (they promote to
+        // `CopyFromOther` when a source avatar is referenced, else `CreateFromThisModel`), while
+        // `None`/`Legacy` rigs clear `avatarSetup` to 0 and non-`CopyFromOther` rigs clear
+        // `source_avatar` (matches the Unity 6000.0.71f1 Editor).
+        let mut avatar_setup = int(imp, "avatarSetup").unwrap_or(0);
+        if serialized_version.is_some_and(|v| v <= LAST_COPY_AVATAR_IMPORTER_VERSION)
+            && let Some(copy_avatar) = boolean(imp, "copyAvatar")
+        {
+            avatar_setup = if copy_avatar { 2 } else { 1 };
+        }
+        if animation_type == 3 {
+            if avatar_setup == 0 {
+                avatar_setup = if source_avatar.is_some() { 2 } else { 1 };
+            }
+        } else if animation_type != 2 {
+            avatar_setup = 0;
+        }
+        if avatar_setup != 2 {
+            source_avatar = None;
+        }
         Self {
             global_scale: float(imp, "meshes.globalScale").unwrap_or(1.0),
             use_file_scale: boolean(imp, "meshes.useFileScale").unwrap_or(true),
@@ -383,17 +421,9 @@ impl ModelSettings {
             material_name: int(imp, "materials.materialName").unwrap_or(0),
             material_search: int(imp, "materials.materialSearch").unwrap_or(1),
             use_srgb_material_color: boolean(imp, "meshes.useSRGBMaterialColor").unwrap_or(true),
-            animation_type: int(imp, "animationType").unwrap_or(2) as i32,
-            avatar_setup: int(imp, "avatarSetup").unwrap_or(if current { 0 } else { 1 }),
-            source_avatar: imp
-                .get("lastHumanDescriptionAvatarSource")
-                .and_then(Value::as_ref)
-                .filter(|r| !r.is_null())
-                .or_else(|| {
-                    imp.get("sourceAvatar")
-                        .and_then(Value::as_ref)
-                        .filter(|r| !r.is_null())
-                }),
+            animation_type,
+            avatar_setup,
+            source_avatar,
             import_animation: boolean(imp, "importAnimation").unwrap_or(true),
             sort_hierarchy_by_name: boolean(imp, "meshes.sortHierarchyByName").unwrap_or(true),
             preserve_hierarchy: boolean(imp, "meshes.preserveHierarchy").unwrap_or(false),
@@ -1161,7 +1191,8 @@ impl Importer for ModelImporter {
     // 75: match Unity 6000.0.71f1 ModelImporter.isReadable serializedVersion >= 19300 and unversioned default.
     // 76: rescale mismatched humanDescription.skeleton positions against meshes.globalScale on import.
     // 77: remove stale humanoid retargeting warning; expand single-key FBX curves to a 1-frame span and match Unity 6000.0.71f1 0-frame take clip handling.
-    const VERSION: u32 = 77;
+    // 78: upgrade legacy ModelImporter copyAvatar (serializedVersion <= 26) into avatarSetup, apply Humanoid/None/Legacy avatarSetup consistency, and only add root Animator when avatarSetup == 1 (CreateFromThisModel).
+    const VERSION: u32 = 78;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1764,8 +1795,10 @@ fn import_with(
                 )
                 .into(),
         ),
-        // Without an avatar the Editor adds no Animator (measured: tests/projects/modelimport).
-        2 | 3 if settings.avatar_setup != 0 => Some(
+        // Only models creating their own avatar (`avatarSetup == 1`, `CreateFromThisModel`) get an
+        // Animator on the root; `NoAvatar` (0) and `CopyFromOther` (2) omit it (matches the
+        // Unity 6000.0.71f1 Editor).
+        2 | 3 if settings.avatar_setup == 1 => Some(
             builder
                 .hierarchy_id(
                     &mut ids,

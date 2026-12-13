@@ -83,6 +83,7 @@ pub fn read_prefab_inputs(docs: &[Document]) {
             &mut Vec::new(),
             instance_modification(&instance.body),
             &|id| id,
+            None,
         );
         // The fields a modification sets, which apply_instance reads only for present targets.
         let mut scratch = Value::Map(Map::default());
@@ -186,6 +187,7 @@ pub fn flatten_owned(
     // Ids the file gave instance objects it references (legacy files keep explicit ones),
     // grouped by PrefabInstance id so instances without stripped entries avoid hashing per ref.
     let mut stripped: HashMap<i64, HashMap<i64, i64>> = HashMap::new();
+    let mut stripped_gos: HashSet<i64> = HashSet::new();
     let mut has_prefab_instance = false;
     for d in docs {
         if d.stripped {
@@ -196,6 +198,9 @@ pub fn flatten_owned(
                     .entry(instance)
                     .or_default()
                     .insert(source, d.file_id);
+                if d.class_id == 1 {
+                    stripped_gos.insert(d.file_id);
+                }
             }
             stripped_docs.push(d);
         } else {
@@ -212,6 +217,24 @@ pub fn flatten_owned(
     }
 
     let initial_len = out.len();
+    // Legacy prefabs and scenes (predating `m_AddedComponents`) store components added to a
+    // `PrefabInstance` as standalone component documents whose `m_GameObject` targets a stripped
+    // `GameObject` of the instance. Index them once by stripped `GameObject` id so `apply_instance`
+    // records them in `m_Component` and `ADDED_COMPONENT_LAYERS` just like `m_AddedComponents`
+    // (matches the Unity 6000.0.71f1 Editor).
+    let mut legacy_added_by_go: HashMap<i64, Vec<i64>> = HashMap::new();
+    if !stripped_gos.is_empty() {
+        for d in &out[..initial_len] {
+            if d.class_id == 1 || d.class_id == PREFAB_INSTANCE || is_transform(d.class_id) {
+                continue;
+            }
+            let owner = file_id(d.body.get("m_GameObject"));
+            if owner != 0 && stripped_gos.contains(&owner) {
+                legacy_added_by_go.entry(owner).or_default().push(d.file_id);
+            }
+        }
+    }
+    let legacy_added_ref = (!legacy_added_by_go.is_empty()).then_some(&legacy_added_by_go);
     let mut used_ids: HashSet<i64> = HashSet::with_capacity(out.len() + stripped_docs.len());
     for d in &out {
         used_ids.insert(d.file_id);
@@ -297,7 +320,12 @@ pub fn flatten_owned(
             link_to_source(&mut d.body, source_id, &source_guid_str, &instance_str);
             objects.push(d);
         }
-        apply_instance(&mut objects, instance_modification(&out[idx].body), &map_id);
+        apply_instance(
+            &mut objects,
+            instance_modification(&out[idx].body),
+            &map_id,
+            legacy_added_ref,
+        );
         out.extend(objects);
     }
 
@@ -796,6 +824,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
     objects: &mut Vec<Document>,
     modification: &Value,
     map_id: &F,
+    legacy_added_by_go: Option<&HashMap<i64, Vec<i64>>>,
 ) {
     // Property modifications: deduplicate by (target, propertyPath) keeping the last entry, then
     // apply Array.size modifications outermost-first before element/property values, matching
@@ -971,7 +1000,10 @@ fn apply_instance<F: Fn(i64) -> i64>(
             )
         })
         .collect();
-    if (!added_children.is_empty() || !added_components.is_empty()) && !objects.is_empty() {
+    let has_legacy_added = legacy_added_by_go.is_some_and(|m| !m.is_empty());
+    if (!added_children.is_empty() || !added_components.is_empty() || has_legacy_added)
+        && !objects.is_empty()
+    {
         let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
         if !added_children.is_empty() {
             let mut children_by_target: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
@@ -989,7 +1021,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
                 );
             }
         }
-        if !added_components.is_empty() {
+        if !added_components.is_empty() || has_legacy_added {
             let mut comps_by_target: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
             let mut added_by_target: HashMap<usize, (Vec<(i64, i64)>, HashSet<i64>)> =
                 HashMap::new();
@@ -1000,6 +1032,26 @@ fn apply_instance<F: Fn(i64) -> i64>(
                         let (layer, seen) = added_by_target.entry(i).or_default();
                         if seen.insert(added) {
                             layer.push((added, at));
+                        }
+                    }
+                }
+            }
+            if let Some(by_go) = legacy_added_by_go {
+                for (i, doc) in objects.iter().enumerate() {
+                    if doc.class_id != 1 {
+                        continue;
+                    }
+                    let Some(cids) = by_go.get(&doc.file_id) else {
+                        continue;
+                    };
+                    for &cid in cids {
+                        if cid == 0 {
+                            continue;
+                        }
+                        let (layer, seen) = added_by_target.entry(i).or_default();
+                        if seen.insert(cid) {
+                            comps_by_target.entry(i).or_default().push((cid, -1));
+                            layer.push((cid, -1));
                         }
                     }
                 }
@@ -1239,7 +1291,7 @@ mod field_tests {
             type_name: "Transform".into(),
             body: unbound_yaml::parse_value("m_LocalPosition: {x: 0}\n").unwrap(),
         }];
-        apply_instance(&mut objects, instance_modification(&body), &|id| id);
+        apply_instance(&mut objects, instance_modification(&body), &|id| id, None);
         assert_eq!(
             objects[0]
                 .body
@@ -1271,7 +1323,7 @@ mod field_tests {
             type_name: "Transform".into(),
             body: unbound_yaml::parse_value("number: 1\n").unwrap(),
         }];
-        apply_instance(&mut objects, &modification, &|id| id);
+        apply_instance(&mut objects, &modification, &|id| id, None);
         assert_eq!(objects.len(), 1);
         assert_eq!(objects[0].body.get("number").unwrap().as_i64(), Some(6));
         assert!(objects[0].body.get("missing").is_none());

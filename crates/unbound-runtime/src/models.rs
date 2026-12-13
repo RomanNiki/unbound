@@ -2326,4 +2326,96 @@ mod tests {
         off += 32;
         assert_eq!(off, bytes.len());
     }
+
+    #[test]
+    fn legacy_copy_avatar_clip_carries_source_avatar_and_omits_model_animator() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            AdditiveReference, ClipMask, ClipSettings, FileId, ImportedModel, ModelClip,
+            ModelSettings,
+        };
+        use unbound_project::AssetDb;
+        use unbound_yaml::Guid;
+
+        let meta_val = unbound_yaml::parse_value(
+            "ModelImporter:\n  serializedVersion: 23\n  animationType: 3\n  copyAvatar: 1\n  lastHumanDescriptionAvatarSource: {fileID: 9000000, guid: a27eba44c20c79374a4695b6683fbfc6, type: 3}\n",
+        )
+        .unwrap();
+        let settings = ModelSettings::read(&meta_val);
+        assert_eq!(settings.avatar_setup, 2);
+        let clip = ModelClip {
+            name: "Sit".into(),
+            file_id: FileId {
+                id: 7400000,
+                source: FileIdSource::Fixed,
+            },
+            legacy: false,
+            sample_rate: 30.0,
+            take_start: 0.0,
+            length: 1.0,
+            wrap_mode: 0,
+            loop_time: true,
+            loop_blend: false,
+            cycle_offset: 0.0,
+            curves: Vec::new(),
+            floats: Vec::new(),
+            events: Vec::new(),
+            parameters: Vec::new(),
+            mask: ClipMask::None,
+            additive_reference: AdditiveReference::default(),
+            settings: ClipSettings::default(),
+            preview: false,
+            smooth: true,
+            human_key_reduction: None,
+            human_transforms: None,
+            human_transform_channels: Vec::new(),
+            human_parts_off: 0,
+        };
+        let model = ImportedModel {
+            name: "Driver".to_string(),
+            settings,
+            nodes: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            clips: vec![clip],
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: None,
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let guid = Guid::parse("11111111111111111111111111111111").unwrap();
+        let db = AssetDb::default();
+        let docs = super::documents(guid, "Assets/Driver.fbx", &model, &db);
+        assert!(
+            !docs.iter().any(|d| d.class_id == super::AVATAR),
+            "copyAvatar: 1 must not emit a self-generated Avatar document"
+        );
+        assert!(
+            !docs.iter().any(|d| d.class_id == super::ANIMATOR),
+            "copyAvatar: 1 must not emit a root Animator document"
+        );
+        let clip_doc = docs
+            .iter()
+            .find(|d| d.class_id == super::ANIMATION_CLIP)
+            .expect("clip document emitted");
+        let human_avatar = clip_doc
+            .body
+            .get("m_UnboundHumanAvatar")
+            .and_then(unbound_yaml::Value::as_ref)
+            .expect("m_UnboundHumanAvatar should resolve to source_avatar");
+        assert_eq!(human_avatar.file_id, 9000000);
+        assert_eq!(
+            human_avatar.guid.to_string(),
+            "a27eba44c20c79374a4695b6683fbfc6"
+        );
+    }
 }

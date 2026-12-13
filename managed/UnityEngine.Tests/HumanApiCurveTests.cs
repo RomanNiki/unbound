@@ -172,5 +172,77 @@ namespace UnityEngine.Tests
             Assert.Contains(bindings, b => b.type == typeof(Transform) && b.propertyName == "m_LocalPosition.x");
             Assert.Contains(bindings, b => b.type == typeof(Animator) && b.propertyName == "Speed");
         }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void RootPathAnimatorCurvesBindToEvaluatingOwnerWhenEarlierAnimatorExists(bool earlierHasHumanAvatar)
+        {
+            var root = AnimationHumanStreamTests.Humanoid(out var earlier);
+            m_Created.Add(root);
+            var avatar = earlier.avatar;
+            m_Created.Add(avatar);
+            if (!earlierHasHumanAvatar) earlier.avatar = null;
+
+            // Attach a second Animator onto the same GameObject (as an unmeasured release or legacy
+            // duplicate can produce) so root.GetComponent<Animator>() returns `earlier`, not `owner`.
+            var owner = (Animator)Unbound.Runtime.ComponentFactory.Create(typeof(Animator), root);
+            root.AddComponentToList(owner);
+            owner.avatar = avatar;
+            owner.applyRootMotion = false;
+            Assert.Same(earlier, root.GetComponent<Animator>());
+            Assert.NotSame(earlier, owner);
+
+            // Control: a child GameObject with its own Animator and float parameter.
+            var childGo = new GameObject("Child");
+            childGo.transform.SetParent(root.transform, false);
+            var childAnimator = childGo.AddComponent<Animator>();
+
+            var earlierCtrl = new UnityEditor.Animations.AnimatorController();
+            earlierCtrl.AddParameter("Speed", AnimatorControllerParameterType.Float);
+            m_Created.Add(earlierCtrl);
+            earlier.runtimeAnimatorController = earlierCtrl;
+
+            var ownerCtrl = new UnityEditor.Animations.AnimatorController();
+            ownerCtrl.AddParameter("Speed", AnimatorControllerParameterType.Float);
+            m_Created.Add(ownerCtrl);
+            owner.runtimeAnimatorController = ownerCtrl;
+
+            var childCtrl = new UnityEditor.Animations.AnimatorController();
+            childCtrl.AddParameter("ChildSpeed", AnimatorControllerParameterType.Float);
+            m_Created.Add(childCtrl);
+            childAnimator.runtimeAnimatorController = childCtrl;
+
+            var clip = Clip(editorCurve: false, mirror: false);
+            clip.SetCurve("", typeof(Animator), "Speed", AnimationCurve.Constant(0f, 1f, 3.5f));
+            clip.SetCurve("Child", typeof(Animator), "ChildSpeed", AnimationCurve.Constant(0f, 1f, 7.25f));
+            m_Created.Add(clip);
+
+            var graph = PlayableGraph.Create("owner binding");
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            var clipPlayable = AnimationClipPlayable.Create(graph, clip);
+            clipPlayable.SetApplyFootIK(false);
+            AnimationPlayableOutput.Create(graph, "out", owner).SetSourcePlayable(clipPlayable);
+            try
+            {
+                graph.Evaluate(0f);
+                var handler = new HumanPoseHandler(avatar, root.transform);
+                var pose = new HumanPose();
+                handler.GetHumanPose(ref pose);
+                handler.Dispose();
+
+                // Humanoid muscles drove the evaluating `owner` (not zero-muscle DefaultPoseUnlessWritten).
+                Assert.Equal(0.8f, pose.muscles[Muscle("Left Arm Down-Up")], 3);
+                // Root-path Animator float parameter drove `owner`, leaving `earlier` untouched.
+                Assert.Equal(3.5f, owner.GetFloat("Speed"), 3);
+                Assert.Equal(0f, earlier.GetFloat("Speed"), 3);
+                // Child-path Animator float parameter still bound to the child's Animator.
+                Assert.Equal(7.25f, childAnimator.GetFloat("ChildSpeed"), 3);
+            }
+            finally
+            {
+                graph.Destroy();
+            }
+        }
     }
 }

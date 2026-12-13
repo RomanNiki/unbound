@@ -225,12 +225,22 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The component a hashed binding animates and its attribute's name, or null.</summary>
-        internal static string Attribute(GameObject go, CurveBinding binding, out Component component)
+        internal static string Attribute(GameObject go, CurveBinding binding, out Component component, Animator owner = null)
         {
             component = null;
             if (binding.ClassId == 1) return Crc32("m_IsActive") == binding.AttributeHash ? "m_IsActive" : null;
             var type = ClassIds.TypeOf(binding.ClassId);
             if (type == null) return null;
+            if (type == typeof(Animator) && owner != null && ReferenceEquals(go, owner.m_GameObject))
+            {
+                var ownerName = NameOf(owner, binding.AttributeHash);
+                if (ownerName != null)
+                {
+                    component = owner;
+                    return ownerName;
+                }
+                return null;
+            }
             var components = go.m_Components;
             for (int i = 0; i < components.Count; i++)
             {

@@ -2299,3 +2299,192 @@ PrefabInstance:
         .unwrap();
     assert_eq!(e1_old >> 32, 2);
 }
+
+#[test]
+fn legacy_added_components_without_m_added_components_record_layer_and_avoid_modern_duplication() {
+    let model_guid = Guid::parse("a1111111111111111111111111111111").unwrap();
+    let variant_guid = Guid::parse("b2222222222222222222222222222222").unwrap();
+
+    // Base model prefab with an Animator (9500000) on root GameObject (100000).
+    let model = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100000
+GameObject:
+  m_Component:
+  - component: {fileID: 400000}
+  - component: {fileID: 9500000}
+  m_Name: DriverModel
+--- !u!4 &400000
+Transform:
+  m_GameObject: {fileID: 100000}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!95 &9500000
+Animator:
+  m_GameObject: {fileID: 100000}
+  m_Controller: {fileID: 0}
+"#;
+
+    // Legacy prefab (NO m_AddedComponents) adding a standalone Animator (222222) and BoxCollider (333333)
+    // onto the stripped root GameObject (111111).
+    let legacy_variant = format!(
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &100100000
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {model_guid}, type: 3}}
+--- !u!1 &111111 stripped
+GameObject:
+  m_CorrespondingSourceObject: {{fileID: 100000, guid: {model_guid}, type: 3}}
+  m_PrefabInstance: {{fileID: 100100000}}
+--- !u!95 &222222
+Animator:
+  m_GameObject: {{fileID: 111111}}
+  m_Controller: {{fileID: 9100000, guid: c3333333333333333333333333333333, type: 2}}
+--- !u!65 &333333
+BoxCollider:
+  m_GameObject: {{fileID: 111111}}
+"#
+    );
+
+    // Outer scene instantiating the legacy variant.
+    let outer_scene = format!(
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &7001
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {variant_guid}, type: 3}}
+"#
+    );
+
+    // Modern control: same Animator already listed in m_AddedComponents must not be duplicated.
+    let modern_scene = format!(
+        r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &100100000
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {{fileID: 100000, guid: {model_guid}, type: 3}}
+      insertIndex: -1
+      addedObject: {{fileID: 222222}}
+  m_SourcePrefab: {{fileID: 100100000, guid: {model_guid}, type: 3}}
+--- !u!1 &111111 stripped
+GameObject:
+  m_CorrespondingSourceObject: {{fileID: 100000, guid: {model_guid}, type: 3}}
+  m_PrefabInstance: {{fileID: 100100000}}
+--- !u!95 &222222
+Animator:
+  m_GameObject: {{fileID: 111111}}
+"#
+    );
+
+    let source = Fixture(HashMap::from([
+        (model_guid, parse_documents(model).unwrap()),
+        (variant_guid, parse_documents(&legacy_variant).unwrap()),
+    ]));
+
+    // 1) Flattening the legacy prefab attaches both standalone components and records ADDED_COMPONENT_LAYERS.
+    let v_docs = flatten(
+        &parse_documents(&legacy_variant).unwrap(),
+        &source,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let v_go = v_docs
+        .iter()
+        .find(|d| d.class_id == 1 && d.file_id == 111111)
+        .unwrap();
+    let v_comps: Vec<i64> = v_go
+        .body
+        .get("m_Component")
+        .and_then(Value::as_seq)
+        .unwrap()
+        .iter()
+        .filter_map(|c| {
+            c.get("component")
+                .and_then(Value::as_ref)
+                .map(|r| r.file_id)
+        })
+        .collect();
+    assert!(
+        v_comps.contains(&222222),
+        "legacy Animator attached: {v_comps:?}"
+    );
+    assert!(
+        v_comps.contains(&333333),
+        "legacy BoxCollider attached: {v_comps:?}"
+    );
+    let v_layers = v_go
+        .body
+        .get(ADDED_COMPONENT_LAYERS)
+        .and_then(Value::as_seq)
+        .expect("ADDED_COMPONENT_LAYERS recorded for legacy prefab");
+    assert_eq!(v_layers.len(), 1);
+    let layer0: Vec<i64> = v_layers[0]
+        .as_seq()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            e.get("component")
+                .and_then(Value::as_ref)
+                .map(|r| r.file_id)
+        })
+        .collect();
+    assert_eq!(layer0, vec![222222, 333333]);
+
+    // 2) Flattening an outer scene over the legacy variant preserves the remapped ADDED_COMPONENT_LAYERS.
+    let s_docs = flatten(
+        &parse_documents(&outer_scene).unwrap(),
+        &source,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let s_go = s_docs.iter().find(|d| d.class_id == 1).unwrap();
+    let s_layers = s_go
+        .body
+        .get(ADDED_COMPONENT_LAYERS)
+        .and_then(Value::as_seq)
+        .expect("nested legacy layer preserved in outer scene");
+    assert_eq!(s_layers.len(), 1);
+    assert_eq!(s_layers[0].as_seq().unwrap().len(), 2);
+
+    // 3) Modern control: m_AddedComponents entry is NOT duplicated by legacy collection.
+    let m_docs = flatten(
+        &parse_documents(&modern_scene).unwrap(),
+        &source,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let m_go = m_docs
+        .iter()
+        .find(|d| d.class_id == 1 && d.file_id == 111111)
+        .unwrap();
+    let m_layer0: Vec<i64> = m_go
+        .body
+        .get(ADDED_COMPONENT_LAYERS)
+        .and_then(Value::as_seq)
+        .unwrap()[0]
+        .as_seq()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            e.get("component")
+                .and_then(Value::as_ref)
+                .map(|r| r.file_id)
+        })
+        .collect();
+    assert_eq!(m_layer0, vec![222222]);
+}

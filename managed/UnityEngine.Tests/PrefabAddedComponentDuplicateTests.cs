@@ -716,5 +716,56 @@ MonoBehaviour:
                 Assert.Equal(2, go.GetComponents<DisallowedComp>().Length);
             }
         }
+
+        static YDocument AnimatorDoc(long id, long goId, bool applyRootMotion, int cullingMode, long prefabInstanceId = 0, long sourceFileId = 0)
+        {
+            var fields = new List<(string, YNode)>
+            {
+                ("m_GameObject", YNode.MakeMap(("fileID", YNode.MakeScalar(goId.ToString())))),
+                ("m_Enabled", YNode.MakeScalar("1")),
+                ("m_ApplyRootMotion", YNode.MakeScalar(applyRootMotion ? "1" : "0")),
+                ("m_CullingMode", YNode.MakeScalar(cullingMode.ToString())),
+            };
+            if (prefabInstanceId != 0)
+                fields.Add(("m_PrefabInstance", YNode.MakeMap(("fileID", YNode.MakeScalar(prefabInstanceId.ToString())))));
+            if (sourceFileId != 0)
+                fields.Add(("m_CorrespondingSourceObject", YNode.MakeMap(("fileID", YNode.MakeScalar(sourceFileId.ToString())), ("guid", YNode.MakeScalar("11111111111111111111111111111111")), ("type", YNode.MakeScalar("3")))));
+            return new YDocument
+            {
+                ClassId = 95,
+                FileId = id,
+                TypeName = "Animator",
+                Body = YNode.MakeMap(fields.ToArray()),
+            };
+        }
+
+        [Fact]
+        public void AddedAnimatorReplacesBaseModelAnimatorSilentlyOnMeasuredRelease()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var docs = new List<YDocument>
+            {
+                PrefabInstanceDoc(50),
+                GameObjectDoc(100, "ModelInst", new long[] { 101, 102, 202 },
+                    new[] { new[] { AddedEntry(202) } },
+                    prefabInstanceId: 50, sourceFileId: 100000),
+                TransformDoc(101, 100, prefabInstanceId: 50, sourceFileId: 400000),
+                AnimatorDoc(102, 100, applyRootMotion: true, cullingMode: 0, prefabInstanceId: 50, sourceFileId: 9500000),
+                AnimatorDoc(202, 100, applyRootMotion: false, cullingMode: 1),
+            };
+
+            var scene = MakeScene("AnimatorDupTest");
+            var file = ObjectGraphBuilder.Build(docs, "Assets/AnimatorDupTest.unity", "eeee", ObjectGraphBuilder.Kind.Scene, scene);
+            var go = Assert.IsType<GameObject>(file.Objects[100]);
+
+            Assert.Empty(m_LogCapture.Logs);
+            Assert.Empty(m_AppLogs);
+
+            var animators = go.GetComponents<Animator>();
+            Assert.Single(animators);
+            Assert.False(animators[0].applyRootMotion);
+            Assert.Equal(AnimatorCullingMode.CullUpdateTransforms, animators[0].cullingMode);
+            Assert.False(file.Objects.ContainsKey(102));
+        }
     }
 }
