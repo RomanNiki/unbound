@@ -1184,46 +1184,7 @@ namespace Unbound.Runtime
                     // 2) Native GPU desaturate/dim pass (color-only; depth preserved).
                     // 3) Active Prefab Stage pass (clearFlags = Nothing) + Scene View overlay -> blit to screen.
                     var ctxTarget = EnsureSrpSceneViewTarget(Screen.width, Screen.height);
-                    editCamera.targetTexture = ctxTarget;
-                    editCamera.overrideSceneCullingMask = contextMask;
-                    s_SuppressEditOverlay = true;
-                    s_EditSingleCamera.Clear();
-                    s_EditSingleCamera.Add(editCamera);
-                    bool srp = RenderPipelineCameras(s_EditSingleCamera);
-                    if (!srp)
-                    {
-                        RenderCamera(editCamera, true);
-                    }
-                    else
-                    {
-                        s_CameraCount += 1;
-                    }
-
-                    GfxStream.DesaturateTarget(TextureHandles.Of(ctxTarget), 0.14f, 0.56f, new Color(0.16f, 0.19f, 0.24f, 0.22f));
-
-                    editCamera.overrideSceneCullingMask = stageMask;
-                    editCamera.clearFlags = CameraClearFlags.Nothing;
-                    LightingGlobals.ActiveSceneCullingMask = contextMask | stageMask;
-                    EmitLightingGlobals();
-                    s_SuppressEditOverlay = false;
-
-                    if (srp)
-                    {
-                        RenderPipelineCameras(s_EditSingleCamera);
-                        s_CameraCount += 1;
-                        GL.wireframe = prevWireframe;
-                        var savedGizmoState = GfxStream.Current;
-                        GfxStream.SetTarget(TextureHandles.Of(ctxTarget));
-                        GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
-                        GfxStream.Viewport(new Rect(0f, 0f, ctxTarget.width, ctxTarget.height));
-                        EditModeView.DrawOverlay(editCamera);
-                        GfxStream.Restore(savedGizmoState);
-                    }
-                    else
-                    {
-                        RenderCamera(editCamera, true);
-                    }
-
+                    RenderGreyedInContextIntoTarget(editCamera, ctxTarget, contextMask, stageMask, prevWireframe, automatic: true);
                     editCamera.targetTexture = prevTarget;
                     GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
                     Graphics.Blit(ctxTarget, (RenderTexture)null);
@@ -1381,6 +1342,55 @@ namespace Unbound.Runtime
 
         /// <summary>Renders a list of cameras into an explicit offscreen <see cref="RenderTexture"/>
         /// for on-demand MCP screenshot captures (works in both windowed and headless GPU modes).</summary>
+        static void RenderGreyedInContextIntoTarget(
+            Camera editCamera,
+            RenderTexture target,
+            ulong contextMask,
+            ulong stageMask,
+            bool prevWireframe,
+            bool automatic)
+        {
+            editCamera.targetTexture = target;
+            editCamera.overrideSceneCullingMask = contextMask;
+            s_SuppressEditOverlay = true;
+            s_EditSingleCamera.Clear();
+            s_EditSingleCamera.Add(editCamera);
+            bool srp = RenderPipelineCameras(s_EditSingleCamera);
+            if (!srp)
+            {
+                RenderCamera(editCamera, automatic, restoreActive: !automatic);
+            }
+            else if (automatic)
+            {
+                s_CameraCount += 1;
+            }
+
+            GfxStream.DesaturateTarget(TextureHandles.Of(target), 0.14f, 0.56f, new Color(0.16f, 0.19f, 0.24f, 0.22f));
+
+            editCamera.overrideSceneCullingMask = stageMask;
+            editCamera.clearFlags = CameraClearFlags.Nothing;
+            LightingGlobals.ActiveSceneCullingMask = contextMask | stageMask;
+            EmitLightingGlobals();
+            s_SuppressEditOverlay = false;
+
+            if (srp)
+            {
+                RenderPipelineCameras(s_EditSingleCamera);
+                if (automatic) s_CameraCount += 1;
+                GL.wireframe = prevWireframe;
+                var savedGizmoState = GfxStream.Current;
+                GfxStream.SetTarget(TextureHandles.Of(target));
+                GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
+                GfxStream.Viewport(new Rect(0f, 0f, target.width, target.height));
+                EditModeView.DrawOverlay(editCamera);
+                GfxStream.Restore(savedGizmoState);
+            }
+            else
+            {
+                RenderCamera(editCamera, automatic, restoreActive: !automatic);
+            }
+        }
+
         internal static void RenderCamerasToTarget(List<Camera> cameras, RenderTexture target, bool drawOverlayCanvases)
         {
             if (target == null) return;
@@ -1389,11 +1399,26 @@ namespace Unbound.Runtime
             var prevActive = RenderTexture.SaveActive();
             var prevCamera = Camera.current;
             var prevStream = GfxStream.Current;
+            ulong prevLightSceneMask = LightingGlobals.ActiveSceneCullingMask;
+            bool prevIsoLight = LightingGlobals.UsePrefabIsolationEnvironment;
+            bool prevSuppressOverlay = s_SuppressEditOverlay;
             InDrawingFrame = true;
             try
             {
                 GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
                 GfxStream.SyncDefaultRenderingLayer();
+
+                bool isSingleEditorCam = cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]);
+                ulong contextMask = 0UL, stageMask = 0UL;
+                bool greyedInContext = isSingleEditorCam
+                    && EditorHooks.IsEditorLoaded
+                    && EditorHooks.Current.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
+                if (isSingleEditorCam)
+                {
+                    LightingGlobals.ActiveSceneCullingMask = greyedInContext ? contextMask : cameras[0].EffectiveSceneCullingMask;
+                    LightingGlobals.UsePrefabIsolationEnvironment = !greyedInContext
+                        && EditorHooks.IsEditorLoaded && EditorHooks.Current.UsePrefabStageIsolationLighting;
+                }
                 EmitLightingGlobals();
                 EmitFrameGlobals();
 
@@ -1403,7 +1428,8 @@ namespace Unbound.Runtime
                     savedTargets[i] = cameras[i].targetTexture;
                     cameras[i].targetTexture = target;
                 }
-                bool isSingleEditorCam = cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]);
+                CameraClearFlags savedEditClear = isSingleEditorCam ? cameras[0].clearFlags : default;
+                ulong savedEditMask = isSingleEditorCam ? cameras[0].overrideSceneCullingMask : 0UL;
                 bool resizedScreen = drawOverlayCanvases && (target.width != Screen.width || target.height != Screen.height);
                 var prevScreenSize = resizedScreen ? Screen.PushTemporarySize(target.width, target.height) : default;
                 bool driveCanvases = drawOverlayCanvases || (isSingleEditorCam && !Application.isPlaying)
@@ -1420,6 +1446,12 @@ namespace Unbound.Runtime
                     {
                         RenderTexture.active = target;
                         GL.Clear(true, true, new Color(0.14f, 0.16f, 0.20f, 1f));
+                    }
+                    else if (greyedInContext)
+                    {
+                        RenderTexture.active = target;
+                        GL.Clear(true, true, Color.clear);
+                        RenderGreyedInContextIntoTarget(cameras[0], target, contextMask, stageMask, GL.wireframe, automatic: false);
                     }
                     else
                     {
@@ -1456,6 +1488,14 @@ namespace Unbound.Runtime
                 }
                 finally
                 {
+                    if (isSingleEditorCam)
+                    {
+                        cameras[0].clearFlags = savedEditClear;
+                        cameras[0].overrideSceneCullingMask = savedEditMask;
+                    }
+                    s_SuppressEditOverlay = prevSuppressOverlay;
+                    LightingGlobals.ActiveSceneCullingMask = prevLightSceneMask;
+                    LightingGlobals.UsePrefabIsolationEnvironment = prevIsoLight;
                     for (int i = 0; i < cameras.Count; i++)
                         cameras[i].targetTexture = savedTargets[i];
                     if (resizedScreen)

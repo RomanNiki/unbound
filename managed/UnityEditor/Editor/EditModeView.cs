@@ -1121,9 +1121,13 @@ namespace Unbound.Editor
             switch (resolvedSource)
             {
                 case "editor_camera":
-                    s_CaptureCameras.Add(EnsureCamera());
+                {
+                    var editCam = EnsureCamera();
+                    ConfigureCameraForCurrentStage(editCam);
+                    s_CaptureCameras.Add(editCam);
                     isEditorCam = true;
                     break;
+                }
                 case "game_view":
                 {
                     var active = Camera.CollectActive();
