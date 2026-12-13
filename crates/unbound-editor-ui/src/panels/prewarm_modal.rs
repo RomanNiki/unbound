@@ -80,6 +80,9 @@ impl PrewarmModalState {
         let Some(handle) = &self.handle else {
             return false;
         };
+        if handle.is_paused() {
+            return false;
+        }
         let phase = handle.phase();
         if matches!(
             phase,
@@ -109,8 +112,11 @@ impl PrewarmModalState {
         }
         if !self.should_display() {
             // Keep polling lightly while a fast prewarm is still within the anti-flash window
-            // so the modal appears promptly if work exceeds `show_delay`.
-            if self.handle.is_some() {
+            // so the modal appears promptly if work exceeds `show_delay`. Skip repaint timers
+            // while prewarm is paused (e.g. during Play Mode).
+            if let Some(handle) = &self.handle
+                && !handle.is_paused()
+            {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             return false;
@@ -621,5 +627,25 @@ mod tests {
             .store(PrewarmPhase::Cancelled as u8, Ordering::Release);
         assert!(!run_modal_frame(&ctx, &mut cancel_modal, &theme, vec![]).0);
         assert!(cancel_modal.handle().is_none());
+
+        // 6. Paused prewarm (e.g. during Play Mode) hides modal without clearing the handle,
+        // and resumes displaying when unpaused back in Edit Mode.
+        let pausable = PrewarmProgress::new();
+        pausable
+            .phase
+            .store(PrewarmPhase::TexturesAndAtlases as u8, Ordering::Release);
+        pausable.total.store(20, Ordering::Release);
+        pausable.completed.store(5, Ordering::Release);
+        let mut pause_modal =
+            PrewarmModalState::new(Some(pausable.clone())).with_show_delay(Duration::ZERO);
+        assert!(run_modal_frame(&ctx, &mut pause_modal, &theme, vec![]).0);
+        pausable.set_paused(true);
+        assert!(!run_modal_frame(&ctx, &mut pause_modal, &theme, vec![]).0);
+        assert!(
+            pause_modal.handle().is_some(),
+            "paused prewarm handle must stay attached so it resumes in Edit Mode"
+        );
+        pausable.set_paused(false);
+        assert!(run_modal_frame(&ctx, &mut pause_modal, &theme, vec![]).0);
     }
 }

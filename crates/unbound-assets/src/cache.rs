@@ -617,17 +617,37 @@ impl AssetCache {
         Ok(())
     }
 
-    /// Writes the file index if it changed.
+    /// Writes the file index if it changed, merging with any existing on-disk index so multiple
+    /// cache handles (such as background prewarm and runtime asset loading) never clobber each
+    /// other's file-hash stamps.
     pub fn save(&self) -> Result<()> {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
-        let bytes = {
+        let index_path = self.dir.join("index.bin");
+        let mut merged = fs::read(&index_path)
+            .ok()
+            .and_then(|bytes| postcard::from_bytes::<Index>(&bytes).ok())
+            .filter(|index| index.version == INDEX_VERSION)
+            .unwrap_or_else(|| Index {
+                version: INDEX_VERSION,
+                files: HashMap::new(),
+            });
+        {
             let index = self.index.read().unwrap();
-            postcard::to_allocvec(&*index)?
-        };
+            merged.files.reserve(index.files.len());
+            for (path, stamp) in &index.files {
+                match merged.files.get(path) {
+                    Some(existing) if existing.mtime_ns > stamp.mtime_ns => {}
+                    _ => {
+                        merged.files.insert(path.clone(), *stamp);
+                    }
+                }
+            }
+        }
+        let bytes = postcard::to_allocvec(&merged)?;
         let res = self
-            .write_atomic(&self.dir.join("index.bin"), &bytes)
+            .write_atomic(&index_path, &bytes)
             .inspect_err(|_| self.dirty.store(true, Ordering::Relaxed));
         if res.is_ok() {
             self.dirty_updates.store(0, Ordering::Relaxed);
@@ -1307,6 +1327,66 @@ mod tests {
         assert_eq!(*out3.expect("reimported output"), (11, 99));
         assert_ne!(key3, key1);
         assert_eq!(importer.0.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_cache_handles_merge_index_entries_on_save() {
+        let dir = temp_dir("merge-index");
+        let (a_src, a_meta) = (dir.join("a.png"), dir.join("a.png.meta"));
+        let (b_src, b_meta) = (dir.join("b.png"), dir.join("b.png.meta"));
+        fs::write(&a_src, b"aaaa").unwrap();
+        fs::write(&a_meta, "n: 1\n").unwrap();
+        fs::write(&b_src, b"bbbb").unwrap();
+        fs::write(&b_meta, "n: 2\n").unwrap();
+        let importer = Counting(AtomicUsize::new(0));
+        let cache_dir = dir.join("cache");
+
+        // Two separate cache handles (e.g. background prewarm and RuntimeState) open the same
+        // directory before either writes index.bin.
+        let prewarm = AssetCache::new(&cache_dir);
+        let runtime = AssetCache::new(&cache_dir);
+
+        prewarm.get_or_import(&importer, &a_src, &a_meta).unwrap();
+        prewarm.save().unwrap();
+
+        runtime.get_or_import(&importer, &b_src, &b_meta).unwrap();
+        runtime.save().unwrap();
+
+        // Both a and b stamps must survive in index.bin (runtime.save must not clobber prewarm).
+        let reloaded = AssetCache::new(&cache_dir);
+        {
+            let index = reloaded.index.read().unwrap();
+            assert!(index.files.contains_key(a_src.to_string_lossy().as_ref()));
+            assert!(index.files.contains_key(a_meta.to_string_lossy().as_ref()));
+            assert!(index.files.contains_key(b_src.to_string_lossy().as_ref()));
+            assert!(index.files.contains_key(b_meta.to_string_lossy().as_ref()));
+        }
+
+        // Monotonic stamp preservation: saving an older stamp for a_src must not overwrite a newer
+        // stamp already persisted on disk.
+        let newer_stamp = FileStamp {
+            mtime_ns: u128::MAX - 1,
+            size: 99,
+            hash: [7u8; 32],
+        };
+        reloaded
+            .index
+            .write()
+            .unwrap()
+            .files
+            .insert(a_src.to_string_lossy().into_owned(), newer_stamp);
+        reloaded.dirty.store(true, Ordering::Relaxed);
+        reloaded.save().unwrap();
+
+        prewarm.dirty.store(true, Ordering::Relaxed);
+        prewarm.save().unwrap();
+
+        let check = AssetCache::new(&cache_dir);
+        let kept = check.index.read().unwrap().files[a_src.to_string_lossy().as_ref()];
+        assert_eq!(kept.mtime_ns, newer_stamp.mtime_ns);
+        assert_eq!(kept.hash, newer_stamp.hash);
 
         let _ = fs::remove_dir_all(&dir);
     }

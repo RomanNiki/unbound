@@ -81,6 +81,7 @@ pub struct EditSession {
     gui_undo_group_open: bool,
     mcp_undo_group_open: bool,
     gui_bridge: Option<Arc<EditorBridge>>,
+    prewarm_progress: Option<unbound_runtime::prewarm::PrewarmProgressHandle>,
     headless_renderer: Option<unbound_app::HeadlessRenderer>,
 }
 
@@ -115,11 +116,35 @@ impl EditSession {
             gui_undo_group_open: false,
             mcp_undo_group_open: false,
             gui_bridge,
+            prewarm_progress: None,
             headless_renderer,
         };
         session.sync_status_from_managed();
-        session.mcp.shared().set_phase(SessionPhase::Edit);
+        session.set_phase(SessionPhase::Edit);
         session
+    }
+
+    /// Attaches the live background upfront prewarm progress handle so Play Mode entry, active
+    /// Play frames, and script compilation pause background prewarming cleanly between work items
+    /// and resume automatically when returning to Edit Mode.
+    pub fn with_prewarm_progress(
+        mut self,
+        progress: Option<unbound_runtime::prewarm::PrewarmProgressHandle>,
+    ) -> Self {
+        self.prewarm_progress = progress;
+        self.sync_prewarm_for_phase(self.mcp.shared().phase());
+        self
+    }
+
+    fn set_phase(&self, phase: SessionPhase) {
+        self.mcp.shared().set_phase(phase);
+        self.sync_prewarm_for_phase(phase);
+    }
+
+    fn sync_prewarm_for_phase(&self, phase: SessionPhase) {
+        if let Some(prewarm) = &self.prewarm_progress {
+            apply_prewarm_phase(prewarm, phase);
+        }
     }
 
     /// Runs the interactive headless Edit-mode main loop until `session_close`, stdin EOF,
@@ -169,7 +194,7 @@ impl EditSession {
     }
 
     fn finish_shutdown(&mut self) {
-        self.mcp.shared().set_phase(SessionPhase::ShuttingDown);
+        self.set_phase(SessionPhase::ShuttingDown);
         if let Some(op) = self.pending.take() {
             let reply = match op {
                 PendingOp::WaitFrames { reply, .. }
@@ -325,9 +350,9 @@ impl EditSession {
         }
 
         if matches!(command, NativeGuiCommand::PlayEnter { .. }) {
-            self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
+            self.set_phase(SessionPhase::EnteringPlay);
         } else if matches!(command, NativeGuiCommand::PlayStop) {
-            self.mcp.shared().set_phase(SessionPhase::ExitingPlay);
+            self.set_phase(SessionPhase::ExitingPlay);
         }
 
         if matches!(
@@ -1186,7 +1211,7 @@ impl EditSession {
             "tests_run" => self.spawn_tests_run(arguments, reply),
             "build" => self.spawn_build_command(arguments, reply),
             "play_enter" => {
-                self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
+                self.set_phase(SessionPhase::EnteringPlay);
                 let out = self.exec_managed_tool(&tool, &arguments);
                 self.sync_status_from_managed();
                 if let Some(bridge) = self.gui_bridge.as_ref() {
@@ -1195,7 +1220,7 @@ impl EditSession {
                 let _ = reply.send(out);
             }
             "play_stop" => {
-                self.mcp.shared().set_phase(SessionPhase::ExitingPlay);
+                self.set_phase(SessionPhase::ExitingPlay);
                 let out = self.exec_managed_tool(&tool, &arguments);
                 self.sync_status_from_managed();
                 if let Some(bridge) = self.gui_bridge.as_ref() {
@@ -1229,7 +1254,7 @@ impl EditSession {
                     ToolOutput::Json(v) if v.get("closed").and_then(|c| c.as_bool()) == Some(true)
                 );
                 if closed {
-                    self.mcp.shared().set_phase(SessionPhase::ShuttingDown);
+                    self.set_phase(SessionPhase::ShuttingDown);
                     if let Some(renderer) = self.headless_renderer.as_mut() {
                         renderer.flush_caches();
                     }
@@ -1678,7 +1703,7 @@ impl EditSession {
 
     fn run_compile_and_reload(&mut self, reload: bool, force: bool) -> ToolOutput {
         let prev_phase = self.mcp.shared().phase();
-        self.mcp.shared().set_phase(SessionPhase::Compiling);
+        self.set_phase(SessionPhase::Compiling);
         self.mcp.shared().update_snapshot(|snap| {
             snap.compile.status = "compiling".into();
         });
@@ -1724,7 +1749,7 @@ impl EditSession {
                 });
                 self.sync_status_from_managed();
                 if self.mcp.shared().phase().is_busy() {
-                    self.mcp.shared().set_phase(prev_phase);
+                    self.set_phase(prev_phase);
                 }
                 ToolOutput::Json(val)
             }
@@ -1734,7 +1759,7 @@ impl EditSession {
                 });
                 self.sync_status_from_managed();
                 if self.mcp.shared().phase().is_busy() {
-                    self.mcp.shared().set_phase(prev_phase);
+                    self.set_phase(prev_phase);
                 }
                 self.error_out("compile_failed", &format!("{e:#}"))
             }
@@ -2383,6 +2408,7 @@ impl EditSession {
             self.should_quit,
             self.mcp.shared(),
         ) {
+            self.sync_prewarm_for_phase(self.mcp.shared().phase());
             self.sync_status_from_managed();
         }
     }
@@ -2402,7 +2428,7 @@ impl EditSession {
         self.last_play_state_flags = synced_flags;
         let next_phase = phase_from_play_state_flags(synced_flags, self.should_quit);
 
-        self.mcp.shared().set_phase(next_phase);
+        self.set_phase(next_phase);
         self.mcp.shared().update_snapshot(|snap| {
             snap.phase = next_phase;
             snap.mode = next_phase.as_str().to_string();
@@ -2941,6 +2967,20 @@ fn phase_from_play_state_flags(flags: u8, should_quit: bool) -> SessionPhase {
         }
     } else {
         SessionPhase::Edit
+    }
+}
+
+/// Synchronizes the background upfront prewarm worker's pause/cancel state with [`SessionPhase`].
+fn apply_prewarm_phase(prewarm: &unbound_runtime::prewarm::PrewarmProgress, phase: SessionPhase) {
+    match phase {
+        SessionPhase::ShuttingDown => prewarm.cancel(),
+        SessionPhase::EnteringPlay
+        | SessionPhase::Play
+        | SessionPhase::Paused
+        | SessionPhase::ExitingPlay
+        | SessionPhase::Compiling
+        | SessionPhase::ReloadingDomain => prewarm.set_paused(true),
+        SessionPhase::Starting | SessionPhase::Edit => prewarm.set_paused(false),
     }
 }
 
@@ -4176,5 +4216,36 @@ mod tests {
             .expect("ReadStatus active_selection_id must resolve in EditorState::find_gameobject");
         assert_eq!(found.name, "Directional Light");
         assert_eq!(found.components[0].id, "comp:3:-501");
+    }
+
+    #[test]
+    fn apply_prewarm_phase_pauses_during_play_and_compile_and_resumes_in_edit() {
+        let progress = unbound_runtime::prewarm::PrewarmProgress::new();
+        assert!(!progress.is_paused());
+        assert!(!progress.is_cancelled());
+
+        apply_prewarm_phase(&progress, SessionPhase::EnteringPlay);
+        assert!(progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::Play);
+        assert!(progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::Paused);
+        assert!(progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::ExitingPlay);
+        assert!(progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::Edit);
+        assert!(!progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::Compiling);
+        assert!(progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::Edit);
+        assert!(!progress.is_paused());
+
+        apply_prewarm_phase(&progress, SessionPhase::ShuttingDown);
+        assert!(progress.is_cancelled());
     }
 }

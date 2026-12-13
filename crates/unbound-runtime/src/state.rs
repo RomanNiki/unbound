@@ -519,9 +519,16 @@ impl AudioMetaCache {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let mut entries = std::fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<AudioMetaIndex>(&bytes).ok())
+            .filter(|idx| idx.version == AUDIO_META_CACHE_VERSION)
+            .map(|idx| idx.entries)
+            .unwrap_or_default();
+        entries.extend(self.entries.iter().map(|(k, v)| (k.clone(), *v)));
         let index = AudioMetaIndex {
             version: AUDIO_META_CACHE_VERSION,
-            entries: self.entries.clone(),
+            entries,
         };
         let bytes = serde_json::to_vec(&index)?;
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);

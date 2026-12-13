@@ -35,7 +35,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
@@ -132,6 +132,7 @@ pub struct PrewarmSnapshot {
     pub failed: usize,
     pub current_asset: String,
     pub cancelled: bool,
+    pub paused: bool,
     pub bytes_cached: u64,
     pub elapsed_ms: u64,
 }
@@ -148,9 +149,13 @@ pub struct PrewarmProgress {
     pub failed: AtomicUsize,
     pub current_asset: Mutex<String>,
     pub cancelled: AtomicBool,
+    pub paused: AtomicBool,
     pub bytes_cached: AtomicU64,
     pub elapsed_ms: AtomicU64,
     started_at: Instant,
+    paused_ms: AtomicU64,
+    pause_state: Mutex<Option<Instant>>,
+    pause_cv: Condvar,
 }
 
 /// Shared handle to a [`PrewarmProgress`] instance.
@@ -168,9 +173,13 @@ impl Default for PrewarmProgress {
             failed: AtomicUsize::new(0),
             current_asset: Mutex::new(String::new()),
             cancelled: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             bytes_cached: AtomicU64::new(0),
             elapsed_ms: AtomicU64::new(0),
             started_at: Instant::now(),
+            paused_ms: AtomicU64::new(0),
+            pause_state: Mutex::new(None),
+            pause_cv: Condvar::new(),
         }
     }
 }
@@ -181,9 +190,15 @@ impl PrewarmProgress {
         Arc::new(Self::default())
     }
 
-    /// Requests prompt cooperative cancellation of the pre-warm run.
+    /// Requests prompt cooperative cancellation of the pre-warm run, waking any paused workers.
     pub fn cancel(&self) {
+        let mut paused_since = self.pause_state.lock().unwrap_or_else(|p| p.into_inner());
         self.cancelled.store(true, Ordering::Release);
+        if let Some(since) = paused_since.take() {
+            let delta = since.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            self.paused_ms.fetch_add(delta, Ordering::AcqRel);
+        }
+        self.pause_cv.notify_all();
     }
 
     /// Returns whether cancellation has been requested.
@@ -191,18 +206,73 @@ impl PrewarmProgress {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    /// Pauses or resumes background pre-warm workers between work items (for example while
+    /// entering or running Play Mode so background imports never contend with live Play frames).
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.load(Ordering::Acquire) == paused {
+            return;
+        }
+        let mut paused_since = self.pause_state.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        if paused && !prev {
+            *paused_since = Some(Instant::now());
+        } else if !paused && prev {
+            if let Some(since) = paused_since.take() {
+                let delta = since.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                self.paused_ms.fetch_add(delta, Ordering::AcqRel);
+            }
+            self.pause_cv.notify_all();
+        }
+    }
+
+    /// Returns whether background pre-warm is currently paused.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Cooperatively parks the calling worker thread while paused, returning `true` when work
+    /// should continue and `false` if cancellation was requested before or during the pause.
+    #[inline]
+    pub fn wait_if_paused(&self) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        if !self.paused.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut guard = self.pause_state.lock().unwrap_or_else(|p| p.into_inner());
+        while self.paused.load(Ordering::Acquire) && !self.is_cancelled() {
+            guard = self.pause_cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+        !self.is_cancelled()
+    }
+
     /// Current phase.
     pub fn phase(&self) -> PrewarmPhase {
         PrewarmPhase::from_u8(self.phase.load(Ordering::Acquire))
     }
 
-    /// Elapsed milliseconds since this progress handle was created (or the frozen total once done).
+    fn active_elapsed_ms(&self) -> u64 {
+        let wall = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut paused = self.paused_ms.load(Ordering::Acquire);
+        if self.paused.load(Ordering::Acquire)
+            && let Ok(guard) = self.pause_state.try_lock()
+            && let Some(since) = *guard
+        {
+            paused =
+                paused.saturating_add(since.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        }
+        wall.saturating_sub(paused)
+    }
+
+    /// Elapsed active milliseconds since this progress handle was created (excluding paused
+    /// intervals, or the frozen total once done).
     pub fn elapsed_ms(&self) -> u64 {
         let phase = self.phase();
         if matches!(phase, PrewarmPhase::Done | PrewarmPhase::Cancelled) {
             self.elapsed_ms.load(Ordering::Acquire)
         } else {
-            let ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let ms = self.active_elapsed_ms();
             self.elapsed_ms.store(ms, Ordering::Relaxed);
             ms
         }
@@ -225,15 +295,16 @@ impl PrewarmProgress {
             failed: self.failed.load(Ordering::Acquire),
             current_asset,
             cancelled: self.is_cancelled(),
+            paused: self.is_paused(),
             bytes_cached: self.bytes_cached.load(Ordering::Acquire),
             elapsed_ms: self.elapsed_ms(),
         }
     }
 
     fn set_phase(&self, phase: PrewarmPhase) {
-        self.phase.store(phase as u8, Ordering::Release);
-        let ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let ms = self.active_elapsed_ms();
         self.elapsed_ms.store(ms, Ordering::Release);
+        self.phase.store(phase as u8, Ordering::Release);
     }
 
     fn try_set_current_asset(&self, asset: &str) {
@@ -363,7 +434,7 @@ pub struct PrewarmReport {
 fn run_bounded_parallel<T: Sync>(
     items: &[T],
     max_workers: usize,
-    cancelled: &AtomicBool,
+    progress: &PrewarmProgress,
     f: impl Fn(&T) + Sync,
 ) {
     if items.is_empty() {
@@ -372,7 +443,7 @@ fn run_bounded_parallel<T: Sync>(
     let workers = max_workers.max(1).min(items.len());
     if workers == 1 {
         for item in items {
-            if cancelled.load(Ordering::Acquire) {
+            if !progress.wait_if_paused() {
                 return;
             }
             f(item);
@@ -384,7 +455,7 @@ fn run_bounded_parallel<T: Sync>(
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    if cancelled.load(Ordering::Acquire) {
+                    if !progress.wait_if_paused() {
                         break;
                     }
                     let idx = next.fetch_add(1, Ordering::Relaxed);
@@ -561,7 +632,7 @@ impl<'a> PrewarmEngine<'a> {
             None => Arc::new(self.project.asset_db()),
         };
 
-        if self.progress.is_cancelled() {
+        if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
                 overall_start,
                 PrewarmPhaseStats::default(),
@@ -729,7 +800,7 @@ impl<'a> PrewarmEngine<'a> {
             script_assets
                 .par_iter()
                 .map(|(asset_path, file)| {
-                    if self.progress.is_cancelled() {
+                    if !self.progress.wait_if_paused() {
                         return None;
                     }
                     let key = file.to_string_lossy();
@@ -772,7 +843,7 @@ impl<'a> PrewarmEngine<'a> {
         let indexing_stats = indexing_counters.finish(script_assets.len(), phase1_start);
         drop(script_assets);
 
-        if self.progress.is_cancelled() {
+        if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
                 overall_start,
                 indexing_stats,
@@ -820,7 +891,7 @@ impl<'a> PrewarmEngine<'a> {
         };
 
         let process_texture = |(asset_path, file, meta, _): &(String, PathBuf, PathBuf, u64)| {
-            if self.progress.is_cancelled() {
+            if !self.progress.wait_if_paused() {
                 return;
             }
             match imports.prewarm_traced(&tex_importer, file, meta, false) {
@@ -872,21 +943,27 @@ impl<'a> PrewarmEngine<'a> {
         pool.install(|| {
             normal_textures.par_iter().for_each(&process_texture);
         });
-        if !self.progress.is_cancelled() {
+        if imports.dirty_updates() > 0 {
+            let _ = imports.save();
+        }
+        if self.progress.wait_if_paused() {
             let medium_workers = MAX_MEDIUM_TEXTURES.min(threads.max(1));
             run_bounded_parallel(
                 &medium_textures,
                 medium_workers,
-                &self.progress.cancelled,
+                &self.progress,
                 process_texture,
             );
+            if imports.dirty_updates() > 0 {
+                let _ = imports.save();
+            }
         }
-        if !self.progress.is_cancelled() {
+        if self.progress.wait_if_paused() {
             let heavy_workers = MAX_ULTRA_HEAVY_TEXTURES.min(threads.max(1));
             run_bounded_parallel(
                 &ultra_heavy_textures,
                 heavy_workers,
-                &self.progress.cancelled,
+                &self.progress,
                 process_texture,
             );
         }
@@ -898,7 +975,7 @@ impl<'a> PrewarmEngine<'a> {
             tracing::warn!("cannot save import cache index after textures: {err:#}");
         }
 
-        if self.progress.is_cancelled() {
+        if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
                 overall_start,
                 indexing_stats,
@@ -917,11 +994,8 @@ impl<'a> PrewarmEngine<'a> {
         if atlas_total > 0 {
             let atlas_workers = crate::sprite_atlases::MAX_PACK_CONCURRENCY.min(threads.max(1));
             let run_atlas_batch = |paths: &[String]| {
-                run_bounded_parallel(
-                    paths,
-                    atlas_workers,
-                    &self.progress.cancelled,
-                    |atlas_path| match crate::sprite_atlases::prewarm_one(
+                run_bounded_parallel(paths, atlas_workers, &self.progress, |atlas_path| {
+                    match crate::sprite_atlases::prewarm_one(
                         atlas_path,
                         &db,
                         &tex_importer,
@@ -936,8 +1010,8 @@ impl<'a> PrewarmEngine<'a> {
                         Err(err) => {
                             self.record_failed(&atlas_counters, &sample_errors, atlas_path, &err);
                         }
-                    },
-                );
+                    }
+                });
             };
             let mut master_atlases = master_atlases;
             let mut variant_atlases = variant_atlases;
@@ -953,7 +1027,7 @@ impl<'a> PrewarmEngine<'a> {
             sort_lpt(&mut master_atlases);
             sort_lpt(&mut variant_atlases);
             run_atlas_batch(&master_atlases);
-            if !self.progress.is_cancelled() {
+            if self.progress.wait_if_paused() {
                 run_atlas_batch(&variant_atlases);
             }
             if let Err(err) = imports.save() {
@@ -962,7 +1036,7 @@ impl<'a> PrewarmEngine<'a> {
         }
         let sprite_atlases_stats = atlas_counters.finish(atlas_total, atlas_start);
 
-        if self.progress.is_cancelled() {
+        if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
                 overall_start,
                 indexing_stats,
@@ -986,7 +1060,7 @@ impl<'a> PrewarmEngine<'a> {
         let model_importer = ModelImporter::for_release(&self.project.version)
             .with_installation(&self.project.install.data);
         let process_model = |(asset_path, file, meta): &(String, PathBuf, PathBuf)| {
-            if self.progress.is_cancelled() {
+            if !self.progress.wait_if_paused() {
                 return;
             }
             match imports.prewarm_traced(&model_importer, file, meta, true) {
@@ -1013,20 +1087,15 @@ impl<'a> PrewarmEngine<'a> {
         pool.install(|| {
             normal_models.par_iter().for_each(&process_model);
         });
-        if !self.progress.is_cancelled() {
+        if self.progress.wait_if_paused() {
             let heavy_workers = MAX_HEAVY_MODELS.min(threads.max(1));
-            run_bounded_parallel(
-                &heavy_models,
-                heavy_workers,
-                &self.progress.cancelled,
-                process_model,
-            );
+            run_bounded_parallel(&heavy_models, heavy_workers, &self.progress, process_model);
         }
         let models_stats = model_counters.finish(model_total, model_start);
         drop(normal_models);
         drop(heavy_models);
 
-        if self.progress.is_cancelled() {
+        if !self.progress.wait_if_paused() {
             let _ = imports.save();
             return Ok(self.finalize_cancelled(
                 overall_start,
@@ -1060,7 +1129,7 @@ impl<'a> PrewarmEngine<'a> {
             audio_assets
                 .par_iter()
                 .for_each(|(asset_path, file, meta)| {
-                    if self.progress.is_cancelled() {
+                    if !self.progress.wait_if_paused() {
                         return;
                     }
                     let key = match imports.entry_key(&audio_importer, file, meta) {
@@ -1113,7 +1182,7 @@ impl<'a> PrewarmEngine<'a> {
             tracing::warn!("cannot save import cache index after models & audio: {err:#}");
         }
 
-        if self.progress.is_cancelled() {
+        if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
                 overall_start,
                 indexing_stats,
@@ -1210,7 +1279,7 @@ impl<'a> PrewarmEngine<'a> {
         };
 
         let process_yaml = |(asset_path, file): &(String, PathBuf)| {
-            if self.progress.is_cancelled() {
+            if !self.progress.wait_if_paused() {
                 return;
             }
             // Binary `.asset` files (NavMeshData, TerrainData, LightingData, ...) cache into
@@ -1355,7 +1424,10 @@ impl<'a> PrewarmEngine<'a> {
             // Drain priority / BuildSettings scenes first so early cancellation still caches
             // startup scenes before background prefabs and secondary assets.
             priority_yaml.par_iter().for_each(&process_yaml);
-            if !self.progress.is_cancelled() {
+            if imports_arc.dirty_updates() > 0 {
+                let _ = imports_arc.save();
+            }
+            if self.progress.wait_if_paused() {
                 other_yaml.par_iter().for_each(&process_yaml);
             }
         });
@@ -1380,14 +1452,12 @@ impl<'a> PrewarmEngine<'a> {
             ));
         }
 
+        let _ = overall_start;
         self.progress.set_current_asset_blocking("");
         self.progress.set_phase(PrewarmPhase::Done);
         self.notify();
 
-        let elapsed_ms = overall_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.progress
-            .elapsed_ms
-            .store(elapsed_ms, Ordering::Release);
+        let elapsed_ms = self.progress.elapsed_ms();
 
         Ok(PrewarmReport {
             cancelled: false,
@@ -1413,7 +1483,7 @@ impl<'a> PrewarmEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn finalize_cancelled(
         &self,
-        overall_start: Instant,
+        _overall_start: Instant,
         indexing: PrewarmPhaseStats,
         textures: PrewarmPhaseStats,
         sprite_atlases: PrewarmPhaseStats,
@@ -1423,10 +1493,7 @@ impl<'a> PrewarmEngine<'a> {
         sample_errors: &Mutex<Vec<String>>,
     ) -> PrewarmReport {
         self.progress.set_phase(PrewarmPhase::Cancelled);
-        let elapsed_ms = overall_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.progress
-            .elapsed_ms
-            .store(elapsed_ms, Ordering::Release);
+        let elapsed_ms = self.progress.elapsed_ms();
         self.notify();
         PrewarmReport {
             cancelled: true,
@@ -2038,5 +2105,172 @@ mod tests {
             !active_progress().is_some_and(|cur| Arc::ptr_eq(&cur, &a) || Arc::ptr_eq(&cur, &b)),
             "neither dropped guard A nor B may remain installed in ACTIVE_PROGRESS"
         );
+    }
+
+    #[test]
+    fn prewarm_pauses_and_resumes_cleanly_without_losing_work() {
+        let dir = unique_temp_dir("pause-resume");
+        write_sample_project(&dir);
+        for i in 0..8 {
+            let name = format!("Tex{i}.tga");
+            fs::write(
+                dir.join("Assets/Textures").join(&name),
+                tiny_tga(i as u8 * 20, 100, 50, 255),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("Assets/Textures").join(format!("{name}.meta")),
+                format!(
+                    "fileFormatVersion: 2\nguid: 9999999999999999999999999999000{i}\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 1\n  isReadable: 0\n"
+                ),
+            )
+            .unwrap();
+        }
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let progress = PrewarmProgress::new();
+        progress.set_paused(true);
+        assert!(progress.is_paused());
+        assert!(progress.snapshot().paused);
+
+        let options = PrewarmOptions {
+            max_threads: Some(2),
+            gpu_bc: false,
+            ..PrewarmOptions::for_target("Standalone")
+        };
+        let thread_progress = progress.clone();
+        let project_clone = project.clone();
+        let handle = std::thread::spawn(move || {
+            PrewarmEngine::new(&project_clone, options)
+                .with_progress(thread_progress)
+                .run()
+        });
+
+        // While paused, no asset items should complete.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            progress.completed.load(Ordering::Acquire),
+            0,
+            "paused prewarm must not import items while paused"
+        );
+
+        // Resuming allows prewarm to finish all assets cleanly.
+        progress.set_paused(false);
+        assert!(!progress.is_paused());
+        let report = handle.join().unwrap().unwrap();
+        assert!(!report.cancelled);
+        assert_eq!(report.failed, 0, "errors: {:?}", report.sample_errors);
+        assert!(
+            report.imported >= 9,
+            "expected all sample + extra assets imported"
+        );
+        assert_eq!(
+            report.skipped_cached + report.imported + report.deferred + report.failed,
+            report.total_assets
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_cancel_wakes_paused_workers_and_persists_partial_progress() {
+        let dir = unique_temp_dir("cancel-while-paused");
+        write_sample_project(&dir);
+        for i in 0..10 {
+            let name = format!("Tex{i:02}.tga");
+            fs::write(
+                dir.join("Assets/Textures").join(&name),
+                tiny_tga(i as u8 * 15, 60, 120, 255),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("Assets/Textures").join(format!("{name}.meta")),
+                format!(
+                    "fileFormatVersion: 2\nguid: 888888888888888888888888888800{i:02}\nTextureImporter:\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 1\n  isReadable: 0\n"
+                ),
+            )
+            .unwrap();
+        }
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let progress = PrewarmProgress::new();
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let paused_signal = paused_once.clone();
+        let options = PrewarmOptions {
+            max_threads: Some(1),
+            gpu_bc: false,
+            ..PrewarmOptions::for_target("Standalone")
+        };
+        let thread_progress = progress.clone();
+        let project_clone = project.clone();
+        let handle = std::thread::spawn(move || {
+            PrewarmEngine::new(&project_clone, options)
+                .with_progress(thread_progress)
+                .with_callback(move |p| {
+                    if p.imported.load(Ordering::Acquire) >= 2
+                        && !paused_signal.swap(true, Ordering::AcqRel)
+                    {
+                        p.set_paused(true);
+                    }
+                })
+                .run()
+        });
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while !paused_once.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pause trigger"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let frozen_completed = progress.completed.load(Ordering::Acquire);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            progress.completed.load(Ordering::Acquire),
+            frozen_completed,
+            "completed count must remain frozen while paused"
+        );
+
+        // Cancelling while paused must wake parked workers immediately and persist partial cache.
+        progress.cancel();
+        let partial = handle.join().unwrap().unwrap();
+        assert!(partial.cancelled);
+        assert!(
+            partial.imported >= 2,
+            "expected partial imports before cancel"
+        );
+
+        // Subsequent warm prewarm must reuse the already-imported partial progress from disk.
+        let warm_options = PrewarmOptions {
+            max_threads: Some(2),
+            gpu_bc: false,
+            ..PrewarmOptions::for_target("Standalone")
+        };
+        let resumed = PrewarmEngine::new(&project, warm_options).run().unwrap();
+        assert!(!resumed.cancelled);
+        assert_eq!(resumed.failed, 0, "errors: {:?}", resumed.sample_errors);
+        assert!(
+            resumed.skipped_cached >= partial.imported,
+            "warm prewarm should hit cache for all {} partially imported assets (got {} cached)",
+            partial.imported,
+            resumed.skipped_cached
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

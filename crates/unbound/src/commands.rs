@@ -2694,7 +2694,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         height,
         None,
         Some(gui_bridge),
-    );
+    )
+    .with_prewarm_progress(bg_prewarm.as_ref().map(|bg| bg.progress.clone()));
     unbound_app::run_with_overlay(
         Box::new(session),
         backend,
