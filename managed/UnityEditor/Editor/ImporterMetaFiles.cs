@@ -94,7 +94,8 @@ namespace Unbound.Runtime
             }
             if ((section == null || section.Kind != YKind.Map) && importer is PluginImporter)
             {
-                if (!EditorUtility.IsDirty(importer) && !importer.m_SettingsChanged && !forceCustomWrite)
+                if (!EditorUtility.IsDirty(importer) && !importer.m_SettingsChanged
+                    && !importer.m_UserDataChanged && !importer.m_BundleFieldsChanged && !forceCustomWrite)
                     return false;
                 sectionType = "PluginImporter";
                 section = YText.Map();

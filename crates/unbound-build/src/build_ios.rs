@@ -11,6 +11,7 @@ use crate::build_android_gradle::{
     opening_tag_slice, resize_icon_to_png, resolve_icon_path_by_guid, strip_xml_comments,
     xml_escape,
 };
+use crate::build_callbacks::ensure_managed_runtime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1613,14 +1614,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     //    dynamically activate iOS native libraries via PluginImporter update .meta files prior to
     //    plugin scanning.
     let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
-    let mut _callback_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
-    let callbacks = prepare_ios_build_callbacks(
-        &project,
-        args,
-        sdk,
-        &mut managed_runtime,
-        &mut _callback_native_api,
-    )?;
+    let callbacks = prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?;
     if callbacks.has_preprocess() {
         let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
         let invoked = invoke_ios_build_callbacks(
@@ -4180,18 +4174,11 @@ fn extract_camera_clear_color(scene_yaml: &str) -> Option<[f32; 4]> {
     Some([r, g, b, a])
 }
 
-fn ensure_managed_runtime(
-    slot: &mut Option<unbound_host::ManagedRuntime>,
-) -> Result<&unbound_host::ManagedRuntime> {
-    crate::build_callbacks::ensure_managed_runtime(slot)
-}
-
 fn prepare_ios_build_callbacks(
     project: &Project,
     args: &IosBuildArgs,
     sdk: IosSdk,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-    native_api_slot: &mut Option<Box<unbound_runtime::native_api::NativeApi>>,
 ) -> Result<crate::build_callbacks::PreparedBuildCallbacks> {
     crate::build_callbacks::prepare_editor_build_callbacks(
         project,
@@ -4202,7 +4189,6 @@ fn prepare_ios_build_callbacks(
         args.no_build_callbacks,
         args.skip_scripts,
         runtime_slot,
-        native_api_slot,
     )
 }
 

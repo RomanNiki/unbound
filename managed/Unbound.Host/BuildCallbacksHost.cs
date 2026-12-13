@@ -300,8 +300,12 @@ public static class BuildCallbacksHost
             {
                 "simulatorsdk" or "iphonesimulator" or "simulator" or "ios-sim" => iOSSdkVersion.SimulatorSDK,
                 "devicesdk" or "iphoneos" or "device" => iOSSdkVersion.DeviceSDK,
-                _ => PlayerSettings.iOS.s_BuildSdkVersionOverride,
+                _ => null,
             };
+        }
+        else
+        {
+            PlayerSettings.iOS.s_BuildSdkVersionOverride = null;
         }
     }
 

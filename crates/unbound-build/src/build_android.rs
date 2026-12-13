@@ -10,6 +10,7 @@
 use crate::build_android_gradle::{
     self, GradleProjectConfig, GradleSigningConfig, ManifestMergeOptions,
 };
+use crate::build_callbacks::ensure_managed_runtime;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -669,15 +670,9 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
 
     // Shared CoreCLR host (started lazily at most once per process for callbacks + script compile).
     let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
-    let mut _callback_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
-    let callbacks_state = prepare_editor_build_callbacks(
-        &project,
-        args,
-        &mut managed_runtime,
-        &mut _callback_native_api,
-    )?;
+    let callbacks_state = prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?;
     if callbacks_state.has_preprocess() {
-        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let rt = crate::build_callbacks::ensure_managed_runtime(&mut managed_runtime)?;
         let invoked = invoke_build_callbacks(
             rt,
             "preprocess",
@@ -1360,17 +1355,10 @@ fn build_unbound_android_so(
     Ok(so)
 }
 
-fn ensure_managed_runtime(
-    slot: &mut Option<unbound_host::ManagedRuntime>,
-) -> Result<&unbound_host::ManagedRuntime> {
-    crate::build_callbacks::ensure_managed_runtime(slot)
-}
-
 fn prepare_editor_build_callbacks(
     project: &Project,
     args: &AndroidBuildArgs,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-    native_api_slot: &mut Option<Box<unbound_runtime::native_api::NativeApi>>,
 ) -> Result<crate::build_callbacks::PreparedBuildCallbacks> {
     crate::build_callbacks::prepare_editor_build_callbacks(
         project,
@@ -1381,7 +1369,6 @@ fn prepare_editor_build_callbacks(
         args.no_build_callbacks,
         args.skip_scripts,
         runtime_slot,
-        native_api_slot,
     )
 }
 

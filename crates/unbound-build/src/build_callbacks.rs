@@ -6,9 +6,16 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use unbound_compat::CompileMode;
 use unbound_project::Project;
 use unbound_yaml::Guid;
+
+/// Process-lifetime native callback table registered with CoreCLR's static `Native.s_Api`,
+/// matching `unbound_runtime::state::initialize`'s `'static` process lifetime so managed code
+/// never holds a dangling pointer after `build_ios`/`build_android` returns.
+static CALLBACK_NATIVE_API: OnceLock<unbound_runtime::native_api::NativeApi> = OnceLock::new();
+static NATIVE_API_WIRED: Mutex<bool> = Mutex::new(false);
 
 /// Common build-callback markers scanned in Editor C# source files to decide whether Editor
 /// assemblies need to be compiled and loaded for build callbacks.
@@ -64,9 +71,29 @@ struct RunBuildCallbacksResponse {
     invoked: Vec<String>,
 }
 
+/// Returns `true` if `content` mentions Unity's Editor `InitializeOnLoad` /
+/// `InitializeOnLoadMethod` attribute rather than `RuntimeInitializeOnLoadMethod`.
+fn mentions_editor_initialize_on_load(content: &str) -> bool {
+    const NEEDLE: &str = "InitializeOnLoad";
+    let bytes = content.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = content[start..].find(NEEDLE) {
+        let idx = start + rel;
+        let preceded_by_ident = idx > 0 && {
+            let prev = bytes[idx - 1];
+            prev.is_ascii_alphanumeric() || prev == b'_'
+        };
+        if !preceded_by_ident {
+            return true;
+        }
+        start = idx + NEEDLE.len();
+    }
+    false
+}
+
 /// Returns `true` if any source file in `graph` references a build callback interface/attribute
-/// or uses `[InitializeOnLoad]` / `[InitializeOnLoadMethod]` alongside `PluginImporter` to
-/// dynamically configure platform plugins.
+/// or uses Editor `[InitializeOnLoad]` / `[InitializeOnLoadMethod]` alongside `PluginImporter`
+/// to dynamically configure platform plugins.
 pub fn graph_mentions_build_callbacks(
     graph: &unbound_project::assemblies::Graph,
     extra_markers: &[&str],
@@ -83,7 +110,7 @@ pub fn graph_mentions_build_callbacks(
                 {
                     return true;
                 }
-                if content.contains("InitializeOnLoad") {
+                if mentions_editor_initialize_on_load(&content) {
                     mentions_init_on_load = true;
                 }
                 if content.contains("PluginImporter") {
@@ -199,7 +226,6 @@ pub fn prepare_editor_build_callbacks(
     no_build_callbacks: bool,
     skip_scripts: bool,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-    native_api_slot: &mut Option<Box<unbound_runtime::native_api::NativeApi>>,
 ) -> Result<PreparedBuildCallbacks> {
     if no_build_callbacks || (skip_scripts && !run_build_callbacks) {
         return Ok(PreparedBuildCallbacks::default());
@@ -231,22 +257,27 @@ pub fn prepare_editor_build_callbacks(
         request.assemblies.len()
     );
     let runtime = ensure_managed_runtime(runtime_slot)?;
-    if native_api_slot.is_none() {
-        let _runtime_state = unbound_runtime::state::initialize(project)?;
-        let api = Box::new(unbound_runtime::native_api::api());
-        type InitNativeFn =
-            unsafe extern "C" fn(*const unbound_runtime::native_api::NativeApi) -> i32;
-        let init_fn: InitNativeFn = unsafe {
-            runtime.function(
-                "Unbound.Host.BuildCallbacksHost, Unbound.Host",
-                "InitializeNative",
-            )?
-        };
-        let rc = unsafe { init_fn(&*api) };
-        if rc != 0 {
-            bail!("BuildCallbacksHost.InitializeNative failed with code {rc}");
+    {
+        let mut wired = NATIVE_API_WIRED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*wired {
+            let _runtime_state = unbound_runtime::state::initialize(project)?;
+            let api = CALLBACK_NATIVE_API.get_or_init(unbound_runtime::native_api::api);
+            type InitNativeFn =
+                unsafe extern "C" fn(*const unbound_runtime::native_api::NativeApi) -> i32;
+            let init_fn: InitNativeFn = unsafe {
+                runtime.function(
+                    "Unbound.Host.BuildCallbacksHost, Unbound.Host",
+                    "InitializeNative",
+                )?
+            };
+            let rc = unsafe { init_fn(api as *const _) };
+            if rc != 0 {
+                bail!("BuildCallbacksHost.InitializeNative failed with code {rc}");
+            }
+            *wired = true;
         }
-        *native_api_slot = Some(api);
     }
 
     let facade_dir = unbound_project::cache_root()
@@ -411,6 +442,22 @@ mod tests {
             &[("Plain.cs", "[InitializeOnLoad] class Plain {}")],
         );
         assert!(!graph_mentions_build_callbacks(&g_init_only, &[]));
+
+        // Negative control: [RuntimeInitializeOnLoadMethod] must NOT match Editor InitializeOnLoad.
+        let g_runtime_init_and_plugin = graph_with_sources(
+            &dir.join("runtime_init_plugin"),
+            &[
+                (
+                    "RuntimeInit.cs",
+                    "[RuntimeInitializeOnLoadMethod] static void Boot() {}",
+                ),
+                ("Helper.cs", "class H { void F(PluginImporter p) {} }"),
+            ],
+        );
+        assert!(!graph_mentions_build_callbacks(
+            &g_runtime_init_and_plugin,
+            &[]
+        ));
 
         let g_gradle = graph_with_sources(
             &dir.join("gradle"),

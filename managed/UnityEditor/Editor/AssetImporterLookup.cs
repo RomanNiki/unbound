@@ -399,6 +399,23 @@ namespace UnityEditor
 
         public PluginImporter() { }
 
+        static readonly string[] s_PluginImporterKeyOrder =
+        {
+            "externalObjects",
+            "serializedVersion",
+            "iconMap",
+            "executionOrder",
+            "defineConstraints",
+            "isPreloaded",
+            "isOverridable",
+            "isExplicitlyReferenced",
+            "validateReferences",
+            "platformData",
+            "userData",
+            "assetBundleName",
+            "assetBundleVariant",
+        };
+
         internal override void ReadSettings(YNode body)
         {
             m_Platforms.Clear();
@@ -413,46 +430,70 @@ namespace UnityEditor
             if (data.Kind == YKind.Seq)
             {
                 // - first: {Android: Android}  second: {enabled: 1, settings: {...}}
-                foreach (var item in data.Items)
-                {
-                    var first = item.Get("first");
-                    var second = item.Get("second");
-                    if (first == null || first.Kind != YKind.Map || first.Keys.Length == 0) continue;
-                    var group = first.Keys[0];
-                    var name = first.Values[0].AsString();
-                    var platformName = !string.IsNullOrEmpty(name) ? name : group;
-                    if (string.IsNullOrEmpty(platformName)) continue;
-                    Fill(platformName, second);
-                }
+                ReadPairEntries(data.Items);
             }
             else if (data.Kind == YKind.Map)
             {
                 // Modern layout (serializedVersion: 3): platformData: {Any: {enabled: 1, settings: {...}}, Editor: {...}}
-                for (int i = 0; i < data.Keys.Length; i++) Fill(data.Keys[i], data.Values[i]);
+                // Or legacy repeated `data:` map entries: platformData: {data: {first: {iPhone: iOS}, second: {...}}, ...}
+                List<YNode> pairItems = null;
+                for (int i = 0; i < data.Keys.Length; i++)
+                {
+                    if (data.Keys[i] == "data" && data.Values[i]?.Kind == YKind.Map && data.Values[i].Get("first") != null)
+                        (pairItems ??= new List<YNode>()).Add(data.Values[i]);
+                    else
+                        Fill(data.Keys[i], data.Values[i]);
+                }
+                if (pairItems != null) ReadPairEntries(pairItems);
+            }
+        }
+
+        void ReadPairEntries(IReadOnlyList<YNode> items)
+        {
+            // Unity serializedVersion 2 .meta files can hold both a legacy empty-group entry
+            // (`- first: {'': Any}`) and a modern group-key entry (`- first: {Any: }`). Apply
+            // legacy empty-group fallbacks first so exact group entries always take precedence.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                bool wantExact = pass == 1;
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var item = items[i];
+                    var first = item?.Get("first");
+                    var second = item?.Get("second");
+                    if (first == null || first.Kind != YKind.Map || first.Keys.Length == 0) continue;
+                    var group = first.Keys[0];
+                    bool isExact = !string.IsNullOrEmpty(group);
+                    if (isExact != wantExact) continue;
+                    var name = first.Values[0].AsString();
+                    var platformName = !string.IsNullOrEmpty(name) ? name : group;
+                    if (string.IsNullOrEmpty(platformName)) continue;
+                    Fill(platformName, second, replace: isExact);
+                }
             }
         }
 
         internal override bool WriteCustomMeta(YText section)
         {
             // Unity 6000.0 serializes PluginImporter.platformData as a sorted map (serializedVersion: 3).
-            section.Set("serializedVersion", YText.Scalar("3"));
+            section.SetInOrder("serializedVersion", YText.Scalar("3"), s_PluginImporterKeyOrder);
             if (m_DefineConstraints == null || m_DefineConstraints.Length == 0)
             {
-                section.Set("defineConstraints", YText.Seq(flow: true));
+                section.SetInOrder("defineConstraints", YText.Seq(flow: true), s_PluginImporterKeyOrder);
             }
             else
             {
                 var seq = YText.Seq(flow: false);
                 foreach (var constraint in m_DefineConstraints)
                     seq.Items.Add(YText.Scalar(UnityYamlWriter.Scalar(constraint ?? "")));
-                section.Set("defineConstraints", seq);
+                section.SetInOrder("defineConstraints", seq, s_PluginImporterKeyOrder);
             }
-            section.Set("isPreloaded", YText.Scalar(m_IsPreloaded ? "1" : "0"));
-            section.Set("isOverridable", YText.Scalar(m_IsOverridable ? "1" : "0"));
-            section.Set("isExplicitlyReferenced", YText.Scalar(m_IsExplicitlyReferenced ? "1" : "0"));
+            section.SetInOrder("isPreloaded", YText.Scalar(m_IsPreloaded ? "1" : "0"), s_PluginImporterKeyOrder);
+            section.SetInOrder("isOverridable", YText.Scalar(m_IsOverridable ? "1" : "0"), s_PluginImporterKeyOrder);
+            section.SetInOrder("isExplicitlyReferenced", YText.Scalar(m_IsExplicitlyReferenced ? "1" : "0"), s_PluginImporterKeyOrder);
             if (m_Platforms.Count == 0)
             {
-                section.Set("platformData", YText.Map(flow: true));
+                section.SetInOrder("platformData", YText.Map(flow: true), s_PluginImporterKeyOrder);
             }
             else
             {
@@ -482,14 +523,15 @@ namespace UnityEditor
                     }
                     platformData.Add(ImporterMeta.QuoteYamlMapKey(platformName), entry);
                 }
-                section.Set("platformData", platformData);
+                section.SetInOrder("platformData", platformData, s_PluginImporterKeyOrder);
             }
             return true;
         }
 
-        void Fill(string name, YNode entry)
+        void Fill(string name, YNode entry, bool replace = false)
         {
             var platform = PlatformOf(name, create: true);
+            if (replace) platform.Settings.Clear();
             if (entry == null) return;
             platform.Enabled = entry.Bool("enabled");
             var settings = entry.Get("settings");

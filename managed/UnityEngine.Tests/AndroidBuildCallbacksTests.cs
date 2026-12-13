@@ -329,6 +329,39 @@ namespace Unbound.Tests
             {
                 s_InitTrace.Add("method:good");
             }
+
+            [InitializeOnLoadMethod]
+            static void ParameterizedIgnoredMethod(int ignored)
+            {
+                s_InitTrace.Add("method:parameterized");
+            }
+        }
+
+        [InitializeOnLoad]
+        static class OpenGenericInitOnLoad<T>
+        {
+            static OpenGenericInitOnLoad()
+            {
+                s_InitTrace.Add("ctor:generic");
+            }
+        }
+
+        [InitializeOnLoad]
+        static class ParentAssemblyInitOnLoad
+        {
+            static ParentAssemblyInitOnLoad()
+            {
+                s_InitTrace.Add("dep:parent");
+            }
+        }
+
+        [InitializeOnLoad]
+        static class ChildAssemblyInitOnLoad
+        {
+            static ChildAssemblyInitOnLoad()
+            {
+                s_InitTrace.Add("dep:child");
+            }
         }
 
         sealed class ActivatorDependentPreprocess : IPreprocessBuildWithReport
@@ -343,14 +376,20 @@ namespace Unbound.Tests
         sealed class NamedMixedAssembly : Assembly
         {
             readonly AssemblyName _name;
+            readonly AssemblyName[] _refs;
             readonly Type[] _types;
             public NamedMixedAssembly(string name, params Type[] types)
+                : this(name, Array.Empty<AssemblyName>(), types)
+            {
+            }
+            public NamedMixedAssembly(string name, AssemblyName[] refs, params Type[] types)
             {
                 _name = new AssemblyName(name);
+                _refs = refs;
                 _types = types;
             }
             public override AssemblyName GetName() => _name;
-            public override AssemblyName[] GetReferencedAssemblies() => Array.Empty<AssemblyName>();
+            public override AssemblyName[] GetReferencedAssemblies() => _refs;
             public override Type[] GetTypes() => _types;
         }
 
@@ -364,6 +403,7 @@ namespace Unbound.Tests
                 "TestInitOnLoadAssembly",
                 typeof(ThrowingInitOnLoad),
                 typeof(GoodInitOnLoad),
+                typeof(OpenGenericInitOnLoad<>),
                 typeof(InitOnLoadMethodHolders),
                 typeof(ActivatorDependentPreprocess));
 
@@ -376,6 +416,8 @@ namespace Unbound.Tests
             Assert.Contains($"{typeof(InitOnLoadMethodHolders).FullName}.GoodInitMethod", initInvoked);
             Assert.DoesNotContain(typeof(ThrowingInitOnLoad).FullName, initInvoked);
             Assert.DoesNotContain($"{typeof(InitOnLoadMethodHolders).FullName}.ThrowingInitMethod", initInvoked);
+            Assert.DoesNotContain("method:parameterized", s_InitTrace);
+            Assert.DoesNotContain("ctor:generic", s_InitTrace);
 
             // Both [InitializeOnLoad] static constructors run before [InitializeOnLoadMethod] methods,
             // and throwing initializers do not block subsequent initializers or preprocess callbacks.
@@ -399,6 +441,15 @@ namespace Unbound.Tests
             Assert.Contains(typeof(ActivatorDependentPreprocess).FullName, preInvoked);
             Assert.Contains("preprocess:activator-ready", s_InitTrace);
             Assert.True(s_InitTrace.IndexOf("preprocess:activator-ready") > methodIdx);
+
+            // Two-assembly dependency-order control: ChildAssembly (named alphabetically earlier)
+            // references ParentAssembly, so ParentAssembly must initialize first.
+            var parentAsm = new NamedMixedAssembly("ZParentAsm", typeof(ParentAssemblyInitOnLoad));
+            var childAsm = new NamedMixedAssembly("AChildAsm", new[] { new AssemblyName("ZParentAsm") }, typeof(ChildAssemblyInitOnLoad));
+            BuildCallbackPipeline.RunInitializeOnLoad(new[] { childAsm, parentAsm });
+            int parentIdx = s_InitTrace.IndexOf("dep:parent");
+            int childIdx = s_InitTrace.IndexOf("dep:child");
+            Assert.True(parentIdx >= 0 && childIdx > parentIdx, "Referenced assembly must run [InitializeOnLoad] before dependent assembly.");
         }
 
         [Fact]
@@ -418,9 +469,16 @@ namespace Unbound.Tests
                 Assert.Equal(BuildTarget.iOS, EditorUserBuildSettings.activeBuildTarget);
                 Assert.Equal(iOSSdkVersion.DeviceSDK, PlayerSettings.iOS.sdkVersion);
 
+                // Switching to Android or passing null iosSdk clears the in-memory iOS SDK override.
                 Unbound.Host.BuildCallbacksHost.ApplyTargetBuildContext("Android", null);
                 Assert.Equal(BuildTarget.Android, EditorUserBuildSettings.activeBuildTarget);
                 Assert.Equal(BuildTargetGroup.Android, EditorUserBuildSettingsInfo.ActiveGroup);
+                Assert.Null(PlayerSettings.iOS.s_BuildSdkVersionOverride);
+
+                Unbound.Host.BuildCallbacksHost.ApplyTargetBuildContext("iOS", "SimulatorSDK");
+                Assert.Equal(iOSSdkVersion.SimulatorSDK, PlayerSettings.iOS.s_BuildSdkVersionOverride);
+                Unbound.Host.BuildCallbacksHost.ApplyTargetBuildContext("iOS", null);
+                Assert.Null(PlayerSettings.iOS.s_BuildSdkVersionOverride);
             }
             finally
             {

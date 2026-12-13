@@ -494,5 +494,144 @@ PluginImporter:
                 if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
             }
         }
+
+        [Fact]
+        public void LegacySerializedVersion2LayoutsRoundTripCleanlyOnSaveAndReimport()
+        {
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound-plugin-v2-" + System.Guid.NewGuid().ToString("N"));
+            string prevProjectPath = UnityEngine.ProjectInfo.ProjectPath;
+            string prevAssetsPath = UnityEngine.ProjectInfo.AssetsPath;
+            var prevDocLoader = Unbound.Runtime.Native.DocumentLoaderOverride;
+
+            string dualSeqRel = "Assets/Plugins/DualSeq.dll";
+            string repeatedDataRel = "Assets/Plugins/LegacyData.a";
+
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempRoot, "Assets/Plugins"));
+
+                // Unity serializedVersion 2 with modern group entry BEFORE legacy empty-group entry.
+                File.WriteAllText(Path.Combine(tempRoot, dualSeqRel), "dll");
+                File.WriteAllText(Path.Combine(tempRoot, dualSeqRel + ".meta"),
+                    "fileFormatVersion: 2\n" +
+                    "guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" +
+                    "PluginImporter:\n" +
+                    "  externalObjects: {}\n" +
+                    "  serializedVersion: 2\n" +
+                    "  iconMap: {}\n" +
+                    "  executionOrder: {}\n" +
+                    "  isPreloaded: 0\n" +
+                    "  isOverridable: 0\n" +
+                    "  platformData:\n" +
+                    "  - first:\n" +
+                    "      Any: \n" +
+                    "    second:\n" +
+                    "      enabled: 1\n" +
+                    "      settings: {}\n" +
+                    "  - first:\n" +
+                    "      '': Any\n" +
+                    "    second:\n" +
+                    "      enabled: 0\n" +
+                    "      settings:\n" +
+                    "        Exclude iOS: 1\n" +
+                    "  - first:\n" +
+                    "      iPhone: iOS\n" +
+                    "    second:\n" +
+                    "      enabled: 0\n" +
+                    "      settings: {}\n" +
+                    "  userData: \n" +
+                    "  assetBundleName: \n" +
+                    "  assetBundleVariant: \n");
+
+                // Legacy Unity 5/2017 repeated `data:` map entries under platformData.
+                File.WriteAllText(Path.Combine(tempRoot, repeatedDataRel), "a");
+                File.WriteAllText(Path.Combine(tempRoot, repeatedDataRel + ".meta"),
+                    "fileFormatVersion: 2\n" +
+                    "guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n" +
+                    "PluginImporter:\n" +
+                    "  serializedVersion: 2\n" +
+                    "  platformData:\n" +
+                    "    data:\n" +
+                    "      first:\n" +
+                    "        iPhone: iOS\n" +
+                    "      second:\n" +
+                    "        enabled: 1\n" +
+                    "        settings:\n" +
+                    "          CPU: AnyCPU\n" +
+                    "  userData: \n" +
+                    "  assetBundleName: \n" +
+                    "  assetBundleVariant: \n");
+
+                UnityEngine.ProjectInfo.ProjectPath = tempRoot;
+                UnityEngine.ProjectInfo.AssetsPath = Path.Combine(tempRoot, "Assets");
+                AssetDatabase.SetRootsForTests(("Assets", true));
+                AssetDatabase.Invalidate();
+                Unbound.Runtime.Native.DocumentLoaderOverride = key =>
+                {
+                    if (string.IsNullOrEmpty(key) || !key.StartsWith("meta:", System.StringComparison.Ordinal))
+                        return null;
+                    string guid = key.Substring(5);
+                    string rel = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(rel)) return new System.Collections.Generic.List<Unbound.Runtime.YDocument>();
+                    string metaPath = Path.Combine(tempRoot, rel + ".meta");
+                    if (!File.Exists(metaPath)) return new System.Collections.Generic.List<Unbound.Runtime.YDocument>();
+                    var top = Unbound.Runtime.UnityYamlText.ParseTopLevel(File.ReadAllText(metaPath)).ToNode();
+                    var docs = new System.Collections.Generic.List<Unbound.Runtime.YDocument>();
+                    for (int i = 0; i < top.Keys.Length; i++)
+                    {
+                        string k = top.Keys[i];
+                        if (k is "fileFormatVersion" or "guid" or "folderAsset" or "timeCreated" or "licenseType" or "labels")
+                            continue;
+                        if (top.Values[i]?.Kind == Unbound.Runtime.YKind.Map)
+                        {
+                            docs.Add(new Unbound.Runtime.YDocument { TypeName = k, Body = top.Values[i] });
+                            return docs;
+                        }
+                    }
+                    return docs;
+                };
+
+                var dual = (PluginImporter)AssetImporter.GetAtPath(dualSeqRel);
+                // Exact `{Any: }` (enabled: 1) must win over legacy `{'': Any}` (enabled: 0, Exclude iOS: 1).
+                Assert.True(dual.GetCompatibleWithAnyPlatform());
+                Assert.False(dual.GetExcludeFromAnyPlatform(BuildTarget.iOS));
+                dual.SetCompatibleWithPlatform(BuildTarget.iOS, true);
+                dual.SaveAndReimport();
+
+                string dualWritten = File.ReadAllText(Path.Combine(tempRoot, dualSeqRel + ".meta"));
+                Assert.Contains("serializedVersion: 3", dualWritten);
+                Assert.True(dualWritten.IndexOf("defineConstraints:", System.StringComparison.Ordinal)
+                    < dualWritten.IndexOf("userData:", System.StringComparison.Ordinal),
+                    "Canonical key order should place defineConstraints before userData.");
+
+                var legacy = (PluginImporter)AssetImporter.GetAtPath(repeatedDataRel);
+                Assert.True(legacy.GetCompatibleWithPlatform(BuildTarget.iOS));
+                Assert.Equal("AnyCPU", legacy.GetPlatformData(BuildTarget.iOS, "CPU"));
+                legacy.SetPlatformData(BuildTarget.iOS, "SDK", "SimulatorSDK");
+                legacy.SaveAndReimport();
+
+                string legacyWritten = File.ReadAllText(Path.Combine(tempRoot, repeatedDataRel + ".meta"));
+                Assert.DoesNotContain("\n    data:\n", legacyWritten);
+                Assert.Contains("SDK: SimulatorSDK", legacyWritten);
+
+                AssetImporter.Evict(repeatedDataRel);
+                var legacyReloaded = (PluginImporter)AssetImporter.GetAtPath(repeatedDataRel);
+                Assert.True(legacyReloaded.GetCompatibleWithPlatform(BuildTarget.iOS));
+                Assert.Equal("AnyCPU", legacyReloaded.GetPlatformData(BuildTarget.iOS, "CPU"));
+                Assert.Equal("SimulatorSDK", legacyReloaded.GetPlatformData(BuildTarget.iOS, "SDK"));
+            }
+            finally
+            {
+                AssetImporter.Evict(dualSeqRel);
+                AssetImporter.Evict(repeatedDataRel);
+                Unbound.Runtime.Native.DocumentLoaderOverride = prevDocLoader;
+                UnityEngine.ProjectInfo.ProjectPath = prevProjectPath;
+                UnityEngine.ProjectInfo.AssetsPath = prevAssetsPath;
+                AssetDatabase.SetRootsForTests(null);
+                AssetDatabase.Invalidate();
+                if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+            }
+        }
     }
 }
