@@ -231,19 +231,46 @@ internal static class DefineSensitivityCache
         }
     }
 
-    /// <summary>Scans a PE file on disk for every <see cref="System.Diagnostics.ConditionalAttribute"/>
-    /// define string declared inside it without loading the assembly into any ALC.</summary>
-    internal static ImmutableArray<string> ScanConditionalSymbolsFromFile(string path)
+    internal readonly record struct PeMetadataHints(
+        ImmutableArray<string> ConditionalSymbols,
+        bool DefinesDerivedPropertyBagAttribute,
+        bool DefinesDerivedUxmlAttribute);
+
+    /// <summary>Scans a PE file on disk for <see cref="System.Diagnostics.ConditionalAttribute"/>
+    /// define strings and any custom attribute types deriving from built-in Unity source-generator
+    /// attributes without loading the assembly into any ALC.</summary>
+    internal static PeMetadataHints ScanMetadataHintsFromFile(string path)
     {
         try
         {
             using var stream = File.OpenRead(path);
             using var peReader = new PEReader(stream);
-            return ScanConditionalSymbols(peReader);
+            return ScanMetadataHints(peReader);
         }
         catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is BadImageFormatException)
         {
-            return ImmutableArray<string>.Empty;
+            return new PeMetadataHints(ImmutableArray<string>.Empty, false, false);
+        }
+    }
+
+    /// <summary>Scans a PE file on disk for every <see cref="System.Diagnostics.ConditionalAttribute"/>
+    /// define string declared inside it without loading the assembly into any ALC.</summary>
+    internal static ImmutableArray<string> ScanConditionalSymbolsFromFile(string path) =>
+        ScanMetadataHintsFromFile(path).ConditionalSymbols;
+
+    /// <summary>Scans an in-memory PE stream (leaving it open) for <see cref="System.Diagnostics.ConditionalAttribute"/>
+    /// define names and derived Unity source-generator attributes.</summary>
+    internal static PeMetadataHints ScanMetadataHintsFromStream(Stream peStream)
+    {
+        try
+        {
+            peStream.Position = 0;
+            using var peReader = new PEReader(peStream, PEStreamOptions.LeaveOpen);
+            return ScanMetadataHints(peReader);
+        }
+        catch (BadImageFormatException)
+        {
+            return new PeMetadataHints(ImmutableArray<string>.Empty, false, false);
         }
     }
 
@@ -263,11 +290,55 @@ internal static class DefineSensitivityCache
         }
     }
 
+    static PeMetadataHints ScanMetadataHints(PEReader peReader)
+    {
+        if (!peReader.HasMetadata)
+            return new PeMetadataHints(ImmutableArray<string>.Empty, false, false);
+        var reader = peReader.GetMetadataReader();
+        var conditionals = ScanConditionalSymbols(reader);
+        bool derivedPropBag = false;
+        bool derivedUxml = false;
+        foreach (var handle in reader.TypeDefinitions)
+        {
+            var typeDef = reader.GetTypeDefinition(handle);
+            var baseType = typeDef.BaseType;
+            if (baseType.IsNil) continue;
+            string? baseName = null;
+            string? baseNs = null;
+            if (baseType.Kind == HandleKind.TypeReference)
+            {
+                var tr = reader.GetTypeReference((TypeReferenceHandle)baseType);
+                baseName = reader.GetString(tr.Name);
+                baseNs = reader.GetString(tr.Namespace);
+            }
+            else if (baseType.Kind == HandleKind.TypeDefinition)
+            {
+                var td = reader.GetTypeDefinition((TypeDefinitionHandle)baseType);
+                baseName = reader.GetString(td.Name);
+                baseNs = reader.GetString(td.Namespace);
+            }
+            if (baseName == null) continue;
+            if (baseName.StartsWith("GeneratePropertyBag", StringComparison.Ordinal)
+                && string.Equals(baseNs, "Unity.Properties", StringComparison.Ordinal))
+                derivedPropBag = true;
+            else if (baseName.StartsWith("Uxml", StringComparison.Ordinal)
+                && baseName.EndsWith("Attribute", StringComparison.Ordinal)
+                && string.Equals(baseNs, "UnityEngine.UIElements", StringComparison.Ordinal))
+                derivedUxml = true;
+            if (derivedPropBag && derivedUxml) break;
+        }
+        return new PeMetadataHints(conditionals, derivedPropBag, derivedUxml);
+    }
+
     static ImmutableArray<string> ScanConditionalSymbols(PEReader peReader)
     {
         if (!peReader.HasMetadata)
             return ImmutableArray<string>.Empty;
-        var reader = peReader.GetMetadataReader();
+        return ScanConditionalSymbols(peReader.GetMetadataReader());
+    }
+
+    static ImmutableArray<string> ScanConditionalSymbols(MetadataReader reader)
+    {
         HashSet<string>? defines = null;
         foreach (var handle in reader.CustomAttributes)
         {

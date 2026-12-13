@@ -44,9 +44,12 @@ public sealed partial class CompilerService
     /// <summary>Bounded DAG worker threads (fast cache hits run without taking a Roslyn compile slot).</summary>
     static readonly int MaxDagWorkers = Math.Clamp(Environment.ProcessorCount, 2, 12);
 
-    /// <summary>Source file threshold above which per-assembly Roslyn <c>concurrentBuild</c> is enabled;
-    /// smaller assemblies run single-threaded inside Roslyn while multiple assemblies compile in parallel.</summary>
-    const int ConcurrentBuildSourceThreshold = 32;
+    /// <summary>Source file count threshold above which per-assembly Roslyn <c>concurrentBuild</c> is enabled.</summary>
+    const int ConcurrentBuildSourceThreshold = 24;
+
+    /// <summary>Total source byte threshold above which per-assembly Roslyn <c>concurrentBuild</c>
+    /// is enabled even when the assembly has few files (e.g. large generated tables or code files).</summary>
+    const long ConcurrentBuildBytesThreshold = 128 * 1024;
 
     /// <summary>Source file threshold above which per-assembly source hashing/parsing fans out across the ThreadPool.</summary>
     const int ParallelSourceFileThreshold = 16;
@@ -77,6 +80,12 @@ public sealed partial class CompilerService
         public string? GeneratorsKey;
         /// <summary><see cref="Compilation"/> with the generated sources: what was emitted.</summary>
         public CSharpCompilation? Generated;
+        /// <summary>Transitive flag: this assembly or one of its dependencies declares a custom
+        /// attribute deriving from <c>Unity.Properties.GeneratePropertyBag*Attribute</c>.</summary>
+        public bool DefinesDerivedPropBagAttr;
+        /// <summary>Transitive flag: this assembly or one of its dependencies declares a custom
+        /// attribute deriving from <c>UnityEngine.UIElements.Uxml*Attribute</c>.</summary>
+        public bool DefinesDerivedUxmlAttr;
 
         public void ReleaseTransient(bool releaseInterface)
         {
@@ -100,6 +109,10 @@ public sealed partial class CompilerService
     {
         public required (long, long) Stamp;
         public required string Hash;
+        /// <summary>Single-pass vectorized scan hints computed from the file's raw bytes.</summary>
+        public SourceScanHints Hints = SourceScanHints.All;
+        /// <summary>True when <see cref="Hints"/> was scanned from the current file contents.</summary>
+        public bool HintsScanned;
         /// <summary>Parsed only when the assembly is compiled: a cache hit needs the hash alone.</summary>
         public SyntaxTree? Tree;
         /// <summary>Transient file bytes retained from hashing through parsing and source-store
@@ -110,6 +123,7 @@ public sealed partial class CompilerService
     sealed class FileReference
     {
         public required (long, long) Stamp;
+        public required string ContentHash;
         public required MetadataReference Reference;
     }
 
@@ -129,7 +143,7 @@ public sealed partial class CompilerService
         public readonly bool RequestAnalyzersDefineIndependent;
 
         readonly ConcurrentDictionary<string, Lazy<MetadataReference>> _sharedRefs = new(StringComparer.Ordinal);
-        readonly ConcurrentDictionary<string, Lazy<ImmutableArray<string>>> _conditionalSymbols = new(StringComparer.Ordinal);
+        readonly ConcurrentDictionary<string, Lazy<DefineSensitivityCache.PeMetadataHints>> _peMetadataHints = new(StringComparer.Ordinal);
         readonly Lazy<MetadataReference[]> _bclRefs;
         readonly Lazy<MetadataReference[]> _netStandardRefs;
         readonly Lazy<MetadataReference[]> _engineRefs;
@@ -139,6 +153,10 @@ public sealed partial class CompilerService
         readonly Lazy<ImmutableArray<string>> _engineConditionals;
         readonly Lazy<ImmutableArray<string>> _runtimeEngineConditionals;
         readonly Lazy<string> _sourcesStoreDir;
+        public readonly bool HasPropertyBagGenerator;
+        public readonly bool HasUxmlGenerator;
+        public readonly string[] ExistingRequestAnalyzers;
+        public readonly bool IsWarmCache;
 
         public CompileBatch(CompileRequest request, FileHashCache hashCache)
         {
@@ -166,6 +184,19 @@ public sealed partial class CompilerService
             RequestAnalyzersBlock = analyzerSb.ToString();
 
             RequestAnalyzersDefineIndependent = DefineSensitivityCache.AreRequestAnalyzersEligible(request.Analyzers);
+            IsWarmCache = hashCache.HasPersistedEntries;
+            var existingAnalyzers = new List<string>(request.Analyzers.Count);
+            foreach (var analyzer in request.Analyzers)
+            {
+                if (!File.Exists(analyzer)) continue;
+                existingAnalyzers.Add(analyzer);
+                var fileName = Path.GetFileName(analyzer);
+                if (string.Equals(fileName, "Unity.Properties.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
+                    HasPropertyBagGenerator = true;
+                else if (string.Equals(fileName, "Unity.UIToolkit.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
+                    HasUxmlGenerator = true;
+            }
+            ExistingRequestAnalyzers = existingAnalyzers.Count == 0 ? Array.Empty<string>() : existingAnalyzers.ToArray();
 
             _bclRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.BclReferences), LazyThreadSafetyMode.ExecutionAndPublication);
             _netStandardRefs = new Lazy<MetadataReference[]>(() => BuildRefs(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
@@ -224,10 +255,34 @@ public sealed partial class CompilerService
             : spec.EditorOnly ? _engineRefs.Value
             : _runtimeEngineRefs.Value;
 
-        public ImmutableArray<string> GetFileConditionalSymbols(string path) =>
-            _conditionalSymbols.GetOrAdd(path, static p => new Lazy<ImmutableArray<string>>(
-                () => DefineSensitivityCache.ScanConditionalSymbolsFromFile(p),
+        public DefineSensitivityCache.PeMetadataHints GetPeMetadataHints(string path) =>
+            _peMetadataHints.GetOrAdd(path, static p => new Lazy<DefineSensitivityCache.PeMetadataHints>(
+                () => DefineSensitivityCache.ScanMetadataHintsFromFile(p),
                 LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+        public ImmutableArray<string> GetFileConditionalSymbols(string path) =>
+            GetPeMetadataHints(path).ConditionalSymbols;
+
+        public (bool DerivedPropBag, bool DerivedUxml) GetPluginDerivedGeneratorAttrs(AssemblySpec spec)
+        {
+            bool derivedPropBag = false;
+            bool derivedUxml = false;
+            foreach (var plugin in spec.Plugins)
+            {
+                var hints = GetPeMetadataHints(plugin);
+                derivedPropBag |= hints.DefinesDerivedPropertyBagAttribute;
+                derivedUxml |= hints.DefinesDerivedUxmlAttribute;
+                if (derivedPropBag && derivedUxml) return (true, true);
+            }
+            foreach (var aliased in spec.AliasedReferences)
+            {
+                var hints = GetPeMetadataHints(aliased.Path);
+                derivedPropBag |= hints.DefinesDerivedPropertyBagAttribute;
+                derivedUxml |= hints.DefinesDerivedUxmlAttribute;
+                if (derivedPropBag && derivedUxml) return (true, true);
+            }
+            return (derivedPropBag, derivedUxml);
+        }
 
         public void CollectReferenceConditionalSymbols(
             AssemblySpec spec,
@@ -393,6 +448,40 @@ public sealed partial class CompilerService
                 + Math.Min(request.Assemblies[i].Sources.Count, 999);
         }
 
+        // On warm runs where persisted file hashes already exist, pre-stat all source files across
+        // all assemblies in one parallel wave so deep dependency chains do not serialize stat calls
+        // on cache hits (file-hash cache hits retain no byte buffers in memory).
+        (List<(string Path, SourceFile File)> Sources, long TotalBytes)[]? prewarmed = null;
+        if (batch.IsWarmCache && count >= 4)
+        {
+            prewarmed = new (List<(string Path, SourceFile File)>, long)[count];
+            Parallel.For(0, count, i =>
+            {
+                try
+                {
+                    var spec = request.Assemblies[i];
+                    var state = _states.GetOrAdd(spec.Name, _ => new AssemblyState());
+                    var cmd = CommandLine(spec, request, batch.CliCache, concurrentBuild: spec.Sources.Count >= ConcurrentBuildSourceThreshold);
+                    if (cmd.Errors.Count > 0) return;
+                    if (state.ParseOptions == null || !state.ParseOptions.Equals(cmd.Parse))
+                    {
+                        state.ParseOptions = cmd.Parse;
+                        state.Sources.Clear();
+                        state.Compilation = null;
+                        state.Generated = null;
+                        state.Generators = null;
+                    }
+                    var sources = UpdateSources(state, spec.Sources, cmd.Parse, batch.HashCache, out long totalBytes);
+                    prewarmed[i] = (sources, totalBytes);
+                }
+                catch
+                {
+                    // Fall back to CompileOne's normal per-assembly error handling.
+                    prewarmed[i] = default;
+                }
+            });
+        }
+
         var queueLock = new object();
         var ready = new PriorityQueue<int, long>(count);
         for (int i = 0; i < count; i++)
@@ -406,66 +495,81 @@ public sealed partial class CompilerService
         bool faulted = false;
         int workerCount = Math.Min(count, MaxDagWorkers);
         var workers = new Task[workerCount];
-        for (int w = 0; w < workerCount; w++)
+        try
         {
-            workers[w] = Task.Run(() =>
+            for (int w = 0; w < workerCount; w++)
             {
-                while (true)
+                workers[w] = Task.Run(() =>
                 {
-                    int idx;
-                    lock (queueLock)
+                    while (true)
                     {
-                        while (ready.Count == 0)
-                        {
-                            if (faulted || completed == count || inFlight == 0)
-                                return;
-                            Monitor.Wait(queueLock);
-                        }
-                        if (faulted)
-                            return;
-                        idx = ready.Dequeue();
-                        inFlight++;
-                    }
-
-                    AssemblyResult res;
-                    try
-                    {
-                        var depIndices = inRequestDeps[idx];
-                        var depResults = depIndices.Length == 0
-                            ? Array.Empty<AssemblyResult>()
-                            : new AssemblyResult[depIndices.Length];
-                        for (int d = 0; d < depIndices.Length; d++)
-                            depResults[d] = resultsByIndex[depIndices[d]];
-
-                        res = CompileOne(request.Assemblies[idx], request, depResults, compileSlots, batch);
-                    }
-                    catch
-                    {
+                        int idx;
                         lock (queueLock)
                         {
-                            faulted = true;
+                            while (ready.Count == 0)
+                            {
+                                if (faulted || completed == count || inFlight == 0)
+                                    return;
+                                Monitor.Wait(queueLock);
+                            }
+                            if (faulted)
+                                return;
+                            idx = ready.Dequeue();
+                            inFlight++;
+                        }
+
+                        AssemblyResult res;
+                        try
+                        {
+                            var depIndices = inRequestDeps[idx];
+                            var depResults = depIndices.Length == 0
+                                ? Array.Empty<AssemblyResult>()
+                                : new AssemblyResult[depIndices.Length];
+                            for (int d = 0; d < depIndices.Length; d++)
+                                depResults[d] = resultsByIndex[depIndices[d]];
+
+                            var pw = prewarmed != null ? prewarmed[idx] : default;
+                            res = CompileOne(request.Assemblies[idx], request, depResults, compileSlots, batch, pw.Sources, pw.TotalBytes);
+                        }
+                        catch
+                        {
+                            lock (queueLock)
+                            {
+                                faulted = true;
+                                inFlight--;
+                                Monitor.PulseAll(queueLock);
+                            }
+                            throw;
+                        }
+
+                        lock (queueLock)
+                        {
+                            resultsByIndex[idx] = res;
                             inFlight--;
+                            completed++;
+                            foreach (var dep in dependents[idx])
+                            {
+                                if (--remainingDeps[dep] == 0)
+                                    ready.Enqueue(dep, -priorities[dep]);
+                            }
                             Monitor.PulseAll(queueLock);
                         }
-                        throw;
                     }
-
-                    lock (queueLock)
-                    {
-                        resultsByIndex[idx] = res;
-                        inFlight--;
-                        completed++;
-                        foreach (var dep in dependents[idx])
-                        {
-                            if (--remainingDeps[dep] == 0)
-                                ready.Enqueue(dep, -priorities[dep]);
-                        }
-                        Monitor.PulseAll(queueLock);
-                    }
-                }
-            });
+                });
+            }
+            Task.WaitAll(workers);
         }
-        Task.WaitAll(workers);
+        finally
+        {
+            if (prewarmed != null)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (prewarmed[i].Sources != null)
+                        ClearPendingBytes(prewarmed[i].Sources);
+                }
+            }
+        }
 
         // Defensive fallback for malformed cyclic graphs so every assembly still gets a result.
         for (int i = 0; i < count; i++)
@@ -551,30 +655,34 @@ public sealed partial class CompilerService
         CompileRequest request,
         AssemblyResult[] dependencies,
         SemaphoreSlim compileSlots,
-        CompileBatch batch)
+        CompileBatch batch,
+        List<(string Path, SourceFile File)>? prewarmedSources = null,
+        long prewarmedTotalBytes = 0)
     {
         var watch = Stopwatch.StartNew();
         var hashCache = batch.HashCache;
         var state = _states.GetOrAdd(spec.Name, _ => new AssemblyState());
         var result = new AssemblyResult { Name = spec.Name };
-        List<(string Path, SourceFile File)>? sources = null;
+        List<(string Path, SourceFile File)>? sources = prewarmedSources;
         try
         {
             var failed = dependencies.FirstOrDefault(d => d.Status is "failed" or "skipped");
             if (failed != null)
             {
+                if (sources != null) ClearPendingBytes(sources);
                 result.Status = "skipped";
                 result.Errors.Add(new DiagnosticInfo { Id = "UNBOUND0001", Message = $"reference {failed.Name} did not compile" });
                 return result;
             }
 
-            var commandLine = CommandLine(spec, request, batch.CliCache, concurrentBuild: spec.Sources.Count >= ConcurrentBuildSourceThreshold);
-            if (commandLine.Errors.Count > 0)
+            var initialCmd = CommandLine(spec, request, batch.CliCache, concurrentBuild: spec.Sources.Count >= ConcurrentBuildSourceThreshold);
+            if (initialCmd.Errors.Count > 0)
             {
-                result.Errors.AddRange(commandLine.Errors.Select(d => ToInfo(d, request.DisabledModules)));
+                if (sources != null) ClearPendingBytes(sources);
+                result.Errors.AddRange(initialCmd.Errors.Select(d => ToInfo(d, request.DisabledModules)));
                 return Done(result, "failed", watch);
             }
-            var parseOptions = commandLine.Parse;
+            var parseOptions = initialCmd.Parse;
             if (state.ParseOptions == null || !state.ParseOptions.Equals(parseOptions))
             {
                 state.ParseOptions = parseOptions;
@@ -582,8 +690,21 @@ public sealed partial class CompilerService
                 state.Compilation = null;
                 state.Generated = null;
                 state.Generators = null;
+                sources = null;
             }
-            sources = UpdateSources(state, spec.Sources, parseOptions, hashCache);
+            long totalSourceBytes;
+            if (sources != null)
+            {
+                totalSourceBytes = prewarmedTotalBytes;
+            }
+            else
+            {
+                sources = UpdateSources(state, spec.Sources, parseOptions, hashCache, out totalSourceBytes);
+            }
+            bool concurrentBuild = spec.Sources.Count >= ConcurrentBuildSourceThreshold || totalSourceBytes >= ConcurrentBuildBytesThreshold;
+            var commandLine = concurrentBuild == (spec.Sources.Count >= ConcurrentBuildSourceThreshold)
+                ? initialCmd
+                : CommandLine(spec, request, batch.CliCache, concurrentBuild: concurrentBuild);
 
             var (baseKey, key) = Keys(spec, request, sources, dependencies, commandLine.RuleSet, batch);
             if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
@@ -670,21 +791,95 @@ public sealed partial class CompilerService
                     references.Add(GetInterfaceReference(dependency.Name));
 
                 var compilation = UpdateCompilation(state, spec, request, sources, references, commandLine.Compilation);
+
+                // Sound two-stage pre-screening of built-in Unity source generators:
+                // 1) Vectorized raw-byte hints narrow candidate trees;
+                // 2) Declaration-header AST verification eliminates false positives from string
+                //    literals (e.g. "\u00A0") and comments while remaining exact for unicode-escaped
+                //    identifiers and `using` aliases;
+                // 3) Metadata inspection of referenced plugins and script dependencies preserves
+                //    any custom attribute subclasses.
+                bool allowPropBag = false;
+                bool allowUxml = false;
+                if (spec.Analyzers.Count == 0 && (batch.HasPropertyBagGenerator || batch.HasUxmlGenerator))
+                {
+                    bool depDerivedPropBag = false;
+                    bool depDerivedUxml = false;
+                    foreach (var dependency in dependencies)
+                    {
+                        if (_states.TryGetValue(dependency.Name, out var depSt))
+                        {
+                            depDerivedPropBag |= depSt.DefinesDerivedPropBagAttr;
+                            depDerivedUxml |= depSt.DefinesDerivedUxmlAttr;
+                        }
+                        if (!depDerivedPropBag || !depDerivedUxml)
+                        {
+                            var depRefDll = GetRefDllPath(dependency.Name);
+                            if (!string.IsNullOrEmpty(depRefDll))
+                            {
+                                var depHints = batch.GetPeMetadataHints(depRefDll);
+                                depDerivedPropBag |= depHints.DefinesDerivedPropertyBagAttribute;
+                                depDerivedUxml |= depHints.DefinesDerivedUxmlAttribute;
+                            }
+                        }
+                        if (depDerivedPropBag && depDerivedUxml) break;
+                    }
+                    var (pluginPropBag, pluginUxml) = batch.GetPluginDerivedGeneratorAttrs(spec);
+                    allowPropBag = depDerivedPropBag || pluginPropBag;
+                    allowUxml = depDerivedUxml || pluginUxml;
+
+                    if ((!allowPropBag && batch.HasPropertyBagGenerator) || (!allowUxml && batch.HasUxmlGenerator))
+                    {
+                        List<SyntaxTree>? candidateTrees = null;
+                        bool anyPropHint = false, anyUxmlHint = false;
+                        for (int i = 0; i < sources.Count; i++)
+                        {
+                            var h = sources[i].File.Hints;
+                            bool pHit = !allowPropBag && batch.HasPropertyBagGenerator && (h & SourceScanHints.MayUsePropertyBagGenerator) != 0;
+                            bool uHit = !allowUxml && batch.HasUxmlGenerator && (h & SourceScanHints.MayUseUxmlGenerator) != 0;
+                            if (pHit || uHit)
+                            {
+                                anyPropHint |= pHit;
+                                anyUxmlHint |= uHit;
+                                candidateTrees ??= new List<SyntaxTree>();
+                                if (sources[i].File.Tree != null)
+                                    candidateTrees.Add(sources[i].File.Tree!);
+                            }
+                        }
+                        if (candidateTrees != null)
+                        {
+                            var (hasProp, hasUxml) = FinalizerGuard.ScanParsedTreesForGeneratorAttributes(
+                                candidateTrees, anyPropHint, anyUxmlHint);
+                            allowPropBag |= hasProp;
+                            allowUxml |= hasUxml;
+                        }
+                    }
+                }
+                else
+                {
+                    allowPropBag = true;
+                    allowUxml = true;
+                }
+
                 var generatorDiagnostics = new List<Diagnostic>();
-                compilation = WithGenerators(state, spec, request, compilation, generatorDiagnostics);
+                compilation = WithGenerators(state, spec, request, compilation, generatorDiagnostics, allowPropBag, allowUxml, batch.ExistingRequestAnalyzers);
                 if (request.PinPinvokeCallbacks)
                     compilation = PInvokeCallbackPinner.Apply(compilation, parseOptions);
-                using var peStream = new MemoryStream();
-                using var pdbStream = new MemoryStream();
-                using var refStream = new MemoryStream();
+                using var peStream = new MemoryStream(32 * 1024);
+                using var pdbStream = new MemoryStream(16 * 1024);
+                using var refStream = new MemoryStream(8 * 1024);
                 EmitResult? Emit(CSharpCompilation c, out IReadOnlyList<Diagnostic>? early)
                 {
-                    early = FailedEarlyStage(c);
-                    if (early != null) return null;
+                    var preParse = c.GetParseDiagnostics();
+                    if (preParse.Any(d => d.Severity == DiagnosticSeverity.Error))
+                    {
+                        early = preParse;
+                        return null;
+                    }
                     peStream.SetLength(0);
                     pdbStream.SetLength(0);
                     refStream.SetLength(0);
-                    return c.Emit(
+                    var r = c.Emit(
                         peStream,
                         pdbStream,
                         metadataPEStream: refStream,
@@ -694,6 +889,13 @@ public sealed partial class CompilerService
                             // for the file and line information of stack traces.
                             pdbFilePath: key + ".pdb",
                             includePrivateMembers: false));
+                    if (!r.Success)
+                    {
+                        early = FailedEarlyStage(c);
+                        if (early != null) return null;
+                    }
+                    early = null;
+                    return r;
                 }
                 var emittedCompilation = compilation;
                 var emit = Emit(emittedCompilation, out var failedStage);
@@ -733,10 +935,21 @@ public sealed partial class CompilerService
                 File.WriteAllText(Path.Combine(dir, key + ".sources"), SourceManifest(sources));
                 WriteAtomically(pdb, pdbStream);
                 WriteAtomically(refDll, refStream);
-                using (var warningStream = new MemoryStream(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(result.WarningList)))
-                    WriteAtomically(warnings, warningStream);
+                WriteAtomically(warnings, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(result.WarningList));
                 WriteAtomically(dll, peStream);
                 var refImage = refStream.ToArray();
+                var refHints = DefineSensitivityCache.ScanMetadataHintsFromStream(refStream);
+                bool anyDepPropBag = false, anyDepUxml = false;
+                foreach (var dep in dependencies)
+                {
+                    if (_states.TryGetValue(dep.Name, out var depSt))
+                    {
+                        anyDepPropBag |= depSt.DefinesDerivedPropBagAttr;
+                        anyDepUxml |= depSt.DefinesDerivedUxmlAttr;
+                    }
+                }
+                state.DefinesDerivedPropBagAttr = anyDepPropBag || refHints.DefinesDerivedPropertyBagAttribute;
+                state.DefinesDerivedUxmlAttr = anyDepUxml || refHints.DefinesDerivedUxmlAttribute;
                 state.RefDll = refDll;
                 state.Interface = MetadataReference.CreateFromImage(refImage);
                 result.InterfaceHash = Hash(refImage);
@@ -820,13 +1033,16 @@ public sealed partial class CompilerService
         AssemblyState state,
         List<string> paths,
         CSharpParseOptions options,
-        FileHashCache? hashCache = null)
+        FileHashCache? hashCache,
+        out long totalSourceBytes)
     {
         var updated = new (string Path, SourceFile File)[paths.Count];
+        long totalBytes = 0;
         void ProcessOne(int i)
         {
             var path = paths[i];
             var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
+            Interlocked.Add(ref totalBytes, length);
             var stamp = (ticks, length);
             state.Sources.TryGetValue(path, out var previous);
             if (previous != null && previous.Stamp == stamp)
@@ -846,12 +1062,38 @@ public sealed partial class CompilerService
                 hash = Hash(pendingBytes);
             }
             var tree = previous != null && previous.Hash == hash ? previous.Tree : null;
-            updated[i] = (path, new SourceFile { Stamp = stamp, Hash = hash, Tree = tree, PendingBytes = tree == null ? pendingBytes : null });
+            SourceScanHints hints;
+            bool hintsScanned;
+            if (pendingBytes != null)
+            {
+                hints = FinalizerGuard.ScanSourceBytes(pendingBytes);
+                hintsScanned = true;
+            }
+            else if (previous != null && previous.Hash == hash && previous.HintsScanned)
+            {
+                hints = previous.Hints;
+                hintsScanned = true;
+            }
+            else
+            {
+                hints = SourceScanHints.All;
+                hintsScanned = false;
+            }
+            updated[i] = (path, new SourceFile
+            {
+                Stamp = stamp,
+                Hash = hash,
+                Hints = hints,
+                HintsScanned = hintsScanned,
+                Tree = tree,
+                PendingBytes = tree == null ? pendingBytes : null,
+            });
         }
         if (paths.Count >= ParallelSourceFileThreshold)
             Parallel.For(0, paths.Count, ProcessOne);
         else
             for (int i = 0; i < paths.Count; i++) ProcessOne(i);
+        totalSourceBytes = totalBytes;
         lock (state)
         {
             state.Sources = updated.ToDictionary(u => u.Path, u => u.File);
@@ -879,8 +1121,14 @@ public sealed partial class CompilerService
                 if (Hash(bytes) == source.File.Hash)
                     source.File.PendingBytes = bytes;
             }
+            if (!source.File.HintsScanned)
+            {
+                source.File.Hints = FinalizerGuard.ScanSourceBytes(bytes);
+                source.File.HintsScanned = true;
+            }
             var text = SourceText.From(bytes, bytes.Length, Encoding.UTF8, SourceHashAlgorithm.Sha256, throwIfBinaryDetected: false, canBeEmbedded: true);
-            source.File.Tree = FinalizerGuard.Parse(text, state.ParseOptions!, source.Path);
+            source.File.Tree = FinalizerGuard.Parse(text, state.ParseOptions!, source.Path,
+                mayContainTilde: (source.File.Hints & SourceScanHints.MayContainTilde) != 0);
         }
         if (sources.Count >= ParallelSourceFileThreshold)
             Parallel.ForEach(sources, ParseOne);
@@ -1036,14 +1284,31 @@ public sealed partial class CompilerService
 
     (string Identity, MetadataReference Reference) FileRef(string path)
     {
-        var info = new FileInfo(path);
-        var stamp = (info.LastWriteTimeUtc.Ticks, info.Length);
+        var (resolved, ticks, length, _) = FileHashCache.StatTarget(path);
+        var stamp = (ticks, length);
+        // Guard against same-tick, same-length DLL replacements by also hashing when the file was
+        // modified within the 2-second racy filesystem timestamp window.
+        bool racy = (DateTime.UtcNow.Ticks - ticks) < TimeSpan.TicksPerSecond * 2;
+        string? contentHash = racy ? Hash(File.ReadAllBytes(resolved)) : null;
         var cached = _fileReferences.AddOrUpdate(
             path,
-            p => new FileReference { Stamp = stamp, Reference = MetadataReference.CreateFromFile(p) },
-            (p, existing) => existing.Stamp == stamp
-                ? existing
-                : new FileReference { Stamp = stamp, Reference = MetadataReference.CreateFromFile(p) });
+            p => new FileReference
+            {
+                Stamp = stamp,
+                ContentHash = contentHash ?? "",
+                Reference = MetadataReference.CreateFromFile(p),
+            },
+            (p, existing) =>
+            {
+                if (existing.Stamp == stamp && (!racy || (existing.ContentHash.Length > 0 && existing.ContentHash == contentHash)))
+                    return existing;
+                return new FileReference
+                {
+                    Stamp = stamp,
+                    ContentHash = contentHash ?? "",
+                    Reference = MetadataReference.CreateFromFile(p),
+                };
+            });
         return ($"{path}:{stamp.Item1}:{stamp.Item2}", cached.Reference);
     }
 
@@ -1180,9 +1445,31 @@ public sealed partial class CompilerService
     /// <summary>The compilation with the source generators' output, as the Editor compiles it.
     /// <paramref name="state"/> keeps the driver warm; without one a fresh driver runs.</summary>
     static CSharpCompilation WithGenerators(AssemblyState? state, AssemblySpec spec, CompileRequest request,
-        CSharpCompilation compilation, List<Diagnostic> diagnostics)
+        CSharpCompilation compilation, List<Diagnostic> diagnostics,
+        bool allowPropBag = true, bool allowUxml = true, string[]? existingRequestAnalyzers = null)
     {
-        var paths = AnalyzerPaths(spec, request).Where(File.Exists).ToList();
+        var paths = new List<string>();
+        bool canFilterBuiltins = spec.Analyzers.Count == 0 && (!allowPropBag || !allowUxml);
+        IEnumerable<string> candidatePaths;
+        if (existingRequestAnalyzers != null && spec.Analyzers.Count == 0)
+            candidatePaths = existingRequestAnalyzers;
+        else if (existingRequestAnalyzers != null)
+            candidatePaths = existingRequestAnalyzers.Concat(spec.Analyzers.Where(File.Exists)).Distinct();
+        else
+            candidatePaths = AnalyzerPaths(spec, request).Where(File.Exists);
+
+        foreach (var path in candidatePaths)
+        {
+            if (canFilterBuiltins)
+            {
+                var fileName = Path.GetFileName(path);
+                if (!allowPropBag && string.Equals(fileName, "Unity.Properties.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!allowUxml && string.Equals(fileName, "Unity.UIToolkit.SourceGenerator.dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+            }
+            paths.Add(path);
+        }
         if (paths.Count == 0) return compilation;
         var options = (CSharpParseOptions?)compilation.SyntaxTrees.FirstOrDefault()?.Options
             ?? CommandLine(spec, request).Parse;
@@ -1222,7 +1509,7 @@ public sealed partial class CompilerService
                 state.ParseOptions = CommandLine(spec, request).Parse;
             var ordered = state.Sources.Count > 0 || spec.Sources.Count == 0
                 ? spec.Sources.Where(state.Sources.ContainsKey).Select(p => (p, state.Sources[p])).ToList()
-                : UpdateSources(state, spec.Sources, state.ParseOptions);
+                : UpdateSources(state, spec.Sources, state.ParseOptions, null, out _);
             try
             {
                 var compilation = state.Compilation ?? UpdateCompilation(state, spec, request, ordered, references);
@@ -1239,18 +1526,38 @@ public sealed partial class CompilerService
     static List<DiagnosticInfo>? ReadWarnings(string path)
     {
         if (!File.Exists(path)) return null;
-        try { return System.Text.Json.JsonSerializer.Deserialize<List<DiagnosticInfo>>(File.ReadAllBytes(path)); }
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length == 2 && bytes[0] == (byte)'[' && bytes[1] == (byte)']')
+                return new List<DiagnosticInfo>();
+            return System.Text.Json.JsonSerializer.Deserialize<List<DiagnosticInfo>>(bytes);
+        }
         catch (Exception e) when (e is System.Text.Json.JsonException || e is IOException || e is UnauthorizedAccessException) { return null; }
     }
 
     static void WriteAtomically(string path, MemoryStream stream)
     {
-        var temp = path + "." + Environment.ProcessId + ".tmp";
+        var temp = path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
         using (var file = File.Create(temp))
         {
-            stream.Position = 0;
-            stream.CopyTo(file);
+            if (stream.TryGetBuffer(out var segment))
+            {
+                file.Write(segment.Array!, segment.Offset, segment.Count);
+            }
+            else
+            {
+                stream.Position = 0;
+                stream.CopyTo(file);
+            }
         }
+        File.Move(temp, path, overwrite: true);
+    }
+
+    static void WriteAtomically(string path, byte[] bytes)
+    {
+        var temp = path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
+        File.WriteAllBytes(temp, bytes);
         File.Move(temp, path, overwrite: true);
     }
 

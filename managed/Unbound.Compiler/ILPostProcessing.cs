@@ -122,14 +122,43 @@ public sealed class ILPostProcessing
             if (!File.Exists(p)) return null;
             return Path.GetFileName(p) + "=" + FileHash(p, hashCache);
         });
+        // Precompute shared reference hash blocks once per Run so 290 assemblies x ~250 BCL/engine
+        // references do not repeat tens of thousands of dictionary lookups and string appends.
+        string BuildSharedRefHashBlock(List<string> paths)
+        {
+            if (paths.Count == 0) return "";
+            var sb = new StringBuilder(paths.Count * 80);
+            for (int i = 0; i < paths.Count; i++)
+            {
+                var namedRef = Named(paths[i], named);
+                if (MemoizedRefHash(namedRef) is { } entry)
+                {
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append(entry);
+                }
+            }
+            return sb.ToString();
+        }
+        var bclBlock = BuildSharedRefHashBlock(request.BclReferences);
+        var netStdBlock = BuildSharedRefHashBlock(request.NetStandardReferences);
+        var engineBlock = BuildSharedRefHashBlock(request.EngineReferences);
+        var runtimeEngineBlock = BuildSharedRefHashBlock(request.RuntimeEngineReferences);
+
         var pending = new ConcurrentBag<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)>();
         System.Threading.Tasks.Parallel.ForEach(work, spec =>
         {
             var result = results[spec.Name];
             var dll = result.UnprocessedDll!;
             var rawRefs = references(spec, request);
+            var bclList = spec.NetStandard ? request.NetStandardReferences : request.BclReferences;
+            var engList = spec.NoEngineReferences ? null : (spec.EditorOnly ? request.EngineReferences : request.RuntimeEngineReferences);
+            int sharedPrefixCount = bclList.Count + (engList?.Count ?? 0);
+
             var refs = new string[rawRefs.Count];
-            var keyBuilder = new StringBuilder(512 + rawRefs.Count * 80);
+            for (int i = 0; i < rawRefs.Count; i++)
+                refs[i] = Named(rawRefs[i], named);
+
+            var keyBuilder = new StringBuilder(512 + Math.Max(0, rawRefs.Count - sharedPrefixCount) * 80);
             keyBuilder.Append(FormatVersion).Append('\n')
                 .Append(configurationKey).Append('\n')
                 .Append(FileHash(dll, hashCache)).Append('\n');
@@ -140,15 +169,63 @@ public sealed class ILPostProcessing
             }
             keyBuilder.Append('\n');
             bool firstRef = true;
-            for (int i = 0; i < rawRefs.Count; i++)
+            void AppendBlock(string block)
             {
-                var namedRef = Named(rawRefs[i], named);
-                refs[i] = namedRef;
-                if (MemoizedRefHash(namedRef) is { } entry)
+                if (block.Length == 0) return;
+                if (!firstRef) keyBuilder.Append('\n');
+                firstRef = false;
+                keyBuilder.Append(block);
+            }
+            // Fast path when rawRefs begins with the standard BCL + engine prefix (exact same key order).
+            bool hasStandardPrefix = rawRefs.Count >= sharedPrefixCount;
+            if (hasStandardPrefix)
+            {
+                for (int i = 0; i < bclList.Count; i++)
                 {
-                    if (!firstRef) keyBuilder.Append('\n');
-                    firstRef = false;
-                    keyBuilder.Append(entry);
+                    if (!ReferenceEquals(rawRefs[i], bclList[i]))
+                    {
+                        hasStandardPrefix = false;
+                        break;
+                    }
+                }
+                if (hasStandardPrefix && engList != null)
+                {
+                    int offset = bclList.Count;
+                    for (int i = 0; i < engList.Count; i++)
+                    {
+                        if (!ReferenceEquals(rawRefs[offset + i], engList[i]))
+                        {
+                            hasStandardPrefix = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hasStandardPrefix)
+            {
+                AppendBlock(spec.NetStandard ? netStdBlock : bclBlock);
+                if (engList != null)
+                    AppendBlock(spec.EditorOnly ? engineBlock : runtimeEngineBlock);
+                for (int i = sharedPrefixCount; i < refs.Length; i++)
+                {
+                    if (MemoizedRefHash(refs[i]) is { } entry)
+                    {
+                        if (!firstRef) keyBuilder.Append('\n');
+                        firstRef = false;
+                        keyBuilder.Append(entry);
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < refs.Length; i++)
+                {
+                    if (MemoizedRefHash(refs[i]) is { } entry)
+                    {
+                        if (!firstRef) keyBuilder.Append('\n');
+                        firstRef = false;
+                        keyBuilder.Append(entry);
+                    }
                 }
             }
             var key = Hash(keyBuilder.ToString());
@@ -279,7 +356,24 @@ public sealed class ILPostProcessing
 
     sealed class CompiledAssembly : ICompiledAssembly
     {
-        public InMemoryAssembly InMemoryAssembly { get; set; } = null!;
+        readonly string _dllPath;
+        readonly string _pdbPath;
+        InMemoryAssembly? _inMemory;
+
+        public CompiledAssembly(string dllPath, string pdbPath)
+        {
+            _dllPath = dllPath;
+            _pdbPath = pdbPath;
+        }
+
+        public InMemoryAssembly InMemoryAssembly
+        {
+            get => _inMemory ??= new InMemoryAssembly(
+                File.ReadAllBytes(_dllPath),
+                File.Exists(_pdbPath) ? File.ReadAllBytes(_pdbPath) : null);
+            set => _inMemory = value;
+        }
+
         public string Name { get; init; } = "";
         public string[] References { get; init; } = Array.Empty<string>();
         public string[] Defines { get; init; } = Array.Empty<string>();
@@ -291,12 +385,11 @@ public sealed class ILPostProcessing
     {
         var dll = UnprocessedDll(result);
         var pdb = Path.ChangeExtension(dll, ".pdb");
-        var compiled = new CompiledAssembly
+        var compiled = new CompiledAssembly(dll, pdb)
         {
             Name = spec.Name,
             References = references,
             Defines = spec.Defines.ToArray(),
-            InMemoryAssembly = new InMemoryAssembly(File.ReadAllBytes(dll), File.Exists(pdb) ? File.ReadAllBytes(pdb) : null),
         };
         bool changed = false;
         var errors = new List<string>();
@@ -352,7 +445,7 @@ public sealed class ILPostProcessing
 
     static void WriteAtomically(string path, byte[] bytes)
     {
-        var temp = path + "." + Environment.ProcessId + ".tmp";
+        var temp = path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + ".tmp";
         File.WriteAllBytes(temp, bytes);
         File.Move(temp, path, overwrite: true);
     }
@@ -437,6 +530,8 @@ public sealed class ILPostProcessing
     {
         static int s_Id;
         readonly Dictionary<string, string> _hints = new(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, Assembly?> _loaded = new(StringComparer.OrdinalIgnoreCase);
+        readonly object _loadLock = new();
         static readonly HashSet<string> s_System = new(
             Directory.GetFiles(RuntimeEnvironment.GetRuntimeDirectory(), "*.dll").Select(f => Path.GetFileNameWithoutExtension(f)),
             StringComparer.OrdinalIgnoreCase);
@@ -456,18 +551,26 @@ public sealed class ILPostProcessing
             if (assemblyName.Name == null) return null;
             if (assemblyName.Name == "Unity.CompilationPipeline.Common") return typeof(ILPostProcessor).Assembly;
             if (s_System.Contains(assemblyName.Name)) return Default.LoadFromAssemblyName(assemblyName);
-            if (_hints.TryGetValue(assemblyName.Name, out var path))
+            lock (_loadLock)
             {
-                try
+                if (_loaded.TryGetValue(assemblyName.Name, out var cached))
+                    return cached;
+                if (_hints.TryGetValue(assemblyName.Name, out var path))
                 {
-                    return LoadFromStream(new MemoryStream(File.ReadAllBytes(path)));
+                    try
+                    {
+                        var asm = LoadFromStream(new MemoryStream(File.ReadAllBytes(path)));
+                        _loaded[assemblyName.Name] = asm;
+                        return asm;
+                    }
+                    catch (BadImageFormatException)
+                    {
+                        _loaded[assemblyName.Name] = null;
+                        return null;
+                    }
                 }
-                catch (BadImageFormatException)
-                {
-                    return null;
-                }
+                return null;
             }
-            return null;
         }
     }
 }

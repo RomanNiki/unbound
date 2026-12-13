@@ -30,6 +30,8 @@ internal sealed class FileHashCache
     readonly ConcurrentDictionary<string, string> _identities = new(StringComparer.Ordinal);
     volatile bool _dirty;
 
+    internal bool HasPersistedEntries => !_hashes.IsEmpty;
+
     FileHashCache(string? path)
     {
         _path = path;
@@ -91,7 +93,9 @@ internal sealed class FileHashCache
     internal static (string ResolvedPath, long Ticks, long Length, bool Exists) StatTarget(string path)
     {
         var info = new FileInfo(path);
-        if (info.LinkTarget != null)
+        if (!info.Exists)
+            return (info.FullName, 0, 0, false);
+        if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
         {
             try
             {
@@ -101,9 +105,9 @@ internal sealed class FileHashCache
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
             }
+            if (!info.Exists)
+                return (info.FullName, 0, 0, false);
         }
-        if (!info.Exists)
-            return (info.FullName, 0, 0, false);
         return (info.FullName, info.LastWriteTimeUtc.Ticks, info.Length, true);
     }
 

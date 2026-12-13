@@ -36,6 +36,11 @@
   <ItemGroup>
     <!-- The GC compacts when fragmentation grows (0-9): ~60 MB less committed heap in the test game. -->
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+    <!-- Compile non-R2R methods (notably Roslyn's ~20k compiler/generic methods) directly at
+         Tier-1 without Tier-0 QuickJIT or PGO instrumentation overhead, while keeping tiered
+         promotion enabled for ReadyToRun BCL assemblies: cuts cold script compilation CPU by ~2.5x. -->
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.QuickJit" Value="false" />
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredPGO" Value="false" />
   </ItemGroup>
   <PropertyGroup>
     <EnableUnsafeBinaryFormatterSerialization>true</EnableUnsafeBinaryFormatterSerialization>
