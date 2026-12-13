@@ -4,7 +4,9 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Serialization;
 using Object = UnityEngine.Object;
@@ -87,11 +89,16 @@ namespace Unbound.Runtime
     {
         const int MaxDepth = 10;
         static readonly ConcurrentDictionary<Type, SerializedMember[]> s_Members = new ConcurrentDictionary<Type, SerializedMember[]>();
+        // Ephemeron table so collectible game AssemblyLoadContexts unload cleanly without strong static roots.
+        static readonly ConditionalWeakTable<Type, Func<object>> s_Factories = new ConditionalWeakTable<Type, Func<object>>();
 
         internal static void ClearCache()
         {
             s_Members.Clear();
+            s_Factories.Clear();
             LazyReferences.ClearCache();
+            SerializedCopier.ClearCache();
+            ObjectConstruction.ClearCache();
         }
 
         static readonly Lazy<SerializedMember[]> s_GuiStateMembers = new Lazy<SerializedMember[]>(() => Build(typeof(GUIStyleState), true));
@@ -290,16 +297,57 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A new instance for a serialized class or struct: its constructor runs, as in Unity.</summary>
-        internal static object Create(Type type)
+        internal static object Create(Type type) => FactoryFor(type)();
+
+        internal static Func<object> FactoryFor(Type type)
         {
-            if (type.IsValueType) return Activator.CreateInstance(type);
+            if (s_Factories.TryGetValue(type, out var factory)) return factory;
+            factory = BuildFactory(type);
+            s_Factories.AddOrUpdate(type, factory);
+            return factory;
+        }
+
+        static Func<object> BuildFactory(Type type)
+        {
+            if (type.IsValueType)
+            {
+                var valueCtor = type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                var dm = new DynamicMethod("UnboundNewVal_" + type.Name, typeof(object), Type.EmptyTypes, restrictedSkipVisibility: true);
+                var il = dm.GetILGenerator();
+                if (valueCtor != null)
+                {
+                    il.Emit(OpCodes.Newobj, valueCtor);
+                }
+                else
+                {
+                    var loc = il.DeclareLocal(type);
+                    il.Emit(OpCodes.Ldloca_S, loc);
+                    il.Emit(OpCodes.Initobj, type);
+                    il.Emit(OpCodes.Ldloc, loc);
+                }
+                il.Emit(OpCodes.Box, type);
+                il.Emit(OpCodes.Ret);
+                return (Func<object>)dm.CreateDelegate(typeof(Func<object>));
+            }
             var ctor = type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
             if (ctor != null)
             {
-                try { return ctor.Invoke(null); }
-                catch (TargetInvocationException e) { Debug.LogException(e.InnerException ?? e); }
+                var dm = new DynamicMethod("UnboundNewObj_" + type.Name, typeof(object), Type.EmptyTypes, restrictedSkipVisibility: true);
+                var il = dm.GetILGenerator();
+                il.Emit(OpCodes.Newobj, ctor);
+                il.Emit(OpCodes.Ret);
+                var raw = (Func<object>)dm.CreateDelegate(typeof(Func<object>));
+                return () =>
+                {
+                    try { return raw(); }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e);
+                        return RuntimeHelpers.GetUninitializedObject(type);
+                    }
+                };
             }
-            return RuntimeHelpers.GetUninitializedObject(type);
+            return () => RuntimeHelpers.GetUninitializedObject(type);
         }
     }
 
@@ -985,11 +1033,74 @@ namespace Unbound.Runtime
     internal sealed class SerializedCopier
     {
         readonly Func<Object, Object> m_Remap;
-        readonly Dictionary<object, object> m_ManagedCopies = new Dictionary<object, object>(ReferenceEqualityComparer.Instance);
+        readonly Dictionary<Object, Object> m_Map;
+        readonly Object m_SingleFrom;
+        readonly Object m_SingleTo;
+        Dictionary<object, object> m_ManagedCopies;
+
+        // Ephemeron tables so collectible game AssemblyLoadContexts unload with zero strong static roots.
+        static readonly ConditionalWeakTable<Type, Action<object, object, SerializedCopier>> s_Plans =
+            new ConditionalWeakTable<Type, Action<object, object, SerializedCopier>>();
+        static readonly ConditionalWeakTable<Type, Delegate> s_StructArrayCopiers =
+            new ConditionalWeakTable<Type, Delegate>();
+        static readonly ConditionalWeakTable<Type, Delegate> s_StructListCopiers =
+            new ConditionalWeakTable<Type, Delegate>();
+        static readonly Lazy<Action<object, object, SerializedCopier>> s_GuiStatePlan =
+            new Lazy<Action<object, object, SerializedCopier>>(() => BuildPlan(typeof(GUIStyleState), guiStatePayload: true));
+        static readonly Action<object, object, SerializedCopier> s_NoOp = static (_, _, _) => { };
+
+        static readonly MethodInfo s_CopyStringMethod = typeof(SerializedCopier).GetMethod(nameof(CopyString), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_RemapObjectMethod = typeof(SerializedCopier).GetMethod(nameof(RemapObject), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCurveMethod = typeof(SerializedCopier).GetMethod(nameof(CopyAnimationCurve), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyGradientMethod = typeof(SerializedCopier).GetMethod(nameof(CopyGradient), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyRectOffsetMethod = typeof(SerializedCopier).GetMethod(nameof(CopyRectOffset), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCompositeClassMethod = typeof(SerializedCopier).GetMethod(nameof(CopyCompositeClass), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCompositeStructBoxedMethod = typeof(SerializedCopier).GetMethod(nameof(CopyCompositeStructBoxed), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyManagedReferenceMethod = typeof(SerializedCopier).GetMethod(nameof(CopyManagedReference), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyLazyReferenceMethod = typeof(SerializedCopier).GetMethod(nameof(CopyLazyReference), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCollectionFallbackMethod = typeof(SerializedCopier).GetMethod(nameof(CopyCollectionFallback), BindingFlags.Instance | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyPlainArrayDef = typeof(SerializedCopier).GetMethod(nameof(CopyPlainArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyStringArrayMethod = typeof(SerializedCopier).GetMethod(nameof(CopyStringArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyUnityObjectArrayDef = typeof(SerializedCopier).GetMethod(nameof(CopyUnityObjectArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCompositeClassArrayDef = typeof(SerializedCopier).GetMethod(nameof(CopyCompositeClassArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCompositeStructArrayDef = typeof(SerializedCopier).GetMethod(nameof(CopyCompositeStructArray), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyPlainListDef = typeof(SerializedCopier).GetMethod(nameof(CopyPlainList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyStringListMethod = typeof(SerializedCopier).GetMethod(nameof(CopyStringList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyUnityObjectListDef = typeof(SerializedCopier).GetMethod(nameof(CopyUnityObjectList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCompositeClassListDef = typeof(SerializedCopier).GetMethod(nameof(CopyCompositeClassList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_CopyCompositeStructListDef = typeof(SerializedCopier).GetMethod(nameof(CopyCompositeStructList), BindingFlags.Static | BindingFlags.NonPublic);
+        static readonly MethodInfo s_GetTypeFromHandleMethod = typeof(Type).GetMethod(nameof(Type.GetTypeFromHandle), BindingFlags.Static | BindingFlags.Public);
+
+        internal static void ClearCache()
+        {
+            s_Plans.Clear();
+            s_StructArrayCopiers.Clear();
+            s_StructListCopiers.Clear();
+        }
 
         internal SerializedCopier(Func<Object, Object> remap)
         {
             m_Remap = remap;
+        }
+
+        internal SerializedCopier(Dictionary<Object, Object> map)
+        {
+            m_Map = map;
+        }
+
+        internal SerializedCopier(Object singleFrom, Object singleTo)
+        {
+            m_SingleFrom = singleFrom;
+            m_SingleTo = singleTo;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Object RemapObject(Object o)
+        {
+            if ((object)o == null) return null;
+            if (m_Map != null) return m_Map.TryGetValue(o, out var mapped) ? mapped : o;
+            if ((object)m_SingleFrom != null) return ReferenceEquals(o, m_SingleFrom) ? m_SingleTo : o;
+            return m_Remap != null ? m_Remap(o) : o;
         }
 
         internal void CopyScriptObject(object source, object target)
@@ -999,7 +1110,7 @@ namespace Unbound.Runtime
                 try { before.OnBeforeSerialize(); }
                 catch (Exception e) { Debug.LogException(e); }
             }
-            CopyFields(source, target, source.GetType(), 0);
+            PlanFor(source.GetType())(source, target, this);
             if (target is ISerializationCallbackReceiver after)
             {
                 try { after.OnAfterDeserialize(); }
@@ -1007,99 +1118,755 @@ namespace Unbound.Runtime
             }
         }
 
-        void CopyFields(object source, object target, Type type, int depth, bool guiStatePayload = false)
+        static Action<object, object, SerializedCopier> PlanFor(Type type, bool guiStatePayload = false)
         {
-            foreach (var member in SerializationRules.Members(type, guiStatePayload))
+            if (guiStatePayload) return s_GuiStatePlan.Value;
+            if (s_Plans.TryGetValue(type, out var plan)) return plan;
+            plan = BuildPlan(type, guiStatePayload: false);
+            s_Plans.AddOrUpdate(type, plan);
+            return plan;
+        }
+
+        static bool IsPlainScalarShape(Shape shape) => shape switch
+        {
+            Shape.Bool or Shape.SByte or Shape.Byte or Shape.Short or Shape.UShort or
+            Shape.Int or Shape.UInt or Shape.Long or Shape.ULong or Shape.Float or
+            Shape.Double or Shape.Char or Shape.Enum or
+            Shape.Vector2 or Shape.Vector3 or Shape.Vector4 or Shape.Vector2Int or Shape.Vector3Int or
+            Shape.Quaternion or Shape.Color or Shape.Color32 or Shape.Rect or Shape.RectInt or
+            Shape.Bounds or Shape.BoundsInt or Shape.Matrix4x4 or Shape.LayerMask or Shape.Hash128 or
+            Shape.RenderingLayerMask or Shape.SphericalHarmonicsL2 or Shape.PropertyName => true,
+            _ => false,
+        };
+
+        /// <summary>True when a value of <paramref name="type"/> can be copied with a plain assignment
+        /// without losing target non-serialized struct fields, skipping remapping, or sharing mutable
+        /// references.</summary>
+        static bool IsPlainValueCopyable(Type type, Shape shape, int depth = 0)
+        {
+            if (IsPlainScalarShape(shape)) return true;
+            if (shape != Shape.Composite || !type.IsValueType || depth > 10) return false;
+            if (typeof(ISerializationCallbackReceiver).IsAssignableFrom(type)) return false;
+            var serialized = SerializationRules.Members(type);
+            // A struct with any non-serialized instance field must copy field-by-field so target
+            // non-serialized members keep their own values (declarationextras clone.pair).
+            var allInstanceFields = type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (allInstanceFields.Length != serialized.Length) return false;
+            for (int i = 0; i < serialized.Length; i++)
+                if (!IsPlainValueCopyable(serialized[i].Field.FieldType, serialized[i].Shape, depth + 1))
+                    return false;
+            return true;
+        }
+
+        static Action<object, object, SerializedCopier> BuildPlan(Type type, bool guiStatePayload)
+        {
+            var members = SerializationRules.Members(type, guiStatePayload);
+            if (members.Length == 0) return s_NoOp;
+
+            // Anonymous hosted DynamicMethod (no non-collectible owner Module) stays collectible.
+            var dm = new DynamicMethod(
+                "UnboundCopy_" + type.Name,
+                typeof(void),
+                new[] { typeof(object), typeof(object), typeof(SerializedCopier) },
+                restrictedSkipVisibility: true);
+            var il = dm.GetILGenerator();
+            Action<ILGenerator> loadSrc;
+            Action<ILGenerator> loadDst;
+            if (type.IsValueType)
             {
-                var value = member.Field.GetValue(source);
-                var current = member.Field.FieldType.IsValueType && SerializationRules.IsComposite(member.Shape) ? member.Field.GetValue(target) : null;
-                member.Field.SetValue(target, Copy(value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, depth, current));
+                loadSrc = g => { g.Emit(OpCodes.Ldarg_0); g.Emit(OpCodes.Unbox, type); };
+                loadDst = g => { g.Emit(OpCodes.Ldarg_1); g.Emit(OpCodes.Unbox, type); };
+            }
+            else
+            {
+                var srcLocal = il.DeclareLocal(type);
+                var dstLocal = il.DeclareLocal(type);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, type);
+                il.Emit(OpCodes.Stloc, srcLocal);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Castclass, type);
+                il.Emit(OpCodes.Stloc, dstLocal);
+                loadSrc = g => g.Emit(OpCodes.Ldloc, srcLocal);
+                loadDst = g => g.Emit(OpCodes.Ldloc, dstLocal);
+            }
+            EmitCopyMembers(il, type, loadSrc, loadDst, guiStatePayload, inlineDepth: 0, copierArgIndex: 2);
+            il.Emit(OpCodes.Ret);
+            return (Action<object, object, SerializedCopier>)dm.CreateDelegate(typeof(Action<object, object, SerializedCopier>));
+        }
+
+        static void EmitLoadCopier(ILGenerator il, int argIndex)
+        {
+            switch (argIndex)
+            {
+                case 0: il.Emit(OpCodes.Ldarg_0); break;
+                case 1: il.Emit(OpCodes.Ldarg_1); break;
+                case 2: il.Emit(OpCodes.Ldarg_2); break;
+                case 3: il.Emit(OpCodes.Ldarg_3); break;
+                default: il.Emit(OpCodes.Ldarg_S, (byte)argIndex); break;
             }
         }
 
-        /// <param name="current">The target's current value of a struct field: a copied struct starts
-        /// from it, so its non-serialized members keep the copy's own values (an array element, with
-        /// none, starts from the default; tests/projects/declarationextras clone.pair).</param>
-        object Copy(object value, Type type, Shape shape, Type elementType, Shape elementShape, int depth, object current = null)
+        static void EmitCopyMembers(
+            ILGenerator il,
+            Type ownerType,
+            Action<ILGenerator> loadSrc,
+            Action<ILGenerator> loadDst,
+            bool guiStatePayload,
+            int inlineDepth,
+            int copierArgIndex)
+        {
+            var members = SerializationRules.Members(ownerType, guiStatePayload);
+            for (int i = 0; i < members.Length; i++)
+            {
+                var m = members[i];
+                var field = m.Field;
+                var fieldType = field.FieldType;
+                var shape = m.Shape;
+
+                if (IsPlainValueCopyable(fieldType, shape))
+                {
+                    loadDst(il);
+                    loadSrc(il);
+                    il.Emit(OpCodes.Ldfld, field);
+                    il.Emit(OpCodes.Stfld, field);
+                    continue;
+                }
+
+                switch (shape)
+                {
+                    case Shape.String:
+                        loadDst(il);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Call, s_CopyStringMethod);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.UnityObject:
+                        loadDst(il);
+                        EmitLoadCopier(il, copierArgIndex);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Call, s_RemapObjectMethod);
+                        if (fieldType != typeof(Object))
+                            il.Emit(OpCodes.Castclass, fieldType);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.AnimationCurve:
+                        loadDst(il);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Call, s_CopyCurveMethod);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.Gradient:
+                        loadDst(il);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Call, s_CopyGradientMethod);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.RectOffset:
+                        loadDst(il);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Call, s_CopyRectOffsetMethod);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.GuiStyleState:
+                    case Shape.Composite:
+                        if (fieldType.IsValueType)
+                        {
+                            if (!typeof(ISerializationCallbackReceiver).IsAssignableFrom(fieldType) && inlineDepth < 10)
+                            {
+                                var f = field;
+                                EmitCopyMembers(
+                                    il,
+                                    fieldType,
+                                    g => { loadSrc(g); g.Emit(OpCodes.Ldflda, f); },
+                                    g => { loadDst(g); g.Emit(OpCodes.Ldflda, f); },
+                                    guiStatePayload: false,
+                                    inlineDepth: inlineDepth + 1,
+                                    copierArgIndex: copierArgIndex);
+                            }
+                            else
+                            {
+                                loadDst(il);
+                                EmitLoadCopier(il, copierArgIndex);
+                                loadSrc(il);
+                                il.Emit(OpCodes.Ldfld, field);
+                                il.Emit(OpCodes.Box, fieldType);
+                                loadDst(il);
+                                il.Emit(OpCodes.Ldfld, field);
+                                il.Emit(OpCodes.Box, fieldType);
+                                il.Emit(OpCodes.Ldtoken, fieldType);
+                                il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                                il.Emit(OpCodes.Call, s_CopyCompositeStructBoxedMethod);
+                                il.Emit(OpCodes.Unbox_Any, fieldType);
+                                il.Emit(OpCodes.Stfld, field);
+                            }
+                        }
+                        else
+                        {
+                            loadDst(il);
+                            EmitLoadCopier(il, copierArgIndex);
+                            loadSrc(il);
+                            il.Emit(OpCodes.Ldfld, field);
+                            il.Emit(OpCodes.Ldtoken, fieldType);
+                            il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                            il.Emit(shape == Shape.GuiStyleState ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+                            il.Emit(OpCodes.Call, s_CopyCompositeClassMethod);
+                            if (fieldType != typeof(object))
+                                il.Emit(OpCodes.Castclass, fieldType);
+                            il.Emit(OpCodes.Stfld, field);
+                        }
+                        break;
+
+                    case Shape.ManagedReference:
+                        loadDst(il);
+                        EmitLoadCopier(il, copierArgIndex);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Call, s_CopyManagedReferenceMethod);
+                        if (fieldType != typeof(object))
+                            il.Emit(OpCodes.Castclass, fieldType);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.LazyReference:
+                        loadDst(il);
+                        EmitLoadCopier(il, copierArgIndex);
+                        loadSrc(il);
+                        il.Emit(OpCodes.Ldfld, field);
+                        il.Emit(OpCodes.Box, fieldType);
+                        il.Emit(OpCodes.Ldtoken, fieldType);
+                        il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                        il.Emit(OpCodes.Call, s_CopyLazyReferenceMethod);
+                        il.Emit(OpCodes.Unbox_Any, fieldType);
+                        il.Emit(OpCodes.Stfld, field);
+                        break;
+
+                    case Shape.Array:
+                        EmitCopyArrayField(il, field, fieldType, m.ElementType, m.ElementShape, loadSrc, loadDst, copierArgIndex);
+                        break;
+
+                    case Shape.List:
+                        EmitCopyListField(il, field, fieldType, m.ElementType, m.ElementShape, loadSrc, loadDst, copierArgIndex);
+                        break;
+                }
+            }
+        }
+
+        static bool CanFastCopyStructCollection(Type elemType, Shape elemShape) =>
+            elemShape == Shape.Composite
+            && elemType.IsValueType
+            && !typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType)
+            && elemType.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) == null;
+
+        static void EmitCopyArrayField(
+            ILGenerator il,
+            FieldInfo field,
+            Type fieldType,
+            Type elemType,
+            Shape elemShape,
+            Action<ILGenerator> loadSrc,
+            Action<ILGenerator> loadDst,
+            int copierArgIndex)
+        {
+            loadDst(il);
+            if (IsPlainValueCopyable(elemType, elemShape))
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Call, s_CopyPlainArrayDef.MakeGenericMethod(elemType));
+            }
+            else if (elemShape == Shape.String)
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Call, s_CopyStringArrayMethod);
+            }
+            else if (elemShape == Shape.UnityObject)
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                EmitLoadCopier(il, copierArgIndex);
+                il.Emit(OpCodes.Call, s_CopyUnityObjectArrayDef.MakeGenericMethod(elemType));
+            }
+            else if (elemShape == Shape.Composite && !elemType.IsValueType)
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                EmitLoadCopier(il, copierArgIndex);
+                il.Emit(OpCodes.Call, s_CopyCompositeClassArrayDef.MakeGenericMethod(elemType));
+            }
+            else if (CanFastCopyStructCollection(elemType, elemShape))
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                EmitLoadCopier(il, copierArgIndex);
+                il.Emit(OpCodes.Call, s_CopyCompositeStructArrayDef.MakeGenericMethod(elemType));
+            }
+            else
+            {
+                EmitLoadCopier(il, copierArgIndex);
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Ldtoken, fieldType);
+                il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                il.Emit(OpCodes.Ldc_I4, (int)Shape.Array);
+                il.Emit(OpCodes.Ldtoken, elemType);
+                il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                il.Emit(OpCodes.Ldc_I4, (int)elemShape);
+                il.Emit(OpCodes.Call, s_CopyCollectionFallbackMethod);
+                il.Emit(OpCodes.Castclass, fieldType);
+            }
+            il.Emit(OpCodes.Stfld, field);
+        }
+
+        static void EmitCopyListField(
+            ILGenerator il,
+            FieldInfo field,
+            Type fieldType,
+            Type elemType,
+            Shape elemShape,
+            Action<ILGenerator> loadSrc,
+            Action<ILGenerator> loadDst,
+            int copierArgIndex)
+        {
+            loadDst(il);
+            if (IsPlainValueCopyable(elemType, elemShape))
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Call, s_CopyPlainListDef.MakeGenericMethod(elemType));
+            }
+            else if (elemShape == Shape.String)
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Call, s_CopyStringListMethod);
+            }
+            else if (elemShape == Shape.UnityObject)
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                EmitLoadCopier(il, copierArgIndex);
+                il.Emit(OpCodes.Call, s_CopyUnityObjectListDef.MakeGenericMethod(elemType));
+            }
+            else if (elemShape == Shape.Composite && !elemType.IsValueType)
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                EmitLoadCopier(il, copierArgIndex);
+                il.Emit(OpCodes.Call, s_CopyCompositeClassListDef.MakeGenericMethod(elemType));
+            }
+            else if (CanFastCopyStructCollection(elemType, elemShape))
+            {
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                EmitLoadCopier(il, copierArgIndex);
+                il.Emit(OpCodes.Call, s_CopyCompositeStructListDef.MakeGenericMethod(elemType));
+            }
+            else
+            {
+                EmitLoadCopier(il, copierArgIndex);
+                loadSrc(il);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Ldtoken, fieldType);
+                il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                il.Emit(OpCodes.Ldc_I4, (int)Shape.List);
+                il.Emit(OpCodes.Ldtoken, elemType);
+                il.Emit(OpCodes.Call, s_GetTypeFromHandleMethod);
+                il.Emit(OpCodes.Ldc_I4, (int)elemShape);
+                il.Emit(OpCodes.Call, s_CopyCollectionFallbackMethod);
+                il.Emit(OpCodes.Castclass, fieldType);
+            }
+            il.Emit(OpCodes.Stfld, field);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static string CopyString(string value) => value ?? "";
+
+        static AnimationCurve CopyAnimationCurve(AnimationCurve value) =>
+            value == null
+                ? new AnimationCurve()
+                : new AnimationCurve(value.keys) { preWrapMode = value.preWrapMode, postWrapMode = value.postWrapMode };
+
+        static Gradient CopyGradient(Gradient value)
+        {
+            if (value == null) return new Gradient();
+            var copy = new Gradient { mode = value.mode };
+            copy.SetKeys(value.colorKeys, value.alphaKeys);
+            return copy;
+        }
+
+        static RectOffset CopyRectOffset(RectOffset value) =>
+            value == null ? new RectOffset() : new RectOffset(value.left, value.right, value.top, value.bottom);
+
+        object CopyCompositeClass(object value, Type type, bool guiStatePayload)
+        {
+            if (value == null) return SerializationRules.Create(type);
+            if (value is ISerializationCallbackReceiver before)
+            {
+                try { before.OnBeforeSerialize(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+            var copy = SerializationRules.Create(type);
+            PlanFor(type, guiStatePayload)(value, copy, this);
+            if (copy is ISerializationCallbackReceiver after)
+            {
+                try { after.OnAfterDeserialize(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+            return copy;
+        }
+
+        object CopyCompositeStructBoxed(object value, object current, Type type)
+        {
+            if (value is ISerializationCallbackReceiver before)
+            {
+                try { before.OnBeforeSerialize(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+            var copy = current ?? SerializationRules.Create(type);
+            PlanFor(type)(value, copy, this);
+            if (copy is ISerializationCallbackReceiver after)
+            {
+                try { after.OnAfterDeserialize(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+            return copy;
+        }
+
+        object CopyManagedReference(object value)
+        {
+            if (value == null) return null;
+            m_ManagedCopies ??= new Dictionary<object, object>(ReferenceEqualityComparer.Instance);
+            if (m_ManagedCopies.TryGetValue(value, out var existing)) return existing;
+            var runtimeType = value.GetType();
+            var copy = SerializationRules.Create(runtimeType);
+            m_ManagedCopies[value] = copy;
+            PlanFor(runtimeType)(value, copy, this);
+            return copy;
+        }
+
+        object CopyLazyReference(object value, Type type)
+        {
+            int id = LazyReferences.Id(value);
+            var target = id == 0 ? null : ObjectRegistry.FindById(id);
+            var mapped = target != null ? RemapObject(target) : null;
+            return LazyReferences.Make(type, mapped != null ? mapped.GetInstanceID() : id);
+        }
+
+        static T[] CopyPlainArray<T>(T[] src)
+        {
+            if (src == null || src.Length == 0) return new T[0];
+            var dst = new T[src.Length];
+            Array.Copy(src, dst, src.Length);
+            return dst;
+        }
+
+        static string[] CopyStringArray(string[] src)
+        {
+            if (src == null || src.Length == 0) return new string[0];
+            var dst = new string[src.Length];
+            for (int i = 0; i < src.Length; i++)
+                dst[i] = src[i] ?? "";
+            return dst;
+        }
+
+        static T[] CopyUnityObjectArray<T>(T[] src, SerializedCopier copier) where T : Object
+        {
+            if (src == null || src.Length == 0) return new T[0];
+            var dst = new T[src.Length];
+            for (int i = 0; i < src.Length; i++)
+            {
+                var v = src[i];
+                dst[i] = (object)v != null ? (T)copier.RemapObject(v) : null;
+            }
+            return dst;
+        }
+
+        static T[] CopyCompositeClassArray<T>(T[] src, SerializedCopier copier) where T : class
+        {
+            if (src == null || src.Length == 0) return new T[0];
+            var dst = new T[src.Length];
+            var elemType = typeof(T);
+            var factory = SerializationRules.FactoryFor(elemType);
+            var plan = PlanFor(elemType);
+            bool hasCallbacks = typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType);
+            for (int i = 0; i < src.Length; i++)
+            {
+                var item = src[i];
+                if (item == null) { dst[i] = (T)factory(); continue; }
+                if (hasCallbacks)
+                {
+                    try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                var copy = factory();
+                plan(item, copy, copier);
+                if (hasCallbacks)
+                {
+                    try { ((ISerializationCallbackReceiver)copy).OnAfterDeserialize(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                dst[i] = (T)copy;
+            }
+            return dst;
+        }
+
+        static T[] CopyCompositeStructArray<T>(T[] src, SerializedCopier copier) where T : struct
+        {
+            if (src == null || src.Length == 0) return new T[0];
+            var fn = (Func<T[], SerializedCopier, T[]>)GetOrBuildStructArrayCopier<T>();
+            return fn(src, copier);
+        }
+
+        static Delegate GetOrBuildStructArrayCopier<T>() where T : struct
+        {
+            var t = typeof(T);
+            if (s_StructArrayCopiers.TryGetValue(t, out var cached)) return cached;
+            var dm = new DynamicMethod(
+                "UnboundCopyStructArr_" + t.Name,
+                typeof(T[]),
+                new[] { typeof(T[]), typeof(SerializedCopier) },
+                restrictedSkipVisibility: true);
+            var il = dm.GetILGenerator();
+            var dstLocal = il.DeclareLocal(typeof(T[]));
+            var lenLocal = il.DeclareLocal(typeof(int));
+            var idxLocal = il.DeclareLocal(typeof(int));
+            var loopHead = il.DefineLabel();
+            var loopCond = il.DefineLabel();
+
+            // int len = src.Length; T[] dst = new T[len];
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Stloc, lenLocal);
+            il.Emit(OpCodes.Ldloc, lenLocal);
+            il.Emit(OpCodes.Newarr, t);
+            il.Emit(OpCodes.Stloc, dstLocal);
+
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, idxLocal);
+            il.Emit(OpCodes.Br, loopCond);
+
+            il.MarkLabel(loopHead);
+            EmitCopyMembers(
+                il,
+                t,
+                g => { g.Emit(OpCodes.Ldarg_0); g.Emit(OpCodes.Ldloc, idxLocal); g.Emit(OpCodes.Ldelema, t); },
+                g => { g.Emit(OpCodes.Ldloc, dstLocal); g.Emit(OpCodes.Ldloc, idxLocal); g.Emit(OpCodes.Ldelema, t); },
+                guiStatePayload: false,
+                inlineDepth: 1,
+                copierArgIndex: 1);
+            il.Emit(OpCodes.Ldloc, idxLocal);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, idxLocal);
+
+            il.MarkLabel(loopCond);
+            il.Emit(OpCodes.Ldloc, idxLocal);
+            il.Emit(OpCodes.Ldloc, lenLocal);
+            il.Emit(OpCodes.Blt, loopHead);
+
+            il.Emit(OpCodes.Ldloc, dstLocal);
+            il.Emit(OpCodes.Ret);
+
+            var del = dm.CreateDelegate(typeof(Func<T[], SerializedCopier, T[]>));
+            s_StructArrayCopiers.AddOrUpdate(t, del);
+            return del;
+        }
+
+        static List<T> CopyPlainList<T>(List<T> src) =>
+            src == null || src.Count == 0 ? new List<T>() : new List<T>(src);
+
+        static List<string> CopyStringList(List<string> src)
+        {
+            if (src == null || src.Count == 0) return new List<string>();
+            int count = src.Count;
+            var dst = new List<string>(count);
+            for (int i = 0; i < count; i++)
+                dst.Add(src[i] ?? "");
+            return dst;
+        }
+
+        static List<T> CopyUnityObjectList<T>(List<T> src, SerializedCopier copier) where T : Object
+        {
+            if (src == null || src.Count == 0) return new List<T>();
+            int count = src.Count;
+            var dst = new List<T>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var v = src[i];
+                dst.Add((object)v != null ? (T)copier.RemapObject(v) : null);
+            }
+            return dst;
+        }
+
+        static List<T> CopyCompositeClassList<T>(List<T> src, SerializedCopier copier) where T : class
+        {
+            if (src == null || src.Count == 0) return new List<T>();
+            int count = src.Count;
+            var dst = new List<T>(count);
+            var elemType = typeof(T);
+            var factory = SerializationRules.FactoryFor(elemType);
+            var plan = PlanFor(elemType);
+            bool hasCallbacks = typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType);
+            for (int i = 0; i < count; i++)
+            {
+                var item = src[i];
+                if (item == null) { dst.Add((T)factory()); continue; }
+                if (hasCallbacks)
+                {
+                    try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                var copy = factory();
+                plan(item, copy, copier);
+                if (hasCallbacks)
+                {
+                    try { ((ISerializationCallbackReceiver)copy).OnAfterDeserialize(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                dst.Add((T)copy);
+            }
+            return dst;
+        }
+
+        static List<T> CopyCompositeStructList<T>(List<T> src, SerializedCopier copier) where T : struct
+        {
+            if (src == null || src.Count == 0) return new List<T>();
+            var fn = (Func<List<T>, SerializedCopier, List<T>>)GetOrBuildStructListCopier<T>();
+            return fn(src, copier);
+        }
+
+        static Delegate GetOrBuildStructListCopier<T>() where T : struct
+        {
+            var t = typeof(T);
+            if (s_StructListCopiers.TryGetValue(t, out var cached)) return cached;
+            var listType = typeof(List<T>);
+            var spanType = typeof(Span<T>);
+            var listCtor = listType.GetConstructor(new[] { typeof(int) });
+            var getCount = listType.GetProperty(nameof(List<T>.Count)).GetGetMethod();
+            var setCount = typeof(CollectionsMarshal).GetMethod(nameof(CollectionsMarshal.SetCount), BindingFlags.Static | BindingFlags.Public).MakeGenericMethod(t);
+            var asSpan = typeof(CollectionsMarshal).GetMethod(nameof(CollectionsMarshal.AsSpan), BindingFlags.Static | BindingFlags.Public).MakeGenericMethod(t);
+            var spanItem = spanType.GetMethod("get_Item", BindingFlags.Instance | BindingFlags.Public);
+
+            var dm = new DynamicMethod(
+                "UnboundCopyStructList_" + t.Name,
+                listType,
+                new[] { listType, typeof(SerializedCopier) },
+                restrictedSkipVisibility: true);
+            var il = dm.GetILGenerator();
+            var countLocal = il.DeclareLocal(typeof(int));
+            var dstLocal = il.DeclareLocal(listType);
+            var srcSpanLocal = il.DeclareLocal(spanType);
+            var dstSpanLocal = il.DeclareLocal(spanType);
+            var idxLocal = il.DeclareLocal(typeof(int));
+            var loopHead = il.DefineLabel();
+            var loopCond = il.DefineLabel();
+
+            // int count = src.Count; var dst = new List<T>(count); CollectionsMarshal.SetCount(dst, count);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, getCount);
+            il.Emit(OpCodes.Stloc, countLocal);
+            il.Emit(OpCodes.Ldloc, countLocal);
+            il.Emit(OpCodes.Newobj, listCtor);
+            il.Emit(OpCodes.Stloc, dstLocal);
+            il.Emit(OpCodes.Ldloc, dstLocal);
+            il.Emit(OpCodes.Ldloc, countLocal);
+            il.Emit(OpCodes.Call, setCount);
+
+            // var srcSpan = CollectionsMarshal.AsSpan(src); var dstSpan = CollectionsMarshal.AsSpan(dst);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, asSpan);
+            il.Emit(OpCodes.Stloc, srcSpanLocal);
+            il.Emit(OpCodes.Ldloc, dstLocal);
+            il.Emit(OpCodes.Call, asSpan);
+            il.Emit(OpCodes.Stloc, dstSpanLocal);
+
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, idxLocal);
+            il.Emit(OpCodes.Br, loopCond);
+
+            il.MarkLabel(loopHead);
+            EmitCopyMembers(
+                il,
+                t,
+                g => { g.Emit(OpCodes.Ldloca, srcSpanLocal); g.Emit(OpCodes.Ldloc, idxLocal); g.Emit(OpCodes.Call, spanItem); },
+                g => { g.Emit(OpCodes.Ldloca, dstSpanLocal); g.Emit(OpCodes.Ldloc, idxLocal); g.Emit(OpCodes.Call, spanItem); },
+                guiStatePayload: false,
+                inlineDepth: 1,
+                copierArgIndex: 1);
+            il.Emit(OpCodes.Ldloc, idxLocal);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, idxLocal);
+
+            il.MarkLabel(loopCond);
+            il.Emit(OpCodes.Ldloc, idxLocal);
+            il.Emit(OpCodes.Ldloc, countLocal);
+            il.Emit(OpCodes.Blt, loopHead);
+
+            il.Emit(OpCodes.Ldloc, dstLocal);
+            il.Emit(OpCodes.Ret);
+
+            var del = dm.CreateDelegate(typeof(Func<List<T>, SerializedCopier, List<T>>));
+            s_StructListCopiers.AddOrUpdate(t, del);
+            return del;
+        }
+
+        object CopyCollectionFallback(object value, Type type, Shape shape, Type elementType, Shape elementShape)
+        {
+            if (value == null)
+                return shape == Shape.Array ? Array.CreateInstance(elementType, 0) : SerializationRules.Create(type);
+            var source = (IList)value;
+            int count = source.Count;
+            IList result = shape == Shape.Array
+                ? Array.CreateInstance(elementType, count)
+                : YamlReader.CreateListInstance(type, count);
+            for (int i = 0; i < count; i++)
+            {
+                var item = source[i];
+                var element = elementShape == Shape.ManagedReference
+                    ? CopyManagedReference(item)
+                    : CopyFallbackElement(item, elementType, elementShape);
+                if (shape == Shape.Array) result[i] = element;
+                else result.Add(element);
+            }
+            return result;
+        }
+
+        object CopyFallbackElement(object value, Type type, Shape shape)
         {
             if (value == null)
             {
-                // Unity never leaves a serialized class field or collection null.
                 if (SerializationRules.IsComposite(shape) && !type.IsValueType) return SerializationRules.Create(type);
-                if (shape == Shape.Array) return Array.CreateInstance(elementType, 0);
-                if (shape == Shape.List) return Activator.CreateInstance(type);
                 if (shape == Shape.String) return "";
                 return SerializationRules.EmptyBuiltin(shape);
             }
-            switch (shape)
+            return shape switch
             {
-                case Shape.UnityObject:
-                    return m_Remap((Object)value);
-                case Shape.LazyReference:
-                {
-                    // References into the copied hierarchy point at the copies, as object references do.
-                    int id = LazyReferences.Id(value);
-                    var target = id == 0 ? null : ObjectRegistry.FindById(id);
-                    var mapped = target != null ? m_Remap(target) : null;
-                    return LazyReferences.Make(type, mapped != null ? mapped.GetInstanceID() : id);
-                }
-                case Shape.AnimationCurve:
-                    return new AnimationCurve(((AnimationCurve)value).keys) { preWrapMode = ((AnimationCurve)value).preWrapMode, postWrapMode = ((AnimationCurve)value).postWrapMode };
-                case Shape.Gradient:
-                {
-                    var g = (Gradient)value;
-                    var copy = new Gradient { mode = g.mode };
-                    copy.SetKeys(g.colorKeys, g.alphaKeys);
-                    return copy;
-                }
-                case Shape.RectOffset:
-                {
-                    var r = (RectOffset)value;
-                    return new RectOffset(r.left, r.right, r.top, r.bottom);
-                }
-                case Shape.GuiStyleState:
-                case Shape.Composite:
-                {
-                    if (value is ISerializationCallbackReceiver before)
-                    {
-                        try { before.OnBeforeSerialize(); } catch (Exception e) { Debug.LogException(e); }
-                    }
-                    var copy = type.IsValueType && current != null ? current : SerializationRules.Create(type);
-                    CopyFields(value, copy, type, depth + 1, shape == Shape.GuiStyleState);
-                    if (copy is ISerializationCallbackReceiver after)
-                    {
-                        try { after.OnAfterDeserialize(); } catch (Exception e) { Debug.LogException(e); }
-                    }
-                    return copy;
-                }
-                case Shape.ManagedReference:
-                {
-                    if (m_ManagedCopies.TryGetValue(value, out var existing)) return existing;
-                    var runtimeType = value.GetType();
-                    var copy = SerializationRules.Create(runtimeType);
-                    m_ManagedCopies[value] = copy;
-                    CopyFields(value, copy, runtimeType, depth + 1);
-                    return copy;
-                }
-                case Shape.Array:
-                case Shape.List:
-                {
-                    var source = (IList)value;
-                    IList result = type.IsArray ? Array.CreateInstance(elementType, source.Count) : YamlReader.CreateListInstance(type, source.Count);
-                    for (int i = 0; i < source.Count; i++)
-                    {
-                        var item = source[i];
-                        var element = elementShape == Shape.ManagedReference
-                            ? (item == null ? null : Copy(item, item.GetType(), Shape.ManagedReference, null, Shape.Unsupported, depth + 1))
-                            : Copy(item, elementType, elementShape, null, Shape.Unsupported, depth + 1);
-                        if (type.IsArray) result[i] = element;
-                        else result.Add(element);
-                    }
-                    return result;
-                }
-                default:
-                    return value; // value types and strings are copied by assignment
-            }
+                Shape.UnityObject => RemapObject((Object)value),
+                Shape.LazyReference => CopyLazyReference(value, type),
+                Shape.AnimationCurve => CopyAnimationCurve((AnimationCurve)value),
+                Shape.Gradient => CopyGradient((Gradient)value),
+                Shape.RectOffset => CopyRectOffset((RectOffset)value),
+                Shape.GuiStyleState => CopyCompositeClass(value, type, guiStatePayload: true),
+                Shape.Composite => type.IsValueType
+                    ? CopyCompositeStructBoxed(value, null, type)
+                    : CopyCompositeClass(value, type, guiStatePayload: false),
+                Shape.ManagedReference => CopyManagedReference(value),
+                _ => value,
+            };
         }
     }
 

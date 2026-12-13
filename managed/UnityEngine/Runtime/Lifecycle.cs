@@ -204,9 +204,36 @@ namespace Unbound.Runtime
         static readonly UpdateList s_LateUpdate = new UpdateList();
         static readonly UpdateList s_FixedUpdate = new UpdateList();
         static readonly List<MonoBehaviour> s_PendingStart = new List<MonoBehaviour>();
+        static readonly HashSet<MonoBehaviour> s_PendingStartSet = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
+        static int s_PendingStartRemoved;
         static readonly List<MonoBehaviour> s_OnGUI = new List<MonoBehaviour>();
+        static readonly HashSet<MonoBehaviour> s_OnGUISet = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
         static readonly List<MonoBehaviour> s_OnRenderObject = new List<MonoBehaviour>();
+        static readonly HashSet<MonoBehaviour> s_OnRenderObjectSet = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
         static long s_Sequence;
+
+        static void RemovePendingStart(MonoBehaviour mb)
+        {
+            if (!s_PendingStartSet.Remove(mb)) return;
+            if (s_PendingStartSet.Count == 0)
+            {
+                s_PendingStart.Clear();
+                s_PendingStartRemoved = 0;
+                return;
+            }
+            s_PendingStartRemoved++;
+            if (s_PendingStartRemoved >= 256 && s_PendingStartRemoved * 2 >= s_PendingStart.Count)
+            {
+                int write = 0;
+                for (int i = 0; i < s_PendingStart.Count; i++)
+                {
+                    var item = s_PendingStart[i];
+                    if (s_PendingStartSet.Contains(item)) s_PendingStart[write++] = item;
+                }
+                if (write < s_PendingStart.Count) s_PendingStart.RemoveRange(write, s_PendingStart.Count - write);
+                s_PendingStartRemoved = 0;
+            }
+        }
 
         /// <summary>The enabled behaviours with OnGUI, in the order they were enabled.</summary>
         internal static IReadOnlyList<MonoBehaviour> GuiBehaviours => s_OnGUI;
@@ -504,12 +531,12 @@ namespace Unbound.Runtime
         {
             var m = ScriptMessages.For(mb.GetType());
             var seq = ++s_Sequence;
-            if (!mb.m_DidStart && !IdentityLists.Contains(s_PendingStart, mb)) s_PendingStart.Add(mb);
+            if (!mb.m_DidStart && s_PendingStartSet.Add(mb)) s_PendingStart.Add(mb);
             if (m.Update != null) s_Update.Add(mb, m.ExecutionOrder, seq, m.Update);
             if (m.LateUpdate != null) s_LateUpdate.Add(mb, m.ExecutionOrder, seq, m.LateUpdate);
             if (m.FixedUpdate != null) s_FixedUpdate.Add(mb, m.ExecutionOrder, seq, m.FixedUpdate);
-            if (m.OnGUI != null && !IdentityLists.Contains(s_OnGUI, mb)) s_OnGUI.Add(mb);
-            if (m.OnRenderObject != null && !IdentityLists.Contains(s_OnRenderObject, mb)) s_OnRenderObject.Add(mb);
+            if (m.OnGUI != null && s_OnGUISet.Add(mb)) s_OnGUI.Add(mb);
+            if (m.OnRenderObject != null && s_OnRenderObjectSet.Add(mb)) s_OnRenderObject.Add(mb);
             mb.m_ActiveAndEnabled = true;
             mb.m_EnabledState = true;
             mb.m_DestroyDisableSent = false;
@@ -544,8 +571,8 @@ namespace Unbound.Runtime
             s_Update.Remove(mb);
             s_LateUpdate.Remove(mb);
             s_FixedUpdate.Remove(mb);
-            IdentityLists.Remove(s_OnGUI, mb);
-            IdentityLists.Remove(s_OnRenderObject, mb);
+            if (s_OnGUISet.Remove(mb)) IdentityLists.Remove(s_OnGUI, mb);
+            if (s_OnRenderObjectSet.Remove(mb)) IdentityLists.Remove(s_OnRenderObject, mb);
         }
 
         // ------------------------------------------------------------------ destruction
@@ -619,7 +646,7 @@ namespace Unbound.Runtime
                 if (wasActiveAndEnabled || (Compat.DestroyPhasesMeasured && mb.m_Enabled && mb.m_DidAwake && mb.m_GameObject != null && mb.m_GameObject.ActiveInHierarchyNoThrow))
                     Disable(mb, includeAwakened: Compat.DestroyPhasesMeasured);
                 else RemoveFromLists(mb);
-                if (s_PendingStart.Count > 0) IdentityLists.Remove(s_PendingStart, mb);
+                RemovePendingStart(mb);
                 Coroutines.StopAll(mb);
                 Invokes.Cancel(mb, null);
                 mb.CancelDestroyToken();
@@ -648,8 +675,14 @@ namespace Unbound.Runtime
             while (s_PendingStart.Count > 0)
             {
                 using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var batch);
-                batch.AddRange(s_PendingStart);
+                for (int i = 0; i < s_PendingStart.Count; i++)
+                {
+                    var mb = s_PendingStart[i];
+                    if (s_PendingStartSet.Remove(mb))
+                        batch.Add(mb);
+                }
                 s_PendingStart.Clear();
+                s_PendingStartRemoved = 0;
                 SortByOrder(batch, ScriptOrder.Listed);
                 for (int i = 0; i < batch.Count; i++)
                 {
@@ -665,7 +698,7 @@ namespace Unbound.Runtime
         static void StartNow(MonoBehaviour mb)
         {
             mb.m_DidStart = true;
-            if (s_PendingStart.Count > 0) IdentityLists.Remove(s_PendingStart, mb);
+            RemovePendingStart(mb);
             var m = ScriptMessages.For(mb.GetType());
             if (m.Start != null || m.StartCoroutine != null) Trace.Lifecycle("Start", mb);
             try
@@ -706,7 +739,9 @@ namespace Unbound.Runtime
             s_LateUpdate.Clear();
             s_FixedUpdate.Clear();
             s_OnGUI.Clear();
+            s_OnGUISet.Clear();
             s_OnRenderObject.Clear();
+            s_OnRenderObjectSet.Clear();
             foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
             {
                 foreach (var c in go.m_Components)
@@ -717,8 +752,8 @@ namespace Unbound.Runtime
                     if (m.Update != null) s_Update.Add(mb, m.ExecutionOrder, seq, m.Update);
                     if (m.LateUpdate != null) s_LateUpdate.Add(mb, m.ExecutionOrder, seq, m.LateUpdate);
                     if (m.FixedUpdate != null) s_FixedUpdate.Add(mb, m.ExecutionOrder, seq, m.FixedUpdate);
-                    if (m.OnGUI != null && !IdentityLists.Contains(s_OnGUI, mb)) s_OnGUI.Add(mb);
-                    if (m.OnRenderObject != null && !IdentityLists.Contains(s_OnRenderObject, mb)) s_OnRenderObject.Add(mb);
+                    if (m.OnGUI != null && s_OnGUISet.Add(mb)) s_OnGUI.Add(mb);
+                    if (m.OnRenderObject != null && s_OnRenderObjectSet.Add(mb)) s_OnRenderObject.Add(mb);
                 }
             }
         }
@@ -731,8 +766,12 @@ namespace Unbound.Runtime
             s_LateUpdate.Clear();
             s_FixedUpdate.Clear();
             s_PendingStart.Clear();
+            s_PendingStartSet.Clear();
+            s_PendingStartRemoved = 0;
             s_OnGUI.Clear();
+            s_OnGUISet.Clear();
             s_OnRenderObject.Clear();
+            s_OnRenderObjectSet.Clear();
         }
 
         /// <summary>Drops every reference to behaviours from an unloading collectible game domain.</summary>
@@ -743,8 +782,12 @@ namespace Unbound.Runtime
             s_LateUpdate.RemoveDomain(oldContext);
             s_FixedUpdate.RemoveDomain(oldContext);
             s_PendingStart.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_PendingStartSet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_PendingStartRemoved = 0;
             s_OnGUI.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_OnGUISet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
             s_OnRenderObject.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_OnRenderObjectSet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
         }
 
         /// <summary>A message to every behaviour of the active objects, disabled ones too, in the

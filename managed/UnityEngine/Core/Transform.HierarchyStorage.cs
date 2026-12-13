@@ -107,6 +107,27 @@ namespace UnityEngine
             RebuildNativeHierarchy(total);
         }
 
+        /// <summary>Initializes subtree counts and reserved child slots without allocating a
+        /// temporary standalone native hierarchy header when the clone is about to be attached
+        /// directly into a parent's native hierarchy.</summary>
+        internal void InitializeHierarchyCountsOnly(bool allocated)
+        {
+            int total = InitializeHierarchyBranch();
+            if (Compat.TransformHierarchyStorageMeasured)
+            {
+                m_HierarchyCapacity = total;
+                m_AllocatedHierarchy = allocated;
+            }
+        }
+
+        internal int SubtreeNodeCount => m_SubtreeCount;
+
+        internal void EnsureNativeHierarchyAllocated()
+        {
+            if (m_Header == null)
+                InitializeHierarchyStorage(allocated: false);
+        }
+
         int InitializeHierarchyBranch()
         {
             m_ReservedChildSlots = m_Children.Count;

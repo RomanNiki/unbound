@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using Object = UnityEngine.Object;
 
@@ -7,24 +8,36 @@ namespace Unbound.Runtime
 {
     internal static class ObjectConstruction
     {
-        [ThreadStatic] static Request t_Request;
+        [ThreadStatic] static Object t_RequestInstance;
+        [ThreadStatic] static bool t_RequestConsumed;
 
         /// <summary>The loader is constructing an engine object it will read into: the object
         /// wakes once read, not in its constructor.</summary>
         [ThreadStatic] internal static bool Loading;
 
-        sealed class Request
+        sealed class ConstructorPlan
         {
-            internal readonly Object Instance;
-            internal bool Consumed;
-            internal Request(Object instance) { Instance = instance; }
+            internal readonly Action<object> RunCtor;
+            internal readonly bool IsOwnCtor;
+            internal readonly bool IsEngineComponentNonMono;
+
+            internal ConstructorPlan(Action<object> runCtor, bool isOwnCtor, bool isEngineComponentNonMono)
+            {
+                RunCtor = runCtor;
+                IsOwnCtor = isOwnCtor;
+                IsEngineComponentNonMono = isEngineComponentNonMono;
+            }
         }
+
+        // Ephemeron table so collectible game AssemblyLoadContexts unload without strong static roots.
+        static readonly ConditionalWeakTable<Type, ConstructorPlan> s_Plans = new ConditionalWeakTable<Type, ConstructorPlan>();
+
+        internal static void ClearCache() => s_Plans.Clear();
 
         internal static bool TakeBacking(Object instance)
         {
-            var request = t_Request;
-            if (request == null || request.Consumed || !ReferenceEquals(request.Instance, instance)) return false;
-            request.Consumed = true;
+            if (t_RequestConsumed || !ReferenceEquals(t_RequestInstance, instance)) return false;
+            t_RequestConsumed = true;
             return true;
         }
 
@@ -46,21 +59,38 @@ namespace Unbound.Runtime
             return null;
         }
 
+        static ConstructorPlan PlanFor(Type type)
+        {
+            if (s_Plans.TryGetValue(type, out var plan)) return plan;
+            var ctor = EngineConstructor(type)
+                ?? throw new MissingMethodException(type.FullName, ".ctor");
+            // Anonymous hosted DynamicMethod (no non-collectible owner Module) stays collectible.
+            var dm = new DynamicMethod(
+                "UnboundCtor_" + type.Name,
+                typeof(void),
+                new[] { typeof(object) },
+                restrictedSkipVisibility: true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Castclass, ctor.DeclaringType);
+            il.Emit(OpCodes.Call, ctor);
+            il.Emit(OpCodes.Ret);
+            var runCtor = (Action<object>)dm.CreateDelegate(typeof(Action<object>));
+            bool isOwn = ctor.DeclaringType == type;
+            bool isEngineNonMono = typeof(UnityEngine.Component).IsAssignableFrom(type)
+                && !typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(type);
+            plan = new ConstructorPlan(runCtor, isOwn, isEngineNonMono);
+            s_Plans.AddOrUpdate(type, plan);
+            return plan;
+        }
+
         /// <summary>An object of a class as the engine creates it (see <see cref="EngineConstructor"/>),
         /// without the uncreated-wrapper association of <see cref="CreateWithBacking"/>.</summary>
         internal static Object Create(Type type)
         {
-            var constructor = EngineConstructor(type) ?? throw new MissingMethodException(type.FullName, ".ctor");
-            if (constructor.DeclaringType == type) return (Object)Activator.CreateInstance(type, nonPublic: true);
+            var plan = PlanFor(type);
             var instance = (Object)RuntimeHelpers.GetUninitializedObject(type);
-            try
-            {
-                constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
-            }
-            catch (TargetInvocationException error)
-            {
-                throw error.InnerException ?? error;
-            }
+            plan.RunCtor(instance);
             return instance;
         }
 
@@ -79,39 +109,43 @@ namespace Unbound.Runtime
         {
             if (!Compat.UncreatedObjectWrappersMeasured)
                 return Create(type);
-            var constructor = EngineConstructor(type)
-                ?? throw new MissingMethodException(type.FullName, ".ctor");
+            var plan = PlanFor(type);
             // Associate this exact instance before its field initializers can construct
             // another wrapper, including one of the same type.
             var instance = (Object)RuntimeHelpers.GetUninitializedObject(type);
-            var previous = t_Request;
-            t_Request = new Request(instance);
+            var prevInstance = t_RequestInstance;
+            var prevConsumed = t_RequestConsumed;
+            t_RequestInstance = instance;
+            t_RequestConsumed = false;
             try
             {
                 if (catchConstructorException)
                 {
-                    var context = typeof(UnityEngine.Component).IsAssignableFrom(type)
-                        && !typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(type) ? null : type;
+                    var context = plan.IsEngineComponentNonMono ? null : type;
                     using var construction = MainThreadCheck.Construct(context, gameObjectName);
-                    constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
+                    plan.RunCtor(instance);
                 }
                 else
                 {
-                    constructor.Invoke(instance, BindingFlags.Default, binder: null, Array.Empty<object>(), culture: null);
+                    plan.RunCtor(instance);
                 }
                 return instance;
             }
-            catch (TargetInvocationException error)
+            catch (Exception error)
             {
                 if (!catchConstructorException)
-                    throw error.InnerException ?? error;
+                    throw;
                 // A constructor error is reported while the factory retains its object
                 // (defaultstate, 6000.0.71f1).
                 instance.PreserveCreationIdentity();
-                UnityEngine.Debug.LogException(error.InnerException ?? error);
+                UnityEngine.Debug.LogException(error);
                 return instance;
             }
-            finally { t_Request = previous; }
+            finally
+            {
+                t_RequestInstance = prevInstance;
+                t_RequestConsumed = prevConsumed;
+            }
         }
     }
 }
