@@ -183,6 +183,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                Undo.ClearAll();
                 rt.Release();
                 Object.DestroyImmediate(rt);
                 Object.DestroyImmediate(go);
