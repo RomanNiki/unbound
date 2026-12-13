@@ -337,4 +337,42 @@ public class FacadeGeneratorTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void RuntimeModuleTypesInUnityEditorNamespaceForwardToUnityEngineCoreModule()
+    {
+        Assert.Equal(UnityModules.ImplAssemblyName,
+            UnityModules.TargetAssemblyFor("UnityEngine.CoreModule", "UnityEditor.Experimental"));
+        Assert.Equal(UnityModules.ImplAssemblyName,
+            UnityModules.TargetAssemblyFor("UnityEngine.UnityAnalyticsCommonModule", "UnityEditor.Analytics"));
+        Assert.Equal(UnityModules.EditorImplAssemblyName,
+            UnityModules.TargetAssemblyFor("UnityEditor.CoreModule", "UnityEngine.LightTransport"));
+
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var unity = Path.Combine(root, "Managed", "UnityEngine");
+            var core = TestAssemblies.Compile(unity, "UnityEngine.CoreModule", """
+                namespace UnityEngine { public class Object {} }
+                namespace UnityEditor.Experimental { public class RenderSettings { public static bool useRadianceAmbientProbe { get; set; } } }
+                """);
+            TestAssemblies.Compile(unity, "UnityEngine", """
+                [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(UnityEngine.Object))]
+                [assembly: System.Runtime.CompilerServices.TypeForwardedTo(typeof(UnityEditor.Experimental.RenderSettings))]
+                """, core);
+
+            var report = FacadeGenerator.Generate(unity, Path.Combine(root, "facades"));
+            using var pe = new PEReader(File.OpenRead(Path.Combine(report.OutputDir, "UnityEngine.dll")));
+            var md = pe.GetMetadataReader();
+            var exported = md.ExportedTypes
+                .Select(h => md.GetExportedType(h))
+                .Single(t => md.GetString(t.Namespace) == "UnityEditor.Experimental" && md.GetString(t.Name) == "RenderSettings");
+            var targetRef = md.GetAssemblyReference((AssemblyReferenceHandle)exported.Implementation);
+            Assert.Equal(UnityModules.ImplAssemblyName, md.GetString(targetRef.Name));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

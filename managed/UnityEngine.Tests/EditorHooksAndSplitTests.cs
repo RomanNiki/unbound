@@ -17,30 +17,49 @@ namespace UnityEngine.Tests
     /// </summary>
     public class EditorHooksAndSplitTests
     {
-        static bool IsForbiddenInEngineNamespace(string ns)
-        {
-            if (string.IsNullOrEmpty(ns)) return false;
-            return ns == "UnityEditor"
+        static bool IsMcpNamespace(string ns) =>
+            !string.IsNullOrEmpty(ns) && (ns == "Unbound.Mcp" || ns.StartsWith("Unbound.Mcp.", StringComparison.Ordinal));
+
+        static bool IsEditorNamespace(string ns) =>
+            !string.IsNullOrEmpty(ns) && (
+                ns == "UnityEditor"
                 || ns.StartsWith("UnityEditor.", StringComparison.Ordinal)
                 || ns == "UnityEditorInternal"
-                || ns.StartsWith("UnityEditorInternal.", StringComparison.Ordinal)
-                || ns == "Unbound.Mcp"
-                || ns.StartsWith("Unbound.Mcp.", StringComparison.Ordinal);
-        }
+                || ns.StartsWith("UnityEditorInternal.", StringComparison.Ordinal));
+
+        static bool IsRuntimeModuleEditorStub(Type t) =>
+            t.IsDefined(typeof(Unbound.StubAttribute), inherit: false)
+            || (t.IsEnum && (t.Namespace == "UnityEditorInternal" || t.Namespace == "UnityEditor.Analytics"));
 
         [Fact]
-        public void UnityEngineCoreModule_ContainsNoEditorOrMcpTypes_AndNoReverseReferences()
+        public void UnityEngineCoreModule_ContainsNoHandWrittenEditorOrMcpTypes_AndNoReverseReferences()
         {
             var engineAsm = typeof(Object).Assembly;
+            var editorAsm = typeof(EditorApplication).Assembly;
             Assert.Equal("UnityEngine.CoreModule", engineAsm.GetName().Name);
 
-            var forbiddenTypes = engineAsm
+            var mcpTypes = engineAsm
                 .GetTypes()
-                .Where(t => IsForbiddenInEngineNamespace(t.Namespace))
+                .Where(t => IsMcpNamespace(t.Namespace))
                 .Select(t => t.FullName)
                 .OrderBy(n => n, StringComparer.Ordinal)
                 .ToArray();
-            Assert.Empty(forbiddenTypes);
+            Assert.Empty(mcpTypes);
+
+            var handWrittenEditorTypes = engineAsm
+                .GetTypes()
+                .Where(t => IsEditorNamespace(t.Namespace) && !IsRuntimeModuleEditorStub(t))
+                .Select(t => t.FullName)
+                .OrderBy(n => n, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Empty(handWrittenEditorTypes);
+
+            // Unity 6000.0 defines UnityEditor.Experimental.RenderSettings in UnityEngine.CoreModule
+            // (not UnityEditor.CoreModule); verify ownership and absence of any duplicate in Editor.
+            var expRenderSettings = engineAsm.GetType("UnityEditor.Experimental.RenderSettings");
+            Assert.NotNull(expRenderSettings);
+            Assert.Same(engineAsm, expRenderSettings.Assembly);
+            Assert.Null(editorAsm.GetType("UnityEditor.Experimental.RenderSettings"));
 
             var referencedNames = engineAsm
                 .GetReferencedAssemblies()
@@ -244,6 +263,28 @@ namespace UnityEngine.Tests
             {
                 Object.DestroyImmediate(res);
             }
+        }
+        [Fact]
+        public void WriteBakedFile_SignatureUsesNullableMainFileIdDefaultingToNull()
+        {
+            var ifaceMethod = typeof(IEditorHooks).GetMethod(nameof(IEditorHooks.WriteBakedFile));
+            Assert.NotNull(ifaceMethod);
+            var ifaceParam = ifaceMethod.GetParameters()[2];
+            Assert.Equal(typeof(long?), ifaceParam.ParameterType);
+            Assert.True(ifaceParam.HasDefaultValue);
+            Assert.Null(ifaceParam.DefaultValue);
+
+            var editorImplMethod = EditorHooks.Current.GetType().GetMethod(nameof(IEditorHooks.WriteBakedFile));
+            Assert.NotNull(editorImplMethod);
+            var editorParam = editorImplMethod.GetParameters()[2];
+            Assert.Equal(typeof(long?), editorParam.ParameterType);
+            Assert.True(editorParam.HasDefaultValue);
+            Assert.Null(editorParam.DefaultValue);
+
+            // Standalone fallback accepts omitted (null), explicit null, and explicit file ID cleanly.
+            Assert.Equal("", StandaloneEditorHooks.Instance.WriteBakedFile("Assets/Lightmap-0.exr", Array.Empty<byte>()));
+            Assert.Equal("", StandaloneEditorHooks.Instance.WriteBakedFile("Assets/Lightmap-0.exr", Array.Empty<byte>(), null));
+            Assert.Equal("", StandaloneEditorHooks.Instance.WriteBakedFile("Assets/LightingData.asset", Array.Empty<byte>(), 112000000L));
         }
     }
 }

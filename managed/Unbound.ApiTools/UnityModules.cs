@@ -41,13 +41,17 @@ public static class UnityModules
             ns == "UnityEditor" || ns.StartsWith("UnityEditor.", StringComparison.Ordinal) ||
             ns == "UnityEditorInternal" || ns.StartsWith("UnityEditorInternal.", StringComparison.Ordinal));
 
-    /// <summary>Whether a type owned by <paramref name="moduleName"/> in <paramref name="typeNamespace"/>
-    /// belongs in <see cref="EditorImplAssemblyName"/> rather than <see cref="ImplAssemblyName"/>.</summary>
-    public static bool IsEditorType(string moduleName, string? typeNamespace) =>
-        IsEditorModule(moduleName) || IsEditorNamespace(typeNamespace);
+    /// <summary>Whether a type owned by <paramref name="moduleName"/> belongs in
+    /// <see cref="EditorImplAssemblyName"/> rather than <see cref="ImplAssemblyName"/>. Follows
+    /// Unity's actual module ownership: types defined in <c>UnityEngine</c>/<c>UnityEngine.*</c>
+    /// (including <c>UnityEditor.Experimental.RenderSettings</c> in <c>UnityEngine.CoreModule</c>)
+    /// belong in <see cref="ImplAssemblyName"/>; types defined in <c>UnityEditor</c>/<c>UnityEditor.*</c>
+    /// and platform-extension modules belong in <see cref="EditorImplAssemblyName"/>.</summary>
+    public static bool IsEditorType(string moduleName, string? typeNamespace = null) =>
+        IsEditorModule(moduleName);
 
     /// <summary>The Unbound implementation assembly that owns a type from <paramref name="moduleName"/>.</summary>
-    public static string TargetAssemblyFor(string moduleName, string? typeNamespace) =>
+    public static string TargetAssemblyFor(string moduleName, string? typeNamespace = null) =>
         IsEditorType(moduleName, typeNamespace) ? EditorImplAssemblyName : ImplAssemblyName;
 
     /// <summary>Whether an assembly name is in Unity's engine/editor module namespace.</summary>
