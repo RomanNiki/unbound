@@ -61,6 +61,9 @@ static class FrameworkShims
         // NativeAOT strips ECMA-335 metadata tokens; URP VolumeComponent / PostProcessEffectSettings
         // sort fields by MemberInfo.MetadataToken.
         [("System.Reflection.MemberInfo", "get_MetadataToken")] = typeof(Unbound.FrameworkCompat).GetMethod(nameof(Unbound.FrameworkCompat.get_MetadataToken))!,
+        // Keep the pure type-forwarding UnityEngine facade discoverable in AppDomain.GetAssemblies()
+        // under NativeAOT so third-party plugins detecting UnityEngine.Application.platform succeed.
+        [("System.AppDomain", "GetAssemblies")] = typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.GetAssemblies))!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -73,6 +76,7 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),
         ("System.Reflection.MemberInfo", "get_MetadataToken"),
+        ("System.AppDomain", "GetAssemblies"),
         ("System.Object", "GetHashCode"),
         ("System.Reflection.Emit.ILGenerator", "Emit"),
         ("System.Reflection.Emit.ILGenerator", "EmitCall"),

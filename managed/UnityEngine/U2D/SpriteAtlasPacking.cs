@@ -268,6 +268,7 @@ namespace UnityEngine.U2D
             s_IndexedByTexture = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             s_IndexedTexturesByAtlas = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             s_IndexedV1Guids = new List<string>();
+            if (ProjectInfo.IsStandalonePlayer) return;
             var index = JsonSerializer.Deserialize<IndexJson>(Native.Call("sprite-atlases-index", "{}"), s_Options);
             if (index?.Atlases == null) return;
             foreach (var a in index.Atlases)

@@ -800,5 +800,51 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, (int)plugin.GetType("TypeProbe").GetMethod("MissingDllSuffixedAssemblyResolveCount").Invoke(null, null));
             });
         }
+
+        [Fact]
+        public void AppDomainGetAssembliesIncludesUnityEngineFacadeOnStandalonePlayer()
+        {
+            const string source = """
+                using System;
+                using System.Linq;
+                using System.Reflection;
+
+                public static class AppDomainProbe
+                {
+                    public static string DetectPlatformViaUnityEngineFacade()
+                    {
+                        var asm = AppDomain.CurrentDomain.GetAssemblies()
+                            .FirstOrDefault(a => a.GetName().Name == "UnityEngine");
+                        if (asm == null) return "MISSING";
+                        if (asm.GetTypes().Length != 0) return "NONEMPTY_TYPES";
+                        var appType = asm.GetType("UnityEngine.Application");
+                        var prop = appType?.GetProperty("platform", BindingFlags.Static | BindingFlags.Public);
+                        return prop?.GetValue(null)?.ToString() ?? "NULL";
+                    }
+                }
+                """;
+
+            var raw = Compile(source);
+            var redirected = FrameworkShims.RedirectForPlayer(raw);
+            Assert.NotSame(raw, redirected);
+
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            try
+            {
+                ProjectInfo.IsIosPlayer = true;
+                CollectibleContexts.Use(nameof(AppDomainGetAssembliesIncludesUnityEngineFacadeOnStandalonePlayer), context =>
+                {
+                    var plugin = context.LoadFromStream(new MemoryStream(redirected));
+                    var platform = (string)plugin.GetType("AppDomainProbe")
+                        .GetMethod("DetectPlatformViaUnityEngineFacade")
+                        .Invoke(null, null);
+                    Assert.Equal("IPhonePlayer", platform);
+                });
+            }
+            finally
+            {
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }
