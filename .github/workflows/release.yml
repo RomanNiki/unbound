@@ -38,7 +38,6 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_NOLOGO: '1'
-      UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
     steps:
       # tests/ holds the probe projects (over a gigabyte); the release build embeds its profile
       # tables from data/profiles/ and needs nothing under tests/ (verified by
@@ -122,7 +121,7 @@ jobs:
         id: unity-ref-cache
         uses: actions/cache@v4
         with:
-          path: ${{ env.UNBOUND_CACHE }}/editors
+          path: ${{ runner.temp }}/unbound-cache/editors
           key: unity-ref-${{ matrix.platform }}-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
 
       - name: Fetch Unity 6000.0 API reference
@@ -130,12 +129,14 @@ jobs:
         shell: bash
         env:
           UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
         run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
       - name: Fetch Unity 6000.0 API reference (Windows)
         if: runner.os == 'Windows' && steps.unity-ref-cache.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
           PYTHON: python
         run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
 
@@ -144,12 +145,14 @@ jobs:
         shell: bash
         env:
           UNBOUND_REQUIRE_API_REFERENCE: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
         run: cargo build --release --locked -p unbound
       - name: Build (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           UNBOUND_REQUIRE_API_REFERENCE: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
           PYTHON: python
         run: cargo build --release --locked -p unbound
 
