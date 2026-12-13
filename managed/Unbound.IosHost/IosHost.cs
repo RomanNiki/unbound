@@ -358,6 +358,7 @@ namespace Unbound.IosHost
                 ProjectInfo.PersistentDataPath = docsDir;
                 ProjectInfo.TemporaryCachePathOverride = cacheDir;
 
+                s_LastTargetFrameRate = int.MinValue;
                 if (metrics != null)
                 {
                     string sysVer = ReadUtf8(metrics->SystemVersionUtf8);
@@ -394,7 +395,6 @@ namespace Unbound.IosHost
                         (ScreenOrientation)metrics->ScreenOrientation);
                     CacheDisplayMetrics(w, h, metrics->ScreenDpi > 0f ? metrics->ScreenDpi : 326f, safeArea, metrics->ScreenOrientation, bootCutoutCount);
                     s_LastLowPowerMode = metrics->LowPowerMode != 0 ? 1 : 0;
-                    s_LastTargetFrameRate = int.MinValue;
                 }
 
                 // Ensure the `UnityEngine` type-forwarding facade is present in AppDomain.GetAssemblies()

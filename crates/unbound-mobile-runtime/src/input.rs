@@ -499,6 +499,19 @@ mod tests {
         );
         assert!(((y1 - y0) - 30.0).abs() < 1e-4);
 
+        // Non-zero view bounds origin (e.g. inset scroll/container bounds): local point subtracts origin
+        let (ox, oy) = logical_point_to_unity_pixels(
+            110.0, 220.0, 10.0, 20.0, 393.0, 852.0, 1179.0, 2556.0, 3.0,
+        );
+        assert!((ox - 300.0).abs() < 1e-4);
+        assert!((oy - (2556.0 - 600.0)).abs() < 1e-4);
+
+        // Fallback scale path when bounds_w / drawable_w are zero uses fallback_scale cleanly
+        let (sx, sy) =
+            logical_point_to_unity_pixels(50.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1334.0, 2.0);
+        assert!((sx - 100.0).abs() < 1e-4);
+        assert!((sy - (1334.0 - 200.0)).abs() < 1e-4);
+
         // Non-finite guard
         let (nx, ny) = logical_point_to_unity_pixels(
             f32::NAN,

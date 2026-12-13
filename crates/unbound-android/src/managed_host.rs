@@ -2582,6 +2582,9 @@ mod tests {
         assert_eq!(clamped, [0.0, 0.0, 1080.0, 1920.0]);
 
         // Round-trip via set_android_display_metrics + C-ABI getter.
+        let _guard = DISPLAY_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         set_android_display_metrics(420.0, 0, 118, 0, 63, 1, &[[490, 0, 590, 118]]);
         let mut dm = AndroidDisplayMetrics::default();
         assert_eq!(
@@ -2663,8 +2666,13 @@ mod tests {
         assert_eq!(utex_to_protocol_format(UtexFormat::Astc8x8, true), 50);
     }
 
+    static DISPLAY_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn android_display_metrics_version_and_orientation_rotation_flip_cleanly() {
+        let _guard = DISPLAY_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let before = unbound_android_display_metrics_version();
         set_android_display_metrics(420.0, 0, 128, 0, 48, 1, &[[492, 0, 610, 128]]);
         let after = unbound_android_display_metrics_version();

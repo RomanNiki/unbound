@@ -651,6 +651,20 @@ namespace UnityEngine.Tests
                 Input.BeginFrame(&f3);
                 Assert.Equal(new Vector3(800f, 1800f, 0f), Input.mousePosition);
                 Assert.Equal(Vector3.zero, Input.mousePositionDelta);
+
+                // Multi-touch primary handoff: finger 1 lifts while finger 2 stays held far away;
+                // mousePositionDelta must use finger 2's own deltaPosition instead of jumping (-600, -1400).
+                Time.s_FrameCount = 8;
+                var handoff = new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(800f, 1800f), rawPosition = new Vector2(800f, 1800f), phase = TouchPhase.Ended },
+                    new Touch { fingerId = 2, position = new Vector2(200f, 400f), rawPosition = new Vector2(195f, 390f), deltaPosition = new Vector2(5f, 10f), phase = TouchPhase.Moved },
+                };
+                Input.SetAndroidTouches(handoff);
+                var f4 = new FrameInput { ScreenWidth = 1080, ScreenHeight = 2400, MouseX = 200f, MouseY = 2000f, MouseButtons = 1u, PointerKnown = 1 };
+                Input.BeginFrame(&f4);
+                Assert.Equal(new Vector3(200f, 400f, 0f), Input.mousePosition);
+                Assert.Equal(new Vector3(5f, 10f, 0f), Input.mousePositionDelta);
             }
             finally
             {
