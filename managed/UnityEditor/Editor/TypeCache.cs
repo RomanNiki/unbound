@@ -264,8 +264,11 @@ namespace UnityEditor
                 if (t.IsEnum) continue;
                 var methods = t.GetMethods(Members);
                 for (int j = 0; j < methods.Length; j++)
-                    if (methods[j].IsDefined(attribute, false))
-                        (found ??= new List<MethodInfo>()).Add(methods[j]);
+                {
+                    var m = methods[j];
+                    if (m.IsDefined(attribute, false))
+                        (found ??= new List<MethodInfo>()).Add(m);
+                }
             }
             return found;
         }
@@ -277,8 +280,11 @@ namespace UnityEditor
             {
                 var fields = types[i].GetFields(Members);
                 for (int j = 0; j < fields.Length; j++)
-                    if (fields[j].IsDefined(attribute, false))
-                        (found ??= new List<FieldInfo>()).Add(fields[j]);
+                {
+                    var f = fields[j];
+                    if (f.IsDefined(attribute, false))
+                        (found ??= new List<FieldInfo>()).Add(f);
+                }
             }
             return found;
         }

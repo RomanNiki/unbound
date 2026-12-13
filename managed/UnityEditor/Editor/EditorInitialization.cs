@@ -60,14 +60,13 @@ namespace UnityEditor
             static AssemblyBucket ScanAssembly(Assembly assembly)
             {
                 var bucket = new AssemblyBucket();
-                var stubAttr = typeof(Unbound.StubAttribute);
                 var postprocessorBase = typeof(AssetPostprocessor);
                 var runtimeInitBase = typeof(RuntimeInitializeOnLoadMethodAttribute);
                 foreach (var type in TypesOf(assembly))
                 {
                     if (Has(type, InitializeOnLoad))
                         (bucket.InitTypes ??= new List<Type>()).Add(type);
-                    if (postprocessorBase.IsAssignableFrom(type) && type != postprocessorBase && !type.IsDefined(stubAttr, false))
+                    if (postprocessorBase.IsAssignableFrom(type) && type != postprocessorBase && !type.IsDefined(typeof(Unbound.StubAttribute), false))
                     {
                         if (!type.IsAbstract)
                             (bucket.PostprocessorTypes ??= new List<Type>()).Add(type);
