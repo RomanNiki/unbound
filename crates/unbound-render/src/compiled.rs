@@ -2260,7 +2260,15 @@ impl CompiledPrograms {
             match res {
                 #[cfg(feature = "runtime-shader-compile")]
                 crate::async_shader::AsyncResult::VariantGpuReady { key, gpu } => {
-                    if self.variant_cache.contains_key(&key) {
+                    if let Some(&existing_id) = self.variant_cache.get(&key) {
+                        if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
+                            if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
+                                existing_gpu.depthless = gpu.depthless;
+                            }
+                            for (pk, pipeline) in gpu.pipelines {
+                                existing_gpu.pipelines.entry(pk).or_insert(pipeline);
+                            }
+                        }
                         continue;
                     }
                     let canonical_key = crate::async_shader::VariantKey::new(
@@ -2271,6 +2279,14 @@ impl CompiledPrograms {
                     );
                     if let Some(&existing_id) = self.canonical_variants.get(&canonical_key) {
                         self.variant_cache.insert(key, existing_id);
+                        if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
+                            if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
+                                existing_gpu.depthless = gpu.depthless;
+                            }
+                            for (pk, pipeline) in gpu.pipelines {
+                                existing_gpu.pipelines.entry(pk).or_insert(pipeline);
+                            }
+                        }
                         continue;
                     }
                     let ptr_key = Arc::as_ptr(&gpu.program) as usize;
