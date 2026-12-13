@@ -461,127 +461,127 @@ struct FullResolution {
     resolve: Option<msaa::ResolveHistory>,
 }
 
-pub(super) struct GpuContext {
+struct GpuContext {
     /// The adapter the device was opened on (its formats as the backend stores them).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) adapter: wgpu::Adapter,
-    pub(super) device: wgpu::Device,
-    pub(super) queue: wgpu::Queue,
-    pub(super) pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
     /// The graphics device's projection, depth and target orientation (resolved at startup).
-    pub(super) conventions: DeviceConventions,
+    conventions: DeviceConventions,
     /// Whether a comparison binding may read a depth texture's stored depth where the texture's
     /// own state does not compare ([`resources::stored_depth_reads`]).
-    pub(super) stored_depth_reads: bool,
+    stored_depth_reads: bool,
     /// Whether comparing where texture state disables comparison should emit an unmeasured-device
     /// fallback warning ([`resources::warns_stored_depth_fallback`]).
-    pub(super) warn_stored_depth_fallback: bool,
+    warn_stored_depth_fallback: bool,
     /// True when the active backend is desktop OpenGL/EGL (enables scoped EGL context pinning).
-    pub(super) is_gles: bool,
+    is_gles: bool,
     /// True when the adapter supports `wgpu::DownlevelFlags::INDIRECT_EXECUTION` (draw/dispatch
     /// indirect buffers; false on downlevel adapters such as Apple2 iOS Simulator Metal).
-    pub(super) indirect_execution: bool,
+    indirect_execution: bool,
     /// True when the adapter supports `wgpu::DownlevelFlags::VIEW_FORMATS` (alternate sRGB views).
-    pub(super) view_formats_supported: bool,
+    view_formats_supported: bool,
     /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
     /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
     /// and unmeasured release families keep `mirror_compare`.
-    pub(super) vulkan_strict_shadow_compare: bool,
+    vulkan_strict_shadow_compare: bool,
     /// Native plugins' shared textures and callbacks (`plugins`).
-    pub(super) plugins: plugins::PluginState,
+    plugins: plugins::PluginState,
     /// The Vulkan device's plugin interface (None: plugins see OpenGL Core's, `plugins`).
     #[cfg(target_os = "linux")]
-    pub(super) vulkan_plugins: Option<plugins_vulkan::VulkanPlugins>,
+    vulkan_plugins: Option<plugins_vulkan::VulkanPlugins>,
     /// The Metal device's plugin interface (`plugins_metal`).
     #[cfg(target_os = "macos")]
-    pub(super) metal_plugins: Option<plugins_metal::MetalPlugins>,
+    metal_plugins: Option<plugins_metal::MetalPlugins>,
     /// Metal hardware GPU frame timing (`metal_timing`).
     #[cfg(target_os = "macos")]
-    pub(super) metal_timing: Option<metal_timing::MetalFrameTiming>,
+    metal_timing: Option<metal_timing::MetalFrameTiming>,
     /// Metal command-queue handle for GPU graphics fence completion signaling.
     #[cfg(target_os = "macos")]
-    pub(super) metal_fence_queue: Option<metal_timing::MetalFenceSignaler>,
+    metal_fence_queue: Option<metal_timing::MetalFenceSignaler>,
     /// Non-blocking Vulkan `TIMESTAMP_QUERY` GPU frame timing (`vulkan_timing`).
-    pub(super) vulkan_timing: Option<vulkan_timing::VulkanFrameTiming>,
+    vulkan_timing: Option<vulkan_timing::VulkanFrameTiming>,
     /// The Editor's Metal encoder over the current target exists: something was drawn into it
     /// since it was set, or a plugin's encoder was left begun, and no plugin ended it since
     /// (`plugins_metal`).
     #[cfg(target_os = "macos")]
-    pub(super) plugin_target_drawn: bool,
+    plugin_target_drawn: bool,
     /// Where a Metal plugin's next encoder goes: the current target until a plugin ends the
     /// encoder, then the screen until another target is set or drawn into (`plugins_metal`).
     #[cfg(target_os = "macos")]
-    pub(super) plugin_redirect: plugins_metal::Redirect,
+    plugin_redirect: plugins_metal::Redirect,
     /// The last frame (counted from 1) whose GPU work is done: plugins' `safeFrameNumber`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) frames_completed: Arc<std::sync::atomic::AtomicU64>,
+    frames_completed: Arc<std::sync::atomic::AtomicU64>,
     /// The current target's pass was drawing at a plugin event, or a plugin event ran inside it
     /// (until another command): where a Vulkan plugin event that does not care runs.
-    pub(super) plugin_pass_open: bool,
-    pub(super) fence_issued: u64,
-    pub(super) fence_completed: Arc<std::sync::atomic::AtomicU64>,
+    plugin_pass_open: bool,
+    fence_issued: u64,
+    fence_completed: Arc<std::sync::atomic::AtomicU64>,
     /// Total `submit_timed` queue submissions issued by this renderer.
-    pub(super) submit_count: u64,
+    submit_count: u64,
 }
 
-pub(super) struct ResourceTables {
-    pub(super) meshes: HashMap<u64, GpuMesh>,
-    pub(super) mesh_buffers: HashMap<(u64, u8), mesh_buffers::Binding>,
-    pub(super) mesh_buffer_meshes: rustc_hash::FxHashSet<u64>,
+struct ResourceTables {
+    meshes: HashMap<u64, GpuMesh>,
+    mesh_buffers: HashMap<(u64, u8), mesh_buffers::Binding>,
+    mesh_buffer_meshes: rustc_hash::FxHashSet<u64>,
     /// Reusable scratch buffer for packing mesh vertices into SoA sections without per-upload allocs.
-    pub(super) mesh_build_scratch: Vec<u8>,
+    mesh_build_scratch: Vec<u8>,
     /// Zeros standing in for channels 4..7 of meshes without them.
-    pub(super) zero_extra: Option<wgpu::Buffer>,
-    pub(super) textures: HashMap<u64, GpuTexture>,
+    zero_extra: Option<wgpu::Buffer>,
+    textures: HashMap<u64, GpuTexture>,
     /// The full-size allocations of dynamically scaled render textures while they are scaled,
     /// taken again back at full size: the Manual (6000.0, Dynamic resolution) says render
     /// targets are not reallocated, a scaled one using a portion of the full-resolution one;
     /// measured: a full-size image is whole again (tests/projects/nativegfx `dynres.content.*`).
     /// Scaled images are textures of their own here.
-    pub(super) full_resolution: HashMap<u64, FullResolution>,
-    pub(super) texture_mip_biases: HashMap<u64, f32>,
+    full_resolution: HashMap<u64, FullResolution>,
+    texture_mip_biases: HashMap<u64, f32>,
     /// Per texture, the most top mips the quality level's mipmap limit may drop, or (true) the
     /// mips a texture without a CPU copy dropped for good (absent: none).
-    pub(super) texture_mip_limits: HashMap<u64, (u32, bool)>,
+    texture_mip_limits: HashMap<u64, (u32, bool)>,
     /// `QualitySettings.globalTextureMipmapLimit` ([`Command::MipmapLimit`]).
-    pub(super) mipmap_limit: u32,
-    pub(super) defaults: HashMap<&'static str, GpuTexture>,
+    mipmap_limit: u32,
+    defaults: HashMap<&'static str, GpuTexture>,
     /// Default textures of other dimensions (cube, 3D, array): views by (dimension, default).
-    pub(super) dim_defaults: HashMap<(unbound_shaders::TextureDim, String), wgpu::TextureView>,
+    dim_defaults: HashMap<(unbound_shaders::TextureDim, String), wgpu::TextureView>,
     /// Far-plane depth textures (2D, cube) that unbound depth slots read.
-    pub(super) depth_default: [Option<wgpu::TextureView>; 2],
+    depth_default: [Option<wgpu::TextureView>; 2],
     /// Integer-texel slots' defaults (zeros): signed, unsigned.
-    pub(super) integer_defaults: [Option<wgpu::TextureView>; 2],
+    integer_defaults: [Option<wgpu::TextureView>; 2],
     /// [`Self::integer_array_default`]'s gray, bits and array view, by (signed, Linear color
     /// space).
-    pub(super) integer_array_defaults:
+    integer_array_defaults:
         HashMap<(bool, bool), (wgpu::TextureView, wgpu::TextureView, wgpu::TextureView)>,
-    pub(super) samplers: HashMap<SamplerKey, wgpu::Sampler>,
-    pub(super) materials: HashMap<u64, GpuMaterial>,
-    pub(super) buffers: HashMap<u64, compute::GpuBuffer>,
+    samplers: HashMap<SamplerKey, wgpu::Sampler>,
+    materials: HashMap<u64, GpuMaterial>,
+    buffers: HashMap<u64, compute::GpuBuffer>,
     /// Bound for a buffer a draw reads that nothing set: zeros.
-    pub(super) empty_storage: Option<wgpu::Buffer>,
+    empty_storage: Option<wgpu::Buffer>,
     /// QualitySettings.anisotropicFiltering: mode (0 off, 1 per texture, 2 forced), forced
     /// minimum, maximum level.
-    pub(super) anisotropy: [i32; 3],
-    pub(super) generation: u64,
-    pub(super) readback: readback::Staging,
-    pub(super) readback_hub: Arc<readback::AsyncReadbackHub>,
+    anisotropy: [i32; 3],
+    generation: u64,
+    readback: readback::Staging,
+    readback_hub: Arc<readback::AsyncReadbackHub>,
 }
 
-pub(super) struct ShaderAndBindingCache {
-    pub(super) resolver: Resolver,
-    pub(super) pipelines: Pipelines,
-    pub(super) compiled: compiled::CompiledPrograms,
+struct ShaderAndBindingCache {
+    resolver: Resolver,
+    pipelines: Pipelines,
+    compiled: compiled::CompiledPrograms,
     /// The error shader's program, compiled on first need.
-    pub(super) error_program: Option<unbound_shaders::Program>,
-    pub(super) mipmaps: mipmaps::Mipmaps,
-    pub(super) kernels: compute::KernelCache,
-    pub(super) compute_bindings: compute::BindingCache,
+    error_program: Option<unbound_shaders::Program>,
+    mipmaps: mipmaps::Mipmaps,
+    kernels: compute::KernelCache,
+    compute_bindings: compute::BindingCache,
     /// The pass writing a counter at a byte offset that is not a multiple of 4.
-    pub(super) unaligned_count: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
-    pub(super) framebuffer_resolve_layout: Option<wgpu::BindGroupLayout>,
-    pub(super) framebuffer_resolve_pipelines: HashMap<
+    unaligned_count: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    framebuffer_resolve_layout: Option<wgpu::BindGroupLayout>,
+    framebuffer_resolve_pipelines: HashMap<
         (
             wgpu::TextureFormat,
             wgpu::MetalPackedFormat,
@@ -589,248 +589,247 @@ pub(super) struct ShaderAndBindingCache {
         ),
         wgpu::RenderPipeline,
     >,
-    pub(super) framebuffer_resolve_groups: Vec<(wgpu::TextureView, bool, wgpu::BindGroup, u64)>,
+    framebuffer_resolve_groups: Vec<(wgpu::TextureView, bool, wgpu::BindGroup, u64)>,
     /// The pipelines (and their layouts) that copy a depth buffer into a float color texture:
     /// single-sample and multisampled.
-    pub(super) depth_copy_pipelines: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>;
+    depth_copy_pipelines: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>;
         CopyKind::COUNT * COPY_SAMPLE_CLASSES * 2],
     /// Raw 16-bit packed word reinterpretation pipelines, by `(source_packed, destination_packed,
     /// target_format, target_native_packed)`.
-    pub(super) packed_bits_pipelines: HashMap<
+    packed_bits_pipelines: HashMap<
         (u8, u8, wgpu::TextureFormat, wgpu::MetalPackedFormat),
         (wgpu::RenderPipeline, wgpu::BindGroupLayout),
     >,
     /// The `CopyDepth` pipelines, by (source multisampled, destination samples, per sample,
     /// format, resolve sample, rows mirrored).
-    pub(super) depth_blit_pipelines: HashMap<
+    depth_blit_pipelines: HashMap<
         (bool, u32, bool, wgpu::TextureFormat, u32, bool),
         (wgpu::RenderPipeline, wgpu::BindGroupLayout),
     >,
     /// Integer copies of float textures that integer slots read, by texture and signedness.
-    pub(super) bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
+    bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
     /// Main-texture bind groups of render targets' depth elements, by texture and color space,
     /// with the texture's generation they were made at (apart from its color's).
-    pub(super) depth_main_groups: HashMap<(u64, usize), (u64, wgpu::BindGroup)>,
+    depth_main_groups: HashMap<(u64, usize), (u64, wgpu::BindGroup)>,
     /// Cached program texture bind groups (group 1), keyed by program, color space, and resolved
     /// slot handles/generations/defaults; evicted on texture/sampler/anisotropy changes and
     /// retired after idle frames.
-    pub(super) program_texture_groups: hashbrown::HashMap<TextureGroupKey, (u64, wgpu::BindGroup)>,
+    program_texture_groups: hashbrown::HashMap<TextureGroupKey, (u64, wgpu::BindGroup)>,
     /// Cached program storage-buffer bind groups (group 3), keyed by program and resolved buffer
     /// handles; value is `(last_frame, missing_warned, bind_group)`. Evicted on buffer
     /// release/recreation and retired after idle frames.
-    pub(super) program_buffer_groups:
-        hashbrown::HashMap<BufferGroupKey, (u64, bool, wgpu::BindGroup)>,
+    program_buffer_groups: hashbrown::HashMap<BufferGroupKey, (u64, bool, wgpu::BindGroup)>,
     /// Per-program fast storage-buffer bind group cache for read-only programs without overrides.
-    pub(super) fast_buffer_bgs: rustc_hash::FxHashMap<u32, FastBufferBindGroup>,
+    fast_buffer_bgs: rustc_hash::FxHashMap<u32, FastBufferBindGroup>,
     /// Monotonic epoch bumped on any texture/sampler/anisotropy/eviction change invalidating
     /// material fast-path texture bind groups.
-    pub(super) texture_group_epoch: u64,
+    texture_group_epoch: u64,
     /// Monotonic epoch bumped whenever any buffer is released or recreated.
-    pub(super) buffer_group_epoch: u64,
+    buffer_group_epoch: u64,
 }
 
-pub(super) struct RenderTargetState {
+struct RenderTargetState {
     /// The screen's ring of targets and the one this frame draws into.
-    pub(super) screens: [Option<ScreenTarget>; 4],
-    pub(super) screen_slot: usize,
-    pub(super) prev_screen_slot: Option<usize>,
-    pub(super) last_scene_slot: Option<usize>,
-    pub(super) last_game_slot: Option<usize>,
-    pub(super) screen_size: (u32, u32),
+    screens: [Option<ScreenTarget>; 4],
+    screen_slot: usize,
+    prev_screen_slot: Option<usize>,
+    last_scene_slot: Option<usize>,
+    last_game_slot: Option<usize>,
+    screen_size: (u32, u32),
     /// The screen has been drawn into this frame.
-    pub(super) screen_touched: bool,
+    screen_touched: bool,
     /// The current unflushed pending batch contains a pass targeting the screen.
-    pub(super) screen_in_pending_batch: bool,
+    screen_in_pending_batch: bool,
     /// The render texture standing for the screen while a screen camera draws (0: none).
-    pub(super) screen_stand_in: u64,
+    screen_stand_in: u64,
     /// The current target's color and depth handles (`SetTarget`).
-    pub(super) target_handles: (u64, u64),
+    target_handles: (u64, u64),
     /// Extra MRT color handles currently bound alongside `target_handles`.
-    pub(super) target_extra_handles: Vec<u64>,
+    target_extra_handles: Vec<u64>,
     /// Monotonic counter bumped whenever the active render target changes (`drawn_into` check).
-    pub(super) target_generation: u64,
+    target_generation: u64,
     /// Snapshot of state under which `self.state.target` was last resolved so redundant
     /// `SetTarget` commands to the same target skip re-resolution and `camera_revision` churn.
-    pub(super) target_resolved_generation: u64,
-    pub(super) target_resolved_color_space: i32,
-    pub(super) target_resolved_no_srgb_write: bool,
-    pub(super) target_resolved_gamma_framebuffer_srgb: bool,
-    pub(super) target_resolved_screen_slot: usize,
-    pub(super) target_resolved_screen_size: (u32, u32),
-    pub(super) target_resolved_stand_in: u64,
+    target_resolved_generation: u64,
+    target_resolved_color_space: i32,
+    target_resolved_no_srgb_write: bool,
+    target_resolved_gamma_framebuffer_srgb: bool,
+    target_resolved_screen_slot: usize,
+    target_resolved_screen_size: (u32, u32),
+    target_resolved_stand_in: u64,
     /// `(batch_id, target_generation)` already marked by [`Self::mark_active_target_textures`].
-    pub(super) active_target_marked: (u64, u64),
-    pub(super) pending_mips: HashMap<wgpu::Texture, (wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
+    active_target_marked: (u64, u64),
+    pending_mips: HashMap<wgpu::Texture, (wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
     /// Packed targets drawn into since their texels were last packed (`mark_packed`): by
     /// texture, mip and layer, their size and kind.
-    pub(super) pending_packed: HashMap<(wgpu::Texture, u32, u32), (wgpu::Extent3d, CopyKind)>,
-    pub(super) resolve_history: HashMap<wgpu::Texture, msaa::ResolveHistory>,
-    pub(super) resolve_targets: msaa::ResolveTargets,
-    pub(super) framebuffer_dirty: bool,
+    pending_packed: HashMap<(wgpu::Texture, u32, u32), (wgpu::Extent3d, CopyKind)>,
+    resolve_history: HashMap<wgpu::Texture, msaa::ResolveHistory>,
+    resolve_targets: msaa::ResolveTargets,
+    framebuffer_dirty: bool,
     /// The render target with a depth copy being drawn into (a depth-only one, or one whose depth
     /// element draws sample), tracked so plugins can flush its depth copy when needed.
-    pub(super) depth_target: Option<u64>,
+    depth_target: Option<u64>,
     /// [`Self::repack_texture`]'s textures and views, oldest first, with last-used frame.
-    pub(super) repack_textures: Vec<(RepackTexture, u64)>,
+    repack_textures: Vec<(RepackTexture, u64)>,
     /// The copy each such texture is sampled through, by handle, with last-used frame.
-    pub(super) feedback_copies: HashMap<u64, (wgpu::Texture, wgpu::MetalPackedFormat, u64)>,
+    feedback_copies: HashMap<u64, (wgpu::Texture, wgpu::MetalPackedFormat, u64)>,
     /// `GrabPass` textures by name and storage, and the named ones grabbed in this camera's
     /// render.
-    pub(super) grabs: GrabSlots,
+    grabs: GrabSlots,
     /// Last frame each grab texture handle was touched (for idle VRAM eviction).
-    pub(super) grab_last_frame: HashMap<u64, u64>,
-    pub(super) grabbed: HashSet<String>,
-    pub(super) color_space: i32,
+    grab_last_frame: HashMap<u64, u64>,
+    grabbed: HashSet<String>,
+    color_space: i32,
     /// Pipeline-level default `unity_RenderingLayer.x` bitmask (`0` Built-in RP, `1` SRP).
-    pub(super) default_rendering_layer: u32,
+    default_rendering_layer: u32,
 }
 
-pub(super) struct DrawBatchAndStagingState {
+struct DrawBatchAndStagingState {
     /// Unsubmitted GPU operations accumulated across mid-frame `execute` and resource `apply`
     /// calls until `Command::EndFrame` or a genuine synchronization/hazard boundary. Also keeps
     /// consecutive draws into native Metal 16-bit packed targets in one render pass encoder
     /// (`tests/projects/samplerstates`).
-    pub(super) deferred_passes: Vec<Op>,
+    deferred_passes: Vec<Op>,
     /// Recycled `Vec<Op>` backing each submission to avoid per-frame reallocation.
-    pub(super) passes_scratch: Vec<Op>,
+    passes_scratch: Vec<Op>,
     /// FIFO pool of cleared `Pass::items` vectors reused across frames so pass `i` keeps its capacity.
-    pub(super) pass_item_pool: VecDeque<Vec<PassItem>>,
-    pub(super) deferred_open: bool,
+    pass_item_pool: VecDeque<Vec<PassItem>>,
+    deferred_open: bool,
     /// Coalesced CPU-to-GPU buffer upload bytes uploaded once per `encode()` and copied into
     /// destination buffers via `Op::StageCopy` for in-batch buffer-write hazards.
-    pub(super) staging_uploads: Vec<u8>,
+    staging_uploads: Vec<u8>,
     /// Coalesced pre-pass CPU-to-GPU buffer upload bytes (non-hazard buffer/counter writes and
     /// compute shader uniform blocks) copied at the top of `encode()`'s `CommandEncoder`.
-    pub(super) pre_stage_uploads: Vec<u8>,
+    pre_stage_uploads: Vec<u8>,
     /// Pre-pass copies referencing [`Self::pre_stage_uploads`].
-    pub(super) pre_stage_copies: Vec<StageCopy>,
+    pre_stage_copies: Vec<StageCopy>,
     /// Directly mapped staging chunks for zero-double-copy mesh uploads.
-    pub(super) pre_stage_direct_chunks: Vec<DirectPreStageChunk>,
+    pre_stage_direct_chunks: Vec<DirectPreStageChunk>,
     /// Pre-pass copies referencing [`Self::pre_stage_direct_chunks`].
-    pub(super) pre_stage_direct_copies: Vec<DirectPreStageCopy>,
+    pre_stage_direct_copies: Vec<DirectPreStageCopy>,
     /// Total bytes written across [`Self::pre_stage_direct_chunks`] in the current batch.
-    pub(super) pre_stage_direct_bytes: usize,
+    pre_stage_direct_bytes: usize,
     /// Buffer handles written by pending [`Self::pre_stage_copies`] so oversized direct writes
     /// flush ahead of them to preserve exact command-stream order.
-    pub(super) pre_stage_buffer_handles: rustc_hash::FxHashSet<u64>,
+    pre_stage_buffer_handles: rustc_hash::FxHashSet<u64>,
     /// Reusable `MAP_WRITE | COPY_SRC` staging ring backing all per-submission uploads.
-    pub(super) staging_ring: staging::StagingRing,
+    staging_ring: staging::StagingRing,
     /// Last frame where staging upload scratch exceeded [`STAGING_HIGH_WATER_BYTES`].
-    pub(super) staging_high_water_frame: u64,
+    staging_high_water_frame: u64,
     /// Mesh handles referenced by unsubmitted ops in `deferred_passes`.
-    pub(super) pending_mesh_handles: rustc_hash::FxHashSet<u64>,
-    pub(super) last_pending_mesh: u64,
+    pending_mesh_handles: rustc_hash::FxHashSet<u64>,
+    last_pending_mesh: u64,
     /// Texture handles referenced by unsubmitted ops in `deferred_passes`.
-    pub(super) pending_texture_handles: rustc_hash::FxHashSet<u64>,
+    pending_texture_handles: rustc_hash::FxHashSet<u64>,
     /// Underlying GPU texture storages referenced by deferred `Op::Mips` / `Op::Copy` /
     /// `auto_mips` passes (covers cross-batch `pending_mips` and MSAA resolve drains).
-    pub(super) pending_texture_storage: rustc_hash::FxHashSet<wgpu::Texture>,
+    pending_texture_storage: rustc_hash::FxHashSet<wgpu::Texture>,
     /// Buffer handles referenced by unsubmitted ops in `deferred_passes`.
-    pub(super) pending_buffer_handles: rustc_hash::FxHashSet<u64>,
+    pending_buffer_handles: rustc_hash::FxHashSet<u64>,
     /// Depth copies the dispatch being planned needs updated before it.
-    pub(super) dispatch_fills: Vec<u64>,
+    dispatch_fills: Vec<u64>,
     /// Copies the pass being planned needs before it (integer copies of its textures).
-    pub(super) pre_draw: Vec<DepthCopy>,
+    pre_draw: Vec<DepthCopy>,
     /// Copies of the textures the draw being planned samples while it draws into them
     /// ([`Self::feedback_view`]), made before it.
-    pub(super) pre_copies: Vec<Copy>,
+    pre_copies: Vec<Copy>,
     /// Render targets whose depth element the draw being planned samples, and whether their depth
     /// copy must be brought up to date before it (made just now, or the current target's).
-    pub(super) depth_reads: HashMap<u64, bool>,
+    depth_reads: HashMap<u64, bool>,
     /// Reusable scratch buffers for zero-allocation bind group cache lookups and draw planning.
-    pub(super) texture_slot_scratch: Vec<TextureSlotKey>,
-    pub(super) texture_override_scratch: Vec<usize>,
-    pub(super) buffer_slot_scratch: Vec<BufferSlotKey>,
-    pub(super) planned_scratch: Vec<Planned>,
+    texture_slot_scratch: Vec<TextureSlotKey>,
+    texture_override_scratch: Vec<usize>,
+    buffer_slot_scratch: Vec<BufferSlotKey>,
+    planned_scratch: Vec<Planned>,
     /// Reusable per-draw scratch buffer of `(pass_index, source)` (0=forward, 1=all, 2=explicit_all).
-    pub(super) pass_indices_scratch: Vec<(usize, u8)>,
+    pass_indices_scratch: Vec<(usize, u8)>,
     /// Reusable override scratch buffer for GPU instanced fallback replay with per-instance props.
-    pub(super) instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
+    instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
     /// Per-batch 1-entry cache of `scan_draw_properties` keyed by `draw.properties` arena range
     /// `(start, len)`, invalidated at the start of each `execute()` call.
-    pub(super) last_prop_summary: Option<((u32, u32), DrawPropertySummary)>,
+    last_prop_summary: Option<((u32, u32), DrawPropertySummary)>,
     /// Monotonic counter bumped on each `reset_pending_batch` for once-per-batch texture marking.
-    pub(super) batch_id: u64,
-    pub(super) draw_buffer: Option<wgpu::Buffer>,
+    batch_id: u64,
+    draw_buffer: Option<wgpu::Buffer>,
     /// Monotonic generation incremented whenever `draw_buffer` is allocated or resized.
-    pub(super) draw_buffer_gen: u64,
-    pub(super) indirect_args: IndirectArgsPool,
-    pub(super) draw_bind_group: Option<wgpu::BindGroup>,
-    pub(super) uniforms: Vec<DrawUniform>,
+    draw_buffer_gen: u64,
+    indirect_args: IndirectArgsPool,
+    draw_bind_group: Option<wgpu::BindGroup>,
+    uniforms: Vec<DrawUniform>,
     /// Cached offset of the white `[1.0; 4]` per-draw color uniform slot for the current batch.
-    pub(super) white_draw_uniform: Option<u32>,
+    white_draw_uniform: Option<u32>,
     /// Deduplicated non-white per-draw color uniform slots for compiled draws in the current batch.
-    pub(super) draw_color_uniforms: rustc_hash::FxHashMap<[u32; 4], u32>,
+    draw_color_uniforms: rustc_hash::FxHashMap<[u32; 4], u32>,
 }
 
-pub(super) struct ShaderGlobalState {
+struct ShaderGlobalState {
     /// Pre-interned frequently checked property names.
-    pub(super) known_props: KnownProps,
+    known_props: KnownProps,
     /// Global shader properties and keywords (`Shader.SetGlobal*`, `Shader.EnableKeyword`).
-    pub(super) globals: Arc<Vec<(PropName, owned::PropertyValue)>>,
+    globals: Arc<Vec<(PropName, owned::PropertyValue)>>,
     /// Where each global property is (rebuilt when the list grows or shrinks).
-    pub(super) globals_index: owned::NameIndex,
+    globals_index: owned::NameIndex,
     /// Monotonic revision incremented whenever `globals` changes.
-    pub(super) globals_revision: u64,
+    globals_revision: u64,
     /// `globals_revision` at which `globals_index` was last refreshed.
-    pub(super) globals_index_revision: u64,
+    globals_index_revision: u64,
     /// Monotonic revision incremented only when a global `PropertyValue::Texture` changes.
-    pub(super) global_textures_revision: u64,
+    global_textures_revision: u64,
     /// Global `PropertyValue::Buffer` entries mirrored from `globals` for O(1) constant/storage
     /// buffer lookups without scanning all globals.
-    pub(super) global_buffers: rustc_hash::FxHashMap<PropName, u64>,
+    global_buffers: rustc_hash::FxHashMap<PropName, u64>,
     /// Monotonic revision incremented only when a global `PropertyValue::Buffer` changes.
-    pub(super) global_buffers_revision: u64,
+    global_buffers_revision: u64,
     /// Number of live `GpuBuffer`s with CPU shadow storage (`buffer::CONSTANT`).
-    pub(super) shadow_buffer_count: usize,
+    shadow_buffer_count: usize,
     /// True when at least one buffer currently bound in `global_buffers` has CPU shadow storage.
-    pub(super) has_global_shadow_buffer: bool,
+    has_global_shadow_buffer: bool,
     /// Active random-write render texture handles bound at UAV registers `0..8` (0 when unbound
     /// or holding a buffer), mirrored from `globals` to keep per-draw checks allocation-free.
-    pub(super) uav_textures: [u64; 8],
-    pub(super) keywords: Vec<PropName>,
+    uav_textures: [u64; 8],
+    keywords: Vec<PropName>,
     /// Reusable scratch buffer for sorting active global keywords before cache lookup.
-    pub(super) keyword_scratch: Vec<PropName>,
+    keyword_scratch: Vec<PropName>,
     /// An id of the global keyword set (equal sets, equal ids): what variants are cached by.
-    pub(super) keyword_set: u32,
-    pub(super) keyword_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
+    keyword_set: u32,
+    keyword_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
     /// The `LightMode` tags of tagged-pass draws (renderer lists) and their interned set id.
-    pub(super) pass_tags: Vec<PropName>,
-    pub(super) pass_tags_id: u32,
-    pub(super) pass_tags_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
+    pass_tags: Vec<PropName>,
+    pass_tags_id: u32,
+    pass_tags_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
     /// Monotonic revision bumped whenever camera matrices, target size/flip, or frame time changes.
-    pub(super) camera_revision: u64,
+    camera_revision: u64,
     /// Bit pattern of the last frame time observed by `execute()` for `camera_revision`.
-    pub(super) last_camera_time_bits: u32,
+    last_camera_time_bits: u32,
 }
 
-pub(super) struct FramePresentationAndTelemetry {
-    pub(super) frame_number: u64,
-    pub(super) presented: Arc<Mutex<Option<Presented>>>,
-    pub(super) presented_scene: Option<Arc<Mutex<Option<Presented>>>>,
-    pub(super) presented_game: Option<Arc<Mutex<Option<Presented>>>>,
-    pub(super) fixed_game_view: bool,
-    pub(super) frame_is_scene_view: bool,
-    pub(super) frame_stats: crate::RenderStats,
-    pub(super) frame_started: Instant,
-    pub(super) started: Instant,
-    pub(super) warned: rustc_hash::FxHashSet<WarnKey>,
+struct FramePresentationAndTelemetry {
+    frame_number: u64,
+    presented: Arc<Mutex<Option<Presented>>>,
+    presented_scene: Option<Arc<Mutex<Option<Presented>>>>,
+    presented_game: Option<Arc<Mutex<Option<Presented>>>>,
+    fixed_game_view: bool,
+    frame_is_scene_view: bool,
+    frame_stats: crate::RenderStats,
+    frame_started: Instant,
+    started: Instant,
+    warned: rustc_hash::FxHashSet<WarnKey>,
     /// Whether the instances an instance multiplier adds to mesh instancing were warned of
     /// (`multiplied_instances`), and those it does not add past a native batch.
-    pub(super) multiplied_instances_warned: bool,
-    pub(super) multiplied_past_batch_warned: bool,
-    pub(super) traced_frames: u64,
+    multiplied_instances_warned: bool,
+    multiplied_past_batch_warned: bool,
+    traced_frames: u64,
 }
 
 pub struct UnityRenderer {
-    pub(super) gpu: GpuContext,
-    pub(super) resources: ResourceTables,
-    pub(super) shaders: ShaderAndBindingCache,
-    pub(super) targets: RenderTargetState,
-    pub(super) batch: DrawBatchAndStagingState,
-    pub(super) shader_state: ShaderGlobalState,
-    pub(super) frame: FramePresentationAndTelemetry,
-    pub(super) state: State,
+    gpu: GpuContext,
+    resources: ResourceTables,
+    shaders: ShaderAndBindingCache,
+    targets: RenderTargetState,
+    batch: DrawBatchAndStagingState,
+    shader_state: ShaderGlobalState,
+    frame: FramePresentationAndTelemetry,
+    state: State,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

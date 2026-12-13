@@ -11,8 +11,10 @@ mod uniform_eval;
 mod uniform_push;
 
 use bindings::*;
+#[cfg(feature = "runtime-shader-compile")]
+pub(crate) use pipeline::build_program_gpu;
+pub(crate) use pipeline::build_render_pipeline_for_program;
 use pipeline::*;
-pub(crate) use pipeline::{build_program_gpu, build_render_pipeline_for_program};
 pub use uniform_eval::MaterialBlock;
 pub(crate) use uniform_eval::inverse;
 use uniform_eval::*;
