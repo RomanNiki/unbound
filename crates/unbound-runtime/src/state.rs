@@ -989,9 +989,7 @@ impl RuntimeState {
                 baked: false,
             })
             .collect();
-        let shaders_in_requests = requests.iter().any(|r| is_shader_source_path(&r.path));
         let results = self.import_paths(&requests);
-        self.sync_shader_sources_after_refresh(shaders_in_requests);
         requests
             .iter()
             .zip(results)
@@ -1043,9 +1041,12 @@ impl RuntimeState {
                 baked: false,
             })
             .collect();
-        let shaders_in_requests = requests.iter().any(|r| is_shader_source_path(&r.path));
         let results = self.import_paths(&requests);
-        self.sync_shader_sources_after_refresh(shaders_in_requests);
+        let shaders_invalidated = requests
+            .iter()
+            .zip(&results)
+            .any(|(req, res)| res.get("error").is_none() && is_shader_source_path(&req.path));
+        self.sync_shader_sources_after_refresh(shaders_invalidated);
         let gone: HashMap<&str, Guid> = gone
             .iter()
             .map(|asset| (asset.path.as_str(), asset.guid))

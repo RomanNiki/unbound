@@ -682,12 +682,7 @@ impl EditorApp {
         let game_vp_px = self
             .state
             .game_viewport_rect
-            .map(|r| {
-                self.state
-                    .game_aspect
-                    .fixed_resolution()
-                    .unwrap_or_else(|| compute_viewport_routing_rect(r, ppp).1)
-            })
+            .map(|r| self.game_viewport_size_px(r, ppp))
             .unwrap_or((0, 0));
         let scene_vp_px = self
             .state
@@ -1806,12 +1801,7 @@ impl EditorOverlay for EditorApp {
         let game_desired = self
             .state
             .game_viewport_rect
-            .map(|r| {
-                self.state
-                    .game_aspect
-                    .fixed_resolution()
-                    .unwrap_or_else(|| compute_viewport_routing_rect(r, ppp).1)
-            })
+            .map(|r| self.game_viewport_size_px(r, ppp))
             .unwrap_or_else(|| {
                 if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
                     ctx.game_frame_size
@@ -1900,6 +1890,13 @@ impl EditorOverlay for EditorApp {
 }
 
 impl EditorApp {
+    fn game_viewport_size_px(&self, rect: egui::Rect, ppp: f32) -> (u32, u32) {
+        self.state
+            .game_aspect
+            .fixed_resolution()
+            .unwrap_or_else(|| compute_viewport_routing_rect(rect, ppp).1)
+    }
+
     pub(crate) fn compute_viewport_routing(
         &self,
         ppp: f32,
@@ -1958,10 +1955,7 @@ impl EditorApp {
             || self.state.active_viewport_kind == ActiveViewportKind::Game;
         let vp_size_px = if game_size_is_primary && self.state.game_viewport_rect.is_some() {
             let r = self.state.game_viewport_rect.expect("checked above");
-            self.state
-                .game_aspect
-                .fixed_resolution()
-                .unwrap_or_else(|| compute_viewport_routing_rect(r, ppp).1)
+            self.game_viewport_size_px(r, ppp)
         } else if let Some(r) = size_rect {
             compute_viewport_routing_rect(r, ppp).1
         } else {

@@ -784,6 +784,7 @@ impl CompiledPrograms {
         self.failed.clear();
         self.failed_pipelines.clear();
         self.cyan_placeholder = None;
+        self.caches.clear();
         self.used_mask.clear();
         self.used_list.clear();
     }

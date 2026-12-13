@@ -1409,6 +1409,7 @@ impl UnityRenderer {
     /// and re-resolves all live GPU materials so newly imported or modified shaders take effect
     /// immediately without restarting the process.
     pub fn invalidate_shaders(&mut self) {
+        self.flush_deferred();
         self.shaders.resolver.reload_shaders();
         self.shaders.compiled.invalidate_shaders();
         self.shaders.error_program = None;

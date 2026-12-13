@@ -168,7 +168,6 @@ namespace UnityEngine
                 if (!isRootCanvas || value <= 0f) return;
                 if (Mathf.Approximately(m_ScaleFactor, value)) return;
                 m_ScaleFactor = value;
-                CanvasSystem.DriveRootRect(this);
                 CanvasSystem.MarkLayoutDirty(this);
                 UiMessages.DimensionsChanged((RectTransform)transform);
             }
