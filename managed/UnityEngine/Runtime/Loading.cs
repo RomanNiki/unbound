@@ -1389,11 +1389,123 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<string, LoadedFile> s_Files = new Dictionary<string, LoadedFile>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<(string, long), Object> s_Objects = new Dictionary<(string, long), Object>();
+        // O(1) reverse index of s_Objects keyed by Object.m_InstanceID (matching Object.CompareBaseObjects
+        // semantics, including reload wrappers that share an instance ID). Rare multi-key aliases sharing an
+        // instance ID (e.g. secondary fileID aliases) spill into s_LocationIdCollisions.
+        static readonly Dictionary<int, (string Guid, long FileId)> s_LocationsById = new Dictionary<int, (string, long)>();
+        static readonly Dictionary<int, List<(string Guid, long FileId)>> s_LocationIdCollisions = new Dictionary<int, List<(string, long)>>();
+
+        static void LinkObjectLocationId(int id, (string Guid, long FileId) key)
+        {
+            if (!s_LocationsById.TryGetValue(id, out var existing))
+            {
+                s_LocationsById[id] = key;
+                return;
+            }
+            if (existing.FileId == key.FileId && string.Equals(existing.Guid, key.Guid, StringComparison.Ordinal))
+                return;
+            if (!s_LocationIdCollisions.TryGetValue(id, out var list))
+                s_LocationIdCollisions[id] = list = new List<(string, long)>(2);
+            for (int i = 0; i < list.Count; i++)
+                if (list[i].FileId == key.FileId && string.Equals(list[i].Guid, key.Guid, StringComparison.Ordinal))
+                    return;
+            list.Add(key);
+        }
+
+        static void UnlinkObjectLocationId(int id, (string Guid, long FileId) key)
+        {
+            if (s_LocationsById.TryGetValue(id, out var existing)
+                && existing.FileId == key.FileId
+                && string.Equals(existing.Guid, key.Guid, StringComparison.Ordinal))
+            {
+                if (s_LocationIdCollisions.TryGetValue(id, out var list) && list.Count > 0)
+                {
+                    s_LocationsById[id] = list[0];
+                    list.RemoveAt(0);
+                    if (list.Count == 0) s_LocationIdCollisions.Remove(id);
+                }
+                else
+                {
+                    s_LocationsById.Remove(id);
+                }
+                return;
+            }
+            if (s_LocationIdCollisions.TryGetValue(id, out var collisions))
+            {
+                for (int i = 0; i < collisions.Count; i++)
+                {
+                    if (collisions[i].FileId == key.FileId && string.Equals(collisions[i].Guid, key.Guid, StringComparison.Ordinal))
+                    {
+                        collisions.RemoveAt(i);
+                        if (collisions.Count == 0) s_LocationIdCollisions.Remove(id);
+                        return;
+                    }
+                }
+            }
+        }
+
+        static void SetCachedObject((string Guid, long FileId) key, Object obj)
+        {
+            if (s_Objects.TryGetValue(key, out var prev) && (object)prev != null)
+            {
+                if ((object)obj != null && prev.m_InstanceID == obj.m_InstanceID)
+                {
+                    s_Objects[key] = obj;
+                    return;
+                }
+                UnlinkObjectLocationId(prev.m_InstanceID, key);
+            }
+            if ((object)obj == null)
+            {
+                s_Objects.Remove(key);
+                return;
+            }
+            s_Objects[key] = obj;
+            LinkObjectLocationId(obj.m_InstanceID, key);
+        }
+
+        static void RemoveCachedObject((string Guid, long FileId) key)
+        {
+            if (s_Objects.Remove(key, out var prev) && (object)prev != null)
+                UnlinkObjectLocationId(prev.m_InstanceID, key);
+        }
+
+        static void ClearCachedObjects()
+        {
+            s_Objects.Clear();
+            s_LocationsById.Clear();
+            s_LocationIdCollisions.Clear();
+        }
+
+        internal static void OnObjectIdReassigned(Object obj, int oldId, int newId)
+        {
+            if ((object)obj == null || oldId == newId) return;
+            if (!s_LocationsById.TryGetValue(oldId, out var primary)) return;
+            List<(string Guid, long FileId)> toMove = null;
+            if (s_Objects.TryGetValue(primary, out var pObj) && ReferenceEquals(pObj, obj))
+                (toMove ??= new List<(string, long)>(1)).Add(primary);
+            if (s_LocationIdCollisions.TryGetValue(oldId, out var collisions))
+            {
+                for (int i = 0; i < collisions.Count; i++)
+                {
+                    var k = collisions[i];
+                    if (s_Objects.TryGetValue(k, out var cObj) && ReferenceEquals(cObj, obj))
+                        (toMove ??= new List<(string, long)>(2)).Add(k);
+                }
+            }
+            if (toMove == null) return;
+            for (int i = 0; i < toMove.Count; i++)
+            {
+                var k = toMove[i];
+                UnlinkObjectLocationId(oldId, k);
+                LinkObjectLocationId(newId, k);
+            }
+        }
 
         internal static void SetCachedObjectForTests(string guid, long fileId, Object obj)
         {
-            if (obj == null) s_Objects.Remove((guid, fileId));
-            else s_Objects[(guid, fileId)] = obj;
+            if (obj == null) RemoveCachedObject((guid, fileId));
+            else SetCachedObject((guid, fileId), obj);
         }
         /// <summary>Stable instance IDs remembered per persistent `(guid, fileId)` so an asset
         /// unloaded via `Resources.UnloadAsset` keeps its ID and can be reloaded by
@@ -1652,18 +1764,21 @@ namespace Unbound.Runtime
         /// <summary>Where a loaded asset object comes from.</summary>
         internal static bool TryGetLocation(Object obj, out string guid, out long fileId)
         {
-            if (obj is not null && s_Builtins.TryGetValue(obj, out var builtin))
+            if ((object)obj == null)
+            {
+                guid = null;
+                fileId = 0;
+                return false;
+            }
+            if (s_Builtins.TryGetValue(obj, out var builtin))
             {
                 (guid, fileId) = (builtin.Item1, builtin.Item2);
                 return true;
             }
-            foreach (var pair in s_Objects)
+            if (s_LocationsById.TryGetValue(obj.m_InstanceID, out var loc))
             {
-                if (pair.Value == obj)
-                {
-                    (guid, fileId) = pair.Key;
-                    return true;
-                }
+                (guid, fileId) = loc;
+                return true;
             }
             guid = null;
             fileId = 0;
@@ -1773,6 +1888,11 @@ namespace Unbound.Runtime
                 catch (Exception e)
                 {
                     Debug.LogWarning($"Unbound: asset {guid}: {e.Message}");
+                    s_Files[guid] = null;
+                    return null;
+                }
+                if (info == null)
+                {
                     s_Files[guid] = null;
                     return null;
                 }
@@ -1997,8 +2117,14 @@ namespace Unbound.Runtime
             string guid = null;
             long fileId = 0;
             Object canonical = null;
-            foreach (var pair in s_Objects)
-                if (pair.Value == asset) { (guid, fileId) = pair.Key; canonical = pair.Value; break; }
+            if ((object)asset != null
+                && s_LocationsById.TryGetValue(asset.m_InstanceID, out var loc)
+                && s_Objects.TryGetValue(loc, out var found)
+                && found == asset)
+            {
+                (guid, fileId) = loc;
+                canonical = found;
+            }
             if (guid == null || canonical == null || !s_Files.TryGetValue(guid, out var file) || file == null) return false;
             bool aloneInFile = file.Objects.Count == 1 && (file.UnloadedObjects == null || file.UnloadedObjects.Count == 0);
             switch (canonical)
@@ -2014,7 +2140,7 @@ namespace Unbound.Runtime
                         file.MainObject = null;
                     }
                     file.Objects.Remove(fileId);
-                    s_Objects.Remove((guid, fileId));
+                    RemoveCachedObject((guid, fileId));
                     (file.UnloadedObjects ??= new Dictionary<long, Type>())[fileId] = canonical.GetType();
                     DestroyWhileUnloading(canonical);
                     return true;
@@ -2170,7 +2296,7 @@ namespace Unbound.Runtime
             if (createWrapper)
             {
                 var wrapper = target.CreateReloadWrapper();
-                s_Objects[(guid, fileId)] = wrapper;
+                SetCachedObject((guid, fileId), wrapper);
                 file.Objects[fileId] = wrapper;
                 if (file.MainObject == target) file.MainObject = wrapper;
                 if (target is Shader oldShader && wrapper is Shader newShader)
@@ -3103,7 +3229,7 @@ namespace Unbound.Runtime
             foreach (var id in oldIds)
             {
                 file.Objects.Remove(id);
-                s_Objects.Remove((file.Guid, id));
+                RemoveCachedObject((file.Guid, id));
             }
             foreach (var clip in oldClips)
                 if (!clip.m_Destroyed) Object.DestroyImmediate(clip, true);
@@ -3362,8 +3488,8 @@ namespace Unbound.Runtime
                 foreach (var key in s_Objects.Keys)
                     if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase) && !objects.ContainsKey(key))
                         added.Add(key);
-                foreach (var key in added) s_Objects.Remove(key);
-                foreach (var pair in objects) s_Objects[pair.Key] = pair.Value;
+                foreach (var key in added) RemoveCachedObject(key);
+                foreach (var pair in objects) SetCachedObject(pair.Key, pair.Value);
             }
         }
 
@@ -3393,7 +3519,7 @@ namespace Unbound.Runtime
         static void RegisterObject(string guid, long fileId, Object obj)
         {
             var key = (guid, fileId);
-            s_Objects[key] = obj;
+            SetCachedObject(key, obj);
             if (IsReadingAgain(guid) || obj.m_InstanceID == 0) return;
             if (Compat.PersistentAssetInstanceIdsMeasured && s_AssetIds.TryGetValue(key, out int stableId))
             {
@@ -3619,7 +3745,7 @@ namespace Unbound.Runtime
         internal static void Clear()
         {
             s_Files.Clear();
-            s_Objects.Clear();
+            ClearCachedObjects();
             s_AssetIds.Clear();
             s_IdLocations.Clear();
             s_MainAssetIds.Clear();
@@ -3675,7 +3801,7 @@ namespace Unbound.Runtime
                 if (!file.Objects.ContainsKey(id))
                 {
                     var key = (file.Guid, id);
-                    s_Objects.Remove(key);
+                    RemoveCachedObject(key);
                     if (!IsReadingAgain(file.Guid) && s_AssetIds.Remove(key, out int instanceId))
                     {
                         s_IdLocations.Remove(instanceId);
@@ -3714,7 +3840,7 @@ namespace Unbound.Runtime
         {
             file.Objects.Remove(fileId);
             var key = (file.Guid, fileId);
-            s_Objects.Remove(key);
+            RemoveCachedObject(key);
             if (s_AssetIds.Remove(key, out int id))
             {
                 s_IdLocations.Remove(id);
@@ -3773,7 +3899,7 @@ namespace Unbound.Runtime
             {
                 var keys = new List<(string, long)>();
                 foreach (var key in s_Objects.Keys) if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
-                foreach (var key in keys) s_Objects.Remove(key);
+                foreach (var key in keys) RemoveCachedObject(key);
             }
         }
 
@@ -3799,7 +3925,7 @@ namespace Unbound.Runtime
             var keys = new List<(string, long)>();
             foreach (var key in s_Objects.Keys)
                 if (lookup.Contains(key.Item1)) keys.Add(key);
-            for (int i = 0; i < keys.Count; i++) s_Objects.Remove(keys[i]);
+            for (int i = 0; i < keys.Count; i++) RemoveCachedObject(keys[i]);
         }
 
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
@@ -3820,7 +3946,7 @@ namespace Unbound.Runtime
                 }
                 var keys = new List<(string, long)>();
                 foreach (var key in s_Objects.Keys) if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
-                foreach (var key in keys) s_Objects.Remove(key);
+                foreach (var key in keys) RemoveCachedObject(key);
             }
         }
     }
