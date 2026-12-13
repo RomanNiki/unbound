@@ -11,7 +11,6 @@
 //! with UI quads (textured, vertex-colored, alpha-blended), a stencil mask (UI/Default stencil
 //! properties, as uGUI's Mask sets them), a RectMask2D-style clipped quad, and SDF text quads
 //! (TextMeshPro mobile with outline, TextMeshPro with underlay).
-#![recursion_limit = "256"]
 use std::sync::Arc;
 use unbound_app::{AppOptions, FrameDriver, FrameInput, backend::GpuBackend};
 use unbound_runtime::render_protocol::{

@@ -623,6 +623,19 @@ impl<R> Inner<R> {
 #[derive(Default)]
 pub struct GpuBackend(Backend<UnityRenderer>);
 
+// Explicit `Send`/`Sync` impls stop rustc's auto-trait solver at `GpuBackend` so downstream crates
+// wrapping it in `Arc<GpuBackend>` or `OnceLock<Arc<GpuBackend>>` (e.g. `unbound-ios`,
+// `unbound-android`, `unbound-app` examples) do not overflow the default recursion limit walking
+// `UnityRenderer`'s nested `wgpu_core`/`naga` fields.
+const _: fn(&GpuBackend) = |GpuBackend(inner)| {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    assert_send_sync(inner);
+};
+// SAFETY: `GpuBackend` holds only `Backend<UnityRenderer>`, proven `Send + Sync` at compile time
+// by the exhaustive destructuring assertion above.
+unsafe impl Send for GpuBackend {}
+unsafe impl Sync for GpuBackend {}
+
 /// Execution mode for [`Backend`]. Transitions are strictly monotonic:
 /// `MODE_THREADED -> MODE_DIRECT_PENDING -> MODE_DIRECT_ACTIVE` or
 /// `MODE_THREADED -> MODE_DIRECT_ACTIVE`.

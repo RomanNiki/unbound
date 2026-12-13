@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Shared `wgpu` + `CommandStream` (`RenderProtocol`) Unity renderer for Desktop, Android, and iOS.
 //!
 //! With `default-features = false`, this crate exports only the lightweight command stream protocol
