@@ -4678,23 +4678,34 @@ fn compile_ios_scripts(
 
     // Copy runtime-compatible managed plugin DLLs as NativeAOT `<Reference>`s (trimmed unless
     // reachable from game code), excluding analyzers, Editor-folder DLLs, and test frameworks.
+    // Deduplicate by file name with the same version + release-profile GUID rules used by script
+    // compilation so NativeAOT always links the exact copy Roslyn compiled against.
+    let eligible_plugins: Vec<&Plugin> =
+        plugins
+            .iter()
+            .filter(|plugin| {
+                if plugin.analyzer || !plugin.compatible_with("iOS") || !plugin.file.is_file() {
+                    return false;
+                }
+                if plugin.path.split('/').any(|seg| {
+                    seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests")
+                }) {
+                    return false;
+                }
+                let file_name = plugin.file_name();
+                let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
+                !file_name.is_empty() && !is_excluded_asm(simple)
+            })
+            .collect();
+    let selected_plugins = unbound_project::assemblies::select_staged_plugins(
+        eligible_plugins,
+        &graph,
+        &project.profile,
+    );
     let mut plugin_dll_paths: Vec<PathBuf> = Vec::new();
-    for plugin in &plugins {
-        if plugin.analyzer || !plugin.compatible_with("iOS") || !plugin.file.is_file() {
-            continue;
-        }
-        if plugin
-            .path
-            .split('/')
-            .any(|seg| seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests"))
-        {
-            continue;
-        }
+    for plugin in selected_plugins {
         let file_name = plugin.file_name();
         let simple = file_name.strip_suffix(".dll").unwrap_or(file_name);
-        if file_name.is_empty() || is_excluded_asm(simple) {
-            continue;
-        }
         let dest = out_dir.join(file_name);
         if !dest.exists() {
             fs::create_dir_all(out_dir)?;
