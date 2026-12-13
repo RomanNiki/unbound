@@ -33,6 +33,8 @@ namespace UnityEngine.Tests
         readonly bool m_PrevPlaying = EditorSession.IsPlaying;
         readonly Func<string, AssetDatabaseRuntime.AssetInfo> m_PrevInfoOverride = AssetDatabaseRuntime.InfoOverride;
         readonly Func<string, List<YDocument>> m_PrevDocLoaderOverride = Native.DocumentLoaderOverride;
+        readonly Func<string, string, string> m_PrevDeclCall = ShaderDeclarations.s_CallForTests;
+        readonly Func<string, string> m_PrevPassCall = ShaderPassInfo.s_CallForTests;
         readonly string m_Project;
         IDisposable m_ListingScope;
 
@@ -54,6 +56,8 @@ namespace UnityEngine.Tests
             m_ListingScope = null;
             AssetDatabaseRuntime.InfoOverride = m_PrevInfoOverride;
             Native.DocumentLoaderOverride = m_PrevDocLoaderOverride;
+            ShaderDeclarations.s_CallForTests = m_PrevDeclCall;
+            ShaderPassInfo.s_CallForTests = m_PrevPassCall;
             ShaderDeclarations.ResetForTests();
             ShaderPassInfo.ResetForTests();
             Resources.PackedFinder = null;
@@ -128,6 +132,10 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                ShaderDeclarations.s_CallForTests = m_PrevDeclCall;
+                ShaderPassInfo.s_CallForTests = m_PrevPassCall;
+                ShaderDeclarations.ResetForTests();
+                ShaderPassInfo.ResetForTests();
                 Shader.Unregister(probeShader);
                 Shader.Unregister(transientShader);
                 Object.DestroyImmediate(probeShader);
