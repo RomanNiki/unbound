@@ -313,14 +313,14 @@ impl EditSession {
         match &command {
             NativeGuiCommand::UndoBeginGroup { .. } => self.gui_undo_group_open = true,
             NativeGuiCommand::UndoEndGroup { .. }
-            | NativeGuiCommand::PlayEnter
+            | NativeGuiCommand::PlayEnter { .. }
             | NativeGuiCommand::PlayStop
             | NativeGuiCommand::SceneNew { .. }
             | NativeGuiCommand::SceneOpen { .. } => self.gui_undo_group_open = false,
             _ => {}
         }
 
-        if matches!(command, NativeGuiCommand::PlayEnter) {
+        if matches!(command, NativeGuiCommand::PlayEnter { .. }) {
             self.mcp.shared().set_phase(SessionPhase::EnteringPlay);
         } else if matches!(command, NativeGuiCommand::PlayStop) {
             self.mcp.shared().set_phase(SessionPhase::ExitingPlay);
@@ -342,7 +342,7 @@ impl EditSession {
         );
         let is_structural = matches!(
             command,
-            NativeGuiCommand::PlayEnter
+            NativeGuiCommand::PlayEnter { .. }
                 | NativeGuiCommand::PlayStop
                 | NativeGuiCommand::PlayPause
                 | NativeGuiCommand::PlayResume
@@ -371,7 +371,7 @@ impl EditSession {
                 | NativeGuiCommand::PrefabOverrideRevert { .. }
                 | NativeGuiCommand::PrefabEditOpen { .. }
                 | NativeGuiCommand::PrefabEditSave
-                | NativeGuiCommand::PrefabEditClose
+                | NativeGuiCommand::PrefabEditClose { .. }
                 | NativeGuiCommand::StageNavigateTo { .. }
                 | NativeGuiCommand::PrefabStageSetOptions { .. }
                 | NativeGuiCommand::TagsLayersSet { .. }
@@ -2259,7 +2259,6 @@ impl EditSession {
             snap.prefab_stage_in_context = status.prefab_stage_in_context;
             snap.prefab_stage_context_mode = status.prefab_stage_context_mode;
             snap.prefab_stage_auto_save = status.prefab_stage_auto_save;
-            snap.prefab_stage_show_overrides = status.prefab_stage_show_overrides;
             snap.stage_breadcrumbs = status
                 .stage_breadcrumbs
                 .into_iter()
@@ -2922,7 +2921,17 @@ fn encode_project_settings_get(section: &str, asset_name: Option<&str>) -> Vec<u
 
 fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
     match cmd {
-        NativeGuiCommand::PlayEnter => (GuiOpCode::PlayEnter, Vec::new()),
+        NativeGuiCommand::PlayEnter {
+            save_prefab_before_play,
+        } => {
+            if *save_prefab_before_play {
+                let mut w = BinOpWriter::new();
+                w.write_bool(true);
+                (GuiOpCode::PlayEnter, w.finish())
+            } else {
+                (GuiOpCode::PlayEnter, Vec::new())
+            }
+        }
         NativeGuiCommand::PlayStop => (GuiOpCode::PlayStop, Vec::new()),
         NativeGuiCommand::PlayPause => (GuiOpCode::PlayPause, Vec::new()),
         NativeGuiCommand::PlayResume => (GuiOpCode::PlayResume, Vec::new()),
@@ -3194,33 +3203,38 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
             asset_path,
             opened_from_instance_id,
             mode,
+            save_current_before_open,
         } => {
             let mut w = BinOpWriter::new();
             w.write_str(asset_path)
                 .write_opt_str(opened_from_instance_id.as_deref())
-                .write_u8(*mode);
+                .write_u8(*mode)
+                .write_bool(*save_current_before_open);
             (GuiOpCode::PrefabEditOpen, w.finish())
         }
         NativeGuiCommand::PrefabEditSave => {
             (GuiOpCode::PrefabEditSave, BinOpWriter::new().finish())
         }
-        NativeGuiCommand::PrefabEditClose => {
-            (GuiOpCode::PrefabEditClose, BinOpWriter::new().finish())
-        }
-        NativeGuiCommand::StageNavigateTo { index } => {
+        NativeGuiCommand::PrefabEditClose { save_before_exit } => {
             let mut w = BinOpWriter::new();
-            w.write_u32(*index);
+            w.write_bool(*save_before_exit);
+            (GuiOpCode::PrefabEditClose, w.finish())
+        }
+        NativeGuiCommand::StageNavigateTo {
+            index,
+            save_before_exit,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_u32(*index).write_bool(*save_before_exit);
             (GuiOpCode::StageNavigateTo, w.finish())
         }
         NativeGuiCommand::PrefabStageSetOptions {
             context_mode,
             auto_save,
-            show_overrides,
         } => {
             let mut w = BinOpWriter::new();
             w.write_u8(context_mode.unwrap_or(255))
-                .write_u8(auto_save.map(u8::from).unwrap_or(255))
-                .write_u8(show_overrides.map(u8::from).unwrap_or(255));
+                .write_u8(auto_save.map(u8::from).unwrap_or(255));
             (GuiOpCode::PrefabStageSetOptions, w.finish())
         }
         NativeGuiCommand::AssetPropertySet {
@@ -3773,7 +3787,9 @@ mod tests {
         assert_eq!(op_mod, GuiOpCode::GameObjectModify);
         assert_eq!(&mod_bytes[0..4], &0x3151_4255u32.to_le_bytes());
 
-        let (op_play, play_bytes) = encode_native_gui_command(&NativeGuiCommand::PlayEnter);
+        let (op_play, play_bytes) = encode_native_gui_command(&NativeGuiCommand::PlayEnter {
+            save_prefab_before_play: false,
+        });
         assert_eq!(op_play, GuiOpCode::PlayEnter);
         assert!(play_bytes.is_empty());
 

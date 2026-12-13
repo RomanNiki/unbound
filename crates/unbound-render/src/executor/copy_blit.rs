@@ -431,6 +431,7 @@ pub(super) struct DesaturateOp {
     pub(super) src_texture: wgpu::Texture,
     pub(super) scratch_texture: wgpu::Texture,
     pub(super) scratch_view: wgpu::TextureView,
+    pub(super) scratch_id: u64,
     pub(super) dst_view: wgpu::TextureView,
     pub(super) format: wgpu::TextureFormat,
     pub(super) size: wgpu::Extent3d,
@@ -1607,7 +1608,24 @@ impl UnityRenderer {
             (s.texture.clone(), view.clone(), fmt, s.width, s.height)
         } else {
             let t = self.resources.textures.get(&target)?;
-            if t.samples > 1 || t.width == 0 || t.height == 0 {
+            if t.width == 0 || t.height == 0 {
+                return None;
+            }
+            if t.samples > 1 {
+                tracing::warn!(
+                    target,
+                    samples = t.samples,
+                    "DesaturateTarget skipped: MSAA targets are not supported for in-place desaturation"
+                );
+                return None;
+            }
+            let required = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+            if !t.texture.usage().contains(required) {
+                tracing::warn!(
+                    target,
+                    usage = ?t.texture.usage(),
+                    "DesaturateTarget skipped: target texture missing RENDER_ATTACHMENT | COPY_SRC usage"
+                );
                 return None;
             }
             let raw_fmt = t.texture.format();
@@ -1626,13 +1644,13 @@ impl UnityRenderer {
             return None;
         }
         let tex_fmt = src_texture.format();
-        let reuse = self
-            .shaders
-            .desaturate_scratch
-            .as_ref()
-            .is_some_and(|(w, h, tf, vf, _, _)| {
-                *w == width && *h == height && *tf == tex_fmt && *vf == dst_format
-            });
+        let reuse =
+            self.shaders
+                .desaturate_scratch
+                .as_ref()
+                .is_some_and(|(w, h, tf, vf, _, _, _)| {
+                    *w == width && *h == height && *tf == tex_fmt && *vf == dst_format
+                });
         if !reuse {
             let view_formats_arr = [dst_format];
             let view_formats: &[wgpu::TextureFormat] =
@@ -1663,15 +1681,27 @@ impl UnityRenderer {
                 }),
                 ..Default::default()
             });
-            self.shaders.desaturate_scratch =
-                Some((width, height, tex_fmt, dst_format, scratch, scratch_view));
+            self.shaders.desaturate_scratch_gen =
+                self.shaders.desaturate_scratch_gen.wrapping_add(1).max(1);
+            let scratch_id = self.shaders.desaturate_scratch_gen;
+            self.shaders.desaturate_scratch = Some((
+                width,
+                height,
+                tex_fmt,
+                dst_format,
+                scratch_id,
+                scratch,
+                scratch_view,
+            ));
+            self.shaders.desaturate_bind_group = None;
         }
-        let (_, _, _, _, scratch_texture, scratch_view) =
+        let (_, _, _, _, scratch_id, scratch_texture, scratch_view) =
             self.shaders.desaturate_scratch.as_ref()?;
         Some(DesaturateOp {
             src_texture,
             scratch_texture: scratch_texture.clone(),
             scratch_view: scratch_view.clone(),
+            scratch_id: *scratch_id,
             dst_view,
             format: dst_format,
             size: wgpu::Extent3d {
@@ -1692,24 +1722,41 @@ impl UnityRenderer {
         })
     }
 
+    pub(super) fn ensure_desaturate_uniform(&mut self, min_slots: u32) -> (wgpu::Buffer, u32, u32) {
+        let needed = min_slots.max(1);
+        let align = self
+            .gpu
+            .device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(32);
+        let stride = 32u32.div_ceil(align) * align;
+        let recreate = self
+            .shaders
+            .desaturate_uniform
+            .as_ref()
+            .is_none_or(|(_, s, cap)| *s != stride || *cap < needed);
+        if recreate {
+            let cap = needed.next_power_of_two().max(16);
+            let buf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unbound desaturate params"),
+                size: u64::from(stride) * u64::from(cap),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.shaders.desaturate_uniform = Some((buf, stride, cap));
+            self.shaders.desaturate_bind_group = None;
+        }
+        let (buf, stride, cap) = self.shaders.desaturate_uniform.as_ref().unwrap();
+        (buf.clone(), *stride, *cap)
+    }
+
     pub(super) fn desaturate_pipeline(
         &mut self,
         format: wgpu::TextureFormat,
-    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Buffer) {
-        let uniform = self
-            .shaders
-            .desaturate_uniform
-            .get_or_insert_with(|| {
-                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("unbound desaturate params"),
-                    size: 32,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            })
-            .clone();
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
         if let Some((p, l)) = self.shaders.desaturate_pipelines.get(&format) {
-            return (p.clone(), l.clone(), uniform);
+            return (p.clone(), l.clone());
         }
         let device = &self.gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1734,7 +1781,7 @@ impl UnityRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: std::num::NonZeroU64::new(32),
                     },
                     count: None,
@@ -1778,7 +1825,56 @@ impl UnityRenderer {
         self.shaders
             .desaturate_pipelines
             .insert(format, (pipeline.clone(), layout.clone()));
-        (pipeline, layout, uniform)
+        (pipeline, layout)
+    }
+
+    pub(super) fn desaturate_bind_group(
+        &mut self,
+        scratch_id: u64,
+        scratch_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        uniform_cap: u32,
+    ) -> wgpu::BindGroup {
+        if let Some((sid, fmt, cap, bg)) = self.shaders.desaturate_bind_group.as_ref()
+            && *sid == scratch_id
+            && *fmt == format
+            && *cap == uniform_cap
+        {
+            return bg.clone();
+        }
+        let bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unbound desaturate"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(scratch_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: uniform,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(32),
+                        }),
+                    },
+                ],
+            });
+        let matches_current_scratch = self
+            .shaders
+            .desaturate_scratch
+            .as_ref()
+            .is_some_and(|(_, _, _, _, sid, _, _)| *sid == scratch_id);
+        if matches_current_scratch {
+            self.shaders.desaturate_bind_group =
+                Some((scratch_id, format, uniform_cap, bg.clone()));
+        }
+        bg
     }
 
     /// A `GrabPass` into `name`: the texture (the target's size and format, made or remade as

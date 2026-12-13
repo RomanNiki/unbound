@@ -18,6 +18,7 @@ namespace UnityEngine.Tests
         public void AfterTemplateInstantiation(SceneTemplateAsset sceneTemplateAsset, Scene scene, bool isAdditive, string sceneName) { }
     }
 
+    [Collection("Frames")]
     public class ScenePrefabRestTests
     {
         [Fact]

@@ -1937,7 +1937,6 @@ public static unsafe partial class EditorGuiNativeBridge
                         if (ps.mode == PrefabStage.Mode.InContext) prefabStageFlags |= 4;
                     }
                     if (snm.autoSave) prefabStageFlags |= 8;
-                    if (snm.showOverrides) prefabStageFlags |= 16;
                     w.Write(prefabStageFlags);
                 }
                 else
@@ -1945,7 +1944,6 @@ public static unsafe partial class EditorGuiNativeBridge
                     WriteUtf8(w, "");
                     byte prefabStageFlags = 0;
                     if (snm.autoSave) prefabStageFlags |= 8;
-                    if (snm.showOverrides) prefabStageFlags |= 16;
                     w.Write(prefabStageFlags);
                 }
                 w.Write((byte)snm.contextRenderMode);
@@ -2038,7 +2036,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? DispatchGuiOp(GuiOp op, ReadOnlySpan<byte> req, ref int pos) => op switch
     {
         // Play Mode
-        GuiOp.PlayEnter => OpPlayEnter(),
+        GuiOp.PlayEnter => OpPlayEnter(req, ref pos),
         GuiOp.PlayStop => OpPlayStop(),
         GuiOp.PlayPause => OpPlayPause(),
         GuiOp.PlayResume => OpPlayResume(),
@@ -2086,7 +2084,7 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.PrefabOverrideRevert => OpPrefabOverrideRevert(req, ref pos),
         GuiOp.PrefabEditOpen => OpPrefabEditOpen(req, ref pos),
         GuiOp.PrefabEditSave => OpPrefabEditSave(),
-        GuiOp.PrefabEditClose => OpPrefabEditClose(),
+        GuiOp.PrefabEditClose => OpPrefabEditClose(req, ref pos),
         GuiOp.StageNavigateTo => OpStageNavigateTo(req, ref pos),
         GuiOp.PrefabStageSetOptions => OpPrefabStageSetOptions(req, ref pos),
 

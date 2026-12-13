@@ -615,17 +615,24 @@ struct ShaderAndBindingCache {
     /// Fullscreen color-desaturation pipelines for Editor Prefab Stage In-Context GreyedOut mode.
     desaturate_pipelines:
         HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
-    /// Cached single-sample scratch texture for in-place `DesaturateTarget` passes.
+    /// Cached single-sample scratch texture for in-place `DesaturateTarget` passes:
+    /// `(width, height, tex_fmt, dst_fmt, scratch_id, texture, view)`.
     desaturate_scratch: Option<(
         u32,
         u32,
         wgpu::TextureFormat,
         wgpu::TextureFormat,
+        u64,
         wgpu::Texture,
         wgpu::TextureView,
     )>,
-    /// Uniform buffer carrying `[saturation, brightness, 0, 0, tint.rgba]` for `DesaturateTarget`.
-    desaturate_uniform: Option<wgpu::Buffer>,
+    /// Monotonic id for `desaturate_scratch` so cached bind groups invalidate on resize/format change.
+    desaturate_scratch_gen: u64,
+    /// Dynamic-offset uniform buffer carrying `[saturation, brightness, 0, 0, tint.rgba]` slots
+    /// for `DesaturateTarget`: `(buffer, stride_bytes, capacity_slots)`.
+    desaturate_uniform: Option<(wgpu::Buffer, u32, u32)>,
+    /// Cached bind group for `DesaturateTarget` keyed by `(scratch_id, format, uniform_capacity)`.
+    desaturate_bind_group: Option<(u64, wgpu::TextureFormat, u32, wgpu::BindGroup)>,
     /// Integer copies of float textures that integer slots read, by texture and signedness.
     bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
     /// Main-texture bind groups of render targets' depth elements, by texture and color space,

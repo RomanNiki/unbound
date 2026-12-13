@@ -631,7 +631,7 @@ fn show_scene_prefab_stage_bar(
                             false,
                         );
                     } else {
-                        let save_enabled = dirty || !auto_save;
+                        let save_enabled = dirty && !auto_save;
                         let save_col = if dirty {
                             theme.sem_prefab
                         } else {
@@ -676,7 +676,6 @@ fn show_scene_prefab_stage_bar(
                                 NativeGuiCommand::PrefabStageSetOptions {
                                     context_mode: None,
                                     auto_save: Some(auto_save),
-                                    show_overrides: None,
                                 },
                                 "Toggle Prefab Auto Save",
                                 RefreshFlags::new(true, false, true),
@@ -709,7 +708,6 @@ fn show_scene_prefab_stage_bar(
                                 NativeGuiCommand::PrefabStageSetOptions {
                                     context_mode: Some(next_mode),
                                     auto_save: None,
-                                    show_overrides: None,
                                 },
                                 "Set Prefab Context Mode",
                                 RefreshFlags::NONE,

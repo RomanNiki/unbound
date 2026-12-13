@@ -322,6 +322,7 @@ public static unsafe partial class EditorGuiNativeBridge
         var propMods = new List<BinVal>();
         var mods = PrefabUtility.GetPropertyModifications(root);
         var sourceSos = new Dictionary<Object, SerializedObject>(ReferenceEqualityComparer.Instance);
+        var instSos = new Dictionary<Object, SerializedObject>(ReferenceEqualityComparer.Instance);
         try
         {
             if (mods != null)
@@ -331,8 +332,12 @@ public static unsafe partial class EditorGuiNativeBridge
                     if (m == null) continue;
                     string path = m.propertyPath ?? "";
                     string? instanceObjId = null;
-                    if (m.target != null && sourceToInstance.TryGetValue(m.target, out var instObj) && instObj != null && !instObj.m_Destroyed)
+                    Object? instObj = null;
+                    if (m.target != null && sourceToInstance.TryGetValue(m.target, out var mappedInst) && mappedInst != null && !mappedInst.m_Destroyed)
+                    {
+                        instObj = mappedInst;
                         instanceObjId = MakeObjectHandle(instObj);
+                    }
                     string? assetValStr = null;
                     if (m.target != null && !m.target.m_Destroyed && !string.IsNullOrEmpty(path))
                     {
@@ -346,6 +351,20 @@ public static unsafe partial class EditorGuiNativeBridge
                         if (srcProp != null)
                             assetValStr = FormatSerializedPropertyDisplayValue(srcProp);
                     }
+                    string? instValStr = null;
+                    if (instObj != null && !string.IsNullOrEmpty(path))
+                    {
+                        if (!instSos.TryGetValue(instObj, out var instSo))
+                        {
+                            instSo = new SerializedObject(instObj);
+                            instSo.Update();
+                            instSos[instObj] = instSo;
+                        }
+                        var instProp = instSo.FindProperty(path);
+                        if (instProp != null)
+                            instValStr = FormatSerializedPropertyDisplayValue(instProp);
+                    }
+                    instValStr ??= m.objectReference != null ? m.objectReference.name : (m.value ?? "");
                     propMods.Add(BinVal.Obj(new Dictionary<string, BinVal>
                     {
                         ["targetName"] = BinVal.Str(m.target?.name),
@@ -353,7 +372,7 @@ public static unsafe partial class EditorGuiNativeBridge
                         ["componentType"] = BinVal.Str(m.target?.GetType().FullName),
                         ["instanceObjectId"] = BinVal.Str(instanceObjId),
                         ["propertyPath"] = BinVal.Str(path),
-                        ["value"] = BinVal.Str(m.value),
+                        ["value"] = BinVal.Str(instValStr),
                         ["assetValue"] = BinVal.Str(assetValStr),
                         ["objectReference"] = SerializeObjectRefBinVal(m.objectReference),
                     }));
@@ -363,6 +382,8 @@ public static unsafe partial class EditorGuiNativeBridge
         finally
         {
             foreach (var so in sourceSos.Values)
+                so.Dispose();
+            foreach (var so in instSos.Values)
                 so.Dispose();
         }
 
@@ -590,9 +611,13 @@ public static unsafe partial class EditorGuiNativeBridge
         string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos), "assetPath");
         string? openedFromInstanceId = pos < req.Length ? ReadOptStr(req, ref pos) : null;
         byte modeByte = pos < req.Length ? ReadU8(req, ref pos) : (byte)0; // 0=Auto, 1=Isolation, 2=InContext
+        bool saveCurrentBeforeOpen = pos < req.Length && ReadBool(req, ref pos);
 
         if (!AssetDatabase.AssetPathExists(assetPath))
             throw new GuiOpError("not_found", $"Prefab asset '{assetPath}' does not exist.");
+
+        if (saveCurrentBeforeOpen)
+            SaveActivePrefabStageIfDirtyOrThrow();
 
         CaptureMainStageContextIfNeeded();
 
@@ -645,7 +670,7 @@ public static unsafe partial class EditorGuiNativeBridge
         return null;
     }
 
-    static BinVal? OpPrefabEditSave()
+    static void SaveActivePrefabStageOrThrow()
     {
         RequireEditModeOp("prefab_edit_save");
         var stage = ActivePreviewStage;
@@ -658,14 +683,28 @@ public static unsafe partial class EditorGuiNativeBridge
         RequireWritableProjectOp("prefab_edit_save");
         if (!ps.Save())
             throw new GuiOpError("invalid_operation", $"Failed to save prefab '{ps.assetPath}'.");
+    }
+
+    static void SaveActivePrefabStageIfDirtyOrThrow()
+    {
+        if (ActivePreviewStage is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+            SaveActivePrefabStageOrThrow();
+    }
+
+    static BinVal? OpPrefabEditSave()
+    {
+        SaveActivePrefabStageOrThrow();
         return null;
     }
 
-    static BinVal? OpPrefabEditClose()
+    static BinVal? OpPrefabEditClose(ReadOnlySpan<byte> req, ref int pos)
     {
+        bool saveBeforeExit = pos < req.Length && ReadBool(req, ref pos);
         var snm = StageNavigationManager.instance;
         if (snm.currentStage is MainStage)
             return null;
+        if (saveBeforeExit)
+            SaveActivePrefabStageIfDirtyOrThrow();
         snm.NavigateBack(StageNavigationManager.Analytics.ChangeType.NavigateBackViaHierarchyHeaderLeftArrow);
         if (snm.currentStage is MainStage)
         {
@@ -684,10 +723,13 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpStageNavigateTo(ReadOnlySpan<byte> req, ref int pos)
     {
         int targetIndex = (int)ReadU32(req, ref pos);
+        bool saveBeforeExit = pos < req.Length && ReadBool(req, ref pos);
         var snm = StageNavigationManager.instance;
         var history = snm.stageHistory;
         if (targetIndex < 0 || targetIndex >= history.Count)
             throw new GuiOpError("invalid_argument", $"Stage index {targetIndex} is out of range (count={history.Count}).");
+        if (saveBeforeExit && !ReferenceEquals(snm.currentStage, history[targetIndex]))
+            SaveActivePrefabStageIfDirtyOrThrow();
         if (targetIndex == 0)
         {
             CloseGuiPrefabStage(restoreContext: true);
@@ -712,7 +754,6 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         byte contextMode = ReadU8(req, ref pos);
         byte autoSave = ReadU8(req, ref pos);
-        byte showOverrides = ReadU8(req, ref pos);
         var snm = StageNavigationManager.instance;
         if (contextMode <= 2)
             snm.contextRenderMode = (StageUtility.ContextRenderMode)contextMode;
@@ -723,8 +764,6 @@ public static unsafe partial class EditorGuiNativeBridge
             if (enable && snm.currentStage is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
                 ps.Save();
         }
-        if (showOverrides <= 1)
-            snm.showOverrides = showOverrides != 0;
         return null;
     }
 

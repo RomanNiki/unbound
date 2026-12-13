@@ -269,9 +269,12 @@ public static unsafe partial class EditorGuiNativeBridge
 
     // ── Play Mode ─────────────────────────────────────────────────────────────────────────────
 
-    static BinVal? OpPlayEnter()
+    static BinVal? OpPlayEnter(ReadOnlySpan<byte> req, ref int pos)
     {
         if (EditorSession.IsPlaying) return null;
+        bool savePrefabBeforePlay = pos < req.Length && ReadBool(req, ref pos);
+        if (savePrefabBeforePlay)
+            SaveActivePrefabStageIfDirtyOrThrow();
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
         CloseGuiPrefabStage();

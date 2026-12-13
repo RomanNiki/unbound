@@ -476,6 +476,13 @@ impl UnityRenderer {
             }
         }
         let mut submitted_readbacks = Vec::new();
+        let desaturate_count = passes
+            .iter()
+            .filter(|op| matches!(op, Op::Desaturate(_)))
+            .count() as u32;
+        let desaturate_uniform =
+            (desaturate_count > 0).then(|| self.ensure_desaturate_uniform(desaturate_count));
+        let mut desaturate_slot = 0u32;
         let mut op_idx = 0usize;
         while op_idx < passes.len() {
             if matches!(passes[op_idx], Op::Dispatch(_)) {
@@ -603,6 +610,9 @@ impl UnityRenderer {
                     continue;
                 }
                 Op::Desaturate(d) => {
+                    let (uniform, stride, cap) = desaturate_uniform.as_ref().unwrap();
+                    let offset = desaturate_slot * *stride;
+                    desaturate_slot += 1;
                     encoder.copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &d.src_texture,
@@ -618,26 +628,22 @@ impl UnityRenderer {
                         },
                         d.size,
                     );
-                    let (pipeline, layout, uniform) = self.desaturate_pipeline(d.format);
+                    let (pipeline, layout) = self.desaturate_pipeline(d.format);
                     let mut param_bytes = [0u8; 32];
                     for (i, f) in d.params.iter().enumerate() {
                         param_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
                     }
-                    self.gpu.queue.write_buffer(&uniform, 0, &param_bytes);
-                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("unbound desaturate"),
-                        layout: &layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&d.scratch_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: uniform.as_entire_binding(),
-                            },
-                        ],
-                    });
+                    self.gpu
+                        .queue
+                        .write_buffer(uniform, u64::from(offset), &param_bytes);
+                    let group = self.desaturate_bind_group(
+                        d.scratch_id,
+                        &d.scratch_view,
+                        d.format,
+                        &layout,
+                        uniform,
+                        *cap,
+                    );
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound desaturate"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -659,7 +665,7 @@ impl UnityRenderer {
                         multiview_mask: None,
                     });
                     rp.set_pipeline(&pipeline);
-                    rp.set_bind_group(0, &group, &[]);
+                    rp.set_bind_group(0, &group, &[offset]);
                     rp.draw(0..3, 0..1);
                     continue;
                 }

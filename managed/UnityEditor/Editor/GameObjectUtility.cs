@@ -216,7 +216,9 @@ namespace UnityEditor
         {
             if (!IsPrefabInstanceHiddenForInContextEditing(gameObject))
                 return sceneCullingMask;
-            return sceneCullingMask & ~SceneCullingMasks.MainStageExcludingPrefabInstanceObjectsOpenInPrefabMode;
+            if ((sceneCullingMask & SceneCullingMasks.MainStageExcludingPrefabInstanceObjectsOpenInPrefabMode) != 0UL)
+                return sceneCullingMask & ~SceneCullingMasks.MainStageExcludingPrefabInstanceObjectsOpenInPrefabMode;
+            return SceneCullingMasks.PrefabStagePrefabInstanceObjectsOpenInPrefabMode;
         }
 
         internal static bool IsPrefabInstanceHiddenForInContextEditing(GameObject go) =>

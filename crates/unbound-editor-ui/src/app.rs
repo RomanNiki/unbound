@@ -1155,26 +1155,7 @@ impl EditorApp {
                     );
                 }
                 ShortcutAction::SaveScene => {
-                    if self.state.status.prefab_stage_asset_path.is_some() {
-                        if self.state.status.prefab_stage_read_only {
-                            self.state
-                                .toast("Model asset is read-only and cannot be saved");
-                        } else {
-                            self.bridge.send_command(
-                                NativeGuiCommand::PrefabEditSave,
-                                "Save Prefab",
-                                RefreshFlags::new(true, true, true),
-                            );
-                            self.state.toast("Prefab saved");
-                        }
-                    } else {
-                        self.bridge.send_command(
-                            NativeGuiCommand::SceneSaveAll,
-                            "Save Scene",
-                            RefreshFlags::new(true, false, false),
-                        );
-                        self.state.toast("Scene saved");
-                    }
+                    trigger_save_active_stage(&mut self.state, &self.bridge);
                 }
                 ShortcutAction::OpenPrefabInContext => {
                     if let Some(active_id) = self.state.active_selection_id.clone()
@@ -1182,16 +1163,15 @@ impl EditorApp {
                         && let Some(asset_path) = node.prefab_asset_path
                         && asset_path.to_ascii_lowercase().ends_with(".prefab")
                     {
-                        self.bridge.send_command(
-                            NativeGuiCommand::PrefabEditOpen {
-                                asset_path: asset_path.clone(),
+                        request_prefab_stage_exit(
+                            &mut self.state,
+                            &self.bridge,
+                            PrefabStageExitAction::OpenPrefab {
+                                asset_path,
                                 opened_from_instance_id: Some(node.id),
                                 mode: 2,
                             },
-                            "Open Prefab In Context",
-                            RefreshFlags::new(true, true, false),
                         );
-                        self.state.toast(format!("Opened {asset_path} in context"));
                     }
                 }
                 ShortcutAction::DuplicateSelected => {
@@ -1246,13 +1226,10 @@ impl EditorApp {
                             RefreshFlags::new(true, true, false),
                         );
                     } else {
-                        if self.state.console_clear_on_play {
-                            let _ = self.bridge.shared().console_clear();
-                        }
-                        self.bridge.send_command(
-                            NativeGuiCommand::PlayEnter,
-                            "Enter Play",
-                            RefreshFlags::new(true, true, false),
+                        request_prefab_stage_exit(
+                            &mut self.state,
+                            &self.bridge,
+                            PrefabStageExitAction::PlayEnter,
                         );
                     }
                 }
@@ -2578,15 +2555,49 @@ fn build_project_folder_children(
         .collect()
 }
 
-/// Requests exiting or navigating out of the active Prefab Stage.
-/// When the stage has unsaved changes with `Auto Save` disabled, opens the confirmation modal;
-/// otherwise executes the navigation command immediately.
+/// Saves the active Prefab Stage when inside one (matching Unity's `File > Save` and `Ctrl+S`),
+/// or saves open Scenes when in Main Stage.
+pub(crate) fn trigger_save_active_stage(state: &mut EditorState, bridge: &EditorBridge) {
+    if state.status.prefab_stage_asset_path.is_some() {
+        if state.status.prefab_stage_read_only {
+            state.toast("Model asset is read-only and cannot be saved");
+        } else {
+            bridge.send_command(
+                NativeGuiCommand::PrefabEditSave,
+                "Save Prefab",
+                RefreshFlags::new(true, true, true),
+            );
+            state.toast("Prefab saved");
+        }
+    } else {
+        bridge.send_command(
+            NativeGuiCommand::SceneSaveAll,
+            "Save Scene",
+            RefreshFlags::new(true, false, false),
+        );
+        state.toast("Scene saved");
+    }
+}
+
+/// Requests exiting, replacing, or navigating out of the active Prefab Stage.
+/// Opening a nested prefab `InContext` pushes onto the stage stack without discarding the parent
+/// stage, so it dispatches immediately; any stage-closing/replacing action while dirty with
+/// `Auto Save` disabled opens the confirmation modal.
 pub(crate) fn request_prefab_stage_exit(
     state: &mut EditorState,
     bridge: &EditorBridge,
     action: PrefabStageExitAction,
 ) {
-    let needs_confirm = state.status.prefab_stage_asset_path.is_some()
+    let pushes_nested_in_context = matches!(
+        &action,
+        PrefabStageExitAction::OpenPrefab {
+            opened_from_instance_id: Some(_),
+            mode: 2,
+            ..
+        }
+    ) && state.status.prefab_stage_asset_path.is_some();
+    let needs_confirm = !pushes_nested_in_context
+        && state.status.prefab_stage_asset_path.is_some()
         && !state.status.prefab_stage_read_only
         && !state.status.prefab_stage_auto_save
         && state.status.prefab_stage_dirty;
@@ -2594,23 +2605,77 @@ pub(crate) fn request_prefab_stage_exit(
         state.pending_prefab_stage_exit = Some(action);
         return;
     }
-    dispatch_prefab_stage_exit(action, bridge);
+    dispatch_prefab_stage_exit(action, false, state, bridge);
 }
 
-fn dispatch_prefab_stage_exit(action: PrefabStageExitAction, bridge: &EditorBridge) {
+fn dispatch_prefab_stage_exit(
+    action: PrefabStageExitAction,
+    save_before_exit: bool,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+) {
     match action {
         PrefabStageExitAction::CloseBack => {
             bridge.send_command(
-                NativeGuiCommand::PrefabEditClose,
-                "Close Prefab Stage",
-                RefreshFlags::new(true, true, false),
+                NativeGuiCommand::PrefabEditClose { save_before_exit },
+                if save_before_exit {
+                    "Save and Close Prefab Stage"
+                } else {
+                    "Close Prefab Stage"
+                },
+                RefreshFlags::new(true, true, save_before_exit),
             );
         }
         PrefabStageExitAction::NavigateTo(index) => {
             bridge.send_command(
-                NativeGuiCommand::StageNavigateTo { index },
-                "Navigate Stage",
-                RefreshFlags::new(true, true, false),
+                NativeGuiCommand::StageNavigateTo {
+                    index,
+                    save_before_exit,
+                },
+                if save_before_exit {
+                    "Save and Navigate Stage"
+                } else {
+                    "Navigate Stage"
+                },
+                RefreshFlags::new(true, true, save_before_exit),
+            );
+        }
+        PrefabStageExitAction::OpenPrefab {
+            asset_path,
+            opened_from_instance_id,
+            mode,
+        } => {
+            let toast_msg = if mode == 2 && opened_from_instance_id.is_some() {
+                format!("Opened {asset_path} in context")
+            } else {
+                format!("Opened {asset_path}")
+            };
+            bridge.send_command(
+                NativeGuiCommand::PrefabEditOpen {
+                    asset_path,
+                    opened_from_instance_id,
+                    mode,
+                    save_current_before_open: save_before_exit,
+                },
+                if mode == 2 {
+                    "Open Prefab In Context"
+                } else {
+                    "Open Prefab"
+                },
+                RefreshFlags::new(true, true, save_before_exit),
+            );
+            state.toast(toast_msg);
+        }
+        PrefabStageExitAction::PlayEnter => {
+            if state.console_clear_on_play {
+                let _ = bridge.shared().console_clear();
+            }
+            bridge.send_command(
+                NativeGuiCommand::PlayEnter {
+                    save_prefab_before_play: save_before_exit,
+                },
+                "Enter Play",
+                RefreshFlags::new(true, true, save_before_exit),
             );
         }
     }
@@ -2621,7 +2686,7 @@ fn show_prefab_unsaved_exit_modal(
     state: &mut EditorState,
     bridge: &EditorBridge,
 ) {
-    let Some(action) = state.pending_prefab_stage_exit else {
+    let Some(action) = state.pending_prefab_stage_exit.clone() else {
         return;
     };
     if state.status.prefab_stage_asset_path.is_none() || !state.status.prefab_stage_dirty {
@@ -2672,7 +2737,7 @@ fn show_prefab_unsaved_exit_modal(
                     )
                     .clicked()
                 {
-                    dispatch_prefab_stage_exit(action, bridge);
+                    dispatch_prefab_stage_exit(action.clone(), false, state, bridge);
                     close_modal = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2688,12 +2753,7 @@ fn show_prefab_unsaved_exit_modal(
                         )
                         .clicked()
                     {
-                        bridge.send_command(
-                            NativeGuiCommand::PrefabEditSave,
-                            "Save Prefab",
-                            RefreshFlags::new(true, true, true),
-                        );
-                        dispatch_prefab_stage_exit(action, bridge);
+                        dispatch_prefab_stage_exit(action.clone(), true, state, bridge);
                         state.toast(format!("Saved {stage_name}"));
                         close_modal = true;
                     }

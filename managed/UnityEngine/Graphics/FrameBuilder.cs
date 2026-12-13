@@ -1116,6 +1116,7 @@ namespace Unbound.Runtime
         }
 
         static bool s_SuppressEditOverlay;
+        static bool s_PinLightingSceneMask;
 
         /// <summary>Renders a single Edit-mode frame to the live screen using the Editor Scene Camera
         /// (plus optional world-space grid and gizmos), without running Play-mode gameplay loops.</summary>
@@ -1142,8 +1143,14 @@ namespace Unbound.Runtime
             {
                 GfxStream.SyncDefaultRenderingLayer();
                 ulong contextMask = 0UL, stageMask = 0UL;
-                bool greyedInContext = EditorHooks.IsEditorLoaded
+                bool wantsGreyedInContext = EditorHooks.IsEditorLoaded
                     && EditorHooks.Current.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
+                // Two-pass depth-preserving greyed context runs on Built-in RP. Under SRP/URP,
+                // base cameras clear internal attachments and overwrite targetTexture on FinalBlit,
+                // so keep the combined InContext mask in a single pass instead of erasing context.
+                bool greyedInContext = wantsGreyedInContext && GraphicsSettings.currentRenderPipeline == null;
+                if (wantsGreyedInContext && !greyedInContext)
+                    Unbound.Runtime.Stubs.Ignored("PrefabStage.InContext.GreyedOut.SRP", "SRP/URP renders In-Context Prefab Stage with combined scene mask instead of two-pass greyed desaturation");
                 LightingGlobals.ActiveSceneCullingMask = greyedInContext ? contextMask : editCamera.EffectiveSceneCullingMask;
                 LightingGlobals.UsePrefabIsolationEnvironment = !greyedInContext
                     && EditorHooks.IsEditorLoaded && EditorHooks.Current.UsePrefabStageIsolationLighting;
@@ -1350,44 +1357,39 @@ namespace Unbound.Runtime
             bool prevWireframe,
             bool automatic)
         {
-            editCamera.targetTexture = target;
-            editCamera.overrideSceneCullingMask = contextMask;
-            s_SuppressEditOverlay = true;
-            s_EditSingleCamera.Clear();
-            s_EditSingleCamera.Add(editCamera);
-            bool srp = RenderPipelineCameras(s_EditSingleCamera);
-            if (!srp)
+            bool prevAllowHdr = editCamera.allowHDR;
+            bool prevAllowMsaa = editCamera.allowMSAA;
+            bool prevPinLightMask = s_PinLightingSceneMask;
+            try
             {
+                // Render both context and stage passes directly into `target` (bypassing any
+                // HDR/MSAA intermediate whose resolve blits color-only and clears depth on Pass 2)
+                // so hardware depth occlusion from context geometry in front of the prefab stays intact.
+                if (!GraphicsFormatUtility.IsHDRFormat(target.graphicsFormat))
+                    editCamera.allowHDR = false;
+                if (target.antiAliasing <= 1)
+                    editCamera.allowMSAA = false;
+
+                editCamera.targetTexture = target;
+                editCamera.overrideSceneCullingMask = contextMask;
+                s_SuppressEditOverlay = true;
+                s_PinLightingSceneMask = true;
+                RenderCamera(editCamera, automatic, restoreActive: !automatic);
+
+                GfxStream.DesaturateTarget(TextureHandles.Of(target), 0.14f, 0.56f, new Color(0.16f, 0.19f, 0.24f, 0.22f));
+
+                editCamera.overrideSceneCullingMask = stageMask;
+                editCamera.clearFlags = CameraClearFlags.Nothing;
+                LightingGlobals.ActiveSceneCullingMask = contextMask | stageMask;
+                EmitLightingGlobals();
+                s_SuppressEditOverlay = false;
                 RenderCamera(editCamera, automatic, restoreActive: !automatic);
             }
-            else if (automatic)
+            finally
             {
-                s_CameraCount += 1;
-            }
-
-            GfxStream.DesaturateTarget(TextureHandles.Of(target), 0.14f, 0.56f, new Color(0.16f, 0.19f, 0.24f, 0.22f));
-
-            editCamera.overrideSceneCullingMask = stageMask;
-            editCamera.clearFlags = CameraClearFlags.Nothing;
-            LightingGlobals.ActiveSceneCullingMask = contextMask | stageMask;
-            EmitLightingGlobals();
-            s_SuppressEditOverlay = false;
-
-            if (srp)
-            {
-                RenderPipelineCameras(s_EditSingleCamera);
-                if (automatic) s_CameraCount += 1;
-                GL.wireframe = prevWireframe;
-                var savedGizmoState = GfxStream.Current;
-                GfxStream.SetTarget(TextureHandles.Of(target));
-                GfxStream.Camera(editCamera.worldToCameraMatrix, editCamera.projectionMatrix, Camera.CubeFaceInvertFlag(editCamera, editCamera.worldToCameraMatrix));
-                GfxStream.Viewport(new Rect(0f, 0f, target.width, target.height));
-                EditModeView.DrawOverlay(editCamera);
-                GfxStream.Restore(savedGizmoState);
-            }
-            else
-            {
-                RenderCamera(editCamera, automatic, restoreActive: !automatic);
+                editCamera.allowHDR = prevAllowHdr;
+                editCamera.allowMSAA = prevAllowMsaa;
+                s_PinLightingSceneMask = prevPinLightMask;
             }
         }
 
@@ -1410,9 +1412,12 @@ namespace Unbound.Runtime
 
                 bool isSingleEditorCam = cameras.Count == 1 && EditModeView.IsRenderingEditorCamera(cameras[0]);
                 ulong contextMask = 0UL, stageMask = 0UL;
-                bool greyedInContext = isSingleEditorCam
+                bool wantsGreyedInContext = isSingleEditorCam
                     && EditorHooks.IsEditorLoaded
                     && EditorHooks.Current.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
+                bool greyedInContext = wantsGreyedInContext && GraphicsSettings.currentRenderPipeline == null;
+                if (wantsGreyedInContext && !greyedInContext)
+                    Unbound.Runtime.Stubs.Ignored("PrefabStage.InContext.GreyedOut.SRP", "SRP/URP renders In-Context Prefab Stage with combined scene mask instead of two-pass greyed desaturation");
                 if (isSingleEditorCam)
                 {
                     LightingGlobals.ActiveSceneCullingMask = greyedInContext ? contextMask : cameras[0].EffectiveSceneCullingMask;
@@ -4820,8 +4825,9 @@ namespace Unbound.Runtime
             // Check Built-in ForwardLights eligibility (non-shadowed additional lights, no shadowmask mixing).
             var main = ForwardLights.Main;
             if (BakedLighting.MixesShadowmask(main)) return false;
+            bool synthStudioMain = main == null && LightingGlobals.UsePrefabIsolationEnvironment;
             var extraLights = ForwardLights.Lights;
-            int totalLights = (main != null ? 1 : 0) + extraLights.Count;
+            int totalLights = ((main != null || synthStudioMain) ? 1 : 0) + extraLights.Count;
             if (s_NativeBuiltinLightsScratch.Length < totalLights)
                 s_NativeBuiltinLightsScratch = new NativeBuiltinLight[Math.Max(totalLights, s_NativeBuiltinLightsScratch.Length * 2)];
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -4831,6 +4837,10 @@ namespace Unbound.Runtime
                 // If main light has a restricted culling mask or probe occlusion channel, fallback handles per-layer/per-object scaling.
                 if (main.cullingMask != -1 || main.bakingOutput.occlusionMaskChannel >= 0) return false;
                 s_NativeBuiltinLightsScratch[builtCount++] = BuildNativeBuiltinLight(main, isMain: true, linear);
+            }
+            else if (synthStudioMain)
+            {
+                s_NativeBuiltinLightsScratch[builtCount++] = BuildPrefabIsolationStudioLight(linear);
             }
             for (int i = 0; i < extraLights.Count; i++)
             {
@@ -4863,7 +4873,10 @@ namespace Unbound.Runtime
                 EnsureNativeSortingGroupsSynced();
                 SyncNativeDrawStringIds(PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.OcclusionProbe | PerObjectData.ReflectionProbes, isBuiltinForward: true);
 
-                RenderSettings.ambientProbe.ShaderConstants(
+                var ambientProbe = LightingGlobals.UsePrefabIsolationEnvironment
+                    ? LightingGlobals.PrefabIsolationAmbientProbe
+                    : RenderSettings.ambientProbe;
+                ambientProbe.ShaderConstants(
                     out s_AmbientShScratch[0], out s_AmbientShScratch[1], out s_AmbientShScratch[2],
                     out s_AmbientShScratch[3], out s_AmbientShScratch[4], out s_AmbientShScratch[5],
                     out s_AmbientShScratch[6]);
@@ -4983,6 +4996,38 @@ namespace Unbound.Runtime
                 if (reflections) probeSnapshot.Dispose();
                 s_ShadowSlotCacheDepth--;
             }
+        }
+
+        static NativeBuiltinLight BuildPrefabIsolationStudioLight(bool linear)
+        {
+            var lightDir = LightingGlobals.PrefabIsolationStudioLightPos;
+            var fwd = new Vector3(-lightDir.x, -lightDir.y, -lightDir.z);
+            return new NativeBuiltinLight
+            {
+                Tex0 = 0UL,
+                TexB0 = 0UL,
+                Prepared = new NativePreparedLight
+                {
+                    MappedIndex = 0,
+                    LightType = (int)LightType.Directional,
+                    CullingMask = -1,
+                    InLightmap = 0u,
+                    Position = Vector3.zero,
+                    RangeSq = 0f,
+                    FalloffFactor = 0f,
+                    Brightness = 1f,
+                    DirectionalImportance = 1f,
+                    RenderModeBias = 0,
+                },
+                WorldToLight = Matrix4x4.identity,
+                Color = (Vector4)LightingGlobals.PrefabIsolationStudioLightColor(linear),
+                OcclusionSelector = ForwardLights.OcclusionMaskSelectorVector(null),
+                Forward = fwd,
+                Range = 10f,
+                RenderMode = (int)LightRenderMode.ForcePixel,
+                KwKind = 2, // DIRECTIONAL
+                IsMain = 1,
+            };
         }
 
         static NativeBuiltinLight BuildNativeBuiltinLight(Light l, bool isMain, bool linear)
@@ -7006,6 +7051,18 @@ namespace Unbound.Runtime
             uint displayFlag = 0;
             bool previousDisplayFlag = false;
             bool scriptSrgbWrite = GL.sRGBWrite;
+            ulong prevCamLightMask = LightingGlobals.ActiveSceneCullingMask;
+            bool swappedCamLightMask = false;
+            if (!s_PinLightingSceneMask && camera != null)
+            {
+                ulong camLightMask = camera.EffectiveSceneCullingMask;
+                if (camLightMask != prevCamLightMask)
+                {
+                    LightingGlobals.ActiveSceneCullingMask = camLightMask;
+                    EmitLightingGlobals();
+                    swappedCamLightMask = true;
+                }
+            }
             // The engine's own capture of the sky is not a camera the game renders: scripts get
             // no messages or events for it.
             bool messages = !camera.m_EnvironmentCapture;
@@ -7455,6 +7512,11 @@ namespace Unbound.Runtime
                 {
                     bool beforeRestore = GfxStream.SetGlFlag(displayFlag, previousDisplayFlag);
                     if (beforeRestore != previousDisplayFlag) GfxStream.RebindTarget();
+                }
+                if (swappedCamLightMask)
+                {
+                    LightingGlobals.ActiveSceneCullingMask = prevCamLightMask;
+                    EmitLightingGlobals();
                 }
                 EndCameraRendering();
                 camera.m_Rendering = false;

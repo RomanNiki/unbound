@@ -2730,14 +2730,14 @@ fn apply_project_action(
                         RefreshFlags::new(true, true, false),
                     );
                 } else if lower.ends_with(".prefab") {
-                    bridge.send_command(
-                        NativeGuiCommand::PrefabEditOpen {
+                    crate::app::request_prefab_stage_exit(
+                        state,
+                        bridge,
+                        crate::state::PrefabStageExitAction::OpenPrefab {
                             asset_path: asset.path,
                             opened_from_instance_id: None,
                             mode: 1,
                         },
-                        "Open Prefab",
-                        RefreshFlags::new(true, true, false),
                     );
                 } else if lower.ends_with(".anim") {
                     state.animation_clip_path = asset.path.clone();

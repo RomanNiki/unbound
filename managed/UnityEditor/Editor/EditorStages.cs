@@ -330,7 +330,8 @@ namespace UnityEditor.SceneManagement
                                 break;
                         }
                     }
-                    mask &= ~SceneCullingMasks.MainStagePrefabInstanceObjectsOpenInPrefabMode;
+                    mask &= ~(SceneCullingMasks.MainStagePrefabInstanceObjectsOpenInPrefabMode
+                        | SceneCullingMasks.PrefabStagePrefabInstanceObjectsOpenInPrefabMode);
                     return mask;
                 }
                 Debug.LogError("We should only call GetOverrideSceneCullingMask() for the current stage");

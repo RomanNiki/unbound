@@ -444,8 +444,6 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub prefab_stage_auto_save: bool,
     #[serde(default)]
-    pub prefab_stage_show_overrides: bool,
-    #[serde(default)]
     pub stage_breadcrumbs: Vec<StageBreadcrumb>,
     pub http_url: Option<String>,
     pub stdio_active: bool,
@@ -479,7 +477,6 @@ impl Default for StatusSnapshot {
             prefab_stage_in_context: false,
             prefab_stage_context_mode: 1,
             prefab_stage_auto_save: true,
-            prefab_stage_show_overrides: false,
             stage_breadcrumbs: Vec::new(),
             http_url: None,
             stdio_active: false,

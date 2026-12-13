@@ -148,7 +148,7 @@ namespace UnityEngine.Tests
             return ms.ToArray();
         }
 
-        static byte[] BuildSetOptionsReq(byte contextMode = 255, byte autoSave = 255, byte showOverrides = 255)
+        static byte[] BuildSetOptionsReq(byte contextMode = 255, byte autoSave = 255)
         {
             using var ms = new MemoryStream();
             using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
@@ -156,18 +156,29 @@ namespace UnityEngine.Tests
                 w.Write(MagicOpReq);
                 w.Write(contextMode);
                 w.Write(autoSave);
-                w.Write(showOverrides);
             }
             return ms.ToArray();
         }
 
-        static byte[] BuildNavigateToReq(uint index)
+        static byte[] BuildCloseReq(bool saveBeforeExit)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicOpReq);
+                w.Write((byte)(saveBeforeExit ? 1 : 0));
+            }
+            return ms.ToArray();
+        }
+
+        static byte[] BuildNavigateToReq(uint index, bool saveBeforeExit = false)
         {
             using var ms = new MemoryStream();
             using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
                 w.Write(MagicOpReq);
                 w.Write(index);
+                w.Write((byte)(saveBeforeExit ? 1 : 0));
             }
             return ms.ToArray();
         }
@@ -687,6 +698,205 @@ namespace UnityEngine.Tests
             Selection.activeGameObject = secondMain;
             Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditClose)).Ok);
             Assert.Same(secondMain, Selection.activeGameObject);
+        }
+
+        [Fact]
+        public void PrefabStage_IsolatedStudioLightSurvivesMainLightPositionLookup()
+        {
+            // Control outside isolated Prefab Stage: no directional light -> Vector4.zero.
+            bool prevIso = LightingGlobals.UsePrefabIsolationEnvironment;
+            ulong prevMask = LightingGlobals.ActiveSceneCullingMask;
+            try
+            {
+                LightingGlobals.UsePrefabIsolationEnvironment = false;
+                Assert.Equal(Vector4.zero, LightingGlobals.MainLightPosition(null));
+
+                // Inside isolated Prefab Stage with no directional light: MainLightPosition(null)
+                // returns the normalized studio key-light direction so RenderShadows never clobbers
+                // _WorldSpaceLightPos0 back to zero.
+                LightingGlobals.UsePrefabIsolationEnvironment = true;
+                var studioPos = LightingGlobals.MainLightPosition(null);
+                Assert.Equal(LightingGlobals.PrefabIsolationStudioLightPos, studioPos);
+                Assert.True(new Vector3(studioPos.x, studioPos.y, studioPos.z).sqrMagnitude > 0.99f);
+                var globals = new List<(string Name, Vector4 Value)>();
+                var kws = new List<string>();
+                LightingGlobals.ActiveSceneCullingMask = 1UL << 50; // empty isolated preview scene mask
+                LightingGlobals.Collect(globals, kws);
+                Assert.Contains(globals, g => g.Name == "_WorldSpaceLightPos0" && g.Value == studioPos);
+                Assert.Contains(globals, g => g.Name == "unity_OcclusionMaskSelector" && g.Value == new Vector4(1f, 0f, 0f, 0f));
+            }
+            finally
+            {
+                LightingGlobals.UsePrefabIsolationEnvironment = prevIso;
+                LightingGlobals.ActiveSceneCullingMask = prevMask;
+            }
+        }
+
+        [Fact]
+        public void PrefabStage_NestedInContextHidesParentStageNestedInstanceAndNavigatesBack()
+        {
+            // Register NestedParent.prefab alongside existing StageHero.prefab (used as nested child prefab).
+            const string childPath = PrefabPath;
+            const string parentPath = "Assets/NestedParent.prefab";
+            string parentGuid = Guid.NewGuid().ToString("N");
+            var parentFile = new LoadedFile { Path = parentPath, Guid = parentGuid };
+            using (ObjectRegistry.AsAssets())
+            {
+                var pRoot = MakeAssetGo(parentFile, "NestedParent", null, 500);
+                MakeAssetGo(parentFile, "ParentSibling", pRoot.transform, 600);
+                parentFile.MainObject = pRoot;
+                parentFile.Roots.Add(pRoot);
+            }
+            AssetDatabaseRuntime.AddLoaded(parentFile);
+            m_Files.Add(parentFile);
+            Assert.True(PrefabAssets.Save(parentFile));
+            File.WriteAllText(Path.Combine(m_Project, parentPath + ".meta"), $"fileFormatVersion: 2\nguid: {parentGuid}\n");
+            AssetDatabase.Refresh();
+
+            var childAsset = AssetDatabase.LoadMainAssetAtPath(childPath) as GameObject;
+            Assert.NotNull(childAsset);
+
+            // Populate NestedParent.prefab with a nested StageHero prefab instance via PrefabContents.
+            var parentContents = PrefabUtility.LoadPrefabContents(parentPath);
+            var nestedChildInst = (GameObject)PrefabUtility.InstantiatePrefab(childAsset, parentContents.transform);
+            nestedChildInst.name = "NestedChildInstance";
+            PrefabUtility.SaveAsPrefabAsset(parentContents, parentPath, out bool parentSaved);
+            PrefabUtility.UnloadPrefabContents(parentContents);
+            Assert.True(parentSaved);
+
+            var parentAsset = AssetDatabase.LoadMainAssetAtPath(parentPath) as GameObject;
+            Assert.NotNull(parentAsset);
+            var mainParentInst = (GameObject)PrefabUtility.InstantiatePrefab(parentAsset);
+            m_Made.Add(mainParentInst);
+
+            // 1. Open NestedParent InContext from MainStage.
+            var parentStage = PrefabStageUtility.OpenPrefab(parentPath, mainParentInst, PrefabStage.Mode.InContext);
+            Assert.NotNull(parentStage);
+            Assert.Equal(2, StageNavigationManager.instance.stageHistory.Count);
+            var parentNestedTr = parentStage.prefabContentsRoot.transform.Find("NestedChildInstance");
+            var parentSiblingTr = parentStage.prefabContentsRoot.transform.Find("ParentSibling");
+            Assert.NotNull(parentNestedTr);
+            Assert.NotNull(parentSiblingTr);
+
+            // 2. Open nested StageHero InContext from inside NestedParent -> 3-level breadcrumb stack.
+            var nestedStage = PrefabStageUtility.OpenPrefab(childPath, parentNestedTr.gameObject, PrefabStage.Mode.InContext);
+            Assert.NotNull(nestedStage);
+            Assert.Equal(3, StageNavigationManager.instance.stageHistory.Count);
+
+            ulong combinedMask = nestedStage.GetCombinedSceneCullingMaskForCamera();
+            // Active nested prefab root IS visible, parent's non-opened sibling IS visible,
+            // and the opened nested instance inside ParentPrefab MUST be hidden (no Z-fighting!).
+            Assert.NotEqual(0UL, nestedStage.prefabContentsRoot.EffectiveSceneCullingMask & combinedMask);
+            Assert.NotEqual(0UL, parentSiblingTr.gameObject.EffectiveSceneCullingMask & combinedMask);
+            Assert.Equal(0UL, parentNestedTr.gameObject.EffectiveSceneCullingMask & combinedMask);
+            Assert.Equal(0UL, mainParentInst.EffectiveSceneCullingMask & combinedMask);
+
+            // 3. StageNavigateTo(1) returns to NestedParent and unhides parentNestedTr.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpStageNavigateTo, BuildNavigateToReq(1))).Ok);
+            Assert.Equal(2, StageNavigationManager.instance.stageHistory.Count);
+            Assert.Same(parentStage, StageUtility.GetCurrentStage());
+            ulong parentCombined = parentStage.GetCombinedSceneCullingMaskForCamera();
+            Assert.NotEqual(0UL, parentNestedTr.gameObject.EffectiveSceneCullingMask & parentCombined);
+
+            // Exit back to MainStage.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpStageNavigateTo, BuildNavigateToReq(0))).Ok);
+            Assert.IsType<MainStage>(StageUtility.GetCurrentStage());
+            Assert.Equal(0, StageUtility.HiddenForInContextEditingCount);
+        }
+
+        [Fact]
+        public void PrefabStage_AtomicSaveBeforeCloseAndFormattedOverridesDiff()
+        {
+            // 1. Atomic saveBeforeExit = true saves dirty PrefabStage edits before closing.
+            StageNavigationManager.instance.autoSave = false;
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditOpen, BuildOpenReq(PrefabPath))).Ok);
+            var createResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCreate, BuildCreateChildReq("AtomicSavedChild")));
+            Assert.True(createResp.Ok);
+            var stage = PrefabStageUtility.GetCurrentPrefabStage();
+            Assert.NotNull(stage);
+            Assert.True(stage.hasUnsavedChanges);
+
+            var closeResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditClose, BuildCloseReq(saveBeforeExit: true)));
+            Assert.True(closeResp.Ok);
+            Assert.IsType<MainStage>(StageUtility.GetCurrentStage());
+            string savedText = File.ReadAllText(Path.Combine(m_Project, PrefabPath));
+            Assert.Contains("AtomicSavedChild", savedText);
+
+            // 2. Overrides diff formats boolean & ObjectReference overrides symmetrically (not raw "1"/"").
+            var assetRoot = AssetDatabase.LoadMainAssetAtPath(PrefabPath) as GameObject;
+            Assert.NotNull(assetRoot);
+            var inst = (GameObject)PrefabUtility.InstantiatePrefab(assetRoot);
+            m_Made.Add(inst);
+            var mr = inst.GetComponentInChildren<MeshRenderer>() ?? inst.AddComponent<MeshRenderer>();
+            // Use an override on a component that exists on the prefab asset (Transform.m_LocalScale.x + GameObject.m_IsActive).
+            inst.SetActive(false);
+
+            using var reqMs = new MemoryStream();
+            using (var w = new BinaryWriter(reqMs, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicOpReq);
+                WriteStr(w, inst.GetInstanceID().ToString());
+            }
+            byte[] ovBytes = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabOverridesGet, reqMs.ToArray());
+            var ovResp = DecodeOpResp(ovBytes);
+            Assert.True(ovResp.Ok);
+            // Verify the binary payload contains formatted "true" and "false" for m_IsActive (not raw "0").
+            string payloadStr = Encoding.UTF8.GetString(ovBytes);
+            Assert.Contains("m_IsActive", payloadStr);
+            Assert.Contains("true", payloadStr);
+            Assert.Contains("false", payloadStr);
+        }
+
+        [Fact]
+        public void SrpLightCulling_RespectsPreviewCameraEffectiveSceneCullingMask()
+        {
+            // Main-scene directional light vs Preview-scene directional light with ActiveSceneCullingMask left at GameViewObjects.
+            var mainLightGo = new GameObject("MainSceneOnlyLight");
+            m_Made.Add(mainLightGo);
+            var mainLight = mainLightGo.AddComponent<Light>();
+            mainLight.type = LightType.Directional;
+            mainLight.intensity = 1.5f;
+
+            var previewScene = EditorSceneManager.NewPreviewScene();
+            try
+            {
+                var previewLightGo = new GameObject("PreviewSceneOnlyLight");
+                SceneManager.MoveGameObjectToScene(previewLightGo, previewScene);
+                var previewLight = previewLightGo.AddComponent<Light>();
+                previewLight.type = LightType.Directional;
+                previewLight.intensity = 2.0f;
+
+                var camGo = new GameObject("PreviewCam");
+                m_Made.Add(camGo);
+                var cam = camGo.AddComponent<Camera>();
+                cam.overrideSceneCullingMask = previewScene.Data.CullingMask;
+
+                ulong prevGlobalMask = LightingGlobals.ActiveSceneCullingMask;
+                try
+                {
+                    LightingGlobals.ActiveSceneCullingMask = SceneConstants.GameViewObjects;
+                    Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                    var ctx = new UnityEngine.Rendering.ScriptableRenderContext();
+                    var results = ctx.Cull(ref cullParams);
+                    bool sawPreview = false, sawMain = false;
+                    for (int i = 0; i < results.visibleLights.Length; i++)
+                    {
+                        var l = results.visibleLights[i].light;
+                        if (ReferenceEquals(l, previewLight)) sawPreview = true;
+                        if (ReferenceEquals(l, mainLight)) sawMain = true;
+                    }
+                    Assert.True(sawPreview, "Preview-scene light must be visible to SRP camera with preview sceneCullingMask");
+                    Assert.False(sawMain, "Main-scene light must be culled out for SRP camera with preview sceneCullingMask");
+                }
+                finally
+                {
+                    LightingGlobals.ActiveSceneCullingMask = prevGlobalMask;
+                }
+            }
+            finally
+            {
+                EditorSceneManager.ClosePreviewScene(previewScene);
+            }
         }
     }
 }

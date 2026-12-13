@@ -170,7 +170,9 @@ pub enum NativeGuiRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeGuiCommand {
     // Play Mode
-    PlayEnter,
+    PlayEnter {
+        save_prefab_before_play: bool,
+    },
     PlayStop,
     PlayPause,
     PlayResume,
@@ -330,16 +332,19 @@ pub enum NativeGuiCommand {
         opened_from_instance_id: Option<String>,
         /// `0 = Auto`, `1 = InIsolation`, `2 = InContext`.
         mode: u8,
+        save_current_before_open: bool,
     },
     PrefabEditSave,
-    PrefabEditClose,
+    PrefabEditClose {
+        save_before_exit: bool,
+    },
     StageNavigateTo {
         index: u32,
+        save_before_exit: bool,
     },
     PrefabStageSetOptions {
         context_mode: Option<u8>,
         auto_save: Option<bool>,
-        show_overrides: Option<bool>,
     },
 
     // Assets
@@ -430,7 +435,7 @@ impl NativeGuiCommand {
     /// Coarse discriminant tag used to ensure coalesced commands only replace matching kinds.
     pub fn kind_key(&self) -> &'static str {
         match self {
-            Self::PlayEnter => "play_enter",
+            Self::PlayEnter { .. } => "play_enter",
             Self::PlayStop => "play_stop",
             Self::PlayPause => "play_pause",
             Self::PlayResume => "play_resume",
@@ -467,7 +472,7 @@ impl NativeGuiCommand {
             Self::PrefabOverrideRevert { .. } => "prefab_override_revert",
             Self::PrefabEditOpen { .. } => "prefab_edit_open",
             Self::PrefabEditSave => "prefab_edit_save",
-            Self::PrefabEditClose => "prefab_edit_close",
+            Self::PrefabEditClose { .. } => "prefab_edit_close",
             Self::StageNavigateTo { .. } => "stage_navigate_to",
             Self::PrefabStageSetOptions { .. } => "prefab_stage_set_options",
             Self::AssetPropertySet { .. } => "asset_property_set",

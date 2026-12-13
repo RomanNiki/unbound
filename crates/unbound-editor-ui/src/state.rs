@@ -404,10 +404,16 @@ pub struct PrefabOverrideEntry {
     pub kind: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefabStageExitAction {
     CloseBack,
     NavigateTo(u32),
+    OpenPrefab {
+        asset_path: String,
+        opened_from_instance_id: Option<String>,
+        mode: u8,
+    },
+    PlayEnter,
 }
 
 #[derive(Clone, Debug, Default)]

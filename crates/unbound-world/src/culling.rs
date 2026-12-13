@@ -2411,7 +2411,7 @@ pub fn compute_shadow_caster_bounds(
                 continue;
             }
             let layer = r.layers[s];
-            if (mask & (1u32 << layer)) == 0 {
+            if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
                 continue;
             }
             if !lods.renderer_passes_lod(

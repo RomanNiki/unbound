@@ -1607,6 +1607,30 @@ namespace Unbound.Runtime
             return go == null || (go.EffectiveSceneCullingMask & ActiveSceneCullingMask) != 0UL;
         }
 
+        static readonly Vector3 s_PrefabIsolationStudioLightDir = new Vector3(0.40f, 0.78f, -0.48f).normalized;
+        static readonly UnityEngine.Rendering.SphericalHarmonicsL2 s_PrefabIsolationAmbientProbe = BuildPrefabIsolationAmbientProbe();
+
+        static UnityEngine.Rendering.SphericalHarmonicsL2 BuildPrefabIsolationAmbientProbe()
+        {
+            var probe = new UnityEngine.Rendering.SphericalHarmonicsL2();
+            probe.AddAmbientLight(new Color(0.32f, 0.34f, 0.38f, 1f));
+            return probe;
+        }
+
+        /// <summary>Normalized studio key-light direction used when an isolated Prefab Stage has no directional light.</summary>
+        internal static Vector4 PrefabIsolationStudioLightPos =>
+            new Vector4(s_PrefabIsolationStudioLightDir.x, s_PrefabIsolationStudioLightDir.y, s_PrefabIsolationStudioLightDir.z, 0f);
+
+        /// <summary>Studio key-light color used when an isolated Prefab Stage has no directional light.</summary>
+        internal static Color PrefabIsolationStudioLightColor(bool linear)
+        {
+            var c = new Color(1.15f, 1.14f, 1.12f, 1f);
+            return linear ? c.linear : c;
+        }
+
+        /// <summary>Cached neutral studio ambient SH probe for isolated Prefab Stage rendering.</summary>
+        internal static UnityEngine.Rendering.SphericalHarmonicsL2 PrefabIsolationAmbientProbe => s_PrefabIsolationAmbientProbe;
+
         internal static void Collect(List<(string Name, Vector4 Value)> into, List<string> keywords)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
@@ -1618,11 +1642,10 @@ namespace Unbound.Runtime
             if (synthStudio)
             {
                 // Clean neutral studio key light matching Unity's isolated Prefab Mode environment.
-                var dir = new Vector3(0.40f, 0.78f, 0.48f).normalized;
-                var studioColor = Space(new Color(0.98f, 0.98f, 0.99f, 1f));
-                into.Add(("_WorldSpaceLightPos0", new Vector4(dir.x, dir.y, dir.z, 0f)));
+                var studioColor = PrefabIsolationStudioLightColor(linear);
+                into.Add(("_WorldSpaceLightPos0", PrefabIsolationStudioLightPos));
                 into.Add(("_LightColor0", (Vector4)studioColor));
-                into.Add(("unity_OcclusionMaskSelector", Vector4.zero));
+                into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(null)));
             }
             else
             {
@@ -1642,9 +1665,7 @@ namespace Unbound.Runtime
                 sky = Space(new Color(0.38f, 0.42f, 0.48f, 1f));
                 equator = Space(new Color(0.28f, 0.30f, 0.34f, 1f));
                 ground = Space(new Color(0.18f, 0.20f, 0.23f, 1f));
-                var studioProbe = new UnityEngine.Rendering.SphericalHarmonicsL2();
-                studioProbe.AddAmbientLight(new Color(0.32f, 0.34f, 0.38f, 1f));
-                studioProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+                s_PrefabIsolationAmbientProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
             }
             else
             {
@@ -1704,7 +1725,8 @@ namespace Unbound.Runtime
         /// sees another value).</summary>
         internal static Vector4 MainLightPosition(Light main)
         {
-            if (main == null) return Vector4.zero;
+            if (main == null)
+                return UsePrefabIsolationEnvironment ? PrefabIsolationStudioLightPos : Vector4.zero;
             var forward = main.transform.forward;
             return new Vector4(-forward.x, -forward.y, -forward.z, 0f);
         }

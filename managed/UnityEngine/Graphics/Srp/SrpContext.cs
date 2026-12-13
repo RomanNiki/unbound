@@ -2250,7 +2250,7 @@ namespace Unbound.Runtime
             Unbound.Runtime.BatchCulling.CullCamera(data, ref parameters, camera);
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             var lights = s_VisibleLights;
-            CollectVisibleLights(ref parameters, lights);
+            CollectVisibleLights(ref parameters, camera != null ? cameraSceneMask : LightingGlobals.ActiveSceneCullingMask, lights);
             data.Lights = new NativeArray<VisibleLight>(lights.Count, Allocator.Persistent);
             for (int i = 0; i < lights.Count; i++)
             {
@@ -2365,7 +2365,7 @@ namespace Unbound.Runtime
         /// each kind is in that order, the nearest first. Matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/urp light-order.jsonl (visible_order, visible_limit, culling_mask).
         /// </summary>
-        static void CollectVisibleLights(ref ScriptableCullingParameters parameters, List<Light> lights)
+        static void CollectVisibleLights(ref ScriptableCullingParameters parameters, ulong activeLightSceneMask, List<Light> lights)
         {
             lights.Clear();
             var local = s_LocalLights;
@@ -2378,7 +2378,6 @@ namespace Unbound.Runtime
             int camPlaneCount = parameters.cullingPlaneCount;
             Span<Plane> camPlanes = camPlaneCount <= 16 ? stackalloc Plane[camPlaneCount] : new Plane[camPlaneCount];
             for (int pi = 0; pi < camPlaneCount; pi++) camPlanes[pi] = parameters.GetCullingPlane(pi);
-            ulong activeLightSceneMask = LightingGlobals.ActiveSceneCullingMask;
             foreach (var l in Light.s_Enabled)
             {
                 if (!l || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity < Unbound.Runtime.LightImportance.MinimumVisibleIntensity) continue;

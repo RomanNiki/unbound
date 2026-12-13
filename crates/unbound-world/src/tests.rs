@@ -2083,8 +2083,8 @@ fn scene_culling_mask_filters_linear_and_bvh_and_builtin() {
         | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
         | RENDERER_FLAG_MESH_LIKE_SHADOW;
 
-    // Populate > BVH threshold renderers (400) so BVH is built; put 3 in stage_mask and 397 in main_mask.
-    let n = 400usize;
+    // Populate > BVH_THRESHOLD (512) renderers so BVH is built; put 3 in stage_mask and the rest in main_mask.
+    let n = 600usize;
     let mut stage_slots = Vec::new();
     for i in 0..n {
         let h = hierarchy::create_root(false, (i + 1) as i32, 1);
@@ -2179,13 +2179,161 @@ fn scene_culling_mask_filters_linear_and_bvh_and_builtin() {
     };
     let cb_combined = cull_camera_builtin(&mut rw, &bi, &mut vis_bvh, &mut d1);
     assert_eq!(cb_combined.visible_count as usize, n - 1);
-    assert!(!vis_bvh[..cb_combined.visible_count as usize].contains(&hidden_slot));
+    assert!(
+        !vis_bvh[..cb_combined.visible_count as usize]
+            .iter()
+            .any(|&s| (s & !BUILTIN_VISIBLE_IN_VIEW_BIT) == hidden_slot)
+    );
 
     // Control: isolated stage mask returns only the 3 stage renderers in Built-in culling too.
     bi.scene_culling_mask = stage_mask;
     let cb_iso = cull_camera_builtin(&mut rw, &bi, &mut vis_bvh, &mut d1);
     assert_eq!(cb_iso.visible_count, 3);
-    assert_eq!(&vis_bvh[..3], stage_slots.as_slice());
+    let iso_slots: Vec<u32> = vis_bvh[..3]
+        .iter()
+        .map(|&s| s & !BUILTIN_VISIBLE_IN_VIEW_BIT)
+        .collect();
+    assert_eq!(iso_slots, stage_slots);
+
+    // Shadow culling and shadow-caster bounds must also enforce scene_culling_mask, including
+    // BVH empty-bounds side-list entries (regression control for side-list leakage).
+    let h_empty = hierarchy::create_root(false, 9999, 1);
+    headers.push(h_empty);
+    unsafe {
+        *(*h_empty).local_pos = [500.0, 0.0, 5.0];
+        hierarchy::mark_subtree_dirty(&mut *h_empty, 0, true);
+    }
+    let s_empty_main = rw.renderers.add(
+        base_flags,
+        0,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        -1,
+        h_empty,
+        0,
+        [0.0; 3],
+        [0.0; 3], // zero extents -> routed to BVH empty_slots side list
+        [0.0; 3],
+        [0.0; 3],
+    );
+    rw.renderers.set_scene_culling_mask(s_empty_main, main_mask);
+
+    let mut split_params = ShadowSplitCullParams {
+        camera_culling_mask: u32::MAX,
+        filter_layer_mask: u32::MAX,
+        filter_rendering_layer_mask: u32::MAX,
+        sorting_layer_min: i16::MIN,
+        sorting_layer_max: i16::MAX,
+        all_sorting_layers: 1,
+        exclude_motion_object: 0,
+        lod: NativeLodParams::default(),
+        rendering_measured: 1,
+        split_excluded: 0,
+        plane_count: 1,
+        planes: [NativePlane::default(); 10],
+        check_cascade: 0,
+        cascade_split: 0,
+        cascade_exclusion_mask: 0,
+        cascade_right: [1.0, 0.0, 0.0],
+        cascade_up: [0.0, 1.0, 0.0],
+        cascade_along: [0.0, 0.0, 1.0],
+        shadow_frustum: [NativePlane::default(); 6],
+        cascade_spheres: [[0.0; 4]; 4],
+        cascade_projected: [[0.0; 3]; 4],
+        cascade_blend: [1.0; 4],
+        effective_layer_distances: [0.0; 32],
+        has_layer_distances: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        frame_count: 3,
+        mark_visible: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: 0,
+        hull_plane_count: 0,
+        hull_planes: [NativePlane::default(); 18],
+        is_point: 0,
+        is_spot: 0,
+        light_pos: [0.0; 3],
+        range_sq: 0.0,
+        exclude_lightmapped: 0,
+        scene_culling_mask: stage_mask,
+    };
+    split_params.planes[0] = planes[0];
+    let mut vis_sh_bvh = vec![0u32; n + 4];
+    let mut vis_sh_lin = vec![0u32; n + 4];
+    let mut sh_dummy = vec![0u32; n + 4];
+    let sh_bvh = cull_shadow_split(&mut rw, &split_params, &mut vis_sh_bvh, &mut sh_dummy);
+    split_params.force_brute_force = 1;
+    let sh_lin = cull_shadow_split(&mut rw, &split_params, &mut vis_sh_lin, &mut sh_dummy);
+    assert_eq!(sh_bvh.visible_count, 3);
+    assert_eq!(sh_lin.visible_count, 3);
+    assert_eq!(&vis_sh_bvh[..3], stage_slots.as_slice());
+    assert_eq!(&vis_sh_lin[..3], stage_slots.as_slice());
+
+    let mut bounds_params = ShadowCasterBoundsParams {
+        camera_culling_mask: u32::MAX,
+        light_culling_mask: u32::MAX,
+        lod: NativeLodParams::default(),
+        is_point: 0,
+        light_pos: [0.0; 3],
+        range_sq: 0.0,
+        volume_plane_count: 1,
+        volume_planes: [NativePlane::default(); 5],
+        hull_plane_count: 0,
+        hull_planes: [NativePlane::default(); 18],
+        effective_layer_distances: [0.0; 32],
+        check_layer_distance: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        transform_measured: 1,
+        bounds_measured: 1,
+        exclude_lightmapped: 0,
+        scene_culling_mask: stage_mask,
+    };
+    bounds_params.volume_planes[0] = planes[0];
+    let (bc, be) = compute_shadow_caster_bounds(&mut rw, &bounds_params)
+        .expect("stage shadow casters should produce bounds");
+    // Stage slots 0..3 sit at x in [-5, -3]; main-scene empty-extent side-list slot sits at x=500.
+    assert!(
+        bc[0] + be[0] < 10.0,
+        "main-scene empty-bounds side-list renderer leaked into stage shadow bounds: c={bc:?} e={be:?}"
+    );
+
+    let mut bi_sh = BuiltinShadowCullParams {
+        camera_culling_mask: u32::MAX,
+        light_culling_mask: u32::MAX,
+        lod: NativeLodParams::default(),
+        is_directional: 1,
+        light_pos: [0.0; 3],
+        range_sq: 0.0,
+        plane_count: 1,
+        swept_planes: [NativePlane::default(); 6],
+        effective_layer_distances: [0.0; 32],
+        has_layer_distances: 0,
+        layer_cull_spherical: 0,
+        rendering_measured: 1,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        frame_count: 4,
+        transform_measured: 1,
+        bounds_measured: 1,
+        scene_culling_mask: stage_mask,
+    };
+    bi_sh.swept_planes[0] = planes[0];
+    let mut bi_sh_vis = vec![0u32; n + 4];
+    let bi_sh_count = cull_builtin_shadow_casters(&mut rw, &bi_sh, &mut bi_sh_vis, &mut sh_dummy);
+    assert_eq!(bi_sh_count.visible_count, 3);
+    let bi_sh_slots: Vec<u32> = bi_sh_vis[..3]
+        .iter()
+        .map(|&s| s & !BUILTIN_VISIBLE_IN_VIEW_BIT)
+        .collect();
+    assert_eq!(bi_sh_slots, stage_slots);
 
     for h in headers {
         unsafe { hierarchy::destroy_header(h) };

@@ -100,15 +100,7 @@ pub fn show_menu_bar(
                     }
                     ui.separator();
                     if menu_item_shortcut(ui, "Save", &format!("{cmd}+S"), true) {
-                        bridge.send_command(
-                            NativeGuiCommand::SceneSave {
-                                scene: None,
-                                path: None,
-                            },
-                            "Save Scene",
-                            RefreshFlags::new(true, false, false),
-                        );
-                        state.toast("Scene saved");
+                        crate::app::trigger_save_active_stage(state, bridge);
                         ui.close();
                     }
                     if ui.button("Save All").clicked() {
@@ -1246,13 +1238,10 @@ fn toggle_play(state: &mut EditorState, bridge: &EditorBridge) {
             RefreshFlags::new(true, true, false),
         );
     } else {
-        if state.console_clear_on_play {
-            let _ = bridge.shared().console_clear();
-        }
-        bridge.send_command(
-            NativeGuiCommand::PlayEnter,
-            "Enter Play",
-            RefreshFlags::new(true, true, false),
+        crate::app::request_prefab_stage_exit(
+            state,
+            bridge,
+            crate::state::PrefabStageExitAction::PlayEnter,
         );
     }
 }

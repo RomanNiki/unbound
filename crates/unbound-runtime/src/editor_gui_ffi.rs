@@ -171,7 +171,6 @@ pub struct NativeStatusSnapshot {
     pub prefab_stage_in_context: bool,
     pub prefab_stage_context_mode: u8,
     pub prefab_stage_auto_save: bool,
-    pub prefab_stage_show_overrides: bool,
     pub stage_breadcrumbs: Vec<NativeStageBreadcrumb>,
 }
 
@@ -1161,7 +1160,6 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
         prefab_stage_dirty,
         prefab_stage_in_context,
         prefab_stage_auto_save,
-        prefab_stage_show_overrides,
     ) = if r.pos < r.bytes.len() {
         let path = r.read_str()?;
         let ps_flags = r.read_u8()?;
@@ -1171,10 +1169,9 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
             (ps_flags & 2) != 0,
             (ps_flags & 4) != 0,
             (ps_flags & 8) != 0,
-            (ps_flags & 16) != 0,
         )
     } else {
-        (None, false, false, false, true, false)
+        (None, false, false, false, true)
     };
     let prefab_stage_context_mode = if r.pos < r.bytes.len() {
         r.read_u8()?
@@ -1217,7 +1214,6 @@ pub fn decode_status(bytes: &[u8]) -> Result<NativeStatusSnapshot> {
         prefab_stage_in_context,
         prefab_stage_context_mode,
         prefab_stage_auto_save,
-        prefab_stage_show_overrides,
         stage_breadcrumbs,
     })
 }

@@ -603,13 +603,15 @@ fn show_prefab_bar(
             ui.set_max_width(ui.available_width().max(80.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                widgets::icon_widget(ui, 13.0, IconKind::Prefab, theme.sem_prefab);
-                ui.label(
-                    RichText::new("Prefab")
-                        .size(11.0)
-                        .strong()
-                        .color(theme.sem_prefab),
-                );
+                let (bar_title, bar_col) = if node.is_prefab_asset_missing {
+                    ("Missing Prefab", theme.sem_err)
+                } else if node.is_prefab_variant {
+                    ("Prefab Variant", Color32::from_rgb(138, 198, 255))
+                } else {
+                    ("Prefab", theme.sem_prefab)
+                };
+                widgets::icon_widget(ui, 13.0, IconKind::Prefab, bar_col);
+                ui.label(RichText::new(bar_title).size(11.0).strong().color(bar_col));
                 if !prefab_path.is_empty() {
                     let short = prefab_path.rsplit('/').next().unwrap_or(&prefab_path);
                     ui.label(RichText::new(short).size(10.5).color(theme.text_2))
@@ -685,20 +687,15 @@ fn show_prefab_bar(
                             .clicked()
                         {
                             let alt = ui.input(|i| i.modifiers.alt);
-                            bridge.send_command(
-                                NativeGuiCommand::PrefabEditOpen {
+                            crate::app::request_prefab_stage_exit(
+                                state,
+                                bridge,
+                                crate::state::PrefabStageExitAction::OpenPrefab {
                                     asset_path: prefab_path.clone(),
                                     opened_from_instance_id: (!alt).then(|| go_id.clone()),
                                     mode: if alt { 1 } else { 2 },
                                 },
-                                if alt {
-                                    "Open Prefab"
-                                } else {
-                                    "Open Prefab In Context"
-                                },
-                                RefreshFlags::new(true, true, false),
                             );
-                            state.toast(format!("Opened prefab {prefab_path}"));
                         }
                     }
                 });
@@ -807,14 +804,24 @@ fn show_prefab_bar(
                                                         )
                                                         .truncate(),
                                                     );
-                                                    if !entry.asset_value.is_empty()
-                                                        && !entry.value.is_empty()
+                                                    if entry.kind == "Property"
+                                                        && (!entry.asset_value.is_empty()
+                                                            || !entry.value.is_empty())
                                                     {
+                                                        let asset_disp = if entry.asset_value.is_empty() {
+                                                            "\"\""
+                                                        } else {
+                                                            entry.asset_value.as_str()
+                                                        };
+                                                        let inst_disp = if entry.value.is_empty() {
+                                                            "\"\""
+                                                        } else {
+                                                            entry.value.as_str()
+                                                        };
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(format!(
-                                                                    "Asset: {}  →  Instance: {}",
-                                                                    entry.asset_value, entry.value
+                                                                    "Asset: {asset_disp}  →  Instance: {inst_disp}",
                                                                 ))
                                                                 .size(10.0)
                                                                 .color(theme.sem_prefab),
@@ -1562,16 +1569,15 @@ fn show_asset_inspector(
                             .on_hover_text("Open Prefab asset in isolated Prefab Stage")
                             .clicked()
                     {
-                        bridge.send_command(
-                            NativeGuiCommand::PrefabEditOpen {
+                        crate::app::request_prefab_stage_exit(
+                            state,
+                            bridge,
+                            crate::state::PrefabStageExitAction::OpenPrefab {
                                 asset_path: asset_path.to_string(),
                                 opened_from_instance_id: None,
                                 mode: 1,
                             },
-                            "Open Prefab",
-                            RefreshFlags::new(true, true, false),
                         );
-                        state.toast(format!("Opened prefab {file_name}"));
                     }
                 });
             });

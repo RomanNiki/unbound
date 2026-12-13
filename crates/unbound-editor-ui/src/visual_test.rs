@@ -1633,12 +1633,13 @@ fn hierarchy_click_selection_never_flickers_back_on_stale_status_snapshot() {
 #[test]
 fn prefab_stage_hierarchy_header_emits_save_and_close_and_handles_readonly_model() {
     let mut app = fixture();
-    // 1. Editable .prefab stage (dirty): shows "<", "Player.prefab*", and "Save".
+    // 1. Editable .prefab stage (dirty, Auto Save OFF): shows "<", "Player.prefab*", and enabled "Save".
     app.bridge.shared().update_snapshot(|snap| {
         snap.phase = unbound_mcp::SessionPhase::Edit;
         snap.prefab_stage_asset_path = Some("Assets/Prefabs/Player.prefab".into());
         snap.prefab_stage_read_only = false;
         snap.prefab_stage_dirty = true;
+        snap.prefab_stage_auto_save = false;
         snap.selected_ids = vec!["Player".into()];
         snap.active_selection_id = Some("Player".into());
     });
@@ -1654,13 +1655,32 @@ fn prefab_stage_hierarchy_header_emits_save_and_close_and_handles_readonly_model
         .expect("Save button should emit PrefabEditSave");
     assert_eq!(save_cmd.command, NativeGuiCommand::PrefabEditSave);
 
-    let back_rect = label_rect(&out, "<");
+    // Clean stage: "<" emits PrefabEditClose without modal, and Save button is disabled.
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.prefab_stage_dirty = false;
+    });
+    app.sync_from_shared_and_bridge(false);
+    let out_clean = stable_frame(&mut app);
+    while app.bridge.pop_native_command().is_some() {}
+    let save_rect_clean = label_rect(&out_clean, "Save");
+    interact_at(&mut app, save_rect_clean.center());
+    assert!(
+        app.bridge.pop_native_command().is_none(),
+        "Save button must be disabled when Prefab Stage is clean"
+    );
+
+    let back_rect = label_rect(&out_clean, "<");
     interact_at(&mut app, back_rect.center());
     let close_cmd = app
         .bridge
         .pop_native_command()
         .expect("< button should emit PrefabEditClose");
-    assert_eq!(close_cmd.command, NativeGuiCommand::PrefabEditClose);
+    assert_eq!(
+        close_cmd.command,
+        NativeGuiCommand::PrefabEditClose {
+            save_before_exit: false
+        }
+    );
 
     // 2. Read-only Model (.fbx) stage: shows "Read-Only" & "Importer" instead of "Save".
     app.bridge.shared().update_snapshot(|snap| {
@@ -2411,7 +2431,8 @@ fn prefab_stage_breadcrumb_bar_dirty_modal_ctrl_s_and_hierarchy_open_arrow() {
             NativeGuiCommand::PrefabEditOpen {
                 asset_path,
                 opened_from_instance_id: Some(id),
-                mode: 2
+                mode: 2,
+                save_current_before_open: false,
             } if asset_path == "Assets/Prefabs/Player.prefab" && id == "101"
         )),
         "expected '>' button to emit PrefabEditOpen InContext for instance 101, got {cmds:?}"
@@ -2511,8 +2532,242 @@ fn prefab_stage_breadcrumb_bar_dirty_modal_ctrl_s_and_hierarchy_open_arrow() {
         cmds.push(c.command);
     }
     assert!(
-        cmds.contains(&NativeGuiCommand::StageNavigateTo { index: 0 }),
+        cmds.contains(&NativeGuiCommand::StageNavigateTo {
+            index: 0,
+            save_before_exit: false,
+        }),
         "Don't Save should navigate directly to breadcrumb 0 without saving, got {cmds:?}"
     );
     assert!(app.state.pending_prefab_stage_exit.is_none());
+
+    // Clicking SampleScene breadcrumb -> Save emits a single atomic StageNavigateTo(save_before_exit: true).
+    interact_at(&mut app, scene_crumb.center());
+    assert!(app.state.pending_prefab_stage_exit.is_some());
+    let modal_out = stable_frame(&mut app);
+    // Pick the modal's "Save" button (centered near the window middle, below y=250).
+    let modal_save = modal_out
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Save" && t.pos.y > 250.0 => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("modal Save button");
+    while app.bridge.pop_native_command().is_some() {}
+    interact_at(&mut app, modal_save.center());
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert_eq!(
+        cmds,
+        vec![NativeGuiCommand::StageNavigateTo {
+            index: 0,
+            save_before_exit: true,
+        }],
+        "modal Save must emit a single atomic save-then-navigate command"
+    );
+
+    // Entering Play while dirty + Auto Save OFF must also open the confirmation modal.
+    crate::app::request_prefab_stage_exit(
+        &mut app.state,
+        &app.bridge,
+        crate::state::PrefabStageExitAction::PlayEnter,
+    );
+    assert_eq!(
+        app.state.pending_prefab_stage_exit,
+        Some(crate::state::PrefabStageExitAction::PlayEnter)
+    );
+    let modal_out = stable_frame(&mut app);
+    let modal_save = modal_out
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Save" && t.pos.y > 250.0 => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("Play modal Save button");
+    while app.bridge.pop_native_command().is_some() {}
+    interact_at(&mut app, modal_save.center());
+    let mut cmds = Vec::new();
+    while let Some(c) = app.bridge.pop_native_command() {
+        cmds.push(c.command);
+    }
+    assert_eq!(
+        cmds,
+        vec![NativeGuiCommand::PlayEnter {
+            save_prefab_before_play: true,
+        }],
+        "Play modal Save must emit atomic PlayEnter(save_prefab_before_play: true)"
+    );
+}
+
+#[test]
+fn prefab_stage_in_context_and_overrides_visual_proof() {
+    // 1. In-Context Prefab Stage workspace with blue breadcrumb bar, Context: Gray, and isolated Hierarchy.
+    let mut app = fixture();
+    app.bridge.shared().update_snapshot(|snap| {
+        snap.phase = unbound_mcp::SessionPhase::Edit;
+        snap.prefab_stage_asset_path = Some("Assets/Prefabs/HeroTotem.prefab".into());
+        snap.prefab_stage_read_only = false;
+        snap.prefab_stage_dirty = true;
+        snap.prefab_stage_in_context = true;
+        snap.prefab_stage_auto_save = false;
+        snap.prefab_stage_context_mode = 1; // Gray
+        snap.stage_breadcrumbs = vec![
+            unbound_mcp::StageBreadcrumb {
+                name: "MainProofScene".into(),
+                asset_path: "Assets/Scenes/MainProofScene.unity".into(),
+                is_prefab: false,
+                is_read_only: false,
+                is_in_context: false,
+                is_dirty: false,
+            },
+            unbound_mcp::StageBreadcrumb {
+                name: "HeroTotem".into(),
+                asset_path: "Assets/Prefabs/HeroTotem.prefab".into(),
+                is_prefab: true,
+                is_read_only: false,
+                is_in_context: true,
+                is_dirty: true,
+            },
+        ];
+        snap.selected_ids = vec!["HeroTotem".into()];
+        snap.active_selection_id = Some("HeroTotem".into());
+    });
+    app.sync_from_shared_and_bridge(false);
+    let mut totem = node(
+        "HeroTotem",
+        vec![node("TotemCrown", vec![]), node("AddedCyanWing", vec![])],
+    );
+    totem.id = "HeroTotem".into();
+    app.state.scenes = vec![SceneTree {
+        name: "HeroTotem.prefab".into(),
+        path: "Assets/Prefabs/HeroTotem.prefab".into(),
+        is_active: true,
+        is_loaded: true,
+        is_dirty: true,
+        roots: vec![totem],
+    }];
+    app.state.hierarchy_expanded = ["HeroTotem"].map(String::from).into();
+    if let Some(scene_path) = std::env::var_os("UNBOUND_UI_SCENE_PREFAB") {
+        let pixels = image::open(scene_path).unwrap().into_rgba8();
+        let img = ColorImage::from_rgba_unmultiplied(
+            [pixels.width() as usize, pixels.height() as usize],
+            pixels.as_raw(),
+        );
+        let tex = app
+            .ctx
+            .load_texture("scene_prefab", img, TextureOptions::LINEAR);
+        app.state.scene_viewport_texture_id = Some(tex.id());
+        let mut out = frame(&mut app, 2);
+        for _ in 0..2 {
+            out.append(frame(&mut app, 2));
+        }
+        let _ = label_rect(&out, "MainProofScene");
+        let _ = label_rect(&out, "HeroTotem*");
+        let _ = label_rect(&out, "Context: Gray");
+        if let Some(cap) = std::env::var_os("UNBOUND_UI_CAPTURE_PREFAB") {
+            let cap_path = std::path::PathBuf::from(cap);
+            let _ = std::fs::create_dir_all(cap_path.parent().unwrap());
+            capture(&mut app, out, 2688, 1680, &cap_path);
+        }
+        drop(tex);
+    } else {
+        let out = stable_frame(&mut app);
+        let _ = label_rect(&out, "MainProofScene");
+        let _ = label_rect(&out, "HeroTotem*");
+        let _ = label_rect(&out, "Context: Gray");
+    }
+
+    // 2. Main Scene Inspector with Prefab Overrides diff popup open (Apply All / Revert All).
+    let mut ov_app = fixture();
+    let mut inst = node("HeroTotem", vec![node("TotemCrown", vec![])]);
+    inst.id = "HeroTotem".into();
+    inst.is_prefab_instance = true;
+    inst.is_prefab_root = true;
+    inst.has_prefab_overrides = true;
+    inst.prefab_asset_path = Some("Assets/Prefabs/HeroTotem.prefab".into());
+    ov_app.state.scenes = vec![SceneTree {
+        name: "MainProofScene".into(),
+        path: "Assets/Scenes/MainProofScene.unity".into(),
+        is_active: true,
+        is_loaded: true,
+        is_dirty: false,
+        roots: vec![inst],
+    }];
+    ov_app.state.active_selection_id = Some("HeroTotem".into());
+    ov_app.state.selected_ids = vec!["HeroTotem".into()];
+    ov_app.state.prefab_overrides_popup_open = true;
+    ov_app.state.inspected_prefab_overrides = Some(crate::state::PrefabOverridesData {
+        go_id: "HeroTotem".into(),
+        prefab_asset_path: "Assets/Prefabs/HeroTotem.prefab".into(),
+        total_count: 3,
+        entries: vec![
+            crate::state::PrefabOverrideEntry {
+                target_id: "100".into(),
+                target_name: "Transform".into(),
+                property_path: "m_LocalScale.x".into(),
+                asset_value: "1.1".into(),
+                value: "2.25".into(),
+                kind: "Property".into(),
+            },
+            crate::state::PrefabOverrideEntry {
+                target_id: "101".into(),
+                target_name: "MeshRenderer".into(),
+                property_path: "m_CastShadows".into(),
+                asset_value: "On".into(),
+                value: "Off".into(),
+                kind: "Property".into(),
+            },
+            crate::state::PrefabOverrideEntry {
+                target_id: "102".into(),
+                target_name: "MeshRenderer".into(),
+                property_path: "m_Materials.Array.data[0]".into(),
+                asset_value: "Orange".into(),
+                value: "Cyan".into(),
+                kind: "Property".into(),
+            },
+        ],
+        overridden_paths: [
+            "m_LocalScale.x",
+            "m_CastShadows",
+            "m_Materials.Array.data[0]",
+        ]
+        .map(String::from)
+        .into(),
+    });
+    if let Some(scene_path) = std::env::var_os("UNBOUND_UI_SCENE_OVERRIDES") {
+        let pixels = image::open(scene_path).unwrap().into_rgba8();
+        let img = ColorImage::from_rgba_unmultiplied(
+            [pixels.width() as usize, pixels.height() as usize],
+            pixels.as_raw(),
+        );
+        let tex = ov_app
+            .ctx
+            .load_texture("scene_overrides", img, TextureOptions::LINEAR);
+        ov_app.state.scene_viewport_texture_id = Some(tex.id());
+        let mut out = frame(&mut ov_app, 2);
+        for _ in 0..2 {
+            out.append(frame(&mut ov_app, 2));
+        }
+        let _ = label_rect(&out, "Prefab Overrides");
+        let _ = label_rect(&out, "Apply All");
+        let _ = label_rect(&out, "Revert All");
+        if let Some(cap) = std::env::var_os("UNBOUND_UI_CAPTURE_OVERRIDES") {
+            let cap_path = std::path::PathBuf::from(cap);
+            let _ = std::fs::create_dir_all(cap_path.parent().unwrap());
+            capture(&mut ov_app, out, 2688, 1680, &cap_path);
+        }
+        drop(tex);
+    } else {
+        let out = stable_frame(&mut ov_app);
+        let _ = label_rect(&out, "Prefab Overrides");
+        let _ = label_rect(&out, "Apply All");
+        let _ = label_rect(&out, "Revert All");
+    }
 }

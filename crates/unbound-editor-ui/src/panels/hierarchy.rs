@@ -464,18 +464,21 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                         .color(theme.text_3),
                                 );
                             } else {
-                                let save_col = if prefab_stage_dirty {
+                                let save_enabled =
+                                    prefab_stage_dirty && !state.status.prefab_stage_auto_save;
+                                let save_col = if save_enabled {
                                     theme.sem_prefab
                                 } else {
                                     theme.text_2
                                 };
-                                let save_stroke = if prefab_stage_dirty {
+                                let save_stroke = if save_enabled {
                                     theme.sem_prefab
                                 } else {
                                     theme.border
                                 };
                                 if ui
-                                    .add(
+                                    .add_enabled(
+                                        save_enabled,
                                         egui::Button::new(
                                             egui::RichText::new("Save").size(10.5).color(save_col),
                                         )
@@ -483,7 +486,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                         .stroke(Stroke::new(1.0, save_stroke))
                                         .corner_radius(theme.small_radius()),
                                     )
-                                    .on_hover_text("Save Prefab asset changes to disk")
+                                    .on_hover_text("Save Prefab asset changes to disk (Ctrl+S)")
                                     .clicked()
                                 {
                                     bridge.send_command(
@@ -1029,6 +1032,10 @@ fn draw_node_row(
         } else {
             let mut label_col = if is_active_sel {
                 ctx.theme.selected_text()
+            } else if node.is_prefab_asset_missing {
+                ctx.theme.sem_err
+            } else if node.is_prefab_variant {
+                Color32::from_rgb(138, 198, 255)
             } else if node.is_prefab_instance {
                 ctx.theme.sem_prefab
             } else {
@@ -1878,20 +1885,15 @@ fn apply_action(
             opened_from_instance_id,
             mode,
         } => {
-            bridge.send_command(
-                NativeGuiCommand::PrefabEditOpen {
-                    asset_path: asset_path.clone(),
+            request_prefab_stage_exit(
+                state,
+                bridge,
+                PrefabStageExitAction::OpenPrefab {
+                    asset_path,
                     opened_from_instance_id,
                     mode,
                 },
-                if mode == 2 {
-                    "Open Prefab In Context"
-                } else {
-                    "Open Prefab"
-                },
-                RefreshFlags::new(true, true, false),
             );
-            state.toast(format!("Opened {asset_path}"));
         }
         HierarchyAction::UnpackPrefab { id, completely } => {
             let mode = if completely {
@@ -2010,6 +2012,12 @@ fn apply_action(
 }
 
 fn node_icon_and_color(node: &GameObjectNode, theme: &Theme) -> (IconKind, Color32) {
+    if node.is_prefab_asset_missing {
+        return (IconKind::Prefab, theme.sem_err);
+    }
+    if node.is_prefab_variant {
+        return (IconKind::Prefab, Color32::from_rgb(138, 198, 255));
+    }
     if node.is_prefab_instance {
         return (IconKind::Prefab, theme.sem_prefab);
     }

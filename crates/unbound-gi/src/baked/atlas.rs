@@ -8,7 +8,7 @@
 //! small as it can be. The operations are in `f32` in the order that gives the reference's
 //! layouts exactly.
 use super::spooky;
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 /// The scene's settings that lay out its atlases (Lighting Settings).
 #[derive(Clone, Copy, Debug)]
@@ -200,18 +200,10 @@ pub fn rectangle(
     let side = if side.is_finite() { side } else { 1.0 };
     let aspect = if w > h {
         let a = h / w;
-        if a.is_finite() {
-            [1.0, a]
-        } else {
-            [1.0, 1.0]
-        }
+        if a.is_finite() { [1.0, a] } else { [1.0, 1.0] }
     } else {
         let a = w / h;
-        if a.is_finite() {
-            [a, 1.0]
-        } else {
-            [1.0, 1.0]
-        }
+        if a.is_finite() { [a, 1.0] } else { [1.0, 1.0] }
     };
     [aspect[0] * side, aspect[1] * side]
 }
