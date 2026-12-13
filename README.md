@@ -1,56 +1,189 @@
-<p align="center"><img src="assets/icon.svg" width="160" height="160" alt="Unbound"></p>
+# <img src="assets/icon.svg" width="36" height="36" alt=""> Unbound
 
-# Unbound
+**Work on your game without Unity.** Unbound is an open-source game engine and editor for
+Unity 6 projects. Open your existing project, edit scenes and prefabs, and see changes to
+your C# scripts while the game runs. You can open the same files again in the Unity Editor.
 
-Unbound runs Unity projects straight from their sources without the Unity Editor. It reads the
-scenes, prefabs, `.meta` files, assets and C# scripts, then compiles and plays the game in its own
-engine. You don't need to build a player first. It is an iteration tool: start the game, edit code
-or content, and see the change in the running game.
+![Unbound Editor showing a selected hot air balloon above floating islands, with the Hierarchy and Inspector on either side](docs/images/unbound-editor.png)
+
+[Install](#install) · [Open a project](#open-a-project) · [Try the example](#try-the-example) ·
+[CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity)
+
+## Install
+
+Install the [.NET 10 runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) first.
+If you already have the .NET 10 SDK, you're ready.
+
+**Linux x86_64 and Apple silicon Macs**
 
 ```sh
-unbound run -p ~/projects/my-game
+curl -fsSL https://raw.githubusercontent.com/ShayperCool/unbound/main/install.sh | sh
 ```
 
-Under the hood, Unbound is a clean-room implementation of the Unity runtime and API in Rust and
-C# (.NET / CoreCLR). No Unity source code, Unity Editor binaries, or pre-generated Unity API stubs
-are kept in the repository: compatibility stubs for unimplemented API surface are generated locally
-at build time from the target Unity release's reference assemblies, and every engine subsystem is
-implemented from scratch against Unity's public documentation and Editor-referenced probe projects
-(`tests/projects/`).
+The installer checks the archive's SHA-256 checksum, installs to `~/.unbound` and links
+`unbound` in `~/.local/bin`. If your shell can't find it, add that directory to your `PATH`.
 
-Windowing and input use [winit](https://github.com/rust-windowing/winit), rendering runs directly
-on [wgpu](https://wgpu.rs) (Vulkan, OpenGL Core, and Metal) with native Rust scene/culling/skinning/particle
-systems, audio runs in Unbound's own native mixer, 3D physics comes from PhysX 4.1 (the version
-Unity uses), cloth from NvCloth, and 2D physics from a C# port of Box2D. Shaders are compiled from
-Unity's own shader sources rather than hand-ported. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-for the design.
+**Windows x86_64**
 
-> **Status: active development.** Unbound targets **Unity 6 (6000.0.x)** projects on Linux (OpenGL
-> Core and Vulkan) and macOS (Apple Silicon Metal). Core objects and the player loop, scenes and
-> prefabs, serialization, uGUI, TextMeshPro, IMGUI, UI Toolkit, 2D and 3D physics, animation,
-> particles, navigation, terrain, audio and video, the built-in render pipeline, URP 17 (including
-> 2D, Shader Graph, Adaptive Probe Volumes, BatchRendererGroup and VFX Graph), and Play-mode Editor
-> APIs already run real games. Some APIs are still stubbed (mostly interactive Editor tooling), and
-> some content (such as HDRP and legacy `.dae`/`.3ds`/`.max` models) isn't supported yet.
-> `unbound doctor` and `unbound api-gaps` show what your project uses that Unbound lacks.
-> [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) lists the known gaps.
+Download `unbound-windows-x86_64.zip` from the [latest release](https://github.com/ShayperCool/unbound/releases/latest).
+Extract the whole archive, then add the extracted `unbound\bin` folder to your `PATH`.
+Open a new terminal and run `unbound --version` to check the installation.
+
+### Requirements
+
+You can leave the Unity Editor closed. Unbound reads reference assemblies, built-in
+packages, resources and shaders for your project's Unity version. It looks for an existing
+Unity Hub installation first. If needed, it asks before downloading a Unity archive
+(several GB). Unity's terms apply to those files.
+
+<details>
+<summary>Graphics, manual installation and Unity file locations</summary>
+
+- On Linux, use Vulkan or OpenGL Core with Wayland or X11. A headless game run needs
+  no display server. SDL2 enables gamepads and libopus enables audio with `--remote`.
+- On macOS, use Metal. On Windows, Unbound tries Vulkan with a DirectX 12 fallback.
+- All platforms have [release archives](https://github.com/ShayperCool/unbound/releases).
+  Keep the unpacked directory together and launch the executable in `bin/`.
+  To pin the shell installer to a release, export `UNBOUND_VERSION` with its tag before running it.
+- To use a particular Unity installation, pass `--unity <path>` or set `UNBOUND_UNITY`.
+  On Linux the default download cache is `~/.cache/unbound/editors/`.
+
+</details>
+
+## Open a project
+
+Start **Unbound Hub** from your terminal.
+
+```sh
+unbound edit --hub
+```
+
+1. Choose **Add from Disk**. Select the project folder containing `Assets` and `ProjectSettings`.
+2. Click **Add Project**, then **Open** beside the project in the list.
+3. In the Scene view, select an object and press **F** to frame it. Use **W**, **E** or **R**
+   to move, rotate or scale it. Save with **Ctrl+S** or **Cmd+S**.
+4. Press **Play** to try the change. Stop the game to return to editing.
+
+Opening a project can create missing `.meta` files and a package lock. Save a clean commit
+before trying Unbound on a project you care about so you can review the changes.
+
+### Try the example
+
+The screenshot shows [Skybell](https://github.com/ShayperCool/unbound-showcase), a small
+platformer you can open in either editor. To try it in Unbound, run these commands from
+a folder where you keep your projects.
+
+```sh
+git clone https://github.com/ShayperCool/unbound-showcase.git
+unbound edit -p unbound-showcase
+```
+
+Open `Assets/Scenes/Skybell.unity`, select a balloon and move it above the trees.
+Save the scene and reopen it in Unity to see the new position. To tour the level,
+press **Play** and click **Auto-run** in the Game view.
+
+## Use
+
+From a project folder, run `unbound edit -p .` to go straight to the editor.
+For a quick iteration on game code, use `unbound run -p .`. It starts the first
+scene in Build Settings and reloads scripts and assets as you save them.
+
+| What you want to do | Command |
+| --- | --- |
+| Check the project version, packages and assets | `unbound info -p .` |
+| Run a specific scene | `unbound run -p . --scene Assets/Scenes/Level1.unity` |
+| Compile C# without starting the game | `unbound compile -p .` |
+| Run 300 frames without a window | `unbound run -p . --headless 300` |
+| Run Unity Test Framework tests and get NUnit XML | `unbound test -p .` |
+| Check for unsupported content | `unbound doctor -p .` |
+| Find missing or stubbed Unity APIs in your code | `unbound api-gaps -p .` |
+
+By default, `unbound run` defines `UNITY_EDITOR` like Play mode. Add `--player` to
+compile as a player. Run `unbound run --help` for options including screenshots and
+scripted input with `--tap`, `--type` and `--press`.
+
+<details>
+<summary>Which files does Unbound change?</summary>
+
+Unbound saves scenes and prefabs in Unity's format. Editor scripts can also write
+assets, importer settings and project settings. Opening a project can generate
+missing `.meta` files and `Packages/packages-lock.json`.
+
+Unbound keeps its caches, logs and test results in `Library/Unbound/` and a global
+cache (`$XDG_CACHE_HOME/unbound` or `~/.cache/unbound` on Linux). It leaves Unity's
+own `Library/` files alone. When upgrading, Unbound moves logs, test results and
+editor user settings out of the old `LibraryUnbound` folder before removing it.
+
+Use `--project-data <dir>` or `UNBOUND_PROJECT_DATA` to relocate the per-project
+directory. Paths can be absolute or relative to the project. Keep them outside
+`Assets/`, `Packages/`, `ProjectSettings/` and Unity's `Library/`, except for
+`Library/Unbound/` itself. An in-project data directory has its own `.gitignore`.
+
+PlayerPrefs and `Application.persistentDataPath` use the Editor's locations by default.
+Override them with `--player-prefs` and `--persistent-data-path`.
+
+</details>
+
+## Interactive Edit Mode & MCP Setup
+
+You and an AI agent can work in the same editor window through the Model Context
+Protocol (MCP). Select an object, then ask your agent to inspect its components,
+adjust a property or run a test. The connection stays open across Play mode and
+C# reloads.
+
+### Launch `unbound edit`
+
+Run this from your project folder and point your Streamable HTTP client at
+`http://127.0.0.1:7842/mcp`.
+
+```sh
+unbound edit -p . --mcp-http 127.0.0.1:7842
+```
+
+### MCP client configuration (ready-to-copy)
+
+<details>
+<summary>Let a stdio client start its own editor session</summary>
+
+Replace the project path below. Remove `--headless` to see the editor window.
+
+```json
+{
+  "mcpServers": {
+    "unbound-edit": {
+      "command": "unbound",
+      "args": ["edit", "-p", "/path/to/your-unity-project", "--headless", "--mcp-stdio"]
+    }
+  }
+}
+```
+
+</details>
+
+### Capabilities
+
+See the [editor controls](docs/EDIT_MCP.md#interactive-viewport-controls-edit-mode) and the
+[MCP tool reference](docs/EDIT_MCP.md#mcp-tools-reference) for scene editing, prefab
+overrides, asset imports, screenshots, input and tests.
 
 ## Feature parity
 
-Each feature is checked against the Unity 6000.0.71f1 Editor by 753 Editor-referenced probe
-projects in `tests/projects/` (757 probe suites total, plus macOS Apple Silicon Metal references
-and 10,260+ managed unit tests).
+Unbound targets **Unity 6.0 (6000.0.x)**. It supports the Built-in Render Pipeline and URP 17.
+HDRP, some model formats and parts of the Editor API are still unsupported. Check the
+[known gaps](docs/COMPATIBILITY_GAPS.md), [editor windows](docs/EDITOR_WINDOWS.md) and
+[roadmap](docs/ROADMAP.md) for details.
 
-Legend:
-- **[x]** — **Parity**: matches the Unity 6000.0.71f1 Editor reference across measured probes.
-- **[x] ◌** — **Implemented (minor edge-case or numeric differences)**: feature works end-to-end in
-  real projects and passes measured probes, with small numeric/encoder residuals or uncommon
-  settings documented in [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md).
-- **[ ] 🚧** — **Partial / in progress**: specific sub-features are not finished yet.
-- **[ ]** — **Not started / unsupported**: not implemented yet (or fails loudly via `unbound doctor`).
+We compare results with the Unity 6000.0.71f1 Editor using
+[reference projects](tests/projects/). The reference runs cover Linux and Apple silicon Macs.
+Windows builds have less test coverage.
 
-The open details are in [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) and the work order
-in [docs/ROADMAP.md](docs/ROADMAP.md).
+<details>
+<summary>Full feature checklist and compatibility notes</summary>
+
+- **[x]** matches the measured Editor cases.
+- **[x] ◌** works with known edge cases or small numeric differences.
+- **[ ] 🚧** is partially implemented.
+- **[ ]** is unsupported.
 
 - [x] ◌ **Pipeline**
   - [x] Script assembly graph and compilation (188 package assemblies match the Editor's)
@@ -213,173 +346,19 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
     `SessionState` persistence), and measured built-in `ExecuteMenuItem` commands
   - [ ] 🚧 Interactive Editor windows and unmeasured built-in menus
 
-## Install
+</details>
 
-Linux x86_64 and macOS (Apple Silicon):
+## How it works
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/ShayperCool/unbound/main/install.sh | sh
-```
+Unbound implements the Unity runtime and API in Rust and C# as a clean-room project.
+It reads Unity scenes, prefabs, assets and `.meta` files directly. Game scripts run
+on CoreCLR. Rust handles the player loop, rendering through wgpu, and audio mixing.
+The engine uses winit for windows and input, PhysX 4.1 for 3D physics, NvCloth for
+cloth and a C# port of Box2D for 2D physics. It compiles shaders from Unity shader sources.
 
-This installs into `~/.unbound` and links `~/.local/bin/unbound`. To pick a release, set
-`UNBOUND_VERSION=v6.0.2`. You can also download an archive from
-[Releases](https://github.com/ShayperCool/unbound/releases) and unpack it anywhere. The `unbound`
-binary in its `bin/` works from any location.
-
-### Requirements
-
-- **.NET 10** runtime or SDK. Unbound looks in `DOTNET_ROOT`, `~/.dotnet` and the system
-  locations. If you don't have it:
-  `curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --runtime dotnet`
-- **A GPU with OpenGL Core or Vulkan** (Linux) or **Metal** (macOS).
-- Linux: Wayland or X11 for a window (`--headless` needs neither). SDL2 is optional (needed for
-  gamepads), and libopus is optional (needed for `--remote` sound).
-- **Unity's own files** (reference assemblies, built-in resources, built-in packages and shader
-  sources) for the project's release. Unbound only reads these files and never runs the Editor. It
-  takes them from a Unity Hub installation of that release, or `--unity <path>` /
-  `UNBOUND_UNITY`. If neither is available, it downloads the release's Editor archive from
-  Unity once (several GB) into `~/.cache/unbound/editors/`. Your use of these files is subject to
-  Unity's terms.
-
-On macOS, a release archive downloaded with a browser is quarantined by Gatekeeper. Run
-`xattr -dr com.apple.quarantine <unpacked dir>` before the first start, or install with the script
-above, which isn't affected.
-
-## Use
-
-```sh
-unbound info    -p <project>              # release, profile, packages, assets
-unbound run     -p <project>              # compile and play the first build scene, hot-reloading edits
-unbound run     -p <project> --scene Assets/Scenes/Level1.unity --size 960x540
-unbound run     -p <project> --headless 300 # run 300 frames without a window
-unbound edit    -p <project> --mcp-http 127.0.0.1:7842 # interactive Edit mode + MCP server
-unbound compile -p <project>              # compile the script assemblies only
-unbound test    -p <project>              # run Unity Test Framework tests, NUnit XML results
-unbound doctor  -p <project>              # content Unbound cannot read yet
-unbound api-gaps -p <project>             # Unity API the project uses that Unbound lacks
-```
-
-`unbound run` behaves as the Editor's Play mode by default (`UNITY_EDITOR` defined). Add
-`--player` to compile as a player. `unbound <command> --help` lists every option, including the
-scripted input (`--tap`, `--type`, `--press`, ...) and the screenshots used for automated runs.
-
-Unbound writes a project's files where the Unity Editor would: opening a project gives each new
-file and folder its `.meta` and writes `Packages/packages-lock.json` when there is none, and what
-editor scripts change through the AssetDatabase, importers and settings APIs is saved as the
-Editor saves it. What Unbound makes for itself (caches, the view of the project the game runs
-in, logs, test results) goes to `<project>/Library/Unbound/` and `~/.cache/unbound/`
-(`$XDG_CACHE_HOME/unbound`); Unity's own files in `Library/` are never touched (a
-`LibraryUnbound` left by an earlier version is removed when the project is opened, its logs,
-test results and editor user settings moved over). `--project-data <dir>` or
-`UNBOUND_PROJECT_DATA` puts that directory elsewhere: relative to the project, or absolute and
-possibly outside it; not in `Assets/`, `Packages/`, `ProjectSettings/` or Unity's `Library/`
-(other than `Library/Unbound`). In the project it also holds a `.gitignore` of its own, so it
-stays out of the project's version control without a change to the project's files. PlayerPrefs
-and `Application.persistentDataPath` are the Editor's own unless you pass `--player-prefs` or
-`--persistent-data-path`.
-
-## Interactive Edit Mode & MCP Setup
-
-`unbound edit` opens a Unity project in **Interactive Edit Mode** with a Unity-style interactive
-Scene View (RMB fly-look + WASD/QE, Alt+LMB orbit, MMB pan, scroll zoom, `F` frame, LMB raycast
-picking with overlap cycling & multi-select, 3D Move/Rotate/Scale gizmos on `Q`/`W`/`E`/`R`/`X`,
-and `Cmd/Ctrl+S`/`D`/`P`/`Z` + `Delete`/`Backspace` productivity shortcuts with grouped Undo) and
-a built-in **Rust-hosted MCP server** (`crates/unbound-mcp`), letting you and AI agents share live
-selection, inspect component/shader schemas, reason spatially with world bounds & scene raycasts,
-author standard Unity `.anim` / `.controller` YAML animations, edit scenes/prefabs/assets/settings,
-inspect live Play-mode telemetry (`runtime_stats`), render live or headless screenshots (including
-`ScreenSpaceOverlay` UI), drive Play-mode input, recompile scripts with in-process domain reload,
-and run EditMode/PlayMode tests—without dropping the MCP connection across Play transitions or
-domain reloads.
-
-### Launch `unbound edit`
-
-```sh
-# Live interactive window with an HTTP MCP endpoint for agents to attach to
-unbound edit -p /path/to/project --mcp-http 127.0.0.1:7842
-
-# Headless background session over stdio (with offscreen GPU rendering and PNG screenshots)
-unbound edit -p /path/to/project --headless --mcp-stdio
-
-# Both transports together (ephemeral HTTP port printed to stderr)
-unbound edit -p /path/to/project --headless --mcp-stdio --mcp-http 127.0.0.1:0
-```
-
-### MCP client configuration (ready-to-copy)
-
-For stdio MCP clients (Claude Desktop, Cursor, Codex, T3 Code, etc.):
-
-```json
-{
-  "mcpServers": {
-    "unbound-edit": {
-      "command": "unbound",
-      "args": [
-        "edit",
-        "-p",
-        "/path/to/your-unity-project",
-        "--headless",
-        "--mcp-stdio"
-      ]
-    }
-  }
-}
-```
-
-Drop `--headless` to watch edits and Play mode in a live window while the agent works, or use
-`--mcp-http 127.0.0.1:7842` and point Streamable HTTP MCP clients at `http://127.0.0.1:7842/mcp`.
-
-### Capabilities
-
-- **Session & Play mode**: `Edit <-> Play` transitions with automatic snapshot/restore of all open
-  scenes (including unsaved edits and `isDirty` flags), pause/resume/step, Enter Play Mode options,
-  and safe unsaved-changes guards on `session_close`.
-- **Scenes & hierarchy**: create, open (`Single`/`Additive`), close, save, inspect full hierarchies
-  with generation-checked handles, and search by name/path/tag/layer/component/prefab.
-- **Objects, components, properties & Undo**: create/duplicate/delete/modify GameObjects and
-  primitives, transforms, component add/remove/enable/reorder, universal `SerializedObject` /
-  `SerializedProperty` editing (scalars, enums, vectors, colors, curves, gradients, arrays, nested
-  structs, object/asset references), and grouped Undo/Redo.
-- **Prefabs, assets & project settings**: prefab creation, instantiation, override inspection,
-  apply/revert, unpacking, and direct prefab stage editing; asset CRUD, importer settings, and
-  standard Unity YAML persistence for Build Settings, Tags, Layers, and PlayerSettings.
-- **Introspection, spatial placement & animation authoring**: discover serialized component/script
-  fields, enums, ranges, tooltips, and defaults (`type_inspect`), inspect shader & material
-  properties (`shader_properties_list`), query combined world bounds (`bounds_get`) and raycast
-  against scene meshes/colliders with surface normals (`scene_raycast`), author standard Unity
-  `.anim` clips (`animation_clip_set_curve`/`get`) and `.controller` state machines
-  (`animator_controller_create`/`inspect`/`edit`), and inspect live Play-mode telemetry
-  (`runtime_stats`).
-- **Batch execution, uGUI/Canvas, lighting & 2D/Tilemaps**: run multi-step MCP batches in one
-  round-trip with grouped Undo and `$0.id`/`$prev.id` result interpolation (`batch_execute`),
-  author uGUI hierarchies (`ui_create`) and anchor presets (`rect_transform_get`/`set`), configure
-  scene lighting/fog/skybox/sun (`render_settings_get`/`set`), slice 2D sprite sheets
-  (`sprite_slice_set`), and build Grid/Tilemap levels (`tilemap_create`, `tilemap_set_tiles`,
-  `tilemap_get_tiles`) persisted in standard Unity YAML.
-- **ParticleSystem VFX, physics matrices & packages/asmdef**: inspect, author, and Undo-track
-  `ParticleSystem` modules and `ParticleSystemRenderer` (`particle_system_get`/`set`) with
-  Edit-mode `Simulate` preview (`particle_system_preview`) and scene YAML persistence; configure
-  3D/2D physics gravity, solver iterations, contact offsets, and Layer Collision Matrices
-  (`physics_settings_get`/`set`) persisted to `DynamicsManager.asset` and `Physics2DSettings.asset`;
-  and inspect UPM packages (`packages_list`) and create/list Unity `.asmdef` assemblies
-  (`asmdef_list`, `asmdef_create`).
-- **Project settings, audio authoring, prefab overrides & scene validation**: manage custom Tags,
-  User Layers (`8..31`), Sorting Layers (`tags_layers_get`/`set`), Build Settings scenes
-  (`build_settings_get`/`set`), Quality levels (`quality_settings_get`/`set`), and Player Settings
-  (`player_settings_get`/`set`) in standard Unity `ProjectSettings/*.asset` YAML; configure
-  `AudioSource` components (`audio_source_get`/`set`) with Undo/Redo and scene YAML persistence and
-  edit `AudioImporter` `.meta` settings (`audio_import_get`/`set`); inspect, apply, revert, and
-  unpack prefab overrides (`prefab_overrides_get`, `prefab_override_apply`, `prefab_override_revert`,
-  `prefab_unpack`); and validate scenes/prefabs for missing scripts, broken asset references,
-  duplicate `AudioListener`/`EventSystem`, missing build-settings scenes, and invalid colliders
-  (`scene_validate`, `asset_dependencies`).
-- **Viewport, screenshots, input & automation**: Edit-mode camera with world-space grid and gizmos,
-  PNG screenshots (`editor_camera`, `game_view`, or specific scene cameras), Play-mode mouse/key/text
-  input injection, frame/condition waiting, persistent console logs, live `scripts_compile` with
-  in-process domain reload, `[MenuItem]` execution, static method invocation, and Unity Test
-  Framework runs (`EditMode` and `PlayMode`).
-
-See [docs/EDIT_MCP.md](docs/EDIT_MCP.md) for the complete CLI and MCP tool reference.
+Development uses public documentation and reference projects run in the Unity Editor.
+The repository contains no Unity source code or Editor binaries. See the
+[architecture guide](docs/ARCHITECTURE.md) for the engine design.
 
 ## Build from source
 
@@ -391,7 +370,7 @@ build time from the target Unity release's reference assemblies (cached by conte
 
 ```sh
 cargo build --release --locked -p unbound   # also builds the managed engine into target/managed
-target/release/unbound run -p <project>
+target/release/unbound edit --hub
 ```
 
 On Windows (x86_64, MSVC) you need Visual Studio 2022 Build Tools with the "Desktop development
@@ -401,13 +380,8 @@ on `PATH`, or set `PYTHON`) and the .NET 10 SDK (found through `DOTNET_ROOT`, `%
 
 ```powershell
 cargo build --release --locked -p unbound
-target\release\unbound.exe run -p <project> --force-vulkan
+.\target\release\unbound.exe edit --hub
 ```
-
-On Windows Unbound answers as the Linux Editor does and draws with its Vulkan device (OpenGL Core
-draws through EGL on X11, which Windows lacks), so pass `--force-vulkan` or select Vulkan in the
-project's Linux graphics APIs. Windows is a build target only for now: it is not measured against
-Editor references like Linux and macOS.
 
 Contributor tooling (shared build cache, probe runners, the landing gate) is described in
 [AGENTS.md](AGENTS.md) and [tools/validation/README.md](tools/validation/README.md). Release
