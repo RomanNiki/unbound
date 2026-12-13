@@ -65,7 +65,6 @@ pub struct AssetCache {
     dir: PathBuf,
     index: Mutex<Index>,
     dirty: AtomicBool,
-    temp_counter: AtomicU64,
     /// Settings an asset imports with in this session in place of its `.meta`'s (what the
     /// project's AssetPostprocessors' preprocessors set), by `.meta` path, with their hash.
     settings: Mutex<HashMap<PathBuf, (Arc<Value>, [u8; 32])>>,
@@ -87,7 +86,6 @@ impl AssetCache {
             dir,
             index: Mutex::new(index),
             dirty: AtomicBool::new(false),
-            temp_counter: AtomicU64::new(0),
             settings: Mutex::new(HashMap::new()),
         }
     }
@@ -492,13 +490,14 @@ impl AssetCache {
 
     /// Writes `bytes` to a temporary file next to `path` and renames it into place.
     fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         let dir = path.parent().context("cache path has no parent")?;
         fs::create_dir_all(dir)?;
         let temp = dir.join(format!(
             ".{}.{}.{}.tmp",
             path.file_name().unwrap().to_string_lossy(),
             std::process::id(),
-            self.temp_counter.fetch_add(1, Ordering::Relaxed)
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         fs::write(&temp, bytes)?;
         fs::rename(&temp, path).inspect_err(|_| {
@@ -1083,5 +1082,40 @@ mod tests {
         let blob_v2 = blob_key_with_identity("aux", 2, b"payload", "id-a");
         assert_ne!(blob_a, blob_b);
         assert_ne!(blob_a, blob_v2);
+    }
+
+    #[test]
+    fn concurrent_separate_asset_cache_instances_never_collide_on_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-cache-concurrent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let target = dir.join("shared.bin");
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let dir = dir.clone();
+                let target = target.clone();
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    let cache = AssetCache::new(&dir);
+                    for _ in 0..40 {
+                        cache.write_atomic(&target, &payload).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

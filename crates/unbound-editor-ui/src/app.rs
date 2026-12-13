@@ -1931,12 +1931,14 @@ impl EditorApp {
                 && (self.state.game_viewport_focused
                     || self.state.game_viewport_hovered
                     || self.state.active_viewport_kind == ActiveViewportKind::Game);
-            shortcut_actions = shortcuts::collect_shortcuts(
-                &egui_ctx,
-                self.rmb_held,
-                hier_focused,
-                game_owns_input,
-            );
+            if !self.prewarm_modal.should_display() {
+                shortcut_actions = shortcuts::collect_shortcuts(
+                    &egui_ctx,
+                    self.rmb_held,
+                    hier_focused,
+                    game_owns_input,
+                );
+            }
 
             panels::chrome::show_menu_bar(ui, &mut self.state, &mut self.layout, &self.bridge);
             panels::chrome::show_toolbar(ui, &mut self.state, &mut self.layout, &self.bridge);

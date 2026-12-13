@@ -1543,9 +1543,12 @@ mod tests {
         std::fs::create_dir_all(&assets).unwrap();
         std::fs::create_dir_all(&external).unwrap();
         std::fs::write(external.join("Linked.txt"), "via symlink").unwrap();
+        std::fs::write(root.join("Outside.txt"), "outside root").unwrap();
         symlink(&external, assets.join("LinkedDir")).unwrap();
         // Cycle back to Assets root must not recurse infinitely.
         symlink(&assets, assets.join("SelfCycle")).unwrap();
+        // Cycle pointing to an ancestor above Assets root must not re-enter Assets or touch siblings.
+        symlink(&root, assets.join("ParentCycle")).unwrap();
         // Dangling symlink must be skipped without panicking.
         symlink(root.join("DoesNotExist"), assets.join("Broken")).unwrap();
 
@@ -1558,6 +1561,10 @@ mod tests {
         assert!(assets.join("LinkedDir.meta").is_file());
         assert!(external.join("Linked.txt.meta").is_file());
         assert!(!assets.join("Broken.meta").exists());
+        assert!(
+            !root.join("Outside.txt.meta").exists(),
+            "symlink to root.parent() must not traverse sibling files outside Assets/"
+        );
         assert!(imported.unsupported.is_empty());
 
         std::fs::remove_dir_all(&root).unwrap();

@@ -305,9 +305,9 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
 }
 
 /// Checks whether following symlink directory `link_path` (with target metadata `target_meta`)
-/// would cycle back to `root` or any intermediate ancestor directory.
+/// would cycle back to `root` or any ancestor directory (including ancestors above `root`).
 pub fn is_symlink_dir_cycle(
-    root: &Path,
+    _root: &Path,
     link_path: &Path,
     target_meta: &std::fs::Metadata,
 ) -> bool {
@@ -315,19 +315,35 @@ pub fn is_symlink_dir_cycle(
     {
         use std::os::unix::fs::MetadataExt;
         let target_id = (target_meta.dev(), target_meta.ino());
-        let mut cur = link_path.parent();
-        while let Some(ancestor) = cur {
-            if let Ok(meta) = std::fs::metadata(ancestor)
-                && (meta.dev(), meta.ino()) == target_id
-            {
-                return true;
+        let check_ancestors = |start: &Path| -> bool {
+            let mut cur = Some(start);
+            while let Some(ancestor) = cur {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                if let Ok(meta) = std::fs::metadata(ancestor)
+                    && (meta.dev(), meta.ino()) == target_id
+                {
+                    return true;
+                }
+                cur = ancestor.parent();
             }
-            if ancestor == root {
-                break;
-            }
-            cur = ancestor.parent();
+            false
+        };
+        let Some(parent) = link_path.parent() else {
+            return false;
+        };
+        if check_ancestors(parent) {
+            return true;
         }
-        false
+        // Also walk the canonicalized parent up to filesystem root so relative `link_path`s
+        // or symlinks through intermediate linked directories still detect ancestors above `root`.
+        let canon_start = if parent.as_os_str().is_empty() {
+            std::fs::canonicalize(".")
+        } else {
+            std::fs::canonicalize(parent)
+        };
+        canon_start.is_ok_and(|canon| check_ancestors(&canon))
     }
     #[cfg(not(unix))]
     {
@@ -335,17 +351,25 @@ pub fn is_symlink_dir_cycle(
         let Ok(target_canon) = std::fs::canonicalize(link_path) else {
             return true;
         };
-        let mut cur = link_path.parent();
+        let Some(parent) = link_path.parent() else {
+            return false;
+        };
+        let mut cur = Some(parent);
         while let Some(ancestor) = cur {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
             if std::fs::canonicalize(ancestor).is_ok_and(|c| c == target_canon) {
                 return true;
             }
-            if ancestor == root {
-                break;
-            }
             cur = ancestor.parent();
         }
-        false
+        let canon_parent = if parent.as_os_str().is_empty() {
+            std::fs::canonicalize(".")
+        } else {
+            std::fs::canonicalize(parent)
+        };
+        canon_parent.is_ok_and(|canon| canon.ancestors().any(|a| a == target_canon))
     }
 }
 
@@ -1594,6 +1618,48 @@ mod db_tests {
         let third = AssetDb::scan_with_cache(&roots, Some(&cache_dir));
         assert_eq!(third.by_path("Assets/Hero.cs").unwrap().execution_order, 99);
         assert!(!MetaHeaderCache::load(&cache_dir).entries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_ignores_symlink_pointing_to_ancestor_above_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-assetdb-parent-cycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        std::fs::write(assets.join("Real.txt"), "real").unwrap();
+        std::fs::write(
+            assets.join("Real.txt.meta"),
+            "fileFormatVersion: 2\nguid: 000000000000000000000000000000dd\n",
+        )
+        .unwrap();
+        // Symlink inside Assets pointing to root.parent() (`dir`) must be treated as a cycle
+        // immediately so Assets/ is not re-entered and duplicated.
+        symlink(&dir, assets.join("ParentCycle")).unwrap();
+        std::fs::write(
+            assets.join("ParentCycle.meta"),
+            "fileFormatVersion: 2\nguid: 000000000000000000000000000000de\n",
+        )
+        .unwrap();
+
+        let roots = [Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }];
+        let db = AssetDb::scan(&roots);
+        assert!(db.by_path("Assets/Real.txt").is_some());
+        assert!(
+            db.by_path("Assets/ParentCycle/Assets/Real.txt").is_none(),
+            "symlink to ancestor above root must not re-enter Assets/"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
