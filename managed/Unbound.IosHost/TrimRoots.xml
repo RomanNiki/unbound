@@ -13,6 +13,7 @@
     <type fullname="UnityEngine.Rendering.RenderPipelineGraphicsSettingsCollection" preserve="fields"><method name=".ctor" /></type>
     <type fullname="Unbound.FrameworkCompat" preserve="all" />
     <type fullname="Unbound.MonoAppDomain" preserve="all" />
+    <type fullname="Unbound.MonoType" preserve="all" />
     <type fullname="UnityEngine.Application" preserve="all" />
     <type fullname="UnityEngine.RuntimePlatform" preserve="all" />
     <type fullname="UnityEngine.Object" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>

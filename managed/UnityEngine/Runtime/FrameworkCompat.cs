@@ -530,18 +530,33 @@ namespace Unbound
     public static class MonoType
     {
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        public static Type GetType(string typeName) =>
-            Resolve(Assembly.GetCallingAssembly(), typeName, throwOnError: false, ignoreCase: false);
+        public static Type GetType(string typeName)
+        {
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return Resolve(caller, typeName, throwOnError: false, ignoreCase: false);
+        }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        public static Type GetType(string typeName, bool throwOnError) =>
-            Resolve(Assembly.GetCallingAssembly(), typeName, throwOnError, ignoreCase: false);
+        public static Type GetType(string typeName, bool throwOnError)
+        {
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return Resolve(caller, typeName, throwOnError, ignoreCase: false);
+        }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        public static Type GetType(string typeName, bool throwOnError, bool ignoreCase) =>
-            Resolve(Assembly.GetCallingAssembly(), typeName, throwOnError, ignoreCase);
+        public static Type GetType(string typeName, bool throwOnError, bool ignoreCase)
+        {
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return Resolve(caller, typeName, throwOnError, ignoreCase);
+        }
 
-        static Type Resolve(Assembly caller, string typeName, bool throwOnError, bool ignoreCase)
+        internal static Type Resolve(Assembly caller, string typeName, bool throwOnError, bool ignoreCase)
         {
             if (string.IsNullOrEmpty(typeName))
                 return Type.GetType(typeName, throwOnError, ignoreCase);

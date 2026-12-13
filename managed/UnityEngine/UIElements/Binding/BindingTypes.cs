@@ -537,7 +537,9 @@ namespace UnityEngine.UIElements
             if (s_Groups.ContainsKey(converterGroup.id))
                 Debug.LogWarning("[UI Toolkit] Replacing converter group with id: " + converterGroup.id);
             s_Groups[converterGroup.id] = converterGroup;
-            var callerAlc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(System.Reflection.Assembly.GetCallingAssembly());
+            System.Runtime.Loader.AssemblyLoadContext callerAlc = null;
+            try { callerAlc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(System.Reflection.Assembly.GetCallingAssembly()); }
+            catch (PlatformNotSupportedException) { }
             if (callerAlc != null && callerAlc.IsCollectible)
                 s_CollectibleGroupOwners[converterGroup.id] = new WeakReference<System.Runtime.Loader.AssemblyLoadContext>(callerAlc);
             else
