@@ -805,20 +805,20 @@ impl UnityRenderer {
     /// sRGB; nativegfx `plugin.native.*`), a multisampled target's samples, its depth buffer (a
     /// depth-only target's for its color too), or a multisampled target's resolved texture.
     fn metal_texture(&mut self, handle: u64, which: Which) -> Option<usize> {
-        let gpu = self.textures.get(&handle)?;
+        let gpu = self.resources.textures.get(&handle)?;
         let depth_only = gpu.format == 5 && gpu.depth_texture.is_some();
         let (storage, srgb) = match which {
             Which::Depth => (gpu.depth_texture.as_ref()?, false),
             Which::Color if depth_only => (gpu.depth_texture.as_ref()?, false),
             Which::Color => (
                 gpu.msaa.as_ref().map_or(&gpu.texture, |m| m.0.texture()),
-                wants_srgb(gpu, self.color_space),
+                wants_srgb(gpu, self.targets.color_space),
             ),
             Which::Resolved => (gpu.msaa.as_ref().map(|_| &gpu.texture)?, false),
         };
         let storage = storage.clone();
         let (cube_texture, cube_array) = (gpu.cube, gpu.cube_array);
-        let plugins = self.metal_plugins.as_mut()?;
+        let plugins = self.gpu.metal_plugins.as_mut()?;
         if let Some((kept, raw)) = plugins.natives.get(&(handle, which))
             && *kept == storage
         {
@@ -873,6 +873,7 @@ impl UnityRenderer {
     /// buffer's; a texture without one gives its color). 0 for an unknown texture.
     pub(super) fn metal_native_texture(&mut self, handle: u64, depth: bool) -> u64 {
         let has_depth = self
+            .resources
             .textures
             .get(&handle)
             .is_some_and(|t| t.depth_texture.is_some());
@@ -888,10 +889,10 @@ impl UnityRenderer {
     /// while they are the same), which encoders outside callbacks then begin from too (None:
     /// the renderer has no Metal plugins).
     fn metal_screen(&mut self) -> Option<PassParams> {
-        let slot = self.screen_slot;
+        let slot = self.targets.screen_slot;
         let screen = self.ensure_screen(slot);
         let (color, depth) = (screen.texture.clone(), screen.depth_texture.clone());
-        let plugins = self.metal_plugins.as_mut()?;
+        let plugins = self.gpu.metal_plugins.as_mut()?;
         let kept = plugins
             .screen
             .as_ref()
@@ -922,7 +923,7 @@ impl UnityRenderer {
     /// The render pass over the current render texture target that encoders begin from, or None
     /// (a target the callback cannot draw into).
     fn metal_pass(&mut self) -> Option<PassParams> {
-        let (color, depth) = self.target_handles;
+        let (color, depth) = self.targets.target_handles;
         if color == 0 {
             return None;
         }
@@ -934,9 +935,9 @@ impl UnityRenderer {
                  over the first color only"
             );
         }
-        let (mip, slice) = self.plugins.target;
+        let (mip, slice) = self.gpu.plugins.target;
         let (level, slice) = (mip.max(0) as usize, slice.max(0) as usize);
-        let gpu = self.textures.get(&color)?;
+        let gpu = self.resources.textures.get(&color)?;
         let (volume, layered) = (gpu.volume, gpu.cube || gpu.cube_array || gpu.array);
         let (multisampled, depth_only) = (gpu.msaa.is_some(), gpu.format == 5);
         let (width, height, samples) =
@@ -956,7 +957,12 @@ impl UnityRenderer {
         let owner = super::depth_owner(color, depth);
         let depth_image = owner
             .and_then(|owner| {
-                let buffer = self.textures.get(&owner)?.depth_texture.as_ref()?;
+                let buffer = self
+                    .resources
+                    .textures
+                    .get(&owner)?
+                    .depth_texture
+                    .as_ref()?;
                 let fits = depth_only
                     || (buffer.sample_count().max(1) == samples
                         && (level as u32) < buffer.mip_level_count()
@@ -998,17 +1004,18 @@ impl UnityRenderer {
             return;
         };
         let screen = self.metal_screen();
-        let on_screen = self.target_handles.0 == 0;
+        let on_screen = self.targets.target_handles.0 == 0;
         let params = if on_screen { screen } else { self.metal_pass() };
         let multisampled = !on_screen
             && params.is_some()
             && self
+                .resources
                 .textures
-                .get(&self.target_handles.0)
+                .get(&self.targets.target_handles.0)
                 .is_some_and(|t| t.msaa.is_some());
         // Render buffer pointers name render textures: their images, by handle (the cached
         // pointers; the map and the handle list are reused from callback to callback).
-        let Some((mut targets, mut images)) = self.metal_plugins.as_mut().map(|p| {
+        let Some((mut targets, mut images)) = self.gpu.metal_plugins.as_mut().map(|p| {
             (
                 std::mem::take(&mut p.targets),
                 std::mem::take(&mut p.images),
@@ -1018,7 +1025,8 @@ impl UnityRenderer {
         };
         targets.clear();
         targets.extend(
-            self.textures
+            self.resources
+                .textures
                 .iter()
                 .filter(|(_, t)| t.render_target)
                 .map(|(&h, _)| h),
@@ -1039,9 +1047,9 @@ impl UnityRenderer {
                     open: None,
                     // The Editor's encoder over the screen is there until the plugin ends it
                     // (nativegfx `plugin.peek.screen`).
-                    drawn: self.plugin_target_drawn
-                        || (on_screen && self.plugin_redirect != Redirect::Ended),
-                    redirect: self.plugin_redirect,
+                    drawn: self.gpu.plugin_target_drawn
+                        || (on_screen && self.gpu.plugin_redirect != Redirect::Ended),
+                    redirect: self.gpu.plugin_redirect,
                 },
                 params,
                 screen,
@@ -1059,18 +1067,18 @@ impl UnityRenderer {
         // The Editor's encoder lasts into the next event where the plugin left it begun or did
         // not end the one a draw began (nativegfx `plugin.peek.plugindrew`, `plugin.peek.ended`);
         // so does where the next one goes.
-        self.plugin_target_drawn = scope.current.drawn || scope.current.open.is_some();
-        self.plugin_redirect = scope.current.redirect;
+        self.gpu.plugin_target_drawn = scope.current.drawn || scope.current.open.is_some();
+        self.gpu.plugin_redirect = scope.current.redirect;
         scope.current.close();
         scope.buffer.commit();
         // An encoder over the screen is a use of it: the frame's screen goes on from what the
         // plugin drew (unmeasured; begun in an earlier event, the executor started the screen
         // before this one).
-        self.screen_touched |= scope.used_screen;
+        self.targets.screen_touched |= scope.used_screen;
         // What it drew into a multisampled target's samples reaches the resolved image and its
         // retained copy as the OpenGL path's does (the executor resolves again).
-        self.plugins.drew_into_samples |= scope.drew_samples;
-        if let Some(plugins) = self.metal_plugins.as_mut() {
+        self.gpu.plugins.drew_into_samples |= scope.drew_samples;
+        if let Some(plugins) = self.gpu.metal_plugins.as_mut() {
             plugins.targets = targets;
             plugins.images = scope.images;
         }
@@ -1090,6 +1098,7 @@ impl UnityRenderer {
             return Err("the external Metal texture pointer is null".into());
         }
         let plugins = self
+            .gpu
             .metal_plugins
             .as_ref()
             .ok_or("the renderer does not draw with Metal")?;
@@ -1099,7 +1108,7 @@ impl UnityRenderer {
             .find(|(_, (_, raw))| Retained::as_ptr(&raw.0) as u64 == native)
             .map(|(&(source, _), (storage, _))| (source, storage.clone()));
         if let Some((source, storage)) = source {
-            let shown = &self.textures[&source];
+            let shown = &self.resources.textures[&source];
             let mut packet = descriptor(shown);
             if packet.dimension != info.dimension {
                 return Err(
@@ -1152,19 +1161,19 @@ impl UnityRenderer {
             samples: 1,
             ..Default::default()
         };
-        let device = self.device.clone();
-        self.generation += 1;
+        let device = self.gpu.device.clone();
+        self.resources.generation += 1;
         let gpu = crate::resources::upload_texture_with(
             &device,
-            &self.queue,
+            &self.gpu.queue,
             None,
             &packet,
-            self.generation,
+            self.resources.generation,
             &mut |desc| plugin_texture(&device, raw.clone(), format, desc),
         );
         self.install_external_gpu(handle, &packet, gpu, false, false);
-        let storage = self.textures[&handle].texture.clone();
-        if let Some(plugins) = self.metal_plugins.as_mut() {
+        let storage = self.resources.textures[&handle].texture.clone();
+        if let Some(plugins) = self.gpu.metal_plugins.as_mut() {
             plugins
                 .natives
                 .insert((handle, Which::Color), (storage, Shared(raw)));

@@ -8,7 +8,7 @@ impl UnityRenderer {
         request: crate::protocol::ShaderWarmupRequest,
     ) -> Result<String, String> {
         if request.stats {
-            let (programs, pipelines) = self.compiled.prepared_counts(&request.shader);
+            let (programs, pipelines) = self.shaders.compiled.prepared_counts(&request.shader);
             return Ok(
                 serde_json::json!({"programs": programs, "pipelines": pipelines}).to_string(),
             );
@@ -20,15 +20,15 @@ impl UnityRenderer {
             ..Default::default()
         };
         let sources = if request.all_variants {
-            self.resolver.warmup_sources(&material)?
+            self.shaders.resolver.warmup_sources(&material)?
         } else {
-            vec![self.resolver.resolve(&material)]
+            vec![self.shaders.resolver.resolve(&material)]
         };
         let target = match self.state.target.clone() {
             Some(target) => target,
-            None => self.screen_target(self.color_space),
+            None => self.screen_target(self.targets.color_space),
         };
-        let layout = self.pipelines.texture_layout.clone();
+        let layout = self.shaders.pipelines.texture_layout.clone();
         for resolved in sources {
             let passes: Vec<usize> = if request.all_variants {
                 (0..resolved.all.len()).collect()
@@ -55,8 +55,9 @@ impl UnityRenderer {
                 }
                 let variants: Box<dyn Iterator<Item = Vec<String>>> = if request.all_variants {
                     Box::new(
-                        self.compiled
-                            .warmup_variants(&pass.program, self.color_space == 1)?,
+                        self.shaders
+                            .compiled
+                            .warmup_variants(&pass.program, self.targets.color_space == 1)?,
                     )
                 } else {
                     Box::new(std::iter::once(material.keywords.clone()))
@@ -83,7 +84,7 @@ impl UnityRenderer {
                             &resolved.shader,
                             &pass.program,
                             &keywords,
-                            self.color_space == 1,
+                            self.targets.color_space == 1,
                             &layout,
                             &[None; 8],
                         );
@@ -96,17 +97,18 @@ impl UnityRenderer {
                         // Program preparation does not require this attachment configuration.
                         // As with other later target changes, an incompatible scalar type can
                         // require a pipeline on the first draw into the appropriate target.
-                        if !self
-                            .compiled
-                            .accepts_target(id, target.format, &target.extra_formats())
-                        {
+                        if !self.shaders.compiled.accepts_target(
+                            id,
+                            target.format,
+                            &target.extra_formats(),
+                        ) {
                             continue;
                         }
                         let topologies: &[resources::Topology] =
-                            if self.compiled.patch_control_points(id) > 0 {
+                            if self.shaders.compiled.patch_control_points(id) > 0 {
                                 &[resources::Topology::Triangles]
                             } else {
-                                match self.compiled.geometry_input(id) {
+                                match self.shaders.compiled.geometry_input(id) {
                                     Some(unbound_shaders::stages::GeometryInput::Points) => {
                                         &[resources::Topology::Points]
                                     }
@@ -136,8 +138,8 @@ impl UnityRenderer {
                                     pass.stencil_ref,
                                     mirrored,
                                 );
-                                self.compiled.pipeline(
-                                    &self.device,
+                                self.shaders.compiled.pipeline(
+                                    &self.gpu.device,
                                     id,
                                     PipelineKey {
                                         state,
@@ -175,7 +177,7 @@ impl UnityRenderer {
         state.wireframe = self.state.wireframe;
         state.point_mode = self.state.point_mode;
         // The device's depth direction: tests and offsets mirrored on reversed Z.
-        if self.conventions.reversed_z {
+        if self.gpu.conventions.reversed_z {
             state.ztest = super::mirror_compare(state.ztest);
             state.offset = state.offset.map(|o| -o);
         }

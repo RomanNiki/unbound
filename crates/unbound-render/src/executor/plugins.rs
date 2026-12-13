@@ -286,18 +286,18 @@ impl UnityRenderer {
     /// ([`Self::depth_pointer`]).
     pub fn native_texture(&mut self, handle: u64, depth: bool) -> u64 {
         #[cfg(target_os = "linux")]
-        if self.vulkan_plugins.is_some() {
+        if self.gpu.vulkan_plugins.is_some() {
             return self.vulkan_native_texture(handle, depth);
         }
         #[cfg(target_os = "macos")]
-        if self.metal_plugins.is_some() {
+        if self.gpu.metal_plugins.is_some() {
             return self.metal_native_texture(handle, depth);
         }
         let shared = self.share(handle).and_then(|names| {
-            if depth || self.textures[&handle].format == 5 {
+            if depth || self.resources.textures[&handle].format == 5 {
                 self.depth_pointer(handle, names)
             } else {
-                Ok(if self.textures[&handle].bind_ms {
+                Ok(if self.resources.textures[&handle].bind_ms {
                     names.samples.map_or(names.color, |s| s.0)
                 } else {
                     names.color
@@ -319,7 +319,7 @@ impl UnityRenderer {
     /// Native depth names the published depth image, or the samples when bindTextureMS is set.
     /// Without depth, OpenGL returns the multisampled color image (tests/projects/nativegfx).
     fn depth_pointer(&self, handle: u64, names: Names) -> Result<u32, String> {
-        let gpu = &self.textures[&handle];
+        let gpu = &self.resources.textures[&handle];
         if gpu.bind_ms {
             return Ok(names
                 .samples
@@ -340,7 +340,8 @@ impl UnityRenderer {
     /// The texture a texture's name names: its storage, or the resolved image of a
     /// multisampled target that keeps one (what shaders sample).
     fn named_texture(&self, gpu: &GpuTexture) -> wgpu::Texture {
-        self.resolve_history
+        self.targets
+            .resolve_history
             .get(&gpu.texture)
             .map_or(&gpu.texture, |history| &history.texture)
             .clone()
@@ -349,33 +350,35 @@ impl UnityRenderer {
     /// The texture's OpenGL names, as plugins see them.
     fn share(&mut self, handle: u64) -> Result<Names, String> {
         let gpu = self
+            .resources
             .textures
             .get(&handle)
             .ok_or_else(|| format!("no texture {handle}"))?;
         let named = self.named_texture(gpu);
-        if let Some(native) = self.plugins.natives.get(&handle)
+        if let Some(native) = self.gpu.plugins.natives.get(&handle)
             && native.texture == gpu.texture
             && native.named == named
         {
             return Ok(native.names);
         }
-        if let Some((texture, reason)) = self.plugins.refused.get(&handle)
+        if let Some((texture, reason)) = self.gpu.plugins.refused.get(&handle)
             && *texture == gpu.texture
         {
             return Err(reason.clone());
         }
-        if let Some(stale) = self.plugins.natives.remove(&handle) {
+        if let Some(stale) = self.gpu.plugins.natives.remove(&handle) {
             forget(stale);
         }
         let texture = gpu.texture.clone();
         match self.native_names(handle, named) {
             Ok(native) => {
                 let names = native.names;
-                self.plugins.natives.insert(handle, native);
+                self.gpu.plugins.natives.insert(handle, native);
                 Ok(names)
             }
             Err(reason) => {
-                self.plugins
+                self.gpu
+                    .plugins
                     .refused
                     .insert(handle, (texture, reason.clone()));
                 Err(reason)
@@ -390,12 +393,12 @@ impl UnityRenderer {
     /// on Unity's device, a multisampled target's samples too (tests/projects/nativegfx
     /// `name ...`, `shape.*`, `shape.msaa.srgb.target.color`).
     fn native_names(&mut self, handle: u64, named: wgpu::Texture) -> Result<Native, String> {
-        let gpu = &self.textures[&handle];
+        let gpu = &self.resources.textures[&handle];
         let storage = gl_name(&named)?;
         let depth = gpu.depth_texture.as_ref().map(gl_name).transpose()?;
         let samples = gpu.msaa.as_ref().map(|(samples, _)| samples.texture());
         let samples = samples.map(gl_name).transpose()?;
-        let (srgb, color_space) = (gpu.srgb_view.is_some(), self.color_space);
+        let (srgb, color_space) = (gpu.srgb_view.is_some(), self.targets.color_space);
         let shape = Shape::of(gpu);
         let texture = gpu.texture.clone();
         gl_interop::with(|interop| {
@@ -466,20 +469,26 @@ impl UnityRenderer {
     /// Whether a texture still holds this storage (an external texture showing another's, or
     /// the one it shows): what refers to the storage stays while one does.
     pub(super) fn storage_held(&self, texture: &wgpu::Texture) -> bool {
-        !self.plugins.aliases.is_empty() && self.textures.values().any(|t| t.texture == *texture)
+        !self.gpu.plugins.aliases.is_empty()
+            && self
+                .resources
+                .textures
+                .values()
+                .any(|t| t.texture == *texture)
     }
 
     /// A texture's storage changed to `texture`: what plugins saw of the old one goes.
     pub(super) fn plugin_texture_replaced(&mut self, handle: u64, texture: &wgpu::Texture) {
         // A refusal was of the old storage (and must not keep it alive).
-        self.plugins.refused.remove(&handle);
+        self.gpu.plugins.refused.remove(&handle);
         if self
+            .gpu
             .plugins
             .natives
             .get(&handle)
             .is_some_and(|native| native.texture != *texture)
         {
-            forget(self.plugins.natives.remove(&handle).expect("checked"));
+            forget(self.gpu.plugins.natives.remove(&handle).expect("checked"));
         }
     }
 
@@ -489,17 +498,17 @@ impl UnityRenderer {
         #[cfg(target_os = "linux")]
         self.restore_external_vulkan(handle);
         #[cfg(target_os = "linux")]
-        if let Some(plugins) = self.vulkan_plugins.as_mut() {
+        if let Some(plugins) = self.gpu.vulkan_plugins.as_mut() {
             plugins.release(handle);
         }
         #[cfg(target_os = "macos")]
-        if let Some(plugins) = self.metal_plugins.as_mut() {
+        if let Some(plugins) = self.gpu.metal_plugins.as_mut() {
             plugins.release(handle);
         }
-        self.plugins.refused.remove(&handle);
-        self.plugins.aliases.remove(&handle);
-        self.plugins.external_copy_layouts.remove(&handle);
-        if let Some(native) = self.plugins.natives.remove(&handle) {
+        self.gpu.plugins.refused.remove(&handle);
+        self.gpu.plugins.aliases.remove(&handle);
+        self.gpu.plugins.external_copy_layouts.remove(&handle);
+        if let Some(native) = self.gpu.plugins.natives.remove(&handle) {
             forget(native);
         }
     }
@@ -513,11 +522,11 @@ impl UnityRenderer {
     ) -> Result<(), String> {
         info.validate()?;
         #[cfg(target_os = "linux")]
-        if self.vulkan_plugins.is_some() {
+        if self.gpu.vulkan_plugins.is_some() {
             return self.external_texture_vulkan(handle, native, info);
         }
         #[cfg(target_os = "macos")]
-        if self.metal_plugins.is_some() {
+        if self.gpu.metal_plugins.is_some() {
             return self.external_texture_metal(handle, native, info);
         }
         let basic_copy_layout = info.flags & crate::protocol::ExternalTextureInfo::MEASURED_LAYOUT
@@ -527,15 +536,16 @@ impl UnityRenderer {
             .ok()
             .filter(|n| *n != 0)
             .ok_or_else(|| format!("{native} is not an OpenGL texture name"))?;
-        let device = self.device.clone();
+        let device = self.gpu.device.clone();
         let source = self
+            .gpu
             .plugins
             .natives
             .iter()
             .find(|(_, resource)| resource.names.color == name)
             .map(|(&source, resource)| (source, resource.named.clone()));
         if let Some((source, named)) = source {
-            let shown = &self.textures[&source];
+            let shown = &self.resources.textures[&source];
             let mut packet = descriptor(shown);
             if packet.dimension != info.dimension {
                 return Err(
@@ -606,13 +616,13 @@ impl UnityRenderer {
             samples: 1,
             ..Default::default()
         };
-        self.generation += 1;
+        self.resources.generation += 1;
         let gpu = resources::upload_texture_with(
             &device,
-            &self.queue,
+            &self.gpu.queue,
             None,
             &packet,
-            self.generation,
+            self.resources.generation,
             &mut |desc| plugin_texture(&device, name, actual.target, desc),
         );
         self.install_external_gpu(handle, &packet, gpu, false, basic_copy_layout);
@@ -627,13 +637,13 @@ impl UnityRenderer {
         alias: bool,
         basic_copy_layout: bool,
     ) {
-        self.generation += 1;
+        self.resources.generation += 1;
         let gpu = resources::upload_texture_with(
-            &self.device,
-            &self.queue,
+            &self.gpu.device,
+            &self.gpu.queue,
             None,
             packet,
-            self.generation,
+            self.resources.generation,
             &mut |_| storage.clone(),
         );
         self.install_external_gpu(handle, packet, gpu, alias, basic_copy_layout);
@@ -650,15 +660,16 @@ impl UnityRenderer {
         self.release_plugin_texture(handle);
         gpu.sampler_key.base_level_only = basic_copy_layout && gpu.cube;
         let previous = self
+            .resources
             .textures
             .remove(&handle)
             .map(|old| (old.texture.clone(), old.sampler_key));
         if alias {
-            self.plugins.aliases.insert(handle);
+            self.gpu.plugins.aliases.insert(handle);
         }
         self.install_texture(handle, gpu, previous, packet);
         if basic_copy_layout {
-            self.plugins.external_copy_layouts.insert(handle);
+            self.gpu.plugins.external_copy_layouts.insert(handle);
         }
     }
 
@@ -677,7 +688,7 @@ impl UnityRenderer {
             return;
         }
         #[cfg(target_os = "linux")]
-        if self.vulkan_plugins.is_some() {
+        if self.gpu.vulkan_plugins.is_some() {
             // The Vulkan device: the plugin records into a command buffer of the renderer's
             // (`plugins_vulkan`); texture updates upload as on every device.
             match *call {
@@ -696,7 +707,7 @@ impl UnityRenderer {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.metal_plugins.is_some() {
+        if self.gpu.metal_plugins.is_some() {
             // The Metal device: the plugin encodes into a command buffer of the renderer's queue
             // (`plugins_metal`); texture updates upload as on every device.
             match *call {
@@ -723,8 +734,8 @@ impl UnityRenderer {
             return;
         }
         // The plugin may read anything drawn so far (and texture updates written).
-        self.queue.submit(std::iter::empty());
-        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+        self.gpu.queue.submit(std::iter::empty());
+        if let Err(error) = self.gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
             tracing::warn!("waiting for the GPU before a plugin callback failed: {error}");
         }
         if context.is_ok() {
@@ -775,8 +786,8 @@ impl UnityRenderer {
     /// `shape.msaa.target*`). A framebuffer without attachments when the target is the screen,
     /// is not drawn into or cannot be shared.
     fn bind_plugin_target(&mut self) {
-        let (color, depth) = self.target_handles;
-        let (mip, slice) = self.plugins.target;
+        let (color, depth) = self.targets.target_handles;
+        let (mip, slice) = self.gpu.plugins.target;
         let mut bound = None;
         let mut samples = false;
         if color == 0 {
@@ -788,7 +799,7 @@ impl UnityRenderer {
             self.warn_once(super::WarnKey::One(super::WarnKind::PluginTargetNone, color), || {
                 format!("a native plugin callback finds no target bound: render texture {color} is not a target as it was set (its mip or slice is out of range)")
             });
-        } else if self.textures.contains_key(&color) {
+        } else if self.resources.textures.contains_key(&color) {
             match self.share(color) {
                 Ok(names) => {
                     let owner = depth_owner(color, depth);
@@ -814,11 +825,11 @@ impl UnityRenderer {
                             // The image being drawn of a cube, an array or a 3D target, and
                             // of a depth buffer with as many.
                             let image = |handle: u64, depth: bool| {
-                                let shape = Shape::of(&self.textures[&handle]);
+                                let shape = Shape::of(&self.resources.textures[&handle]);
                                 let shape = if depth { shape.depth() } else { shape };
                                 shape.layered().then_some(slice.max(0) as u32)
                             };
-                            let depth_only = self.textures[&color].depth_only && attached.is_some();
+                            let depth_only = self.resources.textures[&color].depth_only && attached.is_some();
                             gl_interop::TargetImages {
                                 color: if depth_only { 0 } else { names.color },
                                 mip: mip.max(0) as u32,
@@ -837,17 +848,17 @@ impl UnityRenderer {
             }
         }
         // The target's size at its level (the screen's for the screen).
-        let (width, height) = match self.textures.get(&color) {
+        let (width, height) = match self.resources.textures.get(&color) {
             Some(gpu) => (
                 (gpu.width >> mip.max(0)).max(1),
                 (gpu.height >> mip.max(0)).max(1),
             ),
-            None => self.screen_size,
+            None => self.targets.screen_size,
         };
         let v = clamp_viewport(self.state.viewport, width, height);
         let viewport = [v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32];
         let done = gl_interop::with(|interop| interop.bind_target(bound, viewport));
-        self.plugins.drew_into_samples = samples && done.is_ok();
+        self.gpu.plugins.drew_into_samples = samples && done.is_ok();
     }
 
     /// `IssuePluginCustomTextureUpdateV1`/`V2`: the begin event, the upload of the data the
@@ -862,7 +873,7 @@ impl UnityRenderer {
         format: u32,
         bytes_per_pixel: u32,
     ) {
-        let Some(gpu) = self.textures.get(&handle) else {
+        let Some(gpu) = self.resources.textures.get(&handle) else {
             return;
         };
         let (width, height) = (gpu.width, gpu.height);
@@ -960,7 +971,7 @@ impl UnityRenderer {
                 return;
             }
         };
-        self.queue.write_texture(
+        self.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level: 0,

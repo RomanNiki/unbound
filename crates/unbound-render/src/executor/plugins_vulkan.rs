@@ -1573,10 +1573,10 @@ impl UnityRenderer {
     /// the texture (`depth`: its depth buffer's). 0 for an unknown texture.
     pub(super) fn vulkan_native_texture(&mut self, handle: u64, depth: bool) -> u64 {
         // A texture without a depth buffer gives its color image for it.
-        let depth = self.textures.get(&handle).is_some_and(|t| {
+        let depth = self.resources.textures.get(&handle).is_some_and(|t| {
             (depth || t.format == 5) && t.depth_texture.is_some() && !t.depth_pointer_is_color()
         });
-        let image = self.textures.get(&handle).and_then(|t| {
+        let image = self.resources.textures.get(&handle).and_then(|t| {
             let texture = if depth {
                 t.native_depth
                     .as_ref()
@@ -1590,7 +1590,7 @@ impl UnityRenderer {
             // SAFETY: the raw handle is only read.
             unsafe { texture.as_hal::<Vulkan>().map(|raw| raw.raw_handle()) }
         });
-        let (Some(image), Some(plugins)) = (image, self.vulkan_plugins.as_mut()) else {
+        let (Some(image), Some(plugins)) = (image, self.gpu.vulkan_plugins.as_mut()) else {
             return 0;
         };
         let slot = plugins
@@ -1616,6 +1616,7 @@ impl UnityRenderer {
             return Err("the external Vulkan image pointer is null".into());
         }
         let plugins = self
+            .gpu
             .vulkan_plugins
             .as_ref()
             .ok_or("the renderer does not use Vulkan")?;
@@ -1641,6 +1642,7 @@ impl UnityRenderer {
                 return Err("external depth images are not supported".into());
             }
             let shown = self
+                .resources
                 .textures
                 .get(&source)
                 .ok_or("the external image owner has been released")?;
@@ -1659,7 +1661,7 @@ impl UnityRenderer {
             packet.depth_bits = 0;
             packet.samples = 1;
             self.install_external_texture(handle, &packet, storage, true, false);
-            let plugins = self.vulkan_plugins.as_mut().unwrap();
+            let plugins = self.gpu.vulkan_plugins.as_mut().unwrap();
             plugins.slots.insert((handle, false), slot);
             if external {
                 plugins.external.insert(handle);
@@ -1687,7 +1689,7 @@ impl UnityRenderer {
         };
         validate_foreign_texture_storage(
             &packet,
-            self.device.features(),
+            self.gpu.device.features(),
             &crate::resources::norm_format_caps(),
         )?;
         let storage =
@@ -1695,17 +1697,17 @@ impl UnityRenderer {
         let physical = foreign_texture_storage_format(storage.format, format, info.format);
         validate_foreign_physical_storage(
             physical,
-            self.device.features(),
-            self.adapter.get_texture_format_features(physical),
+            self.gpu.device.features(),
+            self.gpu.adapter.get_texture_format_features(physical),
         )?;
-        let device = self.device.clone();
-        self.generation += 1;
+        let device = self.gpu.device.clone();
+        self.resources.generation += 1;
         let gpu = crate::resources::upload_texture_with(
             &device,
-            &self.queue,
+            &self.gpu.queue,
             None,
             &packet,
-            self.generation,
+            self.resources.generation,
             &mut |desc| {
                 let imported = foreign_texture_descriptor(desc, format, info.format);
                 let desc = &imported;
@@ -1741,7 +1743,7 @@ impl UnityRenderer {
             },
         );
         self.install_external_gpu(handle, &packet, gpu, false, false);
-        let plugins = self.vulkan_plugins.as_mut().unwrap();
+        let plugins = self.gpu.vulkan_plugins.as_mut().unwrap();
         plugins.slots.insert((handle, false), Arc::new(image));
         plugins.external.insert(handle);
         Ok(())
@@ -1762,16 +1764,18 @@ impl UnityRenderer {
     /// Returns borrowed storage to its import layout before the wrapper stops using it.
     pub(super) fn restore_external_vulkan(&mut self, handle: u64) {
         if !self
+            .gpu
             .vulkan_plugins
             .as_ref()
             .is_some_and(|p| p.external.contains(&handle))
         {
             return;
         }
-        let Some(texture) = self.textures.get(&handle).map(|gpu| &gpu.texture) else {
+        let Some(texture) = self.resources.textures.get(&handle).map(|gpu| &gpu.texture) else {
             return;
         };
         let mut encoder = self
+            .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound external image release"),
@@ -1784,8 +1788,8 @@ impl UnityRenderer {
                 state: wgpu::TextureUses::RESOURCE | wgpu::TextureUses::COPY_SRC,
             }),
         );
-        self.queue.submit(std::iter::once(encoder.finish()));
-        if let Err(error) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+        self.gpu.queue.submit(std::iter::once(encoder.finish()));
+        if let Err(error) = self.gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
             tracing::error!("waiting for an external image release failed: {error}");
         }
     }
@@ -1805,13 +1809,14 @@ impl UnityRenderer {
         }
         let target = self.plugin_render_pass_target();
         // The frame being recorded (the renderer counts a frame when its rendering begins).
-        let frame = self.frame_number + 1;
-        let handles = self.target_handles;
-        let Some(plugins) = self.vulkan_plugins.as_mut() else {
+        let frame = self.frame.frame_number + 1;
+        let handles = self.targets.target_handles;
+        let Some(plugins) = self.gpu.vulkan_plugins.as_mut() else {
             invoke();
             return;
         };
         let completed = self
+            .gpu
             .frames_completed
             .load(std::sync::atomic::Ordering::Acquire);
         plugins.free_retired(completed);
@@ -1832,42 +1837,43 @@ impl UnityRenderer {
                 true
             }
             DONT_CARE => {
-                if self.plugin_pass_open && pass.is_none() {
+                if self.gpu.plugin_pass_open && pass.is_none() {
                     unsupported(
                         "a render pass for DontCare events while the screen or several colors are drawn (they run outside one)",
                     );
                 }
-                self.plugin_pass_open && pass.is_some()
+                self.gpu.plugin_pass_open && pass.is_some()
             }
             _ => false,
         };
         // What the plugin can reach: textures it has pointers of, render textures (render
         // buffer pointers, texture IDs). Those it accesses are put in resting layouts first.
-        let color_space = self.color_space;
+        let color_space = self.targets.color_space;
         let mut candidates: Vec<(wgpu::Texture, wgpu::TextureUses)> = Vec::new();
         let mut by_pointer = HashMap::new();
         let mut by_handle = HashMap::new();
-        for (&handle, gpu) in &self.textures {
+        for (&handle, gpu) in &self.resources.textures {
             let pointed = plugins.slots.contains_key(&(handle, false))
                 || plugins.slots.contains_key(&(handle, true));
             if !pointed && !gpu.render_target {
                 continue;
             }
             let format = gpu.target_format(color_space);
-            let Some(texture) = image_entry(&self.adapter, &gpu.texture, format, &mut candidates)
+            let Some(texture) =
+                image_entry(&self.gpu.adapter, &gpu.texture, format, &mut candidates)
             else {
                 continue;
             };
             let msaa = gpu.msaa.as_ref().and_then(|(view, _)| {
-                image_entry(&self.adapter, view.texture(), format, &mut candidates)
+                image_entry(&self.gpu.adapter, view.texture(), format, &mut candidates)
             });
             let depth = gpu
                 .depth_texture
                 .as_ref()
-                .and_then(|d| image_entry(&self.adapter, d, d.format(), &mut candidates));
+                .and_then(|d| image_entry(&self.gpu.adapter, d, d.format(), &mut candidates));
             let published_depth = gpu.native_depth.as_ref().and_then(|r| {
                 let t = r.view.texture();
-                image_entry(&self.adapter, t, t.format(), &mut candidates)
+                image_entry(&self.gpu.adapter, t, t.format(), &mut candidates)
             });
             let images = TextureImages {
                 texture,
@@ -1891,6 +1897,7 @@ impl UnityRenderer {
             by_handle.insert(handle, images);
         }
         let buffers = self
+            .resources
             .buffers
             .iter()
             .filter_map(|(&handle, b)| {
@@ -1947,7 +1954,8 @@ impl UnityRenderer {
         let mut commands = Vec::with_capacity(2);
         if !transitions.is_empty() {
             let mut transition =
-                self.device
+                self.gpu
+                    .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("unbound vulkan plugin layouts"),
                     });
@@ -1964,6 +1972,7 @@ impl UnityRenderer {
             commands.push(transition.finish());
         }
         let mut encoder = self
+            .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound vulkan plugin"),
@@ -1990,7 +1999,8 @@ impl UnityRenderer {
                 continue;
             };
             let encoder = published.get_or_insert_with(|| {
-                self.device
+                self.gpu
+                    .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("unbound vulkan plugin publish"),
                     })
@@ -2000,19 +2010,19 @@ impl UnityRenderer {
             }
         }
         commands.extend(published.map(|encoder| encoder.finish()));
-        self.queue.submit(commands);
+        self.gpu.queue.submit(commands);
         let kept = finished
             .accessed_buffers
             .iter()
-            .filter_map(|handle| self.buffers.get(handle).map(|b| b.buffer.clone()))
+            .filter_map(|handle| self.resources.buffers.get(handle).map(|b| b.buffer.clone()))
             .collect();
-        if let Some(plugins) = self.vulkan_plugins.as_mut() {
+        if let Some(plugins) = self.gpu.vulkan_plugins.as_mut() {
             plugins.retire(frame, &finished, kept);
         }
         // An event that ran inside a pass leaves it open for the next event; one that ran
         // outside it (configured so) leaves it ended: a DontCare event after it runs outside
         // (nativegfx `plugin.dontcare.camera.2`).
-        self.plugin_pass_open = inside;
+        self.gpu.plugin_pass_open = inside;
     }
 
     /// The current target's color (multisampled where it is) and its depth as a plugin render
@@ -2029,7 +2039,7 @@ impl UnityRenderer {
         let (color, color_format) = match (&target.color, target.format) {
             (Some(c), Some(f)) => (
                 unsafe { c.as_hal::<Vulkan>().map(|v| v.raw_handle()) }?,
-                vk_format(&self.adapter, f)?,
+                vk_format(&self.gpu.adapter, f)?,
             ),
             _ => (vk::ImageView::null(), vk::Format::UNDEFINED),
         };
@@ -2047,7 +2057,7 @@ impl UnityRenderer {
         {
             Some(d) => Some((
                 unsafe { d.as_hal::<Vulkan>().map(|v| v.raw_handle()) }?,
-                vk_format(&self.adapter, d.texture().format())?,
+                vk_format(&self.gpu.adapter, d.texture().format())?,
                 d,
             )),
             None => None,
@@ -2055,16 +2065,17 @@ impl UnityRenderer {
         if color_format == vk::Format::UNDEFINED && depth.is_none() {
             return None;
         }
-        let depth_handle = if self.target_handles.1 == 0 {
-            self.target_handles.0
+        let depth_handle = if self.targets.target_handles.1 == 0 {
+            self.targets.target_handles.0
         } else {
-            self.target_handles.1
+            self.targets.target_handles.1
         };
         let depth_resolve = self
+            .gpu
             .vulkan_plugins
             .as_ref()
             .filter(|p| p.depth_resolves.contains_key(&depth_handle))
-            .and_then(|_| self.textures.get(&depth_handle))
+            .and_then(|_| self.resources.textures.get(&depth_handle))
             .filter(|gpu| {
                 depth.is_some_and(|(_, _, view)| gpu.depth_texture.as_ref() == Some(view.texture()))
             })

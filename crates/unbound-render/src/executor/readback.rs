@@ -748,7 +748,7 @@ impl UnityRenderer {
         encode: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer),
         decode: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> Option<Vec<u8>> {
-        let limit = self.device.limits().max_buffer_size;
+        let limit = self.gpu.device.limits().max_buffer_size;
         if size > limit {
             tracing::warn!(
                 "GPU readback needs {size} bytes, beyond the device's {limit}-byte staging limit"
@@ -756,28 +756,31 @@ impl UnityRenderer {
             return None;
         }
         if self
+            .resources
             .readback
             .buffer
             .as_ref()
             .is_none_or(|buffer| buffer.size() < size)
         {
-            self.readback.buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("unbound readback staging"),
-                size: size.checked_next_power_of_two().unwrap_or(limit).min(limit),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.resources.readback.buffer =
+                Some(self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound readback staging"),
+                    size: size.checked_next_power_of_two().unwrap_or(limit).min(limit),
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
         }
-        self.readback.last_used = self.frame_number;
-        let buffer = self.readback.buffer.as_ref()?.clone();
+        self.resources.readback.last_used = self.frame.frame_number;
+        let buffer = self.resources.readback.buffer.as_ref()?.clone();
         let mut encoder = self
+            .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         encode(&mut encoder, &buffer);
         let index = self.submit_timed([encoder.finish()]);
         let slice = buffer.slice(..size);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        if let Err(error) = self.device.poll(wgpu::PollType::Wait {
+        if let Err(error) = self.gpu.device.poll(wgpu::PollType::Wait {
             submission_index: Some(index),
             timeout: None,
         }) {

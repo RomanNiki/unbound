@@ -178,16 +178,16 @@ impl UnityRenderer {
     pub(super) fn bind_mesh_buffers(&mut self, m: MeshBuffers) {
         let key = (m.mesh, m.source_slot);
         if m.vertices == 0 && m.indices == 0 && m.attributes.is_empty() {
-            self.mesh_buffers.remove(&key);
-            if !(0..4).any(|s| self.mesh_buffers.contains_key(&(m.mesh, s))) {
-                self.mesh_buffer_meshes.remove(&m.mesh);
+            self.resources.mesh_buffers.remove(&key);
+            if !(0..4).any(|s| self.resources.mesh_buffers.contains_key(&(m.mesh, s))) {
+                self.resources.mesh_buffer_meshes.remove(&m.mesh);
             }
             return;
         }
-        let Some(mesh) = self.meshes.get(&m.mesh) else {
+        let Some(mesh) = self.resources.meshes.get(&m.mesh) else {
             return;
         };
-        if self.mesh_buffers.get(&key).is_some_and(|b| {
+        if self.resources.mesh_buffers.get(&key).is_some_and(|b| {
             b.description == m
                 && b.vertex == mesh.vertex
                 && b.sections == mesh.sections
@@ -206,44 +206,49 @@ impl UnityRenderer {
             conversions: Vec::new(),
         };
         let mut add = |source, output: &wgpu::Buffer, code: String, count, index| {
-            let Some(input) = self.buffers.get(&source) else {
+            let Some(input) = self.resources.buffers.get(&source) else {
                 return;
             };
             if count == 0 {
                 return;
             }
             let module = self
+                .gpu
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("unbound mesh stream conversion"),
                     source: wgpu::ShaderSource::Wgsl(code.into()),
                 });
-            let pipeline = self
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pipeline =
+                self.gpu
+                    .device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("unbound mesh stream conversion"),
                     layout: None,
                     module: &module,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: self.pipeline_cache.as_deref().map(
+                    cache: self.gpu.pipeline_cache.as_deref().map(
                         crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
                     ),
                 });
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("unbound mesh stream conversion"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: input.buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: output.as_entire_binding(),
-                    },
-                ],
-            });
+            let group = self
+                .gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("unbound mesh stream conversion"),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: input.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: output.as_entire_binding(),
+                        },
+                    ],
+                });
             binding.conversions.push(Conversion {
                 source,
                 index,
@@ -286,13 +291,14 @@ impl UnityRenderer {
         }
         let (code, count) = index_shader(&m);
         add(m.indices, &binding.index, code, count, true);
-        self.mesh_buffers.insert(key, binding);
-        self.mesh_buffer_meshes.insert(m.mesh);
+        self.resources.mesh_buffers.insert(key, binding);
+        self.resources.mesh_buffer_meshes.insert(m.mesh);
     }
 
     pub(super) fn mesh_has_gpu_indices(&self, mesh: u64) -> bool {
         (0..4).any(|slot| {
-            self.mesh_buffers
+            self.resources
+                .mesh_buffers
                 .get(&(mesh, slot))
                 .is_some_and(|b| b.description.indices != 0)
         })
@@ -300,7 +306,7 @@ impl UnityRenderer {
 
     pub(super) fn invalidate_mesh_buffers(&mut self, mesh: u64, keep_indices: bool) {
         for slot in 0..4 {
-            if let Some(binding) = self.mesh_buffers.get_mut(&(mesh, slot)) {
+            if let Some(binding) = self.resources.mesh_buffers.get_mut(&(mesh, slot)) {
                 for conversion in &mut binding.conversions {
                     if !keep_indices || !conversion.index {
                         conversion.revision = u64::MAX;
@@ -311,31 +317,34 @@ impl UnityRenderer {
     }
 
     pub(super) fn sync_mesh_buffers(&mut self, mesh: u64, ops: &mut Vec<Op>) -> bool {
-        if self.mesh_buffer_meshes.is_empty() || !self.mesh_buffer_meshes.contains(&mesh) {
+        if self.resources.mesh_buffer_meshes.is_empty()
+            || !self.resources.mesh_buffer_meshes.contains(&mesh)
+        {
             return false;
         }
         let index_source = (0..4).rev().find(|slot| {
-            self.mesh_buffers
+            self.resources
+                .mesh_buffers
                 .get(&(mesh, *slot))
                 .is_some_and(|b| b.description.indices != 0)
         });
         let mut changed = false;
         for slot in 0..4 {
-            let Some(binding) = self.mesh_buffers.get_mut(&(mesh, slot)) else {
+            let Some(binding) = self.resources.mesh_buffers.get_mut(&(mesh, slot)) else {
                 continue;
             };
             for conversion in &mut binding.conversions {
                 if conversion.index && index_source != Some(slot) {
                     continue;
                 }
-                let Some(source) = self.buffers.get(&conversion.source) else {
+                let Some(source) = self.resources.buffers.get(&conversion.source) else {
                     continue;
                 };
                 if source.revision == conversion.revision {
                     continue;
                 }
                 conversion.revision = source.revision;
-                self.pending_buffer_handles.insert(conversion.source);
+                self.batch.pending_buffer_handles.insert(conversion.source);
                 ops.push(Op::Dispatch(DispatchOp {
                     pipeline: conversion.pipeline.clone(),
                     bind_group: conversion.group.clone(),

@@ -66,6 +66,7 @@ impl UnityRenderer {
             return;
         }
         let history = self
+            .targets
             .resolve_history
             .entry(gpu.texture.clone())
             .or_insert_with(|| {
@@ -85,11 +86,12 @@ impl UnityRenderer {
                     view_formats: if srgb.is_some() { &formats } else { &[] },
                 };
                 let texture = if gpu.native_packed != wgpu::MetalPackedFormat::None {
-                    self.device
+                    self.gpu
+                        .device
                         .create_texture_metal_packed(&desc, gpu.native_packed)
-                        .unwrap_or_else(|| self.device.create_texture(&desc))
+                        .unwrap_or_else(|| self.gpu.device.create_texture(&desc))
                 } else {
-                    self.device.create_texture(&desc)
+                    self.gpu.device.create_texture(&desc)
                 };
                 let view = wgpu::TextureViewDescriptor {
                     dimension: if gpu.cube {
@@ -136,8 +138,8 @@ impl UnityRenderer {
     }
 
     pub(super) fn release_resolve_history(&mut self, texture: &wgpu::Texture) {
-        self.resolve_history.remove(texture);
-        for bound in &mut self.resolve_targets {
+        self.targets.resolve_history.remove(texture);
+        for bound in &mut self.targets.resolve_targets {
             if bound.as_ref().is_some_and(|source| source == texture) {
                 *bound = None;
             }
@@ -147,12 +149,13 @@ impl UnityRenderer {
     pub(super) fn mark_resolve_copied(&mut self, destination: &wgpu::Texture) {
         // Leaving a bound attachment publishes its samples again after a texture copy.
         if self
+            .targets
             .resolve_targets
             .iter()
             .flatten()
             .any(|bound| bound == destination)
         {
-            if let Some(history) = self.resolve_history.get_mut(destination) {
+            if let Some(history) = self.targets.resolve_history.get_mut(destination) {
                 history.dirty = true;
             }
         }
@@ -163,7 +166,7 @@ impl UnityRenderer {
             std::iter::once(&target.texture).chain(target.extra.iter().map(|extra| &extra.texture))
         {
             if let Some((texture, _, _)) = image {
-                if let Some(history) = self.resolve_history.get_mut(texture) {
+                if let Some(history) = self.targets.resolve_history.get_mut(texture) {
                     history.dirty = true;
                 }
             }
@@ -179,7 +182,8 @@ impl UnityRenderer {
                 &target.extra.get(index - 1)?.texture
             };
             let (texture, _, _) = image.as_ref()?;
-            self.resolve_history
+            self.targets
+                .resolve_history
                 .contains_key(texture)
                 .then(|| texture.clone())
         })
@@ -188,9 +192,10 @@ impl UnityRenderer {
     /// A resource remaining in any color slot is still bound. Depth-only changes and changes
     /// between its mip or slice attachments do not leave that resource.
     pub(super) fn switch_msaa_targets(&mut self, next: ResolveTargets, operations: &mut Vec<Op>) {
-        let preceding = std::mem::replace(&mut self.resolve_targets, next);
+        let preceding = std::mem::replace(&mut self.targets.resolve_targets, next);
         for source in preceding.into_iter().flatten() {
             let remains = self
+                .targets
                 .resolve_targets
                 .iter()
                 .flatten()
@@ -198,8 +203,11 @@ impl UnityRenderer {
             if !remains {
                 if let Some(copies) = self.resolve_msaa_source(&source, false) {
                     for copy in copies {
-                        self.pending_texture_storage.insert(copy.source.clone());
-                        self.pending_texture_storage
+                        self.batch
+                            .pending_texture_storage
+                            .insert(copy.source.clone());
+                        self.batch
+                            .pending_texture_storage
                             .insert(copy.destination.clone());
                         operations.push(Op::Copy(copy));
                     }
@@ -214,7 +222,7 @@ impl UnityRenderer {
         source: &wgpu::Texture,
         force: bool,
     ) -> Option<ResolveCopies> {
-        let history = self.resolve_history.get_mut(source)?;
+        let history = self.targets.resolve_history.get_mut(source)?;
         if !force && !history.automatic {
             return None;
         }
@@ -236,6 +244,7 @@ impl UnityRenderer {
             return;
         };
         let mut encoder = self
+            .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound retained resolve"),
@@ -251,7 +260,7 @@ impl UnityRenderer {
         if depth {
             return None;
         }
-        let source = self.textures.get(&base)?.texture.clone();
+        let source = self.resources.textures.get(&base)?.texture.clone();
         self.resolve_msaa_source(&source, true)
     }
 
@@ -265,7 +274,7 @@ impl UnityRenderer {
     ) -> Option<wgpu::TextureView> {
         use unbound_shaders::{SampleKind, TextureDim};
         let (base, depth_element) = handle::split(handle);
-        let t = self.textures.get(&base)?;
+        let t = self.resources.textures.get(&base)?;
         if !t.bind_ms || t.samples == 1 || dim != TextureDim::D2 || t.layers != 1 || t.volume {
             return None;
         }
@@ -297,7 +306,8 @@ impl UnityRenderer {
         texture: &GpuTexture,
         space: i32,
     ) -> Option<wgpu::TextureView> {
-        self.resolve_history
+        self.targets
+            .resolve_history
             .get(&texture.texture)?
             .array_views
             .as_ref()
@@ -309,9 +319,12 @@ impl UnityRenderer {
         texture: &GpuTexture,
         space: i32,
     ) -> wgpu::TextureView {
-        self.resolve_history.get(&texture.texture).map_or_else(
-            || texture.view_for(space).clone(),
-            |history| history.view_for(space).clone(),
-        )
+        self.targets
+            .resolve_history
+            .get(&texture.texture)
+            .map_or_else(
+                || texture.view_for(space).clone(),
+                |history| history.view_for(space).clone(),
+            )
     }
 }

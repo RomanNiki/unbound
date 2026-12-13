@@ -536,14 +536,14 @@ impl UnityRenderer {
         // Structured one) or hold indirect arguments when the adapter supports INDIRECT_EXECUTION;
         // the managed side checks what Unity allows.
         flags |= wgpu::BufferUsages::INDEX;
-        if self.indirect_execution {
+        if self.gpu.indirect_execution {
             flags |= wgpu::BufferUsages::INDIRECT;
         }
         if usage & buffer::CONSTANT != 0 {
             flags |= wgpu::BufferUsages::UNIFORM;
         }
         let size = size.max(4).next_multiple_of(4);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("unbound buffer"),
             size,
             usage: flags,
@@ -551,7 +551,7 @@ impl UnityRenderer {
         });
         let shadow = (usage & buffer::CONSTANT != 0).then(|| vec![0u8; size as usize]);
         let counter = (usage & (buffer::APPEND | buffer::COUNTER) != 0).then(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
+            self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("unbound buffer counter"),
                 size: 4,
                 usage: wgpu::BufferUsages::STORAGE
@@ -561,7 +561,7 @@ impl UnityRenderer {
             })
         });
         let has_shadow = shadow.is_some();
-        let prev = self.buffers.insert(
+        let prev = self.resources.buffers.insert(
             handle,
             GpuBuffer {
                 revision: 0,
@@ -573,10 +573,11 @@ impl UnityRenderer {
             },
         );
         if prev.as_ref().is_some_and(|b| b.shadow.is_some()) {
-            self.shadow_buffer_count = self.shadow_buffer_count.saturating_sub(1);
+            self.shader_state.shadow_buffer_count =
+                self.shader_state.shadow_buffer_count.saturating_sub(1);
         }
         if has_shadow {
-            self.shadow_buffer_count += 1;
+            self.shader_state.shadow_buffer_count += 1;
         }
         self.refresh_has_global_shadow_buffer();
     }
@@ -590,7 +591,12 @@ impl UnityRenderer {
         passes: &mut Vec<Op>,
         open: &mut bool,
     ) {
-        let counter = match self.buffers.get(&handle).map(|b| b.counter.clone()) {
+        let counter = match self
+            .resources
+            .buffers
+            .get(&handle)
+            .map(|b| b.counter.clone())
+        {
             Some(Some(counter)) => counter,
             Some(None) => {
                 self.warn_once(super::WarnKey::One(super::WarnKind::NoCounter, handle), || {
@@ -607,42 +613,47 @@ impl UnityRenderer {
             }
         };
         let bytes = value.to_le_bytes();
-        let hazard = self.pending_buffer_handles.contains(&handle);
-        let staged_bytes = self.pre_stage_uploads.len() + self.staging_uploads.len();
+        let hazard = self.batch.pending_buffer_handles.contains(&handle);
+        let staged_bytes = self.batch.pre_stage_uploads.len() + self.batch.staging_uploads.len();
         if !hazard && staged_bytes + bytes.len() <= super::MAX_STAGING_BATCH_BYTES {
             let copy = super::StageCopy::append(
-                &mut self.pre_stage_uploads,
+                &mut self.batch.pre_stage_uploads,
                 &counter,
                 0,
                 &bytes,
                 bytes.len(),
             );
-            self.pre_stage_copies.push(copy);
-            self.pre_stage_buffer_handles.insert(handle);
+            self.batch.pre_stage_copies.push(copy);
+            self.batch.pre_stage_buffer_handles.insert(handle);
             return;
         }
         if !hazard {
-            if self.pre_stage_buffer_handles.contains(&handle) {
+            if self.batch.pre_stage_buffer_handles.contains(&handle) {
                 self.flush_ops(passes, open);
             }
-            self.queue.write_buffer(&counter, 0, &bytes);
+            self.gpu.queue.write_buffer(&counter, 0, &bytes);
             return;
         }
         if staged_bytes + bytes.len() > super::MAX_STAGING_BATCH_BYTES {
             self.flush_ops(passes, open);
             let copy = super::StageCopy::append(
-                &mut self.pre_stage_uploads,
+                &mut self.batch.pre_stage_uploads,
                 &counter,
                 0,
                 &bytes,
                 bytes.len(),
             );
-            self.pre_stage_copies.push(copy);
-            self.pre_stage_buffer_handles.insert(handle);
+            self.batch.pre_stage_copies.push(copy);
+            self.batch.pre_stage_buffer_handles.insert(handle);
             return;
         }
-        let copy =
-            super::StageCopy::append(&mut self.staging_uploads, &counter, 0, &bytes, bytes.len());
+        let copy = super::StageCopy::append(
+            &mut self.batch.staging_uploads,
+            &counter,
+            0,
+            &bytes,
+            bytes.len(),
+        );
         passes.push(Op::StageCopy(copy));
         *open = false;
     }
@@ -658,7 +669,10 @@ impl UnityRenderer {
         destination_offset: u64,
         size: u64,
     ) -> Option<BufferCopyOp> {
-        let (Some(s), Some(d)) = (self.buffers.get(&source), self.buffers.get(&destination)) else {
+        let (Some(s), Some(d)) = (
+            self.resources.buffers.get(&source),
+            self.resources.buffers.get(&destination),
+        ) else {
             self.warn_once(super::WarnKey::Two(super::WarnKind::CopyBufMissing, source, destination), || {
                 format!("a copy between buffers {source} and {destination}, one of which does not exist: skipped")
             });
@@ -711,10 +725,11 @@ impl UnityRenderer {
         offset: u32,
     ) -> Option<Op> {
         let counter = self
+            .resources
             .buffers
             .get(&source)
             .map(|b| (b.counter.clone(), b.counter_used));
-        let copies_unused = self.conventions.copies_unused_counters;
+        let copies_unused = self.gpu.conventions.copies_unused_counters;
         let counter = match counter {
             Some((Some(counter), used)) if used || copies_unused => counter,
             // A counter no dispatch has used yet: nothing is written, as on the Editor's
@@ -727,7 +742,7 @@ impl UnityRenderer {
                 return None;
             }
         };
-        let Some(d) = self.buffers.get(&destination) else {
+        let Some(d) = self.resources.buffers.get(&destination) else {
             self.warn_once(
                 super::WarnKey::One(super::WarnKind::UnknownBuffer, destination),
                 || format!("a count copied into unknown buffer {destination}: dropped"),
@@ -753,30 +768,34 @@ impl UnityRenderer {
         }
         let (pipeline, layout) = self.unaligned_count_pipeline();
         let parameters = self
+            .gpu
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("unbound unaligned count"),
                 contents: &[offset as u32, 0, 0, 0].map(u32::to_le_bytes).concat(),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unbound unaligned count"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: counter.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: destination_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: parameters.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unbound unaligned count"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: counter.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: destination_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: parameters.as_entire_binding(),
+                    },
+                ],
+            });
         Some(Op::Dispatch(DispatchOp {
             pipeline,
             bind_group,
@@ -786,7 +805,7 @@ impl UnityRenderer {
     }
 
     fn unaligned_count_pipeline(&mut self) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
-        if let Some((pipeline, layout)) = &self.unaligned_count {
+        if let Some((pipeline, layout)) = &self.shaders.unaligned_count {
             return (pipeline.clone(), layout.clone());
         }
         const SOURCE: &str = r#"
@@ -815,6 +834,7 @@ fn main() {
             count: None,
         };
         let layout = self
+            .gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("unbound unaligned count"),
@@ -833,32 +853,35 @@ fn main() {
                     },
                 ],
             });
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("unbound unaligned count"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
+        let pipeline_layout =
+            self.gpu
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("unbound unaligned count"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                });
         let module = self
+            .gpu
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("unbound unaligned count"),
                 source: wgpu::ShaderSource::Wgsl(SOURCE.into()),
             });
         let pipeline =
-            self.device
+            self.gpu
+                .device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("unbound unaligned count"),
                     layout: Some(&pipeline_layout),
                     module: &module,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: self.pipeline_cache.as_deref().map(
+                    cache: self.gpu.pipeline_cache.as_deref().map(
                         crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
                     ),
                 });
-        self.unaligned_count = Some((pipeline.clone(), layout.clone()));
+        self.shaders.unaligned_count = Some((pipeline.clone(), layout.clone()));
         (pipeline, layout)
     }
 
@@ -872,7 +895,7 @@ fn main() {
         passes: &mut Vec<Op>,
         open: &mut bool,
     ) {
-        let Some(b) = self.buffers.get_mut(&handle) else {
+        let Some(b) = self.resources.buffers.get_mut(&handle) else {
             self.warn_once(
                 super::WarnKey::One(super::WarnKind::UnknownBuffer, handle),
                 || format!("data for unknown buffer {handle}: dropped"),
@@ -902,25 +925,25 @@ fn main() {
         b.revision = b.revision.wrapping_add(1);
         let dst = b.buffer.clone();
         let slice = &data[..raw_len];
-        let hazard = self.pending_buffer_handles.contains(&handle);
-        let staged_bytes = self.pre_stage_uploads.len() + self.staging_uploads.len();
+        let hazard = self.batch.pending_buffer_handles.contains(&handle);
+        let staged_bytes = self.batch.pre_stage_uploads.len() + self.batch.staging_uploads.len();
         if padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
             if staged_bytes + padded_len > super::MAX_STAGING_BATCH_BYTES {
                 self.flush_ops(passes, open);
                 let copy = super::StageCopy::append(
-                    &mut self.pre_stage_uploads,
+                    &mut self.batch.pre_stage_uploads,
                     &dst,
                     offset,
                     slice,
                     padded_len,
                 );
-                self.pre_stage_copies.push(copy);
-                self.pre_stage_buffer_handles.insert(handle);
+                self.batch.pre_stage_copies.push(copy);
+                self.batch.pre_stage_buffer_handles.insert(handle);
                 return;
             }
             if hazard {
                 let copy = super::StageCopy::append(
-                    &mut self.staging_uploads,
+                    &mut self.batch.staging_uploads,
                     &dst,
                     offset,
                     slice,
@@ -930,43 +953,44 @@ fn main() {
                 *open = false;
             } else {
                 let copy = super::StageCopy::append(
-                    &mut self.pre_stage_uploads,
+                    &mut self.batch.pre_stage_uploads,
                     &dst,
                     offset,
                     slice,
                     padded_len,
                 );
-                self.pre_stage_copies.push(copy);
-                self.pre_stage_buffer_handles.insert(handle);
+                self.batch.pre_stage_copies.push(copy);
+                self.batch.pre_stage_buffer_handles.insert(handle);
             }
             return;
-        } else if hazard || self.pre_stage_buffer_handles.contains(&handle) {
+        } else if hazard || self.batch.pre_stage_buffer_handles.contains(&handle) {
             // Oversized upload (> MAX_COALESCED_UPLOAD_BYTES) with prior in-batch or pre-stage
             // references: flush queued work first so direct `queue.write_buffer` stays strictly
             // ordered after them.
             self.flush_ops(passes, open);
         }
         if padded_len == raw_len {
-            self.queue.write_buffer(&dst, offset, slice);
+            self.gpu.queue.write_buffer(&dst, offset, slice);
         } else {
             let mut bytes = Vec::with_capacity(padded_len);
             bytes.extend_from_slice(slice);
             bytes.resize(padded_len, 0);
-            self.queue.write_buffer(&dst, offset, &bytes);
+            self.gpu.queue.write_buffer(&dst, offset, &bytes);
         }
     }
 
     pub(super) fn release_buffer(&mut self, handle: u64) {
         self.evict_buffer_groups(handle);
-        self.indirect_args.cache.retain(|k, _| k.0 != handle);
-        if let Some(buffer) = self.buffers.remove(&handle) {
+        self.batch.indirect_args.cache.retain(|k, _| k.0 != handle);
+        if let Some(buffer) = self.resources.buffers.remove(&handle) {
             if buffer.shadow.is_some() {
-                self.shadow_buffer_count = self.shadow_buffer_count.saturating_sub(1);
+                self.shader_state.shadow_buffer_count =
+                    self.shader_state.shadow_buffer_count.saturating_sub(1);
                 self.refresh_has_global_shadow_buffer();
             }
-            self.compute_bindings.release_buffer(&buffer.buffer);
+            self.shaders.compute_bindings.release_buffer(&buffer.buffer);
             if let Some(counter) = buffer.counter {
-                self.compute_bindings.release_buffer(&counter);
+                self.shaders.compute_bindings.release_buffer(&counter);
             }
         }
     }
@@ -974,7 +998,7 @@ fn main() {
     /// A buffer's bytes after everything queued.
     pub fn read_buffer(&mut self, handle: u64, offset: u64, size: u64) -> Option<Vec<u8>> {
         self.flush_deferred();
-        let b = self.buffers.get(&handle)?;
+        let b = self.resources.buffers.get(&handle)?;
         let start = (offset / 4) * 4;
         let end = offset
             .saturating_add(size)
@@ -1001,8 +1025,8 @@ fn main() {
 
     /// Enqueues an asynchronous GPU buffer copy in strict command-stream order without blocking.
     pub(super) fn enqueue_buffer_readback(&mut self, id: u64, handle: u64, offset: u64, size: u64) {
-        let Some(b) = self.buffers.get(&handle) else {
-            self.readback_hub.finish_immediate(id, None);
+        let Some(b) = self.resources.buffers.get(&handle) else {
+            self.resources.readback_hub.finish_immediate(id, None);
             return;
         };
         let start = (offset / 4) * 4;
@@ -1012,22 +1036,25 @@ fn main() {
             .next_multiple_of(4)
             .min(b.size);
         if end <= start {
-            self.readback_hub.finish_immediate(id, Some(Vec::new()));
+            self.resources
+                .readback_hub
+                .finish_immediate(id, Some(Vec::new()));
             return;
         }
         let copy_len = end - start;
         let source = b.buffer.clone();
         let Some(staging) = self
+            .resources
             .readback_hub
-            .acquire_staging(copy_len, self.frame_number)
+            .acquire_staging(copy_len, self.frame.frame_number)
         else {
-            self.readback_hub.finish_immediate(id, None);
+            self.resources.readback_hub.finish_immediate(id, None);
             return;
         };
-        self.pending_buffer_handles.insert(handle);
-        self.deferred_open = false;
-        self.deferred_passes
-            .push(Op::AsyncReadback(Some(super::readback::PendingReadback {
+        self.batch.pending_buffer_handles.insert(handle);
+        self.batch.deferred_open = false;
+        self.batch.deferred_passes.push(Op::AsyncReadback(Some(
+            super::readback::PendingReadback {
                 id,
                 copy: super::readback::PendingCopy::Buffer { source, start },
                 staging,
@@ -1036,8 +1063,9 @@ fn main() {
                     skip: (offset - start) as usize,
                     size: size as usize,
                 },
-            })));
-        if self.exceeds_pending_budget(&self.deferred_passes) {
+            },
+        )));
+        if self.exceeds_pending_budget(&self.batch.deferred_passes) {
             self.flush_deferred();
         }
     }
@@ -1048,21 +1076,22 @@ fn main() {
         if insert {
             let had_pending = self.has_pending_work();
             self.flush_deferred();
-            self.fence_issued += 1;
-            let sequence = self.fence_issued;
+            self.gpu.fence_issued += 1;
+            let sequence = self.gpu.fence_issued;
             self.signal_graphics_fence(sequence, !had_pending);
             Ok(sequence)
         } else {
-            self.device
+            self.gpu
+                .device
                 .poll(wgpu::PollType::Poll)
                 .map_err(|e| e.to_string())?;
-            Ok(self.fence_completed.load(Ordering::Acquire))
+            Ok(self.gpu.fence_completed.load(Ordering::Acquire))
         }
     }
 
     /// A shader's passes under the active pipeline (see [`crate::materials::Resolver::describe`]).
     pub fn shader_passes(&mut self, shader: &str) -> String {
-        self.resolver.describe(shader)
+        self.shaders.resolver.describe(shader)
     }
 
     /// A kernel's thread group size.
@@ -1097,7 +1126,7 @@ fn main() {
             formats,
             properties,
         };
-        if let Some(found) = self.kernels.get(&lookup) {
+        if let Some(found) = self.shaders.kernels.get(&lookup) {
             return found.clone();
         }
         let owned_keywords: Vec<String> = keywords.iter().map(|k| k.as_str().to_string()).collect();
@@ -1116,7 +1145,7 @@ fn main() {
         if let Err(e) = &built {
             tracing::error!("compute kernel `{kernel}` of {file} cannot run: {e}");
         }
-        self.kernels.insert(key, built.clone());
+        self.shaders.kernels.insert(key, built.clone());
         built
     }
 
@@ -1127,7 +1156,7 @@ fn main() {
         keywords: &[String],
         formats: &[(String, String)],
     ) -> Result<Arc<KernelGpu>, String> {
-        let compiled = if let Some(bundle) = self.compiled.precompiled()
+        let compiled = if let Some(bundle) = self.shaders.compiled.precompiled()
             && let Some(hit) = bundle.lookup_compute(file, kernel, keywords)
         {
             hit
@@ -1141,6 +1170,7 @@ fn main() {
                     source,
                 };
                 let compiler = self
+                    .shaders
                     .compiled
                     .compiler()
                     .ok_or("shaders cannot be compiled on this machine")?;
@@ -1227,22 +1257,24 @@ fn main() {
         }
         entries.sort_by_key(|e| e.binding);
         let layout = self
+            .gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("unbound kernel"),
                 entries: &entries,
             });
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("unbound kernel"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
+        let pipeline_layout =
+            self.gpu
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("unbound kernel"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                });
         // SAFETY: Compute kernels are compiled from trusted project HLSL sources by
         // `unbound-shaders` using `compiled::shader_runtime_checks()`.
         let module = unsafe {
-            self.device.create_shader_module_trusted(
+            self.gpu.device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some(kernel),
                     source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
@@ -1251,14 +1283,15 @@ fn main() {
             )
         };
         let pipeline =
-            self.device
+            self.gpu
+                .device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(kernel),
                     layout: Some(&pipeline_layout),
                     module: &module,
                     entry_point: Some(&compiled.entry),
                     compilation_options: Default::default(),
-                    cache: self.pipeline_cache.as_deref().map(
+                    cache: self.gpu.pipeline_cache.as_deref().map(
                         crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
                     ),
                 });
@@ -1380,16 +1413,18 @@ fn main() {
         keywords: &[crate::protocol::PropName],
         properties: &[(crate::protocol::PropName, PropertyValue)],
     ) -> Option<Op> {
-        if self.globals_index_revision != self.globals_revision {
-            self.globals_index.refresh(&self.globals);
-            self.globals_index_revision = self.globals_revision;
+        if self.shader_state.globals_index_revision != self.shader_state.globals_revision {
+            self.shader_state
+                .globals_index
+                .refresh(&self.shader_state.globals);
+            self.shader_state.globals_index_revision = self.shader_state.globals_revision;
         }
         // RW textures compile in the formats of the textures bound to them.
-        let mut formats = std::mem::take(&mut self.compute_bindings.formats);
+        let mut formats = std::mem::take(&mut self.shaders.compute_bindings.formats);
         formats.clear();
         for (index, (_, value)) in properties.iter().enumerate() {
             if let PropertyValue::Image { handle, .. } = value
-                && let Some(t) = self.textures.get(handle)
+                && let Some(t) = self.resources.textures.get(handle)
                 && let Some(f) = storage_format_name(t.texture.format())
             {
                 formats.push((index, f));
@@ -1407,10 +1442,10 @@ fn main() {
             &formats,
             properties,
         );
-        self.compute_bindings.formats = formats;
+        self.shaders.compute_bindings.formats = formats;
         let gpu = gpu.ok()?;
-        let space = self.color_space;
-        let mut bound = std::mem::take(&mut self.compute_bindings.scratch);
+        let space = self.targets.color_space;
+        let mut bound = std::mem::take(&mut self.shaders.compute_bindings.scratch);
         bound.clear();
         let result = (|| {
             for ((block, &block_name), &(offset_name, size_name)) in gpu
@@ -1421,13 +1456,16 @@ fn main() {
                 .zip(&gpu.constant_names)
             {
                 // Bind the original GPU buffer so earlier GPU writes remain ordered and visible.
-                if let Some(PropertyValue::Buffer(handle)) =
-                    Self::dispatch_value(properties, &self.globals, &self.globals_index, block_name)
-                {
+                if let Some(PropertyValue::Buffer(handle)) = Self::dispatch_value(
+                    properties,
+                    &self.shader_state.globals,
+                    &self.shader_state.globals_index,
+                    block_name,
+                ) {
                     let integer = |name: PropName| match Self::dispatch_value(
                         properties,
-                        &self.globals,
-                        &self.globals_index,
+                        &self.shader_state.globals,
+                        &self.shader_state.globals_index,
                         name,
                     ) {
                         Some(PropertyValue::Int(value)) => (*value).max(0) as u64,
@@ -1435,10 +1473,10 @@ fn main() {
                     };
                     let offset = integer(offset_name);
                     let size = integer(size_name);
-                    let valid = self.buffers.get(handle).filter(|b| {
+                    let valid = self.resources.buffers.get(handle).filter(|b| {
                         b.buffer.usage().contains(wgpu::BufferUsages::UNIFORM)
                             && offset.is_multiple_of(
-                                self.device.limits().min_uniform_buffer_offset_alignment as u64,
+                                self.gpu.device.limits().min_uniform_buffer_offset_alignment as u64,
                             )
                             && size >= block.size.max(16) as u64
                             && offset.checked_add(size).is_some_and(|end| end <= b.size)
@@ -1454,7 +1492,7 @@ fn main() {
                         );
                         return None;
                     };
-                    self.pending_buffer_handles.insert(*handle);
+                    self.batch.pending_buffer_handles.insert(*handle);
                     bound.push((
                         block.binding,
                         Bound::Buffer(buffer.buffer.clone(), offset, wgpu::BufferSize::new(size)),
@@ -1465,8 +1503,8 @@ fn main() {
             for (resource_index, r) in gpu.kernel.resources.iter().enumerate() {
                 let value = Self::dispatch_value(
                     properties,
-                    &self.globals,
-                    &self.globals_index,
+                    &self.shader_state.globals,
+                    &self.shader_state.globals_index,
                     gpu.resource_names[resource_index],
                 );
                 match &r.kind {
@@ -1478,20 +1516,19 @@ fn main() {
                         let owner = owner_prop.as_str();
                         let bound_to = match Self::dispatch_value(
                             properties,
-                            &self.globals,
-                            &self.globals_index,
+                            &self.shader_state.globals,
+                            &self.shader_state.globals_index,
                             owner_prop,
                         ) {
                             Some(PropertyValue::Buffer(h)) => Some(*h),
                             _ => None,
                         };
-                        let counter =
-                            bound_to
-                                .and_then(|h| self.buffers.get_mut(&h))
-                                .and_then(|b| {
-                                    b.counter_used |= b.counter.is_some();
-                                    b.counter.clone()
-                                });
+                        let counter = bound_to
+                            .and_then(|h| self.resources.buffers.get_mut(&h))
+                            .and_then(|b| {
+                                b.counter_used |= b.counter.is_some();
+                                b.counter.clone()
+                            });
                         let Some(counter) = counter else {
                             self.warn_once(
                                 super::WarnKey::NamedTwo(super::WarnKind::KernelCount, d.kernel, owner_prop),
@@ -1504,7 +1541,7 @@ fn main() {
                             return None;
                         };
                         if let Some(h) = bound_to {
-                            self.pending_buffer_handles.insert(h);
+                            self.batch.pending_buffer_handles.insert(h);
                         }
                         bound.push((r.binding, Bound::Buffer(counter, 0, None)));
                     }
@@ -1513,7 +1550,8 @@ fn main() {
                             Some(PropertyValue::Buffer(h)) => Some(*h),
                             _ => None,
                         };
-                        let Some(b) = buf_handle.and_then(|h| self.buffers.get_mut(&h)) else {
+                        let Some(b) = buf_handle.and_then(|h| self.resources.buffers.get_mut(&h))
+                        else {
                             self.warn_once(
                                 super::WarnKey::NamedTwo(
                                     super::WarnKind::KernelBuf,
@@ -1533,7 +1571,7 @@ fn main() {
                         }
                         let gpu_buf = b.buffer.clone();
                         if let Some(h) = buf_handle {
-                            self.pending_buffer_handles.insert(h);
+                            self.batch.pending_buffer_handles.insert(h);
                         }
                         bound.push((r.binding, Bound::Buffer(gpu_buf, 0, None)));
                     }
@@ -1577,6 +1615,7 @@ fn main() {
                         if sample == "depth" {
                             let cube_slot = *dim == TextureDim::Cube;
                             let depth = self
+                                .resources
                                 .textures
                                 .get(&handle)
                                 .filter(|t| texture_dimension(t) == *dim)
@@ -1622,6 +1661,7 @@ fn main() {
                             _ => None,
                         };
                         let has = self
+                            .resources
                             .textures
                             .get(&handle)
                             .and_then(|t| t.texture.format().sample_type(None, None))
@@ -1636,17 +1676,18 @@ fn main() {
                         // since the last copy.
                         if wanted.is_none() && *dim == TextureDim::D2 {
                             let created = self.fill_depth_copy(handle);
-                            let dirty = self.textures.get(&handle).is_some_and(|t| {
+                            let dirty = self.resources.textures.get(&handle).is_some_and(|t| {
                                 t.format == 5 && t.depth_copy.is_some() && t.depth_copy_dirty
                             });
                             if created || dirty {
-                                self.depth_reads.remove(&handle);
-                                if !self.dispatch_fills.contains(&handle) {
-                                    self.dispatch_fills.push(handle);
+                                self.batch.depth_reads.remove(&handle);
+                                if !self.batch.dispatch_fills.contains(&handle) {
+                                    self.batch.dispatch_fills.push(handle);
                                 }
                             }
                         }
                         let actual = self
+                            .resources
                             .textures
                             .get(&handle)
                             .filter(|t| texture_dimension(t) == *dim);
@@ -1699,7 +1740,7 @@ fn main() {
                             _ => (0, 0),
                         };
                         self.mark_pending_texture(handle);
-                        let Some(t) = self.textures.get(&handle) else {
+                        let Some(t) = self.resources.textures.get(&handle) else {
                             self.warn_once(
                                 super::WarnKey::NamedTwo(
                                     super::WarnKind::KernelTex,
@@ -1758,22 +1799,22 @@ fn main() {
                         let texture = gpu.sampler_texture_names[resource_index].and_then(
                             |(tex_name, alt_name)| match Self::dispatch_value(
                                 properties,
-                                &self.globals,
-                                &self.globals_index,
+                                &self.shader_state.globals,
+                                &self.shader_state.globals_index,
                                 tex_name,
                             )
                             .or_else(|| {
                                 Self::dispatch_value(
                                     properties,
-                                    &self.globals,
-                                    &self.globals_index,
+                                    &self.shader_state.globals,
+                                    &self.shader_state.globals_index,
                                     alt_name,
                                 )
                             }) {
                                 Some(
                                     PropertyValue::Texture { handle, .. }
                                     | PropertyValue::Image { handle, .. },
-                                ) => self.textures.get(handle),
+                                ) => self.resources.textures.get(handle),
                                 _ => None,
                             },
                         );
@@ -1792,11 +1833,11 @@ fn main() {
                             let compare = super::resources::depth_comparison_mode(
                                 state,
                                 texture.is_none(),
-                                self.conventions.compute_depth_sampler_state
-                                    && self.stored_depth_reads,
+                                self.gpu.conventions.compute_depth_sampler_state
+                                    && self.gpu.stored_depth_reads,
                             );
-                            if self.conventions.compute_depth_sampler_state
-                                && !self.stored_depth_reads
+                            if self.gpu.conventions.compute_depth_sampler_state
+                                && !self.gpu.stored_depth_reads
                                 && state == Some(false)
                                 && texture.is_some()
                             {
@@ -1827,7 +1868,7 @@ fn main() {
             let indirect = match d.indirect {
                 None => None,
                 Some((args, offset)) => {
-                    if !self.indirect_execution {
+                    if !self.gpu.indirect_execution {
                         self.warn_once(
                             super::WarnKey::One(super::WarnKind::IndirectUnsupported, 1),
                             || {
@@ -1838,12 +1879,13 @@ fn main() {
                         return None;
                     }
                     let fits = self
+                        .resources
                         .buffers
                         .get(&args)
                         .map(|b| (b.buffer.clone(), offset as u64 + 12 <= b.size));
                     match fits {
                         Some((buffer, true)) if offset % 4 == 0 => {
-                            self.pending_buffer_handles.insert(args);
+                            self.batch.pending_buffer_handles.insert(args);
                             Some((buffer, offset as u64))
                         }
                         _ => {
@@ -1858,17 +1900,17 @@ fn main() {
                     }
                 }
             };
-            let bind_group = self.compute_bindings.group(
-                &self.device,
-                &mut self.pre_stage_uploads,
-                &mut self.pre_stage_copies,
+            let bind_group = self.shaders.compute_bindings.group(
+                &self.gpu.device,
+                &mut self.batch.pre_stage_uploads,
+                &mut self.batch.pre_stage_copies,
                 &gpu,
                 &bound,
                 properties,
-                &self.globals,
-                &self.globals_index,
-                self.conventions.reversed_z,
-                self.vulkan_strict_shadow_compare,
+                &self.shader_state.globals,
+                &self.shader_state.globals_index,
+                self.gpu.conventions.reversed_z,
+                self.gpu.vulkan_strict_shadow_compare,
             );
             Some(Op::Dispatch(DispatchOp {
                 pipeline: gpu.pipeline.clone(),
@@ -1877,7 +1919,7 @@ fn main() {
                 indirect,
             }))
         })();
-        self.compute_bindings.scratch = bound;
+        self.shaders.compute_bindings.scratch = bound;
         result
     }
 }
