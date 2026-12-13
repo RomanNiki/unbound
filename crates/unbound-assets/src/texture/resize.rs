@@ -312,6 +312,15 @@ fn online_processors() -> usize {
 /// vertical contributor has been accumulated, avoiding full-image float scratch buffers while
 /// preserving bit-exact float summation order.
 pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
+    mitchell_with_parallelism(image, width, height, true)
+}
+
+fn mitchell_with_parallelism(
+    image: &Image,
+    width: u32,
+    height: u32,
+    allow_parallel: bool,
+) -> Image {
     let (w, h) = (image.width as usize, image.height as usize);
     let (dw, dh) = (width as usize, height as usize);
     let bpp = image.format.bytes_per_pixel();
@@ -458,7 +467,7 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
 
     // Split `data` (top-down rows) into disjoint slices matching bottom-up bands:
     // bottom-up band `(start, count)` maps to top-down rows `dh - (start + count) .. dh - start`.
-    if bands.len() >= 2 && (w * h >= 512 * 512 || dw * dh >= 256 * 256) {
+    if allow_parallel && bands.len() >= 2 && (w * h >= 512 * 512 || dw * dh >= 256 * 256) {
         use rayon::prelude::*;
         let mut slices: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(bands.len());
         let mut rest = data.as_mut_slice();
@@ -532,9 +541,14 @@ mod tests {
             format: TextureFormat::Rgba8,
             data,
         };
-        let resized = mitchell(&src, 257, 259);
+        let resized = mitchell_with_parallelism(&src, 257, 259, true);
+        let serial = mitchell_with_parallelism(&src, 257, 259, false);
         assert_eq!((resized.width, resized.height), (257, 259));
         assert_eq!(resized.data.len(), 257 * 259 * 4);
+        assert_eq!(
+            resized.data, serial.data,
+            "parallel Mitchell band split must match serial path byte-for-byte"
+        );
         // Degenerate 1x1 target.
         let one = mitchell(&src, 1, 1);
         assert_eq!(one.data.len(), 4);

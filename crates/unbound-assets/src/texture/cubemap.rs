@@ -303,6 +303,14 @@ fn sphere_map(d: [f32; 3]) -> (f32, f32, bool) {
 /// counted from the top).
 fn project(image: &Image, face: usize, size: u32, mapping: Mapping) -> Image {
     use rayon::prelude::*;
+    if size == 0 {
+        return Image {
+            width: 0,
+            height: 0,
+            format: image.format,
+            data: Vec::new(),
+        };
+    }
     let (w, h) = (image.width as f32, image.height as f32);
     let bpp = image.format.bytes_per_pixel();
     let row_bytes = size as usize * bpp;

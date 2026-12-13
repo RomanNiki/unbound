@@ -6201,10 +6201,11 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
 
 /// Conservative fast check for `textures-needing-sprite-id`: returns `true` ONLY when a texture
 /// `.meta` is plainly valid YAML with a `TextureImporter:` section (no scripted importer,
-/// importer override, conflict markers, document separators, or tabs) and definitely does NOT
-/// match `SpriteImports.NeedsSpriteId` (`textureType == 8 && spriteMode == 1 && empty spriteID`).
-/// Any missing, ambiguous, overridden, or unusual `.meta` returns `false` so managed
-/// `SpriteImports.Imported` inspects it via `load_importer_settings` with identical diagnostics.
+/// importer override, conflict markers, document separators, tabs, duplicate keys, multiline
+/// scalars, or malformed lines) and definitely does NOT match `SpriteImports.NeedsSpriteId`
+/// (`textureType == 8 && spriteMode == 1 && empty spriteID`). Any missing, ambiguous,
+/// overridden, or unusual `.meta` returns `false` so managed `SpriteImports.Imported` inspects
+/// it via `load_importer_settings` with identical diagnostics.
 fn texture_meta_definitely_no_sprite_id(meta: &str) -> bool {
     if meta.is_empty() || meta.contains('\t') || meta.contains("<<<<<<<") || meta.contains("---") {
         return false;
@@ -6213,8 +6214,10 @@ fn texture_meta_definitely_no_sprite_id(meta: &str) -> bool {
     let mut in_texture = false;
     let mut saw_texture = false;
     let mut in_sprite_sheet = false;
+    let mut saw_sprite_sheet = false;
     let mut texture_type: Option<i64> = None;
     let mut sprite_mode: Option<i64> = None;
+    let mut saw_sprite_id = false;
     let mut sprite_id_non_empty = false;
 
     for raw in meta.lines() {
@@ -6225,6 +6228,51 @@ fn texture_meta_definitely_no_sprite_id(meta: &str) -> bool {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let trimmed_start = line.trim_start_matches(' ');
+        if trimmed_start.starts_with('#') {
+            continue;
+        }
+        // Reject lines that aren't standard YAML mapping or sequence entries (catches multiline
+        // scalars and malformed trailing lines so load_importer_settings emits its warning).
+        let is_seq_item = trimmed_start == "-" || trimmed_start.starts_with("- ");
+        let colon = line.find(':');
+        if !is_seq_item && colon.is_none() {
+            return false;
+        }
+        // Reject unclosed quotes and block-scalar indicators so multiline strings cannot spoof
+        // or hide keys.
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut prev_backslash = false;
+        for b in line.bytes() {
+            if in_double {
+                if prev_backslash {
+                    prev_backslash = false;
+                } else if b == b'\\' {
+                    prev_backslash = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+            } else if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+            } else if b == b'"' {
+                in_double = true;
+            } else if b == b'\'' {
+                in_single = true;
+            }
+        }
+        if in_single || in_double {
+            return false;
+        }
+        if let Some(pos) = colon {
+            let rhs = line[pos + 1..].trim();
+            if matches!(rhs, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                return false;
+            }
+        }
+
         if !line.starts_with(' ') {
             in_sprite_sheet = false;
             let trimmed = line.trim_end();
@@ -6256,21 +6304,35 @@ fn texture_meta_definitely_no_sprite_id(meta: &str) -> bool {
         if !line.starts_with("   ") {
             in_sprite_sheet = false;
             if let Some(v) = line.strip_prefix("  textureType:") {
+                if texture_type.is_some() {
+                    return false;
+                }
                 let Ok(n) = v.trim().parse::<i64>() else {
                     return false;
                 };
                 texture_type = Some(n);
             } else if let Some(v) = line.strip_prefix("  spriteMode:") {
+                if sprite_mode.is_some() {
+                    return false;
+                }
                 let Ok(n) = v.trim().parse::<i64>() else {
                     return false;
                 };
                 sprite_mode = Some(n);
             } else if line.trim_end() == "  spriteSheet:" {
+                if saw_sprite_sheet {
+                    return false;
+                }
+                saw_sprite_sheet = true;
                 in_sprite_sheet = true;
             } else if line.starts_with("  spriteSheet:") {
                 return false;
             }
         } else if in_sprite_sheet && let Some(v) = line.strip_prefix("    spriteID:") {
+            if saw_sprite_id {
+                return false;
+            }
+            saw_sprite_id = true;
             let val = v.trim();
             let unquoted = val
                 .strip_prefix('\'')
@@ -10875,5 +10937,23 @@ mod tests {
 
         let missing_guid = "fileFormatVersion: 2\nTextureImporter:\n  textureType: 0\n";
         assert!(!super::texture_meta_definitely_no_sprite_id(missing_guid));
+
+        let dup_sprite_id = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spriteSheet:\n    spriteID: 5e97eb03825dee720800000000000000\n    spriteID: \n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(dup_sprite_id));
+
+        let dup_texture_type = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 0\n  textureType: 8\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(
+            dup_texture_type
+        ));
+
+        let multiline_quote = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  userData: \"line1\n  textureType: 0\"\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(
+            multiline_quote
+        ));
+
+        let trailing_malformed = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 0\nmalformed_no_colon\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(
+            trailing_malformed
+        ));
     }
 }

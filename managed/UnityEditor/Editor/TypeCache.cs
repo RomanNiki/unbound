@@ -23,6 +23,7 @@ namespace UnityEditor
         static Type[][] s_DomainAssemblyTypes;
         static HashSet<Assembly> s_GameAssemblies;
         static Dictionary<string, List<Assembly>> s_DirectReferencers;
+        static List<Assembly> s_UnprunableAssemblies;
         static Dictionary<string, HashSet<Assembly>> s_TransitiveReferencers;
 
         static void ResetDomainStateUnlocked()
@@ -35,6 +36,7 @@ namespace UnityEditor
             s_DomainAssemblyTypes = null;
             s_GameAssemblies = null;
             s_DirectReferencers = null;
+            s_UnprunableAssemblies = null;
             s_TransitiveReferencers = null;
         }
 
@@ -84,7 +86,7 @@ namespace UnityEditor
             s_DomainAssemblies = list.ToArray();
             s_DomainAssemblyTypes = new Type[s_DomainAssemblies.Length][];
             s_GameAssemblies = gameSet;
-            s_TransitiveReferencers = new Dictionary<string, HashSet<Assembly>>(StringComparer.Ordinal);
+            s_TransitiveReferencers = new Dictionary<string, HashSet<Assembly>>(StringComparer.OrdinalIgnoreCase);
         }
 
         static HashSet<Assembly> TransitiveReferencersUnlocked(Type key)
@@ -97,12 +99,17 @@ namespace UnityEditor
 
             if (s_DirectReferencers == null)
             {
-                var direct = new Dictionary<string, List<Assembly>>(StringComparer.Ordinal);
+                var direct = new Dictionary<string, List<Assembly>>(StringComparer.OrdinalIgnoreCase);
+                List<Assembly> unprunable = null;
                 foreach (var a in s_DomainAssemblies)
                 {
                     AssemblyName[] refs;
                     try { refs = a.GetReferencedAssemblies(); }
-                    catch (Exception) { continue; }
+                    catch (Exception)
+                    {
+                        (unprunable ??= new List<Assembly>()).Add(a);
+                        continue;
+                    }
                     for (int r = 0; r < refs.Length; r++)
                     {
                         var refName = refs[r].Name;
@@ -113,15 +120,21 @@ namespace UnityEditor
                     }
                 }
                 s_DirectReferencers = direct;
+                s_UnprunableAssemblies = unprunable;
             }
 
             var reached = new HashSet<Assembly>();
             var queue = new Queue<string>();
-            var visitedNames = new HashSet<string>(StringComparer.Ordinal);
+            var visitedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (visitedNames.Add(keyName)) queue.Enqueue(keyName);
             foreach (var a in s_DomainAssemblies)
-                if (a == key.Assembly || string.Equals(a.GetName().Name, keyName, StringComparison.Ordinal))
+                if (a == key.Assembly || string.Equals(a.GetName().Name, keyName, StringComparison.OrdinalIgnoreCase))
                     reached.Add(a);
+            if (s_UnprunableAssemblies != null)
+            {
+                for (int i = 0; i < s_UnprunableAssemblies.Count; i++)
+                    reached.Add(s_UnprunableAssemblies[i]);
+            }
             while (queue.Count > 0)
             {
                 var name = queue.Dequeue();

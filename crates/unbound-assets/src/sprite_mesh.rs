@@ -999,33 +999,6 @@ fn segment_crosses(p: [f32; 2], q: [f32; 2], a: [f32; 2], b: [f32; 2]) -> bool {
     if p == a || q == b || b == p || a == q {
         return false;
     }
-    // Fast AABB rejection before double-precision intersection math.
-    let (pmin_x, pmax_x) = if p[0] <= q[0] {
-        (p[0], q[0])
-    } else {
-        (q[0], p[0])
-    };
-    let (amin_x, amax_x) = if a[0] <= b[0] {
-        (a[0], b[0])
-    } else {
-        (b[0], a[0])
-    };
-    if pmax_x < amin_x || amax_x < pmin_x {
-        return false;
-    }
-    let (pmin_y, pmax_y) = if p[1] <= q[1] {
-        (p[1], q[1])
-    } else {
-        (q[1], p[1])
-    };
-    let (amin_y, amax_y) = if a[1] <= b[1] {
-        (a[1], b[1])
-    } else {
-        (b[1], a[1])
-    };
-    if pmax_y < amin_y || amax_y < pmin_y {
-        return false;
-    }
     let qx = q[0] - p[0];
     let qy = q[1] - p[1];
     let bx = b[0] - a[0];
@@ -1232,9 +1205,16 @@ impl EdgeGrid {
                 return true;
             }
         }
-        for cy in cb[1]..=cb[3] {
+        // Pad query bounds by 1 cell so near-touching f32 segments straddling a cell boundary
+        // (where f32 cross-product rounding can still yield ua == 1.0) are always tested.
+        let max_c = (self.dim - 1) as u8;
+        let x0 = cb[0].saturating_sub(1);
+        let y0 = cb[1].saturating_sub(1);
+        let x1 = (cb[2] + 1).min(max_c);
+        let y1 = (cb[3] + 1).min(max_c);
+        for cy in y0..=y1 {
             let row = cy as usize * self.dim;
-            for cx in cb[0]..=cb[2] {
+            for cx in x0..=x1 {
                 for &u32_id in &self.cells[row + cx as usize] {
                     let u = u32_id as usize;
                     if self.visited[u] == epoch {
@@ -2469,5 +2449,36 @@ mod tests {
             1,
         );
         assert_eq!(shape.paths.len(), 64);
+    }
+
+    #[test]
+    fn segment_crosses_and_edge_grid_match_reference_on_near_touching_f32_segments() {
+        // Disjoint AABBs separated by 1 ULP in x where f32 cross-product rounds ua to 1.0.
+        let p = [17.486631f32, 68.22981];
+        let q = [426.37366f32, 351.68585];
+        let a = [426.3737f32, 302.60114];
+        let b = [426.37372f32, 389.53564];
+        assert!(segment_crosses(p, q, a, b));
+
+        // Place p->q in cell 15 and a->b in cell 16 across an exact cell boundary (min_x=0, span=512 -> cell=16).
+        let boundary = 256.0f32;
+        let p2 = [17.486631f32 - (426.37366 - boundary), 68.22981];
+        let q2 = [boundary.next_down(), 351.68585];
+        let a2 = [boundary, 302.60114];
+        let b2 = [boundary.next_up(), 389.53564];
+        let mk = |pt: [f32; 2]| Vertex {
+            p: pt,
+            n: [0.0; 2],
+            s: 0,
+            w: 0.0,
+            cost: 0.0,
+            t: 0.0,
+        };
+        let verts = vec![mk(p2), mk(q2), mk([0.0, 512.0])];
+        let next = [1usize, 2, 0];
+        let alive = [true, true, true];
+        let mut grid = EdgeGrid::new(&verts, &next, [0.0, 0.0, 512.0, 512.0]);
+        let expected = self_intersect_ring(&verts, &next, &alive, a2, b2);
+        assert_eq!(grid.self_intersect(a2, b2, &verts, &next, &alive), expected);
     }
 }

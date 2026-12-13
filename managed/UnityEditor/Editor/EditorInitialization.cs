@@ -319,8 +319,7 @@ namespace UnityEditor
                 EditStartupDomainReload.Reload();
                 return false;
             }
-            var scan = GetOrCollectScan();
-            if (!AssetPostprocessing.HasProjectOpenedCallbacks(start))
+            if (!HasProjectOpenedCallbacksForIsolatedStart(start))
             {
                 if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
                 ProjectImports.CommitStart();
@@ -330,38 +329,7 @@ namespace UnityEditor
             bool abortedForCompile = false;
             try
             {
-                EditorSession.AsEditMode(() =>
-                {
-                    AssetPostprocessing.ForgetOrder();
-                    Unbound.Runtime.ScriptedImports.RegisterExtensions(
-                        rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly,
-                        scannedGameImporters: scan.ScriptedImporterTypes);
-                    s_ExtensionsRegistered = true;
-                    MainView.Open();
-                    DomainLoading = true;
-                    try
-                    {
-                        RunInitializeOnLoad(scan);
-                        foreach (var method in scan.InitializeOnLoadMethods) Invoke(method);
-                        foreach (var m in scan.DidReloadScripts) Invoke(m.Method);
-                    }
-                    finally { DomainLoading = false; }
-                    UnityEditor.AssemblyReloadEvents.RaiseAfter();
-                    if (TryAbortForStartupCompile())
-                    {
-                        abortedForCompile = true;
-                        return;
-                    }
-                    HierarchyPostprocessing.Announce();
-                    var deferred = RunDeferredImports();
-                    if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
-                    ProjectOpened(start, deferred);
-                    if (TryAbortForStartupCompile())
-                    {
-                        abortedForCompile = true;
-                        return;
-                    }
-                });
+                abortedForCompile = ExecuteIsolatedEditStartupImportBody(start);
                 if (abortedForCompile || PlayerLoopDriver.QuitRequested)
                 {
                     EditorSession.IsPlaying = false;
@@ -375,6 +343,53 @@ namespace UnityEditor
                 if (!abortedForCompile && !PlayerLoopDriver.QuitRequested && GameDomain.CanReloadCollectible)
                     EditStartupDomainReload.Reload();
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool HasProjectOpenedCallbacksForIsolatedStart(ProjectImports.Changes start)
+        {
+            GetOrCollectScan();
+            return AssetPostprocessing.HasProjectOpenedCallbacks(start);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool ExecuteIsolatedEditStartupImportBody(ProjectImports.Changes start)
+        {
+            bool abortedForCompile = false;
+            EditorSession.AsEditMode(() =>
+            {
+                AssetPostprocessing.ForgetOrder();
+                var scan = GetOrCollectScan();
+                Unbound.Runtime.ScriptedImports.RegisterExtensions(
+                    rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly,
+                    scannedGameImporters: scan.ScriptedImporterTypes);
+                s_ExtensionsRegistered = true;
+                MainView.Open();
+                DomainLoading = true;
+                try
+                {
+                    RunInitializeOnLoad(scan);
+                    foreach (var method in scan.InitializeOnLoadMethods) Invoke(method);
+                    foreach (var m in scan.DidReloadScripts) Invoke(m.Method);
+                }
+                finally { DomainLoading = false; }
+                UnityEditor.AssemblyReloadEvents.RaiseAfter();
+                if (TryAbortForStartupCompile())
+                {
+                    abortedForCompile = true;
+                    return;
+                }
+                HierarchyPostprocessing.Announce();
+                var deferred = RunDeferredImports();
+                if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
+                ProjectOpened(start, deferred);
+                if (TryAbortForStartupCompile())
+                {
+                    abortedForCompile = true;
+                    return;
+                }
+            });
+            return abortedForCompile;
         }
 
         static void RunInitializeOnLoad(DomainCallbackScan scan)

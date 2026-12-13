@@ -171,6 +171,85 @@ namespace O083Probe
         }
 
         [Fact]
+        public void RunIsolatedEditStartupImportForStartUnloadsCollectibleDomainWithAndWithoutCallbacks()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-o083-iso-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+                GameDomain.ImageFilter = null;
+
+                // 1) Without OnPostprocessAllAssets callbacks (early reload branch).
+                var noCbName = "O083IsoNoCb_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var noCbDll = CompileAssembly(tempDir, noCbName, "namespace O083Iso { public class Plain { } }", Array.Empty<string>());
+                GameDomain.Load(new List<GameAssembly>
+                {
+                    new GameAssembly { Name = noCbName, Dll = noCbDll, Editor = true, Sources = new[] { "Assets/Editor/Plain.cs" } },
+                }, facadeDir: null, collectible: true);
+                var weakNoCb = TrackCurrentDomainContext();
+                Assert.False(EditorInitialization.RunIsolatedEditStartupImportForStart(new ProjectImports.Changes()));
+                Assert.True(WaitForWeakUnload(weakNoCb), "Collectible ALC leaked on RunIsolatedEditStartupImportForStart early-reload path");
+
+                // 2) With OnPostprocessAllAssets callback (AsEditMode + finally reload branch).
+                var withCbName = "O083IsoWithCb_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var withCbDll = CompileAssembly(tempDir, withCbName, @"
+using UnityEditor;
+namespace O083Iso
+{
+    public sealed class IsoPostprocessor : AssetPostprocessor
+    {
+        static void OnPostprocessAllAssets(string[] a, string[] b, string[] c, string[] d, bool reload) { }
+    }
+}
+", Array.Empty<string>());
+                GameDomain.Load(new List<GameAssembly>
+                {
+                    new GameAssembly { Name = withCbName, Dll = withCbDll, Editor = true, Sources = new[] { "Assets/Editor/IsoPost.cs" } },
+                }, facadeDir: null, collectible: true);
+                var weakWithCb = TrackCurrentDomainContext();
+                Assert.False(EditorInitialization.RunIsolatedEditStartupImportForStart(new ProjectImports.Changes()));
+                Assert.True(WaitForWeakUnload(weakWithCb), "Collectible ALC leaked on RunIsolatedEditStartupImportForStart callback path");
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                GameDomain.ImageFilter = prevFilter;
+                GameDomain.Load(new List<GameAssembly>(), facadeDir: null, collectible: false);
+                TypeCache.Clear();
+                EditorInitialization.ClearDomainCaches();
+                AssetPostprocessing.ClearDomainCaches();
+                ScriptedImports.ClearDomainCache();
+                ProjectImports.ResetForTests();
+                try { Directory.Delete(tempDir, true); } catch (Exception) { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference TrackCurrentDomainContext()
+        {
+            var asm = GameDomain.Assemblies()[0];
+            return new WeakReference(System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm));
+        }
+
+        static bool WaitForWeakUnload(WeakReference weak)
+        {
+            for (int i = 0; i < 12 && weak.IsAlive; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+            return !weak.IsAlive;
+        }
+
+        [Fact]
         public void PluginPathExtensionCheckIsCaseInsensitiveAndMatchesExpectedExtensions()
         {
             Assert.True(PluginImporter.IsPluginPath("Assets/Plugins/Foo.DLL"));

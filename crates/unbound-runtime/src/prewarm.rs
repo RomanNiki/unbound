@@ -942,16 +942,12 @@ impl<'a> PrewarmEngine<'a> {
             let mut master_atlases = master_atlases;
             let mut variant_atlases = variant_atlases;
             let sort_lpt = |paths: &mut [String]| {
-                paths.sort_unstable_by(|a, b| {
-                    let sa = db
-                        .by_path(a)
-                        .and_then(|asset| std::fs::metadata(&asset.file).ok())
-                        .map_or(0, |m| m.len());
-                    let sb = db
-                        .by_path(b)
-                        .and_then(|asset| std::fs::metadata(&asset.file).ok())
-                        .map_or(0, |m| m.len());
-                    sb.cmp(&sa)
+                paths.sort_by_cached_key(|p| {
+                    std::cmp::Reverse(
+                        db.by_path(p)
+                            .and_then(|asset| std::fs::metadata(&asset.file).ok())
+                            .map_or(0, |m| m.len()),
+                    )
                 });
             };
             sort_lpt(&mut master_atlases);
