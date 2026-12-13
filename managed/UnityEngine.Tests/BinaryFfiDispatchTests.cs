@@ -121,11 +121,31 @@ namespace Unbound.Tests
             return 0;
         }
 
+        static string s_LastBinaryMethod;
+        static string s_LastBinaryReq;
+        static byte[] s_LastBinaryBlob;
+        static ulong s_NextBundleId;
+
         [UnmanagedCallersOnly]
         static int CallBinary(byte* method, int methodLen, byte* req, int reqLen, byte* blob, long blobLen,
             NativeBuffer* outJson, NativeBuffer* outBlob)
         {
+            s_LastBinaryMethod = Encoding.UTF8.GetString(method, methodLen);
+            s_LastBinaryReq = Encoding.UTF8.GetString(req, reqLen);
             var payload = new ReadOnlySpan<byte>(blob, (int)blobLen).ToArray();
+            s_LastBinaryBlob = payload;
+            if (s_LastBinaryMethod == "bundle-open")
+            {
+                string bundleJson = JsonSerializer.Serialize(new
+                {
+                    id = ++s_NextBundleId,
+                    files = Array.Empty<object>(),
+                    unityVersion = "6000.0.71f1",
+                });
+                *outJson = AllocCopy(Encoding.UTF8.GetBytes(bundleJson));
+                *outBlob = default;
+                return 0;
+            }
             string json = JsonSerializer.Serialize(new { echo = new { offset = 0, len = payload.Length } });
             *outJson = AllocCopy(Encoding.UTF8.GetBytes(json));
             *outBlob = AllocCopy(payload);
@@ -169,6 +189,28 @@ namespace Unbound.Tests
             Assert.Equal(src, Native.ReadBlobSlice(b64Doc.RootElement, null));
 
             Assert.Equal(0, s_LegacyCallCount);
+
+            // AssetBundle.LoadFromMemory and LoadFromStream use binary FFI directly (no Base64).
+            byte[] unityFsHeader = { 0x55, 0x6e, 0x69, 0x74, 0x79, 0x46, 0x53, 0x00, 11, 22, 33 };
+            var memBundle = AssetBundle.LoadFromMemory(unityFsHeader, 12345u);
+            Assert.NotNull(memBundle);
+            Assert.Equal("bundle-open", s_LastBinaryMethod);
+            Assert.Equal(unityFsHeader, s_LastBinaryBlob);
+            using (var openDoc = JsonDocument.Parse(s_LastBinaryReq))
+            {
+                Assert.Equal(12345u, openDoc.RootElement.GetProperty("crc").GetUInt32());
+                Assert.False(openDoc.RootElement.TryGetProperty("data", out _));
+            }
+            memBundle.Unload(false);
+
+            using var ms = new System.IO.MemoryStream(unityFsHeader);
+            var streamBundle = AssetBundle.LoadFromStream(ms, 67890u);
+            Assert.NotNull(streamBundle);
+            Assert.Equal("bundle-open", s_LastBinaryMethod);
+            Assert.Equal(unityFsHeader, s_LastBinaryBlob);
+            using (var openDoc = JsonDocument.Parse(s_LastBinaryReq))
+                Assert.Equal(67890u, openDoc.RootElement.GetProperty("crc").GetUInt32());
+            streamBundle.Unload(false);
         }
     }
 }

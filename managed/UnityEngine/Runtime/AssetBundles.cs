@@ -79,8 +79,12 @@ namespace UnityEngine
             return OpenBytes(binary, crc, LoadErrors.Memory);
         }
 
-        static AssetBundle OpenBytes(byte[] binary, uint crc, string description) =>
-            Open($"{{\"data\":\"{Convert.ToBase64String(binary)}\",\"crc\":{crc}}}", description);
+        static AssetBundle OpenBytes(ReadOnlySpan<byte> binary, uint crc, string description)
+        {
+            if (Native.HasCallBinary)
+                return OpenBinary($"{{\"crc\":{crc}}}", binary, description);
+            return Open($"{{\"data\":\"{Convert.ToBase64String(binary)}\",\"crc\":{crc}}}", description);
+        }
 
         public static AssetBundle LoadFromStream(Stream stream) => LoadFromStream(stream, 0, 0);
         public static AssetBundle LoadFromStream(Stream stream, uint crc) => LoadFromStream(stream, crc, 0);
@@ -97,9 +101,18 @@ namespace UnityEngine
         internal static AssetBundle LoadFromStreamInternal(Stream stream, uint crc, uint managedReadBufferSize)
         {
             ValidateLoadFromStream(stream);
-            using var memory = new MemoryStream();
+            int initialCapacity = 0;
+            if (stream.CanSeek)
+            {
+                long remaining = stream.Length - stream.Position;
+                if (remaining > 0 && remaining <= int.MaxValue)
+                    initialCapacity = (int)remaining;
+            }
+            using var memory = initialCapacity > 0 ? new MemoryStream(initialCapacity) : new MemoryStream();
             stream.CopyTo(memory);
-            var binary = memory.ToArray();
+            ReadOnlySpan<byte> binary = memory.TryGetBuffer(out var seg)
+                ? new ReadOnlySpan<byte>(seg.Array, seg.Offset, seg.Count)
+                : memory.ToArray();
             if (!LoadErrors.IsArchive(binary))
             {
                 // A stream is read as an archive file without a path.
@@ -201,6 +214,29 @@ namespace UnityEngine
             return FromOpened(info, description, out _);
         }
 
+        static AssetBundle OpenBinary(string request, ReadOnlySpan<byte> blob, string description)
+        {
+            JsonElement info;
+            try
+            {
+                info = JsonDocument.Parse(Native.CallBinary("bundle-open", request, blob, out _)).RootElement;
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"Failed to read data for the AssetBundle '{description}'. ({e.Message})");
+                return null;
+            }
+            return FromOpened(info, description, out _);
+        }
+
+        static bool HasSharedFile(List<string> a, List<string> b)
+        {
+            for (int i = 0; i < a.Count; i++)
+                for (int j = 0; j < b.Count; j++)
+                    if (string.Equals(a[i], b[j], StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         /// <summary>The AssetBundle of an archive the native side has opened (`bundle-open`'s
         /// answer). Null, with the reason logged and given in <paramref name="error"/>, when
         /// another bundle of the same files is loaded or its contents do not read; the archive is
@@ -214,7 +250,7 @@ namespace UnityEngine
                 if (f.GetProperty("serialized").GetBoolean()) files.Add(f.GetProperty("path").GetString());
             // Another bundle of the same files is loaded: Unity refuses.
             foreach (var other in s_Loaded)
-                if (other.m_Files.Intersect(files).Any())
+                if (HasSharedFile(other.m_Files, files))
                 {
                     Native.Call("bundle-close", $"{{\"id\":{id}}}");
                     error = $"The AssetBundle '{description}' can't be loaded because another AssetBundle with the same files is already loaded.";

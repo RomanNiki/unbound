@@ -1,17 +1,20 @@
-//! Loaded AssetBundles (AssetBundle.LoadFromFile / LoadFromMemory): the archives decompressed in
-//! memory by id until the managed side unloads them; their serialized files' documents load through
-//! [`crate::state::load_documents`] with the key `bundle:<id>/<file>`, their clips' audio through
-//! [`crate::state::import_audio`] with the key `bundle:<id>/<stream>:<offset>:<size>:<sound>`.
+//! Loaded AssetBundles (AssetBundle.LoadFromFile / LoadFromMemory): opened archives held by id
+//! until the managed side unloads them (`Archive` keeps chunked LZ4/uncompressed bundles lazy when
+//! `crc == 0`, and shares a single contiguous buffer across files when eager); their serialized
+//! files' documents load through [`crate::state::load_documents`] with the key `bundle:<id>/<file>`,
+//! their clips' audio through [`crate::state::import_audio`] with the key
+//! `bundle:<id>/<stream>:<offset>:<size>:<sound>`.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use unbound_assets::bundle::Bundle;
+use unbound_assets::bundle::Archive;
 
-fn bundles() -> &'static Mutex<HashMap<u64, Arc<Bundle>>> {
-    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<Bundle>>>> = OnceLock::new();
+fn bundles() -> &'static Mutex<HashMap<u64, Arc<Archive>>> {
+    static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<Archive>>>> = OnceLock::new();
     BUNDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -20,29 +23,40 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Opens an archive from its bytes: its id and files (path, whether serialized). A nonzero `crc` is
-/// checked against its uncompressed content first ([`Bundle::parse_with_crc`]): a mismatch fails
-/// before anything is registered.
-pub fn open(data: &[u8], crc: u32) -> Result<String> {
-    let bundle = Bundle::parse_with_crc(data, crc)?;
-    let files: Vec<_> = bundle
-        .files
+fn register_archive(archive: Archive) -> String {
+    let files: Vec<_> = archive
+        .nodes
         .iter()
-        .map(|f| json!({ "path": f.path, "serialized": f.flags & unbound_assets::bundle::NODE_SERIALIZED != 0 }))
+        .map(|f| {
+            json!({
+                "path": f.path,
+                "serialized": f.flags & unbound_assets::bundle::NODE_SERIALIZED != 0
+            })
+        })
         .collect();
     let id = next_id();
-    let version = bundle.unity_version.clone();
-    bundles().lock().unwrap().insert(id, Arc::new(bundle));
-    Ok(json!({ "id": id, "files": files, "unityVersion": version }).to_string())
+    let version = archive.unity_version.clone();
+    bundles().lock().unwrap().insert(id, Arc::new(archive));
+    json!({ "id": id, "files": files, "unityVersion": version }).to_string()
+}
+
+/// Opens an archive from its bytes: its id and files (path, whether serialized). A nonzero `crc` is
+/// checked against its uncompressed content first ([`Archive::open_slice`]): a mismatch fails
+/// before anything is registered.
+pub fn open(data: &[u8], crc: u32) -> Result<String> {
+    let archive = Archive::open_slice(data, crc)?;
+    Ok(register_archive(archive))
+}
+
+/// Opens an archive from owned bytes without copying when lazy chunked storage is selected.
+pub fn open_owned(data: Vec<u8>, crc: u32) -> Result<String> {
+    let archive = Archive::open_bytes(Arc::from(data), crc)?;
+    Ok(register_archive(archive))
 }
 
 pub fn open_file(path: &str, offset: u64, crc: u32) -> Result<String> {
-    let data =
-        std::fs::read(path).with_context(|| format!("Unable to open archive file: {path}"))?;
-    let data = data
-        .get(offset as usize..)
-        .context("the offset lies past the file's end")?;
-    open(data, crc)
+    let archive = Archive::open_file(Path::new(path), offset, crc)?;
+    Ok(register_archive(archive))
 }
 
 pub fn close(id: u64) {
@@ -90,12 +104,13 @@ pub fn audio(key: &str) -> Result<unbound_assets::fsb5::Decoded> {
         .with_context(|| {
             format!("the bundle has no audio data at {stream}:{offset} ({size} bytes)")
         })?;
-    unbound_assets::fsb5::decode(bytes, sound.parse()?)
+    unbound_assets::fsb5::decode(&bytes, sound.parse()?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unbound_assets::bundle::Bundle;
 
     /// A mismatching CRC leaves no archive of those files loaded; the matching one registers it.
     #[test]
@@ -123,7 +138,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|b| b.files.iter().any(|f| names.contains(&f.path)))
+                .filter(|b| b.nodes.iter().any(|f| names.contains(&f.path)))
                 .count()
         };
         assert_eq!(loaded(), 0);
@@ -147,14 +162,14 @@ mod tests {
         let id = next_id();
         bundles().lock().unwrap().insert(
             id,
-            Arc::new(Bundle {
+            Arc::new(Archive::from_bundle(Bundle {
                 unity_version: "6000.0.71f1".to_string(),
                 files: vec![unbound_assets::bundle::BundleFile {
                     path: "tracker.resS".to_string(),
                     flags: 0,
                     data: xm,
                 }],
-            }),
+            })),
         );
         let result = audio(&format!("bundle:{id}/tracker.resS:0:{len}:0"));
         close(id);

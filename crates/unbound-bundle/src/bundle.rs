@@ -4,6 +4,12 @@
 //! (`bundle:CAB-…` for another bundle file, the built-in files' GUIDs), textures with their pixels
 //! inline and block-compressed formats decoded to RGBA32.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
 use anyhow::{Context, Result, bail};
 use unbound_yaml::{Map, Value};
 
@@ -65,29 +71,161 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decompresses a block by its compression (the low six flag bits: 0 none, 1 LZMA, 2 LZ4, 3 LZ4HC).
-fn decompress(data: &[u8], compression: u32, size: usize) -> Result<Vec<u8>> {
-    match compression {
-        0 => Ok(data.to_vec()),
-        1 => {
-            // Properties and dictionary size (5 bytes), then the stream; the size is known.
-            let mut out = Vec::with_capacity(size);
-            let options = lzma_rs::decompress::Options {
-                unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(size as u64)),
-                ..Default::default()
-            };
-            lzma_rs::lzma_decompress_with_options(
-                &mut std::io::Cursor::new(data),
-                &mut out,
-                &options,
-            )
+/// Decompresses an LZMA1 UnityFS block (`[5-byte props][raw stream]`) directly into `dst`.
+#[cfg(feature = "native-lzma")]
+fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
+    use liblzma::stream::{Action, Status, Stream};
+
+    if data.len() < 5 {
+        bail!("an LZMA block does not decompress: truncated properties header");
+    }
+    let mut header = [0u8; 13];
+    header[..5].copy_from_slice(&data[..5]);
+    header[5..13].copy_from_slice(&(dst.len() as u64).to_le_bytes());
+
+    let mut stream = Stream::new_lzma_decoder(u64::MAX)
+        .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+
+    let mut hdr_pos = 0usize;
+    let mut out_pos = 0usize;
+    let mut dummy = [0u8; 1];
+    while hdr_pos < header.len() {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let out_slice: &mut [u8] = if dst.is_empty() {
+            &mut dummy
+        } else {
+            &mut dst[out_pos..]
+        };
+        let status = stream
+            .process(&header[hdr_pos..], out_slice, Action::Run)
             .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
-            Ok(out)
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        hdr_pos += consumed;
+        out_pos += produced;
+        if status == Status::StreamEnd {
+            if out_pos == dst.len() {
+                return Ok(());
+            }
+            break;
         }
-        2 | 3 => lz4_flex::block::decompress(data, size)
-            .map_err(|e| anyhow::anyhow!("an LZ4 block does not decompress: {e}")),
+        if consumed == 0 && produced == 0 {
+            bail!("an LZMA block does not decompress: stalled reading header");
+        }
+    }
+    if dst.is_empty() {
+        return Ok(());
+    }
+
+    let payload = &data[5..];
+    let mut in_pos = 0usize;
+    loop {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let action = if in_pos >= payload.len() {
+            Action::Finish
+        } else {
+            Action::Run
+        };
+        let status = stream
+            .process(&payload[in_pos..], &mut dst[out_pos..], action)
+            .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        in_pos += consumed;
+        out_pos += produced;
+        if status == Status::StreamEnd {
+            break;
+        }
+        if out_pos == dst.len() {
+            if consumed == 0 {
+                break;
+            }
+            continue;
+        }
+        if consumed == 0 && produced == 0 {
+            bail!(
+                "an LZMA block does not decompress: truncated stream ({out_pos} of {} bytes decoded)",
+                dst.len()
+            );
+        }
+    }
+    if out_pos != dst.len() {
+        bail!(
+            "an LZMA block does not decompress: expected {} bytes, got {out_pos}",
+            dst.len()
+        );
+    }
+    Ok(())
+}
+
+/// Pure-Rust LZMA1 UnityFS block fallback when `native-lzma` is disabled (lightweight/mobile builds).
+#[cfg(not(feature = "native-lzma"))]
+fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
+    let mut out = Vec::with_capacity(dst.len());
+    let options = lzma_rs::decompress::Options {
+        unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(dst.len() as u64)),
+        ..Default::default()
+    };
+    lzma_rs::lzma_decompress_with_options(&mut std::io::Cursor::new(data), &mut out, &options)
+        .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+    if out.len() != dst.len() {
+        bail!(
+            "an LZMA block does not decompress: expected {} bytes, got {}",
+            dst.len(),
+            out.len()
+        );
+    }
+    dst.copy_from_slice(&out);
+    Ok(())
+}
+
+/// Decompresses a block by its compression (the low six flag bits: 0 none, 1 LZMA, 2 LZ4, 3 LZ4HC)
+/// directly into `dst` (which must have length equal to the block's uncompressed size).
+fn decompress_into(data: &[u8], compression: u32, dst: &mut [u8]) -> Result<()> {
+    match compression {
+        0 => {
+            if data.len() != dst.len() {
+                bail!(
+                    "an uncompressed block has {} stored bytes, expected {}",
+                    data.len(),
+                    dst.len()
+                );
+            }
+            dst.copy_from_slice(data);
+            Ok(())
+        }
+        1 => decompress_lzma_into(data, dst),
+        2 | 3 => {
+            let written = lz4_flex::block::decompress_into(data, dst)
+                .map_err(|e| anyhow::anyhow!("an LZ4 block does not decompress: {e}"))?;
+            if written != dst.len() {
+                bail!(
+                    "an LZ4 block decompressed to {written} bytes, expected {}",
+                    dst.len()
+                );
+            }
+            Ok(())
+        }
         other => bail!("blocks compressed with method {other} are not supported"),
     }
+}
+
+/// Decompresses a block into a newly allocated `Vec<u8>`.
+fn decompress(data: &[u8], compression: u32, size: usize) -> Result<Vec<u8>> {
+    if compression == 0 {
+        if data.len() != size {
+            bail!(
+                "an uncompressed block has {} stored bytes, expected {size}",
+                data.len()
+            );
+        }
+        return Ok(data.to_vec());
+    }
+    let mut out = vec![0u8; size];
+    decompress_into(data, compression, &mut out)?;
+    Ok(out)
 }
 
 /// A block of an archive: its uncompressed and stored sizes and its flags (the low six bits are
@@ -142,8 +280,19 @@ impl std::fmt::Display for CrcMismatch {
 
 impl std::error::Error for CrcMismatch {}
 
-impl Layout {
-    pub fn read(data: &[u8]) -> Result<Layout> {
+struct ParsedHeader {
+    version: u32,
+    player: String,
+    unity_version: String,
+    compressed_info: usize,
+    uncompressed_info: usize,
+    flags: u32,
+    header_size: usize,
+    data_start: usize,
+}
+
+impl ParsedHeader {
+    fn read(data: &[u8]) -> Result<Self> {
         let mut r = Reader { data, at: 0 };
         let signature = r.cstring()?;
         if signature != "UnityFS" {
@@ -166,18 +315,67 @@ impl Layout {
         }
         let header_size = r.at;
         let info_at_end = flags & 0x80 != 0;
-        let info_bytes = if info_at_end {
-            data.len()
-                .checked_sub(compressed_info)
-                .and_then(|start| data.get(start..))
-                .context("truncated bundle")?
+        let mut data_start = if info_at_end {
+            header_size
         } else {
-            r.bytes(compressed_info)?
+            header_size
+                .checked_add(compressed_info)
+                .context("truncated bundle")?
         };
-        let info = decompress(info_bytes, flags & 0x3f, uncompressed_info)?;
         if flags & 0x200 != 0 {
-            r.align(16);
+            data_start = data_start.div_ceil(16) * 16;
         }
+        Ok(Self {
+            version,
+            player,
+            unity_version,
+            compressed_info,
+            uncompressed_info,
+            flags,
+            header_size,
+            data_start,
+        })
+    }
+}
+
+fn read_exact_at_offset(file: &File, offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut pos = offset;
+        while !buf.is_empty() {
+            let n = file.read_at(buf, pos)?;
+            if n == 0 {
+                bail!("truncated bundle");
+            }
+            pos += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut handle = file.try_clone()?;
+        handle.seek(SeekFrom::Start(offset))?;
+        handle.read_exact(buf).context("truncated bundle")
+    }
+}
+
+/// Minimum total uncompressed size before `Archive` uses lazy chunked reading instead of eager
+/// single-buffer decoding (for tiny archives eager decoding avoids holding an open file descriptor).
+const LAZY_ARCHIVE_THRESHOLD: u64 = 256 * 1024;
+/// Maximum uncompressed bytes kept in a chunked `Archive`'s decoded-block LRU cache.
+const CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum blocks / uncompressed bytes before `Layout::content_from_blocks` fans out across rayon.
+#[cfg(feature = "parallel")]
+const PARALLEL_BLOCK_THRESHOLD: usize = 4;
+#[cfg(feature = "parallel")]
+const PARALLEL_BYTES_THRESHOLD: usize = 512 * 1024;
+
+impl Layout {
+    fn from_header_and_info(header: ParsedHeader, info_bytes: &[u8]) -> Result<Layout> {
+        let info = decompress(info_bytes, header.flags & 0x3f, header.uncompressed_info)?;
         let mut ir = Reader {
             data: &info,
             at: 16,
@@ -202,37 +400,219 @@ impl Layout {
             });
         }
         Ok(Layout {
-            version,
-            player,
-            unity_version,
-            header_size,
+            version: header.version,
+            player: header.player,
+            unity_version: header.unity_version,
+            header_size: header.header_size,
             blocks,
             nodes,
-            data_start: r.at,
+            data_start: header.data_start,
         })
+    }
+
+    pub fn read(data: &[u8]) -> Result<Layout> {
+        let header = ParsedHeader::read(data)?;
+        let info_at_end = header.flags & 0x80 != 0;
+        let info_bytes = if info_at_end {
+            data.len()
+                .checked_sub(header.compressed_info)
+                .and_then(|start| data.get(start..))
+                .context("truncated bundle")?
+        } else {
+            header
+                .header_size
+                .checked_add(header.compressed_info)
+                .and_then(|end| data.get(header.header_size..end))
+                .context("truncated bundle")?
+        };
+        Self::from_header_and_info(header, info_bytes)
+    }
+
+    /// Reads only the UnityFS header and block/directory info table from an open file at `offset`.
+    pub fn read_from_file(file: &File, offset: u64, file_len: u64) -> Result<Layout> {
+        let archive_len = file_len
+            .checked_sub(offset)
+            .context("the offset lies past the file's end")?;
+        let head_len = (archive_len.min(4096)) as usize;
+        let mut head = vec![0u8; head_len];
+        if head_len > 0 {
+            read_exact_at_offset(file, offset, &mut head)?;
+        }
+        let header = ParsedHeader::read(&head)?;
+        let info_at_end = header.flags & 0x80 != 0;
+        let compressed_info = header.compressed_info as u64;
+        if info_at_end {
+            let rel_start = archive_len
+                .checked_sub(compressed_info)
+                .context("truncated bundle")?;
+            let mut info_buf = vec![0u8; header.compressed_info];
+            if !info_buf.is_empty() {
+                read_exact_at_offset(file, offset + rel_start, &mut info_buf)?;
+            }
+            Self::from_header_and_info(header, &info_buf)
+        } else {
+            let rel_start = header.header_size as u64;
+            let rel_end = rel_start
+                .checked_add(compressed_info)
+                .filter(|&end| end <= archive_len)
+                .context("truncated bundle")?;
+            if rel_end <= head.len() as u64 {
+                let start = header.header_size;
+                Self::from_header_and_info(header, &head[start..rel_end as usize])
+            } else {
+                let mut info_buf = vec![0u8; header.compressed_info];
+                if !info_buf.is_empty() {
+                    read_exact_at_offset(file, offset + rel_start, &mut info_buf)?;
+                }
+                Self::from_header_and_info(header, &info_buf)
+            }
+        }
+    }
+
+    /// Validates block compression methods, stored byte bounds against `archive_len`, and
+    /// directory node ranges, returning `(total_stored_bytes, total_uncompressed_bytes)`.
+    pub fn validate(&self, archive_len: u64) -> Result<(u64, u64)> {
+        let mut total_stored = 0u64;
+        let mut total_uncompressed = 0u64;
+        for block in &self.blocks {
+            let compression = (block.flags & 0x3f) as u32;
+            match compression {
+                0 => {
+                    if block.stored != block.size {
+                        bail!(
+                            "an uncompressed block has {} stored bytes, expected {}",
+                            block.stored,
+                            block.size
+                        );
+                    }
+                }
+                1..=3 => {}
+                other => bail!("blocks compressed with method {other} are not supported"),
+            }
+            total_stored = total_stored
+                .checked_add(u64::from(block.stored))
+                .context("bundle size overflow")?;
+            total_uncompressed = total_uncompressed
+                .checked_add(u64::from(block.size))
+                .context("bundle size overflow")?;
+        }
+        let blocks_end = (self.data_start as u64)
+            .checked_add(total_stored)
+            .context("truncated bundle")?;
+        if blocks_end > archive_len {
+            bail!("truncated bundle");
+        }
+        for node in &self.nodes {
+            if node.offset < 0 || node.size < 0 {
+                bail!("bundle file {} lies past the data", node.path);
+            }
+            let end = (node.offset as u64)
+                .checked_add(node.size as u64)
+                .with_context(|| format!("bundle file {} lies past the data", node.path))?;
+            if end > total_uncompressed {
+                bail!("bundle file {} lies past the data", node.path);
+            }
+        }
+        Ok((total_stored, total_uncompressed))
     }
 
     /// The data blocks decompressed, in order. A nonzero `crc` is checked against them (CRC-32,
     /// IEEE, zlib's), as they decompress: no second pass, no extra copy.
     pub fn content(&self, data: &[u8], crc: u32) -> Result<Vec<u8>> {
-        let total: usize = self.blocks.iter().map(|b| b.size as usize).sum();
-        let mut stream = Vec::with_capacity(total);
-        let mut hasher = (crc != 0).then(crc32fast::Hasher::new);
-        let mut r = Reader {
-            data,
-            at: self.data_start,
-        };
+        let blocks_slice = data.get(self.data_start..).context("truncated bundle")?;
+        self.content_from_blocks(blocks_slice, crc)
+    }
+
+    /// Decompresses all blocks starting at offset 0 of `blocks_data` into one contiguous buffer,
+    /// validating `crc` when nonzero. Multi-block archives parallelize decompression and per-block
+    /// CRC-32 hashing (combined in block order via [`crc32fast::Hasher::combine`]) when the
+    /// `parallel` feature is enabled.
+    pub fn content_from_blocks(&self, blocks_data: &[u8], crc: u32) -> Result<Vec<u8>> {
+        let mut total_uncompressed = 0usize;
+        let mut total_stored = 0usize;
         for block in &self.blocks {
-            let bytes = r.bytes(block.stored as usize)?;
-            let start = stream.len();
-            stream.extend(decompress(
-                bytes,
-                (block.flags & 0x3f) as u32,
-                block.size as usize,
-            )?);
-            if let Some(hasher) = &mut hasher {
-                hasher.update(&stream[start..]);
+            total_uncompressed = total_uncompressed
+                .checked_add(block.size as usize)
+                .context("bundle size overflow")?;
+            total_stored = total_stored
+                .checked_add(block.stored as usize)
+                .context("bundle size overflow")?;
+        }
+        if total_stored > blocks_data.len() {
+            bail!("truncated bundle");
+        }
+        let mut stream = vec![0u8; total_uncompressed];
+
+        #[cfg(feature = "parallel")]
+        let use_parallel = self.blocks.len() >= PARALLEL_BLOCK_THRESHOLD
+            && total_uncompressed >= PARALLEL_BYTES_THRESHOLD;
+        #[cfg(not(feature = "parallel"))]
+        let use_parallel = false;
+
+        if use_parallel {
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+
+                let mut tasks: Vec<(&[u8], u32, &mut [u8])> = Vec::with_capacity(self.blocks.len());
+                let mut stored_at = 0usize;
+                let mut rest = stream.as_mut_slice();
+                for block in &self.blocks {
+                    let stored_len = block.stored as usize;
+                    let src = &blocks_data[stored_at..stored_at + stored_len];
+                    stored_at += stored_len;
+                    let (dst, tail) = rest.split_at_mut(block.size as usize);
+                    rest = tail;
+                    tasks.push((src, (block.flags & 0x3f) as u32, dst));
+                }
+
+                if crc == 0 {
+                    tasks
+                        .into_par_iter()
+                        .try_for_each(|(src, comp, dst)| decompress_into(src, comp, dst))?;
+                } else {
+                    let hashers: Vec<crc32fast::Hasher> = tasks
+                        .into_par_iter()
+                        .map(|(src, comp, dst)| -> Result<crc32fast::Hasher> {
+                            decompress_into(src, comp, dst)?;
+                            let mut h = crc32fast::Hasher::new();
+                            h.update(dst);
+                            Ok(h)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut combined = crc32fast::Hasher::new();
+                    for h in &hashers {
+                        combined.combine(h);
+                    }
+                    let actual = combined.finalize();
+                    if actual != crc {
+                        return Err(CrcMismatch {
+                            expected: crc,
+                            actual,
+                        }
+                        .into());
+                    }
+                }
+                return Ok(stream);
             }
+        }
+
+        let mut hasher = (crc != 0).then(crc32fast::Hasher::new);
+        let mut stored_at = 0usize;
+        let mut out_at = 0usize;
+        for block in &self.blocks {
+            let stored_len = block.stored as usize;
+            let unpacked_len = block.size as usize;
+            let bytes = blocks_data
+                .get(stored_at..stored_at + stored_len)
+                .context("truncated bundle")?;
+            stored_at += stored_len;
+            let dst = &mut stream[out_at..out_at + unpacked_len];
+            decompress_into(bytes, (block.flags & 0x3f) as u32, dst)?;
+            if let Some(hasher) = &mut hasher {
+                hasher.update(dst);
+            }
+            out_at += unpacked_len;
         }
         if let Some(hasher) = hasher {
             let actual = hasher.finalize();
@@ -245,6 +625,523 @@ impl Layout {
             }
         }
         Ok(stream)
+    }
+}
+
+/// Source of raw bytes for a stream inside a bundle (`.resS` / `.resource`).
+trait StreamSource {
+    fn stream_bytes(&self, path: &str, offset: usize, size: usize) -> Option<Cow<'_, [u8]>>;
+}
+
+impl StreamSource for Bundle {
+    fn stream_bytes(&self, path: &str, offset: usize, size: usize) -> Option<Cow<'_, [u8]>> {
+        self.stream(path, offset, size).map(Cow::Borrowed)
+    }
+}
+
+enum ChunkSource {
+    #[cfg(unix)]
+    File {
+        file: File,
+        base_offset: u64,
+    },
+    Memory(Arc<[u8]>),
+}
+
+impl ChunkSource {
+    fn read_exact_at(&self, rel_offset: u64, dst: &mut [u8]) -> Result<()> {
+        match self {
+            #[cfg(unix)]
+            ChunkSource::File { file, base_offset } => {
+                read_exact_at_offset(file, base_offset + rel_offset, dst)
+            }
+            ChunkSource::Memory(bytes) => {
+                let start = usize::try_from(rel_offset).context("truncated bundle")?;
+                let end = start.checked_add(dst.len()).context("truncated bundle")?;
+                let src = bytes.get(start..end).context("truncated bundle")?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BlockCache {
+    entries: HashMap<usize, Arc<[u8]>>,
+    order: VecDeque<usize>,
+    bytes: usize,
+}
+
+impl BlockCache {
+    fn get(&self, block_idx: usize) -> Option<Arc<[u8]>> {
+        self.entries.get(&block_idx).cloned()
+    }
+
+    fn insert(&mut self, block_idx: usize, data: Arc<[u8]>) {
+        if self.entries.contains_key(&block_idx) || data.len() > CHUNK_CACHE_MAX_BYTES {
+            return;
+        }
+        while self.bytes + data.len() > CHUNK_CACHE_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.bytes += data.len();
+        self.entries.insert(block_idx, data);
+        self.order.push_back(block_idx);
+    }
+}
+
+struct ChunkedArchive {
+    blocks: Vec<Block>,
+    block_stored_offsets: Vec<u64>,
+    block_uncompressed_offsets: Vec<u64>,
+    total_uncompressed: u64,
+    source: ChunkSource,
+    cache: Mutex<BlockCache>,
+}
+
+impl ChunkedArchive {
+    fn new(layout: &Layout, total_uncompressed: u64, source: ChunkSource) -> Self {
+        let mut stored_offsets = Vec::with_capacity(layout.blocks.len());
+        let mut unpacked_offsets = Vec::with_capacity(layout.blocks.len());
+        let mut stored_cursor = layout.data_start as u64;
+        let mut unpacked_cursor = 0u64;
+        for block in &layout.blocks {
+            stored_offsets.push(stored_cursor);
+            unpacked_offsets.push(unpacked_cursor);
+            stored_cursor += u64::from(block.stored);
+            unpacked_cursor += u64::from(block.size);
+        }
+        Self {
+            blocks: layout.blocks.clone(),
+            block_stored_offsets: stored_offsets,
+            block_uncompressed_offsets: unpacked_offsets,
+            total_uncompressed,
+            source,
+            cache: Mutex::new(BlockCache::default()),
+        }
+    }
+
+    fn decode_cached_block(&self, idx: usize) -> Result<Arc<[u8]>> {
+        if let Some(hit) = self.cache.lock().unwrap().get(idx) {
+            return Ok(hit);
+        }
+        let block = self.blocks[idx];
+        let mut decoded = vec![0u8; block.size as usize];
+        let compression = (block.flags & 0x3f) as u32;
+        match &self.source {
+            ChunkSource::Memory(bytes) => {
+                let start = self.block_stored_offsets[idx] as usize;
+                let end = start + block.stored as usize;
+                let src = bytes.get(start..end).context("truncated bundle")?;
+                decompress_into(src, compression, &mut decoded)?;
+            }
+            #[cfg(unix)]
+            ChunkSource::File { .. } => {
+                if compression == 0 {
+                    self.source
+                        .read_exact_at(self.block_stored_offsets[idx], &mut decoded)?;
+                } else {
+                    let mut raw = vec![0u8; block.stored as usize];
+                    self.source
+                        .read_exact_at(self.block_stored_offsets[idx], &mut raw)?;
+                    decompress_into(&raw, compression, &mut decoded)?;
+                }
+            }
+        }
+        let arc: Arc<[u8]> = Arc::from(decoded);
+        self.cache.lock().unwrap().insert(idx, arc.clone());
+        Ok(arc)
+    }
+
+    fn read_range(&self, offset: u64, size: usize) -> Result<Vec<u8>> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset
+            .checked_add(size as u64)
+            .filter(|&e| e <= self.total_uncompressed)
+            .context("bundle slice lies past the data")?;
+        let first = self
+            .block_uncompressed_offsets
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1);
+        let last = self
+            .block_uncompressed_offsets
+            .partition_point(|&start| start < end)
+            .saturating_sub(1);
+
+        let span = last - first + 1;
+        // Large contiguous reads (e.g. a multi-MB serialized CAB file or texture stream) read the
+        // stored block span in one I/O and decompress across rayon without thrashing the LRU cache.
+        if span >= 4 {
+            let stored_start = self.block_stored_offsets[first];
+            let stored_end = self.block_stored_offsets[last] + u64::from(self.blocks[last].stored);
+            let stored_len =
+                usize::try_from(stored_end - stored_start).context("bundle read size overflow")?;
+            let owned_raw;
+            let raw_slice: &[u8] = match &self.source {
+                ChunkSource::Memory(bytes) => bytes
+                    .get(stored_start as usize..stored_end as usize)
+                    .context("truncated bundle")?,
+                #[cfg(unix)]
+                ChunkSource::File { .. } => {
+                    let mut buf = vec![0u8; stored_len];
+                    self.source.read_exact_at(stored_start, &mut buf)?;
+                    owned_raw = buf;
+                    &owned_raw
+                }
+            };
+
+            let mut out = vec![0u8; size];
+            let first_block_start = self.block_uncompressed_offsets[first];
+            let first_skip = (offset - first_block_start) as usize;
+            let last_block_start = self.block_uncompressed_offsets[last];
+            let last_take = (end - last_block_start) as usize;
+
+            let first_len = self.blocks[first].size as usize - first_skip;
+            let (first_dst, after_first) = out.split_at_mut(first_len);
+            let last_is_full = last_take == self.blocks[last].size as usize;
+            let (mid_dst, last_dst) = if last_is_full {
+                (after_first, &mut [][..])
+            } else {
+                after_first.split_at_mut(after_first.len() - last_take)
+            };
+
+            // First block (possibly partial prefix).
+            let mut cursor = 0usize;
+            {
+                let b = self.blocks[first];
+                let src = &raw_slice[cursor..cursor + b.stored as usize];
+                cursor += b.stored as usize;
+                let comp = (b.flags & 0x3f) as u32;
+                if first_skip == 0 {
+                    decompress_into(src, comp, first_dst)?;
+                } else {
+                    let mut tmp = vec![0u8; b.size as usize];
+                    decompress_into(src, comp, &mut tmp)?;
+                    first_dst.copy_from_slice(&tmp[first_skip..]);
+                }
+            }
+
+            // Full interior blocks (plus last block when it ends on a block boundary).
+            let mid_end = if last_is_full { last + 1 } else { last };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::*;
+                let mut tasks: Vec<(&[u8], u32, &mut [u8])> =
+                    Vec::with_capacity(mid_end - (first + 1));
+                let mut rest = mid_dst;
+                for b in &self.blocks[first + 1..mid_end] {
+                    let src = &raw_slice[cursor..cursor + b.stored as usize];
+                    cursor += b.stored as usize;
+                    let (dst, tail) = rest.split_at_mut(b.size as usize);
+                    rest = tail;
+                    tasks.push((src, (b.flags & 0x3f) as u32, dst));
+                }
+                tasks
+                    .into_par_iter()
+                    .try_for_each(|(src, comp, dst)| decompress_into(src, comp, dst))?;
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                let mut rest = mid_dst;
+                for b in &self.blocks[first + 1..mid_end] {
+                    let src = &raw_slice[cursor..cursor + b.stored as usize];
+                    cursor += b.stored as usize;
+                    let (dst, tail) = rest.split_at_mut(b.size as usize);
+                    rest = tail;
+                    decompress_into(src, (b.flags & 0x3f) as u32, dst)?;
+                }
+            }
+
+            // Partial trailing block, if any.
+            if !last_is_full {
+                let b = self.blocks[last];
+                let src = &raw_slice[cursor..cursor + b.stored as usize];
+                let mut tmp = vec![0u8; b.size as usize];
+                decompress_into(src, (b.flags & 0x3f) as u32, &mut tmp)?;
+                last_dst.copy_from_slice(&tmp[..last_take]);
+            }
+            return Ok(out);
+        }
+
+        // Small read (1..3 blocks): use bounded LRU block cache so neighboring stream slices reuse
+        // already-decompressed 128 KiB blocks.
+        let mut out = Vec::with_capacity(size);
+        let mut remaining = size;
+        let mut cur_offset = offset;
+        for idx in first..=last {
+            let block_start = self.block_uncompressed_offsets[idx];
+            let block_data = self.decode_cached_block(idx)?;
+            let in_block = (cur_offset - block_start) as usize;
+            let take = remaining.min(block_data.len() - in_block);
+            out.extend_from_slice(&block_data[in_block..in_block + take]);
+            cur_offset += take as u64;
+            remaining -= take;
+        }
+        Ok(out)
+    }
+}
+
+enum ArchiveStorage {
+    /// Single contiguous decompressed stream shared across all nodes with zero per-file copies.
+    Eager(Arc<[u8]>),
+    /// On-demand chunked UnityFS reader (LZ4/uncompressed, `crc == 0`) with bounded block cache.
+    Chunked(ChunkedArchive),
+}
+
+/// A runtime-opened UnityFS AssetBundle archive.
+///
+/// For chunk-based archives (uncompressed / LZ4 / LZ4HC) opened with `crc == 0`, only the header
+/// and block/directory info table are read and validated at open time; data blocks decompress on
+/// demand as files or streams are accessed. For LZMA archives or nonzero `crc`, all blocks are
+/// decompressed once into a single contiguous `Arc<[u8]>` buffer (without copying individual files).
+pub struct Archive {
+    pub unity_version: String,
+    pub nodes: Vec<Node>,
+    storage: ArchiveStorage,
+}
+
+fn verify_crc_slice(content: &[u8], crc: u32) -> Result<()> {
+    if crc == 0 {
+        return Ok(());
+    }
+    #[cfg(feature = "parallel")]
+    let actual = if content.len() >= 1024 * 1024 {
+        use rayon::prelude::*;
+        let chunk_size = (content.len() / rayon::current_num_threads().max(1)).max(256 * 1024);
+        let hashers: Vec<crc32fast::Hasher> = content
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut h = crc32fast::Hasher::new();
+                h.update(chunk);
+                h
+            })
+            .collect();
+        let mut combined = crc32fast::Hasher::new();
+        for h in &hashers {
+            combined.combine(h);
+        }
+        combined.finalize()
+    } else {
+        crc32fast::hash(content)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let actual = crc32fast::hash(content);
+    if actual != crc {
+        return Err(CrcMismatch {
+            expected: crc,
+            actual,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+impl Archive {
+    /// Opens a UnityFS archive from an owned byte buffer (`LoadFromMemory` / `LoadFromStream`).
+    pub fn open_bytes(data: Arc<[u8]>, crc: u32) -> Result<Self> {
+        let layout = Layout::read(&data)?;
+        let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
+        let can_lazy = crc == 0
+            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
+            && layout
+                .blocks
+                .iter()
+                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
+        if can_lazy {
+            let chunked =
+                ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(data));
+            return Ok(Self {
+                unity_version: layout.unity_version,
+                nodes: layout.nodes,
+                storage: ArchiveStorage::Chunked(chunked),
+            });
+        }
+        let stream = layout.content(&data, crc)?;
+        Ok(Self {
+            unity_version: layout.unity_version,
+            nodes: layout.nodes,
+            storage: ArchiveStorage::Eager(Arc::from(stream)),
+        })
+    }
+
+    /// Opens a UnityFS archive from a borrowed byte slice.
+    pub fn open_slice(data: &[u8], crc: u32) -> Result<Self> {
+        let layout = Layout::read(data)?;
+        let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
+        let can_lazy = crc == 0
+            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
+            && layout
+                .blocks
+                .iter()
+                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
+        if can_lazy {
+            let owned: Arc<[u8]> = Arc::from(data);
+            let chunked =
+                ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(owned));
+            return Ok(Self {
+                unity_version: layout.unity_version,
+                nodes: layout.nodes,
+                storage: ArchiveStorage::Chunked(chunked),
+            });
+        }
+        let stream = layout.content(data, crc)?;
+        Ok(Self {
+            unity_version: layout.unity_version,
+            nodes: layout.nodes,
+            storage: ArchiveStorage::Eager(Arc::from(stream)),
+        })
+    }
+
+    /// Opens a UnityFS archive from a file on disk starting at byte `offset`.
+    pub fn open_file(path: &Path, offset: u64, crc: u32) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("Unable to open archive file: {}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("Unable to open archive file: {}", path.display()))?
+            .len();
+        let archive_len = file_len
+            .checked_sub(offset)
+            .context("the offset lies past the file's end")?;
+        let layout = Layout::read_from_file(&file, offset, file_len)?;
+        let (total_stored, total_uncompressed) = layout.validate(archive_len)?;
+
+        #[cfg(unix)]
+        let can_lazy = crc == 0
+            && total_uncompressed > LAZY_ARCHIVE_THRESHOLD
+            && layout
+                .blocks
+                .iter()
+                .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3));
+        #[cfg(not(unix))]
+        let can_lazy = false;
+
+        if can_lazy {
+            #[cfg(unix)]
+            {
+                let chunked = ChunkedArchive::new(
+                    &layout,
+                    total_uncompressed,
+                    ChunkSource::File {
+                        file,
+                        base_offset: offset,
+                    },
+                );
+                return Ok(Self {
+                    unity_version: layout.unity_version,
+                    nodes: layout.nodes,
+                    storage: ArchiveStorage::Chunked(chunked),
+                });
+            }
+        }
+
+        // Eager path (LZMA, nonzero CRC, or tiny <=256 KiB archive): read only the stored blocks
+        // starting at `offset + layout.data_start` directly into one buffer.
+        let stored_len = usize::try_from(total_stored).context("bundle size overflow")?;
+        let mut raw_blocks = vec![0u8; stored_len];
+        if stored_len > 0 {
+            read_exact_at_offset(&file, offset + layout.data_start as u64, &mut raw_blocks)?;
+        }
+        let all_uncompressed = layout.blocks.iter().all(|b| (b.flags & 0x3f) == 0);
+        let stream = if all_uncompressed {
+            verify_crc_slice(&raw_blocks, crc)?;
+            raw_blocks
+        } else {
+            layout.content_from_blocks(&raw_blocks, crc)?
+        };
+        Ok(Self {
+            unity_version: layout.unity_version,
+            nodes: layout.nodes,
+            storage: ArchiveStorage::Eager(Arc::from(stream)),
+        })
+    }
+
+    /// Wraps an already-constructed in-memory [`Bundle`] as an [`Archive`].
+    pub fn from_bundle(bundle: Bundle) -> Self {
+        let total: usize = bundle.files.iter().map(|f| f.data.len()).sum();
+        let mut content = Vec::with_capacity(total);
+        let mut nodes = Vec::with_capacity(bundle.files.len());
+        for f in bundle.files {
+            let offset = content.len() as i64;
+            let size = f.data.len() as i64;
+            content.extend_from_slice(&f.data);
+            nodes.push(Node {
+                offset,
+                size,
+                flags: f.flags,
+                path: f.path,
+            });
+        }
+        Self {
+            unity_version: bundle.unity_version,
+            nodes,
+            storage: ArchiveStorage::Eager(Arc::from(content)),
+        }
+    }
+
+    fn node(&self, path: &str) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.path == path)
+    }
+
+    /// Reads the bytes of a file entry inside this archive.
+    pub fn file_bytes(&self, path: &str) -> Result<Cow<'_, [u8]>> {
+        let node = self
+            .node(path)
+            .with_context(|| format!("the bundle has no file {path}"))?;
+        let offset = node.offset as u64;
+        let size = node.size as usize;
+        self.slice_bytes(offset, size)
+    }
+
+    /// Reads a byte slice from a stream file (`archive:/CAB-…/CAB-….resS` or basename).
+    pub fn stream(&self, path: &str, offset: usize, size: usize) -> Option<Cow<'_, [u8]>> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let node = self.node(name)?;
+        let node_size = node.size as usize;
+        if offset.checked_add(size)? > node_size {
+            return None;
+        }
+        let abs_offset = (node.offset as u64).checked_add(offset as u64)?;
+        self.slice_bytes(abs_offset, size).ok()
+    }
+
+    fn slice_bytes(&self, offset: u64, size: usize) -> Result<Cow<'_, [u8]>> {
+        match &self.storage {
+            ArchiveStorage::Eager(content) => {
+                let start = usize::try_from(offset).context("bundle slice out of range")?;
+                let end = start
+                    .checked_add(size)
+                    .context("bundle slice out of range")?;
+                Ok(Cow::Borrowed(
+                    content
+                        .get(start..end)
+                        .context("bundle slice out of range")?,
+                ))
+            }
+            ArchiveStorage::Chunked(chunked) => Ok(Cow::Owned(chunked.read_range(offset, size)?)),
+        }
+    }
+
+    /// A serialized file's objects as documents, with texture/mesh/shader conversions applied.
+    pub fn documents(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
+        let data = self.file_bytes(path)?;
+        let mut docs = crate::serialized::documents_with(&data, external_reference)?;
+        prepare_documents_with(self, &mut docs)?;
+        Ok(docs)
+    }
+}
+
+impl StreamSource for Archive {
+    fn stream_bytes(&self, path: &str, offset: usize, size: usize) -> Option<Cow<'_, [u8]>> {
+        self.stream(path, offset, size)
     }
 }
 
@@ -392,20 +1289,27 @@ impl Bundle {
 
     /// Apply the bundle's texture, mesh and shader conversions to decoded documents.
     pub fn prepare_documents(&self, docs: &mut [unbound_yaml::Document]) -> Result<()> {
-        for doc in docs {
-            if doc.class_id == 28 {
-                inline_texture(self, &mut doc.body)
-                    .with_context(|| format!("texture {}", doc.file_id))?;
-            }
-            if doc.class_id == 43 {
-                inline_mesh(self, &mut doc.body);
-            }
-            if doc.class_id == 48 {
-                slim_shader(&mut doc.body);
-            }
-        }
-        Ok(())
+        prepare_documents_with(self, docs)
     }
+}
+
+fn prepare_documents_with(
+    source: &impl StreamSource,
+    docs: &mut [unbound_yaml::Document],
+) -> Result<()> {
+    for doc in docs {
+        if doc.class_id == 28 {
+            inline_texture(source, &mut doc.body)
+                .with_context(|| format!("texture {}", doc.file_id))?;
+        }
+        if doc.class_id == 43 {
+            inline_mesh(source, &mut doc.body);
+        }
+        if doc.class_id == 48 {
+            slim_shader(&mut doc.body);
+        }
+    }
+    Ok(())
 }
 
 /// The pseudo GUID a reference to another file uses: a bundle file's `bundle:<name>`, a built-in
@@ -440,12 +1344,39 @@ fn set(map: &mut Map, key: &str, value: Value) {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize]);
+        out.push(LUT[(b & 0xf) as usize]);
+    }
+    // SAFETY: `LUT` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let raw = text.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        if let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) {
+            out.push((hi << 4) | lo);
+        }
+    }
+    out
 }
 
 /// A texture's pixels from its stream (a `.resS` file) into `image data`; every block-compressed mip
 /// decoded to RGBA32 (`m_TextureFormat` 4; `m_SourceTextureFormat` keeps the bundle's).
-fn inline_texture(bundle: &Bundle, body: &mut Value) -> Result<()> {
+fn inline_texture(bundle: &impl StreamSource, body: &mut Value) -> Result<()> {
     let Value::Map(map) = body else { return Ok(()) };
     let streamed = match map.get("m_StreamData") {
         Some(Value::Map(stream)) => {
@@ -461,13 +1392,11 @@ fn inline_texture(bundle: &Bundle, body: &mut Value) -> Result<()> {
     };
     let mut pixels: Vec<u8> = match &streamed {
         Some((path, offset, size)) => bundle
-            .stream(path, *offset, *size)
+            .stream_bytes(path, *offset, *size)
             .with_context(|| format!("its stream {path} is not in the bundle"))?
-            .to_vec(),
+            .into_owned(),
         None => match map.get("image data") {
-            Some(Value::Scalar(h)) => (0..h.len() / 2)
-                .filter_map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok())
-                .collect(),
+            Some(Value::Scalar(h)) => unhex(h),
             _ => Vec::new(),
         },
     };
@@ -601,14 +1530,14 @@ fn decode_texture(format: i32, data: &[u8], width: usize, height: usize) -> Opti
 
 /// A mesh's vertex bytes where the YAML form keeps them (`m_VertexData._typelessdata`, its size
 /// in `m_DataSize`), from its stream (a `.resS` file) when it has one.
-fn inline_mesh(bundle: &Bundle, body: &mut Value) {
+fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
     let Value::Map(map) = body else { return };
     let streamed = match map.get("m_StreamData") {
         Some(Value::Map(stream)) => match stream.get("path") {
             Some(Value::Scalar(p)) if !p.is_empty() => {
                 let offset = scalar_i64(stream, "offset").unwrap_or(0) as usize;
                 let size = scalar_i64(stream, "size").unwrap_or(0) as usize;
-                bundle.stream(p, offset, size).map(hex)
+                bundle.stream_bytes(p, offset, size).map(|b| hex(&b))
             }
             _ => None,
         },
@@ -1206,5 +2135,172 @@ mod crc_tests {
         let parsed = Bundle::parse(&compressed.data).unwrap();
         assert_eq!(parsed.files.len(), 1);
         assert_eq!(parsed.files[0].data, body);
+    }
+
+    #[test]
+    fn archive_lazy_chunked_file_and_memory_match_eager_across_block_boundaries() {
+        // 6 mixed blocks (LZ4, uncompressed, LZ4, 0-size, LZ4, LZ4) > LAZY_ARCHIVE_THRESHOLD.
+        let b0 = pattern(11, 128 * 1024);
+        let b1 = pattern(29, 128 * 1024);
+        let b2 = pattern(47, 128 * 1024);
+        let b3: Vec<u8> = Vec::new();
+        let b4 = pattern(83, 128 * 1024);
+        let b5 = pattern(101, 90_000);
+        let content = [
+            b0.as_slice(),
+            b1.as_slice(),
+            b2.as_slice(),
+            b3.as_slice(),
+            b4.as_slice(),
+            b5.as_slice(),
+        ]
+        .concat();
+        let crc = crc32fast::hash(&content);
+        let cab_len = 140_000usize; // crosses block 0 -> block 1
+        let ress_off = cab_len;
+        let ress_len = content.len() - cab_len - 50_000; // crosses blocks 1..=5 (>=4 blocks!)
+        let audio_off = ress_off + ress_len;
+        let audio_len = 50_000usize;
+        let (raw_archive, _) = archive(
+            &[(&b0, 2), (&b1, 0), (&b2, 2), (&b3, 0), (&b4, 2), (&b5, 2)],
+            &[
+                (0, cab_len, "CAB-lazy"),
+                (ress_off, ress_len, "CAB-lazy.resS"),
+                (audio_off, audio_len, "CAB-lazy.resource"),
+            ],
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-archive-lazy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let offset = 13u64;
+        let mut with_prefix = vec![0xEEu8; offset as usize];
+        with_prefix.extend_from_slice(&raw_archive);
+        let file_path = dir.join("offset.bundle");
+        std::fs::write(&file_path, &with_prefix).unwrap();
+
+        let lazy_file = Archive::open_file(&file_path, offset, 0).unwrap();
+        let eager_file = Archive::open_file(&file_path, offset, crc).unwrap();
+        let lazy_mem = Archive::open_bytes(Arc::from(raw_archive.as_slice()), 0).unwrap();
+        assert!(matches!(lazy_file.storage, ArchiveStorage::Chunked(_)));
+        assert!(matches!(eager_file.storage, ArchiveStorage::Eager(_)));
+        assert!(matches!(lazy_mem.storage, ArchiveStorage::Chunked(_)));
+
+        // Unlinking the backing file on Unix leaves an open lazy Archive completely readable.
+        #[cfg(unix)]
+        std::fs::remove_file(&file_path).unwrap();
+
+        for arch in [&lazy_file, &eager_file, &lazy_mem] {
+            assert_eq!(
+                arch.file_bytes("CAB-lazy").unwrap().as_ref(),
+                &content[..cab_len]
+            );
+            // Large multi-block span (>= 4 blocks) with partial start and partial end.
+            assert_eq!(
+                arch.file_bytes("CAB-lazy.resS").unwrap().as_ref(),
+                &content[ress_off..ress_off + ress_len]
+            );
+            assert_eq!(
+                arch.file_bytes("CAB-lazy.resource").unwrap().as_ref(),
+                &content[audio_off..audio_off + audio_len]
+            );
+            // Small stream reads crossing 1 and 2 block boundaries (repeated to exercise LRU cache).
+            for _ in 0..2 {
+                assert_eq!(
+                    arch.stream("archive:/CAB-lazy/CAB-lazy.resS", 100, 2000)
+                        .unwrap()
+                        .as_ref(),
+                    &content[ress_off + 100..ress_off + 2100]
+                );
+                let cross_off = 128 * 1024 - 500;
+                assert_eq!(
+                    arch.stream("CAB-lazy.resS", cross_off, 1000)
+                        .unwrap()
+                        .as_ref(),
+                    &content[ress_off + cross_off..ress_off + cross_off + 1000]
+                );
+            }
+        }
+
+        // Wrong CRC fails with CrcMismatch on both LZ4 multi-block and >1 MiB uncompressed paths.
+        std::fs::write(&file_path, &with_prefix).unwrap();
+        let err = Archive::open_file(&file_path, offset, crc ^ 1)
+            .err()
+            .expect("mismatch");
+        let mm = err.downcast_ref::<CrcMismatch>().unwrap();
+        assert_eq!((mm.expected, mm.actual), (crc ^ 1, crc));
+
+        let big_raw = pattern(7, 1_500_000);
+        let big_crc = crc32fast::hash(&big_raw);
+        let (uncomp_archive, _) = archive(&[(&big_raw, 0)], &[(0, big_raw.len(), "CAB-raw")]);
+        let uncomp_path = dir.join("uncomp.bundle");
+        std::fs::write(&uncomp_path, &uncomp_archive).unwrap();
+        let ok_uncomp = Archive::open_file(&uncomp_path, 0, big_crc).unwrap();
+        assert_eq!(
+            ok_uncomp.file_bytes("CAB-raw").unwrap().as_ref(),
+            big_raw.as_slice()
+        );
+        let bad_uncomp = Archive::open_file(&uncomp_path, 0, big_crc ^ 1)
+            .err()
+            .expect("mismatch");
+        assert_eq!(
+            bad_uncomp.downcast_ref::<CrcMismatch>().unwrap().actual,
+            big_crc
+        );
+
+        // Truncated archive fails even when crc == 0.
+        let trunc_path = dir.join("trunc.bundle");
+        std::fs::write(&trunc_path, &raw_archive[..raw_archive.len() - 1]).unwrap();
+        assert!(Archive::open_file(&trunc_path, 0, 0).is_err());
+        assert!(Archive::open_slice(&raw_archive[..raw_archive.len() - 1], 0).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hex_and_unhex_round_trip_all_byte_values() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        let encoded = hex(&all);
+        assert_eq!(encoded.len(), 512);
+        assert_eq!(unhex(&encoded), all);
+        assert_eq!(unhex(&encoded.to_ascii_uppercase()), all);
+        assert!(hex(&[]).is_empty());
+        assert!(unhex("").is_empty());
+    }
+
+    #[test]
+    fn lzma_truncated_blocks_fail_cleanly_and_editor_lzma_archive_opens() {
+        let mut dst = [0u8; 16];
+        assert!(decompress_into(&[0u8; 4], 1, &mut dst).is_err());
+        assert!(decompress_into(&[0x5d, 0, 0, 0x10, 0, 0, 1, 2], 1, &mut dst).is_err());
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles/lzma");
+        for name in ["things", "scene"] {
+            let path = root.join(name);
+            let manifest = std::fs::read_to_string(path.with_extension("manifest")).unwrap();
+            let crc: u32 = manifest
+                .lines()
+                .find_map(|l| l.strip_prefix("CRC: "))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let arch = Archive::open_file(&path, 0, crc).unwrap();
+            let bundle = Bundle::parse_with_crc(&std::fs::read(&path).unwrap(), crc).unwrap();
+            assert_eq!(arch.nodes.len(), bundle.files.len());
+            for f in &bundle.files {
+                assert_eq!(
+                    arch.file_bytes(&f.path).unwrap().as_ref(),
+                    f.data.as_slice()
+                );
+            }
+        }
     }
 }

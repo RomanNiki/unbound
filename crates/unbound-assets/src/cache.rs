@@ -27,8 +27,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::UNIX_EPOCH,
 };
@@ -63,8 +63,9 @@ struct Index {
 
 pub struct AssetCache {
     dir: PathBuf,
-    index: Mutex<Index>,
+    index: RwLock<Index>,
     dirty: AtomicBool,
+    dirty_updates: AtomicUsize,
     /// Settings an asset imports with in this session in place of its `.meta`'s (what the
     /// project's AssetPostprocessors' preprocessors set), by `.meta` path, with their hash.
     settings: Mutex<HashMap<PathBuf, (Arc<Value>, [u8; 32])>>,
@@ -84,8 +85,9 @@ impl AssetCache {
             });
         Self {
             dir,
-            index: Mutex::new(index),
+            index: RwLock::new(index),
             dirty: AtomicBool::new(false),
+            dirty_updates: AtomicUsize::new(0),
             settings: Mutex::new(HashMap::new()),
         }
     }
@@ -178,6 +180,66 @@ impl AssetCache {
         meta: &Path,
     ) -> Result<(Arc<I::Output>, Outcome)> {
         self.get_or_import_internal(importer, source, meta, false)
+    }
+
+    /// Computes the content-addressed cache key once and, unless `already_loaded(&key)` returns
+    /// true, fetches or imports the entry (hydrated when `hydrate` is true, shallow otherwise).
+    /// Avoids computing the entry key twice in prefetch loops.
+    pub fn get_or_import_if_absent<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+        hydrate: bool,
+        already_loaded: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<(String, Arc<I::Output>)>> {
+        let (key, source_bytes, settings, meta_bytes) =
+            self.compute_entry_key(importer, source, meta)?;
+        if already_loaded(&key) {
+            return Ok(None);
+        }
+        let (output, _) = self.finish_get_or_import(
+            importer,
+            source,
+            meta,
+            hydrate,
+            key.clone(),
+            source_bytes,
+            settings,
+            meta_bytes,
+        )?;
+        Ok(Some((key, output)))
+    }
+
+    /// Ensures the disk cache blob for `(importer, source, meta)` exists, computing the entry key
+    /// only once and skipping disk read/deserialization when the blob is already present.
+    pub fn warm_disk_cache<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+    ) -> Result<()> {
+        let (key, source_bytes, settings, meta_bytes) =
+            self.compute_entry_key(importer, source, meta)?;
+        if self.has_blob(I::KIND, &key) {
+            return Ok(());
+        }
+        let _ = self.finish_get_or_import(
+            importer,
+            source,
+            meta,
+            true,
+            key,
+            source_bytes,
+            settings,
+            meta_bytes,
+        )?;
+        Ok(())
+    }
+
+    /// Number of newly hashed file-index updates pending since the last [`AssetCache::save`].
+    pub fn dirty_updates(&self) -> usize {
+        self.dirty_updates.load(Ordering::Relaxed)
     }
 
     /// Computes the content-addressed cache key for `(importer, source, meta)` without reading or
@@ -288,8 +350,32 @@ impl AssetCache {
         meta: &Path,
         hydrate: bool,
     ) -> Result<(Arc<I::Output>, Outcome)> {
-        let (key, mut source_bytes, settings, meta_bytes) =
+        let (key, source_bytes, settings, meta_bytes) =
             self.compute_entry_key(importer, source, meta)?;
+        self.finish_get_or_import(
+            importer,
+            source,
+            meta,
+            hydrate,
+            key,
+            source_bytes,
+            settings,
+            meta_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_get_or_import<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+        hydrate: bool,
+        key: String,
+        mut source_bytes: Option<Vec<u8>>,
+        settings: Option<(Arc<Value>, [u8; 32])>,
+        meta_bytes: Option<Vec<u8>>,
+    ) -> Result<(Arc<I::Output>, Outcome)> {
         let path = self.entry_path(I::KIND, &key);
 
         if let Ok(bytes) = fs::read(&path) {
@@ -367,19 +453,25 @@ impl AssetCache {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let size = stat.len();
-        let name = path.to_string_lossy().into_owned();
-        if let Some(stamp) = self.index.lock().unwrap().files.get(&name)
-            && stamp.mtime_ns == mtime_ns
-            && stamp.size == size
-            && mtime_ns != 0
-        {
-            return Ok((stamp.hash, None));
+        if mtime_ns != 0 {
+            let index = self.index.read().unwrap();
+            let hit = match path.to_str() {
+                Some(s) => index.files.get(s),
+                None => index.files.get(path.to_string_lossy().as_ref()),
+            };
+            if let Some(stamp) = hit
+                && stamp.mtime_ns == mtime_ns
+                && stamp.size == size
+            {
+                return Ok((stamp.hash, None));
+            }
         }
         let bytes = fs::read(path)?;
         let hash = *blake3::hash(&bytes).as_bytes();
         // A file rewritten between the stat and the read gets a fresh stat next time.
         if bytes.len() as u64 == size {
-            self.index.lock().unwrap().files.insert(
+            let name = path.to_string_lossy().into_owned();
+            self.index.write().unwrap().files.insert(
                 name,
                 FileStamp {
                     mtime_ns,
@@ -388,6 +480,7 @@ impl AssetCache {
                 },
             );
             self.dirty.store(true, Ordering::Relaxed);
+            self.dirty_updates.fetch_add(1, Ordering::Relaxed);
         }
         Ok((hash, Some(bytes)))
     }
@@ -512,11 +605,16 @@ impl AssetCache {
             return Ok(());
         }
         let bytes = {
-            let index = self.index.lock().unwrap();
+            let index = self.index.read().unwrap();
             postcard::to_allocvec(&*index)?
         };
-        self.write_atomic(&self.dir.join("index.bin"), &bytes)
-            .inspect_err(|_| self.dirty.store(true, Ordering::Relaxed))
+        let res = self
+            .write_atomic(&self.dir.join("index.bin"), &bytes)
+            .inspect_err(|_| self.dirty.store(true, Ordering::Relaxed));
+        if res.is_ok() {
+            self.dirty_updates.store(0, Ordering::Relaxed);
+        }
+        res
     }
 }
 
@@ -686,7 +784,7 @@ mod tests {
 
         // A new process: the index and the entry are reused.
         let cache = AssetCache::new(&cache_dir);
-        assert_eq!(cache.index.lock().unwrap().files.len(), 2);
+        assert_eq!(cache.index.read().unwrap().files.len(), 2);
         let (_, outcome) = cache
             .get_or_import_traced(&importer, &source, &meta)
             .unwrap();
@@ -1116,6 +1214,44 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(fs::read(&target).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_or_import_if_absent_and_warm_disk_cache_compute_key_once_and_track_dirty_updates() {
+        let dir = temp_dir("single-key-prefetch");
+        let (source, meta) = (dir.join("tex.png"), dir.join("tex.png.meta"));
+        fs::write(&source, b"payload-123").unwrap();
+        fs::write(&meta, "n: 7\n").unwrap();
+        let importer = Counting(AtomicUsize::new(0));
+        let cache = AssetCache::new(dir.join("cache"));
+
+        assert_eq!(cache.dirty_updates(), 0);
+        // Skipping via `already_loaded = true` avoids importing or reading the entry.
+        let skipped = cache
+            .get_or_import_if_absent(&importer, &source, &meta, false, |_| true)
+            .unwrap();
+        assert!(skipped.is_none());
+        assert_eq!(importer.0.load(Ordering::SeqCst), 0);
+        assert!(cache.dirty_updates() >= 2); // source + meta hashed
+
+        // Fetching with `already_loaded = false` imports once and returns the entry key + output.
+        let (key, value) = cache
+            .get_or_import_if_absent(&importer, &source, &meta, true, |_| false)
+            .unwrap()
+            .expect("should import");
+        assert_eq!(*value, (11, 7));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 1);
+        assert!(cache.has_blob(Counting::KIND, &key));
+
+        // `warm_disk_cache` is a no-op when the blob is already present.
+        cache.warm_disk_cache(&importer, &source, &meta).unwrap();
+        assert_eq!(importer.0.load(Ordering::SeqCst), 1);
+
+        // `save()` persists index.bin and resets `dirty_updates()`.
+        cache.save().unwrap();
+        assert_eq!(cache.dirty_updates(), 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

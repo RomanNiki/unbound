@@ -92,6 +92,8 @@ full = [
     "dep:postcard",
     "dep:serde_bytes",
     "unbound-bundle/lz4-hc",
+    "unbound-bundle/native-lzma",
+    "unbound-bundle/parallel",
     "dep:rayon",
     "dep:walkdir",
     "dep:getrandom",

@@ -32,6 +32,7 @@ unbound-world.workspace = true
 unbound-plugin-api.workspace = true
 walkdir.workspace = true
 memmap2 = "0.9"
+memchr = "2"
 libloading = "0.8"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

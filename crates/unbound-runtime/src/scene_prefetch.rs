@@ -9,13 +9,15 @@
 //! entry is moved out on first consumption (avoiding duplicate copies in RAM) and any unconsumed
 //! entries are dropped as soon as the scene load completes (or on session teardown).
 use crate::audio::mixer::PreparedClipPcm;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::UNIX_EPOCH,
 };
 use unbound_assets::texture::ImportedTexture;
 use unbound_yaml::Guid;
@@ -73,13 +75,29 @@ pub(crate) struct PrefetchedDocs {
     pub(crate) deps: Vec<PrefetchedDocDep>,
 }
 
+/// Lock-free cancellation handle for an in-flight prefetch generation so rayon workers can check
+/// cancellation without contending on the `ScenePrefetchCache` mutex.
+#[derive(Clone)]
+pub(crate) struct CancelToken {
+    generation: u64,
+    cleared_through: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    #[inline]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.generation <= self.cleared_through.load(Ordering::Acquire)
+            || self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 /// Strictly bounded, generation-tagged warm-handoff cache populated by background scene prefetching
 /// and consumed once during `LoadDocuments`, `import_texture`, and `load_audio_clip_data`.
-#[derive(Default)]
 pub(crate) struct ScenePrefetchCache {
     next_generation: AtomicU64,
-    cleared_through: AtomicU64,
-    in_flight: HashSet<u64>,
+    cleared_through: Arc<AtomicU64>,
+    in_flight: HashMap<u64, Arc<AtomicBool>>,
     cancelled: HashSet<u64>,
     documents: HashMap<(PathBuf, [u8; 32]), (u64, PrefetchedDocs)>,
     document_bytes: usize,
@@ -91,13 +109,45 @@ pub(crate) struct ScenePrefetchCache {
     audio_pcm_bytes: usize,
 }
 
+impl Default for ScenePrefetchCache {
+    fn default() -> Self {
+        Self {
+            next_generation: AtomicU64::new(0),
+            cleared_through: Arc::new(AtomicU64::new(0)),
+            in_flight: HashMap::new(),
+            cancelled: HashSet::new(),
+            documents: HashMap::new(),
+            document_bytes: 0,
+            textures: HashMap::new(),
+            texture_bytes: 0,
+            atlas_pages: HashMap::new(),
+            atlas_page_bytes: 0,
+            audio_pcm: HashMap::new(),
+            audio_pcm_bytes: 0,
+        }
+    }
+}
+
 impl ScenePrefetchCache {
+    /// Allocates a new prefetch generation id and lock-free cancellation token, marking it
+    /// in-flight until [`Self::finish_generation`] is called.
+    pub(crate) fn begin_generation_with_token(&mut self) -> (u64, CancelToken) {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let flag = Arc::new(AtomicBool::new(false));
+        self.in_flight.insert(generation, flag.clone());
+        let token = CancelToken {
+            generation,
+            cleared_through: self.cleared_through.clone(),
+            cancelled: flag,
+        };
+        (generation, token)
+    }
+
     /// Allocates a new prefetch generation id and marks it in-flight until
     /// [`Self::finish_generation`] is called.
+    #[cfg(test)]
     pub(crate) fn begin_generation(&mut self) -> u64 {
-        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.in_flight.insert(generation);
-        generation
+        self.begin_generation_with_token().0
     }
 
     /// Marks a prefetch generation's background work complete, releasing its cancellation tracking.
@@ -276,7 +326,8 @@ impl ScenePrefetchCache {
             self.audio_pcm_bytes = 0;
             return;
         }
-        if self.in_flight.contains(&generation) {
+        if let Some(flag) = self.in_flight.get(&generation) {
+            flag.store(true, Ordering::Release);
             self.cancelled.insert(generation);
         }
         self.documents.retain(|_, (g, _)| *g != generation);
@@ -365,9 +416,136 @@ fn classify_guid_line(bytes: &[u8], guid_pos: usize) -> GuidRefKind {
     }
 }
 
+const REF_DIRECT: u8 = 1 << 0;
+const REF_SOURCE_PREFAB: u8 = 1 << 1;
+const REF_PREFAB_META: u8 = 1 << 2;
+
+/// Maximum number of per-file YAML GUID scan entries kept in [`YamlGuidCache`].
+const MAX_YAML_GUID_CACHE_ENTRIES: usize = 8192;
+
+#[derive(Clone)]
+struct CachedYamlGuids {
+    mtime_ns: u128,
+    size: u64,
+    ino: u64,
+    is_yaml: bool,
+    refs: Arc<[(Guid, u8)]>,
+}
+
+/// Stamped per-file cache of external `guid:` references discovered in Unity YAML files.
+///
+/// Keyed by file path and validated against `(mtime_ns, size, ino)` so repeated `assets-prefetch`
+/// and `scene-prefetch` calls reuse scanned dependency edges without re-reading or re-scanning
+/// unchanged YAML files from disk, while immediately refreshing any modified file.
+#[derive(Default)]
+pub(crate) struct YamlGuidCache {
+    entries: RwLock<FxHashMap<PathBuf, CachedYamlGuids>>,
+}
+
+impl YamlGuidCache {
+    fn get(&self, file: &Path, mtime_ns: u128, size: u64, ino: u64) -> Option<CachedYamlGuids> {
+        if mtime_ns == 0 {
+            return None;
+        }
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(file)?;
+        if entry.mtime_ns == mtime_ns && entry.size == size && entry.ino == ino {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&self, file: PathBuf, entry: CachedYamlGuids) {
+        if entry.mtime_ns == 0 {
+            return;
+        }
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_YAML_GUID_CACHE_ENTRIES && !guard.contains_key(&file) {
+            guard.clear();
+        }
+        guard.insert(file, entry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[inline]
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0xff,
+    }
+}
+
+/// Parses 32 ASCII hex bytes into a nonzero [`Guid`].
+#[inline]
+fn parse_hex_guid(bytes: &[u8]) -> Option<Guid> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut acc = 0u128;
+    for &b in bytes {
+        let v = hex_val(b);
+        if v == 0xff {
+            return None;
+        }
+        acc = (acc << 4) | u128::from(v);
+    }
+    (acc != 0).then_some(Guid(acc))
+}
+
+fn guid_finder() -> &'static memchr::memmem::Finder<'static> {
+    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    FINDER.get_or_init(|| memchr::memmem::Finder::new(b"guid:"))
+}
+
+/// Scans raw Unity YAML bytes for `guid: <32-hex>` references using SIMD substring search,
+/// returning deduplicated `(Guid, ref_kind_flags)` pairs in first-seen order.
+fn scan_yaml_file_refs(bytes: &[u8]) -> Arc<[(Guid, u8)]> {
+    let finder = guid_finder();
+    let len = bytes.len();
+    let mut out: Vec<(Guid, u8)> = Vec::new();
+    let mut index_by_guid: FxHashMap<Guid, usize> = FxHashMap::default();
+    let mut pos = 0usize;
+    while let Some(rel) = finder.find(&bytes[pos..]) {
+        let i = pos + rel;
+        let mut j = i + 5;
+        while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            j += 1;
+        }
+        if j + 32 <= len
+            && (j + 32 == len || !bytes[j + 32].is_ascii_hexdigit())
+            && let Some(guid) = parse_hex_guid(&bytes[j..j + 32])
+        {
+            let flag = match classify_guid_line(bytes, i) {
+                GuidRefKind::Direct => REF_DIRECT,
+                GuidRefKind::SourcePrefab => REF_SOURCE_PREFAB,
+                GuidRefKind::PrefabMeta => REF_PREFAB_META,
+            };
+            if let Some(&slot) = index_by_guid.get(&guid) {
+                out[slot].1 |= flag;
+            } else {
+                index_by_guid.insert(guid, out.len());
+                out.push((guid, flag));
+            }
+            pos = j + 32;
+        } else {
+            pos = i + 5;
+        }
+    }
+    Arc::from(out)
+}
+
 /// Scans raw Unity YAML bytes for `guid: <32-hex>` references, appending newly discovered GUIDs to
 /// `out` and recording them in `seen`. Also records GUIDs referenced outside PrefabInstance metadata
 /// in `direct` and `m_SourcePrefab:` targets in `source_prefabs`.
+#[cfg(test)]
 fn scan_yaml_guids_classified(
     bytes: &[u8],
     seen: &mut HashSet<Guid>,
@@ -375,43 +553,15 @@ fn scan_yaml_guids_classified(
     direct: &mut HashSet<Guid>,
     source_prefabs: &mut HashSet<Guid>,
 ) {
-    let mut i = 0;
-    let len = bytes.len();
-    while i + 5 < len {
-        // Fast scan for `g` then check `guid:`.
-        if bytes[i] == b'g'
-            && bytes[i + 1] == b'u'
-            && bytes[i + 2] == b'i'
-            && bytes[i + 3] == b'd'
-            && bytes[i + 4] == b':'
-        {
-            let mut j = i + 5;
-            while j < len && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            if j + 32 <= len
-                && bytes[j..j + 32].iter().all(u8::is_ascii_hexdigit)
-                && (j + 32 == len || !bytes[j + 32].is_ascii_hexdigit())
-                && let Ok(text) = std::str::from_utf8(&bytes[j..j + 32])
-                && let Some(guid) = Guid::parse(text)
-                && guid.0 != 0
-            {
-                if seen.insert(guid) {
-                    out.push(guid);
-                }
-                match classify_guid_line(bytes, i) {
-                    GuidRefKind::Direct => {
-                        direct.insert(guid);
-                    }
-                    GuidRefKind::SourcePrefab => {
-                        source_prefabs.insert(guid);
-                    }
-                    GuidRefKind::PrefabMeta => {}
-                }
-            }
-            i = j + 32;
-        } else {
-            i += 1;
+    for &(guid, flags) in scan_yaml_file_refs(bytes).iter() {
+        if seen.insert(guid) {
+            out.push(guid);
+        }
+        if flags & REF_DIRECT != 0 {
+            direct.insert(guid);
+        }
+        if flags & REF_SOURCE_PREFAB != 0 {
+            source_prefabs.insert(guid);
         }
     }
 }
@@ -464,6 +614,7 @@ pub(crate) struct DiscoveredGuids {
 }
 
 /// Discovers transitive external asset GUIDs reachable from `root_file` via YAML `guid:` links.
+#[cfg(test)]
 pub(crate) fn discover_referenced_guids(
     root_file: &Path,
     locate: impl Fn(Guid) -> Option<PathBuf>,
@@ -473,12 +624,25 @@ pub(crate) fn discover_referenced_guids(
 
 /// Discovers transitive external asset GUIDs reachable from one or more root YAML files via
 /// `guid:` links, deduplicating visited files and GUIDs across all roots.
+#[cfg(test)]
 pub(crate) fn discover_referenced_guids_from_roots(
     roots: &[PathBuf],
     locate: impl Fn(Guid) -> Option<PathBuf>,
 ) -> DiscoveredGuids {
-    let mut seen_guids = HashSet::new();
-    let mut seen_files = HashSet::new();
+    discover_referenced_guids_from_roots_cached(roots, None, true, locate)
+}
+
+/// Discovers transitive external asset GUIDs reachable from one or more root YAML files, reusing
+/// `cache` (when provided) to avoid re-reading and re-scanning unchanged YAML files across calls.
+/// When `classify` is `false`, skips populating `direct` and `source_prefabs`.
+pub(crate) fn discover_referenced_guids_from_roots_cached(
+    roots: &[PathBuf],
+    cache: Option<&YamlGuidCache>,
+    classify: bool,
+    locate: impl Fn(Guid) -> Option<PathBuf>,
+) -> DiscoveredGuids {
+    let mut seen_guids: FxHashSet<Guid> = FxHashSet::default();
+    let mut seen_files: FxHashSet<PathBuf> = FxHashSet::default();
     let mut discovered = Vec::new();
     let mut direct = HashSet::new();
     let mut source_prefabs = HashSet::new();
@@ -490,7 +654,6 @@ pub(crate) fn discover_referenced_guids_from_roots(
         }
     }
 
-    let mut batch = Vec::new();
     while let Some((file, depth)) = queue.pop_front() {
         if scanned_files >= MAX_SCAN_FILES {
             break;
@@ -498,32 +661,68 @@ pub(crate) fn discover_referenced_guids_from_roots(
         let Ok(meta) = std::fs::metadata(&file) else {
             continue;
         };
-        if meta.len() == 0 || meta.len() > MAX_SCAN_FILE_BYTES {
+        let size = meta.len();
+        if size == 0 || size > MAX_SCAN_FILE_BYTES {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&file) else {
-            continue;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        #[cfg(not(unix))]
+        let ino = 0u64;
+
+        let entry = if let Some(cached) = cache.and_then(|c| c.get(&file, mtime_ns, size, ino)) {
+            cached
+        } else {
+            let Ok(bytes) = std::fs::read(&file) else {
+                continue;
+            };
+            let is_yaml = looks_like_yaml_prefix(&bytes);
+            let refs = if is_yaml {
+                scan_yaml_file_refs(&bytes)
+            } else {
+                Arc::from(Vec::new())
+            };
+            let fresh = CachedYamlGuids {
+                mtime_ns,
+                size,
+                ino,
+                is_yaml,
+                refs,
+            };
+            if let Some(c) = cache {
+                c.insert(file.clone(), fresh.clone());
+            }
+            fresh
         };
-        if !looks_like_yaml_prefix(&bytes) {
+
+        if !entry.is_yaml {
             continue;
         }
         scanned_files += 1;
-        batch.clear();
-        scan_yaml_guids_classified(
-            &bytes,
-            &mut seen_guids,
-            &mut batch,
-            &mut direct,
-            &mut source_prefabs,
-        );
-        for &g in &batch {
-            discovered.push(g);
-            if depth < MAX_SCAN_DEPTH
-                && let Some(dep_file) = locate(g)
-                && is_scannable_yaml_extension(&dep_file)
-                && seen_files.insert(dep_file.clone())
-            {
-                queue.push_back((dep_file, depth + 1));
+        for &(g, flags) in entry.refs.iter() {
+            if seen_guids.insert(g) {
+                discovered.push(g);
+                if depth < MAX_SCAN_DEPTH
+                    && let Some(dep_file) = locate(g)
+                    && is_scannable_yaml_extension(&dep_file)
+                    && seen_files.insert(dep_file.clone())
+                {
+                    queue.push_back((dep_file, depth + 1));
+                }
+            }
+            if classify {
+                if flags & REF_DIRECT != 0 {
+                    direct.insert(g);
+                }
+                if flags & REF_SOURCE_PREFAB != 0 {
+                    source_prefabs.insert(g);
+                }
             }
         }
     }
@@ -827,5 +1026,96 @@ mod tests {
         assert_eq!(multi.all.iter().filter(|&&g| g == inst_tex_g).count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yaml_guid_cache_reuses_unchanged_files_and_invalidates_on_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-yaml-guid-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tex_a = Guid::parse("11111111111111111111111111111111").unwrap();
+        let tex_b = Guid::parse("22222222222222222222222222222222").unwrap();
+        let bin_g = Guid::parse("33333333333333333333333333333333").unwrap();
+        let root = dir.join("Hero.prefab");
+        let bin_asset = dir.join("Bin.asset");
+        std::fs::write(
+            &root,
+            format!("%YAML 1.1\nm_Tex: {{fileID: 2800000, guid: {tex_a}, type: 3}}\nm_Bin: {{guid: {bin_g}}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &bin_asset,
+            b"\x00\x01\x02guid: 44444444444444444444444444444444",
+        )
+        .unwrap();
+
+        let map: HashMap<Guid, PathBuf> = [(bin_g, bin_asset)].into_iter().collect();
+        let cache = YamlGuidCache::default();
+        assert_eq!(cache.len(), 0);
+
+        let first = discover_referenced_guids_from_roots_cached(
+            std::slice::from_ref(&root),
+            Some(&cache),
+            true,
+            |g| map.get(&g).cloned(),
+        );
+        assert_eq!(first.all, vec![tex_a, bin_g]);
+        assert!(first.direct.contains(&tex_a));
+        assert_eq!(cache.len(), 2); // root YAML + binary asset cached as non-YAML
+
+        // Second call hits cache with identical result (including unclassified mode).
+        let second = discover_referenced_guids_from_roots_cached(
+            std::slice::from_ref(&root),
+            Some(&cache),
+            false,
+            |g| map.get(&g).cloned(),
+        );
+        assert_eq!(second.all, vec![tex_a, bin_g]);
+        assert!(second.direct.is_empty());
+
+        // Editing the prefab changes its size/stamp and invalidates the cached entry immediately.
+        std::fs::write(
+            &root,
+            format!(
+                "%YAML 1.1\nm_Tex: {{fileID: 2800000, guid: {tex_a}, type: 3}}\nm_Other: {{fileID: 2800000, guid: {tex_b}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        let updated = discover_referenced_guids_from_roots_cached(
+            std::slice::from_ref(&root),
+            Some(&cache),
+            true,
+            |g| map.get(&g).cloned(),
+        );
+        assert_eq!(updated.all, vec![tex_a, tex_b]);
+        assert!(updated.direct.contains(&tex_b));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_token_tracks_per_generation_and_global_clear_lock_free() {
+        let mut cache = ScenePrefetchCache::default();
+        let (g1, t1) = cache.begin_generation_with_token();
+        let (g2, t2) = cache.begin_generation_with_token();
+        assert!(!t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+
+        cache.clear(g1);
+        assert!(t1.is_cancelled());
+        assert!(!t2.is_cancelled());
+
+        cache.clear(0);
+        assert!(t2.is_cancelled());
+
+        cache.finish_generation(g1);
+        cache.finish_generation(g2);
+        assert!(cache.in_flight.is_empty());
     }
 }

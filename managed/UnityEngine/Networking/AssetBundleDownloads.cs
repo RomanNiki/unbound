@@ -139,7 +139,16 @@ namespace UnityEngine.Networking
         void Receive()
         {
             string download = m_Cached ? WriteDownload() : null;
-            string requestJson = download != null
+            if (download == null && Native.HasCallBinary)
+            {
+                string requestJson = $"{{\"crc\":{m_Crc},\"reportCrc\":true}}";
+                var span = new ReadOnlySpan<byte>(m_Stream.GetBuffer(), 0, (int)m_Stream.Length);
+                m_Opened = OpenNativeBinary(requestJson, span, out _);
+                m_Stream.SetLength(0);
+                m_Stream.Capacity = 0;
+                return;
+            }
+            string json = download != null
                 ? $"{{\"path\":\"{JsonEncodedText.Encode(download)}\",\"crc\":{m_Crc},\"reportCrc\":true}}"
                 : $"{{\"data\":\"{Convert.ToBase64String(m_Stream.GetBuffer(), 0, (int)m_Stream.Length)}\",\"crc\":{m_Crc},\"reportCrc\":true}}";
             // The archive opens (or is refused) from here on: the download is not needed any more.
@@ -147,7 +156,7 @@ namespace UnityEngine.Networking
             m_Stream.Capacity = 0;
             try
             {
-                m_Opened = OpenNative(requestJson, out _);
+                m_Opened = OpenNative(json, out _);
                 if (m_Opened != null && download != null) m_Version = Keep(download);
             }
             finally
@@ -177,6 +186,26 @@ namespace UnityEngine.Networking
             }
         }
 
+        /// <summary>Opens an archive natively via binary FFI (zero Base64); null, with the
+        /// handler's error and failure set, when it does not.</summary>
+        JsonElement? OpenNativeBinary(string requestJson, ReadOnlySpan<byte> blob, out bool crcMismatch)
+        {
+            crcMismatch = false;
+            JsonElement info;
+            try
+            {
+                info = JsonDocument.Parse(Native.CallBinary("bundle-open", requestJson, blob, out _)).RootElement;
+            }
+            catch (Exception e)
+            {
+                ConsoleLog.Append($"Unbound: the AssetBundle '{m_Url}' does not open: {e.Message}");
+                m_Error = $"Failed to decompress data for the AssetBundle '{m_Url}'.";
+                m_Failure = UnityWebRequest.Result.DataProcessingError;
+                return null;
+            }
+            return FinishOpenNative(info, out crcMismatch);
+        }
+
         /// <summary>Opens an archive natively; null, with the handler's error and failure set,
         /// when it does not.</summary>
         JsonElement? OpenNative(string requestJson, out bool crcMismatch)
@@ -195,6 +224,12 @@ namespace UnityEngine.Networking
                 m_Failure = UnityWebRequest.Result.DataProcessingError;
                 return null;
             }
+            return FinishOpenNative(info, out crcMismatch);
+        }
+
+        JsonElement? FinishOpenNative(JsonElement info, out bool crcMismatch)
+        {
+            crcMismatch = false;
             if (!info.TryGetProperty("crcMismatch", out var mismatch)) return info;
             crcMismatch = true;
             m_Error = $"CRC Mismatch. Provided {mismatch.GetProperty("expected").GetUInt32():x}, calculated {mismatch.GetProperty("actual").GetUInt32():x} from data. Will not load AssetBundle '{m_Url}'";
