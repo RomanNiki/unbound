@@ -411,7 +411,6 @@ namespace Unbound.UIElements
             }
             bool hasEmbeddedData = !string.IsNullOrEmpty(Str(f, "m_FontData"));
             var font = Font.UaFromEditorResource(pathId, Str(f, "m_Name") ?? "", Float(f, "m_FontSize"), fontNames, hasEmbeddedData);
-            if (fontNames != null) font.m_FontNames = fontNames;
             return font;
         }
 

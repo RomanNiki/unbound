@@ -274,8 +274,14 @@ impl EditorDockLayout {
 
     /// Closes all `CustomWindow` tabs matching `window_id`.
     pub fn close_custom_window(&mut self, window_id: &str) {
-        while let Some(loc) = self.find_custom_window_tab(window_id) {
-            self.dock_state.remove_tab(loc);
+        if let Some(EditorTab::CustomWindow { window_id: id, .. }) = &self.maximized_tab
+            && id == window_id
+        {
+            self.restore_from_maximize();
+        }
+        remove_custom_window_from_dock(&mut self.dock_state, window_id);
+        if let Some(saved) = &mut self.saved_before_maximize {
+            remove_custom_window_from_dock(saved, window_id);
         }
     }
 
@@ -414,7 +420,38 @@ impl EditorDockLayout {
         let raw = std::fs::read_to_string(path).ok()?;
         let mut dock: DockState<EditorTab> = serde_json::from_str(&raw).ok()?;
         strip_custom_windows(&mut dock);
+        dock.iter_all_tabs().next()?;
         Some(dock)
+    }
+}
+
+fn remove_custom_window_from_dock(dock: &mut DockState<EditorTab>, window_id: &str) {
+    loop {
+        let mut to_remove = None;
+        'outer: for (surface_idx, surface) in dock.iter_surfaces().enumerate() {
+            if let Some(tree) = surface.node_tree() {
+                for (node_idx, node) in tree.iter().enumerate() {
+                    if let egui_dock::Node::Leaf(leaf) = node {
+                        for (tab_idx, t) in leaf.tabs().iter().enumerate() {
+                            if let EditorTab::CustomWindow { window_id: id, .. } = t
+                                && id == window_id
+                            {
+                                to_remove = Some(egui_dock::TabPath {
+                                    surface: egui_dock::SurfaceIndex(surface_idx),
+                                    node: NodeIndex(node_idx),
+                                    tab: egui_dock::TabIndex(tab_idx),
+                                });
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some(loc) = to_remove else {
+            break;
+        };
+        dock.remove_tab(loc);
     }
 }
 
@@ -427,23 +464,25 @@ fn strip_custom_windows(dock: &mut DockState<EditorTab>) {
 /// the same `window_id`).
 fn prune_dock_custom_windows(dock: &mut DockState<EditorTab>, live_ids: &HashSet<String>) {
     loop {
-        let mut seen: HashSet<String> = HashSet::new();
         let mut to_remove = None;
-        'outer: for (surface_idx, surface) in dock.iter_surfaces().enumerate() {
-            if let Some(tree) = surface.node_tree() {
-                for (node_idx, node) in tree.iter().enumerate() {
-                    if let egui_dock::Node::Leaf(leaf) = node {
-                        for (tab_idx, t) in leaf.tabs().iter().enumerate() {
-                            if let EditorTab::CustomWindow { window_id, .. } = t
-                                && (!live_ids.contains(window_id)
-                                    || !seen.insert(window_id.clone()))
-                            {
-                                to_remove = Some(egui_dock::TabPath {
-                                    surface: egui_dock::SurfaceIndex(surface_idx),
-                                    node: NodeIndex(node_idx),
-                                    tab: egui_dock::TabIndex(tab_idx),
-                                });
-                                break 'outer;
+        {
+            let mut seen: HashSet<&str> = HashSet::new();
+            'outer: for (surface_idx, surface) in dock.iter_surfaces().enumerate() {
+                if let Some(tree) = surface.node_tree() {
+                    for (node_idx, node) in tree.iter().enumerate() {
+                        if let egui_dock::Node::Leaf(leaf) = node {
+                            for (tab_idx, t) in leaf.tabs().iter().enumerate() {
+                                if let EditorTab::CustomWindow { window_id, .. } = t
+                                    && (!live_ids.contains(window_id)
+                                        || !seen.insert(window_id.as_str()))
+                                {
+                                    to_remove = Some(egui_dock::TabPath {
+                                        surface: egui_dock::SurfaceIndex(surface_idx),
+                                        node: NodeIndex(node_idx),
+                                        tab: egui_dock::TabIndex(tab_idx),
+                                    });
+                                    break 'outer;
+                                }
                             }
                         }
                     }
