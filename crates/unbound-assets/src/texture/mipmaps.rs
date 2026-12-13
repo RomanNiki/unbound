@@ -178,6 +178,21 @@ impl Level {
                     .filter(|_| index > 0)
                     .filter(|&(start, _)| index as i32 >= start)
                     .map(|(start, end)| fade_factors(index as i32, start, end, encoding));
+                if fade_params.is_none()
+                    && !encoding.normal_map
+                    && encoding.srgb
+                    && top == Top::Srgb
+                {
+                    let lut = srgb_roundtrip_lut();
+                    if lut.iter().enumerate().any(|(i, &v)| v != i as u8) {
+                        for p in data.as_chunks_mut::<4>().0 {
+                            p[0] = lut[p[0] as usize];
+                            p[1] = lut[p[1] as usize];
+                            p[2] = lut[p[2] as usize];
+                        }
+                    }
+                    return data;
+                }
                 for p in data.as_chunks_mut::<4>().0 {
                     let mut t = decode_rgba8_texel(p, top);
                     if encoding.normal_map && encoding.flip_green {
@@ -298,6 +313,15 @@ fn decode_rgba8_texel(p: &[u8], top: Top) -> [f32; 4] {
 /// A 0..255 value rounded to the nearest byte (halves up).
 pub(super) fn quantize(v: f64) -> u8 {
     ((v + 0.5) as f32).clamp(0.0, 255.0) as u8
+}
+
+/// Exact byte round-trip LUT for `quantize(linear_to_gamma(srgb_to_linear[i]) * 255.0)`.
+fn srgb_roundtrip_lut() -> &'static [u8; 256] {
+    static LUT: OnceLock<[u8; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let table = srgb_to_linear();
+        std::array::from_fn(|i| quantize((linear_to_gamma(table[i]) * 255.0) as f64))
+    })
 }
 
 /// The sRGB-to-linear decoding table of the 256 byte values, in float.
@@ -434,13 +458,104 @@ fn halve_box(src: &Level) -> Level {
     let (w, (dw, dh)) = (src.width as usize, half_size(src));
     let scale = 0.25 * src.scale;
     let mut texels = Vec::with_capacity(dw * dh);
-    for y in 0..dh {
-        for x in 0..dw {
-            let at = |dx: usize, dy: usize| src.texel((2 * y + dy) * w + 2 * x + dx);
-            let (p00, p10, p01, p11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
-            texels.push(std::array::from_fn(|c| {
-                (((p00[c] + p10[c]) + p01[c]) + p11[c]) * scale
-            }));
+    match &src.data {
+        LevelData::Float(buf) => {
+            for y in 0..dh {
+                let r0 = &buf[(2 * y) * w..];
+                let r1 = &buf[(2 * y + 1) * w..];
+                for x in 0..dw {
+                    let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
+                    let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
+                    texels.push([
+                        (((p00[0] + p10[0]) + p01[0]) + p11[0]) * scale,
+                        (((p00[1] + p10[1]) + p01[1]) + p11[1]) * scale,
+                        (((p00[2] + p10[2]) + p01[2]) + p11[2]) * scale,
+                        (((p00[3] + p10[3]) + p01[3]) + p11[3]) * scale,
+                    ]);
+                }
+            }
+        }
+        LevelData::Rgba8 { data, top } => {
+            let chunks = data.as_chunks::<4>().0;
+            match top {
+                Top::Srgb => {
+                    let table = srgb_to_linear();
+                    for y in 0..dh {
+                        let r0 = &chunks[(2 * y) * w..];
+                        let r1 = &chunks[(2 * y + 1) * w..];
+                        for x in 0..dw {
+                            let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
+                            let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
+                            texels.push([
+                                (((table[p00[0] as usize] + table[p10[0] as usize])
+                                    + table[p01[0] as usize])
+                                    + table[p11[0] as usize])
+                                    * scale,
+                                (((table[p00[1] as usize] + table[p10[1] as usize])
+                                    + table[p01[1] as usize])
+                                    + table[p11[1] as usize])
+                                    * scale,
+                                (((table[p00[2] as usize] + table[p10[2] as usize])
+                                    + table[p01[2] as usize])
+                                    + table[p11[2] as usize])
+                                    * scale,
+                                (((p00[3] as f32 * INV_255 + p10[3] as f32 * INV_255)
+                                    + p01[3] as f32 * INV_255)
+                                    + p11[3] as f32 * INV_255)
+                                    * scale,
+                            ]);
+                        }
+                    }
+                }
+                Top::Bytes => {
+                    for y in 0..dh {
+                        let r0 = &chunks[(2 * y) * w..];
+                        let r1 = &chunks[(2 * y + 1) * w..];
+                        for x in 0..dw {
+                            let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
+                            let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
+                            texels.push([
+                                (((p00[0] as f32 + p10[0] as f32) + p01[0] as f32) + p11[0] as f32)
+                                    * scale,
+                                (((p00[1] as f32 + p10[1] as f32) + p01[1] as f32) + p11[1] as f32)
+                                    * scale,
+                                (((p00[2] as f32 + p10[2] as f32) + p01[2] as f32) + p11[2] as f32)
+                                    * scale,
+                                (((p00[3] as f32 + p10[3] as f32) + p01[3] as f32) + p11[3] as f32)
+                                    * scale,
+                            ]);
+                        }
+                    }
+                }
+                Top::Unorm => {
+                    for y in 0..dh {
+                        let r0 = &chunks[(2 * y) * w..];
+                        let r1 = &chunks[(2 * y + 1) * w..];
+                        for x in 0..dw {
+                            let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
+                            let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
+                            texels.push([
+                                (((p00[0] as f32 * INV_255 + p10[0] as f32 * INV_255)
+                                    + p01[0] as f32 * INV_255)
+                                    + p11[0] as f32 * INV_255)
+                                    * scale,
+                                (((p00[1] as f32 * INV_255 + p10[1] as f32 * INV_255)
+                                    + p01[1] as f32 * INV_255)
+                                    + p11[1] as f32 * INV_255)
+                                    * scale,
+                                (((p00[2] as f32 * INV_255 + p10[2] as f32 * INV_255)
+                                    + p01[2] as f32 * INV_255)
+                                    + p11[2] as f32 * INV_255)
+                                    * scale,
+                                (((p00[3] as f32 * INV_255 + p10[3] as f32 * INV_255)
+                                    + p01[3] as f32 * INV_255)
+                                    + p11[3] as f32 * INV_255)
+                                    * scale,
+                            ]);
+                        }
+                    }
+                }
+            }
         }
     }
     float_level(dw, dh, texels)
@@ -734,4 +849,77 @@ fn normals_from_height(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srgb_mip0_lut_is_bit_exact_with_float_roundtrip() {
+        let data: Vec<u8> = (0..256u16)
+            .flat_map(|i| {
+                [
+                    i as u8,
+                    (255 - i) as u8,
+                    ((i * 7) & 255) as u8,
+                    (i & 255) as u8,
+                ]
+            })
+            .collect();
+        let encoding = Encoding {
+            srgb: true,
+            ..Encoding::default()
+        };
+        let fast = Level::from_bytes(16, 16, data.clone(), TextureFormat::Rgba8, Top::Srgb)
+            .into_encode(0, TextureFormat::Rgba8, &encoding);
+        let expected: Vec<u8> = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let mut t = decode_rgba8_texel(p, Top::Srgb);
+                for c in 0..3 {
+                    t[c] = linear_to_gamma(t[c]);
+                }
+                t.map(|v| quantize((v * 255.0) as f64))
+            })
+            .collect();
+        assert_eq!(fast, expected);
+    }
+
+    #[test]
+    fn specialized_halve_box_is_bit_exact_with_generic_texel_loop() {
+        let data: Vec<u8> = (0..64u16)
+            .flat_map(|i| {
+                [
+                    ((i * 17) & 255) as u8,
+                    ((i * 31 + 9) & 255) as u8,
+                    ((i * 53 + 3) & 255) as u8,
+                    ((i * 71) & 255) as u8,
+                ]
+            })
+            .collect();
+        for top in [Top::Bytes, Top::Srgb, Top::Unorm] {
+            let level = Level::from_bytes(8, 8, data.clone(), TextureFormat::Rgba8, top);
+            let fast = halve_box(&level);
+            let LevelData::Float(got) = fast.data else {
+                panic!("expected float level");
+            };
+            let scale = 0.25 * level.scale;
+            let mut expected = Vec::with_capacity(16);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let at = |dx: usize, dy: usize| level.texel((2 * y + dy) * 8 + 2 * x + dx);
+                    let (p00, p10, p01, p11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+                    expected.push(std::array::from_fn(|c| {
+                        (((p00[c] + p10[c]) + p01[c]) + p11[c]) * scale
+                    }));
+                }
+            }
+            for (g, e) in got.iter().zip(&expected) {
+                assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "top={top:?}");
+            }
+        }
+    }
 }

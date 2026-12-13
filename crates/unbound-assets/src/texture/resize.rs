@@ -149,23 +149,22 @@ fn contributors(
             }
         })
         .collect();
-    // Every output texel's weights sum to 1.
-    for i in 0..output as i32 {
-        let mut total = 0f32;
-        for c in &contributors {
-            if (c.n0..=c.n1).contains(&i) {
-                total += c.weights[(i - c.n0) as usize];
-            } else if i < c.n0 {
-                break;
-            }
+    // Every output texel's weights sum to 1 (exact same float addition order as scanning
+    // contributors in ascending order, in O(input + output) time).
+    let mut totals = vec![0f32; output];
+    for c in &contributors {
+        let lo = c.n0.max(0);
+        let hi = c.n1.min(output as i32 - 1);
+        for i in lo..=hi {
+            totals[i as usize] += c.weights[(i - c.n0) as usize];
         }
-        let normalize = 1.0 / total;
-        for c in &mut contributors {
-            if (c.n0..=c.n1).contains(&i) {
-                c.weights[(i - c.n0) as usize] *= normalize;
-            } else if i < c.n0 {
-                break;
-            }
+    }
+    let norms: Vec<f32> = totals.into_iter().map(|t| 1.0 / t).collect();
+    for c in &mut contributors {
+        let lo = c.n0.max(0);
+        let hi = c.n1.min(output as i32 - 1);
+        for i in lo..=hi {
+            c.weights[(i - c.n0) as usize] *= norms[i as usize];
         }
     }
     // Leading zero weights and texels before the image are skipped.
@@ -349,22 +348,11 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
     };
 
     let mut data = vec![0u8; dw * dh * bpp];
-    let mut src_row = vec![[0f32; 4]; w];
-    // For vertical upsampling each output row gathers at most 2 * SUPPORT + 1 = 5 contiguous
-    // source rows; an 8-slot direct-mapped cache avoids redundant horizontal passes.
-    const UPSAMPLE_CACHE: usize = 8;
-    let mut up_cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = Vec::new();
-    let mut up_out: Vec<[f32; 4]> = Vec::new();
-
-    // For vertical downsampling each source row scatters into at most ~5 output rows; reuse those
-    // row accumulators across the whole resize.
-    let mut down_cached_sy: Option<usize> = None;
-    let mut down_hrow: Vec<[f32; 4]> = Vec::new();
-    let mut active: Vec<(usize, Vec<[f32; 4]>)> = Vec::new();
-    let mut free_rows: Vec<Vec<[f32; 4]>> = Vec::new();
-
     let v_kernel = kernel(h, dh);
-    for (start, count) in bands {
+    let row_bytes = dw * bpp;
+
+    let run_band = |start: usize, count: usize, band_data: &mut [u8]| {
+        let mut src_row = vec![[0f32; 4]; w];
         let (scale, shift) = if jobs < 2 {
             (count as f32 / h as f32, 0.0)
         } else {
@@ -376,13 +364,14 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
             )
         };
         let v_filters = contributors(v_kernel, scale, shift, h, count);
+        // `band_data` stores top-down rows covering bottom-up range `start..start + count`,
+        // so bottom-up row `start + k` sits at local top-down row `count - 1 - k`.
         if upsampling(scale) {
-            if up_cache.is_empty() {
-                up_cache = (0..UPSAMPLE_CACHE)
-                    .map(|_| (None, vec![[0f32; 4]; dw]))
-                    .collect();
-                up_out = vec![[0f32; 4]; dw];
-            }
+            const UPSAMPLE_CACHE: usize = 8;
+            let mut up_cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = (0..UPSAMPLE_CACHE)
+                .map(|_| (None, vec![[0f32; 4]; dw]))
+                .collect();
+            let mut up_out = vec![[0f32; 4]; dw];
             for (y_in_band, c) in v_filters.iter().enumerate() {
                 up_out.fill([0.0; 4]);
                 for k in c.n0..=c.n1 {
@@ -407,12 +396,13 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
                         }
                     }
                 }
-                write_output_row(&mut data, image.format, dw, dh, start + y_in_band, &up_out);
+                write_output_row(band_data, image.format, dw, count, y_in_band, &up_out);
             }
         } else {
-            if down_hrow.is_empty() {
-                down_hrow = vec![[0f32; 4]; dw];
-            }
+            let mut down_cached_sy: Option<usize> = None;
+            let mut down_hrow = vec![[0f32; 4]; dw];
+            let mut active: Vec<(usize, Vec<[f32; 4]>)> = Vec::new();
+            let mut free_rows: Vec<Vec<[f32; 4]>> = Vec::new();
             let v_margin = margin(scale);
             let mut last_n = vec![usize::MAX; count];
             for (n, c) in v_filters.iter().enumerate() {
@@ -456,13 +446,36 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
                     }
                     if last_n[ku] == n {
                         let (_, mut finished) = active.swap_remove(pos);
-                        write_output_row(&mut data, image.format, dw, dh, start + ku, &finished);
+                        write_output_row(band_data, image.format, dw, count, ku, &finished);
                         finished.fill([0.0; 4]);
                         free_rows.push(finished);
                     }
                 }
             }
             debug_assert!(active.is_empty());
+        }
+    };
+
+    // Split `data` (top-down rows) into disjoint slices matching bottom-up bands:
+    // bottom-up band `(start, count)` maps to top-down rows `dh - (start + count) .. dh - start`.
+    if bands.len() >= 2 && (w * h >= 512 * 512 || dw * dh >= 256 * 256) {
+        use rayon::prelude::*;
+        let mut slices: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(bands.len());
+        let mut rest = data.as_mut_slice();
+        for &(start, count) in bands.iter().rev() {
+            let (head, tail) = rest.split_at_mut(count * row_bytes);
+            slices.push((start, count, head));
+            rest = tail;
+        }
+        debug_assert!(rest.is_empty());
+        slices
+            .into_par_iter()
+            .for_each(|(start, count, slice)| run_band(start, count, slice));
+    } else {
+        for &(start, count) in &bands {
+            let top_start = (dh - (start + count)) * row_bytes;
+            let top_end = (dh - start) * row_bytes;
+            run_band(start, count, &mut data[top_start..top_end]);
         }
     }
 
@@ -471,5 +484,59 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
         height,
         format: image.format,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contributors_linear_normalization_matches_quadratic_reference() {
+        for &(input, output) in &[(64, 32), (100, 33), (513, 127), (17, 17), (1, 1)] {
+            let scale = output as f32 / input as f32;
+            let got = contributors(Kernel::Mitchell, scale, 0.0, input, output);
+            for i in 0..output as i32 {
+                let mut sum = 0f32;
+                for c in &got {
+                    if (c.n0..=c.n1).contains(&i) {
+                        sum += c.weights[(i - c.n0) as usize];
+                    }
+                }
+                assert!(
+                    (sum - 1.0).abs() < 1e-5,
+                    "({input}->{output}) i={i} sum={sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mitchell_parallel_bands_match_dimensions_and_edges() {
+        // Exercises parallel band split (>= 512x512 input) with odd NPOT dimensions.
+        let (w, h) = (513u32, 515u32);
+        let data: Vec<u8> = (0..(w * h) as usize)
+            .flat_map(|i| {
+                let (x, y) = (i % w as usize, i / w as usize);
+                [
+                    ((x * 7 + y * 3) & 255) as u8,
+                    ((x * 5 ^ y * 11) & 255) as u8,
+                    ((x + y * 13) & 255) as u8,
+                    if (x + y) % 5 == 0 { 0 } else { 255 },
+                ]
+            })
+            .collect();
+        let src = Image {
+            width: w,
+            height: h,
+            format: TextureFormat::Rgba8,
+            data,
+        };
+        let resized = mitchell(&src, 257, 259);
+        assert_eq!((resized.width, resized.height), (257, 259));
+        assert_eq!(resized.data.len(), 257 * 259 * 4);
+        // Degenerate 1x1 target.
+        let one = mitchell(&src, 1, 1);
+        assert_eq!(one.data.len(), 4);
     }
 }

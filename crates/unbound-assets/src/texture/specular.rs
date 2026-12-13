@@ -285,8 +285,9 @@ fn approx_sin_turns(x: f32) -> f32 {
     (x4 * x4 * 39.657_032 + (x2 * -76.568_62 + 81.601_82) * x4 + x2 * -41.341_66 + 6.283_185) * x
 }
 
-/// The face, and the position on it in texels of a level of `size`, a direction reads.
-fn locate(d: [f32; 3], size: f32) -> (usize, f32, f32) {
+/// The face, normalised `[0, 1]` face coordinates `(u, v)`, and the major axis magnitude `m`.
+#[inline]
+fn locate_uv(d: [f32; 3]) -> (usize, f32, f32, f32) {
     let [x, y, z] = d;
     let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
     let z_major = ax <= az && ay <= az;
@@ -307,27 +308,39 @@ fn locate(d: [f32; 3], size: f32) -> (usize, f32, f32) {
     } else {
         (sign * z, y)
     };
-    let m = major.abs().max(EPSILON);
+    let abs_major = major.abs();
+    let m = abs_major.max(EPSILON);
     let u = ((u / m) * 0.5 + 0.5).clamp(0.0, 1.0);
     let v = ((v / m) * -0.5 + 0.5).clamp(0.0, 1.0);
-    (face, u * size - 0.5, v * size - 0.5)
+    (face, u, v, abs_major)
 }
 
+#[inline]
 fn bilinear(level: &Level, face: usize, px: f32, py: f32) -> [f32; 4] {
     // Bordered coordinates: texel i sits at i + 1.
     let ix = (px + 1.0) as usize;
     let iy = (py + 1.0) as usize;
     let fx = px - (ix as f32 - 1.0);
     let fy = py - (iy as f32 - 1.0);
-    let (p00, p10) = (level.at(face, ix, iy), level.at(face, ix + 1, iy));
-    let (p01, p11) = (level.at(face, ix, iy + 1), level.at(face, ix + 1, iy + 1));
-    let (w00, w10) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy));
-    let (w01, w11) = ((1.0 - fx) * fy, fx * fy);
+    let stride = level.stride();
+    let base = iy * stride + ix;
+    let face_buf = &level.faces[face];
+    let p00 = face_buf[base];
+    let p10 = face_buf[base + 1];
+    let p01 = face_buf[base + stride];
+    let p11 = face_buf[base + stride + 1];
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
     // A texel of zero weight is left out (an infinite one would make the read NaN).
     let mut out = [0.0f32; 4];
     for (p, w) in [(p00, w00), (p10, w10), (p01, w01), (p11, w11)] {
         if w != 0.0 {
-            (0..4).for_each(|c| out[c] += p[c] * w);
+            out[0] += p[0] * w;
+            out[1] += p[1] * w;
+            out[2] += p[2] * w;
+            out[3] += p[3] * w;
         }
     }
     out
@@ -367,68 +380,103 @@ fn sampled(
     let t = tables();
     let strata = strata(level);
     let samples = p.samples;
-    let top = (chain.len() - 1) as f32;
+    let inv_samples = 1.0 / samples as f32;
+    let tau_over_samples = TAU / samples as f32;
+    let samples_mask = samples - 1;
+    let a2 = p.a2;
+    let one_minus_a2 = 1.0 - a2;
+    let a2_minus_1 = a2 - 1.0;
+    let top_idx = chain.len() - 1;
+    let top = top_idx as f32;
     let tan = tangent(n);
     let bit = cross(tan, n);
     // The texel's turn of the whole set, within one azimuth stratum.
     let turn = t.second[((t.first[(y & TABLE_MASK) as usize] as u32 + x) & TABLE_MASK) as usize]
         as f32
         * UNIT_FRACTION
-        * (TAU / samples as f32);
+        * tau_over_samples;
     let (sr, cr) = (turn.sin(), turn.cos());
-    let rotated: [f32; 3] = std::array::from_fn(|c| tan[c] * cr - bit[c] * sr);
-    let across: [f32; 3] = std::array::from_fn(|c| tan[c] * sr + bit[c] * cr);
+    let rotated = [
+        tan[0] * cr - bit[0] * sr,
+        tan[1] * cr - bit[1] * sr,
+        tan[2] * cr - bit[2] * sr,
+    ];
+    let across = [
+        tan[0] * sr + bit[0] * cr,
+        tan[1] * sr + bit[1] * cr,
+        tan[2] * sr + bit[2] * cr,
+    ];
     let offset =
         t.second[((t.first[(x & TABLE_MASK) as usize] as u32 + y) & TABLE_MASK) as usize] as u32;
     let mut sum = [0.0f32; 4];
     for k in 0..samples {
         let index = strata.order[k as usize] as u32 + offset;
         let jitter = (index & TABLE_MASK) as usize;
-        let azimuth = ((t.first[jitter] as f32 * UNIT_FRACTION + k as f32)
-            * (TAU / samples as f32))
-            * INV_TAU;
+        let azimuth =
+            ((t.first[jitter] as f32 * UNIT_FRACTION + k as f32) * tau_over_samples) * INV_TAU;
         let polar = (t.second[jitter] as f32 * UNIT_FRACTION
-            + strata.polar[(index & (samples - 1)) as usize] as f32)
-            * (1.0 / samples as f32);
-        let cos2 = polar / ((1.0 - p.a2) * polar + p.a2);
+            + strata.polar[(index & samples_mask) as usize] as f32)
+            * inv_samples;
+        let cos2 = polar / (one_minus_a2 * polar + a2);
         let cos_t = cos2.sqrt();
         let sin_t = (1.0 - cos_t * cos_t).sqrt();
         let along = approx_sin_turns(0.25 - (azimuth - azimuth.round_ties_even()).abs()) * sin_t;
         let shifted = azimuth - 0.25;
         let side = approx_sin_turns(0.25 - (shifted - shifted.round_ties_even()).abs()) * sin_t;
-        let d: [f32; 3] =
-            std::array::from_fn(|c| n[c] * cos_t + rotated[c] * side + across[c] * along);
-        let denom = cos_t * cos_t * (p.a2 - 1.0) + 1.0;
-        let density = (cos_t * p.a2) / (denom * PI * denom);
-        let major = d[0].abs().max(d[1].abs()).max(d[2].abs());
+        let d = [
+            n[0] * cos_t + rotated[0] * side + across[0] * along,
+            n[1] * cos_t + rotated[1] * side + across[1] * along,
+            n[2] * cos_t + rotated[2] * side + across[2] * along,
+        ];
+        let denom = cos_t * cos_t * a2_minus_1 + 1.0;
+        let density = (cos_t * a2) / (denom * PI * denom);
+        let (face, u, v, major) = locate_uv(d);
         let lod = p.lod_bias - approx_log2(density * major * major * major) * 0.5;
         let lod = lod.max(p.min_lod).max(0.0).min(top);
         let l0 = lod as usize;
-        let l1 = (l0 + 1).min(chain.len() - 1);
         let f = lod - l0 as f32;
-        let read = |l: usize| {
-            let (face, px, py) = locate(d, chain[l].size as f32);
-            bilinear(&chain[l], face, px, py)
-        };
+        let c0 = &chain[l0];
+        let s0 = c0.size as f32;
         // A level of zero weight is not read (an infinite texel would make it NaN).
-        let a = read(l0);
+        let a = bilinear(c0, face, u * s0 - 0.5, v * s0 - 0.5);
         if f > 0.0 {
-            let b = read(l1);
-            (0..4).for_each(|c| sum[c] += a[c] * (1.0 - f) + b[c] * f);
+            let l1 = (l0 + 1).min(top_idx);
+            let c1 = &chain[l1];
+            let s1 = c1.size as f32;
+            let b = bilinear(c1, face, u * s1 - 0.5, v * s1 - 0.5);
+            let one_minus_f = 1.0 - f;
+            sum[0] += a[0] * one_minus_f + b[0] * f;
+            sum[1] += a[1] * one_minus_f + b[1] * f;
+            sum[2] += a[2] * one_minus_f + b[2] * f;
+            sum[3] += a[3] * one_minus_f + b[3] * f;
         } else {
-            (0..4).for_each(|c| sum[c] += a[c]);
+            sum[0] += a[0];
+            sum[1] += a[1];
+            sum[2] += a[2];
+            sum[3] += a[3];
         }
     }
-    sum.map(|c| c / samples as f32)
+    [
+        sum[0] / samples as f32,
+        sum[1] / samples as f32,
+        sum[2] / samples as f32,
+        sum[3] / samples as f32,
+    ]
 }
 
-/// The lobe's average around `n` over every texel of one level, weighted by the lobe and the
-/// texel's solid angle.
-fn whole(level: &Level, a2: f32, n: [f32; 3]) -> [f32; 4] {
+/// Precomputed source texel of a cubemap level summed whole by [`whole_prepared`]: direction
+/// vector `v`, its inverse length `r`, solid-angle weight `r³`, and colour `p`.
+struct WholeTexel {
+    v: [f32; 3],
+    r: f32,
+    r3: f32,
+    p: [f32; 4],
+}
+
+fn prepare_whole_level(level: &Level) -> Vec<WholeTexel> {
     let s = level.size;
     let inv = 1.0 / s as f32;
-    let mut sum = [0.0f32; 4];
-    let mut weights = 0.0f32;
+    let mut out = Vec::with_capacity(6 * s * s);
     for face in 0..6 {
         for y in 0..s {
             let tc = -(1.0 - ((y as f32 + 0.5) * inv) * 2.0);
@@ -436,19 +484,40 @@ fn whole(level: &Level, a2: f32, n: [f32; 3]) -> [f32; 4] {
                 let sc = ((x as f32 + 0.5) * inv) * 2.0 - 1.0;
                 let v = face_vector(face, sc, tc);
                 let r = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                let c = (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]) * r;
-                if c <= 0.0 {
-                    continue;
-                }
-                let denom = c * c * (a2 - 1.0) + 1.0;
-                let w = (a2 * c) / (denom * PI * denom) * (r * r * r);
+                let r3 = r * r * r;
                 let p = level.at(face, x + 1, y + 1);
-                (0..4).for_each(|i| sum[i] += p[i] * w);
-                weights += w;
+                out.push(WholeTexel { v, r, r3, p });
             }
         }
     }
-    sum.map(|c| c / weights)
+    out
+}
+
+/// The lobe's average around `n` over every precomputed texel of one level, weighted by the lobe
+/// and each texel's solid angle (bit-exact with computing `face_vector` and `r` inline).
+fn whole_prepared(texels: &[WholeTexel], a2: f32, n: [f32; 3]) -> [f32; 4] {
+    let a2_minus_1 = a2 - 1.0;
+    let mut sum = [0.0f32; 4];
+    let mut weights = 0.0f32;
+    for t in texels {
+        let c = (n[0] * t.v[0] + n[1] * t.v[1] + n[2] * t.v[2]) * t.r;
+        if c <= 0.0 {
+            continue;
+        }
+        let denom = c * c * a2_minus_1 + 1.0;
+        let w = (a2 * c) / (denom * PI * denom) * t.r3;
+        sum[0] += t.p[0] * w;
+        sum[1] += t.p[1] * w;
+        sum[2] += t.p[2] * w;
+        sum[3] += t.p[3] * w;
+        weights += w;
+    }
+    [
+        sum[0] / weights,
+        sum[1] / weights,
+        sum[2] / weights,
+        sum[3] / weights,
+    ]
 }
 
 /// Each face's mip chain, glossy-convolved. `faces`: six square faces of linear RGBA floats
@@ -471,29 +540,35 @@ pub(super) fn convolve(faces: &[Image]) -> Vec<Vec<Image>> {
         .map(|(t, s)| Level::bordered(t, *s))
         .collect();
     let mut out: Vec<Vec<Vec<[f32; 4]>>> = texels.into_iter().map(|t| vec![t]).collect();
+    let mut prepared_whole: Vec<Option<Vec<WholeTexel>>> = (0..chain.len()).map(|_| None).collect();
     for level in 1..mip_count {
         let s = (size >> level) as usize;
         let next: Vec<Vec<[f32; 4]>> = if level < convolved {
             let p = LevelParameters::new(level, convolved, size, mip_count);
-            (0..6)
-                .map(|face| {
-                    (0..s * s)
-                        .into_par_iter()
-                        .map(|i| {
-                            let (x, y) = ((i % s) as u32, (i / s) as u32);
-                            let sc = ((x as f32 + 0.5) / s as f32) * 2.0 - 1.0;
-                            let tc = -(1.0 - ((y as f32 + 0.5) / s as f32) * 2.0);
-                            let v = face_vector(face, sc, tc);
-                            let inv = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                            let n = v.map(|c| c * inv);
-                            match p.whole_level {
-                                Some(l) => whole(&chain[l], p.a2, n),
-                                None => sampled(&chain, &p, level, n, x, y),
-                            }
-                        })
-                        .collect()
+            let whole_texels: Option<&[WholeTexel]> = p.whole_level.map(|l| {
+                prepared_whole[l]
+                    .get_or_insert_with(|| prepare_whole_level(&chain[l]))
+                    .as_slice()
+            });
+            let face_len = s * s;
+            let all: Vec<[f32; 4]> = (0..6 * face_len)
+                .into_par_iter()
+                .map(|idx| {
+                    let face = idx / face_len;
+                    let i = idx - face * face_len;
+                    let (x, y) = ((i % s) as u32, (i / s) as u32);
+                    let sc = ((x as f32 + 0.5) / s as f32) * 2.0 - 1.0;
+                    let tc = -(1.0 - ((y as f32 + 0.5) / s as f32) * 2.0);
+                    let v = face_vector(face, sc, tc);
+                    let inv = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    let n = [v[0] * inv, v[1] * inv, v[2] * inv];
+                    match whole_texels {
+                        Some(texels) => whole_prepared(texels, p.a2, n),
+                        None => sampled(&chain, &p, level, n, x, y),
+                    }
                 })
-                .collect()
+                .collect();
+            all.chunks_exact(face_len).map(|c| c.to_vec()).collect()
         } else {
             let above = (size >> (level - 1)) as usize;
             out.iter()
@@ -510,15 +585,17 @@ pub(super) fn convolve(faces: &[Image]) -> Vec<Vec<Image>> {
                 .into_iter()
                 .map(|texels| {
                     let s = (texels.len() as f64).sqrt() as u32;
+                    let mut data = Vec::with_capacity(texels.len() * 16);
+                    for px in &texels {
+                        for &c in px {
+                            data.extend_from_slice(&c.to_le_bytes());
+                        }
+                    }
                     Image {
                         width: s,
                         height: s,
                         format: TextureFormat::Rgba32F,
-                        data: texels
-                            .iter()
-                            .flatten()
-                            .flat_map(|c| c.to_le_bytes())
-                            .collect(),
+                        data,
                     }
                 })
                 .collect()
@@ -654,5 +731,60 @@ mod tests {
         assert_eq!(picks, [None, Some(1), Some(1), Some(1), Some(1), None]);
         // Small cubes (fewer than six mips) always sample.
         assert!((1..4).all(|l| LevelParameters::new(l, 4, 8, 4).whole_level.is_none()));
+    }
+
+    #[test]
+    fn whole_prepared_is_bit_exact_with_inline_summation() {
+        let size = 8usize;
+        let faces: [Vec<[f32; 4]>; 6] = std::array::from_fn(|f| {
+            (0..size * size)
+                .map(|i| {
+                    let h = ((f * 97 + i * 31 + 7) % 251) as f32 / 100.0;
+                    [h, h * 0.5 + 0.1, (2.5 - h).max(0.0), 1.0]
+                })
+                .collect()
+        });
+        let level = Level::bordered(&faces, size);
+        let prepared = prepare_whole_level(&level);
+        let inv = 1.0 / size as f32;
+        for a2 in [0.05f32, 0.25, 0.75] {
+            for raw_n in [
+                [1.0f32, 0.2, -0.3],
+                [-0.4, 0.9, 0.1],
+                [0.0, -0.6, 0.8],
+                [0.577, -0.577, -0.577],
+            ] {
+                let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+                let n = raw_n.map(|c| c / len);
+                let mut sum = [0.0f32; 4];
+                let mut weights = 0.0f32;
+                for face in 0..6 {
+                    for y in 0..size {
+                        let tc = -(1.0 - ((y as f32 + 0.5) * inv) * 2.0);
+                        for x in 0..size {
+                            let sc = ((x as f32 + 0.5) * inv) * 2.0 - 1.0;
+                            let v = face_vector(face, sc, tc);
+                            let r = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                            let c = (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]) * r;
+                            if c <= 0.0 {
+                                continue;
+                            }
+                            let denom = c * c * (a2 - 1.0) + 1.0;
+                            let w = (a2 * c) / (denom * PI * denom) * (r * r * r);
+                            let p = level.at(face, x + 1, y + 1);
+                            (0..4).for_each(|i| sum[i] += p[i] * w);
+                            weights += w;
+                        }
+                    }
+                }
+                let expected = sum.map(|c| c / weights);
+                let actual = whole_prepared(&prepared, a2, n);
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "a2={a2} n={n:?}"
+                );
+            }
+        }
     }
 }

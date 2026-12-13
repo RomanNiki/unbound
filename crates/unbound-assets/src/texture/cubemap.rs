@@ -222,12 +222,20 @@ pub(super) fn faces(image: &Image, layout: Layout, size: u32) -> Vec<Image> {
             };
             vec![face; 6]
         }
-        Layout::LatLong => (0..6)
-            .map(|face| project(image, face, size, panorama))
-            .collect(),
-        Layout::SphereMap => (0..6)
-            .map(|face| project(image, face, size, sphere_map))
-            .collect(),
+        Layout::LatLong => {
+            use rayon::prelude::*;
+            (0..6)
+                .into_par_iter()
+                .map(|face| project(image, face, size, panorama))
+                .collect()
+        }
+        Layout::SphereMap => {
+            use rayon::prelude::*;
+            (0..6)
+                .into_par_iter()
+                .map(|face| project(image, face, size, sphere_map))
+                .collect()
+        }
     }
 }
 
@@ -265,15 +273,6 @@ fn pixel(image: &Image, x: usize, y: usize) -> [f32; 4] {
     }
 }
 
-fn store(format: TextureFormat, value: [f32; 4], out: &mut Vec<u8>) {
-    match format {
-        TextureFormat::Rgba8 => out.extend(value.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)),
-        TextureFormat::Rgba32F => value
-            .iter()
-            .for_each(|c| out.extend_from_slice(&c.to_le_bytes())),
-    }
-}
-
 /// Where in the image (u right, v down, 0..1) a direction is taken from, and whether the image
 /// wraps around horizontally.
 type Mapping = fn([f32; 3]) -> (f32, f32, bool);
@@ -303,11 +302,15 @@ fn sphere_map(d: [f32; 3]) -> (f32, f32, bool) {
 /// image is sampled from the bottom up with texel centres at whole coordinates (u·w, and v·h − 1
 /// counted from the top).
 fn project(image: &Image, face: usize, size: u32, mapping: Mapping) -> Image {
+    use rayon::prelude::*;
     let (w, h) = (image.width as f32, image.height as f32);
-    let mut data = Vec::with_capacity((size * size) as usize * image.format.bytes_per_pixel());
-    for y in 0..size {
+    let bpp = image.format.bytes_per_pixel();
+    let row_bytes = size as usize * bpp;
+    let mut data = vec![0u8; size as usize * row_bytes];
+    let project_row = |y: usize, row_out: &mut [u8]| {
+        let t = y as f32 / size as f32;
         for x in 0..size {
-            let d = direction(face, x as f32 / size as f32, y as f32 / size as f32);
+            let d = direction(face, x as f32 / size as f32, t);
             let (u, v, wraps) = mapping(d);
             let fx = u * w;
             let fx = if wraps { fx } else { fx.clamp(0.0, w - 1.0) };
@@ -326,11 +329,40 @@ fn project(image: &Image, face: usize, size: u32, mapping: Mapping) -> Image {
             let p10 = pixel(image, xi(1.0), yi(0.0));
             let p01 = pixel(image, xi(0.0), yi(1.0));
             let p11 = pixel(image, xi(1.0), yi(1.0));
-            let value: [f32; 4] = std::array::from_fn(|c| {
-                (p00[c] * (1.0 - ax) + p10[c] * ax) * (1.0 - ay)
-                    + (p01[c] * (1.0 - ax) + p11[c] * ax) * ay
-            });
-            store(image.format, value, &mut data);
+            let one_minus_ax = 1.0 - ax;
+            let one_minus_ay = 1.0 - ay;
+            let value = [
+                (p00[0] * one_minus_ax + p10[0] * ax) * one_minus_ay
+                    + (p01[0] * one_minus_ax + p11[0] * ax) * ay,
+                (p00[1] * one_minus_ax + p10[1] * ax) * one_minus_ay
+                    + (p01[1] * one_minus_ax + p11[1] * ax) * ay,
+                (p00[2] * one_minus_ax + p10[2] * ax) * one_minus_ay
+                    + (p01[2] * one_minus_ax + p11[2] * ax) * ay,
+                (p00[3] * one_minus_ax + p10[3] * ax) * one_minus_ay
+                    + (p01[3] * one_minus_ax + p11[3] * ax) * ay,
+            ];
+            let dst = &mut row_out[x as usize * bpp..(x as usize + 1) * bpp];
+            match image.format {
+                TextureFormat::Rgba8 => {
+                    for c in 0..4 {
+                        dst[c] = (value[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                }
+                TextureFormat::Rgba32F => {
+                    for c in 0..4 {
+                        dst[c * 4..c * 4 + 4].copy_from_slice(&value[c].to_le_bytes());
+                    }
+                }
+            }
+        }
+    };
+    if size >= 128 {
+        data.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, row_out)| project_row(y, row_out));
+    } else {
+        for (y, row_out) in data.chunks_mut(row_bytes).enumerate() {
+            project_row(y, row_out);
         }
     }
     Image {

@@ -10,9 +10,33 @@ pub const NONE: (u16, u16) = (u16::MAX, u16::MAX);
 /// small scratch buffers reused across the whole image rather than two full-image seed grids.
 const TILE: usize = 256;
 
-#[inline]
-fn distance((sx, sy): (u16, u16), x: usize, y: usize) -> usize {
-    sx.abs_diff(x as u16) as usize + sy.abs_diff(y as u16) as usize
+/// Packed `(sx, sy)` seed: `((sy as u32) << 16) | (sx as u32)`, or `PACKED_NONE`.
+const PACKED_NONE: u32 = u32::MAX;
+
+#[inline(always)]
+fn pack_seed(x: usize, y: usize) -> u32 {
+    ((y as u32) << 16) | (x as u32)
+}
+
+#[inline(always)]
+fn unpack_seed(seed: u32) -> (u16, u16) {
+    ((seed & 0xffff) as u16, (seed >> 16) as u16)
+}
+
+#[inline(always)]
+fn packed_distance(seed: u32, gx: u32, gy: u32) -> u32 {
+    (seed & 0xffff).abs_diff(gx) + (seed >> 16).abs_diff(gy)
+}
+
+#[inline(always)]
+fn consider_seed(seed: u32, gx: u32, gy: u32, best: &mut u32, best_distance: &mut u32) {
+    if seed != PACKED_NONE {
+        let d = packed_distance(seed, gx, gy);
+        if d < *best_distance {
+            *best = seed;
+            *best_distance = d;
+        }
+    }
 }
 
 /// Runs the jump flood in bounded-memory tiles and invokes `visit(ctx, x, y, seed)` for every
@@ -58,8 +82,8 @@ pub fn jump_flood_with<C: ?Sized>(
         (w, h)
     };
 
-    let mut cur: Vec<(u16, u16)> = Vec::new();
-    let mut next: Vec<(u16, u16)> = Vec::new();
+    let mut cur: Vec<u32> = Vec::new();
+    let mut next: Vec<u32> = Vec::new();
 
     for ty0 in (0..h).step_by(tile_h) {
         let ty1 = (ty0 + tile_h).min(h);
@@ -87,20 +111,21 @@ pub fn jump_flood_with<C: ?Sized>(
             let eh = ey1 - ey0;
             let len = ew * eh;
 
-            cur.resize(len, NONE);
-            next.resize(len, NONE);
+            cur.resize(len, PACKED_NONE);
+            next.resize(len, PACKED_NONE);
 
             let mut any_solid = false;
             for ly in 0..eh {
                 let gy = ey0 + ly;
-                let row = ly * ew;
-                for lx in 0..ew {
+                let row = &mut cur[ly * ew..(ly + 1) * ew];
+                let gy_hi = (gy as u32) << 16;
+                for (lx, slot) in row.iter_mut().enumerate() {
                     let gx = ex0 + lx;
                     if solid(ctx, gx, gy) {
-                        cur[row + lx] = (gx as u16, gy as u16);
+                        *slot = gy_hi | (gx as u32);
                         any_solid = true;
                     } else {
-                        cur[row + lx] = NONE;
+                        *slot = PACKED_NONE;
                     }
                 }
             }
@@ -116,60 +141,194 @@ pub fn jump_flood_with<C: ?Sized>(
                 let ay0 = ty0.saturating_sub(rem) - ey0;
                 let ay1 = (ty1 + rem).min(h) - ey0;
                 let k_rows = k * ew;
+                let mid_lo = k.saturating_sub(ex0).clamp(ax0, ax1);
+                let mid_hi = w.saturating_sub(k).saturating_sub(ex0).clamp(mid_lo, ax1);
+                let cur_slice = cur.as_slice();
+                let next_slice = next.as_mut_slice();
                 for ly in ay0..ay1 {
                     let gy = ey0 + ly;
+                    let gy_u32 = gy as u32;
+                    let gy_hi = gy_u32 << 16;
                     let row = ly * ew;
                     let has_below = gy >= k;
                     let has_above = gy + k < h;
-                    for lx in ax0..ax1 {
+
+                    // Left border where `gx < k`.
+                    for lx in ax0..mid_lo {
                         let gx = ex0 + lx;
+                        let gx_u32 = gx as u32;
                         let idx = row + lx;
-                        let mut best = cur[idx];
-                        if best != (gx as u16, gy as u16) {
-                            let mut best_distance = if best == NONE {
-                                usize::MAX
+                        let mut best = cur_slice[idx];
+                        if best != (gy_hi | gx_u32) {
+                            let mut best_distance = if best == PACKED_NONE {
+                                u32::MAX
                             } else {
-                                distance(best, gx, gy)
+                                packed_distance(best, gx_u32, gy_u32)
                             };
-                            // Exact candidate order: (-k, 0), (+k, 0), (0, -k), (0, +k).
-                            if gx >= k {
-                                let seed = cur[idx - k];
-                                if seed != NONE {
-                                    let d = distance(seed, gx, gy);
-                                    if d < best_distance {
-                                        (best, best_distance) = (seed, d);
-                                    }
-                                }
-                            }
                             if gx + k < w {
-                                let seed = cur[idx + k];
-                                if seed != NONE {
-                                    let d = distance(seed, gx, gy);
-                                    if d < best_distance {
-                                        (best, best_distance) = (seed, d);
-                                    }
-                                }
+                                consider_seed(
+                                    cur_slice[idx + k],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
                             }
                             if has_below {
-                                let seed = cur[idx - k_rows];
-                                if seed != NONE {
-                                    let d = distance(seed, gx, gy);
-                                    if d < best_distance {
-                                        (best, best_distance) = (seed, d);
-                                    }
-                                }
+                                consider_seed(
+                                    cur_slice[idx - k_rows],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
                             }
                             if has_above {
-                                let seed = cur[idx + k_rows];
-                                if seed != NONE {
-                                    let d = distance(seed, gx, gy);
-                                    if d < best_distance {
-                                        best = seed;
-                                    }
-                                }
+                                consider_seed(
+                                    cur_slice[idx + k_rows],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
                             }
                         }
-                        next[idx] = best;
+                        next_slice[idx] = best;
+                    }
+
+                    // Interior where both `gx >= k` and `gx + k < w`.
+                    if has_below && has_above {
+                        for lx in mid_lo..mid_hi {
+                            let gx_u32 = (ex0 + lx) as u32;
+                            let idx = row + lx;
+                            let mut best = cur_slice[idx];
+                            if best != (gy_hi | gx_u32) {
+                                let mut best_distance = if best == PACKED_NONE {
+                                    u32::MAX
+                                } else {
+                                    packed_distance(best, gx_u32, gy_u32)
+                                };
+                                // Exact candidate order: (-k, 0), (+k, 0), (0, -k), (0, +k).
+                                consider_seed(
+                                    cur_slice[idx - k],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                                consider_seed(
+                                    cur_slice[idx + k],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                                consider_seed(
+                                    cur_slice[idx - k_rows],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                                consider_seed(
+                                    cur_slice[idx + k_rows],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                            }
+                            next_slice[idx] = best;
+                        }
+                    } else {
+                        for lx in mid_lo..mid_hi {
+                            let gx_u32 = (ex0 + lx) as u32;
+                            let idx = row + lx;
+                            let mut best = cur_slice[idx];
+                            if best != (gy_hi | gx_u32) {
+                                let mut best_distance = if best == PACKED_NONE {
+                                    u32::MAX
+                                } else {
+                                    packed_distance(best, gx_u32, gy_u32)
+                                };
+                                consider_seed(
+                                    cur_slice[idx - k],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                                consider_seed(
+                                    cur_slice[idx + k],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                                if has_below {
+                                    consider_seed(
+                                        cur_slice[idx - k_rows],
+                                        gx_u32,
+                                        gy_u32,
+                                        &mut best,
+                                        &mut best_distance,
+                                    );
+                                }
+                                if has_above {
+                                    consider_seed(
+                                        cur_slice[idx + k_rows],
+                                        gx_u32,
+                                        gy_u32,
+                                        &mut best,
+                                        &mut best_distance,
+                                    );
+                                }
+                            }
+                            next_slice[idx] = best;
+                        }
+                    }
+
+                    // Right border where `gx + k >= w`.
+                    for lx in mid_hi..ax1 {
+                        let gx = ex0 + lx;
+                        let gx_u32 = gx as u32;
+                        let idx = row + lx;
+                        let mut best = cur_slice[idx];
+                        if best != (gy_hi | gx_u32) {
+                            let mut best_distance = if best == PACKED_NONE {
+                                u32::MAX
+                            } else {
+                                packed_distance(best, gx_u32, gy_u32)
+                            };
+                            if gx >= k {
+                                consider_seed(
+                                    cur_slice[idx - k],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                            }
+                            if has_below {
+                                consider_seed(
+                                    cur_slice[idx - k_rows],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                            }
+                            if has_above {
+                                consider_seed(
+                                    cur_slice[idx + k_rows],
+                                    gx_u32,
+                                    gy_u32,
+                                    &mut best,
+                                    &mut best_distance,
+                                );
+                            }
+                        }
+                        next_slice[idx] = best;
                     }
                 }
                 std::mem::swap(&mut cur, &mut next);
@@ -179,8 +338,8 @@ pub fn jump_flood_with<C: ?Sized>(
                 let row = (y - ey0) * ew;
                 for x in tx0..tx1 {
                     let seed = cur[row + (x - ex0)];
-                    if seed != NONE && seed != (x as u16, y as u16) {
-                        visit(ctx, x, y, seed);
+                    if seed != PACKED_NONE && seed != pack_seed(x, y) {
+                        visit(ctx, x, y, unpack_seed(seed));
                     }
                 }
             }
@@ -222,6 +381,10 @@ pub fn jump_flood(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn distance((sx, sy): (u16, u16), x: usize, y: usize) -> usize {
+        sx.abs_diff(x as u16) as usize + sy.abs_diff(y as u16) as usize
+    }
 
     /// Straightforward full-image reference jump flood for equivalence testing.
     fn reference_jump_flood(
