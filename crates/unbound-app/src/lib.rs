@@ -582,10 +582,10 @@ fn run_internal(
         resources.queue.clone(),
         resources.adapter_info.backend,
     );
-    let interactive_editor = overlay.is_some()
-        && options.screenshot.is_none()
-        && options.frames.is_none()
-        && options.snapshots.is_empty();
+    let deterministic_capture =
+        options.frames.is_some() || options.screenshot.is_some() || !options.snapshots.is_empty();
+    backend.set_deterministic_readback_poll(deterministic_capture);
+    let interactive_editor = overlay.is_some() && !deterministic_capture;
     unbound_render::async_shader_config::set_session_allows_async(interactive_editor);
     let captures = render::install_renderer(
         &resources,
