@@ -200,5 +200,187 @@ namespace UnityEngine.Tests
             Assert.True(clip.HasHumanCurves);
             if (endEvent) Assert.Equal(clip.length, clip.events[0].time);
         }
+
+        /// <summary>Builds a single-pose Humanoid model clip whose transform curves have either
+        /// one keyframe at <paramref name="time"/> (<paramref name="twoKeys"/> false) or two
+        /// identical keyframes spanning one frame at 30 fps (control).</summary>
+        AnimationClip SinglePoseModelClip(Avatar avatar, float time, float angleDeg, float hipsY, bool twoKeys, float reduction = 0f)
+        {
+            const float rate = 30f;
+            float frame = 1f / rate;
+            var clip = new AnimationClip { frameRate = rate, m_HumanKeyReduction = reduction };
+            m_Created.Add(clip);
+            var q = Quaternion.Euler(angleDeg, 0f, 0f);
+            float[] keyTimes = twoKeys ? new[] { time, time + frame } : new[] { time };
+            for (int c = 0; c < 4; c++)
+            {
+                var keys = new Keyframe[keyTimes.Length];
+                for (int i = 0; i < keyTimes.Length; i++) keys[i] = new Keyframe(keyTimes[i], q[c]);
+                clip.m_Curves.Add(new ClipCurve
+                {
+                    Binding = new CurveBinding { Path = "Hips/LeftUpperLeg", Attribute = "m_LocalRotation." + "xyzw"[c], ClassId = EngineTypes.TransformId },
+                    Curve = new AnimationCurve(keys),
+                });
+            }
+            var hKeys = new Keyframe[keyTimes.Length];
+            for (int i = 0; i < keyTimes.Length; i++) hKeys[i] = new Keyframe(keyTimes[i], hipsY);
+            clip.m_Curves.Add(new ClipCurve
+            {
+                Binding = new CurveBinding { Path = "Hips", Attribute = "m_LocalPosition.y", ClassId = EngineTypes.TransformId },
+                Curve = new AnimationCurve(hKeys),
+            });
+            clip.m_HumanAvatar = avatar;
+            clip.m_StartTime = 0f;
+            clip.m_StopTime = keyTimes[keyTimes.Length - 1];
+            clip.m_HasRange = true;
+            return clip;
+        }
+
+        /// <summary>A 1-keyframe Humanoid clip (both at t=0 and at t>0, with or without keyframe
+        /// reduction) converts its transform curves into muscle curves matching a 2-keyframe
+        /// constant clip, sets <c>isHumanMotion</c>/<c>humanMotion</c>, and drives the Animator
+        /// bone pose.</summary>
+        [Theory]
+        [InlineData(0f, 0f)]
+        [InlineData(0.5f, 0f)]
+        [InlineData(0f, 0.005f)]
+        [InlineData(0.5f, 0.005f)]
+        public void SingleKeyframeHumanoidClipConvertsAtZeroAndNonZeroTime(float time, float reduction)
+        {
+            Assert.Equal(new[] { time }, HumanClipImport.SampleTimes(time, time, 30f, 1));
+
+            var root = AnimationHumanStreamTests.Humanoid(out var animator);
+            m_Created.Add(root);
+            m_Created.Add(animator.avatar);
+
+            var oneKey = SinglePoseModelClip(animator.avatar, time, 45f, 1.08f, twoKeys: false, reduction: reduction);
+            var twoKey = SinglePoseModelClip(animator.avatar, time, 45f, 1.08f, twoKeys: true, reduction: reduction);
+
+            Assert.True(oneKey.humanMotion);
+            Assert.True(oneKey.isHumanMotion);
+            Assert.True(oneKey.HasHumanCurves);
+            Assert.False(oneKey.empty);
+            Assert.True(twoKey.humanMotion);
+
+            Assert.Equal(twoKey.m_Curves.Count, oneKey.m_Curves.Count);
+            foreach (var c in oneKey.m_Curves)
+            {
+                Assert.NotEqual(EngineTypes.TransformId, c.Binding.ClassId);
+                Assert.Equal(1, c.Curve.length);
+                Assert.Equal(time, c.Curve[0].time);
+                Assert.Equal(0f, c.Curve[0].inTangent);
+                Assert.Equal(0f, c.Curve[0].outTangent);
+            }
+
+            var oneVals = new float[HumanClipImport.CurveCount];
+            var twoVals = new float[HumanClipImport.CurveCount];
+            oneKey.SampleHuman(time, oneVals);
+            twoKey.SampleHuman(time, twoVals);
+            for (int i = 0; i < HumanClipImport.CurveCount; i++)
+                Assert.Equal(twoVals[i], oneVals[i], 5);
+
+            // Direct Animator playback produces the same retargeted bone rotation as the 2-key control.
+            var restRot = animator.GetBoneTransform(HumanBodyBones.LeftUpperLeg).localRotation;
+            var ctrlOne = new UnityEditor.Animations.AnimatorController();
+            ctrlOne.AddLayer("Base");
+            ctrlOne.layers[0].stateMachine.AddState("Pose").motion = oneKey;
+            m_Created.Add(ctrlOne);
+            animator.runtimeAnimatorController = ctrlOne;
+            animator.Rebind();
+            animator.Update(0f);
+            var playedOne = animator.GetBoneTransform(HumanBodyBones.LeftUpperLeg).localRotation;
+
+            var ctrlTwo = new UnityEditor.Animations.AnimatorController();
+            ctrlTwo.AddLayer("Base");
+            ctrlTwo.layers[0].stateMachine.AddState("Pose").motion = twoKey;
+            m_Created.Add(ctrlTwo);
+            animator.runtimeAnimatorController = ctrlTwo;
+            animator.Rebind();
+            animator.Update(0f);
+            var playedTwo = animator.GetBoneTransform(HumanBodyBones.LeftUpperLeg).localRotation;
+
+            Assert.True(Quaternion.Angle(restRot, playedOne) > 5f);
+            Assert.True(Quaternion.Angle(playedOne, playedTwo) < 1e-3f);
+        }
+
+        /// <summary>A 1-keyframe Humanoid clip inside a 1D BlendTree keeps
+        /// <c>BlendTree.isHumanMotion</c> true and blends smoothly with another Humanoid clip,
+        /// matching a 2-keyframe constant control.</summary>
+        [Fact]
+        public void SingleKeyframeHumanoidClipBlendsInBlendTree()
+        {
+            var root = AnimationHumanStreamTests.Humanoid(out var animator);
+            m_Created.Add(root);
+            m_Created.Add(animator.avatar);
+
+            var poseAOne = SinglePoseModelClip(animator.avatar, 0f, -35f, 0.95f, twoKeys: false);
+            var poseATwo = SinglePoseModelClip(animator.avatar, 0f, -35f, 0.95f, twoKeys: true);
+            var poseB = SinglePoseModelClip(animator.avatar, 0f, 55f, 1.15f, twoKeys: true);
+
+            Quaternion EvalBlendTree(AnimationClip firstClip, float blend)
+            {
+                var ctrl = new UnityEditor.Animations.AnimatorController();
+                ctrl.AddParameter("Blend", AnimatorControllerParameterType.Float);
+                ctrl.AddLayer("Base");
+                var tree = new UnityEditor.Animations.BlendTree
+                {
+                    blendType = UnityEditor.Animations.BlendTreeType.Simple1D,
+                    blendParameter = "Blend",
+                    useAutomaticThresholds = false,
+                };
+                tree.AddChild(firstClip, 0f);
+                tree.AddChild(poseB, 1f);
+                m_Created.Add(tree);
+                m_Created.Add(ctrl);
+                Assert.True(tree.isHumanMotion);
+                ctrl.layers[0].stateMachine.AddState("BT").motion = tree;
+                animator.runtimeAnimatorController = ctrl;
+                animator.Rebind();
+                animator.SetFloat("Blend", blend);
+                animator.Update(0f);
+                return animator.GetBoneTransform(HumanBodyBones.LeftUpperLeg).localRotation;
+            }
+
+            var oneAt0 = EvalBlendTree(poseAOne, 0f);
+            var twoAt0 = EvalBlendTree(poseATwo, 0f);
+            var oneAtHalf = EvalBlendTree(poseAOne, 0.5f);
+            var twoAtHalf = EvalBlendTree(poseATwo, 0.5f);
+            var oneAt1 = EvalBlendTree(poseAOne, 1f);
+
+            Assert.True(Quaternion.Angle(oneAt0, twoAt0) < 1e-3f);
+            Assert.True(Quaternion.Angle(oneAtHalf, twoAtHalf) < 1e-3f);
+            Assert.True(Quaternion.Angle(oneAt0, oneAtHalf) > 5f);
+            Assert.True(Quaternion.Angle(oneAtHalf, oneAt1) > 5f);
+        }
+
+        /// <summary>Control: an empty Humanoid clip (no curves, 0-key curves, or invalid NaN/reversed
+        /// sample range) gains no muscle curves and keeps <c>isHumanMotion</c> false.</summary>
+        [Fact]
+        public void EmptyAndInvalidRangeHumanoidClipControlsRemainUnconverted()
+        {
+            var root = AnimationHumanStreamTests.Humanoid(out var animator);
+            m_Created.Add(root);
+            m_Created.Add(animator.avatar);
+
+            var emptyClip = new AnimationClip { frameRate = 30f, m_HumanAvatar = animator.avatar, m_StartTime = 0f, m_StopTime = 1f, m_HasRange = true };
+            m_Created.Add(emptyClip);
+            Assert.False(emptyClip.humanMotion);
+            Assert.False(emptyClip.isHumanMotion);
+            Assert.False(emptyClip.HasHumanCurves);
+            Assert.True(emptyClip.empty);
+
+            var zeroKeyCurveClip = new AnimationClip { frameRate = 30f, m_HumanAvatar = animator.avatar };
+            m_Created.Add(zeroKeyCurveClip);
+            zeroKeyCurveClip.m_Curves.Add(new ClipCurve
+            {
+                Binding = new CurveBinding { Path = "Hips", Attribute = "m_LocalPosition.y", ClassId = EngineTypes.TransformId },
+                Curve = new AnimationCurve(),
+            });
+            Assert.False(zeroKeyCurveClip.humanMotion);
+            Assert.False(zeroKeyCurveClip.HasHumanCurves);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => HumanClipImport.SampleTimes(1f, 0f, 30f, 1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => HumanClipImport.SampleTimes(float.NaN, 0f, 30f, 1));
+        }
     }
 }

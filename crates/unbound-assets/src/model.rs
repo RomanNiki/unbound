@@ -1160,7 +1160,8 @@ impl Importer for ModelImporter {
     // 74: load FBX smoothing groups when calculating blend-shape normals with imported base normals; normalize imported blend-shape normals before delta subtraction; scope zero-scale pivot conversion to node-local pivots and collapse keyed zero-scale rotations to identity; compute smooth slopes on MotionT/MotionQ curves.
     // 75: match Unity 6000.0.71f1 ModelImporter.isReadable serializedVersion >= 19300 and unversioned default.
     // 76: rescale mismatched humanDescription.skeleton positions against meshes.globalScale on import.
-    const VERSION: u32 = 76;
+    // 77: remove stale humanoid retargeting warning; expand single-key FBX curves to a 1-frame span and match Unity 6000.0.71f1 0-frame take clip handling.
+    const VERSION: u32 = 77;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1809,11 +1810,6 @@ fn import_with(
         let mut hd = imp.get("humanDescription").cloned().unwrap_or(Value::Null);
         normalize_human_description_scale(&mut hd, settings.global_scale);
         model.human_description = Some(hd);
-    }
-    if settings.import_animation && settings.animation_type == 3 && !model.clips.is_empty() {
-        model
-            .warnings
-            .push("humanoid clips play as generic transform curves (no retargeting)".into());
     }
     if scene
         .materials
@@ -2528,12 +2524,17 @@ impl<'a> Builder<'a> {
             .filter_map(|s| Take::new(scene, s))
             .collect();
         let mut ranges = clip_ranges(imp);
-        // Without clips in the meta, each take makes one of its span.
+        // Without clips in the meta, each take makes one of its default clip range (`begin..default_end`,
+        // matching Unity 6000.0.71f1 where a take whose LocalStart == LocalStop yields a 0-frame default clip).
         let take_clips = ranges.is_empty();
         if take_clips {
             for take in &takes {
                 let name = take.stack.element.name.to_string();
-                ranges.push(ClipRange::take(&name, take.begin * fps, take.end * fps));
+                ranges.push(ClipRange::take(
+                    &name,
+                    take.begin * fps,
+                    take.default_end * fps,
+                ));
             }
         }
         // IDs the meta gives clips (`internalID`) are taken first, so a hashed ID never collides.
@@ -2617,17 +2618,18 @@ impl<'a> Builder<'a> {
                 begin: time_begin,
                 end: time_end,
                 empty,
+                ..
             }) = take
             else {
                 continue;
             };
-            // A clip of the meta whose range has no frames (its last frame is its first) imports
-            // as an empty clip, whatever the rig, with the Editor's warning (6000.0.71f1,
+            // A clip whose range has no frames (its last frame is its first — whether from
+            // `clipAnimations` or from a take whose LocalStart == LocalStop) imports as an empty
+            // clip, whatever the rig, with the Editor's warning (matches Unity 6000.0.71f1,
             // tests/projects/modelclips HumanSingle, GenericSingle, LegacySingle: no curves,
-            // length 1; its events, parameter curves and root node motion curves are
-            // unmeasured). A range ending before it starts is unmeasured and taken the same way;
-            // a take's own clip keeps its span's rule (`Take::new`).
-            let no_frames = !range.preview && !take_clips && range.last <= range.first;
+            // length 1; its events, parameter curves and root node motion curves are unmeasured).
+            // A range ending before it starts is unmeasured and taken the same way.
+            let no_frames = !range.preview && !empty && range.last <= range.first;
             if no_frames && range.last == range.first {
                 warnings.push(format!(
                     "Model '{}' contains animation clip '{}' which has length of 0 frames (start={}, end={}). It will result in empty animation.",
@@ -2637,14 +2639,6 @@ impl<'a> Builder<'a> {
                 warnings.push(format!(
                     "clip '{}' ends before it starts (first frame {}, last frame {}): imported as an empty clip (not measured)",
                     range.name, range.first, range.last
-                ));
-            }
-            // A Humanoid take's own clip of no frames keeps its transform curves, which are not
-            // converted (not supported; unmeasured in the Editor).
-            if take_clips && human && !range.preview && !empty && range.last <= range.first {
-                warnings.push(format!(
-                    "humanoid clip '{}' of its take has no frames: its transform curves are not converted to muscle curves (not supported)",
-                    range.name
                 ));
             }
             let empty = empty || no_frames;
@@ -4784,12 +4778,17 @@ pub fn mask_keeps(paths: &[(String, f32)], path: &str) -> bool {
 }
 
 /// A take as its clips use it: the span from [`take_span`], ending at the span's end or at the
-/// last key of the curves that overlap it, whichever is earlier.
+/// last key of the curves that overlap it, whichever is earlier. A curve with a single keyframe
+/// at `t` spans `[t, t + 1/fps]` (one frame at the scene's frame rate), matching Unity 6000.0.71f1.
 #[derive(Clone, Copy)]
 struct Take<'a> {
     stack: &'a ufbx::AnimStack,
     begin: f64,
+    /// End of the take's curves (used for `__preview__` clips and clamping `clipAnimations`).
     end: f64,
+    /// End of the default clip generated when `clipAnimations` is empty (`begin` when the take's
+    /// own span has zero duration, else `end`).
+    default_end: f64,
     /// No curve has keys inside the span: the take's clips have no curves.
     empty: bool,
 }
@@ -4800,8 +4799,18 @@ impl<'a> Take<'a> {
     /// outside leave the clip empty, and a take without keys makes no clip (matches the Unity
     /// 6000.0.71f1 Editor, tests/projects/modelimport `smoothing.py` takes, TakeTwoLayers: the
     /// span's fallback reads the last layer, the end counts the curves of every layer).
+    /// A single-keyframe curve overlapping the span extends by one frame (`1 / fps`), so both
+    /// preview clips and non-zero clip ranges (from the take span or `clipAnimations`) receive
+    /// a 1-frame constant clip while a zero-duration take without `clipAnimations` produces a
+    /// 0-frame empty default clip.
     fn new(scene: &ufbx::Scene, stack: &'a ufbx::AnimStack) -> Option<Self> {
-        let (begin, end) = take_span(scene, stack);
+        let (begin, span_end) = take_span(scene, stack);
+        let fps = if scene.settings.frames_per_second > 0.0 {
+            scene.settings.frames_per_second
+        } else {
+            30.0
+        };
+        let frame = 1.0 / fps;
         let mut elements = node_elements(scene);
         elements.extend(scene.blend_channels.iter().map(|c| c.element.element_id));
         let mut keyed = false;
@@ -4813,21 +4822,30 @@ impl<'a> Take<'a> {
             .filter(|prop| elements.contains(&prop.element.element_id))
             .flat_map(|prop| prop.anim_value.curves.iter().flatten());
         for curve in curves {
-            let (first, final_key) = match curve.keyframes.as_ref() {
-                [first, .., last] => (first.time, last.time),
-                [only] => (only.time, only.time),
+            let (first, raw_last, extended_last) = match curve.keyframes.as_ref() {
+                [first, .., last] => (first.time, last.time, last.time),
+                [only] => (only.time, only.time, only.time + frame),
                 [] => continue,
             };
             keyed = true;
-            if first <= end && begin <= final_key {
-                last = Some(last.map_or(final_key, |l: f64| l.max(final_key)));
+            if first <= span_end && begin <= raw_last {
+                last = Some(last.map_or(extended_last, |l: f64| l.max(extended_last)));
             }
         }
-        keyed.then(|| Self {
-            stack,
-            begin,
-            end: last.map_or(begin, |l| l.min(end)),
-            empty: last.is_none(),
+        keyed.then(|| {
+            let zero_span = span_end <= begin;
+            let end = match last {
+                None => begin,
+                Some(l) if zero_span => l,
+                Some(l) => l.min(span_end),
+            };
+            Self {
+                stack,
+                begin,
+                end,
+                default_end: if zero_span { begin } else { end },
+                empty: last.is_none(),
+            }
         })
     }
 }

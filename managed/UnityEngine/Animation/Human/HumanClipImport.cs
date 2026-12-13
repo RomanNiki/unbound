@@ -265,7 +265,8 @@ namespace Unbound.Runtime.Humanoid
         }
 
         /// <summary>The times the importer samples a clip whose transform curves span
-        /// [<paramref name="start"/>, <paramref name="stop"/>]: steps of 1 / (sample rate ×
+        /// [<paramref name="start"/>, <paramref name="stop"/>]: for a single-keyframe pose
+        /// (<c>start == stop</c>), that single time; otherwise steps of 1 / (sample rate ×
         /// oversampling), ceil(duration / step) + 1 of them (the last one may lie past the stop),
         /// taken on the take's times from the clip's start there (<paramref name="takeStart"/>) and
         /// moved back by it, in single precision: matches the Unity 6000.0.71f1 Editor's muscle
@@ -273,8 +274,9 @@ namespace Unbound.Runtime.Humanoid
         /// 0.06666668, ..., 0.966666639, 0.99999994) and HumanLong (a take from 0).</summary>
         public static float[] SampleTimes(float start, float stop, float sampleRate, int oversampling, float takeStart = 0f)
         {
-            if (!(start < stop))
-                throw new NotSupportedException("a humanoid clip whose curves do not span any time (a single frame) gets no muscle curves; this is not supported");
+            if (!(start <= stop) || !float.IsFinite(start) || !float.IsFinite(stop))
+                throw new ArgumentOutOfRangeException(nameof(stop), "humanoid clip sample range must be finite with start <= stop");
+            if (start == stop) return new[] { start };
             float dt = 1f / sampleRate;
             dt = dt / (float)oversampling;
             float duration = stop - start;

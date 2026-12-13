@@ -565,7 +565,7 @@ namespace UnityEngine
                 int channelBit = group == position ? 1 : group == rotation ? 2 : 4;
                 if (constant.HumanSkeletonReverseIndexArray[node] < 0 && KeepsTransformCurves(b.Path, channelBit)) kept.Add(c);
             }
-            if (!(start < stop)) return;
+            if (!(start <= stop) || !float.IsFinite(start) || !float.IsFinite(stop)) return;
             // The samples span the curves' keys, stepping on the take's times from the clip's
             // start (see HumanClipImport.SampleTimes). For some counts the span, divided by the
             // frame length, rounds past the count, and there is one sample more: 31 frames at 30

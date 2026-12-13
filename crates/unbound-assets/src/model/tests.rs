@@ -3859,3 +3859,223 @@ fn normalize_human_description_scale_rescales_mismatched_skeleton_positions() {
     assert!(zmpos.get("y").and_then(Value::as_f64).unwrap().is_finite());
     assert!((zmpos.get("y").and_then(Value::as_f64).unwrap() - 2e-4).abs() < 1e-7);
 }
+
+#[test]
+fn humanoid_model_does_not_emit_stale_no_retargeting_warning() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/humanoid/Assets/Resources/HumanB.fbx");
+    let settings = meta(&std::fs::read_to_string(source.with_extension("fbx.meta")).unwrap());
+    let model = ModelImporter::default()
+        .import(&source, &std::fs::read(&source).unwrap(), &settings)
+        .unwrap();
+    assert!(!model.clips.is_empty());
+    assert!(
+        !model
+            .warnings
+            .iter()
+            .any(|w| w.contains("humanoid clips play as generic") || w.contains("no retargeting")),
+        "stale humanoid warning still emitted: {:?}",
+        model.warnings
+    );
+    assert!(model.warnings.is_empty(), "{:?}", model.warnings);
+}
+
+/// Builds a minimal ASCII FBX with one animated bone having a single rotation keyframe at
+/// `key_time_sec` and an AnimStack spanning `local_start_sec..local_stop_sec` at 30 fps.
+fn single_keyframe_fbx(local_start_sec: f64, local_stop_sec: f64, key_time_sec: f64) -> Vec<u8> {
+    const KTIME_SEC: f64 = 46_186_158_000.0;
+    let ls = (local_start_sec * KTIME_SEC).round() as i64;
+    let le = (local_stop_sec * KTIME_SEC).round() as i64;
+    let kt = (key_time_sec * KTIME_SEC).round() as i64;
+    format!(
+        r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  {{
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+	Creator: "Unbound single-keyframe test"
+}}
+GlobalSettings:  {{
+	Version: 1000
+	Properties70:  {{
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",100
+		P: "TimeMode", "enum", "", "",6
+	}}
+}}
+Definitions:  {{
+	Version: 100
+	Count: 5
+	ObjectType: "Model" {{ Count: 2 }}
+	ObjectType: "AnimationStack" {{ Count: 1 }}
+	ObjectType: "AnimationLayer" {{ Count: 1 }}
+	ObjectType: "AnimationCurveNode" {{ Count: 1 }}
+	ObjectType: "AnimationCurve" {{ Count: 1 }}
+}}
+Objects:  {{
+	Model: 1000, "Model::Root", "LimbNode" {{
+		Version: 232
+		Properties70:  {{
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+		}}
+	}}
+	Model: 1001, "Model::Spine", "LimbNode" {{
+		Version: 232
+		Properties70:  {{
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+		}}
+	}}
+	AnimationStack: 5000, "AnimStack::Pose", "" {{
+		Properties70:  {{
+			P: "LocalStart", "KTime", "Time", "",{ls}
+			P: "LocalStop", "KTime", "Time", "",{le}
+		}}
+	}}
+	AnimationLayer: 5001, "AnimLayer::BaseLayer", "" {{
+	}}
+	AnimationCurveNode: 6000, "AnimCurveNode::R", "" {{
+		Properties70:  {{
+			P: "d|X", "Number", "", "A",0
+			P: "d|Y", "Number", "", "A",0
+			P: "d|Z", "Number", "", "A",0
+		}}
+	}}
+	AnimationCurve: 6001, "AnimCurve::", "" {{
+		Default: 0
+		KeyVer: 4009
+		KeyTime: *1 {{ a: {kt} }}
+		KeyValueFloat: *1 {{ a: 45 }}
+		KeyAttrFlags: *1 {{ a: 24836 }}
+		KeyAttrDataFloat: *4 {{ a: 0,0,218434821,0 }}
+		KeyAttrRefCount: *1 {{ a: 1 }}
+	}}
+}}
+Connections:  {{
+	C: "OO",1000,0
+	C: "OO",1001,1000
+	C: "OO",5001,5000
+	C: "OO",6000,5001
+	C: "OP",6000,1001, "Lcl Rotation"
+	C: "OP",6001,6000, "d|X"
+}}
+"#
+    )
+    .into_bytes()
+}
+
+/// Single-keyframe FBX takes match Unity 6000.0.71f1:
+/// - a non-zero take span (1 frame or 30 frames) or explicit `clipAnimations` range produces a
+///   1-frame constant clip of 2 keys `(0, 1/fps)` without warnings, for both Humanoid and Generic;
+/// - a zero-duration take (`LocalStart == LocalStop`) without `clipAnimations` emits the 0-frame
+///   empty-animation warning and an empty clip of length 1, while `__preview__<take>` retains its
+///   2-key 1-frame curves.
+#[test]
+fn single_keyframe_fbx_take_span_and_clip_range_match_unity() {
+    let one_frame = 1.0f32 / 30.0;
+
+    // 1) 1 key at t=0 with 1-frame take span (Humanoid and Generic): 2 keys, length 1/30, no warnings.
+    for anim_type in [2, 3] {
+        let bytes = single_keyframe_fbx(0.0, 1.0 / 30.0, 0.0);
+        let model = ModelImporter::default()
+            .import(Path::new("PoseSpan1.fbx"), &bytes, &new_model(anim_type, 1))
+            .unwrap();
+        let clip = model.clips.iter().find(|c| !c.preview).unwrap();
+        assert_eq!(clip.length, one_frame, "anim_type={anim_type}");
+        let spine = clip.curves.iter().find(|c| c.path == "Spine").unwrap();
+        assert_eq!(spine.rotations.len(), 2, "anim_type={anim_type}");
+        assert_eq!(spine.rotations[0].time, 0.0);
+        assert_eq!(spine.rotations[1].time, one_frame);
+        assert!(
+            model.warnings.is_empty(),
+            "anim_type={anim_type}: {:?}",
+            model.warnings
+        );
+    }
+
+    // 2) 1 key at t=0 with 30-frame take span: clamped to the single-key curve's 1-frame span.
+    let span30 = ModelImporter::default()
+        .import(
+            Path::new("PoseSpan30.fbx"),
+            &single_keyframe_fbx(0.0, 1.0, 0.0),
+            &new_model(3, 1),
+        )
+        .unwrap();
+    let clip30 = span30.clips.iter().find(|c| !c.preview).unwrap();
+    assert_eq!(clip30.length, one_frame);
+    assert_eq!(
+        clip30
+            .curves
+            .iter()
+            .find(|c| c.path == "Spine")
+            .unwrap()
+            .rotations
+            .len(),
+        2
+    );
+    assert!(span30.warnings.is_empty(), "{:?}", span30.warnings);
+
+    // 3) 1 key at t=0 with zero-duration take span + explicit clipAnimations (0, 1) and (0, 5):
+    // produces a 1-frame constant clip of 2 keys without warning.
+    for last_frame in [1, 5] {
+        let m = meta(&format!(
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 1\n  animations:\n    clipAnimations:\n    - name: Pose\n      takeName: Pose\n      firstFrame: 0\n      lastFrame: {last_frame}\n"
+        ));
+        let model = ModelImporter::default()
+            .import(
+                Path::new("PoseClip.fbx"),
+                &single_keyframe_fbx(0.0, 0.0, 0.0),
+                &m,
+            )
+            .unwrap();
+        let clip = model.clips.iter().find(|c| !c.preview).unwrap();
+        assert_eq!(clip.length, one_frame, "last_frame={last_frame}");
+        assert_eq!(
+            clip.curves
+                .iter()
+                .find(|c| c.path == "Spine")
+                .unwrap()
+                .rotations
+                .len(),
+            2,
+            "last_frame={last_frame}"
+        );
+        assert!(
+            model.warnings.is_empty(),
+            "last_frame={last_frame}: {:?}",
+            model.warnings
+        );
+    }
+
+    // 4) Zero-duration take span (at frame 0 and frame 10) without clipAnimations: empty clip of
+    // length 1 with Unity's 0-frame warning, while __preview__Pose keeps 2 keys.
+    for (frame, time) in [(0, 0.0), (10, 10.0 / 30.0)] {
+        let model = ModelImporter::default()
+            .import(
+                Path::new("PoseSpan0.fbx"),
+                &single_keyframe_fbx(time, time, time),
+                &new_model(3, 1),
+            )
+            .unwrap();
+        let clip = model.clips.iter().find(|c| !c.preview).unwrap();
+        assert!(clip.curves.is_empty(), "frame={frame}");
+        assert_eq!(clip.length, 1.0, "frame={frame}");
+        assert!(
+            model.warnings.iter().any(|w| w.contains(&format!(
+                "which has length of 0 frames (start={frame}, end={frame}). It will result in empty animation."
+            ))),
+            "frame={frame}: {:?}",
+            model.warnings
+        );
+        let preview = model.clips.iter().find(|c| c.preview).unwrap();
+        let spine = preview.curves.iter().find(|c| c.path == "Spine").unwrap();
+        assert_eq!(spine.rotations.len(), 2, "frame={frame}");
+    }
+}
