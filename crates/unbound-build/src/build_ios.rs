@@ -585,12 +585,20 @@ fn stage_local_pods_for_export(
     }
     let mut overrides = BTreeMap::new();
     let mut used_dirs: BTreeSet<String> = BTreeSet::new();
+    let canon_project =
+        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let forbidden_pod_parents = [
+        canon_project.clone(),
+        canon_project.join("Assets"),
+        canon_project.join("Packages"),
+    ];
 
     for pod in edm.pods.values() {
         let Some(raw_path) = &pod.path else {
             continue;
         };
-        let p = Path::new(raw_path);
+        let normalized_path = raw_path.replace('\\', "/");
+        let p = Path::new(&normalized_path);
         let src = if p.is_relative() {
             project_root.join(p)
         } else {
@@ -610,11 +618,27 @@ fn stage_local_pods_for_export(
         if src.is_dir() {
             copy_dir_skip_meta(&src, &dst)?;
         } else if src.is_file() {
-            fs::create_dir_all(&dst)?;
-            let fname = src
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("Pod.podspec"));
-            fs::copy(&src, dst.join(fname))?;
+            // When `:path` points directly at a `.podspec` (or `.podspec.json`) inside a dedicated
+            // pod folder, stage its entire parent directory so sibling sources/headers/frameworks
+            // referenced relative to the podspec are preserved.
+            let is_podspec = src.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.ends_with(".podspec") || lower.ends_with(".podspec.json")
+            });
+            let stage_parent = is_podspec.then(|| src.parent()).flatten().filter(|parent| {
+                let canon_parent =
+                    fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                !forbidden_pod_parents.iter().any(|f| f == &canon_parent)
+            });
+            if let Some(pod_dir) = stage_parent {
+                copy_dir_skip_meta(pod_dir, &dst)?;
+            } else {
+                fs::create_dir_all(&dst)?;
+                let fname = src
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("Pod.podspec"));
+                fs::copy(&src, dst.join(fname))?;
+            }
         }
         overrides.insert(pod.name.clone(), format!("LocalPods/{dir_name}"));
     }
@@ -709,15 +733,17 @@ pub fn scan_ios_plugins_with_packages(
     packages: &[unbound_project::packages::Package],
     sdk: IosSdk,
 ) -> Result<Vec<IosPluginEntry>> {
-    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk)?.0)
+    Ok(scan_ios_plugins_with_skipped(project_root, packages, sdk, true)?.0)
 }
 
-/// Scans `Assets/`, `Packages/`, and resolved UPM packages for iOS native plugins, also returning
-/// any device-only `.a` archives skipped when targeting `iphonesimulator` (`arm64`).
+/// Scans `Assets/`, `Packages/`, and resolved UPM packages for iOS native plugins, optionally
+/// pruning device-only `.a` archives when compiling directly for `iphonesimulator` (`arm64`) on
+/// macOS. Portable Xcode exports pass `prune_sim_binaries = false` so exports are host-identical.
 fn scan_ios_plugins_with_skipped(
     project_root: &Path,
     packages: &[unbound_project::packages::Package],
     sdk: IosSdk,
+    prune_sim_binaries: bool,
 ) -> Result<(Vec<IosPluginEntry>, Vec<PathBuf>)> {
     let mut entries = Vec::new();
     let mut skipped_sim_archives = Vec::new();
@@ -845,7 +871,8 @@ fn scan_ios_plugins_with_skipped(
             // On Apple Silicon Simulator (`iphonesimulator`, `arm64`), legacy fat archives often
             // ship `x86_64` (Intel Simulator) + `arm64` (Device iOS) without an `arm64` Simulator
             // slice. Skip device-only binaries cleanly so Simulator builds can link.
-            if sdk == IosSdk::Simulator
+            if prune_sim_binaries
+                && sdk == IosSdk::Simulator
                 && matches!(
                     kind,
                     IosPluginKind::StaticLib
@@ -1594,8 +1621,12 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/` + UPM native plugins, and `GoogleService-Info.plist`.
     let edm_ios = scan_edm4u_ios_pods_with_packages(&project_root, &project.packages)?;
     let deployment_target = edm_ios.effective_deployment_target(&base_deployment_target);
-    let (ios_plugins, skipped_sim_archives) =
-        scan_ios_plugins_with_skipped(&project_root, &project.packages, sdk)?;
+    let (ios_plugins, skipped_sim_archives) = scan_ios_plugins_with_skipped(
+        &project_root,
+        &project.packages,
+        sdk,
+        mode == IosBuildMode::FullMacOsBuild,
+    )?;
     let google_service_plist = find_google_service_info_plist(&project_root);
 
     if !edm_ios.is_empty() {
@@ -1835,6 +1866,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             (lib_size, has_managed_aot, has_physx)
         }
         None => {
+            clear_stale_exported_ios_libs(&libs_dir)?;
             let has_managed_aot = !args.skip_scripts;
             let has_physx = has_managed_aot;
             let mut required_libraries = vec!["Libraries/libunbound_ios.a".to_string()];
@@ -2448,6 +2480,18 @@ fn build_unbound_ios_staticlib(
 }
 
 fn find_unbound_repo_root() -> Result<PathBuf> {
+    let env_override = std::env::var_os("UNBOUND_REPO_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    find_unbound_repo_root_with_override(env_override)
+}
+
+fn find_unbound_repo_root_with_override(env_override: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(root) = env_override
+        && root.join("crates/unbound-ios/Cargo.toml").is_file()
+    {
+        return Ok(root);
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = manifest_dir.parent().and_then(Path::parent)
         && root.join("crates/unbound-ios/Cargo.toml").is_file()
@@ -2458,7 +2502,29 @@ fn find_unbound_repo_root() -> Result<PathBuf> {
     if cwd.join("crates/unbound-ios/Cargo.toml").is_file() {
         return Ok(cwd);
     }
-    bail!("could not locate Unbound workspace containing crates/unbound-ios/Cargo.toml");
+    bail!(
+        "could not locate Unbound workspace containing crates/unbound-ios/Cargo.toml \
+         (set UNBOUND_REPO_ROOT=/path/to/unbound)"
+    );
+}
+
+/// Removes stale Unbound-generated static archives and SDK stamps from `Libraries/` during
+/// `--export-xcode` re-exports so Xcode never silently links outdated C# AOT libraries.
+fn clear_stale_exported_ios_libs(libs_dir: &Path) -> Result<()> {
+    for file_name in [
+        "libunbound_ios.a",
+        "libunbound_managed.a",
+        "libunbound_managed_bootstrap.a",
+        "libunbound_physx.a",
+        ".unbound_sdk_stamp",
+    ] {
+        let path = libs_dir.join(file_name);
+        if path.is_file() {
+            fs::remove_file(&path)
+                .with_context(|| format!("removing stale exported library {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -3345,8 +3411,15 @@ XCODE_DIR="${SRCROOT:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}"
 LIBS_DIR="$XCODE_DIR/Libraries"
 MANIFEST="$XCODE_DIR/UnboundManaged/export-manifest.json"
 
-SDK="${PLATFORM_NAME:-iphoneos}"
-CONFIG="${CONFIGURATION:-Release}"
+MANIFEST_SDK=""
+MANIFEST_CONFIG=""
+if [ -f "$MANIFEST" ]; then
+  MANIFEST_SDK=$(sed -n 's/.*"sdk"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST" | head -n 1 || true)
+  MANIFEST_CONFIG=$(sed -n 's/.*"configuration"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST" | head -n 1 || true)
+fi
+
+SDK="${PLATFORM_NAME:-${MANIFEST_SDK:-iphoneos}}"
+CONFIG="${CONFIGURATION:-${MANIFEST_CONFIG:-Release}}"
 for arg in "$@"; do
   case "$arg" in
     --simulator|iphonesimulator) SDK="iphonesimulator" ;;
@@ -3398,10 +3471,14 @@ if [ -n "${UNBOUND_IOS_LIBS_DIR:-}" ]; then
   if [ -d "$UNBOUND_IOS_LIBS_DIR/$SDK" ]; then
     SRC_LIBS="$UNBOUND_IOS_LIBS_DIR/$SDK"
   fi
+  SRC_LIBS_CANON=$(CDPATH= cd -- "$SRC_LIBS" 2>/dev/null && pwd || printf '%s' "$SRC_LIBS")
+  LIBS_DIR_CANON=$(CDPATH= cd -- "$LIBS_DIR" 2>/dev/null && pwd || printf '%s' "$LIBS_DIR")
   COPIED_ALL="1"
   for lib in $REQUIRED_LIBS; do
     if [ -f "$SRC_LIBS/$lib" ]; then
-      cp -f "$SRC_LIBS/$lib" "$LIBS_DIR/$lib"
+      if [ "$SRC_LIBS_CANON" != "$LIBS_DIR_CANON" ]; then
+        cp -f "$SRC_LIBS/$lib" "$LIBS_DIR/$lib"
+      fi
     else
       COPIED_ALL="0"
     fi
@@ -5596,6 +5673,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let main_group_id = pbx_id("PBXGroup:Main");
     let classes_group_id = pbx_id("PBXGroup:Classes");
     let libs_group_id = pbx_id("PBXGroup:Libraries");
+    let scripts_group_id = pbx_id("PBXGroup:Scripts");
     let resources_group_id = pbx_id("PBXGroup:Resources");
     let products_group_id = pbx_id("PBXGroup:Products");
     let frameworks_group_id = pbx_id("PBXGroup:Frameworks");
@@ -5830,7 +5908,6 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         file_refs_section.push_str(&format!(
             "\t\t{prepare_libs_script_ref} /* build_unbound_ios_libs.sh */ = {{isa = PBXFileReference; lastKnownFileType = text.script.sh; name = build_unbound_ios_libs.sh; path = Scripts/build_unbound_ios_libs.sh; sourceTree = \"<group>\"; }};\n"
         ));
-        libs_group_children.push(prepare_libs_script_ref);
     }
 
     // Add staged iOS plugins.
@@ -6008,6 +6085,25 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     } else {
         String::new()
     };
+    let scripts_group_main_entry = if spec.needs_native_lib_build_phase {
+        format!("\t\t\t\t{scripts_group_id} /* Scripts */,\n")
+    } else {
+        String::new()
+    };
+    let scripts_group_def = if spec.needs_native_lib_build_phase {
+        format!(
+            "\t\t{scripts_group_id} /* Scripts */ = {{\n\
+             \t\t\tisa = PBXGroup;\n\
+             \t\t\tchildren = (\n\
+             \t\t\t\t{prepare_libs_script_ref} /* build_unbound_ios_libs.sh */,\n\
+             \t\t\t);\n\
+             \t\t\tname = Scripts;\n\
+             \t\t\tsourceTree = \"<group>\";\n\
+             \t\t}};\n"
+        )
+    } else {
+        String::new()
+    };
     let user_script_sandboxing_setting = if spec.needs_native_lib_build_phase {
         "\t\t\t\tENABLE_USER_SCRIPT_SANDBOXING = NO;\n"
     } else {
@@ -6058,7 +6154,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 			children = (
 				{classes_group_id} /* Classes */,
 				{libs_group_id} /* Libraries */,
-				{resources_group_id} /* Resources */,
+{scripts_group_main_entry}				{resources_group_id} /* Resources */,
 				{frameworks_group_id} /* Frameworks */,
 				{products_group_id} /* Products */,
 			);
@@ -6081,7 +6177,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 			name = Libraries;
 			sourceTree = "<group>";
 		}};
-		{resources_group_id} /* Resources */ = {{
+{scripts_group_def}		{resources_group_id} /* Resources */ = {{
 			isa = PBXGroup;
 			children = (
 {resources_children}			);
@@ -6617,6 +6713,21 @@ fn copy_dir_skip_meta(src: &Path, dst: &Path) -> Result<()> {
         let ft = entry.file_type()?;
         if ft.is_dir() {
             copy_dir_skip_meta(&src_path, &dst_path)?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                let _ = fs::remove_file(&dst_path);
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                if src_path.is_dir() {
+                    copy_dir_skip_meta(&src_path, &dst_path)?;
+                } else if src_path.is_file() {
+                    fs::copy(&src_path, &dst_path)?;
+                }
+            }
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -7981,6 +8092,117 @@ PluginImporter:
         let p_static = dir.join("libstatic.a");
         fs::write(&p_static, b"!<arch>\n0123456789abcdef").unwrap();
         assert!(!is_macho_dylib(&p_static));
+
+        // Big-endian 32-bit MH_MAGIC MH_DYLIB.
+        let mut be_dylib = vec![0u8; 32];
+        be_dylib[0..4].copy_from_slice(&0xfeed_faceu32.to_be_bytes());
+        be_dylib[12..16].copy_from_slice(&6u32.to_be_bytes());
+        let p_be = dir.join("libbe");
+        fs::write(&p_be, &be_dylib).unwrap();
+        assert!(is_macho_dylib(&p_be));
+
+        // 64-bit FAT_MAGIC_64 wrapping thin 64-bit LE MH_DYLIB at offset 64.
+        let mut fat64 = vec![0u8; 96];
+        fat64[0..4].copy_from_slice(&0xcafe_babfu32.to_be_bytes());
+        fat64[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat64[16..24].copy_from_slice(&64u64.to_be_bytes());
+        fat64[64..96].copy_from_slice(&thin_dylib);
+        let p_fat64 = dir.join("libfat64");
+        fs::write(&p_fat64, &fat64).unwrap();
+        assert!(is_macho_dylib(&p_fat64));
+
+        // Truncated files (< 8 bytes and truncated fat header) must return false cleanly.
+        let p_short = dir.join("short");
+        fs::write(&p_short, b"\xcf\xfa\xed").unwrap();
+        assert!(!is_macho_dylib(&p_short));
+
+        let mut trunc_fat = vec![0u8; 16];
+        trunc_fat[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+        trunc_fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+        let p_trunc_fat = dir.join("trunc_fat");
+        fs::write(&p_trunc_fat, &trunc_fat).unwrap();
+        assert!(!is_macho_dylib(&p_trunc_fat));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_fixes_repo_override_stale_libs_local_pods_and_script_defaults() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-revfix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. UNBOUND_REPO_ROOT override resolves before CARGO_MANIFEST_DIR.
+        let fake_repo = dir.join("CustomUnboundRepo");
+        fs::create_dir_all(fake_repo.join("crates/unbound-ios")).unwrap();
+        fs::write(
+            fake_repo.join("crates/unbound-ios/Cargo.toml"),
+            "[package]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            find_unbound_repo_root_with_override(Some(fake_repo.clone())).unwrap(),
+            fake_repo
+        );
+
+        // 2. Re-export clears stale Unbound static archives and SDK stamp while preserving Plugins/.
+        let libs_dir = dir.join("Export/Libraries");
+        fs::create_dir_all(libs_dir.join("Plugins")).unwrap();
+        for f in [
+            "libunbound_ios.a",
+            "libunbound_managed.a",
+            "libunbound_managed_bootstrap.a",
+            "libunbound_physx.a",
+            ".unbound_sdk_stamp",
+        ] {
+            fs::write(libs_dir.join(f), b"stale").unwrap();
+        }
+        fs::write(libs_dir.join("Plugins/KeepMe.mm"), b"// plugin").unwrap();
+        clear_stale_exported_ios_libs(&libs_dir).unwrap();
+        assert!(!libs_dir.join("libunbound_managed.a").exists());
+        assert!(!libs_dir.join(".unbound_sdk_stamp").exists());
+        assert!(libs_dir.join("Plugins/KeepMe.mm").is_file());
+
+        // 3. stage_local_pods_for_export handles Windows backslashes, .podspec file paths with
+        //    sibling sources, and symlinks inside local pods.
+        let proj = dir.join("Proj");
+        let pod_a = proj.join("Assets/LocalPods/PodFileRef");
+        fs::create_dir_all(pod_a.join("Sources")).unwrap();
+        fs::write(pod_a.join("PodFileRef.podspec"), "Pod::Spec.new {}\n").unwrap();
+        fs::write(pod_a.join("Sources/Helper.m"), "// helper").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("Sources/Helper.m", pod_a.join("HelperLink.m")).unwrap();
+
+        let mut edm = EdmIosResolution::default();
+        parse_edm4u_ios_xml_into(
+            r#"<dependencies><iosPods>
+                <iosPod name="PodFileRef" path="Assets\LocalPods\PodFileRef\PodFileRef.podspec" />
+            </iosPods></dependencies>"#,
+            &mut edm,
+        )
+        .unwrap();
+        let xcode_dir = dir.join("Export");
+        let staged = stage_local_pods_for_export(&edm, &proj, &xcode_dir).unwrap();
+        assert_eq!(
+            staged.get("PodFileRef").map(String::as_str),
+            Some("LocalPods/PodFileRef")
+        );
+        assert!(
+            xcode_dir
+                .join("LocalPods/PodFileRef/PodFileRef.podspec")
+                .is_file()
+        );
+        assert!(
+            xcode_dir
+                .join("LocalPods/PodFileRef/Sources/Helper.m")
+                .is_file()
+        );
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(xcode_dir.join("LocalPods/PodFileRef/HelperLink.m"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
