@@ -1657,7 +1657,9 @@ namespace Unbound.Runtime
         {
             if (SerializedTree.IsScript(o))
             {
-                doc.Body = SceneFiles.Resolve(SceneFiles.Body(w => w.ScriptBody(o), ids, locations, references), doc.Body, ref unlocated);
+                var written = SceneFiles.Resolve(SceneFiles.Body(w => w.ScriptBody(o), ids, locations, references), doc.Body, ref unlocated);
+                PreserveExistingScriptReference(written, doc.Body);
+                doc.Body = written;
                 return true;
             }
             if (o is Material material)
@@ -1715,6 +1717,23 @@ namespace Unbound.Runtime
                 return true;
             }
             return false;
+        }
+
+        /// <summary>Keeps an existing document's non-zero <c>m_Script</c> reference when saving a
+        /// script object whose backing <c>MonoScript</c> could not be located by type (e.g. a
+        /// package-compiled or runtime-only assembly), so saving a dirty <see cref="ScriptableObject"/>
+        /// never clears its script reference to <c>{fileID: 0}</c>.</summary>
+        static void PreserveExistingScriptReference(YText written, YText old)
+        {
+            if (written == null || old == null) return;
+            var writtenScript = written.Get("m_Script");
+            if (writtenScript == null || writtenScript.Kind != YKind.Map || !writtenScript.Flow
+                || writtenScript.Get("fileID")?.Raw != "0")
+                return;
+            var oldScript = old.Get("m_Script");
+            if (oldScript != null && oldScript.Kind == YKind.Map && oldScript.Flow
+                && oldScript.Get("fileID")?.Raw is string fid && fid != "0" && fid != "-1")
+                written.Set("m_Script", oldScript);
         }
 
         /// <summary>Whether <paramref name="file"/> is a legacy <see cref="Texture2D"/> document

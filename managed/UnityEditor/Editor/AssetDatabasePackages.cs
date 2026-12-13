@@ -242,7 +242,10 @@ namespace UnityEditor
         internal static string[] Write(List<Item> items)
         {
             var written = new List<string>();
-            var replaced = new List<string>();
+            var overridden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var writtenGuids = new List<string>();
+            var seenWrittenGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool wroteShader = false;
             try
             {
                 foreach (var item in items)
@@ -256,15 +259,13 @@ namespace UnityEditor
                         continue;
                     }
                     var before = AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
-                    if (before.Length > 0)
+                    if (before.Length > 0 && !string.Equals(before, item.Guid, StringComparison.OrdinalIgnoreCase))
                     {
-                        replaced.Add(before);
-                        if (before != item.Guid)
-                            Debug.LogWarning($"Overriding existing asset with new GUID from package, this may break links within your project to package assets ({path})");
+                        overridden.Add(before);
+                        Debug.LogWarning($"Overriding existing asset with new GUID from package, this may break links within your project to package assets ({path})");
                     }
-                    // Whatever was loaded under the item's GUID (also of an asset deleted since) is
-                    // read again when next asked for.
-                    replaced.Add(item.Guid);
+                    if (seenWrittenGuids.Add(item.Guid)) writtenGuids.Add(item.Guid);
+                    if (AssetDatabase.IsShaderSourcePath(path)) wroteShader = true;
                     var file = AssetDatabase.FileOf(path);
                     if (item.Asset == null) Directory.CreateDirectory(file);
                     else
@@ -281,8 +282,25 @@ namespace UnityEditor
             {
                 if (RefreshForTests != null) RefreshForTests();
                 else AssetDatabase.RefreshWritten();
-                // What was loaded of a replaced asset is read again when next asked for.
-                foreach (var guid in replaced) AssetDatabaseRuntime.Invalidate(guid);
+                if (wroteShader) AssetDatabase.InvalidateManagedShaderCaches();
+                // Assets replaced by a different GUID lose their former cached identity.
+                foreach (var guid in overridden) AssetDatabaseRuntime.Invalidate(guid);
+                // Already-loaded assets overwritten under the same GUID reload in place so live
+                // script singletons (e.g. ScriptableObjects cached from Resources.Load) retain
+                // their AssetDatabase identity for subsequent Refresh / SaveAssetIfDirty calls;
+                // unloaded or non-in-place assets invalidate so the next load reads the new file.
+                foreach (var guid in writtenGuids)
+                {
+                    if (AssetDatabaseRuntime.IsLoaded(guid))
+                    {
+                        if (!AssetDatabaseRuntime.ReimportInPlace(guid))
+                            AssetDatabaseRuntime.Invalidate(guid);
+                    }
+                    else
+                    {
+                        AssetDatabaseRuntime.Invalidate(guid);
+                    }
+                }
             }
             return written.ToArray();
         }

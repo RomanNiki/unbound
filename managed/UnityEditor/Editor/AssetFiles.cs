@@ -148,6 +148,7 @@ namespace Unbound.Runtime
             Undo.FlushDirtiness();
             if (!HasChanges(guid)) return;
             var path = AssetDatabaseRuntime.PathOf(guid);
+            if (string.IsNullOrEmpty(path)) path = AssetDatabase.GUIDToAssetPath(guid);
             try
             {
                 VisualEffectWrites.RefusedInSave = new HashSet<UnityEditor.VFX.VisualEffectResource>(ReferenceEqualityComparer.Instance);
