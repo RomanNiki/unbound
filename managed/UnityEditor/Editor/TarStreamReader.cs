@@ -34,6 +34,7 @@ namespace UnityEditor
         bool m_HasPendingPaxSize;
         long? m_PendingPaxSize;
         string m_PendingGnuLongName;
+        bool m_HasPendingGnuLongLink;
 
         long m_RemainingPayload;
         int m_RemainingPadding;
@@ -118,6 +119,7 @@ namespace UnityEditor
                 if (typeFlag == (byte)'K')
                 {
                     SkipMetadataPayload(headerSize);
+                    m_HasPendingGnuLongLink = true;
                     continue;
                 }
 
@@ -134,6 +136,7 @@ namespace UnityEditor
                 m_HasPendingPaxSize = false;
                 m_PendingPaxSize = null;
                 m_PendingGnuLongName = null;
+                m_HasPendingGnuLongLink = false;
 
                 Name = effectiveName;
                 TypeFlag = typeFlag;
@@ -151,7 +154,7 @@ namespace UnityEditor
         {
             if (m_RemainingPayload != Size)
                 throw new InvalidOperationException("Tar entry payload has already been read.");
-            if (Size > int.MaxValue)
+            if (Size > Array.MaxLength)
                 throw new InvalidDataException("Tar entry exceeds maximum supported size.");
             if (Size == 0)
                 return Array.Empty<byte>();
@@ -165,7 +168,7 @@ namespace UnityEditor
         }
 
         bool HasPendingEntryMetadata() =>
-            m_HasPendingPax || m_PendingGnuLongName != null;
+            m_HasPendingPax || m_PendingGnuLongName != null || m_HasPendingGnuLongLink;
 
         byte[] ReadMetadataPayload(long size)
         {

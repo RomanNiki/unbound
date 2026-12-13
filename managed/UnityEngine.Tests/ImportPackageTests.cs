@@ -612,13 +612,20 @@ namespace UnityEngine.Tests
                 AssertFails("BadPaxLen.unitypackage", tar.ToArray());
             }
 
-            // 6. Invalid PAX record (missing '=' and missing '\n').
+            // 6. Invalid PAX record (missing '=' and invalid terminator).
             {
                 var tar = new MemoryStream();
-                byte[] badPax = Encoding.ASCII.GetBytes("8 noeq\n ");
+                byte[] badPax = Encoding.ASCII.GetBytes("7 noeq\n");
                 WriteTarEntry(tar, BuildTarHeader("PaxHeaders/bad2", badPax.Length, (byte)'x'), badPax);
                 tar.Write(new byte[1024], 0, 1024);
-                AssertFails("BadPaxFormat.unitypackage", tar.ToArray());
+                AssertFails("BadPaxNoEq.unitypackage", tar.ToArray());
+            }
+            {
+                var tar = new MemoryStream();
+                byte[] badPax = Encoding.ASCII.GetBytes("7 a=bc ");
+                WriteTarEntry(tar, BuildTarHeader("PaxHeaders/bad3", badPax.Length, (byte)'x'), badPax);
+                tar.Write(new byte[1024], 0, 1024);
+                AssertFails("BadPaxTerm.unitypackage", tar.ToArray());
             }
 
             // 7. Negative base-256 entry size.
