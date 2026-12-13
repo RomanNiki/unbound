@@ -1223,6 +1223,34 @@ namespace Unbound.Runtime
         /// <summary>Resolves a type name (including assembly-qualified names) across the active
         /// game domain's assemblies first (safe while the domain is collectible) and falls back
         /// to <see cref="Type.GetType(string, bool)"/>.</summary>
+        /// <summary>Resolves <paramref name="typeName"/> inside <paramref name="asm"/>, falling
+        /// back to the unified <c>UnityEditor</c> / <c>UnityEngine</c> core assemblies when
+        /// <paramref name="asm"/> is a split Unity module facade assembly.</summary>
+        internal static Type ResolveTypeInAssembly(Assembly asm, string typeName, bool ignoreCase)
+        {
+            if (asm == null) return null;
+            var direct = asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+            if (direct != null) return direct;
+            var asmName = asm.GetName().Name;
+            if (!string.IsNullOrEmpty(asmName))
+            {
+                if (asmName.StartsWith("UnityEditor", StringComparison.OrdinalIgnoreCase)
+                    && EditorHooks.Current.EditorAssembly is { } editorAsm
+                    && !ReferenceEquals(asm, editorAsm))
+                {
+                    var ed = editorAsm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                    if (ed != null) return ed;
+                }
+                if (asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
+                    && !ReferenceEquals(asm, typeof(UnityEngine.Object).Assembly))
+                {
+                    var eng = typeof(UnityEngine.Object).Assembly.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                    if (eng != null) return eng;
+                }
+            }
+            return null;
+        }
+
         internal static Type ResolveType(string qualifiedName)
         {
             if (string.IsNullOrEmpty(qualifiedName)) return null;
@@ -1230,32 +1258,9 @@ namespace Unbound.Runtime
                 qualifiedName,
                 assemblyResolver: name => ResolveAssemblyForType(name),
                 typeResolver: (asm, typeName, ignoreCase) =>
-                {
-                    if (asm != null)
-                    {
-                        var direct = asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
-                        if (direct != null) return direct;
-                        var asmName = asm.GetName().Name;
-                        if (!string.IsNullOrEmpty(asmName))
-                        {
-                            if (asmName.StartsWith("UnityEditor", StringComparison.OrdinalIgnoreCase)
-                                && EditorHooks.Current.EditorAssembly is { } editorAsm
-                                && !ReferenceEquals(asm, editorAsm))
-                            {
-                                var ed = editorAsm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
-                                if (ed != null) return ed;
-                            }
-                            if (asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
-                                && !ReferenceEquals(asm, typeof(UnityEngine.Object).Assembly))
-                            {
-                                var eng = typeof(UnityEngine.Object).Assembly.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
-                                if (eng != null) return eng;
-                            }
-                        }
-                        return null;
-                    }
-                    return Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
-                },
+                    asm != null
+                        ? ResolveTypeInAssembly(asm, typeName, ignoreCase)
+                        : Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase),
                 throwOnError: false);
             return resolved ?? Type.GetType(qualifiedName, throwOnError: false);
         }

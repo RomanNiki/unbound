@@ -555,18 +555,20 @@ pub(crate) fn build_desktop_with_runtime(
             skip_scripts: args.skip_scripts,
             ..Default::default()
         };
-        if let Some(outcome) = crate::execute_method::try_run_build_player_handler(
-            &project,
-            "Standalone",
-            unity_target,
-            crate::execute_method::BUILD_TARGET_GROUP_STANDALONE,
-            &args.out,
-            &args.scenes,
-            is_dev,
-            &args.extra_scripting_defines,
-            overrides,
-            owned_slot,
-        )? {
+        if let crate::execute_method::BuildHandlerCheck::Handled(outcome) =
+            crate::execute_method::try_run_build_player_handler(
+                &project,
+                "Standalone",
+                unity_target,
+                crate::execute_method::BUILD_TARGET_GROUP_STANDALONE,
+                &args.out,
+                &args.scenes,
+                is_dev,
+                &args.extra_scripting_defines,
+                overrides,
+                owned_slot,
+            )?
+        {
             let artifact_path = outcome.last_output_path.unwrap_or_else(|| args.out.clone());
             let product_name = args
                 .product_name

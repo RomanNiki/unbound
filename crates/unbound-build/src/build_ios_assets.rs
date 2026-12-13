@@ -304,8 +304,22 @@ fn is_audio_asset_ext(ext: &str) -> bool {
 fn collect_reachable_assets(
     project: &Project,
     asset_db: &unbound_project::AssetDb,
+    override_scenes: &[String],
 ) -> (ReachableAssetWalk, Vec<(String, PathBuf)>, Vec<PathBuf>) {
-    let discovered = crate::asset_discovery::discover_mobile_assets(
+    let resolved_override_scenes: Vec<(String, PathBuf)> = override_scenes
+        .iter()
+        .map(|s| {
+            let normalized = s.replace('\\', "/");
+            let p = PathBuf::from(&normalized);
+            let full = if p.is_absolute() {
+                p
+            } else {
+                project.root.join(&normalized)
+            };
+            (normalized, full)
+        })
+        .collect();
+    let discovered = crate::asset_discovery::discover_mobile_assets_with_scenes(
         project,
         asset_db,
         crate::asset_discovery::AssetDiscoveryOptions {
@@ -315,6 +329,7 @@ fn collect_reachable_assets(
             seed_streaming_assets: false,
             seed_project_settings: true,
         },
+        (!resolved_override_scenes.is_empty()).then_some(resolved_override_scenes.as_slice()),
     );
 
     let guid_to_path: BTreeMap<String, PathBuf> = discovered
@@ -393,12 +408,21 @@ pub type ScriptedImporterFn<'a> =
 /// `unbound_bundle::umesh`), materials (`.mat`), sprites, reachable `Resources/**` assets, and
 /// binary scene `.udoc` descriptors into `Data/unbound/` with host disk caching.
 pub fn pack_ios_assets(project: &Project, unbound_data_dir: &Path) -> Result<IosAssetPackSummary> {
-    pack_ios_assets_with_scripted(project, unbound_data_dir, None)
+    pack_ios_assets_with_scenes(project, unbound_data_dir, &[], None)
 }
 
 pub fn pack_ios_assets_with_scripted(
     project: &Project,
     unbound_data_dir: &Path,
+    scripted_importer: Option<ScriptedImporterFn<'_>>,
+) -> Result<IosAssetPackSummary> {
+    pack_ios_assets_with_scenes(project, unbound_data_dir, &[], scripted_importer)
+}
+
+pub fn pack_ios_assets_with_scenes(
+    project: &Project,
+    unbound_data_dir: &Path,
+    override_scenes: &[String],
     scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
     let assets_out = unbound_data_dir.join("assets");
@@ -429,7 +453,7 @@ pub fn pack_ios_assets_with_scripted(
     let mut res_index = PackedIosResourcesIndex::default();
     let mut summary = IosAssetPackSummary::default();
     let (walk, discovered_scenes, discovered_shaders) =
-        collect_reachable_assets(project, &asset_db);
+        collect_reachable_assets(project, &asset_db, override_scenes);
     summary.reachable_guids = walk.reachable_guids;
 
     let guid_map = walk.guid_to_path;

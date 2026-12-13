@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -241,6 +242,14 @@ public static unsafe class BuildPipelineHost
                 try
                 {
                     EditorInitialization.RunHeadlessInitializeOnLoad();
+                    // Drain [InitializeOnLoad] delayCall entries before snapshotting baseline
+                    // EditorApplication.update listeners so package background listeners registered
+                    // via delayCall are already present before any build action starts.
+                    for (int pass = 0; pass < 32 && EditorApplication.delayCall != null && !PlayerLoopDriver.QuitRequested; pass++)
+                    {
+                        EditorApplication.RunDelayCallbacksNow();
+                        MainThreadContext.Instance.RunPending();
+                    }
                 }
                 finally
                 {
@@ -270,7 +279,7 @@ public static unsafe class BuildPipelineHost
         string workDir = ResolveWorkDir(req.WorkingDirectory);
         int timeoutMs = ResolveTimeoutMs(req.TimeoutMs);
 
-        return RunPipelineAction(workDir, timeoutMs, () =>
+        return RunPipelineAction(workDir, timeoutMs, method.DeclaringType?.Assembly, () =>
         {
             try
             {
@@ -278,7 +287,7 @@ public static unsafe class BuildPipelineHost
             }
             catch (TargetInvocationException tie) when (tie.InnerException != null)
             {
-                throw tie.InnerException;
+                ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
             }
         });
     }
@@ -307,7 +316,7 @@ public static unsafe class BuildPipelineHost
         string workDir = ResolveWorkDir(req.WorkingDirectory);
         int timeoutMs = ResolveTimeoutMs(req.TimeoutMs);
 
-        var resp = RunPipelineAction(workDir, timeoutMs, () =>
+        var resp = RunPipelineAction(workDir, timeoutMs, BuildPlayerWindow.RegisteredHandlerAssembly, () =>
         {
             BuildPlayerWindow.InvokeBuildPlayerHandler(opts);
         });
@@ -315,7 +324,7 @@ public static unsafe class BuildPipelineHost
         return resp;
     }
 
-    static BuildPipelineExecutionResponse RunPipelineAction(string workDir, int timeoutMs, Action action)
+    static BuildPipelineExecutionResponse RunPipelineAction(string workDir, int timeoutMs, Assembly? entryAssembly, Action action)
     {
         PlayerLoopDriver.ResetQuitState();
         BuildPipeline.ResetBuildInvocationTracking();
@@ -333,7 +342,7 @@ public static unsafe class BuildPipelineHost
                     var beforeUpdate = SnapshotUpdateDelegates();
                     var beforeDelay = SnapshotDelayDelegates();
                     action();
-                    PumpEditorPipeline(beforeUpdate, beforeDelay, timeoutMs);
+                    PumpEditorPipeline(beforeUpdate, beforeDelay, entryAssembly, timeoutMs);
                 });
             }
             finally
@@ -355,35 +364,43 @@ public static unsafe class BuildPipelineHost
         };
     }
 
-    static void PumpEditorPipeline(HashSet<Delegate> beforeUpdate, HashSet<Delegate> beforeDelay, int timeoutMs)
+    static void PumpEditorPipeline(HashSet<Delegate> beforeUpdate, HashSet<Delegate> beforeDelay, Assembly? entryAssembly, int timeoutMs)
     {
-        // Track only delegates added directly by the invoked method/handler (or via a delayCall
-        // scheduled by the method when it registered no direct update callback). Permanent
-        // EditorApplication.update listeners from unrelated [InitializeOnLoad] packages or their
-        // delayCalls are never added to driverDelegates, so the pump exits cleanly as soon as the
-        // build pipeline itself finishes and unsubscribes.
+        // Track delegates added directly by the invoked method/handler plus follow-up delayCall
+        // chains and swapped update stages belonging to the pipeline's own assembly(ies). Permanent
+        // EditorApplication.update listeners from unrelated packages (including ones attached
+        // lazily during AssetDatabase.Refresh() or postprocess callbacks) are never captured, so
+        // the pump exits cleanly as soon as the build pipeline itself finishes and unsubscribes.
         var driverDelegates = new HashSet<Delegate>();
-        CaptureNewDelegates(beforeUpdate, driverDelegates);
-        bool actionScheduledDelay = HasNewDelayDelegates(beforeDelay);
+        var driverAssemblies = new HashSet<Assembly>();
+        if (entryAssembly != null)
+            driverAssemblies.Add(entryAssembly);
+
+        CaptureNewDelegates(beforeUpdate, driverDelegates, driverAssemblies, restrictToAssemblies: false);
+        CollectDelayAssemblies(beforeDelay, driverAssemblies);
 
         var sw = Stopwatch.StartNew();
 
         // If the invoked method only scheduled an EditorApplication.delayCall (no immediate
         // EditorApplication.update subscription), run one tick to execute that delayCall and
         // capture any pipeline update driver it subscribes.
-        if (driverDelegates.Count == 0 && actionScheduledDelay && !PlayerLoopDriver.QuitRequested)
+        if (driverDelegates.Count == 0 && HasNewDelayDelegates(beforeDelay, driverAssemblies, restrictToAssemblies: false) && !PlayerLoopDriver.QuitRequested)
         {
             var preDelayTick = SnapshotUpdateDelegates();
             EditorApplication.RunEditorCallbacksNow();
             MainThreadContext.Instance.RunPending();
-            CaptureNewDelegates(preDelayTick, driverDelegates);
+            CaptureNewDelegates(preDelayTick, driverDelegates, driverAssemblies, restrictToAssemblies: true);
         }
 
         while (!PlayerLoopDriver.QuitRequested)
         {
             MainThreadContext.Instance.RunPending();
-            if (!HasAnySubscribed(driverDelegates))
+            CaptureNewDelegates(beforeUpdate, driverDelegates, driverAssemblies, restrictToAssemblies: true);
+            if (!HasAnySubscribed(driverDelegates)
+                && !HasNewDelayDelegates(beforeDelay, driverAssemblies, restrictToAssemblies: true))
+            {
                 break;
+            }
 
             if (sw.ElapsedMilliseconds > timeoutMs)
                 throw new TimeoutException(
@@ -391,9 +408,14 @@ public static unsafe class BuildPipelineHost
 
             EditorApplication.RunEditorCallbacksNow();
             MainThreadContext.Instance.RunPending();
+            CaptureNewDelegates(beforeUpdate, driverDelegates, driverAssemblies, restrictToAssemblies: true);
 
-            if (!PlayerLoopDriver.QuitRequested && HasAnySubscribed(driverDelegates))
+            if (!PlayerLoopDriver.QuitRequested
+                && (HasAnySubscribed(driverDelegates)
+                    || HasNewDelayDelegates(beforeDelay, driverAssemblies, restrictToAssemblies: true)))
+            {
                 Thread.Sleep(5);
+            }
         }
     }
 
@@ -421,26 +443,50 @@ public static unsafe class BuildPipelineHost
         return set;
     }
 
-    static bool HasNewDelayDelegates(HashSet<Delegate> baseline)
+    static void CollectDelayAssemblies(HashSet<Delegate> baseline, HashSet<Assembly> driverAssemblies)
+    {
+        var current = EditorApplication.delayCall;
+        if (current == null) return;
+        foreach (var d in Delegate.EnumerateInvocationList(current))
+        {
+            if (!baseline.Contains(d) && d.Method.DeclaringType?.Assembly is { } asm)
+                driverAssemblies.Add(asm);
+        }
+    }
+
+    static bool HasNewDelayDelegates(HashSet<Delegate> baseline, HashSet<Assembly> driverAssemblies, bool restrictToAssemblies)
     {
         var current = EditorApplication.delayCall;
         if (current == null) return false;
         foreach (var d in Delegate.EnumerateInvocationList(current))
         {
-            if (!baseline.Contains(d))
+            if (baseline.Contains(d)) continue;
+            if (!restrictToAssemblies
+                || (d.Method.DeclaringType?.Assembly is { } asm && driverAssemblies.Contains(asm)))
+            {
                 return true;
+            }
         }
         return false;
     }
 
-    static void CaptureNewDelegates(HashSet<Delegate> baseline, HashSet<Delegate> target)
+    static void CaptureNewDelegates(HashSet<Delegate> baseline, HashSet<Delegate> target, HashSet<Assembly> driverAssemblies, bool restrictToAssemblies)
     {
         var current = EditorApplication.update;
         if (current == null) return;
         foreach (var d in Delegate.EnumerateInvocationList(current))
         {
-            if (!baseline.Contains(d))
+            if (baseline.Contains(d)) continue;
+            var asm = d.Method.DeclaringType?.Assembly;
+            if (!restrictToAssemblies)
+            {
                 target.Add(d);
+                if (asm != null) driverAssemblies.Add(asm);
+            }
+            else if (asm != null && driverAssemblies.Contains(asm))
+            {
+                target.Add(d);
+            }
         }
     }
 
@@ -495,7 +541,14 @@ public static unsafe class BuildPipelineHost
             }
             if (fallbackNonStatic == null)
             {
-                fallbackNonStatic = cur.GetMethod(methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                foreach (var inst in cur.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    if (string.Equals(inst.Name, methodName, StringComparison.Ordinal))
+                    {
+                        fallbackNonStatic = inst;
+                        break;
+                    }
+                }
             }
         }
 
@@ -544,7 +597,8 @@ public static unsafe class BuildPipelineHost
         var startedAt = DateTime.UtcNow;
         var invokeFn = s_NativeBuildInvoke;
         var freeFn = s_NativeBuildFree;
-        if (invokeFn == null || freeFn == null)
+        var nativeCtx = s_NativeBuildContext;
+        if (invokeFn == null || freeFn == null || nativeCtx == null)
         {
             var errSummary = BuildSummary.Create(
                 platform: options.target,
@@ -577,7 +631,7 @@ public static unsafe class BuildPipelineHost
         int status;
         fixed (byte* reqPtr = payload)
         {
-            status = invokeFn(s_NativeBuildContext, reqPtr, payload.Length, &respPtr, &respLen);
+            status = invokeFn(nativeCtx, reqPtr, payload.Length, &respPtr, &respLen);
         }
 
         string responseText = "";

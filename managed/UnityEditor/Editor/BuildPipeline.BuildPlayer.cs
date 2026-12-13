@@ -87,19 +87,19 @@ namespace UnityEditor
                 if (!ValidateScenePaths(opts.scenes, out string sceneError))
                 {
                     Debug.LogError(sceneError);
-                    return FailedBuildReport(opts, startedAt, sceneError);
+                    return RecordFailedBuild(opts, startedAt, sceneError);
                 }
                 if (!ValidateLocationPathNameForBuildTarget(opts.locationPathName, opts.target, opts.subtarget, opts.options, out string pathError))
                 {
                     Debug.LogError(pathError);
-                    return FailedBuildReport(opts, startedAt, pathError);
+                    return RecordFailedBuild(opts, startedAt, pathError);
                 }
             }
             else if (string.IsNullOrEmpty(opts.locationPathName))
             {
                 const string err = "The 'locationPathName' parameter for BuildPipeline.BuildPlayer should not be null or empty.";
                 Debug.LogError(err);
-                return FailedBuildReport(opts, startedAt, err);
+                return RecordFailedBuild(opts, startedAt, err);
             }
 
             if (opts.scenes == null || opts.scenes.Length == 0)
@@ -127,7 +127,7 @@ namespace UnityEditor
             {
                 const string err = "BuildPipeline.BuildPlayer is only available when running under `unbound build` (or `--execute-method`).";
                 Debug.LogError(err);
-                return FailedBuildReport(opts, startedAt, err);
+                return RecordFailedBuild(opts, startedAt, err);
             }
 
             s_IsBuildingPlayer = true;
@@ -150,6 +150,14 @@ namespace UnityEditor
             {
                 s_IsBuildingPlayer = false;
             }
+        }
+
+        static BuildReport RecordFailedBuild(BuildPlayerOptions opts, DateTime startedAt, string errorSummary)
+        {
+            var failed = FailedBuildReport(opts, startedAt, errorSummary);
+            s_BuildInvocationCount++;
+            s_LastBuildReport = failed;
+            return failed;
         }
 
         static BuildReport FailedBuildReport(BuildPlayerOptions opts, DateTime startedAt, string errorSummary)

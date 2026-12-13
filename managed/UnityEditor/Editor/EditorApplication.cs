@@ -435,6 +435,8 @@ namespace UnityEditor
             RunDelayCallbacks();
         }
 
+        internal static void RunDelayCallbacksNow() => RunDelayCallbacks();
+
         public static bool isPlaying
         {
             get => EditorSession.IsPlaying;

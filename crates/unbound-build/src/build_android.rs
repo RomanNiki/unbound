@@ -633,6 +633,9 @@ pub(crate) fn build_android_with_runtime(
     let project = Project::open(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
 
+    let mut _callback_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
+    let mut preloaded_callbacks: Option<crate::build_callbacks::PreparedBuildCallbacks> = None;
+
     // Check for registered BuildPlayerWindow handlers before running the standard build.
     if !from_build_pipeline
         && !args.no_build_player_handler
@@ -660,7 +663,7 @@ pub(crate) fn build_android_with_runtime(
             key_pass: args.key_pass.clone(),
             ..Default::default()
         };
-        if crate::execute_method::try_run_build_player_handler(
+        match crate::execute_method::try_run_build_player_handler(
             &project,
             "Android",
             crate::execute_method::BUILD_TARGET_ANDROID,
@@ -671,10 +674,22 @@ pub(crate) fn build_android_with_runtime(
             &args.extra_scripting_defines,
             overrides,
             owned_slot,
-        )?
-        .is_some()
-        {
-            return Ok(());
+        )? {
+            crate::execute_method::BuildHandlerCheck::Handled(_) => return Ok(()),
+            crate::execute_method::BuildHandlerCheck::DomainPreparedWithoutHandler {
+                preprocess_count,
+                post_generate_gradle_count,
+                postprocess_count,
+                native_api,
+            } => {
+                _callback_native_api = Some(native_api);
+                preloaded_callbacks = Some(crate::build_callbacks::PreparedBuildCallbacks {
+                    preprocess_count,
+                    post_generate_gradle_count,
+                    postprocess_count,
+                });
+            }
+            crate::execute_method::BuildHandlerCheck::NotPresent => {}
         }
     }
 
@@ -734,7 +749,11 @@ pub(crate) fn build_android_with_runtime(
     );
 
     // Shared CoreCLR host (started lazily at most once per process for callbacks + script compile).
-    let callbacks_state = prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?;
+    let callbacks_state = if let Some(preloaded) = preloaded_callbacks {
+        preloaded
+    } else {
+        prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?
+    };
     if callbacks_state.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let invoked = invoke_build_callbacks(

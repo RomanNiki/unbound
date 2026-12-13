@@ -2645,6 +2645,9 @@ pub(crate) fn build_ios_with_runtime(
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
     let project = Project::open(&project_root)?;
 
+    let mut _preloaded_native_api: Option<Box<unbound_runtime::native_api::NativeApi>> = None;
+    let mut preloaded_callbacks: Option<crate::build_callbacks::PreparedBuildCallbacks> = None;
+
     // Check for registered BuildPlayerWindow handlers before running the standard build.
     if !from_build_pipeline
         && !args.no_build_player_handler
@@ -2670,7 +2673,7 @@ pub(crate) fn build_ios_with_runtime(
             no_pod_install: args.no_pod_install,
             ..Default::default()
         };
-        if crate::execute_method::try_run_build_player_handler(
+        match crate::execute_method::try_run_build_player_handler(
             &project,
             "iOS",
             crate::execute_method::BUILD_TARGET_IOS,
@@ -2681,10 +2684,22 @@ pub(crate) fn build_ios_with_runtime(
             &args.extra_scripting_defines,
             overrides,
             owned_slot,
-        )?
-        .is_some()
-        {
-            return Ok(());
+        )? {
+            crate::execute_method::BuildHandlerCheck::Handled(_) => return Ok(()),
+            crate::execute_method::BuildHandlerCheck::DomainPreparedWithoutHandler {
+                preprocess_count,
+                postprocess_count,
+                native_api,
+                ..
+            } => {
+                _preloaded_native_api = Some(native_api);
+                preloaded_callbacks = Some(crate::build_callbacks::PreparedBuildCallbacks {
+                    preprocess_count,
+                    post_generate_gradle_count: 0,
+                    postprocess_count,
+                });
+            }
+            crate::execute_method::BuildHandlerCheck::NotPresent => {}
         }
     }
 
@@ -2759,7 +2774,11 @@ pub(crate) fn build_ios_with_runtime(
     //    [InitializeOnLoad] / [InitializeOnLoadMethod] before preprocess hooks so SDKs that
     //    dynamically activate iOS native libraries via PluginImporter update .meta files prior to
     //    plugin scanning.
-    let callbacks = prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?;
+    let callbacks = if let Some(preloaded) = preloaded_callbacks {
+        preloaded
+    } else {
+        prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?
+    };
     if callbacks.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let invoked = invoke_ios_build_callbacks(
@@ -2887,13 +2906,19 @@ pub(crate) fn build_ios_with_runtime(
             }
             Ok(out)
         };
-        crate::build_ios_assets::pack_ios_assets_with_scripted(
+        crate::build_ios_assets::pack_ios_assets_with_scenes(
             &project,
             &unbound_data_dir,
+            &args.scenes,
             Some(&mut import_scripted),
         )?
     } else {
-        crate::build_ios_assets::pack_ios_assets(&project, &unbound_data_dir)?
+        crate::build_ios_assets::pack_ios_assets_with_scenes(
+            &project,
+            &unbound_data_dir,
+            &args.scenes,
+            None,
+        )?
     };
     println!(
         "Packed iOS assets: textures={} (ASTC={}, cache_hits={}, {:.1} KiB -> {:.1} KiB), models={} (cache_hits={}), materials={}, sprites={}, resources={}, docs={}",
@@ -5288,11 +5313,12 @@ fn pack_ios_scenes(
         override_scenes
             .iter()
             .map(|s| {
-                let p = PathBuf::from(s);
+                let normalized = s.replace('\\', "/");
+                let p = PathBuf::from(&normalized);
                 if p.is_absolute() {
                     p
                 } else {
-                    project.root.join(p)
+                    project.root.join(&normalized)
                 }
             })
             .filter(|p| p.is_file())

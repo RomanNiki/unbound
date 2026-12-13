@@ -138,12 +138,34 @@ pub struct BuildHandlerOutcome {
     pub last_output_path: Option<PathBuf>,
 }
 
+/// Result of checking and optionally invoking a project's registered `BuildPlayerWindow` handler.
+pub(crate) enum BuildHandlerCheck {
+    /// No script mentioned a custom handler; no Editor build domain was loaded.
+    NotPresent,
+    /// Editor build domain was prepared, but no handler was registered at runtime; callers should
+    /// reuse the already-loaded domain and callback counts instead of reloading `GameDomain`.
+    DomainPreparedWithoutHandler {
+        preprocess_count: usize,
+        post_generate_gradle_count: usize,
+        postprocess_count: usize,
+        native_api: Box<unbound_runtime::native_api::NativeApi>,
+    },
+    /// A registered `BuildPlayerWindow` handler ran and completed the build.
+    Handled(BuildHandlerOutcome),
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BuildCallbacksPrepareResponse {
     failed: i32,
     #[serde(default)]
     errors: Vec<String>,
+    #[serde(default)]
+    preprocess_count: usize,
+    #[serde(default)]
+    post_generate_gradle_count: usize,
+    #[serde(default)]
+    postprocess_count: usize,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +284,7 @@ fn write_native_response(
     resp_ptr: *mut *mut u8,
     resp_len: *mut i32,
 ) -> Result<(), ()> {
+    let len = i32::try_from(bytes.len()).map_err(|_| ())?;
     let alloc_len = bytes.len().max(1);
     let buf = unsafe { libc::malloc(alloc_len) as *mut u8 };
     if buf.is_null() {
@@ -274,7 +297,7 @@ fn write_native_response(
     }
     unsafe {
         *resp_ptr = buf;
-        *resp_len = bytes.len() as i32;
+        *resp_len = len;
     }
     Ok(())
 }
@@ -620,6 +643,7 @@ fn prepare_editor_build_domain(
 ) -> Result<(
     PathBuf,
     ConfigureBuildSessionResponse,
+    BuildCallbacksPrepareResponse,
     Box<unbound_runtime::native_api::NativeApi>,
 )> {
     let plugins = unbound_runtime::prepare_plugins(project);
@@ -850,7 +874,7 @@ fn prepare_editor_build_domain(
         }),
     )?;
 
-    Ok((view_dir, session, api))
+    Ok((view_dir, session, prep, api))
 }
 
 /// Runs a Unity-parity `--execute-method <Namespace.Type.Method>` invocation against the project,
@@ -875,7 +899,7 @@ pub fn run_execute_method(args: &ExecuteMethodArgs) -> Result<ExecuteMethodRepor
     );
 
     let mut runtime_slot: Option<unbound_host::ManagedRuntime> = None;
-    let (view_dir, _session, _native_api) = prepare_editor_build_domain(
+    let (view_dir, _session, _prep, _native_api) = prepare_editor_build_domain(
         &project,
         graph_target,
         unity_build_target,
@@ -946,16 +970,16 @@ pub(crate) fn try_run_build_player_handler(
     extra_scripting_defines: &[String],
     overrides: BuildContextOverrides,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
-) -> Result<Option<BuildHandlerOutcome>> {
+) -> Result<BuildHandlerCheck> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph =
         project.script_graph_with_plugins(CompileMode::EditorPlayMode, graph_target, &plugins)?;
     if graph.assemblies.is_empty() || !graph_mentions_build_player_handler(&graph) {
-        return Ok(None);
+        return Ok(BuildHandlerCheck::NotPresent);
     }
 
     let cmd_args = build_unity_command_line(project, None, Some(graph_target), &[]);
-    let (view_dir, session, _native_api) = prepare_editor_build_domain(
+    let (view_dir, session, prep, native_api) = prepare_editor_build_domain(
         project,
         graph_target,
         unity_build_target,
@@ -966,7 +990,12 @@ pub(crate) fn try_run_build_player_handler(
     )?;
 
     if !session.has_build_player_handler && !session.has_get_build_player_options_handler {
-        return Ok(None);
+        return Ok(BuildHandlerCheck::DomainPreparedWithoutHandler {
+            preprocess_count: prep.preprocess_count,
+            post_generate_gradle_count: prep.post_generate_gradle_count,
+            postprocess_count: prep.postprocess_count,
+            native_api,
+        });
     }
 
     println!(
@@ -1003,7 +1032,12 @@ pub(crate) fn try_run_build_player_handler(
     )?;
 
     if !resp.handled {
-        return Ok(None);
+        return Ok(BuildHandlerCheck::DomainPreparedWithoutHandler {
+            preprocess_count: prep.preprocess_count,
+            post_generate_gradle_count: prep.post_generate_gradle_count,
+            postprocess_count: prep.postprocess_count,
+            native_api,
+        });
     }
     if resp.quit_requested && resp.exit_code != 0 {
         bail!(
@@ -1027,7 +1061,7 @@ pub(crate) fn try_run_build_player_handler(
         );
     }
 
-    Ok(Some(BuildHandlerOutcome {
+    Ok(BuildHandlerCheck::Handled(BuildHandlerOutcome {
         build_invoked_count: resp.build_invoked_count,
         last_build_succeeded: resp.last_build_succeeded,
         last_output_path: resp.last_output_path.map(PathBuf::from),

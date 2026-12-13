@@ -631,33 +631,10 @@ namespace Unbound
                 typeName,
                 assemblyResolver: name => Unbound.Runtime.GameDomain.ResolveAssemblyForType(name, callerAlc),
                 typeResolver: (asm, name, ic) =>
-                {
-                    if (asm != null)
-                    {
-                        var direct = asm.GetType(name, throwOnError: false, ignoreCase: ic);
-                        if (direct != null) return direct;
-                        var asmName = asm.GetName().Name;
-                        if (!string.IsNullOrEmpty(asmName))
-                        {
-                            if (asmName.StartsWith("UnityEditor", StringComparison.OrdinalIgnoreCase)
-                                && Unbound.Runtime.EditorHooks.Current.EditorAssembly is { } editorAsm
-                                && !ReferenceEquals(asm, editorAsm))
-                            {
-                                var ed = editorAsm.GetType(name, throwOnError: false, ignoreCase: ic);
-                                if (ed != null) return ed;
-                            }
-                            if (asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
-                                && !ReferenceEquals(asm, typeof(UnityEngine.Object).Assembly))
-                            {
-                                var eng = typeof(UnityEngine.Object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic);
-                                if (eng != null) return eng;
-                            }
-                        }
-                        return null;
-                    }
-                    return caller?.GetType(name, throwOnError: false, ignoreCase: ic)
-                        ?? typeof(object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic);
-                },
+                    asm != null
+                        ? Unbound.Runtime.GameDomain.ResolveTypeInAssembly(asm, name, ic)
+                        : caller?.GetType(name, throwOnError: false, ignoreCase: ic)
+                            ?? typeof(object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic),
                 throwOnError: throwOnError,
                 ignoreCase: ignoreCase);
         }

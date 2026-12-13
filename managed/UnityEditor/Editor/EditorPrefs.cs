@@ -196,7 +196,10 @@ namespace UnityEditor
                 EditorUserBuildSettingsInfo.ActiveBuildTarget = target;
                 EditorUserBuildSettingsInfo.ActiveGroup = expectedGroup != BuildTargetGroup.Unknown ? expectedGroup : targetGroup;
                 selectedBuildTargetGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+                PlayerSettings.RefreshApplicationIdentifier();
+#pragma warning disable CS0618
                 activeBuildTargetChanged?.Invoke();
+#pragma warning restore CS0618
                 return true;
             }
             Debug.LogError("[Unbound] Switching the build target while playing is not supported; restart with --target.");

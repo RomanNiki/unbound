@@ -39,6 +39,9 @@ namespace UnityEditor
 
         internal static bool HasBuildPlayerHandler => buildPlayerHandler != null;
         internal static bool HasGetBuildPlayerOptionsHandler => getBuildPlayerOptionsHandler != null;
+        internal static System.Reflection.Assembly RegisteredHandlerAssembly =>
+            buildPlayerHandler?.Method?.DeclaringType?.Assembly
+            ?? getBuildPlayerOptionsHandler?.Method?.DeclaringType?.Assembly;
 
         /// <summary>Replaces the handler; one replacing another logs a warning, null resets it
         /// without one (matches the Unity 6000.0.71f1 Editor, tests/projects/buildplayerhandlers).</summary>

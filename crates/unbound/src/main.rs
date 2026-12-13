@@ -1199,7 +1199,9 @@ fn main() -> anyhow::Result<()> {
                                         },
                                 },
                             )?;
-                            if let Some(path) = report.last_output_path {
+                            if report.last_build_succeeded
+                                && let Some(path) = report.last_output_path
+                            {
                                 let resolved = std::fs::canonicalize(&path).unwrap_or(path);
                                 println!("Artifact: {}", resolved.display());
                             }
@@ -1250,7 +1252,9 @@ fn main() -> anyhow::Result<()> {
                                         },
                                 },
                             )?;
-                            if let Some(path) = report.last_output_path {
+                            if report.last_build_succeeded
+                                && let Some(path) = report.last_output_path
+                            {
                                 let resolved = std::fs::canonicalize(&path).unwrap_or(path);
                                 println!("Artifact: {}", resolved.display());
                             }
@@ -1301,7 +1305,9 @@ fn main() -> anyhow::Result<()> {
                                         },
                                 },
                             )?;
-                            if let Some(path) = report.last_output_path {
+                            if report.last_build_succeeded
+                                && let Some(path) = report.last_output_path
+                            {
                                 let resolved = std::fs::canonicalize(&path).unwrap_or(path);
                                 println!("Artifact: {}", resolved.display());
                             }
@@ -1385,7 +1391,9 @@ fn main() -> anyhow::Result<()> {
                                         },
                                 },
                             )?;
-                            if let Some(path) = report.last_output_path {
+                            if report.last_build_succeeded
+                                && let Some(path) = report.last_output_path
+                            {
                                 let resolved = std::fs::canonicalize(&path).unwrap_or(path);
                                 println!("Artifact: {}", resolved.display());
                             }
@@ -1504,7 +1512,9 @@ fn main() -> anyhow::Result<()> {
                                         },
                                 },
                             )?;
-                            if let Some(path) = report.last_output_path {
+                            if report.last_build_succeeded
+                                && let Some(path) = report.last_output_path
+                            {
                                 let resolved = std::fs::canonicalize(&path).unwrap_or(path);
                                 println!("Artifact: {}", resolved.display());
                             }
@@ -1574,7 +1584,9 @@ fn main() -> anyhow::Result<()> {
                         },
                     },
                 )?;
-                if let Some(path) = report.last_output_path {
+                if report.last_build_succeeded
+                    && let Some(path) = report.last_output_path
+                {
                     let resolved = std::fs::canonicalize(&path).unwrap_or(path);
                     println!("Artifact: {}", resolved.display());
                 }

@@ -122,7 +122,35 @@ namespace UnityEngine.Tests
             }
 
             public void InstanceMethod() { }
+            public void OverloadedInstanceMethod() { }
+            public void OverloadedInstanceMethod(int x) { }
             public static void MethodWithRequiredParam(string required) { }
+
+            public static void ChainedDelayAndSwappedUpdateStages()
+            {
+                EditorApplication.delayCall += () =>
+                {
+                    AsyncTicks++;
+                    EditorApplication.delayCall += () =>
+                    {
+                        AsyncTicks++;
+                        EditorApplication.CallbackFunction stage1 = null;
+                        EditorApplication.CallbackFunction stage2 = null;
+                        stage2 = () =>
+                        {
+                            AsyncTicks++;
+                            EditorApplication.update -= stage2;
+                        };
+                        stage1 = () =>
+                        {
+                            AsyncTicks++;
+                            EditorApplication.update -= stage1;
+                            EditorApplication.update += stage2;
+                        };
+                        EditorApplication.update += stage1;
+                    };
+                };
+            }
 
             public static class NestedBuilder
             {
@@ -343,13 +371,89 @@ namespace UnityEngine.Tests
             BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest { MethodName = dotNested });
             Assert.Equal(1, SampleBuildEntryPoints.NestedCalls);
 
-            // Negative controls: instance method, required parameter, and missing method fail loudly.
+            // Negative controls: instance method (including overloaded), required parameter, and missing method fail loudly.
             Assert.Throws<InvalidOperationException>(() =>
                 BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".InstanceMethod"));
+            var overloadedEx = Assert.Throws<InvalidOperationException>(() =>
+                BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".OverloadedInstanceMethod"));
+            Assert.Contains("instance method", overloadedEx.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Throws<InvalidOperationException>(() =>
                 BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".MethodWithRequiredParam"));
             Assert.Throws<InvalidOperationException>(() =>
                 BuildPipelineHost.ResolveStaticMethod("NoSuchNamespace.NoSuchType.Build"));
+        }
+
+        [Fact]
+        public void ExecuteMethod_PumpsChainedDelayCallsAndSwappedUpdateStages_AndRecordsEarlyValidationFailure()
+        {
+            SampleBuildEntryPoints.Reset();
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            int permanentTicks = 0;
+            EditorApplication.CallbackFunction permanent = () => permanentTicks++;
+            EditorApplication.update += permanent;
+
+            try
+            {
+                var resp = BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+                {
+                    MethodName = typeof(SampleBuildEntryPoints).FullName + ".ChainedDelayAndSwappedUpdateStages",
+                    TimeoutMs = 5_000,
+                });
+                Assert.Equal(4, SampleBuildEntryPoints.AsyncTicks);
+                Assert.True(permanentTicks >= 1);
+                Assert.False(resp.QuitRequested);
+
+                // Early validation failure (empty locationPathName) must still record invocation count and failed report.
+                BuildPipeline.ResetBuildInvocationTracking();
+                BuildPipeline.s_NativeBuildPlayer = opts => SucceededReport(opts);
+                var invalid = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                {
+                    target = BuildTarget.iOS,
+                    locationPathName = "",
+                    scenes = new[] { "Assets/Scenes/Main.unity" },
+                });
+                Assert.Equal(BuildResult.Failed, invalid.summary.result);
+                Assert.Equal(1, BuildPipeline.s_BuildInvocationCount);
+                Assert.Same(invalid, BuildPipeline.s_LastBuildReport);
+            }
+            finally
+            {
+                EditorApplication.update -= permanent;
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
+        }
+
+        [Fact]
+        public void SwitchActiveBuildTarget_RespectsAllowHeadlessTargetSwitch_AndRejectsMismatchedGroup()
+        {
+            var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
+            var prevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            var prevSwitch = EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch;
+            try
+            {
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneLinux64;
+                EditorUserBuildSettingsInfo.ActiveGroup = BuildTargetGroup.Standalone;
+
+                // Control: switching is rejected when AllowHeadlessTargetSwitch is false.
+                EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch = false;
+                Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.iOS, BuildTarget.iOS));
+                Assert.Equal(BuildTarget.StandaloneLinux64, EditorUserBuildSettings.activeBuildTarget);
+
+                // Enabled in headless build sessions: valid target switches cleanly; mismatched group is rejected.
+                EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch = true;
+                Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.Android, BuildTarget.iOS));
+                Assert.Equal(BuildTarget.StandaloneLinux64, EditorUserBuildSettings.activeBuildTarget);
+
+                Assert.True(EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.iOS, BuildTarget.iOS));
+                Assert.Equal(BuildTarget.iOS, EditorUserBuildSettings.activeBuildTarget);
+                Assert.Equal(BuildTargetGroup.iOS, EditorUserBuildSettings.activeBuildTargetGroup);
+            }
+            finally
+            {
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
+                EditorUserBuildSettingsInfo.ActiveGroup = prevGroup;
+                EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch = prevSwitch;
+            }
         }
 
         [Fact]
