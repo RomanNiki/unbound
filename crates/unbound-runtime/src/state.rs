@@ -1074,6 +1074,11 @@ pub fn release_texture_sampler(handle: u64) {
         .remove(&handle);
 }
 
+/// Returns the active [`AssetDb`] if runtime state has been initialized.
+pub fn current_db() -> Option<Arc<AssetDb>> {
+    STATE.get().map(RuntimeState::db)
+}
+
 /// Sets up the state for a project; once per process.
 pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
     initialize_with_db(project, project.asset_db())

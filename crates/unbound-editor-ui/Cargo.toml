@@ -12,6 +12,7 @@ tracing.workspace = true
 unbound-app.workspace = true
 unbound-compat.workspace = true
 unbound-project.workspace = true
+unbound-runtime.workspace = true
 unbound-mcp.workspace = true
 egui = { version = "0.38", default-features = false, features = ["default_fonts", "serde"] }
 egui-wgpu = { version = "0.38", default-features = false }

@@ -5597,6 +5597,7 @@ dependencies = [
  "unbound-compat",
  "unbound-mcp",
  "unbound-project",
+ "unbound-runtime",
  "wgpu",
  "winit",
 ]

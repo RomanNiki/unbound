@@ -92,7 +92,9 @@ fn open_in_editor_with_options(
     args: &ProjectArgs,
     options: &unbound_project::OpenOptions,
 ) -> Result<Project> {
+    let total_start = Instant::now();
     let project = Project::open_with_options(&args.project, options)?;
+    let open_elapsed = total_start.elapsed();
     if options.read_only {
         return Ok(project);
     }
@@ -108,6 +110,7 @@ fn open_in_editor_with_options(
         tracing::warn!("ProjectSettings/ProjectVersion.txt is not completed: {e:#}");
     }
     write_package_lock(&project);
+    let meta_start = Instant::now();
     let context = unbound_assets::new_meta::MetaContext::for_install(
         &unbound_project::install::playback_engines(&project.install.data),
     )
@@ -120,6 +123,7 @@ fn open_in_editor_with_options(
         // are written then (the runtime's scripted-importers).
         &unbound_assets::new_meta::no_project_importers,
     );
+    let meta_elapsed = meta_start.elapsed();
     if !imported.written.is_empty() {
         tracing::info!(
             "imported {} new assets (their .meta files written)",
@@ -133,6 +137,12 @@ fn open_in_editor_with_options(
                 .collect(),
         );
     }
+    tracing::info!(
+        "opened project in {:.2?} (open={:.2?}, meta_scan={:.2?})",
+        total_start.elapsed(),
+        open_elapsed,
+        meta_elapsed,
+    );
     Ok(project)
 }
 
@@ -2175,6 +2185,14 @@ fn make_stderr_progress_printer(
     )
 }
 
+/// Shared desktop mobile texture bypass setup for `unbound prewarm` and `unbound edit` so both
+/// commands skip CPU software ASTC/ETC2 compression by default (honoring
+/// `UNBOUND_EXACT_MOBILE_COMPRESSION=1` and `UNBOUND_FAST_MOBILE_TEXTURES=0`) and produce
+/// identical texture cache keys.
+fn configure_editor_mobile_texture_bypass() {
+    unbound_app::configure_desktop_mobile_texture_bypass(true);
+}
+
 /// CLI entrypoint for `unbound prewarm <project> [--target <target>] [--no-prewarm]`.
 pub fn prewarm(args: PrewarmArgs) -> Result<()> {
     if args.no_prewarm || env_flag("UNBOUND_NO_PREWARM") {
@@ -2188,6 +2206,7 @@ pub fn prewarm(args: PrewarmArgs) -> Result<()> {
         }
         return Ok(());
     }
+    configure_editor_mobile_texture_bypass();
     let project = Project::open_with_options(
         &args.project,
         &unbound_project::OpenOptions {
@@ -2250,6 +2269,112 @@ fn run_startup_prewarm(
         (report.bytes_cached as f64) / (1024.0 * 1024.0),
     );
     Ok(())
+}
+
+/// Background prewarm worker owned by GUI `unbound edit` so the Editor window opens immediately
+/// with a live progress modal and always cancels/joins cleanly on exit.
+struct BackgroundPrewarm {
+    progress: unbound_runtime::prewarm::PrewarmProgressHandle,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for BackgroundPrewarm {
+    fn drop(&mut self) {
+        self.progress.cancel();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn spawn_gui_prewarm(
+    project: &Project,
+    target: &str,
+    scene: Option<&str>,
+    gpu_bc: bool,
+    existing_db: Option<std::sync::Arc<unbound_project::AssetDb>>,
+) -> Option<BackgroundPrewarm> {
+    let mut options = unbound_runtime::prewarm::PrewarmOptions::for_target(target);
+    options.gpu_bc = gpu_bc;
+    options.graphics_device = unbound_runtime::graphics_device::get();
+    options.existing_db = existing_db;
+    if let Some(scene) = scene {
+        options.priority_scenes.push(scene.to_string());
+    }
+    let progress = unbound_runtime::prewarm::PrewarmProgress::new();
+    let thread_progress = progress.clone();
+    let project_owned = project.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    let join = match std::thread::Builder::new()
+        .name("unbound-prewarm-driver".into())
+        .spawn(move || {
+            struct FinishGuard(unbound_runtime::prewarm::PrewarmProgressHandle);
+            impl Drop for FinishGuard {
+                fn drop(&mut self) {
+                    let phase = self.0.phase();
+                    if !matches!(
+                        phase,
+                        unbound_runtime::prewarm::PrewarmPhase::Done
+                            | unbound_runtime::prewarm::PrewarmPhase::Cancelled
+                    ) {
+                        let terminal = if self.0.is_cancelled() {
+                            unbound_runtime::prewarm::PrewarmPhase::Cancelled
+                        } else {
+                            unbound_runtime::prewarm::PrewarmPhase::Done
+                        };
+                        self.0
+                            .phase
+                            .store(terminal as u8, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            let _finish_guard = FinishGuard(thread_progress.clone());
+            let result = unbound_runtime::prewarm::PrewarmEngine::new(&project_owned, options)
+                .with_progress(thread_progress)
+                .run();
+            match result {
+                Ok(report) => {
+                    tracing::info!(
+                        "upfront prewarm {} in {:.2}s: {}/{} assets ({} cached, {} imported, {} deferred, {} failed, {:.1} MB)",
+                        if report.cancelled { "cancelled" } else { "finished" },
+                        (report.elapsed_ms as f64) / 1000.0,
+                        report.skipped_cached + report.imported + report.deferred + report.failed,
+                        report.total_assets,
+                        report.skipped_cached,
+                        report.imported,
+                        report.deferred,
+                        report.failed,
+                        (report.bytes_cached as f64) / (1024.0 * 1024.0),
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("upfront prewarm failed ({err:#}); continuing");
+                }
+            }
+            let _ = done_tx.try_send(());
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            tracing::warn!("cannot spawn background prewarm thread ({err:#}); skipping prewarm");
+            return None;
+        }
+    };
+
+    // Wait briefly (matching the modal's anti-flash delay) so warm projects with 0 uncached
+    // assets finish completely before opening the Editor window with zero modal flash.
+    if done_rx
+        .recv_timeout(unbound_editor_ui::panels::prewarm_modal::DEFAULT_MODAL_SHOW_DELAY)
+        .is_ok()
+    {
+        let _ = join.join();
+        return None;
+    }
+
+    Some(BackgroundPrewarm {
+        progress,
+        join: Some(join),
+    })
 }
 
 /// Launches the standalone Unbound Hub (project launcher) GUI. If the user selects or creates
@@ -2409,7 +2534,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     };
 
     let gpu_started = choose_graphics_device(&project, edit.forced_device, true, edit.force_gfx_mt);
-    unbound_app::configure_desktop_mobile_texture_bypass(true);
+    configure_editor_mobile_texture_bypass();
     if let Err(e) = &gpu_started {
         if !edit.headless {
             return Err(anyhow::anyhow!("{e:#}"));
@@ -2496,19 +2621,6 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     // Record opened project in Unbound Hub's recent projects store.
     unbound_editor_ui::launcher::record_recent_project(&project.root);
 
-    if !skip_prewarm {
-        let gpu_bc = std::env::var_os("UNBOUND_NO_TEXTURE_COMPRESSION").is_none();
-        if let Err(err) = run_startup_prewarm(
-            &project,
-            &args.target,
-            edit.scene.as_deref(),
-            gpu_bc,
-            edit.mcp_stdio,
-        ) {
-            tracing::warn!("upfront prewarm failed ({err:#}); continuing startup");
-        }
-    }
-
     if ime_supported {
         unbound_app::initialize_ime();
     }
@@ -2520,6 +2632,23 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     if let Some(fps) = edit.fixed_fps {
         game.fix_frame_rate(fps);
     }
+
+    // Launch upfront pre-warming on a background thread (reusing the already-scanned AssetDb)
+    // so warm projects finish inside the 150ms anti-flash window with zero modal, while cold
+    // projects immediately show the interactive "Importing Assets" progress modal with Cancel.
+    let bg_prewarm = if !skip_prewarm {
+        let gpu_bc = std::env::var_os("UNBOUND_NO_TEXTURE_COMPRESSION").is_none();
+        spawn_gui_prewarm(
+            &project,
+            &args.target,
+            edit.scene.as_deref(),
+            gpu_bc,
+            unbound_runtime::state::current_db(),
+        )
+    } else {
+        None
+    };
+
     let title = if project.settings.product_name.is_empty() {
         "Unbound Editor".to_string()
     } else {
@@ -2536,7 +2665,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         gui_bridge.clone(),
         initial_theme,
         reopen_hub_flag.clone(),
-    );
+    )
+    .with_prewarm_progress(bg_prewarm.as_ref().map(|bg| bg.progress.clone()));
     let session = crate::edit_session::EditSession::new(
         game,
         mcp,
@@ -2574,6 +2704,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         },
         Box::new(editor_overlay),
     )?;
+    drop(bg_prewarm);
     if reopen_hub_flag.load(std::sync::atomic::Ordering::SeqCst) {
         let exe = std::env::current_exe().context("locate unbound executable")?;
         let mut cmd = std::process::Command::new(exe);
@@ -2789,6 +2920,53 @@ mod stub_generation_tests {
         assert_eq!(summary.len(), 2);
         assert_eq!(summary[0], "grab _GrabTexture");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_and_edit_share_identical_android_texture_cache_keys() {
+        use unbound_assets::{Importer, TextureImporter, texture};
+
+        let saved = texture::desktop_mobile_compression_bypass();
+
+        // Simulate a cold standalone `unbound prewarm` process starting from NONE.
+        texture::set_desktop_mobile_compression_bypass(texture::MobileCompressionBypass::NONE);
+        let exact_importer = TextureImporter {
+            build_target: "Android".into(),
+            compress: true,
+            gamma: false,
+            normal_maps_xyz: false,
+            mobile_compression_bypass: None,
+            ..TextureImporter::default()
+        };
+        let exact_key = exact_importer.options_key();
+
+        // Both `commands::prewarm` and `commands::edit` call `configure_editor_mobile_texture_bypass`.
+        super::configure_editor_mobile_texture_bypass();
+        let prewarm_bypass = texture::desktop_mobile_compression_bypass();
+        let prewarm_key = exact_importer.options_key();
+
+        // Re-apply as `commands::edit` does; the resulting bypass and cache key must be identical.
+        super::configure_editor_mobile_texture_bypass();
+        let edit_bypass = texture::desktop_mobile_compression_bypass();
+        let edit_key = exact_importer.options_key();
+
+        // Restore prior process-wide setting before asserting.
+        texture::set_desktop_mobile_compression_bypass(saved);
+
+        assert_eq!(prewarm_bypass, edit_bypass);
+        assert_eq!(prewarm_key, edit_key);
+        if std::env::var_os("UNBOUND_EXACT_MOBILE_COMPRESSION").is_none()
+            && std::env::var_os("UNBOUND_FAST_MOBILE_TEXTURES").is_none()
+        {
+            assert_ne!(
+                prewarm_key, exact_key,
+                "default desktop prewarm must enable mobile texture bypass so cache keys match `unbound edit`"
+            );
+            assert!(
+                prewarm_key.contains("+bypass-astc-hdr"),
+                "expected mobile bypass suffix in options key, got {prewarm_key}"
+            );
+        }
     }
 }
 

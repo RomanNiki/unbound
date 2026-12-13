@@ -73,6 +73,7 @@ pub struct EditorApp {
     was_viewport_dragging: bool,
     frame_counter: u64,
     reopen_launcher_flag: Arc<AtomicBool>,
+    prewarm_modal: panels::prewarm_modal::PrewarmModalState,
 }
 
 /// Adaptive Play Mode hierarchy refresh cooldown after the previous snapshot completes:
@@ -155,7 +156,27 @@ impl EditorApp {
             was_viewport_dragging: false,
             frame_counter: 0,
             reopen_launcher_flag,
+            prewarm_modal: panels::prewarm_modal::PrewarmModalState::default(),
         }
+    }
+
+    /// Attaches a live [`unbound_runtime::prewarm::PrewarmProgressHandle`] so `EditorApp` renders
+    /// the native Unity-style "Importing Assets" modal while upfront prewarming runs in the
+    /// background (zero JSON, zero per-frame allocations).
+    pub fn with_prewarm_progress(
+        mut self,
+        handle: Option<unbound_runtime::prewarm::PrewarmProgressHandle>,
+    ) -> Self {
+        self.prewarm_modal.set_handle(handle);
+        self
+    }
+
+    /// Replaces the tracked upfront prewarm progress handle at runtime.
+    pub fn set_prewarm_progress(
+        &mut self,
+        handle: Option<unbound_runtime::prewarm::PrewarmProgressHandle>,
+    ) {
+        self.prewarm_modal.set_handle(handle);
     }
 
     fn effective_pixels_per_point(&self, window: &Window) -> f32 {
@@ -1730,7 +1751,8 @@ impl EditorOverlay for EditorApp {
         };
         let modal_blocking = self.state.quick_search_open
             || self.state.add_component_open
-            || self.state.object_picker.is_some();
+            || self.state.object_picker.is_some()
+            || self.prewarm_modal.should_display();
 
         let wants_kb = self.ctx.egui_wants_keyboard_input();
         let pass_kb = !wants_kb
@@ -1865,6 +1887,7 @@ impl EditorOverlay for EditorApp {
     fn on_resize(&mut self, _width: u32, _height: u32) {}
 
     fn shutdown(&mut self) {
+        self.prewarm_modal.cancel_if_active();
         if self.state.reopen_launcher_requested {
             self.reopen_launcher_flag.store(true, Ordering::SeqCst);
         }
@@ -1966,6 +1989,7 @@ impl EditorApp {
                 &self.bridge,
             );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
+            self.prewarm_modal.show_modal(&egui_ctx, &self.state.theme);
             let pointer_down = egui_ctx.input(|i| i.pointer.any_down());
             panels::property_drawers::finish_live_drag_if_pointer_up(
                 &mut self.state.active_live_drag,

@@ -7,6 +7,7 @@ pub mod console;
 pub mod gizmo_overlay;
 pub mod hierarchy;
 pub mod inspector;
+pub mod prewarm_modal;
 pub mod project;
 pub mod project_settings;
 pub mod property_drawers;
