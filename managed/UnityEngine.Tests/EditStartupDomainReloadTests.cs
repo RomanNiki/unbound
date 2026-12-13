@@ -1808,14 +1808,13 @@ public static class DomainCacheSeeder
         }
 
         [Fact]
-        public void DomainReloadEvictsFileWithEditorMetadataSubAssetAndUnregistersItsShader()
+        public void DomainReloadPartiallyEvictsEditorMetadataSubAssetWhileKeepingShaderAndCollectingContext()
         {
             const string guid = "f1a50000000000000000000000009911";
             const string shaderName = "Tests/ShaderGraphEvictedAcrossReload";
             var shader = Shader.Create(shaderName, 2450);
             Shader.Register(shader);
-            Shader replacement = null;
-            var weakAlc = AttachDomainMetadataSubAssetAndReload(guid, shader);
+            var weakAlc = AttachDomainMetadataSubAssetAndReload(guid, shader, domainMainObject: false);
             try
             {
                 for (int i = 0; i < 20 && weakAlc.IsAlive; i++)
@@ -1825,21 +1824,20 @@ public static class DomainCacheSeeder
                     GC.Collect();
                 }
                 Assert.False(weakAlc.IsAlive);
-                Assert.False((bool)shader);
-                Assert.Null(Shader.Find(shaderName));
-                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(guid));
-
-                replacement = Shader.Create(shaderName, 2450);
-                Shader.Register(replacement);
-                Assert.Same(replacement, Shader.Find(shaderName));
+                // Pure-engine Shader main object stays live and registered while the domain metadata
+                // sub-asset is surgically evicted so Materials/Prefabs referencing the shader are
+                // not transitively evicted across domain reload.
+                Assert.True((bool)shader);
+                Assert.Same(shader, Shader.Find(shaderName));
+                var loaded = AssetDatabaseRuntime.LoadedOrNull(guid);
+                Assert.NotNull(loaded);
+                Assert.Same(shader, loaded.MainObject);
+                Assert.DoesNotContain(11400001L, loaded.Objects.Keys);
+                Assert.NotNull(loaded.DomainEvictedSubAssets);
+                Assert.Contains(11400001L, loaded.DomainEvictedSubAssets);
             }
             finally
             {
-                if (replacement is not null)
-                {
-                    Shader.Unregister(replacement);
-                    Object.DestroyImmediate(replacement);
-                }
                 Shader.Unregister(shader);
                 AssetDatabaseRuntime.EvictForDomainReload(guid);
                 if (shader) Object.DestroyImmediate(shader);
@@ -1847,7 +1845,7 @@ public static class DomainCacheSeeder
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static WeakReference AttachDomainMetadataSubAssetAndReload(string guid, Shader shader)
+        static WeakReference AttachDomainMetadataSubAssetAndReload(string guid, Shader shader, bool domainMainObject)
         {
             var alc = new System.Runtime.Loader.AssemblyLoadContext("ShaderGraphMetaReloadAlc", isCollectible: true);
             var weak = new WeakReference(alc, trackResurrection: true);
@@ -1868,7 +1866,7 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             {
                 Guid = guid,
                 Path = "Assets/Fake.shadergraph",
-                MainObject = shader,
+                MainObject = domainMainObject ? (Object)meta : shader,
                 SourceObjects = new HashSet<Object> { shader, meta },
             };
             file.Objects[4800000] = shader;
@@ -1980,7 +1978,7 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
                 unrelatedMatFile.Objects[2100000] = unrelatedMat;
                 AssetDatabaseRuntime.AddLoaded(unrelatedMatFile);
 
-                var weak = AttachDomainMetadataSubAssetAndReload(shaderGuid, shader);
+                var weak = AttachDomainMetadataSubAssetAndReload(shaderGuid, shader, domainMainObject: true);
                 for (int i = 0; i < 10 && weak.IsAlive; i++)
                 {
                     GC.Collect();
@@ -2335,6 +2333,334 @@ public class SceneFileDomainAsset : ScriptableObject { }
             file.UnloadedObjects = new Dictionary<long, Type> { [1004L] = assetType };
             scene.File = file;
             return (scene, go, mr, light);
+        }
+
+        [Fact]
+        public void DomainReloadInvokesDomainUnloadHandlersAndPreservesHostHandlers()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevLog = Debug.unityLogger.logHandler;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-unload-cb-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            var asmName = "DomainUnloadProbe_" + Guid.NewGuid().ToString("N");
+            var dllPath = Path.Combine(tempDir, asmName + ".dll");
+            const string unloadKey = "unbound.test.domainUnload.calls";
+            int hostCalls = 0;
+            EventHandler hostHandler = (_, _) => hostCalls++;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                GameDomain.ImageFilter = null;
+                SessionState.SetInt(unloadKey, 0);
+                var exceptionMessages = new List<string>();
+                Debug.unityLogger.logHandler = new CapturingMessageLogHandler(exceptionMessages);
+                AppDomain.CurrentDomain.DomainUnload += hostHandler;
+
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using System;
+using UnityEditor;
+public static class DomainUnloadSeeder
+{
+    static void OnUnload1(object s, EventArgs e)
+    {
+        SessionState.SetInt(""unbound.test.domainUnload.calls"", SessionState.GetInt(""unbound.test.domainUnload.calls"", 0) + 1);
+        throw new InvalidOperationException(""expected-unload-exception"");
+    }
+    static void OnUnload2(object s, EventArgs e)
+    {
+        SessionState.SetInt(""unbound.test.domainUnload.calls"", SessionState.GetInt(""unbound.test.domainUnload.calls"", 0) + 10);
+    }
+    public static void Seed()
+    {
+        AppDomain.CurrentDomain.DomainUnload += OnUnload1;
+        AppDomain.CurrentDomain.DomainUnload += OnUnload2;
+    }
+}
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/DomainUnloadSeeder.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/DomainUnloadSeeder.cs" },
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                SeedDomainUnloadInDomain1(asmName);
+
+                bool collected = EditStartupDomainReload.Reload();
+
+                Assert.True(collected);
+                Assert.Equal(11, SessionState.GetInt(unloadKey, 0));
+                Assert.Equal(0, hostCalls);
+                Assert.Contains(exceptionMessages, msg => msg.Contains("expected-unload-exception", StringComparison.Ordinal));
+
+                // Host handler must remain subscribed on AppDomain.CurrentDomain.DomainUnload.
+                var field = typeof(AppDomain).GetField(nameof(AppDomain.DomainUnload), BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                var current = field?.GetValue(AppDomain.CurrentDomain) as EventHandler;
+                Assert.NotNull(current);
+                Assert.Contains(hostHandler, current.GetInvocationList().Cast<EventHandler>());
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.DomainUnload -= hostHandler;
+                Debug.unityLogger.logHandler = prevLog;
+                SessionState.EraseInt(unloadKey);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedDomainUnloadInDomain1(string asmName)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            asm.GetType("DomainUnloadSeeder", throwOnError: true).GetMethod("Seed").Invoke(null, null);
+        }
+
+        [Fact]
+        public void DomainReloadPinsPInvokeNativeCallbacksWhileReleasingMarshalRoots()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevLog = Debug.unityLogger.logHandler;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-native-cb-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            var asmName = "NativeCbProbe_" + Guid.NewGuid().ToString("N");
+            var dllPath = Path.Combine(tempDir, asmName + ".dll");
+            AssemblyLoadContext pinnedContext = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                GameDomain.ImageFilter = null;
+                var log = new CapturingLogHandler();
+                Debug.unityLogger.logHandler = log;
+
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using System;
+public static class NativeCbSeeder
+{
+    public delegate void Callback();
+    static void OnCallback() { }
+    public static void SeedMarshalOnly() => Unbound.MonoMarshal.GetFunctionPointerForDelegate((Callback)OnCallback);
+    public static void SeedPInvoke() => Unbound.NativeCallbackRoots.Keep((Callback)OnCallback);
+}
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/NativeCbSeeder.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/NativeCbSeeder.cs" },
+                };
+
+                // Part A: Marshal.GetFunctionPointerForDelegate (e.g. Burst) is released and collects cleanly.
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                SeedNativeCb(asmName, "SeedMarshalOnly");
+                Assert.True(EditStartupDomainReload.ReloadInProcess(collectible: true));
+
+                // Part B: Direct [DllImport] P/Invoke callback stays pinned with no false leak warning.
+                pinnedContext = GameDomain.CurrentContext;
+                SeedNativeCb(asmName, "SeedPInvoke");
+                log.Warnings.Clear();
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.False(collected);
+                Assert.True(Unbound.NativeCallbackRoots.HasPInvokeDelegates(pinnedContext));
+                Assert.DoesNotContain(log.Warnings, w => w.Contains("stayed referenced", StringComparison.Ordinal));
+            }
+            finally
+            {
+                if (pinnedContext != null)
+                    Unbound.NativeCallbackRoots.RemovePInvokeDelegatesForTests(pinnedContext);
+                Debug.unityLogger.logHandler = prevLog;
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedNativeCb(string asmName, string methodName)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            asm.GetType("NativeCbSeeder", throwOnError: true).GetMethod(methodName).Invoke(null, null);
+        }
+
+        [Fact]
+        public void DomainReloadClearsTransformAccessArrayPartialSubAssetsClipBindingsAndConcurrentBag()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-partial-sub-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            var asmName = "PartialSubProbe_" + Guid.NewGuid().ToString("N");
+            var dllPath = Path.Combine(tempDir, asmName + ".dll");
+            const string scriptGuid = "66666666666666666666666666666661";
+            const string sharedFileGuid = "66666666666666666666666666666662";
+            const string resolvableClipGuid = "66666666666666666666666666666663";
+            const string runtimeClipGuid = "66666666666666666666666666666664";
+            Texture2D keptMainTex = null;
+            AnimationClip resolvableClip = null;
+            GameObject hostGo = null;
+            var hostArray = new UnityEngine.Jobs.TransformAccessArray(2);
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                GameDomain.ImageFilter = null;
+
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using System;
+using System.Collections.Concurrent;
+using UnityEngine;
+using UnityEngine.Jobs;
+public class PartialSubBehaviour : MonoBehaviour { public float Weight; }
+public class PartialSubAsset : ScriptableObject { }
+public static class PartialSubBagHolder
+{
+    public static readonly ConcurrentBag<Type> s_Bag = new ConcurrentBag<Type>();
+    public static TransformAccessArray s_LeakedArray;
+    public static void Seed()
+    {
+        s_Bag.Add(typeof(PartialSubBehaviour));
+        var go = new GameObject(""LeakedTransformHost"");
+        go.AddComponent<PartialSubBehaviour>();
+        s_LeakedArray = new TransformAccessArray(2);
+        s_LeakedArray.Add(go.transform);
+    }
+}
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/PartialSubBehaviour.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/PartialSubBehaviour.cs" },
+                };
+                gameAsm.Scripts.Add(("PartialSubBehaviour", scriptGuid, "", "PartialSubBehaviour"));
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+
+                hostGo = new GameObject("LiveHostTransform");
+                (keptMainTex, resolvableClip) = SeedPartialSubReloadFixtureInDomain1(
+                    asmName, scriptGuid, sharedFileGuid, resolvableClipGuid, runtimeClipGuid, hostGo, hostArray);
+
+                bool collected = EditStartupDomainReload.Reload();
+
+                Assert.True(collected);
+
+                // Pure-engine main asset stays cached while its domain sub-asset is surgically evicted.
+                var keptFile = AssetDatabaseRuntime.LoadedOrNull(sharedFileGuid);
+                Assert.NotNull(keptFile);
+                Assert.Same(keptMainTex, keptFile.MainObject);
+                Assert.DoesNotContain(2002L, keptFile.Objects.Keys);
+                Assert.NotNull(keptFile.DomainEvictedSubAssets);
+                Assert.Contains(2002L, keptFile.DomainEvictedSubAssets);
+
+                // Disk-loaded AnimationClip with resolvable Script.Guid stays cached and re-resolves to Domain 2.
+                Assert.NotNull(AssetDatabaseRuntime.LoadedOrNull(resolvableClipGuid));
+                Assert.False(resolvableClip.m_Destroyed);
+                var domain2Asm = GameDomain.Find(asmName);
+                Assert.NotNull(domain2Asm);
+                var domain2Behaviour = domain2Asm.GetType("PartialSubBehaviour", throwOnError: true);
+                Assert.Equal(domain2Behaviour, resolvableClip.m_Curves[0].Binding.ResolveType());
+
+                // Runtime AnimationClip with non-resolvable domain binding (no script GUID) is evicted.
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(runtimeClipGuid));
+
+                // Host TransformAccessArray pruned the destroyed domain transform while preserving the live host transform.
+                Assert.Equal(1, hostArray.length);
+                Assert.Same(hostGo.transform, hostArray[0]);
+            }
+            finally
+            {
+                if (hostArray.isCreated) hostArray.Dispose();
+                if (hostGo) Object.DestroyImmediate(hostGo);
+                AssetDatabaseRuntime.EvictForDomainReload(sharedFileGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(resolvableClipGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(runtimeClipGuid);
+                if (keptMainTex) Object.DestroyImmediate(keptMainTex);
+                if (resolvableClip) Object.DestroyImmediate(resolvableClip);
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (Texture2D KeptMainTex, AnimationClip ResolvableClip) SeedPartialSubReloadFixtureInDomain1(
+            string asmName, string scriptGuid, string sharedFileGuid, string resolvableClipGuid, string runtimeClipGuid,
+            GameObject hostGo, UnityEngine.Jobs.TransformAccessArray hostArray)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var behaviourType = asm.GetType("PartialSubBehaviour", throwOnError: true);
+            var subAssetType = asm.GetType("PartialSubAsset", throwOnError: true);
+            asm.GetType("PartialSubBagHolder", throwOnError: true).GetMethod("Seed").Invoke(null, null);
+
+            // Seed host TransformAccessArray with one live host transform + one destroyed domain transform.
+            var doomedGo = new GameObject("DoomedTransformHost");
+            doomedGo.AddComponent(behaviourType);
+            hostArray.Add(hostGo.transform);
+            hostArray.Add(doomedGo.transform);
+            Object.DestroyImmediate(doomedGo);
+
+            // Seed a LoadedFile with a pure-engine Texture2D main asset + a domain ScriptableObject sub-asset.
+            var mainTex = new Texture2D(4, 4) { name = "KeptMainTex" };
+            var domainSub = ScriptableObject.CreateInstance(subAssetType);
+            var sharedFile = new LoadedFile { Guid = sharedFileGuid, Path = "Assets/SharedAsset.png", MainObject = mainTex };
+            sharedFile.Objects[2001L] = mainTex;
+            sharedFile.Objects[2002L] = domainSub;
+            AssetDatabaseRuntime.AddLoaded(sharedFile);
+
+            // Seed a disk-loaded AnimationClip with a resolvable script binding (valid Script.Guid).
+            var resolvableClip = new AnimationClip { name = "ResolvableClip" };
+            var resolvableBinding = new CurveBinding
+            {
+                Path = "",
+                Attribute = "Weight",
+                ClassId = EngineTypes.MonoBehaviourId,
+                Script = new ObjectRef(11500000, scriptGuid, 3),
+            };
+            Assert.Equal(behaviourType, resolvableBinding.ResolveType());
+            resolvableClip.m_Curves.Add(new ClipCurve { Binding = resolvableBinding, Curve = AnimationCurve.Linear(0f, 0f, 1f, 1f) });
+            var resolvableFile = new LoadedFile { Guid = resolvableClipGuid, Path = "Assets/Resolvable.anim", MainObject = resolvableClip };
+            resolvableFile.Objects[7400000L] = resolvableClip;
+            AssetDatabaseRuntime.AddLoaded(resolvableFile);
+
+            // Seed a runtime AnimationClip with a non-resolvable domain binding (no script GUID).
+            var runtimeClip = new AnimationClip { name = "RuntimeClip" };
+            runtimeClip.SetCurve("", behaviourType, "Weight", AnimationCurve.Linear(0f, 0f, 1f, 1f));
+            var runtimeFile = new LoadedFile { Guid = runtimeClipGuid, Path = "Assets/Runtime.anim", MainObject = runtimeClip };
+            runtimeFile.Objects[7400000L] = runtimeClip;
+            AssetDatabaseRuntime.AddLoaded(runtimeFile);
+
+            return (mainTex, resolvableClip);
+        }
+
+        sealed class CapturingMessageLogHandler : ILogHandler
+        {
+            readonly List<string> m_ExceptionMessages;
+            internal CapturingMessageLogHandler(List<string> exceptionMessages) => m_ExceptionMessages = exceptionMessages;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) { }
+            public void LogException(Exception exception, Object context) =>
+                m_ExceptionMessages.Add(exception?.Message ?? string.Empty);
         }
 
         sealed class DomainStageCallbackHolder<T>

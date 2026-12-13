@@ -363,7 +363,11 @@ namespace Unbound.UIElements
             {
                 Debug.LogException(e);
             }
-            Painter2D.isPainterActive = false;
+            finally
+            {
+                m_Context.uaElement = null;
+                Painter2D.isPainterActive = false;
+            }
             m_Matrix = matrix;
             m_Identity = matrix.isIdentity;
             FlushUserMeshes();
@@ -440,6 +444,7 @@ namespace Unbound.UIElements
             SampledTextures.Clear();
             m_SampledTextureIndex.Clear();
             m_TextureIds.Clear();
+            m_Context.uaElement = null;
             Atlas = null;
             ClearGradients();
         }

@@ -913,6 +913,32 @@ namespace Unbound.Runtime
             Font.textureRebuilt += _ => s_AtlasRebuilt = true;
         }
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_Order.Clear();
+            s_RepaintOrder.Clear();
+            s_RepaintPosition.Clear();
+            s_InputOrder.Clear();
+            s_InputPosition.Clear();
+            if (s_Depth.Count == 0) return;
+            if (oldContext == null)
+            {
+                s_Depth.Clear();
+                return;
+            }
+            List<MonoBehaviour> stale = null;
+            foreach (var mb in s_Depth.Keys)
+            {
+                if (mb == null || mb.m_Destroyed || GameDomain.BelongsTo(mb.GetType(), oldContext))
+                    (stale ??= new List<MonoBehaviour>()).Add(mb);
+            }
+            if (stale != null)
+            {
+                for (int i = 0; i < stale.Count; i++)
+                    s_Depth.Remove(stale[i]);
+            }
+        }
+
         /// <summary>Whether any active MonoBehaviour currently subscribes to OnGUI.</summary>
         internal static bool HasBehaviours => CollectOrder();
 

@@ -154,6 +154,12 @@ namespace UnityEngine.SocialPlatforms
             get => s_Active ??= new Local();
             set => s_Active = value;
         }
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext != null && s_Active != null && Unbound.Runtime.GameDomain.BelongsTo(s_Active.GetType(), oldContext))
+                s_Active = null;
+        }
     }
 
     [global::System.@ObsoleteAttribute("Range is deprecated and will be removed in a future release.", false)]

@@ -561,6 +561,93 @@ namespace UnityEngine
                 && m_State.m_StateMirrored.HoldsDomainReference(oldContext);
         }
 
+        /// <summary>Whether this clip holds any domain reference that CANNOT be lazily re-resolved
+        /// from a serialized script GUID across domain reload (for example a runtime <c>SetCurve</c>
+        /// binding without a script GUID, a domain PPtr curve value, or a domain animation event
+        /// object parameter). Disk-loaded script curve bindings with a valid <c>Script.Guid</c> can
+        /// instead be reset via <see cref="ResetResolvableDomainBindings"/> without evicting the
+        /// clip or its referencing <c>AnimatorController</c>.</summary>
+        internal bool HasNonResolvableDomainReference(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return false;
+            static bool HasNonResolvableBinding(List<ClipCurve> curves, System.Runtime.Loader.AssemblyLoadContext ctx)
+            {
+                if (curves == null) return false;
+                for (int i = 0; i < curves.Count; i++)
+                {
+                    var b = curves[i]?.Binding;
+                    if (b?.Type is { } t && GameDomain.BelongsTo(t, ctx) && !b.IsResolvableDomainBinding(ctx))
+                        return true;
+                }
+                return false;
+            }
+            static bool IsDomainObject(Object obj, System.Runtime.Loader.AssemblyLoadContext ctx) =>
+                obj is not null
+                && (GameDomain.BelongsTo(obj.GetType(), ctx)
+                    || EditorHooks.Current.MonoScriptHoldsDomainType(obj, ctx));
+            if (HasNonResolvableBinding(m_State.m_Curves, oldContext) || HasNonResolvableBinding(m_State.m_EditorCurves, oldContext))
+                return true;
+            if (m_State.m_HumanCurves != null)
+            {
+                for (int i = 0; i < m_State.m_HumanCurves.Length; i++)
+                {
+                    var b = m_State.m_HumanCurves[i]?.Binding;
+                    if (b?.Type is { } t && GameDomain.BelongsTo(t, oldContext) && !b.IsResolvableDomainBinding(oldContext))
+                        return true;
+                }
+            }
+            if (m_State.m_ObjectCurves != null)
+            {
+                for (int i = 0; i < m_State.m_ObjectCurves.Count; i++)
+                {
+                    var curve = m_State.m_ObjectCurves[i];
+                    if (curve == null) continue;
+                    var b = curve.Binding;
+                    if (b?.Type is { } t && GameDomain.BelongsTo(t, oldContext) && !b.IsResolvableDomainBinding(oldContext))
+                        return true;
+                    if (curve.Values != null)
+                    {
+                        for (int j = 0; j < curve.Values.Length; j++)
+                            if (IsDomainObject(curve.Values[j], oldContext))
+                                return true;
+                    }
+                }
+            }
+            if (m_State.m_Events != null)
+            {
+                for (int i = 0; i < m_State.m_Events.Count; i++)
+                    if (IsDomainObject(m_State.m_Events[i]?.m_ObjectReferenceParameter, oldContext))
+                        return true;
+            }
+            return m_State.m_StateMirrored != null && !ReferenceEquals(m_State.m_StateMirrored, this)
+                && m_State.m_StateMirrored.HasNonResolvableDomainReference(oldContext);
+        }
+
+        /// <summary>Clears cached domain <see cref="Type"/> pointers on serialized script curve
+        /// bindings so the clip stays cached across domain reload without retaining
+        /// <paramref name="oldContext"/>; each binding re-resolves its <c>Script.Guid</c> against
+        /// the new domain on next use.</summary>
+        internal void ResetResolvableDomainBindings(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            static void ResetList(List<ClipCurve> curves, System.Runtime.Loader.AssemblyLoadContext ctx)
+            {
+                if (curves == null) return;
+                for (int i = 0; i < curves.Count; i++)
+                    curves[i]?.Binding?.ResetDomainType(ctx);
+            }
+            ResetList(m_State.m_Curves, oldContext);
+            ResetList(m_State.m_EditorCurves, oldContext);
+            if (m_State.m_HumanCurves != null)
+                for (int i = 0; i < m_State.m_HumanCurves.Length; i++)
+                    m_State.m_HumanCurves[i]?.Binding?.ResetDomainType(oldContext);
+            if (m_State.m_ObjectCurves != null)
+                for (int i = 0; i < m_State.m_ObjectCurves.Count; i++)
+                    m_State.m_ObjectCurves[i]?.Binding?.ResetDomainType(oldContext);
+            if (m_State.m_StateMirrored != null && !ReferenceEquals(m_State.m_StateMirrored, this))
+                m_State.m_StateMirrored.ResetResolvableDomainBindings(oldContext);
+        }
+
         const float EmptyClipLength = 1f;
 
         /// <summary>A new clip wakes at once (AnimationUtility.onCurveWasModified sees it before it
@@ -1652,6 +1739,27 @@ namespace Unbound.Runtime
             var other = (CurveBinding)MemberwiseClone();
             other.Attribute = attribute;
             return other;
+        }
+
+        /// <summary>Whether this binding's cached <see cref="Type"/> belongs to
+        /// <paramref name="oldContext"/> and can be re-resolved from its serialized script GUID
+        /// after a domain reload.</summary>
+        internal bool IsResolvableDomainBinding(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            oldContext != null
+            && Type != null
+            && GameDomain.BelongsTo(Type, oldContext)
+            && ClassId == EngineTypes.MonoBehaviourId
+            && !string.IsNullOrEmpty(Script.Guid);
+
+        /// <summary>Clears the cached domain <see cref="Type"/> on a resolvable script binding so
+        /// it re-resolves against the next domain without retaining the old context.</summary>
+        internal void ResetDomainType(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (IsResolvableDomainBinding(oldContext))
+            {
+                Type = null;
+                m_ScriptResolved = false;
+            }
         }
 
         /// <summary>The component type the binding names, or null when it cannot be resolved.</summary>

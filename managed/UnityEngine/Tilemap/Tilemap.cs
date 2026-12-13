@@ -1886,7 +1886,22 @@ namespace Unbound.Runtime
                 if (tilemap != null && tilemap.isActiveAndEnabled) tilemap.StartUpTiles();
         }
 
-        internal static void Remove(Tilemap tilemap) => s_Tilemaps.Remove(tilemap);
+        internal static void Remove(Tilemap tilemap)
+        {
+            s_Tilemaps.Remove(tilemap);
+            s_Pending.Remove(tilemap);
+        }
+
+        internal static void ClearDomainState()
+        {
+            for (int i = s_Tilemaps.Count - 1; i >= 0; i--)
+                if (s_Tilemaps[i] == null || s_Tilemaps[i].m_Destroyed)
+                    s_Tilemaps.RemoveAt(i);
+            for (int i = s_Pending.Count - 1; i >= 0; i--)
+                if (s_Pending[i] == null || s_Pending[i].m_Destroyed)
+                    s_Pending.RemoveAt(i);
+            s_UpdateScratch.Clear();
+        }
 
         static readonly List<Tilemap> s_UpdateScratch = new List<Tilemap>();
         static bool s_Updating;

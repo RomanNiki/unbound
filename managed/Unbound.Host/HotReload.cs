@@ -215,6 +215,8 @@ internal static class HotReload
                 foreach (var scene in SceneRegistry.Loaded.ToArray())
                 {
                     if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                    SceneNavMesh.SceneUnloaded(scene.Handle.Value);
+                    RealtimeGI.SceneUnloaded(scene.Handle.Value);
                     foreach (var root in scene.Roots.ToArray())
                         if (root != null) UnityEngine.Object.DestroyImmediate(root);
                 }

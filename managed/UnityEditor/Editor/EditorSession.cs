@@ -2116,6 +2116,8 @@ namespace Unbound.Editor
                     foreach (var scene in SceneRegistry.Loaded.ToArray())
                     {
                         if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                        SceneNavMesh.SceneUnloaded(scene.Handle.Value);
+                        RealtimeGI.SceneUnloaded(scene.Handle.Value);
                         DestroyRootsForReload(scene.Roots);
                     }
                     DestroyRootsForReload(SceneRegistry.DontDestroyOnLoad.Roots);
@@ -2202,6 +2204,7 @@ namespace Unbound.Editor
                 double msQuit = PlayPerfMs(tQuit);
                 long tDestroy = PlayPerfNow();
                 DestroyPlayModeObjects();
+                AssetBundle.UnloadAllAssetBundles(unloadAllObjects: true);
                 s_PrePlayDetachedRoots.Clear();
                 StaticBatchingUtility.ResetDomainState();
                 FrameBuilder.ClearDomainState();
@@ -2275,7 +2278,9 @@ namespace Unbound.Editor
 
         internal static void ClearDomainCaches()
         {
-            s_RunsInEditMode.Clear();
+            lock (s_RunsInEditMode) s_RunsInEditMode.Clear();
+            lock (s_SnapshotFields) s_SnapshotFields.Clear();
+            lock (s_ReadStateFields) s_ReadStateFields.Clear();
             OnClearCustomEditorCache?.Invoke();
         }
 

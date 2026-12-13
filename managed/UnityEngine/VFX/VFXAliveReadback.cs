@@ -56,6 +56,29 @@ namespace Unbound.Runtime
                 && asset.m_Settings.InstancingMode != VFXInstancingMode.Disabled;
         }
 
+        internal static void ClearDomainState()
+        {
+            for (int i = s_All.Count - 1; i >= 0; i--)
+            {
+                var r = s_All[i];
+                if (r.m_Key.Asset != null && r.m_Key.Asset.m_Destroyed)
+                {
+                    s_Shared.Remove(r.m_Key);
+                    s_All.RemoveAt(i);
+                }
+            }
+            if (s_Shared.Count > 0)
+            {
+                List<(VisualEffectAsset, int)> stale = null;
+                foreach (var kv in s_Shared)
+                    if (kv.Key.Asset != null && kv.Key.Asset.m_Destroyed)
+                        (stale ??= new List<(VisualEffectAsset, int)>()).Add(kv.Key);
+                if (stale != null)
+                    foreach (var key in stale)
+                        s_Shared.Remove(key);
+            }
+        }
+
         /// <summary>The schedule of a system that kills particles: the one its asset's effects
         /// share for that system when they are a batch, else one of its own.</summary>
         internal static VFXAliveReadback Join(VFXParticleSystem system)

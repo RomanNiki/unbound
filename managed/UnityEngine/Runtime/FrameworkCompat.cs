@@ -93,7 +93,7 @@ namespace Unbound
             if (d == null) return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);
             if (!d.GetType().IsGenericType)
             {
-                NativeCallbackRoots.Keep(d);
+                NativeCallbackRoots.KeepMarshal(d);
                 return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);
             }
             Delegate callable;
@@ -108,7 +108,21 @@ namespace Unbound
         /// <summary>A P/Invoke's delegate argument of a generic type as the native function gets it:
         /// its callback pointer, 0 for null (Unbound.Host.NativeCallbacks passes such arguments
         /// here).</summary>
-        public static IntPtr ToNative(Delegate d) => d == null ? IntPtr.Zero : GetFunctionPointerForDelegate(d);
+        public static IntPtr ToNative(Delegate d)
+        {
+            if (d == null) return IntPtr.Zero;
+            if (!d.GetType().IsGenericType)
+            {
+                NativeCallbackRoots.Keep(d);
+                return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);
+            }
+            Delegate callable;
+            lock (s_Callable)
+                if (!s_Callable.TryGetValue(d, out callable)) s_Callable[d] = callable = Callable(d);
+            NativeCallbackRoots.Keep(d);
+            NativeCallbackRoots.Keep(callable);
+            return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(callable);
+        }
 
         /// <summary>A delegate of a non-generic type with the signature of <paramref name="d"/>'s,
         /// invoking it.</summary>

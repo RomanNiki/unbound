@@ -536,6 +536,11 @@ namespace Unbound.Runtime.Jobs
         readonly List<UnityEngine.Transform> m_Transforms = new List<UnityEngine.Transform>();
         int m_Capacity;
         GCHandle m_Self;
+        int m_DomainGeneration;
+
+        static readonly object s_LiveLock = new object();
+        static readonly HashSet<TransformAccessArrayData> s_Live =
+            new HashSet<TransformAccessArrayData>(ReferenceEqualityComparer.Instance);
 
         // Persistent reusable scratch & cached snapshot (0 managed allocs on steady-state schedule).
         byte* m_CachedSnapshot;
@@ -565,8 +570,13 @@ namespace Unbound.Runtime.Jobs
         internal static IntPtr Create(int capacity, int desiredJobCount)
         {
             // A negative capacity given here is unmeasured (the setter's is kept as it is).
-            var data = new TransformAccessArrayData { m_Capacity = Math.Max(0, capacity) };
+            var data = new TransformAccessArrayData
+            {
+                m_Capacity = Math.Max(0, capacity),
+                m_DomainGeneration = GameDomain.CurrentCollectibleGeneration,
+            };
             data.m_Self = GCHandle.Alloc(data);
+            lock (s_LiveLock) s_Live.Add(data);
             return GCHandle.ToIntPtr(data.m_Self);
         }
 
@@ -579,9 +589,84 @@ namespace Unbound.Runtime.Jobs
         internal static void Destroy(IntPtr array)
         {
             if (array == IntPtr.Zero) return;
-            var data = From(array);
-            data.ReleaseCachedSnapshot();
-            data.m_Self.Free();
+            var handle = GCHandle.FromIntPtr(array);
+            if (!handle.IsAllocated) return;
+            var data = handle.Target as TransformAccessArrayData;
+            if (data != null)
+            {
+                lock (s_LiveLock) s_Live.Remove(data);
+                data.ReleaseCachedSnapshot();
+                data.m_Transforms.Clear();
+                data.m_UniqueRectRoots.Clear();
+            }
+            handle.Free();
+        }
+
+        /// <summary>Drops all managed Transform references and cached snapshots held by
+        /// <see cref="TransformAccessArrayData"/> instances created during <paramref name="generation"/>
+        /// (or referencing destroyed Transforms) before GC verifies collectible domain unload.</summary>
+        internal static void ClearDomainState(int generation)
+        {
+            List<TransformAccessArrayData> snapshot = null;
+            lock (s_LiveLock)
+            {
+                if (s_Live.Count == 0) return;
+                snapshot = new List<TransformAccessArrayData>(s_Live);
+            }
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                var data = snapshot[i];
+                if (generation == 0 || data.m_DomainGeneration == generation)
+                {
+                    data.ReleaseCachedSnapshot();
+                    data.m_Transforms.Clear();
+                    data.m_UniqueRectRoots.Clear();
+                    data.m_Dirty = true;
+                    continue;
+                }
+                bool removed = false;
+                for (int j = data.m_Transforms.Count - 1; j >= 0; j--)
+                {
+                    var t = data.m_Transforms[j];
+                    if (t == null || t.m_Destroyed)
+                    {
+                        data.m_Transforms.RemoveAt(j);
+                        removed = true;
+                    }
+                }
+                if (removed)
+                {
+                    data.ReleaseCachedSnapshot();
+                    data.m_UniqueRectRoots.Clear();
+                    data.m_Dirty = true;
+                }
+            }
+        }
+
+        /// <summary>Frees tracked <see cref="GCHandle"/>s for <paramref name="generation"/> after
+        /// domain unload finishes when <paramref name="freeHandles"/> confirms no old-domain
+        /// finalizer can still call <see cref="Destroy"/> on them.</summary>
+        internal static void FinishDomainUnload(int generation, bool freeHandles)
+        {
+            if (generation == 0) return;
+            List<TransformAccessArrayData> remaining = null;
+            lock (s_LiveLock)
+            {
+                if (s_Live.Count == 0) return;
+                foreach (var data in s_Live)
+                    if (data.m_DomainGeneration == generation)
+                        (remaining ??= new List<TransformAccessArrayData>()).Add(data);
+                if (remaining != null)
+                    for (int i = 0; i < remaining.Count; i++)
+                        s_Live.Remove(remaining[i]);
+            }
+            if (remaining == null || !freeHandles) return;
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                var data = remaining[i];
+                data.ReleaseCachedSnapshot();
+                if (data.m_Self.IsAllocated) data.m_Self.Free();
+            }
         }
 
         static void FreeSnapshot(SnapshotHeader* header)

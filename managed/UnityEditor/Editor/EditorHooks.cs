@@ -71,6 +71,36 @@ namespace UnityEditor
         {
             if (oldContext == null) return;
             s_SubToolbars.RemoveAll(t => t != null && Unbound.Runtime.GameDomain.BelongsTo(t.GetType(), oldContext));
+            if (get != null && get.m_Root != null)
+                StripDomainVisualTree(get.m_Root, oldContext);
+        }
+
+        static void StripDomainVisualTree(UnityEngine.UIElements.VisualElement root, System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (root == null) return;
+            for (int i = root.hierarchy.childCount - 1; i >= 0; i--)
+            {
+                var child = root.hierarchy[i];
+                if (child == null) continue;
+                bool isDomain = Unbound.Runtime.GameDomain.BelongsTo(child.GetType(), oldContext);
+                if (!isDomain && child is UnityEngine.UIElements.IMGUIContainer ic
+                    && ic.m_OnGUIHandler != null
+                    && Unbound.Runtime.GameDomain.BelongsTo(ic.m_OnGUIHandler, oldContext))
+                {
+                    ic.m_OnGUIHandler = null;
+                    isDomain = true;
+                }
+                if (isDomain)
+                {
+                    child.RemoveFromHierarchy();
+                    continue;
+                }
+                if (child.userData != null && Unbound.Runtime.GameDomain.BelongsTo(child.userData.GetType(), oldContext))
+                    child.userData = null;
+                if (child.generateVisualContent != null && Unbound.Runtime.GameDomain.BelongsTo(child.generateVisualContent, oldContext))
+                    child.generateVisualContent = null;
+                StripDomainVisualTree(child, oldContext);
+            }
         }
 
         [Unbound.EditorFaithful("repaints the main toolbar; Unbound draws no toolbar")]

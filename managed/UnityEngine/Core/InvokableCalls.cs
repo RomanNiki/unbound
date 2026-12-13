@@ -46,6 +46,8 @@ namespace UnityEngine.Events
 
         public abstract bool Find(object targetObj, MethodInfo method);
 
+        internal virtual bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) => false;
+
         /// <summary>Whether a call's delegate is the method on the target. A listener added as null
         /// has none: looking it up throws NullReferenceException, as in Unity (matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/editorapi connection.unregister).</summary>
@@ -75,6 +77,9 @@ namespace UnityEngine.Events
         }
 
         public override bool Find(object targetObj, MethodInfo method) => Same(Delegate, targetObj, method);
+
+        internal override bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            Unbound.Runtime.GameDomain.BelongsTo(Delegate, oldContext);
     }
 
     internal partial class InvokableCall<T1> : BaseInvokableCall
@@ -101,6 +106,9 @@ namespace UnityEngine.Events
         }
 
         public override bool Find(object targetObj, MethodInfo method) => Same(Delegate, targetObj, method);
+
+        internal override bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            Unbound.Runtime.GameDomain.BelongsTo(Delegate, oldContext);
     }
 
     internal partial class InvokableCall<T1, T2> : BaseInvokableCall
@@ -128,6 +136,9 @@ namespace UnityEngine.Events
         }
 
         public override bool Find(object targetObj, MethodInfo method) => Same(Delegate, targetObj, method);
+
+        internal override bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            Unbound.Runtime.GameDomain.BelongsTo(Delegate, oldContext);
     }
 
     internal partial class InvokableCall<T1, T2, T3> : BaseInvokableCall
@@ -156,6 +167,9 @@ namespace UnityEngine.Events
         }
 
         public override bool Find(object targetObj, MethodInfo method) => Same(Delegate, targetObj, method);
+
+        internal override bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            Unbound.Runtime.GameDomain.BelongsTo(Delegate, oldContext);
     }
 
     internal partial class InvokableCall<T1, T2, T3, T4> : BaseInvokableCall
@@ -185,6 +199,9 @@ namespace UnityEngine.Events
         }
 
         public override bool Find(object targetObj, MethodInfo method) => Same(Delegate, targetObj, method);
+
+        internal override bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            Unbound.Runtime.GameDomain.BelongsTo(Delegate, oldContext);
     }
 
     /// <summary>A persistent call with a fixed argument (the Int, Float, String, Bool and Object modes):
@@ -200,6 +217,10 @@ namespace UnityEngine.Events
 
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(T arg0) => base.Invoke(m_Arg1);
+
+        internal override bool BelongsTo(System.Runtime.Loader.AssemblyLoadContext oldContext) =>
+            base.BelongsTo(oldContext)
+            || (m_Arg1 != null && Unbound.Runtime.GameDomain.BelongsTo(m_Arg1.GetType(), oldContext));
     }
 
     /// <summary>The calls of one event: its persistent calls, then its runtime listeners. An Invoke
@@ -249,6 +270,43 @@ namespace UnityEngine.Events
         {
             m_PersistentCalls.Clear();
             Replace();
+        }
+
+        internal int RemoveDomainListeners(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            bool changed = false;
+            int runtimeRemoved = 0;
+            if (oldContext == null)
+            {
+                changed = m_PersistentCalls.Count > 0 || m_RuntimeCalls.Count > 0;
+                runtimeRemoved = m_RuntimeCalls.Count;
+                if (changed)
+                {
+                    m_PersistentCalls.Clear();
+                    m_RuntimeCalls.Clear();
+                    Replace();
+                }
+                return runtimeRemoved;
+            }
+            for (int i = m_PersistentCalls.Count - 1; i >= 0; i--)
+            {
+                if (m_PersistentCalls[i].BelongsTo(oldContext))
+                {
+                    m_PersistentCalls.RemoveAt(i);
+                    changed = true;
+                }
+            }
+            for (int i = m_RuntimeCalls.Count - 1; i >= 0; i--)
+            {
+                if (m_RuntimeCalls[i].BelongsTo(oldContext))
+                {
+                    m_RuntimeCalls.RemoveAt(i);
+                    runtimeRemoved++;
+                    changed = true;
+                }
+            }
+            if (changed) Replace();
+            return runtimeRemoved;
         }
 
         /// <summary>A removal makes the executing list anew at once: an Invoke under way goes on

@@ -727,7 +727,14 @@ namespace UnityEngine.UIElements
         protected override void Dispose(bool disposing)
         {
             if (disposed) return;
-            if (disposing) destroyed?.Invoke();
+            if (disposing)
+            {
+                var onDestroyed = destroyed;
+                destroyed = null;
+                onDestroyed?.Invoke();
+                m_SelectableGameObject = null;
+                screenToPanelSpace = null;
+            }
             base.Dispose(disposing);
         }
 

@@ -517,6 +517,8 @@ namespace Unbound.Runtime
             PurgeMotionTextures();
             s_Items.Clear();
             s_Visible.Clear();
+            s_EditSingleCamera.Clear();
+            s_MotionDynamic.Clear();
             s_Casters.Clear();
             s_Queued.Clear();
             s_CubeCamera.Clear();

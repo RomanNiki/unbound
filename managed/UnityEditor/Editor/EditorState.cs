@@ -38,14 +38,16 @@ namespace UnityEditor
         internal static void EvictDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
+            // Use ObjectRegistry.FindById (never Find/FindOrReloadById) so evicted domain assets
+            // are not reloaded from disk back into the outgoing collectible AssemblyLoadContext.
             bool clear = false;
             foreach (var id in s_Ids)
             {
-                var o = Find(id);
+                var o = ObjectRegistry.FindById(id);
                 if (o != null && GameDomain.BelongsTo(o.GetType(), oldContext)) { clear = true; break; }
             }
-            if (!clear && s_Active != 0 && Find(s_Active) is { } a && GameDomain.BelongsTo(a.GetType(), oldContext)) clear = true;
-            if (!clear && s_Context != 0 && Find(s_Context) is { } c && GameDomain.BelongsTo(c.GetType(), oldContext)) clear = true;
+            if (!clear && s_Active != 0 && ObjectRegistry.FindById(s_Active) is { } a && GameDomain.BelongsTo(a.GetType(), oldContext)) clear = true;
+            if (!clear && s_Context != 0 && ObjectRegistry.FindById(s_Context) is { } c && GameDomain.BelongsTo(c.GetType(), oldContext)) clear = true;
             if (clear)
             {
                 s_Ids = Array.Empty<int>();

@@ -149,13 +149,15 @@ namespace UnityEditor
             if (!GameDomain.CanReloadCollectible) return true;
             long tAll = EditorSession.PlayPerfNow();
             long t0 = EditorSession.PlayPerfNow();
-            var captured = CaptureAndEvict(out var weak, out int oldGeneration);
+            var captured = CaptureAndEvict(out var weak, out int oldGeneration, out bool pinnedByNativeCallbacks);
             double msCapture = EditorSession.PlayPerfMs(t0);
             t0 = EditorSession.PlayPerfNow();
-            bool collected = WaitForUnload(weak, out int gcPasses);
+            int gcPasses = 0;
+            bool collected = !pinnedByNativeCallbacks && WaitForUnload(weak, out gcPasses);
             double msUnload = EditorSession.PlayPerfMs(t0);
             Unbound.MonoGCHandle.FinishDomainUnload(oldGeneration, freeHandles: collected);
-            if (!collected)
+            Unbound.Runtime.Jobs.TransformAccessArrayData.FinishDomainUnload(oldGeneration, freeHandles: collected);
+            if (!collected && !pinnedByNativeCallbacks)
                 Debug.LogWarning("Unbound: the previous collectible game domain stayed referenced after reload; continuing with a fresh domain.");
             t0 = EditorSession.PlayPerfNow();
             GameDomain.ReloadAfterUnload(collectible: collectible, updatedAssemblies: updatedAssemblies);
@@ -167,28 +169,31 @@ namespace UnityEditor
             try { RenderPipelineManager.ActivateConfiguredPipelineTag(); }
             catch (Exception e) { Debug.LogException(e); }
             double msPipe = EditorSession.PlayPerfMs(t0);
-            EditorSession.PlayPerfLog($"ReloadInProcess total={EditorSession.PlayPerfMs(tAll):F1}ms captureEvict={msCapture:F1}ms waitUnload={msUnload:F1}ms(collected={collected},passes={gcPasses}) domainLoad={msReload:F1}ms restoreAssets={msRestore:F1}ms(n={captured.Count}) pipeTag={msPipe:F1}ms");
+            EditorSession.PlayPerfLog($"ReloadInProcess total={EditorSession.PlayPerfMs(tAll):F1}ms captureEvict={msCapture:F1}ms waitUnload={msUnload:F1}ms(collected={collected},passes={gcPasses},nativePinned={pinnedByNativeCallbacks}) domainLoad={msReload:F1}ms restoreAssets={msRestore:F1}ms(n={captured.Count}) pipeTag={msPipe:F1}ms");
             return collected;
         }
 
         /// <summary>Runs in a non-inlined frame so no local variable holding <c>oldContext</c> or
         /// old-domain objects survives on the caller's stack when <see cref="WaitForUnload"/> runs GC.</summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static List<CapturedAsset> CaptureAndEvict(out WeakReference weak, out int oldGeneration)
+        static List<CapturedAsset> CaptureAndEvict(out WeakReference weak, out int oldGeneration, out bool pinnedByNativeCallbacks)
         {
             var oldContext = GameDomain.CurrentContext;
             oldGeneration = GameDomain.CurrentCollectibleGeneration;
             long t0 = EditorSession.PlayPerfNow();
             Undo.FlushDirtiness();
+            InvokeDomainUnloadHandlers(oldContext);
             var captured = CaptureAndEvictDomainAssets(oldContext);
             double msAssets = EditorSession.PlayPerfMs(t0);
             t0 = EditorSession.PlayPerfNow();
             StripAllDomainDelegates(oldContext);
             double msDelegates = EditorSession.PlayPerfMs(t0);
             t0 = EditorSession.PlayPerfNow();
+            pinnedByNativeCallbacks = Unbound.NativeCallbackRoots.HasPInvokeDelegates(oldContext);
             ClearDomainState(oldContext);
             double msClear = EditorSession.PlayPerfMs(t0);
             NativeInput.ResetForDomainReload();
+            Unbound.Runtime.Jobs.TransformAccessArrayData.ClearDomainState(oldGeneration);
             Unbound.MonoGCHandle.ClearDomainTargets(oldGeneration);
             weak = GameDomain.UnloadCurrent();
             EditorSession.PlayPerfLog($"CaptureAndEvict assets={msAssets:F1}ms delegates={msDelegates:F1}ms clearState={msClear:F1}ms");
@@ -208,9 +213,11 @@ namespace UnityEditor
             for (int i = 0; i < maxPasses && weak.IsAlive; i++)
             {
                 passes = i + 1;
+                MainThreadContext.Instance.RemoveStaleCollectibleItems();
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 if (!weak.IsAlive) break;
+                MainThreadContext.Instance.RemoveStaleCollectibleItems();
                 GC.Collect();
             }
             return !weak.IsAlive;
@@ -222,24 +229,23 @@ namespace UnityEditor
             var domainGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var loadedFiles = new List<LoadedFile>(AssetDatabaseRuntime.LoadedFiles());
             var evictedObjects = new HashSet<Object>(ReferenceEqualityComparer.Instance);
+            var partialSubAssetEvictions = new Dictionary<string, (LoadedFile File, List<long> FileIds)>(StringComparer.OrdinalIgnoreCase);
+            var clipsToReset = new List<(LoadedFile File, AnimationClip Clip)>();
 
             foreach (var file in loadedFiles)
             {
                 if (file == null || string.IsNullOrEmpty(file.Guid)) continue;
-                if (ContainsDomainObjects(file, oldContext))
-                {
-                    domainGuids.Add(file.Guid);
-                    AddFileObjects(file, evictedObjects);
-                }
+                ClassifyFileForDomainReload(file, oldContext, domainGuids, evictedObjects, partialSubAssetEvictions, clipsToReset);
             }
             foreach (var guid in AssetDatabase.CreatedGuidsForDomain(oldContext))
             {
+                partialSubAssetEvictions.Remove(guid);
                 if (domainGuids.Add(guid))
                     AddFileObjects(AssetDatabaseRuntime.LoadedOrNull(guid), evictedObjects);
             }
 
             // Expand to a fixed point so no retained pure-engine asset (e.g. a Material or prefab
-            // referencing an evicted .shadergraph Shader) stays cached with a destroyed reference.
+            // referencing an actually evicted asset) stays cached with a destroyed reference.
             bool expanded = evictedObjects.Count > 0;
             while (expanded)
             {
@@ -247,7 +253,18 @@ namespace UnityEditor
                 foreach (var file in loadedFiles)
                 {
                     if (file == null || string.IsNullOrEmpty(file.Guid) || domainGuids.Contains(file.Guid)) continue;
-                    if (!AssetDatabaseRuntime.Reachability.FileReferencesAny(file, evictedObjects)) continue;
+                    bool refsEvicted;
+                    if (partialSubAssetEvictions.TryGetValue(file.Guid, out var partial))
+                    {
+                        var retained = CollectNonEvictedObjects(file, partial.FileIds);
+                        refsEvicted = AssetDatabaseRuntime.Reachability.ObjectsReferenceAny(retained, evictedObjects);
+                    }
+                    else
+                    {
+                        refsEvicted = AssetDatabaseRuntime.Reachability.FileReferencesAny(file, evictedObjects);
+                    }
+                    if (!refsEvicted) continue;
+                    partialSubAssetEvictions.Remove(file.Guid);
                     domainGuids.Add(file.Guid);
                     AddFileObjects(file, evictedObjects);
                     expanded = true;
@@ -305,14 +322,129 @@ namespace UnityEditor
                 var top = new List<string>();
                 foreach (var kv in kindCounts) top.Add($"{kv.Key}:{kv.Value}");
                 top.Sort(StringComparer.Ordinal);
-                EditorSession.PlayPerfLog($"EvictDomainAssets loaded={loadedFiles.Count} direct={directCount} totalEvicted={domainGuids.Count} kinds=[{string.Join(",", top)}]");
+                EditorSession.PlayPerfLog($"EvictDomainAssets loaded={loadedFiles.Count} direct={directCount} partialSub={partialSubAssetEvictions.Count} resetClips={clipsToReset.Count} totalEvicted={domainGuids.Count} kinds=[{string.Join(",", top)}]");
             }
+            for (int i = 0; i < clipsToReset.Count; i++)
+            {
+                var (file, clip) = clipsToReset[i];
+                if (!domainGuids.Contains(file.Guid))
+                    clip.ResetResolvableDomainBindings(oldContext);
+            }
+            foreach (var kv in partialSubAssetEvictions)
+                if (!domainGuids.Contains(kv.Key))
+                    AssetDatabaseRuntime.EvictDomainSubAssetsForDomainReload(kv.Value.File, kv.Value.FileIds);
             foreach (var guid in domainGuids)
                 AssetDatabase.RemoveCreatedForDomainReload(guid);
             AssetDatabaseRuntime.EvictForDomainReloadBatch(domainGuids);
 
             return captured;
         }
+
+        static void ClassifyFileForDomainReload(
+            LoadedFile file,
+            AssemblyLoadContext oldContext,
+            HashSet<string> domainGuids,
+            HashSet<Object> evictedObjects,
+            Dictionary<string, (LoadedFile File, List<long> FileIds)> partialSubAssetEvictions,
+            List<(LoadedFile File, AnimationClip Clip)> clipsToReset)
+        {
+            if (oldContext == null) return;
+            bool isCreatedOrDirty = AssetDatabase.IsCreated(file.Guid) || HasDirtyObject(file);
+            bool mainHoldsDirect = file.MainObject is not null && HoldsNonResettableDomainReference(file.MainObject, oldContext, isCreatedOrDirty);
+            List<long> domainSubIds = null;
+            HashSet<Object> domainSubObjs = null;
+            List<AnimationClip> resettableClips = null;
+
+            if (file.MainObject is AnimationClip mainClip && !isCreatedOrDirty
+                && mainClip.HoldsDomainReference(oldContext) && !mainClip.HasNonResolvableDomainReference(oldContext))
+                (resettableClips ??= new List<AnimationClip>()).Add(mainClip);
+
+            foreach (var pair in file.Objects)
+            {
+                var obj = pair.Value;
+                if (obj is null) continue;
+                if (obj is AnimationClip clip && !isCreatedOrDirty
+                    && clip.HoldsDomainReference(oldContext) && !clip.HasNonResolvableDomainReference(oldContext))
+                {
+                    if (!ReferenceEquals(clip, file.MainObject))
+                        (resettableClips ??= new List<AnimationClip>()).Add(clip);
+                    continue;
+                }
+                if (HoldsNonResettableDomainReference(obj, oldContext, isCreatedOrDirty))
+                {
+                    if (ReferenceEquals(obj, file.MainObject))
+                    {
+                        mainHoldsDirect = true;
+                        break;
+                    }
+                    (domainSubIds ??= new List<long>()).Add(pair.Key);
+                    (domainSubObjs ??= new HashSet<Object>(ReferenceEqualityComparer.Instance)).Add(obj);
+                }
+            }
+
+            if (mainHoldsDirect)
+            {
+                domainGuids.Add(file.Guid);
+                AddFileObjects(file, evictedObjects);
+                return;
+            }
+
+            if (domainSubIds != null)
+            {
+                // Only surgically evict domain sub-assets (e.g. .shadergraph ShaderGraphMetadata)
+                // when the file is clean, has a pure-engine MainObject, and none of the surviving
+                // pure-engine objects reference the evicted sub-assets or any old-domain object.
+                if (!isCreatedOrDirty && file.MainObject is not null)
+                {
+                    var retained = CollectNonEvictedObjects(file, domainSubIds);
+                    if (!AssetDatabaseRuntime.Reachability.ObjectsReferenceAny(retained, domainSubObjs)
+                        && !AssetDatabaseRuntime.Reachability.ObjectsHoldDomainReference(retained, oldContext))
+                    {
+                        partialSubAssetEvictions[file.Guid] = (file, domainSubIds);
+                        foreach (var obj in domainSubObjs) evictedObjects.Add(obj);
+                        if (resettableClips != null)
+                            for (int i = 0; i < resettableClips.Count; i++)
+                                clipsToReset.Add((file, resettableClips[i]));
+                        return;
+                    }
+                }
+                domainGuids.Add(file.Guid);
+                AddFileObjects(file, evictedObjects);
+                return;
+            }
+
+            if (resettableClips != null)
+                for (int i = 0; i < resettableClips.Count; i++)
+                    clipsToReset.Add((file, resettableClips[i]));
+        }
+
+        static bool HasDirtyObject(LoadedFile file)
+        {
+            if (file.MainObject is not null && EditorUtility.IsDirty(file.MainObject)) return true;
+            foreach (var obj in file.Objects.Values)
+                if (obj is not null && EditorUtility.IsDirty(obj)) return true;
+            return false;
+        }
+
+        static List<Object> CollectNonEvictedObjects(LoadedFile file, List<long> evictedSubIds)
+        {
+            var excluded = evictedSubIds.Count > 4 ? new HashSet<long>(evictedSubIds) : null;
+            var result = new List<Object>(file.Objects.Count + 1);
+            foreach (var pair in file.Objects)
+            {
+                if (pair.Value is null) continue;
+                if (excluded != null ? excluded.Contains(pair.Key) : evictedSubIds.Contains(pair.Key)) continue;
+                result.Add(pair.Value);
+            }
+            if (file.MainObject is not null && !result.Contains(file.MainObject))
+                result.Add(file.MainObject);
+            return result;
+        }
+
+        static bool HoldsNonResettableDomainReference(Object obj, AssemblyLoadContext oldContext, bool isCreatedOrDirty) =>
+            GameDomain.BelongsTo(obj.GetType(), oldContext)
+            || (obj is MonoScript ms && ms.HoldsDomainType(oldContext))
+            || (obj is AnimationClip clip && (isCreatedOrDirty ? clip.HoldsDomainReference(oldContext) : clip.HasNonResolvableDomainReference(oldContext)));
 
         static void AddFileObjects(LoadedFile file, HashSet<Object> into)
         {
@@ -433,7 +565,10 @@ namespace UnityEditor
             UnityEngine.UIElements.UxmlSerializedDataUtility.ClearDomainCaches(oldContext);
             Unbound.UIElements.UxmlBuilder.ClearDomainCaches();
             UnityEngine.UIElements.EventDispatcher.ClearEditorDispatcher();
-            Unbound.NativeCallbackRoots.RemoveDomainDelegates(oldContext);
+            // Release Marshal.GetFunctionPointerForDelegate roots (e.g. Burst / managed pointers)
+            // while keeping [DllImport] P/Invoke callback roots pinned in NativeCallbackRoots so
+            // native plugins that remain loaded across domain reloads never call freed thunks.
+            Unbound.NativeCallbackRoots.RemoveMarshalDelegates(oldContext);
             Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
             PlayerLoopDriver.ResetForDomainReload(oldContext);
             UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
@@ -474,15 +609,126 @@ namespace UnityEditor
             MoveCallbacks.ClearDomainCaches();
             HashedBindings.ClearDomainCaches();
             AudioFilters.ClearDomainState(oldContext);
+            AudioSystem.ClearDomainState();
             EditorGUI.ClearDomainCaches();
             UnityEditor.UIElements.Bindings.SerializedObjectBindingContext.ClearDomainCaches(oldContext);
             PrefabContents.ClearDomainCaches();
             UnityEditor.ShortcutManagement.ContextManager.ClearDomainCaches();
             MaterialEditor.ClearDomainState(oldContext);
             SerializedProperty.ClearDomainCaches();
+            RealtimeGI.ClearDomainState();
+            RenderSettings.ClearDomainState();
+            Camera.ClearDomainState();
+            TilemapSystem.ClearDomainState();
+            CanvasSystem.ClearDomainState();
+            ObjectDispatch.ClearDomainState(oldContext);
+            SendMouseEvents.Reset();
+            UnityEngine.VFX.VFXManager.ClearDomainState();
+            GuiDispatch.ClearDomainState(oldContext);
+            Coroutines.ClearDomainState(oldContext);
+            UnityEngine.UIElements.UIElementsRuntimeUtility.ClearDomainState(oldContext);
+            Unbound.UIElements.PanelRendering.ClearDomainState();
+            UnityEditor.Networking.PlayerConnection.EditorConnection.ClearDomainState(oldContext);
+            UnityEngine.Networking.PlayerConnection.PlayerConnection.ClearDomainState(oldContext);
             Gizmos.EvictDomainScripts(oldContext);
             PhysicsWorld.ClearDomainCaches();
+            #pragma warning disable 618
+            UnityEngine.SocialPlatforms.ActivePlatform.ClearDomainState(oldContext);
+            #pragma warning restore 618
             ClearTypeDescriptorCaches(oldContext);
+            ClearBinaryFormatterCaches(oldContext);
+            ClearConcurrentBagTypeThreadLocals(oldContext);
+        }
+
+        /// <summary>Breaks the .NET <c>ConcurrentBag&lt;Type&gt;</c> / <c>ThreadLocal&lt;T&gt;</c>
+        /// cycle where a collectible domain type stores a static <c>ConcurrentBag&lt;Type&gt;</c>
+        /// containing domain <see cref="Type"/>s: the non-collectible <c>[ThreadStatic]</c>
+        /// <c>ts_slotArray</c> on <c>ThreadLocal&lt;WorkStealingQueue&lt;Type&gt;&gt;</c> otherwise
+        /// pins the queue's <c>Type[]</c>, which pins the <c>LoaderAllocator</c>, preventing the
+        /// <c>ThreadLocal</c> from ever finalizing.</summary>
+        static void ClearConcurrentBagTypeThreadLocals(AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            const BindingFlags k_AllInst = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            const BindingFlags k_AllStatic = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+            var queueOpen = typeof(System.Collections.Concurrent.ConcurrentBag<Type>).GetNestedType("WorkStealingQueue", BindingFlags.NonPublic);
+            if (queueOpen == null) return;
+            var queueType = queueOpen.IsGenericTypeDefinition ? queueOpen.MakeGenericType(typeof(Type)) : queueOpen;
+            var tlType = typeof(System.Threading.ThreadLocal<>).MakeGenericType(queueType);
+            var slotArray = tlType.GetField("ts_slotArray", k_AllStatic)?.GetValue(null) as Array;
+            if (slotArray == null || slotArray.Length == 0) return;
+
+            var lsvValueField = slotArray.GetType().GetElementType()?.GetField("Value", k_AllInst);
+            var lsValueField = lsvValueField?.FieldType.GetField("_value", k_AllInst);
+            var qArrayField = queueType.GetField("_array", k_AllInst);
+            var qNextField = queueType.GetField("_nextQueue", k_AllInst);
+            if (lsvValueField == null || lsValueField == null || qArrayField == null) return;
+
+            var visitedQueues = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            void ScrubQueue(object queue)
+            {
+                for (var q = queue; q != null && visitedQueues.Add(q); q = qNextField?.GetValue(q))
+                {
+                    if (qArrayField.GetValue(q) is Type[] arr)
+                    {
+                        for (int j = 0; j < arr.Length; j++)
+                            if (arr[j] != null && GameDomain.BelongsTo(arr[j], oldContext))
+                                arr[j] = null;
+                    }
+                }
+            }
+
+            for (int i = 0; i < slotArray.Length; i++)
+            {
+                var lsv = slotArray.GetValue(i);
+                if (lsv == null) continue;
+                var ls = lsvValueField.GetValue(lsv);
+                if (ls == null) continue;
+                ScrubQueue(lsValueField.GetValue(ls));
+            }
+        }
+
+        /// <summary>Evicts collectible-domain <see cref="Type"/> keys from .NET's
+        /// <c>System.Runtime.Serialization.Formatters</c> static caches (<c>BinaryFormatter</c>,
+        /// <c>SerializationEventsCache</c>, <c>FormatterServices</c>), which otherwise retain
+        /// strong <see cref="Type"/> keys across collectible domain reloads when game or package
+        /// code uses <c>BinaryFormatter</c>.</summary>
+        static void ClearBinaryFormatterCaches(AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            const BindingFlags k_Static = BindingFlags.Static | BindingFlags.NonPublic;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var asmName = asm.GetName().Name;
+                if (!string.Equals(asmName, "System.Runtime.Serialization.Formatters", StringComparison.Ordinal))
+                    continue;
+
+                var bfType = asm.GetType("System.Runtime.Serialization.Formatters.Binary.BinaryFormatter");
+                if (bfType != null)
+                    EvictDomainKeysFromDictionary(bfType.GetField("s_typeNameCache", k_Static)?.GetValue(null) as System.Collections.IDictionary, oldContext, lockSyncRoot: false);
+
+                var eventsCacheType = asm.GetType("System.Runtime.Serialization.SerializationEventsCache");
+                if (eventsCacheType != null)
+                    EvictDomainKeysFromDictionary(eventsCacheType.GetField("s_cache", k_Static)?.GetValue(null) as System.Collections.IDictionary, oldContext, lockSyncRoot: false);
+
+                var formatterServices = asm.GetType("System.Runtime.Serialization.FormatterServices");
+                var memberTable = formatterServices?.GetField("s_memberInfoTable", k_Static)?.GetValue(null) as System.Collections.IDictionary;
+                if (memberTable != null && memberTable.Count > 0)
+                {
+                    FieldInfo memberTypeField = null;
+                    List<object> stale = null;
+                    foreach (var key in memberTable.Keys)
+                    {
+                        if (key == null) continue;
+                        memberTypeField ??= key.GetType().GetField("_memberType", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                        if (memberTypeField?.GetValue(key) is Type t && GameDomain.BelongsTo(t, oldContext))
+                            (stale ??= new List<object>()).Add(key);
+                    }
+                    if (stale != null)
+                        foreach (var key in stale) memberTable.Remove(key);
+                }
+                break;
+            }
         }
 
         /// <summary>Evicts collectible-domain <see cref="Type"/> keys from .NET's
@@ -556,6 +802,27 @@ namespace UnityEditor
             }
             if (lockSyncRoot && dict is System.Collections.Hashtable) lock (dict.SyncRoot) Evict();
             else Evict();
+        }
+
+        /// <summary>Invokes and removes <see cref="AppDomain.DomainUnload"/> handlers registered by
+        /// <paramref name="oldContext"/> before domain assets and native callback handles are torn
+        /// down, matching Unity's AppDomain unload contract so native-plugin wrappers can release
+        /// unmanaged singletons, threads, and callbacks cleanly across reloads.</summary>
+        static void InvokeDomainUnloadHandlers(AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            var domain = AppDomain.CurrentDomain;
+            var field = typeof(AppDomain).GetField(nameof(AppDomain.DomainUnload),
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            if (field?.GetValue(domain) is not EventHandler current) return;
+            foreach (var item in current.GetInvocationList())
+            {
+                if (item is not EventHandler handler || !GameDomain.BelongsTo(handler, oldContext))
+                    continue;
+                domain.DomainUnload -= handler;
+                try { handler(domain, EventArgs.Empty); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)

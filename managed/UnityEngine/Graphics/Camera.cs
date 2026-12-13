@@ -125,6 +125,18 @@ namespace UnityEngine
         internal static void Internal_SetCurrent(Camera value) =>
             s_Current = Compat.CameraSetupCurrentMeasured && value == null ? null : value;
 
+        internal static void ClearDomainState()
+        {
+            if (s_Current != null && (s_Current.m_Destroyed || s_Current.m_GameObject == null || s_Current.m_GameObject.m_Destroyed))
+                s_Current = null;
+            for (int i = s_Enabled.Count - 1; i >= 0; i--)
+            {
+                var c = s_Enabled[i];
+                if (c == null || c.m_Destroyed || c.m_GameObject == null || c.m_GameObject.m_Destroyed)
+                    s_Enabled.RemoveAt(i);
+            }
+        }
+
         /// <summary>Restores <see cref="current"/> and immediate-mode matrices after an offscreen
         /// UI Toolkit panel finishes rendering, without overwriting the caller's render targets
         /// or viewport (which <see cref="GfxStream.Restore"/> puts back).</summary>

@@ -188,5 +188,17 @@ namespace UnityEngine.Networking.PlayerConnection
             instance.m_connectedPlayers.RemoveAll(p => p == playerId);
             instance.m_Disconnected.Invoke(playerId);
         }
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (connectionNative != null && (oldContext == null || GameDomain.BelongsTo(connectionNative.GetType(), oldContext)))
+                connectionNative = null;
+            var current = s_Instance;
+            if (current == null) return;
+            var native = Compat.EditorMenusEventsMeasured ? connectionNative : null;
+            current.m_Messages.RemoveDomainListeners(oldContext, native != null ? native.UnregisterInternal : null);
+            current.m_Connected.RemoveDomainListeners(oldContext);
+            current.m_Disconnected.RemoveDomainListeners(oldContext);
+        }
     }
 }

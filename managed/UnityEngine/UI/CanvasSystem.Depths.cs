@@ -34,6 +34,22 @@ namespace Unbound.Runtime
         static List<CanvasRenderer> s_NumberedBefore = new List<CanvasRenderer>();
         static int s_DepthPass;
 
+        /// <summary>Clears cached canvas depth lists and scratch buffers across a domain reload so
+        /// destroyed canvases/renderers cannot retain an unloading collectible AssemblyLoadContext.</summary>
+        internal static void ClearDomainState()
+        {
+            for (int i = s_Canvases.Count - 1; i >= 0; i--)
+                if (s_Canvases[i] == null || s_Canvases[i].m_Destroyed)
+                    s_Canvases.RemoveAt(i);
+            s_SortedCanvases.Clear();
+            s_OverlayBuffer.Clear();
+            s_DriveScratch.Clear();
+            s_CameraCanvasesScratch.Clear();
+            s_OverlayFallbackScratch.Clear();
+            s_Numbered.Clear();
+            s_NumberedBefore.Clear();
+        }
+
         /// <summary>Numbers every canvas renderer; those numbered last time and not now get -1.</summary>
         internal static void UpdateDepths()
         {

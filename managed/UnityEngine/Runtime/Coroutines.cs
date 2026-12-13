@@ -309,6 +309,52 @@ namespace Unbound.Runtime
             }
         }
 
+        static bool BelongsToDomain(CoroutineState state, System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (state == null) return false;
+            if (oldContext == null) return true;
+            if (state.Owner is not null && GameDomain.BelongsTo(state.Owner.GetType(), oldContext)) return true;
+            if (state.Root != null && GameDomain.BelongsTo(state.Root.GetType(), oldContext)) return true;
+            if (state.Top != null && GameDomain.BelongsTo(state.Top.GetType(), oldContext)) return true;
+            return false;
+        }
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            for (var c = s_Running.Head; c != null;)
+            {
+                var next = c.Next;
+                if (BelongsToDomain(c, oldContext))
+                {
+                    c.Finish();
+                    c.Owner = null;
+                }
+                c = next;
+            }
+            s_Scan.Clear();
+            s_Due.Clear();
+            lock (s_HandleLock)
+            {
+                if (s_ByPtr.Count == 0) return;
+                List<IntPtr> remove = null;
+                foreach (var pair in s_ByPtr)
+                {
+                    var state = pair.Value;
+                    if (BelongsToDomain(state, oldContext))
+                    {
+                        state.Finish();
+                        state.Owner = null;
+                        (remove ??= new List<IntPtr>()).Add(pair.Key);
+                    }
+                }
+                if (remove != null)
+                {
+                    for (int i = 0; i < remove.Count; i++)
+                        s_ByPtr.Remove(remove[i]);
+                }
+            }
+        }
+
         internal static Coroutine Start(MonoBehaviour owner, IEnumerator routine, string methodName)
         {
             var state = new CoroutineState { Owner = owner, MethodName = methodName, Root = routine, Top = routine, NativeAlive = true };

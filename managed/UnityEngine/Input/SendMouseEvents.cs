@@ -76,6 +76,7 @@ namespace UnityEngine
         {
             for (int i = 0; i < m_LastHit.Length; i++)
                 m_LastHit[i] = m_MouseDownHit[i] = m_CurrentHit[i] = default;
+            m_Cameras = null;
             s_MouseUsed = false;
         }
 

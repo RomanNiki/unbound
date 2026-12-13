@@ -417,6 +417,14 @@ namespace Unbound.UIElements
                 s_Painter.ClearTransientReferences();
         }
 
+        /// <summary>Releases disposed panels and transient painter references across a domain reload.</summary>
+        internal static void ClearDomainState()
+        {
+            ReleaseDisposed();
+            s_Disposed.Clear();
+            s_Painter.ClearTransientReferences();
+        }
+
         /// <summary>Frees the meshes and textures of panels disposed since.</summary>
         static void ReleaseDisposed()
         {

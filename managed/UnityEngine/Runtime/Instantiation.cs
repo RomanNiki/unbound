@@ -832,7 +832,7 @@ namespace Unbound.Runtime
             for (int i = s_EndOfFrame.Count - 1; i >= 0; i--)
             {
                 var obj = s_EndOfFrame[i];
-                if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                if (obj is null || obj.m_Destroyed || GameDomain.BelongsTo(obj.GetType(), oldContext))
                 {
                     s_EndOfFrame.RemoveAt(i);
                     EvictPendingDomainObject(obj);
@@ -841,7 +841,7 @@ namespace Unbound.Runtime
             for (int i = s_Requested.Count - 1; i >= 0; i--)
             {
                 var obj = s_Requested[i];
-                if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                if (obj is null || obj.m_Destroyed || GameDomain.BelongsTo(obj.GetType(), oldContext))
                 {
                     s_Requested.RemoveAt(i);
                     EvictPendingDomainObject(obj);
@@ -850,7 +850,7 @@ namespace Unbound.Runtime
             for (int i = s_Delayed.Count - 1; i >= 0; i--)
             {
                 var obj = s_Delayed[i].Target;
-                if (obj is null || GameDomain.BelongsTo(obj.GetType(), oldContext))
+                if (obj is null || obj.m_Destroyed || GameDomain.BelongsTo(obj.GetType(), oldContext))
                 {
                     s_Delayed.RemoveAt(i);
                     EvictPendingDomainObject(obj);

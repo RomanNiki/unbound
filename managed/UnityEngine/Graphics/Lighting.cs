@@ -465,6 +465,32 @@ namespace UnityEngine
                     s_SceneSettings.Remove(stale);
         }
 
+        internal static void ClearDomainState()
+        {
+            if (s_SceneSettings.Count > 0)
+            {
+                System.Collections.Generic.List<SceneData> stale = null;
+                foreach (var scene in s_SceneSettings.Keys)
+                {
+                    if (scene == null || !scene.IsLoaded || !SceneRegistry.Loaded.Contains(scene))
+                        (stale ??= new System.Collections.Generic.List<SceneData>()).Add(scene);
+                }
+                if (stale != null)
+                {
+                    for (int i = 0; i < stale.Count; i++)
+                        s_SceneSettings.Remove(stale[i]);
+                }
+            }
+            if (s_SettingsScene != null && (!s_SettingsScene.IsLoaded || !SceneRegistry.Loaded.Contains(s_SettingsScene)))
+            {
+                s_SettingsScene = null;
+                s_SettingsOwner = null;
+                s_PendingSun = null;
+            }
+            if (s_Sun != null && s_Sun.m_Destroyed) s_Sun = null;
+            if (s_Skybox != null && s_Skybox.m_Destroyed) s_Skybox = null;
+        }
+
         static int StateIndex(string name) => Array.FindIndex(s_StateFields, f => f.Name == name);
         static readonly int s_IdxFog = StateIndex(nameof(s_Fog));
         static readonly int s_IdxFogColor = StateIndex(nameof(s_FogColor));

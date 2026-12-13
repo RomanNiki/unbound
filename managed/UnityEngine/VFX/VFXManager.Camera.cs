@@ -51,6 +51,25 @@ namespace UnityEngine.VFX
         /// <summary>Set by the graph package's editor when it loads.</summary>
         internal static bool activateVFX { get; set; }
 
+        /// <summary>Clears cached camera/effect references across a domain reload so destroyed
+        /// cameras, textures, or effects cannot retain an unloading collectible domain.</summary>
+        internal static void ClearDomainState()
+        {
+            s_MainCamera = null;
+            s_NeededBuffers = VFXCameraBufferTypes.None;
+            Array.Clear(s_HandedBuffers);
+            Array.Clear(s_Buffers);
+            s_HandedSize = default;
+            s_MainCameraMatrix = Matrix4x4.identity;
+            s_MainCameraViewport = s_NoViewport;
+            s_ToldNoMainCamera = false;
+            for (int i = s_Effects.Count - 1; i >= 0; i--)
+                if (s_Effects[i] == null || s_Effects[i].m_Destroyed)
+                    s_Effects.RemoveAt(i);
+            Array.Clear(s_Snapshot);
+            VFXAliveReadback.ClearDomainState();
+        }
+
         /// <summary>Takes the main camera for the update: the enabled effects' graphs say
         /// whether they read it and which of its buffers.</summary>
         internal static void UpdateMainCamera()

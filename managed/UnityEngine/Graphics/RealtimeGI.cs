@@ -313,11 +313,17 @@ namespace UnityEngine
 
         internal static void Reset()
         {
+            s_SceneFiles.Clear();
             s_RealtimeBakeIncomplete.Clear();
             for (int i = s_Scenes.Count - 1; i >= 0; i--) Release(i);
             // A scene loaded alone takes nothing of a cube a script gave before it: its
             // environment is made from its ambient source, whatever that was before the load.
             EnvironmentChanged();
+        }
+
+        internal static void ClearDomainState()
+        {
+            s_SceneFiles.Clear();
         }
 
         /// <summary>Whether a loaded scene's precomputed realtime GI has a realtime lightmap at

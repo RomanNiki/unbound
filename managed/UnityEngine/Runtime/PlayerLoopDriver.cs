@@ -1380,6 +1380,53 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Drops continuations posted from background threads belonging to any already
+        /// unloaded collectible domain so late async completions cannot re-pin an unloading ALC.</summary>
+        internal void RemoveStaleCollectibleItems()
+        {
+            static bool IsStaleType(Type type)
+            {
+                if (type == null) return false;
+                if (GameDomain.IsStaleCollectible(type.Assembly)) return true;
+                if (type.HasElementType && IsStaleType(type.GetElementType())) return true;
+                if (type.IsGenericType)
+                {
+                    foreach (var arg in type.GetGenericArguments())
+                        if (IsStaleType(arg)) return true;
+                }
+                return false;
+            }
+            static bool IsStaleDelegate(Delegate d)
+            {
+                if (d == null) return false;
+                if (IsStaleType(d.GetType())) return true;
+                foreach (var single in d.GetInvocationList())
+                {
+                    if (single.Method != null)
+                    {
+                        if (IsStaleType(single.Method.DeclaringType)) return true;
+                        if (single.Method.IsGenericMethod)
+                            foreach (var arg in single.Method.GetGenericArguments())
+                                if (IsStaleType(arg)) return true;
+                    }
+                    if (single.Target != null && IsStaleType(single.Target.GetType())) return true;
+                }
+                return false;
+            }
+            lock (m_Lock)
+            {
+                int count = m_Queue.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var item = m_Queue.Dequeue();
+                    bool stale = IsStaleDelegate(item.Callback)
+                        || (item.State is Delegate del && IsStaleDelegate(del))
+                        || (item.State != null && IsStaleType(item.State.GetType()));
+                    if (!stale) m_Queue.Enqueue(item);
+                }
+            }
+        }
+
         internal void RunPending()
         {
             int count;

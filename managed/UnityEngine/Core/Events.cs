@@ -226,6 +226,37 @@ namespace UnityEngine.Events
             }
         }
 
+        internal int RemoveDomainListeners(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (m_Calls.Count == 0) return 0;
+            if (oldContext == null)
+            {
+                int count = m_Calls.Count;
+                m_Calls.Clear();
+                return count;
+            }
+            int removed = 0;
+            for (int i = m_Calls.Count - 1; i >= 0; i--)
+            {
+                var call = m_Calls[i];
+                bool belongs = (call.target is not null && Unbound.Runtime.GameDomain.BelongsTo(call.target.GetType(), oldContext))
+                    || (call.arguments?.unityObjectArgument is not null
+                        && Unbound.Runtime.GameDomain.BelongsTo(call.arguments.unityObjectArgument.GetType(), oldContext));
+                if (!belongs && call.target is null && !string.IsNullOrEmpty(call.targetAssemblyTypeName))
+                {
+                    var resolved = Unbound.Runtime.TypeResolver.FindByAssemblyQualifiedName(call.targetAssemblyTypeName);
+                    if (resolved != null && Unbound.Runtime.GameDomain.BelongsTo(resolved, oldContext))
+                        belongs = true;
+                }
+                if (belongs)
+                {
+                    m_Calls.RemoveAt(i);
+                    removed++;
+                }
+            }
+            return removed;
+        }
+
         /// <summary>Puts the invokable calls of the valid entries into the event's list, in order.</summary>
         public void Initialize(InvokableCallList invokableList, UnityEventBase unityEventBase)
         {
@@ -274,6 +305,14 @@ namespace UnityEngine.Events
         }
 
         internal int GetCallsCount() => m_Calls.Count;
+
+        internal int RemoveDomainListeners(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            int persistentRemoved = m_PersistentCalls.RemoveDomainListeners(oldContext);
+            int runtimeRemoved = m_Calls.RemoveDomainListeners(oldContext);
+            if (persistentRemoved > 0) DirtyPersistentCalls();
+            return persistentRemoved + runtimeRemoved;
+        }
 
         internal void AddCall(BaseInvokableCall call) => m_Calls.AddListener(call);
 

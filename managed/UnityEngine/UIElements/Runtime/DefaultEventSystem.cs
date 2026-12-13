@@ -38,6 +38,8 @@ namespace UnityEngine.UIElements
         {
             Unbound.UIElements.UaInput.ResetProcessor();
             m_FocusedPanel = null;
+            m_PreviousFocusedPanel = null;
+            m_PreviousFocusedElement = null;
         }
 
         public BaseRuntimePanel focusedPanel

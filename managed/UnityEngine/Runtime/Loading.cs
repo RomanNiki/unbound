@@ -21,6 +21,11 @@ namespace Unbound.Runtime
         /// <summary>File IDs and runtime types of individual ScriptableObjects unloaded from this
         /// shared file via Resources.UnloadAsset, reloaded on demand without disturbing live siblings.</summary>
         internal Dictionary<long, Type> UnloadedObjects;
+        /// <summary>File IDs of domain-assembly sub-assets evicted across a domain reload while
+        /// keeping this file's pure-engine main object and pure-engine siblings resident. Stores
+        /// only numeric file IDs (never old-domain types or instances); reloaded lazily on demand
+        /// if a caller later requests one of these sub-assets or loads all assets at path.</summary>
+        internal HashSet<long> DomainEvictedSubAssets;
         /// <summary>File ID of <see cref="MainObject"/>, kept when a shared-file main ScriptableObject
         /// is unloaded individually so later loads restore <see cref="MainObject"/>.</summary>
         internal long MainFileId;
@@ -50,6 +55,15 @@ namespace Unbound.Runtime
                 {
                     if (UnloadedObjects != null && UnloadedObjects.ContainsKey(reference.FileId))
                         return AssetDatabaseRuntime.ReloadUnloadedObject(this, reference.FileId);
+                    if (DomainEvictedSubAssets != null && DomainEvictedSubAssets.Contains(reference.FileId))
+                    {
+                        AssetDatabaseRuntime.ReloadDomainEvictedSubAssets(this);
+                        if (Objects.TryGetValue(reference.FileId, out local))
+                        {
+                            if (local is { m_Destroyed: true }) MissingScripts.Reached(local);
+                            return local;
+                        }
+                    }
                     return null;
                 }
                 // Reached through its own file's reference, a missing script's object counts as
@@ -1523,6 +1537,11 @@ namespace Unbound.Runtime
             if (file.Objects.TryGetValue(fileId, out var obj)) return Reloaded(obj);
             if (file.UnloadedObjects != null && file.UnloadedObjects.ContainsKey(fileId))
                 return Reloaded(ReloadUnloadedObject(file, fileId));
+            if (file.DomainEvictedSubAssets != null && file.DomainEvictedSubAssets.Contains(fileId))
+            {
+                ReloadDomainEvictedSubAssets(file);
+                if (file.Objects.TryGetValue(fileId, out obj)) return Reloaded(obj);
+            }
             // On standalone Android player, ScriptedImporter assets (e.g. custom text/cert
             // extensions) are packed without Editor ScriptedImporter fileIDs.
             if (ProjectInfo.IsAndroidPlayer && file.MainObject != null
@@ -1554,6 +1573,12 @@ namespace Unbound.Runtime
                 }
                 foreach (var o in file.Objects.Values)
                     if (expected.IsInstanceOfType(o)) return o;
+                if (file.DomainEvictedSubAssets is { Count: > 0 })
+                {
+                    ReloadDomainEvictedSubAssets(file);
+                    foreach (var o in file.Objects.Values)
+                        if (expected.IsInstanceOfType(o)) return o;
+                }
                 if (file.UnloadedObjects is { Count: > 0 })
                 {
                     List<long> matching = null;
@@ -1585,6 +1610,8 @@ namespace Unbound.Runtime
             if (file.UnloadedObjects is { Count: > 0 })
                 foreach (var unloadedId in new List<long>(file.UnloadedObjects.Keys))
                     ReloadUnloadedObject(file, unloadedId);
+            if (file.DomainEvictedSubAssets is { Count: > 0 })
+                ReloadDomainEvictedSubAssets(file);
             var list = new List<Object>();
             if (file.MainObject != null) list.Add(Reloaded(file.MainObject));
             foreach (var o in file.Objects.Values)
@@ -2307,6 +2334,56 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Re-hydrates domain sub-assets that were surgically evicted from
+        /// <paramref name="file"/> across a domain reload (for example a <c>.shadergraph</c>'s
+        /// metadata sub-asset) without disturbing the surviving pure-engine main object or its
+        /// siblings.</summary>
+        internal static void ReloadDomainEvictedSubAssets(LoadedFile file)
+        {
+            if (file == null || file.DomainEvictedSubAssets == null || file.DomainEvictedSubAssets.Count == 0) return;
+            if (string.IsNullOrEmpty(file.Guid) || !s_Files.TryGetValue(file.Guid, out var current) || !ReferenceEquals(current, file))
+            {
+                file.DomainEvictedSubAssets = null;
+                return;
+            }
+            var missing = file.DomainEvictedSubAssets;
+            file.DomainEvictedSubAssets = null;
+            if (!Native.IsReady) return;
+            var (fresh, registered) = ReadFileAgain(file.Guid, suppressCallbacks: true);
+            if (fresh == null) return;
+            try
+            {
+                var restored = new List<Object>();
+                foreach (var pair in fresh.Objects)
+                {
+                    if (!missing.Contains(pair.Key) || pair.Value == null) continue;
+                    file.Objects[pair.Key] = pair.Value;
+                    if (fresh.SourceObjects != null && fresh.SourceObjects.Contains(pair.Value))
+                        (file.SourceObjects ??= new HashSet<Object>(ReferenceEqualityComparer.Instance)).Add(pair.Value);
+                    RegisterObject(file.Guid, pair.Key, pair.Value);
+                    registered[(file.Guid, pair.Key)] = pair.Value;
+                    restored.Add(pair.Value);
+                }
+                RecordFileRoles(file);
+                if (restored.Count > 0)
+                    EditorHooks.Current.RunAssetLoadCallbacks(restored, () =>
+                    {
+                        foreach (var obj in restored)
+                            if (obj is ScriptableObject so && !so.m_Destroyed)
+                            {
+                                ScriptMessages.Validate(so);
+                                if (!so.m_Destroyed) so.RunCreationCallbacks();
+                            }
+                    });
+            }
+            finally
+            {
+                foreach (var o in fresh.Objects.Values)
+                    if (o is Shader s && !registered.ContainsValue(o)) Shader.Unregister(s);
+                DestroyFresh(fresh, registered);
+            }
+        }
+
         /// <summary>Reloads a single individually-unloaded object (e.g. a ScriptableObject in a
         /// shared asset file) from its document without touching live siblings.</summary>
         internal static Object ReloadUnloadedObject(LoadedFile file, long fileId)
@@ -2600,14 +2677,28 @@ namespace Unbound.Runtime
             internal static bool FileReferencesAny(LoadedFile file, HashSet<Object> targets)
             {
                 if (file == null || targets == null || targets.Count == 0) return false;
+                var roots = new List<Object>(file.Objects.Count + 1);
+                foreach (var obj in file.Objects.Values)
+                    if (obj is not null) roots.Add(obj);
+                if (file.MainObject is not null) roots.Add(file.MainObject);
+                return ObjectsReferenceAny(roots, targets);
+            }
+
+            /// <summary>Whether any object in <paramref name="roots"/> references any object in
+            /// <paramref name="targets"/> (walking through non-<see cref="Object"/> containers such
+            /// as arrays, lists, dictionaries, and helper structs, as well as unpersisted
+            /// <see cref="Object"/> intermediates, and stopping at other persistent
+            /// <see cref="Object"/> boundaries).</summary>
+            internal static bool ObjectsReferenceAny(IReadOnlyList<Object> roots, HashSet<Object> targets)
+            {
+                if (roots == null || roots.Count == 0 || targets == null || targets.Count == 0) return false;
                 var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
                 var pending = new Stack<object>();
-                void Seed(Object obj)
+                for (int i = 0; i < roots.Count; i++)
                 {
+                    var obj = roots[i];
                     if (obj is not null && seen.Add(obj)) pending.Push(obj);
                 }
-                foreach (var obj in file.Objects.Values) Seed(obj);
-                Seed(file.MainObject);
 
                 bool CheckOrPush(object value)
                 {
@@ -2620,6 +2711,72 @@ namespace Unbound.Runtime
                         return false;
                     }
                     var valueType = value.GetType();
+                    if (valueType.IsArray && !MayHoldReferences(valueType.GetElementType())) return false;
+                    if (valueType.IsValueType && !MayHoldReferences(valueType)) return false;
+                    if (seen.Add(value)) pending.Push(value);
+                    return false;
+                }
+
+                while (pending.Count > 0)
+                {
+                    var value = pending.Pop();
+                    if (value is object[] objArray)
+                    {
+                        for (int i = 0; i < objArray.Length; i++)
+                            if (CheckOrPush(objArray[i])) return true;
+                        continue;
+                    }
+                    if (value is Array array)
+                    {
+                        if (MayHoldReferences(array.GetType().GetElementType()))
+                            foreach (var item in array)
+                                if (CheckOrPush(item)) return true;
+                        continue;
+                    }
+                    var fields = FieldsOf(value.GetType());
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        object item;
+                        try { item = fields[i].GetValue(value); }
+                        catch (Exception) { continue; }
+                        if (CheckOrPush(item)) return true;
+                    }
+                }
+                return false;
+            }
+
+            /// <summary>Whether any object in <paramref name="roots"/> transitively holds a direct
+            /// reference to a type, member, assembly, delegate, or object belonging to
+            /// <paramref name="oldContext"/> (stopping at other persistent pure-engine
+            /// <see cref="Object"/> boundaries).</summary>
+            internal static bool ObjectsHoldDomainReference(IReadOnlyList<Object> roots, System.Runtime.Loader.AssemblyLoadContext oldContext)
+            {
+                if (roots == null || roots.Count == 0 || oldContext == null) return false;
+                var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                var pending = new Stack<object>();
+                for (int i = 0; i < roots.Count; i++)
+                {
+                    var obj = roots[i];
+                    if (obj is null) continue;
+                    if (GameDomain.BelongsTo(obj.GetType(), oldContext)) return true;
+                    if (seen.Add(obj)) pending.Push(obj);
+                }
+
+                bool CheckOrPush(object value)
+                {
+                    if (value is null || value is string || value is System.Reflection.Pointer) return false;
+                    if (value is Type t) return GameDomain.BelongsTo(t, oldContext);
+                    if (value is System.Reflection.Assembly asm) return ReferenceEquals(System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm), oldContext);
+                    if (value is System.Reflection.Module mod) return ReferenceEquals(System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(mod.Assembly), oldContext);
+                    if (value is System.Reflection.MemberInfo member) return member.DeclaringType != null && GameDomain.BelongsTo(member.DeclaringType, oldContext);
+                    if (value is Delegate del) return GameDomain.BelongsTo(del, oldContext);
+                    var valueType = value.GetType();
+                    if (GameDomain.BelongsTo(valueType, oldContext)) return true;
+                    if (value is Object refObj)
+                    {
+                        if (!refObj.IsPersistentAsset && seen.Add(refObj)) pending.Push(refObj);
+                        return false;
+                    }
                     if (valueType.IsArray && !MayHoldReferences(valueType.GetElementType())) return false;
                     if (valueType.IsValueType && !MayHoldReferences(valueType)) return false;
                     if (seen.Add(value)) pending.Push(value);
@@ -3759,6 +3916,38 @@ namespace Unbound.Runtime
                 ObjectDispatch.Destroyed(file.MainObject);
                 if (file.MainObject is Component mainComp) mainComp.OnEngineDestroy();
                 ObjectRegistry.Unregister(file.MainObject);
+            }
+        }
+
+        /// <summary>Surgically evicts only the listed domain-assembly sub-assets from
+        /// <paramref name="file"/> across a domain reload while keeping the file's pure-engine main
+        /// object and pure-engine siblings cached and live. Records the evicted numeric file IDs on
+        /// <see cref="LoadedFile.DomainEvictedSubAssets"/> for lazy re-hydration on demand.</summary>
+        internal static void EvictDomainSubAssetsForDomainReload(LoadedFile file, List<long> subAssetFileIds)
+        {
+            if (file == null || subAssetFileIds == null || subAssetFileIds.Count == 0) return;
+            var evicted = new List<Object>(subAssetFileIds.Count);
+            for (int i = 0; i < subAssetFileIds.Count; i++)
+            {
+                long id = subAssetFileIds[i];
+                if (!file.Objects.Remove(id, out var obj)) continue;
+                file.SourceObjects?.Remove(obj);
+                if (!string.IsNullOrEmpty(file.Guid))
+                    s_Objects.Remove((file.Guid, id));
+                (file.DomainEvictedSubAssets ??= new HashSet<long>()).Add(id);
+                if (obj is null) continue;
+                EditorHooks.Current.ClearDirty(obj);
+                obj.m_Destroyed = true;
+                evicted.Add(obj);
+            }
+            for (int i = 0; i < evicted.Count; i++)
+            {
+                var obj = evicted[i];
+                if (obj is Shader evictedShader) Shader.Unregister(evictedShader);
+                if (obj is GameObject evictedGo) SceneRegistry.RemoveRoot(evictedGo);
+                ObjectDispatch.Destroyed(obj);
+                if (obj is Component comp) comp.OnEngineDestroy();
+                ObjectRegistry.Unregister(obj);
             }
         }
 

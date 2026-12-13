@@ -337,6 +337,19 @@ namespace Unbound.Runtime
         /// <summary>The per-frame check of every dispatcher's history: a tracked type whose changes
         /// were not dispatched for more than the dispatcher's frame count stops being tracked, with
         /// the Editor's error.</summary>
+        internal static void ClearDomainState(global::System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            TrackedComponents.ClearDomainState();
+            Scratch.Clear();
+            ScratchDestroyed.Clear();
+            lock (s_TransformDirtyLock)
+            {
+                for (int i = 0; i < s_Systems.Count; i++)
+                    s_Systems[i].ClearDomainState(oldContext);
+            }
+            Recount();
+        }
+
         internal static void PostLateUpdate()
         {
             if (s_Tracking == 0) return;
@@ -423,6 +436,30 @@ namespace Unbound.Runtime
                     if (removed) m_TransformQueues.Remove(queue);
                 }
                 if (removed) Recount();
+            }
+
+            internal void ClearDomainState(global::System.Runtime.Loader.AssemblyLoadContext oldContext)
+            {
+                if (oldContext != null)
+                {
+                    List<Type> staleTypes = null;
+                    foreach (var t in m_Types.Keys)
+                        if (GameDomain.BelongsTo(t, oldContext))
+                            (staleTypes ??= new List<Type>()).Add(t);
+                    if (staleTypes != null)
+                        for (int i = 0; i < staleTypes.Count; i++)
+                            if (m_Types.Remove(staleTypes[i], out var q)) m_Queues.Remove(q);
+
+                    List<(Type, ObjectDispatcher.TransformTrackingType)> staleTransforms = null;
+                    foreach (var key in m_Transforms.Keys)
+                        if (GameDomain.BelongsTo(key.Item1, oldContext))
+                            (staleTransforms ??= new List<(Type, ObjectDispatcher.TransformTrackingType)>()).Add(key);
+                    if (staleTransforms != null)
+                        for (int i = 0; i < staleTransforms.Count; i++)
+                            if (m_Transforms.Remove(staleTransforms[i], out var q)) m_TransformQueues.Remove(q);
+                }
+                for (int i = 0; i < m_TransformQueues.Count; i++)
+                    m_TransformQueues[i].ClearDestroyed();
             }
 
             internal void Record(Object obj, bool created)
@@ -743,6 +780,41 @@ namespace Unbound.Runtime
             {
                 if (obj is Component component) m_Versions.Remove(component);
             }
+
+            internal void ClearDestroyed()
+            {
+                m_Changed.Clear();
+                m_DrainedTransforms.Clear();
+                m_DrainedComponents.Clear();
+                if (m_Versions.Count > 0)
+                {
+                    List<Component> stale = null;
+                    foreach (var c in m_Versions.Keys)
+                        if (c == null || c.m_Destroyed)
+                            (stale ??= new List<Component>()).Add(c);
+                    if (stale != null)
+                        for (int i = 0; i < stale.Count; i++)
+                            m_Versions.Remove(stale[i]);
+                }
+                for (int i = m_DirtyTransforms.Count - 1; i >= 0; i--)
+                {
+                    var t = m_DirtyTransforms[i];
+                    if (t == null || t.m_Destroyed)
+                    {
+                        m_DirtyTransforms.RemoveAt(i);
+                        m_DirtyTransformSet.Remove(t);
+                    }
+                }
+                for (int i = m_DirtyComponents.Count - 1; i >= 0; i--)
+                {
+                    var c = m_DirtyComponents[i];
+                    if (c == null || c.m_Destroyed)
+                    {
+                        m_DirtyComponents.RemoveAt(i);
+                        m_DirtyComponentSet.Remove(c);
+                    }
+                }
+            }
         }
     }
 
@@ -751,6 +823,8 @@ namespace Unbound.Runtime
     internal static class TrackedComponents
     {
         static readonly List<Component> s_Scratch = new List<Component>();
+
+        internal static void ClearDomainState() => s_Scratch.Clear();
 
         internal static List<Component> Of(Type type)
         {

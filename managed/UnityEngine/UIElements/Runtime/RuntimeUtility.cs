@@ -57,6 +57,39 @@ namespace UnityEngine.UIElements
             }
         }
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (s_Panels.Count > 0)
+            {
+                var snapshot = new List<Panel>(s_Panels.Values);
+                s_Panels.Clear();
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    var panel = snapshot[i];
+                    if (panel == null) continue;
+                    if (panel.ownerObject is PanelSettings settings)
+                    {
+                        settings.ResetForDomainReload(oldContext);
+                    }
+                    if (!panel.disposed)
+                    {
+                        try { panel.Dispose(); }
+                        catch (Exception) { }
+                    }
+                }
+            }
+            s_SortedRuntimePanels.Clear();
+            s_UpdateScratch.Clear();
+            s_PotentiallyEmptyPanelSettings.Clear();
+            s_PanelOrderingDirty = true;
+            s_ResolvedSortingIndexMax = 0;
+            if (activeEventSystem is not null
+                && (oldContext == null || Unbound.Runtime.GameDomain.BelongsTo(activeEventSystem.GetType(), oldContext)))
+                activeEventSystem = null;
+            s_DefaultEventSystem?.Reset();
+            RuntimePanel.s_EventDispatcher?.m_UaPointerState?.Reset();
+        }
+
         public static void RegisterPlayerloopCallback() => UaRuntimeHooks.Install();
 
         // The update hooks stay installed and update only the registered panels.

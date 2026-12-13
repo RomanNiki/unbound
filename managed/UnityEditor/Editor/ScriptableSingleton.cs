@@ -16,6 +16,8 @@ namespace UnityEditor
     {
         static T s_Instance;
 
+        internal static T ExistingInstance => s_Instance;
+
         public static T instance
         {
             get

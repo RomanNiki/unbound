@@ -175,6 +175,14 @@ namespace UnityEngine.UIElements
             m_Panel = null;
         }
 
+        internal void ResetForDomainReload(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            DisposePanel();
+            m_AttachedUIDocuments.Clear();
+            if (m_AssignedScreenToPanel != null && (oldContext == null || Unbound.Runtime.GameDomain.BelongsTo(m_AssignedScreenToPanel, oldContext)))
+                m_AssignedScreenToPanel = null;
+        }
+
         public void SetScreenToPanelSpaceFunction(Func<Vector2, Vector2> screentoPanelSpaceFunction)
         {
             m_AssignedScreenToPanel = screentoPanelSpaceFunction;

@@ -32,5 +32,26 @@ namespace Unbound.Runtime
         {
             if (m_Messages.TryGetValue(id, out var entry)) entry.Event.Invoke(message);
         }
+        internal void RemoveDomainListeners(System.Runtime.Loader.AssemblyLoadContext oldContext, Action<Guid> onRemovedMessageId = null)
+        {
+            if (m_Messages.Count == 0) return;
+            List<Guid> removedIds = null;
+            foreach (var pair in m_Messages)
+            {
+                var entry = pair.Value;
+                int removed = entry.Event.RemoveDomainListeners(oldContext);
+                if (removed <= 0) continue;
+                entry.Count -= removed;
+                if (entry.Count <= 0 || (entry.Event.GetPersistentEventCount() == 0 && entry.Event.GetCallsCount() == 0))
+                    (removedIds ??= new List<Guid>()).Add(pair.Key);
+            }
+            if (removedIds == null) return;
+            for (int i = 0; i < removedIds.Count; i++)
+            {
+                var id = removedIds[i];
+                m_Messages.Remove(id);
+                onRemovedMessageId?.Invoke(id);
+            }
+        }
     }
 }

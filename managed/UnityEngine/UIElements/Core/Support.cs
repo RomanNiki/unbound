@@ -111,7 +111,7 @@ namespace UnityEngine.UIElements
             return names;
         }
 
-        Action m_OnGUIHandler;
+        internal Action m_OnGUIHandler;
         ContextType m_ContextType;
         internal bool useOwnerObjectGUIState;
 
