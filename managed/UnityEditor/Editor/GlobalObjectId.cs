@@ -122,17 +122,11 @@ namespace UnityEditor
                     return cached;
                 }
             }
-            try
-            {
-                var kind = AssetDatabaseRuntime.Info(guid)?.Kind;
-                int type = kind == "yaml" || kind == "prefab" ? 3 : 1;
-                if (cacheable) s_AssetTypeCache[guid] = type;
-                return type;
-            }
-            catch (Exception)
-            {
-                return 3;
-            }
+            if (!AssetDatabaseRuntime.TryInfo(guid, out var info)) return 3;
+            var kind = info?.Kind;
+            int type = kind == "yaml" || kind == "prefab" ? 3 : 1;
+            if (cacheable) s_AssetTypeCache[guid] = type;
+            return type;
         }
 
         public override string ToString() =>

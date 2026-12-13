@@ -319,6 +319,7 @@ namespace UnityEditor
             Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
             Preset.ResetDefaultsCache();
             MonoScript.ResetMetaIconCache(guid);
+            TextureImporter.InvalidateSourceCache(guid);
             if (invalidateArtifactCache && !string.IsNullOrEmpty(guid))
             {
                 ScriptedImporterArtifactCache.InvalidateForReimport(guid);

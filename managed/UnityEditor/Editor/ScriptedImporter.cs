@@ -623,12 +623,26 @@ namespace Unbound.Runtime
         static string s_LastRegistrationProject;
         static string s_LastRegistrationPayload;
         static string s_LastRegistrationReply;
+        static HashSet<string> s_AffectedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static bool MayAffectAsset(string path, string importer, string importerGuid, bool importerOverride)
+        {
+            if (importerOverride || !string.IsNullOrEmpty(importerGuid)
+                || string.Equals(importer, "ScriptedImporter", StringComparison.Ordinal))
+                return true;
+            if (string.IsNullOrEmpty(path)) return false;
+            var ext = System.IO.Path.GetExtension(path);
+            if (string.IsNullOrEmpty(ext)) return false;
+            if (ext[0] == '.') ext = ext.Substring(1);
+            return s_AffectedExtensions.Contains(ext);
+        }
 
         internal static void InvalidateRegistrationCache()
         {
             s_LastRegistrationProject = null;
             s_LastRegistrationPayload = null;
             s_LastRegistrationReply = null;
+            AssetDatabaseRuntime.ClearInfoCache();
         }
 
         internal static void ClearDomainCache()
@@ -764,6 +778,7 @@ namespace Unbound.Runtime
             else
             {
                 Unbound.Editor.EditorSession.InvalidatePlayModeRamCache();
+                AssetDatabaseRuntime.ClearInfoCache();
                 try { reply = Native.Call("scripted-importers", payload); }
                 catch (InvalidOperationException) // No native side (tests).
                 {
@@ -788,12 +803,20 @@ namespace Unbound.Runtime
             s_OverridesByExtension = overrides;
             s_ByOverrideHash = byHash;
             s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
+            var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "uxml", "uss", "tss" };
+            foreach (var ext in byExtension.Keys) affected.Add(ext);
+            foreach (var ext in overrides.Keys) affected.Add(ext);
+            foreach (var ext in selection.Rejected) affected.Add(ext);
+            foreach (var ext in unsupported) affected.Add(ext);
+            s_AffectedExtensions = affected;
             SetNativeDeclared(nativeDeclared);
             // The files the project's opening left without a .meta, whose importer the scripts
             // decide, imported by the engine now (importerpick open/New.*).
             bool hasFound = json.RootElement.TryGetProperty("found", out var found) && found.GetArrayLength() > 0;
             if (hasFound)
                 UnityEditor.AssetDatabase.ApplyFound(found.GetRawText());
+            if (!reusedReply)
+                UnityEditor.AssetDatabase.ReseedRuntimeInfoCacheAfterScriptedRegistration();
             if (!reusedReply && !hasFound)
             {
                 s_LastRegistrationProject = ProjectInfo.ProjectPath;

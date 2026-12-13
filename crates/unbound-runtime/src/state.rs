@@ -131,6 +131,12 @@ pub struct RuntimeState {
     /// Compact source/import headers of cached textures by their `AssetCache` entry key, so
     /// repeated `texture-source` queries avoid re-opening or decompressing texture entries.
     texture_sources: RwLock<HashMap<String, unbound_assets::texture::TextureSourceHeader>>,
+    /// Stamped per-GUID fast cache for `texture-source` queries validated by `(file_stamp,
+    /// meta_stamp, texture_importer_rev, gpu_bc)` so warm queries skip `AssetCache::entry_key`
+    /// hashing and `TextureImporter` cloning altogether.
+    texture_source_by_guid: RwLock<HashMap<Guid, TextureSourceStampEntry>>,
+    /// Monotonic revision bumped whenever `texture_importer` settings change (e.g. build target).
+    texture_importer_rev: AtomicU64,
     /// Parsed `.meta` summaries keyed by `.meta` path and validated by `(mtime_ns, size, ino)`.
     meta_summaries: RwLock<HashMap<PathBuf, (u128, u64, u64, unbound_assets::meta::MetaSummary)>>,
     /// Cached YAML fallback main object file IDs keyed by asset path and `(mtime_ns, size, ino)`.
@@ -619,6 +625,7 @@ impl RuntimeState {
         }
         self.meta_summaries.write_or_recover().clear();
         self.yaml_main_ids.write_or_recover().clear();
+        self.texture_source_by_guid.write_or_recover().clear();
         *self.db_fingerprint.write_or_recover() = None;
     }
 
@@ -829,6 +836,7 @@ impl RuntimeState {
             importer,
             bundle,
             execution_order,
+            info,
         } = unbound_project::assetdb::read_meta_header(&meta);
         let mut guid = guid.with_context(|| format!("{}.meta has no guid", request.path))?;
         let path = request.path.to_ascii_lowercase();
@@ -870,6 +878,7 @@ impl RuntimeState {
                 importer,
                 bundle,
                 execution_order,
+                info,
             },
             conflict,
             own_section,
@@ -1217,6 +1226,8 @@ pub fn initialize_with_db(project: &Project, db: AssetDb) -> Result<&'static Run
             .with_installation(&project.install.data),
         textures: RwLock::new(HashMap::new()),
         texture_sources: RwLock::new(HashMap::new()),
+        texture_source_by_guid: RwLock::new(HashMap::new()),
+        texture_importer_rev: AtomicU64::new(0),
         meta_summaries: RwLock::new(HashMap::new()),
         yaml_main_ids: RwLock::new(HashMap::new()),
         generated: RwLock::new(HashMap::new()),
@@ -1361,10 +1372,180 @@ fn first_file_id_in(text: &str) -> Option<i64> {
         .and_then(|id| id.parse().ok())
 }
 
+#[derive(Clone, Copy)]
+struct TextureSourceStampEntry {
+    file_stamp: (u128, u64, u64),
+    meta_stamp: (u128, u64, u64),
+    importer_rev: u64,
+    compress: bool,
+    header: unbound_assets::texture::TextureSourceHeader,
+}
+
 #[derive(Deserialize)]
-struct AssetInfoRequest {
-    guid: Option<String>,
-    path: Option<String>,
+struct AssetInfoRequest<'a> {
+    #[serde(borrow)]
+    guid: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    path: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn asset_info_json(s: &RuntimeState, request: &str) -> Result<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AssetInfoResponse<'a> {
+        guid: String,
+        path: &'a str,
+        file: &'a Path,
+        kind: &'static str,
+        main_file_id: i64,
+        importer: Option<&'a str>,
+        importer_file_id: i64,
+        listed_kind: &'static str,
+        importer_override: bool,
+        managed: bool,
+    }
+    let r: AssetInfoRequest<'_> = serde_json::from_str(request)?;
+    let db = s.db();
+    let asset = match (r.guid.as_deref(), r.path.as_deref()) {
+        (Some(guid), _) => db.by_guid(Guid::parse(guid).context("bad guid")?),
+        (None, Some(path)) => db.by_path(path),
+        _ => None,
+    }
+    .with_context(|| {
+        format!(
+            "no asset {}",
+            r.guid.as_deref().or(r.path.as_deref()).unwrap_or("")
+        )
+    })?;
+    let summary = (!asset.is_folder).then(|| meta_summary(s, &asset.file));
+    let (kind, importer) = effective_kind_with_summary(s, asset, summary.as_ref());
+    let main = if kind == "yaml" {
+        summary
+            .as_ref()
+            .and_then(|m| m.main_object_file_id)
+            .unwrap_or_else(|| yaml_fallback_main_file_id(s, &asset.file))
+    } else {
+        0
+    };
+    let importer_override = summary.as_ref().is_some_and(|m| m.has_importer_override);
+    let resp = AssetInfoResponse {
+        guid: asset.guid.to_string(),
+        path: &asset.path,
+        file: &asset.file,
+        kind,
+        main_file_id: main,
+        importer: importer.as_ref().map(|(guid, _)| guid.as_str()),
+        importer_file_id: importer.as_ref().map_or(0, |(_, id)| *id),
+        // What the asset is without its ScriptedImporter, and whether its .meta sets an
+        // importer override (the managed side decides whether that importer imports it).
+        listed_kind: listed_kind(asset),
+        importer_override,
+        managed: kind == "plugin" && unbound_project::plugins::is_managed_assembly(&asset.file),
+    };
+    Ok(serde_json::to_string(&resp)?)
+}
+
+fn meta_summary_from_asset(
+    asset: &unbound_project::assetdb::Asset,
+) -> unbound_assets::meta::MetaSummary {
+    let scripted_importer = asset
+        .info
+        .scripted_importer
+        .as_ref()
+        .filter(|(guid, file_id)| unbound_assets::meta::runs_as_scripted_importer(guid, *file_id))
+        .cloned();
+    unbound_assets::meta::MetaSummary {
+        scripted_importer,
+        has_importer_override: asset.info.has_importer_override,
+        importer_override_hash: asset.info.importer_override_hash.clone(),
+        main_object_file_id: asset.info.main_object_file_id,
+    }
+}
+
+fn asset_list_json(s: &RuntimeState) -> Result<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AssetListEntry<'a> {
+        guid: String,
+        path: &'a str,
+        file: &'a Path,
+        kind: &'static str,
+        importer: &'a str,
+        labels: &'a [String],
+        bundle: &'a str,
+        variant: &'a str,
+        effective_kind: &'static str,
+        main_file_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        importer_guid: Option<String>,
+        importer_file_id: i64,
+        importer_override: bool,
+        info_complete: bool,
+    }
+    let db = s.db();
+    let list: Vec<AssetListEntry<'_>> = db
+        .iter()
+        .map(|a| {
+            let summary = (!a.is_folder).then(|| meta_summary_from_asset(a));
+            let (effective_kind, importer_script) =
+                effective_kind_with_summary(s, a, summary.as_ref());
+            let main_file_id = if effective_kind == "yaml" {
+                summary
+                    .as_ref()
+                    .and_then(|m| m.main_object_file_id)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let info_complete =
+                effective_kind != "plugin" && (effective_kind != "yaml" || main_file_id != 0);
+            AssetListEntry {
+                guid: a.guid.to_string(),
+                path: &a.path,
+                file: &a.file,
+                kind: listed_kind(a),
+                importer: asset_importer(a),
+                labels: &a.labels,
+                bundle: &a.bundle.name,
+                variant: &a.bundle.variant,
+                effective_kind,
+                main_file_id,
+                importer_guid: importer_script.as_ref().map(|(g, _)| g.clone()),
+                importer_file_id: importer_script.as_ref().map_or(0, |(_, id)| *id),
+                importer_override: summary.as_ref().is_some_and(|m| m.has_importer_override),
+                info_complete,
+            }
+        })
+        .collect();
+    Ok(serde_json::to_string(&list)?)
+}
+
+fn texture_source_json(s: &RuntimeState, request: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        guid: std::borrow::Cow<'a, str>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TextureSourceResponse {
+        width: u32,
+        height: u32,
+        alpha: bool,
+        imported_width: u32,
+        imported_height: u32,
+        compressed_format: Option<i32>,
+    }
+    let r: Request<'_> = serde_json::from_str(request)?;
+    let header = texture_source_header(s, &r.guid)?;
+    Ok(serde_json::to_string(&TextureSourceResponse {
+        width: header.original_width,
+        height: header.original_height,
+        alpha: header.has_alpha,
+        imported_width: header.width,
+        imported_height: header.height,
+        compressed_format: header.compressed_format,
+    })?)
 }
 
 #[derive(Deserialize)]
@@ -1917,47 +2098,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let r: Request = serde_json::from_str(request)?;
             dispatch_compute_kernel_threads(s, backend().as_ref(), &r.file, &r.kernel, &r.keywords)
         }
-        "asset-info" => {
-            let r: AssetInfoRequest = serde_json::from_str(request)?;
-            let db = s.db();
-            let asset = match (&r.guid, &r.path) {
-                (Some(guid), _) => db.by_guid(Guid::parse(guid).context("bad guid")?),
-                (None, Some(path)) => db.by_path(path),
-                _ => None,
-            }
-            .with_context(|| {
-                format!(
-                    "no asset {}",
-                    r.guid.as_deref().or(r.path.as_deref()).unwrap_or("")
-                )
-            })?;
-            let summary = (!asset.is_folder).then(|| meta_summary(s, &asset.file));
-            let (kind, importer) = effective_kind_with_summary(s, asset, summary.as_ref());
-            let main = if kind == "yaml" {
-                summary
-                    .as_ref()
-                    .and_then(|m| m.main_object_file_id)
-                    .unwrap_or_else(|| yaml_fallback_main_file_id(s, &asset.file))
-            } else {
-                0
-            };
-            let importer_override = summary.as_ref().is_some_and(|m| m.has_importer_override);
-            Ok(json!({
-                "guid": asset.guid.to_string(),
-                "path": asset.path,
-                "file": asset.file,
-                "kind": kind,
-                "mainFileId": main,
-                "importer": importer.as_ref().map(|(guid, _)| guid),
-                "importerFileId": importer.as_ref().map_or(0, |(_, id)| *id),
-                // What the asset is without its ScriptedImporter, and whether its .meta sets an
-                // importer override (the managed side decides whether that importer imports it).
-                "listedKind": listed_kind(asset),
-                "importerOverride": importer_override,
-                "managed": kind == "plugin" && unbound_project::plugins::is_managed_assembly(&asset.file),
-            })
-            .to_string())
-        }
+        "asset-info" => asset_info_json(s, request),
         "resources-find" => {
             let r: ResourcesRequest = serde_json::from_str(request)?;
             let key = r.path.to_lowercase();
@@ -2083,25 +2224,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             });
             Ok(answer.to_string())
         }
-        "asset-list" => {
-            // Every asset: what AssetDatabase.GetAllAssetPaths and FindAssets search.
-            let list: Vec<_> = s
-                .db()
-                .iter()
-                .map(|a| {
-                    json!({
-                        "guid": a.guid.to_string(),
-                        "path": a.path,
-                        "kind": listed_kind(a),
-                        "importer": asset_importer(a),
-                        "labels": a.labels,
-                        "bundle": a.bundle.name,
-                        "variant": a.bundle.variant,
-                    })
-                })
-                .collect();
-            Ok(serde_json::Value::Array(list).to_string())
-        }
+        "asset-list" => asset_list_json(s),
         "asset-script" => {
             // The script GUID of a YAML asset's first MonoBehaviour (a ScriptableObject's class).
             // Stream line-by-line so multi-MB YAML or binary `.asset` files stop on the header
@@ -2343,21 +2466,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             // What an imported texture's source image is: its size before scaling and whether
             // some pixel is not opaque (TextureImporter.GetSourceTextureWidthAndHeight and
             // DoesSourceTextureHaveAlpha), and the imported size.
-            #[derive(Deserialize)]
-            struct Request {
-                guid: String,
-            }
-            let r: Request = serde_json::from_str(request)?;
-            let header = texture_source_header(s, &r.guid)?;
-            Ok(json!({
-                "width": header.original_width,
-                "height": header.original_height,
-                "alpha": header.has_alpha,
-                "importedWidth": header.width,
-                "importedHeight": header.height,
-                "compressedFormat": header.compressed_format,
-            })
-            .to_string())
+            texture_source_json(s, request)
         }
         "texture-raw" => {
             // An imported block-compressed texture's mip chain as stored (none for others).
@@ -2497,12 +2606,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             ensure_play_mode_atlases(s, &all_guids);
             let guard = s.atlases.read_or_recover();
             let json = match guard.as_ref() {
-                Some(set) => crate::sprite_atlases::to_json(set),
-                None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
+                Some(set) => crate::sprite_atlases::to_json_string(set),
+                None => crate::sprite_atlases::to_json_string(
+                    &crate::sprite_atlases::AtlasSet::default(),
+                ),
             };
-            Ok(json.to_string())
+            Ok(json)
         }
-        "sprite-atlases-index" => Ok(with_atlas_index(s, crate::sprite_atlases::index_to_json).to_string()),
+        "sprite-atlases-index" => Ok(with_atlas_index(
+            s,
+            crate::sprite_atlases::index_to_json_string,
+        )),
         "sprite-atlases-ensure" => {
             #[derive(Deserialize)]
             struct Request {
@@ -2515,10 +2629,12 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             ensure_play_mode_atlases(s, &target_guids);
             let guard = s.atlases.read_or_recover();
             let json = match guard.as_ref() {
-                Some(set) => crate::sprite_atlases::to_json_subset(set, &requested),
-                None => crate::sprite_atlases::to_json(&crate::sprite_atlases::AtlasSet::default()),
+                Some(set) => crate::sprite_atlases::to_json_subset_string(set, &requested),
+                None => crate::sprite_atlases::to_json_string(
+                    &crate::sprite_atlases::AtlasSet::default(),
+                ),
             };
-            Ok(json.to_string())
+            Ok(json)
         }
         "sprite-atlases-pack" => {
             #[derive(Deserialize)]
@@ -2536,7 +2652,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 &texture_importer(s),
                 &s.imports,
             );
-            let json = crate::sprite_atlases::to_json(&packed).to_string();
+            let json = crate::sprite_atlases::to_json_string(&packed);
             let mut guard = s.atlases.write_or_recover();
             guard
                 .get_or_insert_with(crate::sprite_atlases::AtlasSet::default)
@@ -6731,6 +6847,9 @@ pub fn set_build_target(
     textures.build_target = target.to_string();
     textures.normal_maps_xyz = normal_maps_xyz;
     textures.lighting = lighting;
+    drop(textures);
+    state().texture_importer_rev.fetch_add(1, Ordering::AcqRel);
+    state().texture_source_by_guid.write_or_recover().clear();
 }
 
 /// A downloaded audio file of the Unity `AudioType` `audio_type` decoded into a mixer clip handle
@@ -7332,28 +7451,59 @@ fn texture_source_header(
     let guid = Guid::parse(key).context("bad guid")?;
     let db = s.db();
     let asset = db.by_guid(guid).context("no such asset")?;
-    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+    let mut meta_os = asset.file.as_os_str().to_owned();
+    meta_os.push(".meta");
+    let meta = PathBuf::from(meta_os);
     note_guid_only_texture(s, asset, &meta);
+    let importer_rev = s.texture_importer_rev.load(Ordering::Acquire);
+    let compress = GPU_BC.load(Ordering::Relaxed);
+    let stamps = file_stamp(&asset.file)
+        .filter(|st| st.0 != 0)
+        .zip(file_stamp(&meta).filter(|st| st.0 != 0));
+    if let Some((f_stamp, m_stamp)) = stamps
+        && let Some(entry) = s.texture_source_by_guid.read_or_recover().get(&guid)
+        && entry.file_stamp == f_stamp
+        && entry.meta_stamp == m_stamp
+        && entry.importer_rev == importer_rev
+        && entry.compress == compress
+    {
+        return Ok(entry.header);
+    }
     let importer = texture_importer(s);
     let cache_key = s.imports.entry_key(&importer, &asset.file, &meta)?;
-    if let Some(header) = s.texture_sources.read_or_recover().get(&cache_key).copied() {
-        return Ok(header);
-    }
-    let header = match s
-        .imports
-        .read_header::<TextureSourceHeader>(TextureImporter::KIND, &cache_key)
+    let header = if let Some(header) = s.texture_sources.read_or_recover().get(&cache_key).copied()
     {
-        Some(header) => header,
-        None => {
-            let texture = s
-                .imports
-                .get_or_import_shallow(&importer, &asset.file, &meta)?;
-            TextureSourceHeader::from_texture(&texture)
-        }
+        header
+    } else {
+        let header = match s
+            .imports
+            .read_header::<TextureSourceHeader>(TextureImporter::KIND, &cache_key)
+        {
+            Some(header) => header,
+            None => {
+                let texture = s
+                    .imports
+                    .get_or_import_shallow(&importer, &asset.file, &meta)?;
+                TextureSourceHeader::from_texture(&texture)
+            }
+        };
+        s.texture_sources
+            .write_or_recover()
+            .insert(cache_key, header);
+        header
     };
-    s.texture_sources
-        .write_or_recover()
-        .insert(cache_key, header);
+    if let Some((f_stamp, m_stamp)) = stamps {
+        s.texture_source_by_guid.write_or_recover().insert(
+            guid,
+            TextureSourceStampEntry {
+                file_stamp: f_stamp,
+                meta_stamp: m_stamp,
+                importer_rev,
+                compress,
+                header,
+            },
+        );
+    }
     Ok(header)
 }
 
@@ -7763,6 +7913,7 @@ mod tests {
             importer: Some("ScriptedImporter".into()),
             bundle: Default::default(),
             execution_order: 0,
+            info: Default::default(),
         };
         // Unbound does not run a precompiled importer as a scripted import of its own, yet the
         // override is set.
@@ -8521,6 +8672,7 @@ mod tests {
             importer: importer.map(str::to_string),
             bundle: Default::default(),
             execution_order: 0,
+            info: Default::default(),
         };
         // A native-format kind the list does not know (a package's preset library).
         let colors = asset(
@@ -8849,6 +9001,8 @@ mod tests {
             model_importer: unbound_assets::ModelImporter::default(),
             textures: RwLock::new(HashMap::new()),
             texture_sources: RwLock::new(HashMap::new()),
+            texture_source_by_guid: RwLock::new(HashMap::new()),
+            texture_importer_rev: AtomicU64::new(0),
             meta_summaries: RwLock::new(HashMap::new()),
             yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
@@ -9859,6 +10013,7 @@ mod tests {
                 importer: None,
                 bundle: Default::default(),
                 execution_order: 0,
+                info: Default::default(),
             });
         });
         assert_ne!(fp_before, state.db_fingerprint());
@@ -9897,6 +10052,7 @@ mod tests {
                 importer: None,
                 bundle: Default::default(),
                 execution_order: 0,
+                info: Default::default(),
             });
             db.insert(unbound_project::assetdb::Asset {
                 guid: mask_guid,
@@ -9907,6 +10063,7 @@ mod tests {
                 importer: None,
                 bundle: Default::default(),
                 execution_order: 0,
+                info: Default::default(),
             });
         });
         let entry_key = state
@@ -10227,6 +10384,8 @@ mod tests {
             model_importer: unbound_assets::ModelImporter::default(),
             textures: RwLock::new(HashMap::new()),
             texture_sources: RwLock::new(HashMap::new()),
+            texture_source_by_guid: RwLock::new(HashMap::new()),
+            texture_importer_rev: AtomicU64::new(0),
             meta_summaries: RwLock::new(HashMap::new()),
             yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
@@ -10375,5 +10534,127 @@ mod tests {
             Some(u64::from(crc ^ 1))
         );
         assert_eq!(mm["crcMismatch"]["actual"].as_u64(), Some(u64::from(crc)));
+    }
+
+    #[test]
+    fn asset_info_and_texture_source_fast_paths_hit_and_invalidate_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-o084-state-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let mat = assets.join("Test \"Quoted\".mat");
+        let mat_meta = assets.join("Test \"Quoted\".mat.meta");
+        std::fs::write(
+            &mat,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: M\n",
+        )
+        .unwrap();
+        let g_mat = "11111111111111111111111111111112";
+        std::fs::write(
+            &mat_meta,
+            format!("fileFormatVersion: 2\nguid: {g_mat}\nNativeFormatImporter:\n  mainObjectFileID: 2100000\n"),
+        )
+        .unwrap();
+
+        // Build a tiny 4x4 uncompressed TGA texture.
+        let write_tga = |path: &Path, w: u16, h: u16, alpha: u8| {
+            let mut bytes = Vec::with_capacity(18 + w as usize * h as usize * 4);
+            bytes.extend_from_slice(&[
+                0,
+                0,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                (w & 0xff) as u8,
+                (w >> 8) as u8,
+                (h & 0xff) as u8,
+                (h >> 8) as u8,
+                32,
+                8,
+            ]);
+            for _ in 0..(w as usize * h as usize) {
+                bytes.extend_from_slice(&[0, 128, 255, alpha]);
+            }
+            std::fs::write(path, bytes).unwrap();
+        };
+        let tex = assets.join("Icon.tga");
+        let tex_meta = assets.join("Icon.tga.meta");
+        let g_tex = "22222222222222222222222222222223";
+        write_tga(&tex, 4, 8, 255);
+        std::fs::write(
+            &tex_meta,
+            format!("fileFormatVersion: 2\nguid: {g_tex}\nTextureImporter:\n  maxTextureSize: 2048\n  npotScale: 0\n  textureCompression: 0\n"),
+        )
+        .unwrap();
+
+        let state = test_runtime_state(&dir, false);
+
+        // 1. asset-info by GUID & escaped path via Cow<'_, str>.
+        let info_by_guid: serde_json::Value = serde_json::from_str(
+            &super::asset_info_json(&state, &format!("{{\"guid\":\"{g_mat}\"}}")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info_by_guid["guid"].as_str(), Some(g_mat));
+        assert_eq!(info_by_guid["kind"].as_str(), Some("yaml"));
+        assert_eq!(info_by_guid["mainFileId"].as_i64(), Some(2100000));
+
+        let escaped_req = serde_json::json!({ "path": "Assets/Test \"Quoted\".mat" }).to_string();
+        let info_by_path: serde_json::Value =
+            serde_json::from_str(&super::asset_info_json(&state, &escaped_req).unwrap()).unwrap();
+        assert_eq!(info_by_path["guid"].as_str(), Some(g_mat));
+
+        let err = super::asset_info_json(&state, "{\"guid\":\"99999999999999999999999999999999\"}")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no asset"));
+
+        // 2. texture-source populates stamped per-GUID fast cache and serves warm hits.
+        let tex_req = format!("{{\"guid\":\"{g_tex}\"}}");
+        let src1: serde_json::Value =
+            serde_json::from_str(&super::texture_source_json(&state, &tex_req).unwrap()).unwrap();
+        assert_eq!(src1["width"].as_u64(), Some(4));
+        assert_eq!(src1["height"].as_u64(), Some(8));
+        assert_eq!(src1["alpha"].as_bool(), Some(false));
+        assert!(
+            state
+                .texture_source_by_guid
+                .read_or_recover()
+                .contains_key(&Guid::parse(g_tex).unwrap())
+        );
+
+        let src1_warm: serde_json::Value =
+            serde_json::from_str(&super::texture_source_json(&state, &tex_req).unwrap()).unwrap();
+        assert_eq!(src1, src1_warm);
+
+        // 3. Control: editing source texture size/alpha invalidates stamped cache automatically.
+        write_tga(&tex, 16, 12, 128);
+        let src2: serde_json::Value =
+            serde_json::from_str(&super::texture_source_json(&state, &tex_req).unwrap()).unwrap();
+        assert_eq!(src2["width"].as_u64(), Some(16));
+        assert_eq!(src2["height"].as_u64(), Some(12));
+        assert_eq!(src2["alpha"].as_bool(), Some(true));
+
+        // 4. Control: update_db clears texture_source_by_guid and bumping texture_importer_rev
+        // invalidates cached entries.
+        assert!(!state.texture_source_by_guid.read_or_recover().is_empty());
+        state.update_db(false, |_| {});
+        assert!(state.texture_source_by_guid.read_or_recover().is_empty());
+
+        let _ = super::texture_source_json(&state, &tex_req).unwrap();
+        assert!(!state.texture_source_by_guid.read_or_recover().is_empty());
+        state.texture_importer_rev.fetch_add(1, Ordering::AcqRel);
+        let src3: serde_json::Value =
+            serde_json::from_str(&super::texture_source_json(&state, &tex_req).unwrap()).unwrap();
+        assert_eq!(src3["width"].as_u64(), Some(16));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

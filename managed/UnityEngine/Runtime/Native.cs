@@ -53,6 +53,7 @@ namespace Unbound.Runtime
             s_Api = *api;
             s_Ready = true;
             GfxStream.ResetSessionStrings();
+            AssetDatabaseRuntime.ClearInfoCache();
             if (s_Api.JobsApi != null) Jobs.JobSystem.Install(s_Api.JobsApi());
             if (s_Api.WorldApi != null) TransformWorldNative.Install(s_Api.WorldApi());
             // Scene and prefab instances of ScriptedImporter prefabs expand from documents this writes.
@@ -125,13 +126,28 @@ namespace Unbound.Runtime
 
         static string CallCore(delegate* unmanaged<byte*, int, byte*, int, NativeBuffer*, int> call, string method, string request)
         {
-            var m = Encoding.UTF8.GetBytes(method);
-            var r = Encoding.UTF8.GetBytes(request ?? "");
+            request ??= "";
+            int mMax = Encoding.UTF8.GetMaxByteCount(method.Length);
+            int rMax = Encoding.UTF8.GetMaxByteCount(request.Length);
+            byte[] mRented = null;
+            byte[] rRented = null;
+            Span<byte> mBuf = mMax <= 128 ? stackalloc byte[128] : (mRented = System.Buffers.ArrayPool<byte>.Shared.Rent(mMax));
+            Span<byte> rBuf = rMax <= 1024 ? stackalloc byte[1024] : (rRented = System.Buffers.ArrayPool<byte>.Shared.Rent(rMax));
+            int mLen = Encoding.UTF8.GetBytes(method, mBuf);
+            int rLen = Encoding.UTF8.GetBytes(request, rBuf);
             NativeBuffer response;
             int status;
-            fixed (byte* mp = m)
-            fixed (byte* rp = r)
-                status = call(mp, m.Length, rp, r.Length, &response);
+            try
+            {
+                fixed (byte* mp = mBuf)
+                fixed (byte* rp = rBuf)
+                    status = call(mp, mLen, rp, rLen, &response);
+            }
+            finally
+            {
+                if (mRented != null) System.Buffers.ArrayPool<byte>.Shared.Return(mRented);
+                if (rRented != null) System.Buffers.ArrayPool<byte>.Shared.Return(rRented);
+            }
             try
             {
                 var text = response.Length == 0 ? "" : Encoding.UTF8.GetString(response.Data, (int)response.Length);

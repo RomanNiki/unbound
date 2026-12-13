@@ -1446,13 +1446,9 @@ namespace Unbound.Runtime
                     if (Native.IsReady)
                     {
                         authoritativeAbsent = true;
-                        try
-                        {
-                            var info = AssetDatabaseRuntime.InfoByPath(normalized);
-                            if (info != null && !string.IsNullOrEmpty(info.File) && File.Exists(info.File))
-                                found = Path.GetFullPath(info.File);
-                        }
-                        catch (Exception) { }
+                        if (AssetDatabaseRuntime.TryInfoByPath(normalized, out var info)
+                            && info != null && !string.IsNullOrEmpty(info.File) && File.Exists(info.File))
+                            found = Path.GetFullPath(info.File);
                     }
                     else
                     {
@@ -1487,10 +1483,7 @@ namespace Unbound.Runtime
                 if (m_AssetInfoByGuid.TryGetValue(guid, out var cached)) return cached;
                 AssetDatabaseRuntime.AssetInfo info = null;
                 if (AssetDatabaseRuntime.InfoOverride != null || Native.IsReady)
-                {
-                    try { info = AssetDatabaseRuntime.Info(guid); }
-                    catch (Exception) { }
-                }
+                    AssetDatabaseRuntime.TryInfo(guid, out info);
                 m_AssetInfoByGuid[guid] = info;
                 return info;
             }

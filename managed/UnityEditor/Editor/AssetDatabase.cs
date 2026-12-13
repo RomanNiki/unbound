@@ -22,6 +22,7 @@ namespace UnityEditor
         {
             public string Guid { get; set; }
             public string Path { get; set; }
+            public string File { get; set; }
             public string Kind { get; set; }
             /// <summary>The importer the Editor gives the asset by its path.</summary>
             public string Importer { get; set; }
@@ -29,6 +30,12 @@ namespace UnityEditor
             /// <summary>The AssetBundle name and variant its .meta gives it, in lower case.</summary>
             public string Bundle { get; set; }
             public string Variant { get; set; }
+            public string EffectiveKind { get; set; }
+            public long MainFileId { get; set; }
+            public string ImporterGuid { get; set; }
+            public long ImporterFileId { get; set; }
+            public bool ImporterOverride { get; set; }
+            public bool InfoComplete { get; set; }
         }
 
         static List<Entry> s_Entries;
@@ -258,16 +265,63 @@ namespace UnityEditor
             s_Entries = JsonSerializer.Deserialize<List<Entry>>(json, s_Json) ?? new List<Entry>();
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            bool hasNativeInfo = false;
             foreach (var e in s_Entries)
             {
                 s_ByGuid[e.Guid] = e;
                 s_ByPath[e.Path] = e;
+                if (!hasNativeInfo && !string.IsNullOrEmpty(e.File)) hasNativeInfo = true;
                 // An asset listed anew, or whose name changed since, brings its name (AssetBundle names).
                 Entry was = null;
                 previous?.TryGetValue(e.Path, out was);
                 BundleListed(e, was);
             }
+            if (hasNativeInfo && AssetDatabaseRuntime.InfoOverride == null)
+                SeedRuntimeInfoCache(respectScriptedFilter: false);
             BumpPathTableVersion();
+        }
+
+        internal static void ReseedRuntimeInfoCacheAfterScriptedRegistration()
+        {
+            if (s_Entries == null || AssetDatabaseRuntime.InfoOverride != null) return;
+            bool hasNativeInfo = false;
+            for (int i = 0; i < s_Entries.Count; i++)
+                if (!string.IsNullOrEmpty(s_Entries[i].File)) { hasNativeInfo = true; break; }
+            if (hasNativeInfo) SeedRuntimeInfoCache(respectScriptedFilter: true);
+        }
+
+        static void SeedRuntimeInfoCache(bool respectScriptedFilter)
+        {
+            AssetDatabaseRuntime.SeedFromAssetList(s_Entries.Count, add =>
+            {
+                for (int i = 0; i < s_Entries.Count; i++)
+                {
+                    var e = s_Entries[i];
+                    if (string.IsNullOrEmpty(e.Guid)) continue;
+                    bool affectedByScripted = respectScriptedFilter
+                        && ScriptedImports.MayAffectAsset(e.Path, e.Importer, e.ImporterGuid, e.ImporterOverride);
+                    if (!affectedByScripted && e.InfoComplete && !string.IsNullOrEmpty(e.File))
+                    {
+                        add(e.Guid, new AssetDatabaseRuntime.AssetInfo
+                        {
+                            Guid = e.Guid,
+                            Path = e.Path,
+                            File = e.File,
+                            Kind = e.EffectiveKind ?? e.Kind,
+                            MainFileId = e.MainFileId,
+                            Importer = e.ImporterGuid,
+                            ImporterFileId = e.ImporterFileId,
+                            Managed = false,
+                            ListedKind = e.Kind,
+                            ImporterOverride = e.ImporterOverride,
+                        }, true);
+                    }
+                    else
+                    {
+                        add(e.Guid, null, false);
+                    }
+                }
+            });
         }
 
         static long s_AssetChangeGeneration = 1;
@@ -286,6 +340,8 @@ namespace UnityEditor
             s_DependencyHashes.Clear();
             ScriptedImports.InvalidateRegistrationCache();
             ScriptedImporterArtifactCache.ClearSessionMemo();
+            AssetDatabaseRuntime.ClearInfoCache();
+            TextureImporter.InvalidateSourceCache(null);
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             EditorSession.InvalidatePlayModeRamCache();
         }

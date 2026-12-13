@@ -98,9 +98,7 @@ namespace UnityEditor
             var guid = GuidOf(assetObject);
             if (guid == null) return PrefabAssetType.NotAPrefab;
             if (s_Kinds.TryGetValue(guid, out var kind)) return kind;
-            AssetDatabaseRuntime.AssetInfo info;
-            try { info = AssetDatabaseRuntime.Info(guid); }
-            catch (Exception) { return PrefabAssetType.NotAPrefab; }
+            if (!AssetDatabaseRuntime.TryInfo(guid, out var info)) return PrefabAssetType.NotAPrefab;
             // A SpeedTree 8 tree is a model too (tests/projects/speedtree8 prefabType).
             if (info?.Kind == "model" || info?.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind) kind = PrefabAssetType.Model;
             else
@@ -118,8 +116,7 @@ namespace UnityEditor
             if (s_Kinds.ContainsKey(guid)) return true;
             if (AssetDatabaseRuntime.LoadedOrNull(guid) is LoadedFile loaded && loaded.MainObject != null && !loaded.MainObject.m_Destroyed) return true;
             if (AssetDatabaseRuntime.InfoOverride == null && AssetDatabase.Lists(guid)) return true;
-            try { return AssetDatabaseRuntime.Info(guid)?.Path is string path && path.Length > 0; }
-            catch (Exception) { return false; }
+            return AssetDatabaseRuntime.TryInfo(guid, out var info) && info?.Path is string path && path.Length > 0;
         }
 
         /// <summary>An instance whose prefab is gone.</summary>

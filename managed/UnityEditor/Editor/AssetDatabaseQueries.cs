@@ -325,8 +325,11 @@ namespace UnityEditor
             // given it, too); the asset is not imported again.
             Entry header = null;
             if (written && Native.IsReady)
+            {
                 header = System.Text.Json.JsonSerializer.Deserialize<Entry>(
                     Native.Call("asset-header", System.Text.Json.JsonSerializer.Serialize(new { path })), s_Json);
+                AssetDatabaseRuntime.InvalidateInfo(null, path);
+            }
             if (s_ByPath.TryGetValue(path, out var entry))
             {
                 if (header != null)

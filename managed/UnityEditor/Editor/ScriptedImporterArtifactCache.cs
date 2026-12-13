@@ -660,8 +660,7 @@ namespace Unbound.Runtime
                 return false;
             }
             if (!Native.IsReady) return false;
-            try { depInfo = AssetDatabaseRuntime.Info(depGuid); }
-            catch (Exception) { return false; }
+            if (!AssetDatabaseRuntime.TryInfo(depGuid, out depInfo)) return false;
             if (depInfo == null || depInfo.Kind != "scripted") return false;
             if (!ScriptedImports.ImportsAsset(depInfo.Importer, depInfo.ImporterFileId, depInfo.Path, depInfo.ImporterOverride))
                 return false;

@@ -190,9 +190,7 @@ namespace Unbound.Runtime
 
         internal static bool ReloadShader(Shader shader, string guid)
         {
-            AssetDatabaseRuntime.AssetInfo info;
-            try { info = AssetDatabaseRuntime.Info(guid); }
-            catch (Exception) { return false; }
+            if (!AssetDatabaseRuntime.TryInfo(guid, out var info)) return false;
             if (info == null || string.IsNullOrEmpty(info.File) || !System.IO.File.Exists(info.File)) return false;
             var oldName = shader.m_Name;
             ApplyShaderImport(shader, info);

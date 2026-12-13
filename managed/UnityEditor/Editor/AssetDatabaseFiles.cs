@@ -121,11 +121,16 @@ namespace UnityEditor
                     continue;
                 }
                 SayConflict(list[i].Path, asset);
+                AssetDatabaseRuntime.InvalidateInfo(guids[i], list[i].Path);
+                if (!string.IsNullOrEmpty(asset?.Removed)) AssetDatabaseRuntime.InvalidateInfo(asset.Removed, list[i].Path);
+                TextureImporter.InvalidateSourceCache(guids[i]);
+                if (!string.IsNullOrEmpty(asset?.Removed)) TextureImporter.InvalidateSourceCache(asset.Removed);
                 if (relist) Relist(list[i].Path, asset);
                 if (!string.IsNullOrEmpty(guids[i])) SessionImports.Imported(list[i].Path);
                 if (asset?.NewMeta == true && !list[i].Baked) newMetas.Add(list[i].Path);
             }
             if (!relist) Invalidate();
+            else if (list.Count > 0) AssetDatabaseRuntime.InvalidateMissingInfo();
             if (list.Count > 0)
             {
                 UnityEditor.Presets.Preset.ResetDefaultsCache();
@@ -413,6 +418,8 @@ namespace UnityEditor
                 Invalidate();
                 return;
             }
+            AssetDatabaseRuntime.ClearInfoCache();
+            TextureImporter.InvalidateSourceCache(null);
             ApplyRefresh(Native.Call("asset-refresh", "{}"));
             ReimportChanged(ProjectImports.ChangedSinceSeen());
         }
@@ -544,6 +551,10 @@ namespace UnityEditor
                     continue;
                 }
                 SayConflict(change.Path, change);
+                AssetDatabaseRuntime.InvalidateInfo(change.Guid, change.Path);
+                if (!string.IsNullOrEmpty(change.Removed)) AssetDatabaseRuntime.InvalidateInfo(change.Removed, change.Path);
+                TextureImporter.InvalidateSourceCache(change.Guid);
+                if (!string.IsNullOrEmpty(change.Removed)) TextureImporter.InvalidateSourceCache(change.Removed);
                 // What the session imports is not imported again at the next start.
                 ProjectImports.Wrote(change.Path);
                 // An asset gone from disk is remembered as deleted (tests/projects/projectwrites 07.outside).
@@ -567,6 +578,7 @@ namespace UnityEditor
                 if (changes.Length <= RelistLimit) Relist(change.Path, change);
             }
             if (changes.Length > RelistLimit) Invalidate();
+            else if (changes.Length > 0) AssetDatabaseRuntime.InvalidateMissingInfo();
             if (changes.Length > 0)
             {
                 UnityEditor.Presets.Preset.ResetDefaultsCache();

@@ -879,10 +879,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(assetPath) || !assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) return null;
             if (assetPath.StartsWith("Assets/", StringComparison.Ordinal)) return Path.Combine(ProjectInfo.ProjectPath, assetPath);
             if (Native.IsReady)
-            {
-                try { return AssetDatabaseRuntime.Info(guid)?.File; }
-                catch (Exception e) when (e is InvalidOperationException || e is System.Text.Json.JsonException) { return null; }
-            }
+                return AssetDatabaseRuntime.TryInfo(guid, out var info) ? info?.File : null;
             return Path.Combine(ProjectInfo.ProjectPath, assetPath);
         }
 

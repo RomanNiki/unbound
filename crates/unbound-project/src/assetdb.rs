@@ -23,6 +23,22 @@ pub struct Asset {
     pub bundle: Bundle,
     /// `MonoImporter.executionOrder` for script assets (`0` otherwise).
     pub execution_order: i64,
+    /// Metadata fields parsed from the asset's `.meta` for `asset-list` / `asset-info`.
+    pub info: MetaInfoFields,
+}
+
+/// Summary fields parsed from a `.meta` file during `AssetDb` scanning so `asset-list` can
+/// populate `asset-info` metadata without re-reading every `.meta` file from disk.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MetaInfoFields {
+    /// Raw `(guid, file_id)` from a `ScriptedImporter:` section's `script:` reference, if present.
+    pub scripted_importer: Option<(String, i64)>,
+    /// Whether the `.meta` declares an `importerOverride:` section.
+    pub has_importer_override: bool,
+    /// Lowercase 32-hex `scriptedImporterType.Hash` when `nativeImporterType == 2089858483`.
+    pub importer_override_hash: Option<String>,
+    /// `NativeFormatImporter.mainObjectFileID` when present and neither `0` nor `-1`.
+    pub main_object_file_id: Option<i64>,
 }
 
 /// An asset's AssetBundle name and variant, in lower case as the Editor holds them ("" for none).
@@ -32,8 +48,8 @@ pub struct Bundle {
     pub variant: String,
 }
 
-/// What `AssetDb` reads of a `.meta`: its GUID, labels, importer section, AssetBundle name and
-/// script execution order.
+/// What `AssetDb` reads of a `.meta`: its GUID, labels, importer section, AssetBundle name,
+/// script execution order, and summary fields for `asset-info`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MetaHeader {
     pub guid: Option<Guid>,
@@ -41,6 +57,7 @@ pub struct MetaHeader {
     pub importer: Option<String>,
     pub bundle: Bundle,
     pub execution_order: i64,
+    pub info: MetaInfoFields,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -64,8 +81,8 @@ const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 const ASSET_META_CACHE_MAGIC: &[u8; 4] = b"UAMC";
 /// Bump whenever [`MetaHeader`] or [`authored_meta_guid_from_text`] parsing semantics change.
-const ASSET_META_CACHE_VERSION: u32 = 1;
-const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v1.bin";
+const ASSET_META_CACHE_VERSION: u32 = 2;
+const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v2.bin";
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedMetaHeader {
@@ -196,6 +213,26 @@ fn encode_meta_cache(recorded_at_ns: u128, entries: &HashMap<String, CachedMetaH
         push_str(&mut out, &entry.header.bundle.name);
         push_str(&mut out, &entry.header.bundle.variant);
         out.extend_from_slice(&entry.header.execution_order.to_le_bytes());
+        match &entry.header.info.scripted_importer {
+            Some((guid, file_id)) => {
+                out.push(1);
+                push_str(&mut out, guid);
+                out.extend_from_slice(&file_id.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        out.push(u8::from(entry.header.info.has_importer_override));
+        push_opt_str(
+            &mut out,
+            entry.header.info.importer_override_hash.as_deref(),
+        );
+        match entry.header.info.main_object_file_id {
+            Some(id) => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            None => out.push(0),
+        }
         push_opt_guid(&mut out, entry.authored_guid);
     }
     out
@@ -277,6 +314,22 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
         let bundle_name = read_str(&mut bytes)?;
         let bundle_variant = read_str(&mut bytes)?;
         let execution_order = read_i64(&mut bytes)?;
+        let scripted_importer = match read_u8(&mut bytes)? {
+            0 => None,
+            1 => Some((read_str(&mut bytes)?, read_i64(&mut bytes)?)),
+            _ => return None,
+        };
+        let has_importer_override = match read_u8(&mut bytes)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let importer_override_hash = read_opt_str(&mut bytes)?;
+        let main_object_file_id = match read_u8(&mut bytes)? {
+            0 => None,
+            1 => Some(read_i64(&mut bytes)?),
+            _ => return None,
+        };
         let authored_guid = read_opt_guid(&mut bytes)?;
         entries.insert(
             key,
@@ -293,6 +346,12 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
                         variant: bundle_variant,
                     },
                     execution_order,
+                    info: MetaInfoFields {
+                        scripted_importer,
+                        has_importer_override,
+                        importer_override_hash,
+                        main_object_file_id,
+                    },
                 },
                 authored_guid,
             },
@@ -648,6 +707,7 @@ impl AssetDb {
                 importer: Some("DefaultImporter".to_string()),
                 bundle: Bundle::default(),
                 execution_order: 0,
+                info: MetaInfoFields::default(),
             });
         }
         // So is each package's root folder (GetAllAssetPaths lists it, it loads as a folder),
@@ -666,6 +726,7 @@ impl AssetDb {
                     importer: Some("DefaultImporter".to_string()),
                     bundle: Bundle::default(),
                     execution_order: 0,
+                    info: MetaInfoFields::default(),
                 });
             }
         }
@@ -676,6 +737,7 @@ impl AssetDb {
                 importer,
                 bundle,
                 execution_order,
+                info,
             } = header;
             let Some(guid) = guid else {
                 db.problems.push(format!("{path}: .meta has no guid"));
@@ -703,6 +765,7 @@ impl AssetDb {
                 importer,
                 bundle,
                 execution_order,
+                info,
             });
             db.meta_stamps.push(stamp);
         }
@@ -760,6 +823,7 @@ impl AssetDb {
         asset.importer = header.importer;
         asset.bundle = header.bundle;
         asset.execution_order = header.execution_order;
+        asset.info = header.info;
         let stamp = meta_stamp_for_asset(asset);
         if let Some(slot) = self.meta_stamps.get_mut(i) {
             *slot = stamp;
@@ -896,6 +960,7 @@ pub(crate) fn read_meta_header_from_text(meta: &Path, text: &str) -> MetaHeader 
                         importer,
                         bundle: Bundle::default(),
                         execution_order: 0,
+                        info: parse_meta_info_fields(text),
                     };
                 }
                 let (guid, labels) = meta_header(&value);
@@ -910,6 +975,7 @@ pub(crate) fn read_meta_header_from_text(meta: &Path, text: &str) -> MetaHeader 
                     importer: importer_section(text),
                     bundle: bundle(text),
                     execution_order,
+                    info: parse_meta_info_fields(text),
                 };
             }
             Err(err) => {
@@ -934,7 +1000,90 @@ pub(crate) fn read_meta_header_from_text(meta: &Path, text: &str) -> MetaHeader 
         importer,
         bundle: bundle(text),
         execution_order,
+        info: parse_meta_info_fields(text),
     }
+}
+
+/// Extracts `MetaInfoFields` from a `.meta` file in a single linear pass, matching
+/// `unbound_assets::meta::parse_summary` (raw `ScriptedImporter` script ref without filtering).
+fn parse_meta_info_fields(meta: &str) -> MetaInfoFields {
+    const SCRIPTED_IMPORTER_CLASS_ID: i64 = 2089858483;
+    let mut info = MetaInfoFields::default();
+    let mut section: u8 = 0; // 1 = ScriptedImporter, 2 = NativeFormatImporter, 3 = importerOverride
+    let mut override_native: Option<i64> = None;
+    let mut override_hash: Option<String> = None;
+    for raw in meta.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !line.starts_with(' ') {
+            if section == 3 && override_native == Some(SCRIPTED_IMPORTER_CLASS_ID) {
+                if let Some(h) = override_hash.take() {
+                    info.importer_override_hash = Some(h);
+                }
+            }
+            override_native = None;
+            override_hash = None;
+            let trimmed_end = line.trim_end();
+            if line == "ScriptedImporter:" {
+                section = 1;
+            } else if line == "NativeFormatImporter:" {
+                section = 2;
+            } else if trimmed_end == "importerOverride:" {
+                info.has_importer_override = true;
+                section = 3;
+            } else {
+                section = 0;
+            }
+            continue;
+        }
+        match section {
+            1 => {
+                if info.scripted_importer.is_none()
+                    && let Some(fields) = line.strip_prefix("  script: {")
+                {
+                    let mut guid: Option<&str> = None;
+                    let mut file_id: Option<i64> = None;
+                    for part in fields.split([',', '}']) {
+                        let p = part.trim();
+                        if let Some(v) = p.strip_prefix("guid:") {
+                            guid = Some(v.trim());
+                        } else if let Some(v) = p.strip_prefix("fileID:") {
+                            file_id = v.trim().parse().ok();
+                        }
+                    }
+                    if let (Some(g), Some(id)) = (guid, file_id) {
+                        info.scripted_importer = Some((g.to_string(), id));
+                    }
+                }
+            }
+            2 => {
+                if info.main_object_file_id.is_none()
+                    && let Some(v) = line.strip_prefix("  mainObjectFileID: ")
+                    && let Ok(id) = v.trim().parse::<i64>()
+                    && id != 0
+                    && id != -1
+                {
+                    info.main_object_file_id = Some(id);
+                }
+            }
+            3 => {
+                if let Some(v) = line.strip_prefix("  nativeImporterType:") {
+                    override_native = v.trim().parse::<i64>().ok();
+                } else if let Some(v) = line.strip_prefix("    Hash:") {
+                    let h = v.trim();
+                    if h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        override_hash = Some(h.to_ascii_lowercase());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if section == 3 && override_native == Some(SCRIPTED_IMPORTER_CLASS_ID) {
+        if let Some(h) = override_hash {
+            info.importer_override_hash = Some(h);
+        }
+    }
+    info
 }
 
 /// Reads `MonoImporter.executionOrder` directly from a valid `.meta` text without full YAML
@@ -1379,6 +1528,7 @@ mod db_tests {
             importer: None,
             bundle: Bundle::default(),
             execution_order: 0,
+            info: MetaInfoFields::default(),
         }
     }
 
@@ -1662,5 +1812,53 @@ mod db_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_info_fields_parse_and_round_trip_through_binary_cache_v2() {
+        let scripted_meta = "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nimporterOverride:\n  nativeImporterType: 2089858483\n  scriptedImporterType:\n    serializedVersion: 2\n    Hash: AABBCCDDEEFF00112233445566778899\nScriptedImporter:\n  script: {fileID: 11500000, guid: 99887766554433221100ffeeddccbbaa, type: 3}\n";
+        let fields = parse_meta_info_fields(scripted_meta);
+        assert!(fields.has_importer_override);
+        assert_eq!(
+            fields.importer_override_hash.as_deref(),
+            Some("aabbccddeeff00112233445566778899")
+        );
+        assert_eq!(
+            fields.scripted_importer,
+            Some(("99887766554433221100ffeeddccbbaa".into(), 11500000))
+        );
+        assert_eq!(fields.main_object_file_id, None);
+
+        let yaml_meta = "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nNativeFormatImporter:\n  mainObjectFileID: 2100000\n";
+        let yaml_fields = parse_meta_info_fields(yaml_meta);
+        assert!(!yaml_fields.has_importer_override);
+        assert_eq!(yaml_fields.main_object_file_id, Some(2100000));
+
+        // Zero / -1 mainObjectFileID stays None so asset-info falls back to YAML inspection.
+        let zero_meta = "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nNativeFormatImporter:\n  mainObjectFileID: 0\n";
+        assert_eq!(parse_meta_info_fields(zero_meta).main_object_file_id, None);
+
+        let mut map = HashMap::new();
+        map.insert(
+            "Assets/Custom.ext.meta".into(),
+            CachedMetaHeader {
+                mtime_ns: 12345,
+                len: 200,
+                ino: 77,
+                header: MetaHeader {
+                    guid: Guid::parse("11111111111111111111111111111111"),
+                    labels: vec!["lbl".into()],
+                    importer: Some("ScriptedImporter".into()),
+                    bundle: Bundle::default(),
+                    execution_order: 0,
+                    info: fields.clone(),
+                },
+                authored_guid: None,
+            },
+        );
+        let encoded = encode_meta_cache(999_000_000_000, &map);
+        let (ts, decoded) = decode_meta_cache(&encoded).expect("v2 cache decodes");
+        assert_eq!(ts, 999_000_000_000);
+        assert_eq!(decoded["Assets/Custom.ext.meta"].header.info, fields);
     }
 }

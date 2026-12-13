@@ -1071,8 +1071,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(guid) || !Native.IsReady) return false;
             // Unity's built-in resources (0000000000000000?000000000000000): the script exists.
             if (guid.StartsWith("0000000000000000", StringComparison.Ordinal)) return false;
-            try { return string.IsNullOrEmpty(AssetDatabaseRuntime.Info(guid)?.Path); }
-            catch (InvalidOperationException) { return true; }
+            return !AssetDatabaseRuntime.TryInfo(guid, out var info) || string.IsNullOrEmpty(info?.Path);
         }
 
         internal static void Mark(Object placeholder, string message = UnknownMessage) =>
@@ -1521,6 +1520,14 @@ namespace Unbound.Runtime
             if (obj == null) RemoveCachedObject((guid, fileId));
             else SetCachedObject((guid, fileId), obj);
         }
+
+        internal static void RegisterFileForTests(string guid, LoadedFile file)
+        {
+            if (string.IsNullOrEmpty(guid) || file == null) return;
+            file.Guid = guid;
+            s_Files[guid] = file;
+            foreach (var pair in file.Objects) RegisterObject(guid, pair.Key, pair.Value);
+        }
         /// <summary>Stable instance IDs remembered per persistent `(guid, fileId)` so an asset
         /// unloaded via `Resources.UnloadAsset` keeps its ID and can be reloaded by
         /// `Resources.InstanceIDToObject` / `EditorUtility.InstanceIDToObject` (measured in
@@ -1583,23 +1590,254 @@ namespace Unbound.Runtime
             public string ListedKind { get; set; }
             /// <summary>Whether the .meta sets an importer override (<c>importerOverride:</c>).</summary>
             public bool ImporterOverride { get; set; }
+
+            internal AssetInfo WithKind(string kind) => new AssetInfo
+            {
+                Guid = Guid,
+                Path = Path,
+                File = File,
+                Kind = kind,
+                MainFileId = MainFileId,
+                Importer = Importer,
+                ImporterFileId = ImporterFileId,
+                Managed = Managed,
+                ListedKind = ListedKind,
+                ImporterOverride = ImporterOverride,
+            };
         }
 
         static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         internal static Func<string, AssetInfo> InfoOverride;
 
+        const int MaxNegativeInfoEntries = 65536;
+        static readonly Dictionary<string, AssetInfo> s_InfoByGuid = new Dictionary<string, AssetInfo>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, AssetInfo> s_InfoByPath = new Dictionary<string, AssetInfo>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, string> s_MissingInfoByGuid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, string> s_MissingInfoByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static readonly HashSet<string> s_LazyListGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static bool s_HasCompleteGuidSet;
+        static Func<string, string, string> s_InfoCacheOverride;
+        static long s_InfoCacheGeneration = 1;
+
+        internal static long InfoCacheGeneration => System.Threading.Volatile.Read(ref s_InfoCacheGeneration);
+
+        static void SyncInfoCacheOverride()
+        {
+            var current = Native.CallOverride;
+            if (!ReferenceEquals(s_InfoCacheOverride, current))
+            {
+                ClearInfoCache();
+                s_InfoCacheOverride = current;
+            }
+        }
+
+        internal static void ClearInfoCache()
+        {
+            s_InfoByGuid.Clear();
+            s_InfoByPath.Clear();
+            s_MissingInfoByGuid.Clear();
+            s_MissingInfoByPath.Clear();
+            s_LazyListGuids.Clear();
+            s_HasCompleteGuidSet = false;
+            System.Threading.Interlocked.Increment(ref s_InfoCacheGeneration);
+        }
+
+        internal static void InvalidateMissingInfo()
+        {
+            s_MissingInfoByGuid.Clear();
+            s_MissingInfoByPath.Clear();
+            s_HasCompleteGuidSet = false;
+        }
+
+        internal static void InvalidateInfo(string guid, string path = null)
+        {
+            if (!string.IsNullOrEmpty(guid))
+            {
+                if (s_InfoByGuid.Remove(guid, out var removed) && !string.IsNullOrEmpty(removed?.Path))
+                    s_InfoByPath.Remove(removed.Path);
+                s_MissingInfoByGuid.Remove(guid);
+                if (s_HasCompleteGuidSet) s_LazyListGuids.Add(guid);
+            }
+            if (!string.IsNullOrEmpty(path))
+            {
+                if (s_InfoByPath.Remove(path, out var removed) && !string.IsNullOrEmpty(removed?.Guid))
+                {
+                    s_InfoByGuid.Remove(removed.Guid);
+                    if (s_HasCompleteGuidSet) s_LazyListGuids.Add(removed.Guid);
+                }
+                s_MissingInfoByPath.Remove(path);
+            }
+        }
+
+        /// <summary>Bulk-populates the <see cref="AssetInfo"/> cache from a full native
+        /// <c>asset-list</c> snapshot so subsequent <see cref="Info"/>/<see cref="TryInfo"/>
+        /// lookups across thousands of project assets avoid individual FFI round-trips.</summary>
+        internal static void SeedFromAssetList(
+            int capacity,
+            Action<Action<string, AssetInfo, bool>> emit)
+        {
+            SyncInfoCacheOverride();
+            s_InfoByGuid.Clear();
+            s_InfoByPath.Clear();
+            s_MissingInfoByGuid.Clear();
+            s_MissingInfoByPath.Clear();
+            s_LazyListGuids.Clear();
+            s_InfoByGuid.EnsureCapacity(capacity);
+            s_InfoByPath.EnsureCapacity(capacity);
+            emit((guid, info, complete) =>
+            {
+                if (string.IsNullOrEmpty(guid)) return;
+                if (complete && info != null)
+                {
+                    s_InfoByGuid[guid] = info;
+                    if (!string.IsNullOrEmpty(info.Path))
+                        s_InfoByPath[info.Path] = info;
+                }
+                else
+                {
+                    s_LazyListGuids.Add(guid);
+                }
+            });
+            s_HasCompleteGuidSet = true;
+        }
+
+        static void CachePositiveInfo(string queryGuid, string queryPath, AssetInfo info)
+        {
+            if (info == null) return;
+            if (!string.IsNullOrEmpty(queryGuid))
+            {
+                s_InfoByGuid[queryGuid] = info;
+                s_MissingInfoByGuid.Remove(queryGuid);
+            }
+            if (!string.IsNullOrEmpty(info.Guid))
+            {
+                s_InfoByGuid[info.Guid] = info;
+                s_MissingInfoByGuid.Remove(info.Guid);
+            }
+            if (!string.IsNullOrEmpty(queryPath))
+            {
+                s_InfoByPath[queryPath] = info;
+                s_MissingInfoByPath.Remove(queryPath);
+            }
+            if (!string.IsNullOrEmpty(info.Path))
+            {
+                s_InfoByPath[info.Path] = info;
+                s_MissingInfoByPath.Remove(info.Path);
+            }
+        }
+
+        static bool TryInfoCore(string guid, out AssetInfo info, out string error)
+        {
+            if (InfoOverride != null)
+            {
+                info = InfoOverride(guid);
+                error = null;
+                return info != null;
+            }
+            SyncInfoCacheOverride();
+            var key = guid ?? "";
+            if (s_InfoByGuid.TryGetValue(key, out info))
+            {
+                error = null;
+                return true;
+            }
+            if (s_MissingInfoByGuid.TryGetValue(key, out error))
+            {
+                info = null;
+                return false;
+            }
+            if (s_HasCompleteGuidSet && key.Length == 32 && !s_LazyListGuids.Contains(key))
+            {
+                info = null;
+                error = $"native `asset-info` failed: no asset {key}";
+                return false;
+            }
+            var req = "{\"guid\":\"" + JsonEncodedText.Encode(key) + "\"}";
+            bool connected = Native.IsReady || Native.CallOverride != null;
+            try
+            {
+                info = ParseAssetInfo(Native.Call("asset-info", req));
+                if (info != null)
+                {
+                    CachePositiveInfo(key, null, info);
+                    error = null;
+                    return true;
+                }
+                error = null;
+                return false;
+            }
+            catch (InvalidOperationException ex)
+            {
+                if (connected)
+                {
+                    if (s_MissingInfoByGuid.Count >= MaxNegativeInfoEntries) s_MissingInfoByGuid.Clear();
+                    s_MissingInfoByGuid[key] = ex.Message;
+                }
+                info = null;
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        static bool TryInfoByPathCore(string path, out AssetInfo info, out string error)
+        {
+            SyncInfoCacheOverride();
+            var key = path ?? "";
+            if (s_InfoByPath.TryGetValue(key, out info))
+            {
+                error = null;
+                return true;
+            }
+            if (s_MissingInfoByPath.TryGetValue(key, out error))
+            {
+                info = null;
+                return false;
+            }
+            var req = "{\"path\":\"" + JsonEncodedText.Encode(key) + "\"}";
+            bool connected = Native.IsReady || Native.CallOverride != null;
+            try
+            {
+                info = ParseAssetInfo(Native.Call("asset-info", req));
+                if (info != null)
+                {
+                    CachePositiveInfo(null, key, info);
+                    error = null;
+                    return true;
+                }
+                error = null;
+                return false;
+            }
+            catch (InvalidOperationException ex)
+            {
+                if (connected)
+                {
+                    if (s_MissingInfoByPath.Count >= MaxNegativeInfoEntries) s_MissingInfoByPath.Clear();
+                    s_MissingInfoByPath[key] = ex.Message;
+                }
+                info = null;
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        internal static bool TryInfo(string guid, out AssetInfo info) => TryInfoCore(guid, out info, out _);
+
+        internal static bool TryInfoByPath(string path, out AssetInfo info) => TryInfoByPathCore(path, out info, out _);
+
         internal static AssetInfo Info(string guid)
         {
             if (InfoOverride != null) return InfoOverride(guid);
-            var req = "{\"guid\":\"" + JsonEncodedText.Encode(guid ?? "") + "\"}";
-            return ParseAssetInfo(Native.Call("asset-info", req));
+            if (!TryInfoCore(guid, out var info, out var error) && error != null)
+                throw new InvalidOperationException(error);
+            return info;
         }
 
         internal static AssetInfo InfoByPath(string path)
         {
-            var req = "{\"path\":\"" + JsonEncodedText.Encode(path ?? "") + "\"}";
-            return ParseAssetInfo(Native.Call("asset-info", req));
+            if (!TryInfoByPathCore(path, out var info, out var error) && error != null)
+                throw new InvalidOperationException(error);
+            return info;
         }
 
         static AssetInfo ParseAssetInfo(string text)
@@ -1626,8 +1864,7 @@ namespace Unbound.Runtime
         internal static string DescribeGuid(string guid)
         {
             if (guid == null || !Native.IsReady) return "";
-            try { return ", script " + Info(guid)?.Path; }
-            catch (Exception) { return ""; }
+            return TryInfo(guid, out var info) ? ", script " + info?.Path : "";
         }
 
         /// <summary>The object `{fileID, guid}` names; null when it does not exist.</summary>
@@ -1780,8 +2017,7 @@ namespace Unbound.Runtime
                 (guid, fileId) = at;
                 if (!m_Types.TryGetValue(guid, out type))
                 {
-                    try { type = Info(guid)?.Kind is "yaml" or "prefab" ? 2 : 3; }
-                    catch (Exception) { type = 2; }
+                    type = TryInfo(guid, out var info) ? (info?.Kind is "yaml" or "prefab" ? 2 : 3) : 2;
                     m_Types[guid] = type;
                 }
                 return true;
@@ -1908,13 +2144,9 @@ namespace Unbound.Runtime
             try
             {
                 AssetInfo info;
-                try
+                if (!TryInfoCore(guid, out info, out var infoError))
                 {
-                    info = Info(guid);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogWarning($"Unbound: asset {guid}: {e.Message}");
+                    if (infoError != null) Debug.LogWarning($"Unbound: asset {guid}: {infoError}");
                     s_Files[guid] = null;
                     return null;
                 }
@@ -1925,8 +2157,9 @@ namespace Unbound.Runtime
                 }
                 // A .meta naming a ScriptedImporter that does not import the file: the
                 // extension's own importer imports it (ScriptedImports.ImportsAsset).
+                // Clone before overriding Kind so the cached AssetInfo stays immutable.
                 if (info.Kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
-                    info.Kind = info.ListedKind;
+                    info = info.WithKind(info.ListedKind);
                 if (Application.isPlaying
                     && Native.IsReady
                     && s_PrefetchDepth == 0
@@ -3114,6 +3347,8 @@ namespace Unbound.Runtime
             if (sharedTexture != null) s_ReimportTextureHandles[guid] = sharedTexture.m_NativeHandle;
             LoadedFile fresh;
             Dictionary<(string, long), Object> registered;
+            InvalidateInfo(guid, loaded.Path);
+            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache: true);
             try
             {
@@ -3841,10 +4076,7 @@ namespace Unbound.Runtime
                     return unloadedMainId;
                 return 0;
             }
-            AssetInfo info;
-            try { info = Info(guid); }
-            catch (Exception) { return 0; }
-            if (info == null) return 0;
+            if (!TryInfo(guid, out var info) || info == null) return 0;
             long mainFileId = UnloadedMainFileId(info);
             if (Compat.PersistentAssetInstanceIdsMeasured && mainFileId != 0)
             {
@@ -4118,6 +4350,7 @@ namespace Unbound.Runtime
         internal static void EvictForDomainReload(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return;
+            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             if (s_Files.TryGetValue(guid, out var file))
                 EvictFileObjectsForDomainReload(file);
             if (s_Files.Remove(guid))
@@ -4134,6 +4367,7 @@ namespace Unbound.Runtime
         internal static void EvictForDomainReloadBatch(HashSet<string> guids)
         {
             if (guids == null || guids.Count == 0) return;
+            UnityEngine.U2D.SpriteAtlasPacking.ClearAllSpriteReferences();
             var lookup = ReferenceEquals(guids.Comparer, StringComparer.OrdinalIgnoreCase)
                 ? guids
                 : new HashSet<string>(guids, StringComparer.OrdinalIgnoreCase);
@@ -4159,6 +4393,8 @@ namespace Unbound.Runtime
         /// or compiled-VFX artifact cache entry so the next load re-executes the importer.</summary>
         internal static void Invalidate(string guid, bool invalidateArtifactCache = true)
         {
+            InvalidateInfo(guid);
+            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache);
             ImportedInSession(guid);
             if (s_Files.Remove(guid, out var file))
