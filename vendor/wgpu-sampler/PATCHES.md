@@ -626,4 +626,23 @@ recompilation on every warm process launch before PSO lookups could even run.
   - Exposes `library_disk_hits` on `MetalPipelineCacheStats` and adds unit tests covering key
     isolation, container corruption/version rejection, and macOS round-trip disk hits.
 
+## Opt-in offline Metal library cache and bounded dirty-flush age (`native-metal-pso-flush-and-lib-optin.patch`)
+
+Spawning the offline `metal` + `air-lld` CLI synchronously on every cold shader stage adds
+~100-400 ms per stage (~35-45 s on large scenes) compared to ~1.3 ms per stage via macOS's
+in-process `MTLDevice::newLibraryWithSource:options:error:` (~0.5 ms warm) paired with
+`MTLBinaryArchive` PSO hits. In addition, the background `MTLBinaryArchive` flusher only flushed
+after 5 s of total quiet, starving during continuous shader compilation bursts.
+
+- `wgpu-hal/src/metal/pipeline_cache.rs` + `device.rs`:
+  - Makes the offline `metal` CLI `.mlib` disk cache opt-in (`UNBOUND_METAL_LIB_CACHE=1`/`true`,
+    default `false`) and exposes `Device::is_disk_library_cache_enabled()` so callers isolate
+    cache directories between in-process and offline-compiled AIR identities.
+  - Adds `MAX_FLUSH_AGE` (20 s) and `first_dirty` tracking to `FlushSignal` (`next_flush_wait`)
+    so continuous shader compilation bursts persist incremental `.binarchive` shards instead of
+    deferring indefinitely.
+  - Updates `disk_library_cache_roundtrip_and_corrupt_fallback` to pass explicit opt-in and adds
+    unit tests for env parsing and max-dirty-age flush scheduling.
+
+
 

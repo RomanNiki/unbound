@@ -468,6 +468,10 @@ impl super::Device {
         super::pipeline_cache::MetalPipelineCache::os_version_string()
     }
 
+    pub fn is_disk_library_cache_enabled() -> bool {
+        super::pipeline_cache::disk_library_cache_enabled_env()
+    }
+
     pub fn configure_binary_archive(
         &self,
         dir: std::path::PathBuf,

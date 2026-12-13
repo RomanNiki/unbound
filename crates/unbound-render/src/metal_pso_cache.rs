@@ -10,7 +10,7 @@ use objc2_metal::MTLDevice as _;
 use wgpu::hal::api::Metal;
 
 /// Bump whenever the archive layout, keying policy, or MSL codegen contract changes.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Subdirectory under the global Unbound cache root holding persistent Metal binary archives.
 const CACHE_SUBDIR: &str = "metal-pso-cache";
@@ -23,6 +23,7 @@ pub struct CacheKey {
     pub os_build: String,
     pub msl_version: u64,
     pub arch: &'static str,
+    pub disk_lib_cache: bool,
 }
 
 impl CacheKey {
@@ -35,6 +36,7 @@ impl CacheKey {
             os_build: wgpu::hal::metal::Device::os_version_string(),
             msl_version: hal.msl_language_version_raw(),
             arch: std::env::consts::ARCH,
+            disk_lib_cache: wgpu::hal::metal::Device::is_disk_library_cache_enabled(),
         }
     }
 }
@@ -99,6 +101,7 @@ fn key_digest_hex(key: &CacheKey) -> String {
     feed(key.os_build.as_bytes());
     feed(&key.msl_version.to_le_bytes());
     feed(key.arch.as_bytes());
+    feed(&[u8::from(key.disk_lib_cache)]);
 
     format!("{a:016x}{b:016x}")
 }
@@ -148,6 +151,17 @@ pub fn configure_device(device: &wgpu::Device) {
                 dir.display()
             );
         }
+    }
+}
+
+/// Synchronously flushes any newly compiled PSOs in `device`'s binary archive to disk without
+/// emitting the shutdown summary log (safe for repeated/drop follow-up flushes).
+pub fn flush_device_quiet(device: &wgpu::Device) {
+    let Some(hal) = (unsafe { device.as_hal::<Metal>() }) else {
+        return;
+    };
+    if let Err(err) = hal.flush_binary_archive() {
+        tracing::warn!("failed to flush Metal PSO binary archive: {err}");
     }
 }
 
@@ -356,6 +370,7 @@ mod tests {
             os_build: "Version 26.6.2 (Build 25G83)".into(),
             msl_version: 0x30200,
             arch: "aarch64",
+            disk_lib_cache: false,
         };
         let base_dir = archive_dir_for(root, &base);
         assert!(base_dir.starts_with(root.join(CACHE_SUBDIR)));
@@ -380,12 +395,17 @@ mod tests {
             arch: "x86_64",
             ..base.clone()
         };
+        let diff_lib_cache = CacheKey {
+            disk_lib_cache: true,
+            ..base.clone()
+        };
 
         assert_ne!(base_dir, archive_dir_for(root, &diff_device));
         assert_ne!(base_dir, archive_dir_for(root, &diff_os));
         assert_ne!(base_dir, archive_dir_for(root, &diff_ver));
         assert_ne!(base_dir, archive_dir_for(root, &diff_msl));
         assert_ne!(base_dir, archive_dir_for(root, &diff_arch));
+        assert_ne!(base_dir, archive_dir_for(root, &diff_lib_cache));
         assert_eq!(base_dir, archive_dir_for(root, &base));
     }
 
@@ -603,6 +623,153 @@ mod tests {
             let stats = hal.pipeline_cache_stats();
             assert_eq!(stats.compute_pso_hits - before.compute_pso_hits, 1);
             assert_eq!(stats.compute_pso_misses - before.compute_pso_misses, 0);
+        }
+    }
+
+    #[test]
+    fn unity_renderer_drop_persists_metal_pso_shards_and_warm_reloads() {
+        let _guard = gpu_test_lock();
+        let tmp = TempDir::new("unity-renderer-drop");
+        let archive_dir = tmp.0.join("renderer-pso");
+
+        let make_env = || {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::METAL,
+                flags: wgpu::InstanceFlags::default(),
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+                display: None,
+                backend_options: wgpu::BackendOptions::default(),
+            });
+            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+            .expect("Metal adapter available on macOS");
+            let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("metal-pso-unity-renderer-test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+            }))
+            .expect("create Metal device");
+            (adapter, device, queue)
+        };
+
+        let run_viewport_clear = |renderer: &mut crate::executor::UnityRenderer| {
+            use crate::commands::{self, Command, CommandBatch};
+            let mut batch = CommandBatch::new();
+            batch.push(Command::BeginFrame {
+                screen_width: 64,
+                screen_height: 64,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            batch.push(Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            });
+            batch.push(Command::Viewport([0.0, 0.0, 0.5, 0.5]));
+            batch.push(Command::Clear {
+                flags: 1,
+                color: [0.2, 0.4, 0.6, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            });
+            batch.push(Command::EndFrame);
+            renderer.execute(batch);
+        };
+
+        // Cold headless UnityRenderer: keep an extra `device` clone alive past `drop(renderer)`
+        // (matching process-lifetime GpuBackend/gl_interop clones) so persistence MUST come from
+        // `UnityRenderer::drop` rather than `wgpu_hal::metal::Device::drop`.
+        {
+            let (adapter, device, queue) = make_env();
+            let hal = unsafe { device.as_hal::<Metal>() }.expect("Metal HAL device");
+            assert_eq!(
+                hal.configure_binary_archive(archive_dir.clone())
+                    .expect("configure cold archive"),
+                0
+            );
+            let resolver =
+                crate::materials::Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
+            let compiled = crate::compiled::CompiledPrograms::new(None);
+            let presented = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let conventions =
+                crate::device::DeviceConventions::of(unbound_compat::GraphicsDevice::Metal);
+            let mut renderer = crate::executor::UnityRenderer::new(
+                adapter,
+                device.clone(),
+                queue,
+                resolver,
+                compiled,
+                presented,
+                conventions,
+                true,
+                None,
+            );
+            run_viewport_clear(&mut renderer);
+            drop(renderer);
+
+            let shards = list_shards(&archive_dir);
+            assert!(
+                !shards.is_empty(),
+                "UnityRenderer::drop must persist Metal PSO binary archive shards even while device clones remain alive"
+            );
+            // Control: quiet follow-up flush with no new PSOs writes no extra shard.
+            let count_before = shards.len();
+            flush_device_quiet(&device);
+            assert_eq!(list_shards(&archive_dir).len(), count_before);
+        }
+
+        // Warm headless UnityRenderer: reloads persisted shards (> 0) and hits the clear PSO.
+        {
+            let (adapter, device, queue) = make_env();
+            let hal = unsafe { device.as_hal::<Metal>() }.expect("Metal HAL device");
+            let loaded = hal
+                .configure_binary_archive(archive_dir.clone())
+                .expect("load persisted shards");
+            assert!(
+                loaded > 0,
+                "warm run must reload persisted Metal PSO shards (got {loaded})"
+            );
+            let before = hal.pipeline_cache_stats();
+            let resolver =
+                crate::materials::Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
+            let compiled = crate::compiled::CompiledPrograms::new(None);
+            let presented = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let conventions =
+                crate::device::DeviceConventions::of(unbound_compat::GraphicsDevice::Metal);
+            let mut renderer = crate::executor::UnityRenderer::new(
+                adapter,
+                device.clone(),
+                queue,
+                resolver,
+                compiled,
+                presented,
+                conventions,
+                true,
+                None,
+            );
+            run_viewport_clear(&mut renderer);
+            let after = hal.pipeline_cache_stats();
+            assert!(
+                after.render_pso_hits > before.render_pso_hits,
+                "warm headless UnityRenderer should hit persisted Metal PSO archive (hits {} -> {})",
+                before.render_pso_hits,
+                after.render_pso_hits
+            );
+            assert_eq!(
+                after.render_pso_misses, before.render_pso_misses,
+                "warm viewport clear should incur zero Metal PSO misses"
+            );
+            drop(renderer);
         }
     }
 }

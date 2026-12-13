@@ -1,0 +1,271 @@
+diff --git a/wgpu-hal/src/metal/device.rs b/wgpu-hal/src/metal/device.rs
+index eab2459201..b2f22f8f19 100644
+--- a/wgpu-hal/src/metal/device.rs
++++ b/wgpu-hal/src/metal/device.rs
+@@ -468,6 +468,10 @@ impl super::Device {
+         super::pipeline_cache::MetalPipelineCache::os_version_string()
+     }
+ 
++    pub fn is_disk_library_cache_enabled() -> bool {
++        super::pipeline_cache::disk_library_cache_enabled_env()
++    }
++
+     pub fn configure_binary_archive(
+         &self,
+         dir: std::path::PathBuf,
+diff --git a/wgpu-hal/src/metal/pipeline_cache.rs b/wgpu-hal/src/metal/pipeline_cache.rs
+index c0b93632a0..98b069d326 100644
+--- a/wgpu-hal/src/metal/pipeline_cache.rs
++++ b/wgpu-hal/src/metal/pipeline_cache.rs
+@@ -39,6 +39,9 @@ const MAX_CACHED_LIBRARIES: usize = 2048;
+ const LIBRARY_EVICT_BATCH: usize = 256;
+ /// Quiet period after the last archive miss before the background thread serializes a shard.
+ const FLUSH_DEBOUNCE: Duration = Duration::from_secs(5);
++/// Maximum elapsed time from the first unflushed archive miss before serializing a shard even
++/// during continuous shader compilation bursts.
++const MAX_FLUSH_AGE: Duration = Duration::from_secs(20);
+ /// Maximum number of read-only `.binarchive` shard files retained per cache key directory.
+ const MAX_SHARD_FILES: usize = 16;
+ /// Maximum total bytes of `.binarchive` shards retained per cache key directory (128 MiB).
+@@ -250,10 +253,34 @@ struct WriteArchive {
+ 
+ struct FlushSignal {
+     dirty: bool,
++    first_dirty: Option<Instant>,
+     last_dirty: Instant,
+     shutdown: bool,
+ }
+ 
++fn next_flush_wait(
++    first_dirty: Option<Instant>,
++    last_dirty: Instant,
++    now: Instant,
++    debounce: Duration,
++    max_age: Duration,
++) -> Option<Duration> {
++    let since_last = now.saturating_duration_since(last_dirty);
++    let until_debounce = debounce.saturating_sub(since_last);
++    if until_debounce.is_zero() {
++        return None;
++    }
++    if let Some(first) = first_dirty {
++        let since_first = now.saturating_duration_since(first);
++        let until_max_age = max_age.saturating_sub(since_first);
++        if until_max_age.is_zero() {
++            return None;
++        }
++        return Some(until_debounce.min(until_max_age));
++    }
++    Some(until_debounce)
++}
++
+ struct ProfileSamples {
+     enabled: bool,
+     render_pso_ns: Vec<u64>,
+@@ -360,16 +387,25 @@ fn prune_excess_shards(dir: &Path) {
+     prune_excess_files_by_ext(dir, SHARD_EXTENSION, MAX_SHARD_FILES, MAX_SHARD_BYTES);
+ }
+ 
+-fn disk_library_cache_enabled_env() -> bool {
+-    match std::env::var("UNBOUND_METAL_LIB_CACHE") {
+-        Ok(val) => {
++fn parse_disk_library_cache_env(value: Option<&str>) -> bool {
++    match value {
++        Some(val) => {
+             let trimmed = val.trim();
+-            !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false"))
++            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+         }
+-        Err(_) => true,
++        None => false,
+     }
+ }
+ 
++/// Whether the offline `metal` CLI `.mlib` disk cache is enabled.
++///
++/// Defaults to disabled: macOS's in-process `newLibraryWithSource` compiles ~100x faster than
++/// spawning offline `metal` + `air-lld` subprocesses per cold stage, while `MTLBinaryArchive`
++/// already persists compiled PSOs across launches. Set `UNBOUND_METAL_LIB_CACHE=1` to opt in.
++pub(crate) fn disk_library_cache_enabled_env() -> bool {
++    parse_disk_library_cache_env(std::env::var("UNBOUND_METAL_LIB_CACHE").ok().as_deref())
++}
++
+ /// Deterministic 128-bit dual-lane FNV-1a / FNV-1 digest with length-prefixed framing.
+ fn compute_library_key_digest(
+     format_version: u32,
+@@ -621,8 +657,8 @@ struct DiskLibraryStore {
+ }
+ 
+ impl DiskLibraryStore {
+-    fn open(dir: PathBuf) -> Option<Arc<Self>> {
+-        if !disk_library_cache_enabled_env() {
++    fn open(dir: PathBuf, enabled: bool) -> Option<Arc<Self>> {
++        if !enabled {
+             return None;
+         }
+         let toolchain = MetalCompilerToolchain::detect()?.clone();
+@@ -822,6 +858,7 @@ impl MetalPipelineCacheInner {
+             flush_signal: (
+                 Mutex::new(FlushSignal {
+                     dirty: false,
++                    first_dirty: None,
+                     last_dirty: Instant::now(),
+                     shutdown: false,
+                 }),
+@@ -865,8 +902,10 @@ impl MetalPipelineCacheInner {
+     fn signal_dirty(&self) {
+         let (lock, cvar) = &self.flush_signal;
+         let mut sig = lock.lock();
++        let now = Instant::now();
++        sig.first_dirty.get_or_insert(now);
++        sig.last_dirty = now;
+         sig.dirty = true;
+-        sig.last_dirty = Instant::now();
+         cvar.notify_one();
+     }
+ 
+@@ -974,19 +1013,29 @@ impl MetalPipelineCacheInner {
+                 if sig.shutdown {
+                     let dirty = sig.dirty;
+                     sig.dirty = false;
++                    sig.first_dirty = None;
+                     if dirty {
+                         drop(sig);
+                         let _ = self.flush_if_dirty();
+                     }
+                     return;
+                 }
+-                let elapsed = sig.last_dirty.elapsed();
+-                if elapsed < FLUSH_DEBOUNCE {
+-                    cvar.wait_for(&mut sig, FLUSH_DEBOUNCE - elapsed);
+-                    false
+-                } else {
+-                    sig.dirty = false;
+-                    true
++                match next_flush_wait(
++                    sig.first_dirty,
++                    sig.last_dirty,
++                    Instant::now(),
++                    FLUSH_DEBOUNCE,
++                    MAX_FLUSH_AGE,
++                ) {
++                    Some(wait) => {
++                        cvar.wait_for(&mut sig, wait);
++                        false
++                    }
++                    None => {
++                        sig.dirty = false;
++                        sig.first_dirty = None;
++                        true
++                    }
+                 }
+             };
+             if should_flush {
+@@ -1096,6 +1145,15 @@ impl MetalPipelineCache {
+         &self,
+         device: &Retained<ProtocolObject<dyn MTLDevice>>,
+         dir: PathBuf,
++    ) -> Result<usize, String> {
++        self.configure_binary_archive_with_disk_libs(device, dir, disk_library_cache_enabled_env())
++    }
++
++    pub(crate) fn configure_binary_archive_with_disk_libs(
++        &self,
++        device: &Retained<ProtocolObject<dyn MTLDevice>>,
++        dir: PathBuf,
++        enable_disk_libs: bool,
+     ) -> Result<usize, String> {
+         if !available!(macos = 11.0, ios = 14.0, tvos = 14.0, visionos = 1.0) {
+             return Ok(0);
+@@ -1148,7 +1206,7 @@ impl MetalPipelineCache {
+ 
+         let write = new_empty_archive(device)?;
+         let lib_dir = dir.join(LIB_CACHE_SUBDIR);
+-        let new_disk_libs = DiskLibraryStore::open(lib_dir);
++        let new_disk_libs = DiskLibraryStore::open(lib_dir, enable_disk_libs);
+         let prev_disk_libs = autoreleasepool(|_| {
+             *self.inner.read_archives.write() = Arc::new(loaded);
+             *self.inner.write_archive.write() = Some(WriteArchive {
+@@ -1773,7 +1831,7 @@ vertex float4 vs_cache_test(uint vid [[vertex_id]]) {
+         {
+             let cache = MetalPipelineCache::new();
+             cache
+-                .configure_binary_archive(&device, tmp.0.clone())
++                .configure_binary_archive_with_disk_libs(&device, tmp.0.clone(), true)
+                 .expect("configure archive");
+             let lib = cache
+                 .get_or_compile_library(&device, msl_version, true, msl_src)
+@@ -1804,7 +1862,7 @@ vertex float4 vs_cache_test(uint vid [[vertex_id]]) {
+         {
+             let cache = MetalPipelineCache::new();
+             cache
+-                .configure_binary_archive(&device, tmp.0.clone())
++                .configure_binary_archive_with_disk_libs(&device, tmp.0.clone(), true)
+                 .expect("configure warm archive");
+             let lib = cache
+                 .get_or_compile_library(&device, msl_version, true, msl_src)
+@@ -1823,7 +1881,7 @@ vertex float4 vs_cache_test(uint vid [[vertex_id]]) {
+         {
+             let cache = MetalPipelineCache::new();
+             cache
+-                .configure_binary_archive(&device, tmp.0.clone())
++                .configure_binary_archive_with_disk_libs(&device, tmp.0.clone(), true)
+                 .expect("configure corrupt archive");
+             let lib = cache
+                 .get_or_compile_library(&device, msl_version, true, msl_src)
+@@ -1838,4 +1896,55 @@ vertex float4 vs_cache_test(uint vid [[vertex_id]]) {
+         }
+         assert!(entry_path.is_file(), "rebuilt .mlib should exist on disk");
+     }
++
++    #[test]
++    fn disk_library_cache_env_is_opt_in() {
++        assert!(!parse_disk_library_cache_env(None));
++        assert!(!parse_disk_library_cache_env(Some("")));
++        assert!(!parse_disk_library_cache_env(Some("0")));
++        assert!(!parse_disk_library_cache_env(Some("false")));
++        assert!(parse_disk_library_cache_env(Some("1")));
++        assert!(parse_disk_library_cache_env(Some("true")));
++        assert!(parse_disk_library_cache_env(Some(" TRUE ")));
++    }
++
++    #[test]
++    fn next_flush_wait_honors_debounce_and_max_dirty_age() {
++        let t0 = Instant::now();
++        let debounce = Duration::from_secs(5);
++        let max_age = Duration::from_secs(20);
++
++        // Fresh dirty signal waits for debounce.
++        assert_eq!(
++            next_flush_wait(Some(t0), t0, t0 + Duration::from_secs(2), debounce, max_age),
++            Some(Duration::from_secs(3))
++        );
++        // Quiet period elapsed triggers flush.
++        assert_eq!(
++            next_flush_wait(Some(t0), t0, t0 + Duration::from_secs(5), debounce, max_age),
++            None
++        );
++        // Continuous burst (last_dirty updated 1s ago) is capped by remaining max_age.
++        assert_eq!(
++            next_flush_wait(
++                Some(t0),
++                t0 + Duration::from_secs(17),
++                t0 + Duration::from_secs(18),
++                debounce,
++                max_age,
++            ),
++            Some(Duration::from_secs(2))
++        );
++        // Once max_age expires, flushes immediately even if last_dirty was just updated.
++        assert_eq!(
++            next_flush_wait(
++                Some(t0),
++                t0 + Duration::from_secs(20),
++                t0 + Duration::from_secs(20),
++                debounce,
++                max_age,
++            ),
++            None
++        );
++    }
+ }

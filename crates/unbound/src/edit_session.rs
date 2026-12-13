@@ -80,7 +80,7 @@ pub struct EditSession {
     gui_undo_group_open: bool,
     mcp_undo_group_open: bool,
     gui_bridge: Option<Arc<EditorBridge>>,
-    _headless_renderer: Option<unbound_app::HeadlessRenderer>,
+    headless_renderer: Option<unbound_app::HeadlessRenderer>,
 }
 
 impl EditSession {
@@ -114,7 +114,7 @@ impl EditSession {
             gui_undo_group_open: false,
             mcp_undo_group_open: false,
             gui_bridge,
-            _headless_renderer: headless_renderer,
+            headless_renderer,
         };
         session.sync_status_from_managed();
         session.mcp.shared().set_phase(SessionPhase::Edit);
@@ -189,6 +189,9 @@ impl EditSession {
         }
         unbound_runtime::set_log_sink(None);
         self.game.shutdown();
+        if let Some(renderer) = self.headless_renderer.as_mut() {
+            renderer.flush_caches();
+        }
         self.mcp.shutdown();
     }
 
@@ -1070,6 +1073,9 @@ impl EditSession {
                 );
                 if closed {
                     self.mcp.shared().set_phase(SessionPhase::ShuttingDown);
+                    if let Some(renderer) = self.headless_renderer.as_mut() {
+                        renderer.flush_caches();
+                    }
                     self.should_quit = true;
                 }
                 let _ = reply.send(out);

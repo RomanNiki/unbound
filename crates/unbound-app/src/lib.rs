@@ -510,10 +510,37 @@ fn publish_gpu_mobile_texture_bypass(features: wgpu::Features) {
     unbound_assets::texture::set_desktop_mobile_compression_bypass(bypass);
 }
 
-/// Owns the GPU device and capture handles for a headless renderer (no `winit` window).
+/// Owns the GPU device, backend handle, and capture handles for a headless renderer (no `winit`
+/// window), flushing persistent Metal PSO / Vulkan pipeline caches on shutdown and drop.
 pub struct HeadlessRenderer {
-    _resources: render::device::RenderResources,
+    backend: Arc<GpuBackend>,
+    resources: render::device::RenderResources,
     _captures: render::WindowCaptures,
+    summary_logged: bool,
+}
+
+impl HeadlessRenderer {
+    /// Drains any queued render-thread work and flushes persistent Metal PSO binary archives and
+    /// Vulkan pipeline caches to disk. Safe to call multiple times (logs the Metal summary once).
+    pub fn flush_caches(&mut self) {
+        self.backend.flush();
+        #[cfg(target_os = "macos")]
+        if self.summary_logged {
+            render::metal_pso_cache::flush_device_quiet(&self.resources.device);
+        } else {
+            self.summary_logged = true;
+            render::metal_pso_cache::flush_device(&self.resources.device);
+        }
+        if let Some(cache) = self.resources.pipeline_cache.as_ref() {
+            cache.flush_shutdown();
+        }
+    }
+}
+
+impl Drop for HeadlessRenderer {
+    fn drop(&mut self) {
+        self.flush_caches();
+    }
 }
 
 /// Installs the GPU renderer onto `backend` without creating a `winit` window.
@@ -541,8 +568,10 @@ pub fn init_headless_renderer(
         metal_packed_measured,
     );
     Ok(HeadlessRenderer {
-        _resources: resources,
+        backend: Arc::clone(backend),
+        resources,
         _captures: captures,
+        summary_logged: false,
     })
 }
 
@@ -668,6 +697,7 @@ fn run_internal(
         display_dirty: true,
         display_poll_tick: 0,
         published_monitor: None,
+        caches_flushed: false,
         exiting: false,
         error: None,
     };
@@ -712,6 +742,7 @@ struct App {
     display_dirty: bool,
     display_poll_tick: u32,
     published_monitor: Option<PublishedMonitor>,
+    caches_flushed: bool,
     exiting: bool,
     error: Option<anyhow::Error>,
 }
@@ -979,9 +1010,20 @@ impl App {
         if let Some(mut overlay) = self.overlay.take() {
             overlay.shutdown();
         }
+        if !self.caches_flushed {
+            self.driver.backend.flush();
+        }
         // Drop the wgpu Surface before the winit Window, both on the main thread (macOS hangs if
         // a window is dropped on another thread or after the event loop tears down).
-        self.presenter = None;
+        let had_presenter = self.presenter.take().is_some();
+        if !self.caches_flushed && !had_presenter {
+            #[cfg(target_os = "macos")]
+            render::metal_pso_cache::flush_device(&self.resources.device);
+            if let Some(cache) = self.resources.pipeline_cache.as_ref() {
+                cache.flush_shutdown();
+            }
+        }
+        self.caches_flushed = true;
         self.window = None;
     }
 
@@ -3221,5 +3263,129 @@ mod warp_cursor_tests {
 
         let empty = collect_video_modes_guarded(|| panic!("driver failed"), 0, 0, None);
         assert!(empty.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn headless_renderer_drop_drains_render_thread_and_persists_metal_pso_shards() {
+        use wgpu::hal::api::Metal;
+
+        let _gpu = render::gpu_test_lock();
+        let tmp =
+            std::env::temp_dir().join(format!("unbound-headless-pso-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let make_resources = || {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::METAL,
+                flags: wgpu::InstanceFlags::default(),
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+                display: None,
+                backend_options: wgpu::BackendOptions::default(),
+            });
+            let adapter =
+                render::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                }))
+                .expect("Metal adapter");
+            let adapter_info = adapter.get_info();
+            let (device, queue) =
+                render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("headless-pso-test"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: adapter.limits(),
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    trace: wgpu::Trace::Off,
+                }))
+                .expect("Metal device");
+            render::device::RenderResources {
+                device,
+                queue,
+                adapter_info,
+                adapter,
+                instance,
+                pipeline_cache: None,
+            }
+        };
+
+        let list_shards = |dir: &std::path::Path| -> Vec<PathBuf> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("binarchive"))
+                .collect()
+        };
+
+        // Cold headless run: keep `backend` (and its render thread + device clone) alive past
+        // `drop(headless)` just like `unbound_runtime::state::BACKEND`, verifying `HeadlessRenderer`
+        // flushes the render thread and writes `.binarchive` shards on drop.
+        {
+            let resources = make_resources();
+            let hal = unsafe { resources.device.as_hal::<Metal>() }.expect("Metal HAL");
+            assert_eq!(hal.configure_binary_archive(tmp.clone()).unwrap(), 0);
+            let backend = Arc::new(GpuBackend::new());
+            let captures = render::install_renderer(&resources, &backend, &[], None, true);
+            let headless = HeadlessRenderer {
+                backend: Arc::clone(&backend),
+                resources: resources.clone(),
+                _captures: captures,
+                summary_logged: false,
+            };
+
+            let mut batch = unbound_render::commands::CommandBatch::new();
+            batch.push(unbound_render::commands::Command::BeginFrame {
+                screen_width: 64,
+                screen_height: 64,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            batch.push(unbound_render::commands::Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: unbound_render::commands::ArenaRange::EMPTY,
+            });
+            batch.push(unbound_render::commands::Command::Viewport([
+                0.0, 0.0, 0.5, 0.5,
+            ]));
+            batch.push(unbound_render::commands::Command::Clear {
+                flags: 1,
+                color: [0.2, 0.4, 0.6, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            });
+            batch.push(unbound_render::commands::Command::EndFrame);
+            use unbound_render::protocol::RenderBackend as _;
+            backend.submit_commands(batch);
+
+            drop(headless);
+            assert!(
+                !list_shards(&tmp).is_empty(),
+                "HeadlessRenderer::drop must drain the render thread and persist Metal PSO shards"
+            );
+            // Keep `backend` and `resources` alive until after the assertion.
+            drop(backend);
+            drop(resources);
+        }
+
+        // Warm headless run: fresh Metal device reloads shards (> 0) from disk.
+        {
+            let resources = make_resources();
+            let hal = unsafe { resources.device.as_hal::<Metal>() }.expect("Metal HAL");
+            let loaded = hal.configure_binary_archive(tmp.clone()).unwrap();
+            assert!(
+                loaded > 0,
+                "warm headless run must reload persisted Metal PSO shards (got {loaded})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
