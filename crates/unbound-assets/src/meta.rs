@@ -365,6 +365,9 @@ pub fn peek_main_object(file: &std::path::Path) -> MainObjectPeek {
             }
         }
     }
+    if !looks_yaml && head[..head_len].contains(&0) {
+        return MainObjectPeek::EmptyOrInvalid;
+    }
 
     let Ok(file_for_read) = std::fs::File::open(file) else {
         return MainObjectPeek::Unsupported;
@@ -563,11 +566,11 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
             if indent > top_indent {
                 let trimmed = raw[indent..].trim();
                 if let Some(v) = trimmed.strip_prefix("fileID:") {
-                    if let Ok(id) = v.trim().parse::<i64>() {
+                    if let Ok(id) = strip_yaml_inline_comment(v).trim().parse::<i64>() {
                         doc.script_file_id = id;
                     }
                 } else if let Some(v) = trimmed.strip_prefix("guid:") {
-                    let g = unquote_yaml_scalar(v.trim());
+                    let g = unquote_yaml_scalar(strip_yaml_inline_comment(v).trim());
                     if !g.is_empty() {
                         doc.script_guid = Some(g);
                     }
@@ -597,7 +600,7 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
             && !doc.seen_script
             && let Some(rest) = field.strip_prefix("m_Script:")
         {
-            let value = rest.trim();
+            let value = strip_yaml_inline_comment(rest).trim();
             if value.is_empty() {
                 in_script_block = true;
             } else if value.starts_with('{') {
@@ -618,7 +621,7 @@ fn peek_yaml_main_object_reader<R: std::io::BufRead>(
         } else if doc.name.is_empty()
             && let Some(rest) = field.strip_prefix("m_Name:")
         {
-            doc.name = unquote_yaml_scalar(rest.trim());
+            doc.name = unquote_yaml_scalar(strip_yaml_inline_comment(rest).trim());
         }
     }
 
@@ -675,6 +678,42 @@ fn select_yaml_main_doc<'a>(docs: &'a [YamlDocSummary], file_stem: &str) -> &'a 
     docs.iter().min_by_key(|d| d.class_id).unwrap_or(&docs[0])
 }
 
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &s[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
 fn parse_script_flow(value: &str, doc: &mut YamlDocSummary) {
     let inner = match (value.find('{'), value.rfind('}')) {
         (Some(open), Some(close)) if open < close => &value[open + 1..close],
@@ -683,11 +722,11 @@ fn parse_script_flow(value: &str, doc: &mut YamlDocSummary) {
     for part in inner.split(',') {
         let part = part.trim();
         if let Some(v) = part.strip_prefix("fileID:") {
-            if let Ok(id) = v.trim().parse::<i64>() {
+            if let Ok(id) = strip_yaml_inline_comment(v).trim().parse::<i64>() {
                 doc.script_file_id = id;
             }
         } else if let Some(v) = part.strip_prefix("guid:") {
-            let g = unquote_yaml_scalar(v.trim());
+            let g = unquote_yaml_scalar(strip_yaml_inline_comment(v).trim());
             if !g.is_empty() {
                 doc.script_guid = Some(g);
             }
@@ -1378,6 +1417,40 @@ mod tests {
                 file_id: 11400000,
                 script_guid: Some("11223344556677889900aabbccddeeff".into()),
                 script_file_id: 11500000,
+            })
+        );
+
+        // Inline comments on m_Script:, block fileID/guid, quoted flow GUIDs, and invalid fileID.
+        let block_inline_comments = "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: # plugin script\n    fileID: -1902389345 # md4 id\n    guid: \"1234567890abcdef1234567890abcdef\" # dll guid\n  m_Name: Commented\n";
+        assert_eq!(
+            peek_yaml_main_object(block_inline_comments, None, "Commented"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400000,
+                script_guid: Some("1234567890abcdef1234567890abcdef".into()),
+                script_file_id: -1902389345,
+            })
+        );
+
+        let quoted_flow = "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {fileID: 19283746, guid: \"abcdef0123456789abcdef0123456789\", type: 3}\n";
+        assert_eq!(
+            peek_yaml_main_object(quoted_flow, None, "QuotedFlow"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400000,
+                script_guid: Some("abcdef0123456789abcdef0123456789".into()),
+                script_file_id: 19283746,
+            })
+        );
+
+        let bad_block_file_id = "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script:\n    fileID: not_a_number\n    guid: 1234567890abcdef1234567890abcdef\n";
+        assert_eq!(
+            peek_yaml_main_object(bad_block_file_id, None, "BadId"),
+            MainObjectPeek::Found(MainObjectHeader {
+                class_id: 114,
+                file_id: 11400000,
+                script_guid: Some("1234567890abcdef1234567890abcdef".into()),
+                script_file_id: 0,
             })
         );
     }

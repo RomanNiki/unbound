@@ -361,7 +361,7 @@ namespace UnityEditor
             if (obj is MonoScript ms && !string.IsNullOrEmpty(ms.m_Guid))
             {
                 guid = ms.m_Guid;
-                fileId = ms.m_FromPlugin ? ms.m_FileId : (ms.m_FileId != 0 ? ms.m_FileId : MonoScript.ScriptFileId);
+                fileId = ms.SerializedFileId;
                 return true;
             }
             guid = null;

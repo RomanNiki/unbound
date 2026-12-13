@@ -375,6 +375,7 @@ namespace UnityEditor
             {
                 (s_Entries, s_ByGuid, s_ByPath) = m_Saved;
                 s_UnicodeIconPaths = null;
+                s_ScriptOfAsset.Clear();
                 s_DependencyHashes.Clear();
                 BumpPathTableVersion();
             }
@@ -1202,27 +1203,81 @@ namespace UnityEditor
                 : GameDomain.ResolveScript(scriptRef.Guid, scriptRef.FileId);
         }
 
+        static string StripYamlInlineComment(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            bool inSingle = false;
+            bool inDouble = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inSingle)
+                {
+                    if (c == '\'')
+                    {
+                        if (i + 1 < s.Length && s[i + 1] == '\'') { i++; continue; }
+                        inSingle = false;
+                    }
+                }
+                else if (inDouble)
+                {
+                    if (c == '\\') { i++; continue; }
+                    if (c == '"') inDouble = false;
+                }
+                else
+                {
+                    if (c == '\'') inSingle = true;
+                    else if (c == '"') inDouble = true;
+                    else if (c == '#' && (i == 0 || char.IsWhiteSpace(s[i - 1])))
+                        return s.Substring(0, i);
+                }
+            }
+            return s;
+        }
+
+        static string UnquoteYamlScalar(string s)
+        {
+            s = s.Trim();
+            if (s.Length >= 2 && s[0] == '\'' && s[s.Length - 1] == '\'')
+                return s.Substring(1, s.Length - 2).Replace("''", "'");
+            if (s.Length >= 2 && s[0] == '"' && s[s.Length - 1] == '"')
+                return s.Substring(1, s.Length - 2);
+            return s;
+        }
+
+        static string NormalizeHexGuid(string raw)
+        {
+            string g = UnquoteYamlScalar(StripYamlInlineComment(raw));
+            if (g.Length != 32) return null;
+            for (int i = 0; i < 32; i++)
+                if (!Uri.IsHexDigit(g[i])) return null;
+            return g.ToLowerInvariant();
+        }
+
         static (string Guid, long FileId) ParseScriptFlowRef(string text)
         {
-            int gIdx = text.IndexOf("guid:", StringComparison.Ordinal);
-            if (gIdx < 0) return default;
-            string gRest = text.Substring(gIdx + 5).TrimStart();
-            int gEnd = 0;
-            while (gEnd < gRest.Length && Uri.IsHexDigit(gRest[gEnd])) gEnd++;
-            if (gEnd != 32) return default;
-            string scriptGuid = gRest.Substring(0, 32).ToLowerInvariant();
-            long fileId = MonoScript.ScriptFileId;
-            int fIdx = text.IndexOf("fileID:", StringComparison.Ordinal);
-            if (fIdx >= 0)
+            int open = text.IndexOf('{');
+            int close = text.LastIndexOf('}');
+            string inner = open >= 0 && close > open
+                ? text.Substring(open + 1, close - open - 1)
+                : text.Trim().Trim('{', '}');
+            string scriptGuid = null;
+            long fileId = 0;
+            foreach (string rawPart in inner.Split(','))
             {
-                string fRest = text.Substring(fIdx + 7).TrimStart();
-                int fEnd = 0;
-                if (fEnd < fRest.Length && (fRest[fEnd] == '-' || fRest[fEnd] == '+')) fEnd++;
-                while (fEnd < fRest.Length && char.IsDigit(fRest[fEnd])) fEnd++;
-                if (fEnd == 0 || !long.TryParse(fRest.Substring(0, fEnd), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out fileId))
-                    return default;
+                string part = rawPart.Trim();
+                if (part.StartsWith("fileID:", StringComparison.Ordinal))
+                {
+                    string v = StripYamlInlineComment(part.Substring(7)).Trim();
+                    if (!long.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out fileId))
+                        return default;
+                }
+                else if (part.StartsWith("guid:", StringComparison.Ordinal))
+                {
+                    scriptGuid = NormalizeHexGuid(part.Substring(5));
+                }
             }
-            return fileId != 0 ? (scriptGuid, fileId) : default;
+            return !string.IsNullOrEmpty(scriptGuid) && fileId != 0 ? (scriptGuid, fileId) : default;
         }
 
         static (string Guid, long FileId) ReadScriptRefFromAssetFile(string guid)
@@ -1233,63 +1288,200 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(full) || !System.IO.File.Exists(full)) return default;
             try
             {
-                string flowBuf = null;
-                int blockIndent = -1;
-                string blockGuid = null;
-                long? blockFileId = null;
-                foreach (string line in System.IO.File.ReadLines(full))
+                const int MaxFlowChars = 4096;
+                var head = new byte[20];
+                int headLen;
+                using (var fs = System.IO.File.OpenRead(full))
+                    headLen = fs.Read(head, 0, head.Length);
+                if (headLen == 0) return default;
+                for (int i = 0; i < headLen; i++)
+                    if (head[i] == 0) return default;
+
+                string fileStem = System.IO.Path.GetFileNameWithoutExtension(path) ?? "";
+                var docs = new List<(string Name, string Guid, long FileId)>();
+                bool inDoc114 = false;
+                bool sawRootType = false;
+                int topIndent = -1;
+                bool seenScript = false;
+                bool inScriptBlock = false;
+                System.Text.StringBuilder flowBuf = null;
+                string curName = "";
+                string curGuid = null;
+                long curFileId = 0;
+                bool curBlockFileIdBad = false;
+                bool firstLine = true;
+
+                void FinishDoc()
                 {
+                    if (!inDoc114) return;
                     if (flowBuf != null)
                     {
-                        flowBuf = flowBuf + " " + line.Trim();
-                        if (line.IndexOf('}') >= 0) return ParseScriptFlowRef(flowBuf);
+                        var parsed = ParseScriptFlowRef(flowBuf.ToString());
+                        curGuid = parsed.Guid;
+                        curFileId = parsed.FileId;
+                    }
+                    else if (curBlockFileIdBad)
+                    {
+                        curFileId = 0;
+                    }
+                    docs.Add((curName, curGuid, curFileId));
+                }
+
+                foreach (string rawLine in System.IO.File.ReadLines(full))
+                {
+                    if (rawLine.IndexOf('\0') >= 0) return default;
+                    string line = firstLine && rawLine.Length > 0 && rawLine[0] == '\uFEFF'
+                        ? rawLine.Substring(1)
+                        : rawLine;
+                    firstLine = false;
+
+                    if (line.StartsWith("--- !u!", StringComparison.Ordinal))
+                    {
+                        FinishDoc();
+                        inDoc114 = false;
+                        sawRootType = false;
+                        topIndent = -1;
+                        seenScript = false;
+                        inScriptBlock = false;
+                        flowBuf = null;
+                        curName = "";
+                        curGuid = null;
+                        curFileId = 0;
+                        curBlockFileIdBad = false;
+
+                        string[] parts = line.Substring(7).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length >= 2
+                            && int.TryParse(parts[0], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int classId)
+                            && classId == 114
+                            && parts[1].Length > 1 && parts[1][0] == '&'
+                            && !(parts.Length >= 3 && parts[2] == "stripped"))
+                        {
+                            inDoc114 = true;
+                        }
                         continue;
                     }
-                    if (blockIndent >= 0)
+
+                    if (!inDoc114) continue;
+
+                    if (flowBuf != null)
                     {
-                        string trimmedStart = line.TrimStart();
-                        if (trimmedStart.Length == 0 || trimmedStart[0] == '#') continue;
-                        int indent = line.Length - trimmedStart.Length;
-                        if (indent > blockIndent)
+                        string piece = line.Trim();
+                        if (flowBuf.Length + 1 + piece.Length > MaxFlowChars)
                         {
-                            string trimmed = trimmedStart.Trim();
+                            flowBuf = null;
+                            seenScript = true;
+                            continue;
+                        }
+                        flowBuf.Append(' ').Append(piece);
+                        if (line.IndexOf('}') >= 0)
+                        {
+                            var parsed = ParseScriptFlowRef(flowBuf.ToString());
+                            curGuid = parsed.Guid;
+                            curFileId = parsed.FileId;
+                            flowBuf = null;
+                            seenScript = true;
+                        }
+                        continue;
+                    }
+
+                    string trimmedStart = line.TrimStart();
+                    if (trimmedStart.Length == 0 || trimmedStart[0] == '#') continue;
+
+                    int indent = 0;
+                    while (indent < line.Length && line[indent] == ' ') indent++;
+
+                    if (!sawRootType)
+                    {
+                        if (indent == 0 && line.TrimEnd().EndsWith(":", StringComparison.Ordinal))
+                            sawRootType = true;
+                        continue;
+                    }
+
+                    if (topIndent < 0)
+                    {
+                        if (indent <= 0) continue;
+                        topIndent = indent;
+                    }
+
+                    if (inScriptBlock)
+                    {
+                        if (indent > topIndent)
+                        {
+                            string trimmed = line.Substring(indent).Trim();
                             if (trimmed.StartsWith("fileID:", StringComparison.Ordinal))
                             {
-                                if (long.TryParse(trimmed.Substring(7).Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedId))
-                                    blockFileId = parsedId;
+                                string v = StripYamlInlineComment(trimmed.Substring(7)).Trim();
+                                if (long.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedId))
+                                    curFileId = parsedId;
+                                else
+                                    curBlockFileIdBad = true;
                             }
                             else if (trimmed.StartsWith("guid:", StringComparison.Ordinal))
                             {
-                                string g = trimmed.Substring(5).Trim().Trim('\'', '"');
-                                if (g.Length == 32) blockGuid = g.ToLowerInvariant();
+                                string g = NormalizeHexGuid(trimmed.Substring(5));
+                                if (!string.IsNullOrEmpty(g)) curGuid = g;
                             }
                             continue;
                         }
-                        long fid = blockFileId ?? MonoScript.ScriptFileId;
-                        return !string.IsNullOrEmpty(blockGuid) && fid != 0 ? (blockGuid, fid) : default;
+                        inScriptBlock = false;
+                        seenScript = true;
+                        if (curBlockFileIdBad) curFileId = 0;
                     }
-                    string start = line.TrimStart();
-                    if (!start.StartsWith("m_Script:", StringComparison.Ordinal)) continue;
-                    string val = start.Substring(9).Trim();
-                    if (val.Length == 0)
+
+                    if (indent != topIndent) continue;
+                    string field = line.Substring(topIndent);
+                    if (field.Length == 0 || field[0] == '-') continue;
+
+                    if (!seenScript && field.StartsWith("m_Script:", StringComparison.Ordinal))
                     {
-                        blockIndent = line.Length - start.Length;
+                        string val = StripYamlInlineComment(field.Substring(9)).Trim();
+                        if (val.Length == 0)
+                        {
+                            inScriptBlock = true;
+                        }
+                        else if (val[0] == '{')
+                        {
+                            if (val.IndexOf('}') >= 0)
+                            {
+                                var parsed = ParseScriptFlowRef(val);
+                                curGuid = parsed.Guid;
+                                curFileId = parsed.FileId;
+                                seenScript = true;
+                            }
+                            else if (val.Length <= MaxFlowChars)
+                            {
+                                flowBuf = new System.Text.StringBuilder(val);
+                            }
+                            else
+                            {
+                                seenScript = true;
+                            }
+                        }
+                        else
+                        {
+                            seenScript = true;
+                        }
                     }
-                    else if (val[0] == '{' && val.IndexOf('}') < 0)
+                    else if (curName.Length == 0 && field.StartsWith("m_Name:", StringComparison.Ordinal))
                     {
-                        flowBuf = val;
-                    }
-                    else
-                    {
-                        return ParseScriptFlowRef(val);
+                        curName = UnquoteYamlScalar(StripYamlInlineComment(field.Substring(7)));
                     }
                 }
-                if (flowBuf != null) return ParseScriptFlowRef(flowBuf);
-                if (blockIndent >= 0)
+                FinishDoc();
+                if (docs.Count == 0) return default;
+                var chosen = docs[0];
+                if (docs.Count > 1 && !string.IsNullOrEmpty(fileStem))
                 {
-                    long fid = blockFileId ?? MonoScript.ScriptFileId;
-                    return !string.IsNullOrEmpty(blockGuid) && fid != 0 ? (blockGuid, fid) : default;
+                    foreach (var d in docs)
+                    {
+                        if (string.Equals(d.Name, fileStem, StringComparison.Ordinal))
+                        {
+                            chosen = d;
+                            break;
+                        }
+                    }
                 }
+                return !string.IsNullOrEmpty(chosen.Guid) && chosen.FileId != 0 ? (chosen.Guid, chosen.FileId) : default;
             }
             catch { }
             return default;
@@ -1834,6 +2026,7 @@ namespace UnityEditor
         static void ImportNow(string guid)
         {
             string path = GUIDToAssetPath(guid);
+            s_ScriptOfAsset.Remove(guid);
             InvalidateDependencyHash(guid, path);
             if (Compat.EditorWindowGuiMeasured && Kind(path) == "script")
                 ReimportScriptMetadata(path, guid);
@@ -1867,6 +2060,8 @@ namespace UnityEditor
         /// <summary>A plugin DLL's script: the class it stands for, which GetClass answers.</summary>
         Type m_PluginClass;
         internal bool m_FromPlugin;
+        /// <summary>The fileID emitted when serializing a reference to this script in Unity YAML.</summary>
+        internal long SerializedFileId => m_FromPlugin ? m_FileId : (m_FileId != 0 ? m_FileId : ScriptFileId);
         /// <summary>Transient custom icons for persistent scripts keyed by (guid, fileId), so
         /// held MonoScript references stay synchronized across MonoImporter reimports.</summary>
         static readonly Dictionary<(string Guid, long FileId), Texture2D> s_TransientIcons = new Dictionary<(string, long), Texture2D>();

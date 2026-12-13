@@ -5418,94 +5418,19 @@ fn model_mesh_json(
     Ok(answer)
 }
 
-/// Parses `(guid, fileID)` from a flow `m_Script` mapping such as
-/// `{fileID: 16995157, guid: a811bde74b26b53498b4f6d872b09b6d, type: 3}`.
-fn parse_script_flow_ref(flow: &str) -> Option<(String, i64)> {
-    let guid = flow
-        .split("guid:")
-        .nth(1)
-        .map(|g| g.split([',', '}']).next().unwrap_or("").trim().to_string())
-        .filter(|g| !g.is_empty())?;
-    let file_id = match flow.split("fileID:").nth(1) {
-        Some(rest) => rest.split([',', '}']).next()?.trim().parse::<i64>().ok()?,
-        None => unbound_assets::meta::PROJECT_SCRIPT_FILE_ID,
-    };
-    (file_id != 0).then_some((guid, file_id))
-}
-
-/// Reads the first `m_Script:` `(guid, fileID)` from a YAML asset file by streaming lines instead
-/// of reading the whole file into memory, returning `None` on binary (non-UTF-8 or NUL-containing)
-/// files. Handles single-line flow, multi-line flow, and block `m_Script:` mappings.
+/// Reads the main `MonoBehaviour`'s `m_Script` `(guid, fileID)` from a YAML asset file via
+/// [`unbound_assets::meta::peek_main_object`], returning `None` on binary, non-MonoBehaviour,
+/// missing-script, or malformed files.
 fn read_asset_script_ref(file: &Path) -> Option<(String, i64)> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(file).ok()?;
-    let mut reader = std::io::BufReader::with_capacity(8 * 1024, f);
-    if reader.fill_buf().ok()?.contains(&0) {
-        return None;
-    }
-    let mut line = String::new();
-    let mut flow_buf: Option<String> = None;
-    let mut block_indent: Option<usize> = None;
-    let mut block_guid: Option<String> = None;
-    let mut block_file_id: Option<i64> = None;
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
-            if let Some(buf) = flow_buf {
-                return parse_script_flow_ref(&buf);
-            }
-            if block_indent.is_some() {
-                let guid = block_guid.filter(|g| !g.is_empty())?;
-                let fid = block_file_id.unwrap_or(unbound_assets::meta::PROJECT_SCRIPT_FILE_ID);
-                return (fid != 0).then_some((guid, fid));
-            }
-            return None;
+    match unbound_assets::meta::peek_main_object(file) {
+        unbound_assets::meta::MainObjectPeek::Found(h)
+            if h.class_id == 114 && h.script_file_id != 0 =>
+        {
+            h.script_guid
+                .filter(|g| !g.is_empty())
+                .map(|g| (g, h.script_file_id))
         }
-        if line.as_bytes().contains(&0) {
-            return None;
-        }
-        if let Some(ref mut buf) = flow_buf {
-            buf.push(' ');
-            buf.push_str(line.trim());
-            if line.contains('}') {
-                return parse_script_flow_ref(buf);
-            }
-            continue;
-        }
-        if let Some(parent_indent) = block_indent {
-            let trimmed_start = line.trim_start();
-            if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
-                continue;
-            }
-            let indent = line.len() - trimmed_start.len();
-            if indent > parent_indent {
-                let trimmed = trimmed_start.trim();
-                if let Some(v) = trimmed.strip_prefix("fileID:") {
-                    block_file_id = v.trim().parse::<i64>().ok();
-                } else if let Some(v) = trimmed.strip_prefix("guid:") {
-                    let g = v.trim().trim_matches(['\'', '"']).to_string();
-                    if !g.is_empty() {
-                        block_guid = Some(g);
-                    }
-                }
-                continue;
-            }
-            let guid = block_guid.filter(|g| !g.is_empty())?;
-            let fid = block_file_id.unwrap_or(unbound_assets::meta::PROJECT_SCRIPT_FILE_ID);
-            return (fid != 0).then_some((guid, fid));
-        }
-        let trimmed_start = line.trim_start();
-        if let Some(rest) = trimmed_start.strip_prefix("m_Script:") {
-            let val = rest.trim();
-            if val.is_empty() {
-                block_indent = Some(line.len() - trimmed_start.len());
-            } else if val.starts_with('{') && !val.contains('}') {
-                flow_buf = Some(val.to_string());
-            } else {
-                return parse_script_flow_ref(val);
-            }
-        }
+        _ => None,
     }
 }
 
@@ -10790,7 +10715,7 @@ mod tests {
         let block = dir.join("plugin_block.asset");
         std::fs::write(
             &block,
-            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script:\n    fileID: -1902389345\n    guid: fedcba9876543210fedcba9876543210\n  m_Name: Block\n",
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: # block comment\n    fileID: -1902389345 # md4\n    guid: 'fedcba9876543210fedcba9876543210' # dll\n  m_Name: Block\n",
         )
         .unwrap();
         assert_eq!(
@@ -10798,8 +10723,24 @@ mod tests {
             Some(("fedcba9876543210fedcba9876543210".into(), -1902389345))
         );
 
+        // Quoted flow GUID, nested m_Script ignored, and stripped/non-MonoBehaviour docs skipped.
+        let nested_multi = dir.join("nested_multi.asset");
+        std::fs::write(
+            &nested_multi,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: SubMat\n--- !u!114 &99 stripped\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}\n--- !u!114 &11400000\nMonoBehaviour:\n  nested:\n    m_Script: {fileID: 11500000, guid: ffffffffffffffffffffffffffffffff, type: 3}\n  m_Script: {fileID: 19283746, guid: \"1234567890abcdef1234567890abcdef\", type: 3} # inline\n  m_Name: nested_multi\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::read_asset_script_ref(&nested_multi),
+            Some(("1234567890abcdef1234567890abcdef".into(), 19283746))
+        );
+
         let no_guid = dir.join("no_guid.asset");
-        std::fs::write(&no_guid, "MonoBehaviour:\n  m_Script: {fileID: 0}\n").unwrap();
+        std::fs::write(
+            &no_guid,
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {fileID: 0}\n",
+        )
+        .unwrap();
         assert_eq!(super::read_asset_script_ref(&no_guid), None);
 
         // Binary asset without newlines must bail out on the initial buffer check.
