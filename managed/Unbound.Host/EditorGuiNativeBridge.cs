@@ -230,6 +230,9 @@ public static unsafe partial class EditorGuiNativeBridge
     }
 
     static readonly StringTable s_Strings = new();
+    static readonly PrefabUtility.PrefabHierarchyCache s_HierarchyPrefabCache = new();
+    static readonly Dictionary<Type, uint> s_HierarchyTypeNameIdx = new();
+    static readonly Dictionary<string, uint> s_HierarchyPrefabPathIdx = new(StringComparer.Ordinal);
 
     static void WriteUtf8(BinaryWriter w, string? s)
     {
@@ -288,7 +291,11 @@ public static unsafe partial class EditorGuiNativeBridge
         *outLen = 0;
         try
         {
+            MainThreadCheck.EnsureRunningOnMainThread();
             s_Strings.Clear();
+            s_HierarchyPrefabCache.Clear();
+            s_HierarchyTypeNameIdx.Clear();
+            s_HierarchyPrefabPathIdx.Clear();
             s_BodyScratch.SetLength(0);
             using (var body = new BinaryWriter(s_BodyScratch, Encoding.UTF8, leaveOpen: true))
             {
@@ -306,7 +313,7 @@ public static unsafe partial class EditorGuiNativeBridge
                     if (s_GuiPrefabStageDirty && !s_GuiPrefabStageReadOnly) sFlags |= 2;
                     body.Write(sFlags);
                     body.Write((uint)1);
-                    WriteGameObject(body, s_GuiPrefabStageRoot, isPlaying: false, inheritedPrefabPathIdx: uint.MaxValue);
+                    WriteGameObject(body, s_GuiPrefabStageRoot, isPlaying: false, parentActiveInHierarchy: true);
                 }
                 else
                 {
@@ -349,7 +356,7 @@ public static unsafe partial class EditorGuiNativeBridge
                             var root = s.Roots[r];
                             if (root == null || root.m_Destroyed)
                                 continue;
-                            WriteGameObject(body, root, isPlaying, inheritedPrefabPathIdx: uint.MaxValue);
+                            WriteGameObject(body, root, isPlaying, parentActiveInHierarchy: true);
                         }
                     }
                 }
@@ -373,35 +380,45 @@ public static unsafe partial class EditorGuiNativeBridge
             Native.Log((int)LogType.Exception, $"EditorGuiNativeBridge.ReadHierarchy failed: {e}");
             return 1;
         }
+        finally
+        {
+            // Release all Type and PrefabInstanceData references immediately so collectible
+            // game AssemblyLoadContexts can unload cleanly across domain reloads.
+            s_HierarchyTypeNameIdx.Clear();
+            s_HierarchyPrefabCache.Clear();
+            s_HierarchyPrefabPathIdx.Clear();
+            s_Strings.Clear();
+        }
     }
 
-    static void WriteGameObject(BinaryWriter w, GameObject go, bool isPlaying, uint inheritedPrefabPathIdx, int depth = 0)
+    static void WriteGameObject(BinaryWriter w, GameObject go, bool isPlaying, bool parentActiveInHierarchy, int depth = 0)
     {
-        w.Write(go.GetInstanceID());
+        w.Write(go.m_InstanceID);
         WriteUtf8(w, go.m_Name);
         w.Write(s_Strings.Intern(go.m_Tag ?? "Untagged"));
         w.Write(go.m_Layer);
 
-        bool isPrefabInst = !isPlaying && PrefabUtility.IsPartOfPrefabInstance(go);
+        bool isPrefabInst = false;
         uint prefabPathIdx = uint.MaxValue;
-        if (isPrefabInst)
+        if (!isPlaying)
         {
-            if (inheritedPrefabPathIdx != uint.MaxValue && !PrefabUtility.IsAnyPrefabInstanceRoot(go))
+            string p = s_HierarchyPrefabCache.ResolvePath(go, out isPrefabInst);
+            if (isPrefabInst && !string.IsNullOrEmpty(p))
             {
-                prefabPathIdx = inheritedPrefabPathIdx;
-            }
-            else
-            {
-                string? p = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(go);
-                if (!string.IsNullOrEmpty(p))
+                if (!s_HierarchyPrefabPathIdx.TryGetValue(p, out prefabPathIdx))
+                {
                     prefabPathIdx = s_Strings.Intern(p);
+                    s_HierarchyPrefabPathIdx[p] = prefabPathIdx;
+                }
             }
         }
 
+        bool activeSelf = go.m_IsActive;
+        bool activeInHierarchy = parentActiveInHierarchy && !go.m_IsPrefabAsset && activeSelf && !go.m_AwaitingSceneAwake;
         byte flags = 0;
-        if (go.activeSelf) flags |= 1;
-        if (go.activeInHierarchy) flags |= 2;
-        if (go.isStatic) flags |= 4;
+        if (activeSelf) flags |= 1;
+        if (activeInHierarchy) flags |= 2;
+        if (go.m_StaticEditorFlags != 0) flags |= 4;
         if (isPrefabInst) flags |= 8;
         w.Write(flags);
         w.Write(prefabPathIdx);
@@ -420,12 +437,17 @@ public static unsafe partial class EditorGuiNativeBridge
             var c = comps[i];
             if (c == null || c.m_Destroyed)
                 continue;
-            w.Write(c.GetInstanceID());
+            w.Write(c.m_InstanceID);
             var ct = c.GetType();
-            w.Write(s_Strings.Intern(ct.FullName ?? ct.Name));
-            byte enabledState = c is Behaviour b ? (b.enabled ? (byte)2 : (byte)1)
-                : c is Renderer r ? (r.enabled ? (byte)2 : (byte)1)
-                : c is Collider col ? (col.enabled ? (byte)2 : (byte)1)
+            if (!s_HierarchyTypeNameIdx.TryGetValue(ct, out uint typeIdx))
+            {
+                typeIdx = s_Strings.Intern(ct.FullName ?? ct.Name);
+                s_HierarchyTypeNameIdx[ct] = typeIdx;
+            }
+            w.Write(typeIdx);
+            byte enabledState = c is Behaviour b ? (b.m_Enabled ? (byte)2 : (byte)1)
+                : c is Renderer r ? (r.m_Enabled ? (byte)2 : (byte)1)
+                : c is Collider col ? (col.m_Enabled ? (byte)2 : (byte)1)
                 : (byte)0;
             w.Write(enabledState);
         }
@@ -449,7 +471,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 var childGo = tr.m_Children[i]?.m_GameObject;
                 if (childGo == null || childGo.m_Destroyed)
                     continue;
-                WriteGameObject(w, childGo, isPlaying, prefabPathIdx, depth + 1);
+                WriteGameObject(w, childGo, isPlaying, activeInHierarchy, depth + 1);
             }
         }
     }

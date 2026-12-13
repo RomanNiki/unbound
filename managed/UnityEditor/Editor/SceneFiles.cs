@@ -396,6 +396,9 @@ namespace Unbound.Runtime
             readonly WriteTarget m_Target;
             SortedDictionary<long, YTextDocument> m_Out = new SortedDictionary<long, YTextDocument>();
             readonly Dictionary<long, YTextDocument> m_Source = new Dictionary<long, YTextDocument>();
+            // O(1) index of stripped source documents by (m_PrefabInstance fileId, m_CorrespondingSourceObject fileId, lowercased guid or "").
+            readonly Dictionary<(long PiId, long SourceFileId, string SourceGuid), long> m_SourceStripped = new Dictionary<(long, long, string), long>();
+            HashSet<long> m_LoadedInstanceIds;
             /// <summary>The file ids of every object written (Unbound's and the file's).</summary>
             readonly Dictionary<Object, long> m_Ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
             readonly HashSet<long> m_Used = new HashSet<long>();
@@ -651,7 +654,21 @@ namespace Unbound.Runtime
                 var file = Path.Combine(ProjectInfo.ProjectPath, m_Target.Path);
                 if (!File.Exists(file)) return;
                 foreach (var d in UnityYamlText.Parse(File.ReadAllText(file)))
+                {
                     m_Source[d.FileId] = d;
+                    if (d.Stripped())
+                    {
+                        var piNode = d.Body.Get("m_PrefabInstance");
+                        if (piNode == null) continue;
+                        long piId = ParseFileId(piNode);
+                        if (piId == 0) continue;
+                        var srcNode = d.Body.Get("m_CorrespondingSourceObject");
+                        long srcFileId = ParseFileId(srcNode);
+                        var docGuid = srcNode?.Get("guid")?.Text;
+                        string guidKey = docGuid?.ToLowerInvariant();
+                        m_SourceStripped.TryAdd((piId, srcFileId, guidKey), d.FileId);
+                    }
+                }
             }
 
             // ------------------------------------------------------------ ids
@@ -711,9 +728,15 @@ namespace Unbound.Runtime
             /// <summary>The file's stripped document of the instance's object (0: none).</summary>
             long FileStripped(PrefabLink link)
             {
-                foreach (var d in m_Source.Values)
-                    if (StrippedMatches(d, link, allowEmptyBody: false))
-                        return d.FileId;
+                long piId = InstanceFileId(link.Instance);
+                if (piId == 0 || m_SourceStripped.Count == 0) return 0;
+                var linkGuid = link.SourceGuid ?? link.Instance.SourceGuid;
+                string linkGuidLower = linkGuid?.ToLowerInvariant();
+                if (linkGuidLower != null && m_SourceStripped.TryGetValue((piId, link.SourceFileId, linkGuidLower), out long matched))
+                    return matched;
+                if (string.Equals(link.Instance.SourceGuid, linkGuid, StringComparison.OrdinalIgnoreCase)
+                    && m_SourceStripped.TryGetValue((piId, link.SourceFileId, null), out long implicitMatched))
+                    return implicitMatched;
                 return 0;
             }
 
@@ -1544,9 +1567,16 @@ namespace Unbound.Runtime
             /// them still is): an instance of a missing prefab has none and stays as read.</summary>
             bool InstanceGone(long instanceId)
             {
-                foreach (var pair in m_Target.FileIds)
-                    if (pair.Key is not null && Link(pair.Key) is PrefabLink link && InstanceFileId(link.Instance) == instanceId) return true;
-                return false;
+                if (m_LoadedInstanceIds == null)
+                {
+                    m_LoadedInstanceIds = new HashSet<long>();
+                    foreach (var pair in m_Target.FileIds)
+                    {
+                        if (pair.Key is not null && Link(pair.Key) is PrefabLink link)
+                            m_LoadedInstanceIds.Add(InstanceFileId(link.Instance));
+                    }
+                }
+                return m_LoadedInstanceIds.Contains(instanceId);
             }
 
             void SceneRoots(List<GameObject> roots)
