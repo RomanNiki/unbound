@@ -694,7 +694,7 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
             "tool_call",
         ):
             assert eager_tool in compact_set, f"Missing eager tool '{eager_tool}' in compact tools/list"
-        for deferred_tool in ("navmesh_bake", "terrain_create", "prefab_create", "material_create"):
+        for deferred_tool in ("navmesh_bake", "terrain_create", "prefab_create", "material_create", "build"):
             assert deferred_tool not in compact_set, f"Deferred tool '{deferred_tool}' must not be eagerly listed in compact mode"
         print(f"      Compact tools/list verified: {len(compact_names)} tools, {compact_bytes} bytes.")
 
@@ -718,10 +718,19 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         directory = client.call_tool("tool_search", {})
         assert directory["mode"] == "directory"
         assert directory["totalUnderlyingTools"] == 148
-        assert directory["totalDomainTools"] == 11
+        assert directory["totalDomainTools"] == 12
         domain_ids = {d["domain"] for d in directory["domains"]}
-        for d in ("settings", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
+        for d in ("settings", "build", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
             assert d in domain_ids, f"Missing domain '{d}' from tool_search directory"
+
+        build_search = client.call_tool("tool_search", {"query": "build"})
+        assert build_search["mode"] == "search"
+        build_names = [t["name"] for t in build_search["tools"]]
+        assert build_names[0] == "build", f"Expected 'build' facade first for query='build', got {build_names}"
+        assert build_search["tools"][0]["kind"] == "domain"
+        assert "inputSchema" in build_search["tools"][0]
+        assert "list_targets" in build_search["tools"][0]["inputSchema"]["properties"]["action"]["enum"]
+        assert "run" in build_search["tools"][0]["inputSchema"]["properties"]["action"]["enum"]
 
         nav_search = client.call_tool("tool_search", {"query": "navmesh"})
         assert nav_search["mode"] == "search"
@@ -760,6 +769,28 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         assert unk_err["code"] == "unknown_tool"
 
         # Verify domain-consolidated facades via BOTH `tool_call` and direct `tools/call`.
+        build_targets = client.call_tool(
+            "tool_call",
+            {"name": "build", "arguments": {"action": "list_targets"}},
+        )
+        assert isinstance(build_targets.get("hostOs"), str) and build_targets["hostOs"]
+        targets_by_name = {t["target"]: t for t in build_targets.get("targets", [])}
+        for expected_target in ("macos", "linux", "windows", "ios", "ios-sim", "android"):
+            assert expected_target in targets_by_name, f"Missing build target '{expected_target}': {targets_by_name}"
+            entry = targets_by_name[expected_target]
+            assert isinstance(entry.get("available"), bool)
+            assert isinstance(entry.get("artifactKind"), str) and entry["artifactKind"]
+            if not entry["available"]:
+                assert isinstance(entry.get("unavailableReason"), str) and entry["unavailableReason"]
+        if sys.platform == "darwin":
+            assert targets_by_name["macos"]["available"] is True
+            assert targets_by_name["macos"]["artifactKind"] == ".app"
+            assert targets_by_name["linux"]["available"] is False
+            assert targets_by_name["windows"]["available"] is False
+        elif sys.platform.startswith("linux"):
+            assert targets_by_name["linux"]["available"] is True
+            assert targets_by_name["macos"]["available"] is False
+
         tags_via_tc = client.call_tool(
             "tool_call",
             {"name": "settings", "arguments": {"domain": "tags_layers", "action": "get"}},
@@ -915,7 +946,7 @@ def run_e2e(
         full_bytes = len(json.dumps(tools_list, separators=(",", ":")).encode("utf-8"))
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 161, f"Expected 161 tools in --mcp-tools=full mode (148 + 11 domain + 2 meta), got {len(tool_names)}"
+        assert len(tool_names) == 162, f"Expected 162 tools in --mcp-tools=full mode (148 + 12 domain + 2 meta), got {len(tool_names)}"
         if compact_bytes is not None:
             ratio = full_bytes / compact_bytes
             assert ratio >= 8.0, f"Expected >8x compact savings, got compact={compact_bytes}B full={full_bytes}B ({ratio:.2f}x)"
@@ -924,6 +955,7 @@ def run_e2e(
             "tool_search",
             "tool_call",
             "settings",
+            "build",
             "prefab",
             "navmesh",
             "terrain",
