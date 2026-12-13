@@ -1601,11 +1601,12 @@ namespace Unbound.Runtime
             var factory = SerializationRules.FactoryFor(elemType);
             var plan = PlanFor(elemType);
             bool hasCallbacks = typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType);
+            bool checkDerivedCallbacks = !hasCallbacks && !elemType.IsSealed;
             for (int i = 0; i < src.Length; i++)
             {
                 var item = src[i];
                 if (item == null) { dst[i] = (T)factory(); continue; }
-                if (hasCallbacks)
+                if (hasCallbacks || (checkDerivedCallbacks && item is ISerializationCallbackReceiver))
                 {
                     try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
                     catch (Exception e) { Debug.LogException(e); }
@@ -1720,11 +1721,12 @@ namespace Unbound.Runtime
             var factory = SerializationRules.FactoryFor(elemType);
             var plan = PlanFor(elemType);
             bool hasCallbacks = typeof(ISerializationCallbackReceiver).IsAssignableFrom(elemType);
+            bool checkDerivedCallbacks = !hasCallbacks && !elemType.IsSealed;
             for (int i = 0; i < count; i++)
             {
                 var item = src[i];
                 if (item == null) { dst.Add((T)factory()); continue; }
-                if (hasCallbacks)
+                if (hasCallbacks || (checkDerivedCallbacks && item is ISerializationCallbackReceiver))
                 {
                     try { ((ISerializationCallbackReceiver)item).OnBeforeSerialize(); }
                     catch (Exception e) { Debug.LogException(e); }

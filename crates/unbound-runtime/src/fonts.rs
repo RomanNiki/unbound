@@ -25,22 +25,44 @@ use unbound_yaml::Guid;
 struct FileMetaStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
 }
 
 impl FileMetaStamp {
     fn of(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (ino, dev) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.dev())
+        };
         Some(Self {
             len: meta.len(),
             modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            dev,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheStamp {
+    Immutable,
+    File(FileMetaStamp),
 }
 
 #[derive(Clone, Copy)]
 struct OpenedEntry {
     handle: u64,
-    stamp: Option<FileMetaStamp>,
+    stamp: CacheStamp,
 }
 
 static FACES: RwLock<Vec<Arc<FontFace>>> = RwLock::new(Vec::new());
@@ -64,14 +86,14 @@ fn register(face: FontFace) -> u64 {
 /// The face of a font source (a collection's `index`th), loaded once per unchanged `stamp`.
 fn load_with_hinting(
     key: (PathBuf, u32),
-    stamp: Option<FileMetaStamp>,
+    stamp: CacheStamp,
     colr_native_hinting: bool,
     data: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<u64> {
     {
         let opened = opened_map().lock().unwrap();
         if let Some(entry) = opened.get(&key)
-            && (stamp.is_none() || entry.stamp == stamp)
+            && entry.stamp == stamp
         {
             return Ok(entry.handle);
         }
@@ -79,7 +101,7 @@ fn load_with_hinting(
     let face = FontFace::from_bytes_with_native_colr_hinting(data()?, key.1, colr_native_hinting)?;
     let mut opened = opened_map().lock().unwrap();
     if let Some(entry) = opened.get(&key)
-        && (stamp.is_none() || entry.stamp == stamp)
+        && entry.stamp == stamp
     {
         return Ok(entry.handle);
     }
@@ -91,20 +113,22 @@ fn load_with_hinting(
 fn load(key: (PathBuf, u32), data: impl FnOnce() -> Result<Vec<u8>>) -> Result<u64> {
     load_with_hinting(
         key,
-        None,
+        CacheStamp::Immutable,
         crate::state::state().font_colr_native_hinting,
         data,
     )
 }
 
 fn load_file_with_hinting(path: &Path, index: u32, colr_native_hinting: bool) -> Result<u64> {
-    let stamp = FileMetaStamp::of(path);
-    load_with_hinting(
-        (path.to_path_buf(), index),
-        stamp,
-        colr_native_hinting,
-        || std::fs::read(path).with_context(|| format!("reading {}", path.display())),
-    )
+    let key = (path.to_path_buf(), index);
+    let Some(stamp) = FileMetaStamp::of(path) else {
+        opened_map().lock().unwrap().remove(&key);
+        let _ = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        bail!("reading {}: not a regular file", path.display());
+    };
+    load_with_hinting(key, CacheStamp::File(stamp), colr_native_hinting, || {
+        std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+    })
 }
 
 fn load_file(path: &Path, index: u32) -> Result<u64> {
@@ -644,9 +668,9 @@ fn is_regular_style(style: &str) -> bool {
         || style.eq_ignore_ascii_case("roman")
 }
 
-/// Builds a case-insensitive family -> preferred `(path, index)` lookup table matching
-/// [`find_os_font_linear`]'s precedence: first Regular/Book/Normal/Roman face of the family,
-/// else the first listed face of the family.
+/// Builds a case-insensitive family -> preferred `(path, index)` lookup table matching the OS
+/// font lookup precedence: first Regular/Book/Normal/Roman face of the family, else the first
+/// listed face of the family.
 fn build_os_font_index(fonts: &[OsFont]) -> HashMap<String, (PathBuf, u32)> {
     let mut index: HashMap<String, (PathBuf, u32, bool)> = HashMap::with_capacity(fonts.len() / 2);
     for font in fonts {
@@ -903,6 +927,13 @@ mod tests {
         assert_ne!(
             h_first, h_reloaded,
             "modified font file on disk must reload"
+        );
+
+        // Deleting a cached font file must fail instead of returning a stale handle.
+        std::fs::remove_file(&copy_path).unwrap();
+        assert!(
+            load_file_with_hinting(&copy_path, 0, false).is_err(),
+            "deleted font file must not return a stale cached handle"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -514,6 +514,50 @@ namespace CollectibleProbe
             return weakAlc;
         }
 
+        [Serializable]
+        class BaseListElement
+        {
+            public string SerializedPayload = "";
+        }
+
+        [Serializable]
+        sealed class DerivedCallbackListElement : BaseListElement, ISerializationCallbackReceiver
+        {
+            [NonSerialized] public string LiveValue = "";
+            public void OnBeforeSerialize() => SerializedPayload = LiveValue;
+            public void OnAfterDeserialize() { }
+        }
+
+        sealed class DerivedElementHolder : MonoBehaviour
+        {
+            public BaseListElement[] ArrayItems;
+            public List<BaseListElement> ListItems;
+        }
+
+        [Fact]
+        public void CompositeClassCollectionsInvokeDerivedOnBeforeSerialize()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("DerivedHolder");
+            var holder = go.AddComponent<DerivedElementHolder>();
+            holder.ArrayItems = new BaseListElement[] { new DerivedCallbackListElement { LiveValue = "from-array" } };
+            holder.ListItems = new List<BaseListElement> { new DerivedCallbackListElement { LiveValue = "from-list" } };
+            var clone = Object.Instantiate(go);
+            try
+            {
+                var clonedHolder = clone.GetComponent<DerivedElementHolder>();
+                Assert.Single(clonedHolder.ArrayItems);
+                Assert.Equal("from-array", clonedHolder.ArrayItems[0].SerializedPayload);
+                Assert.Single(clonedHolder.ListItems);
+                Assert.Equal("from-list", clonedHolder.ListItems[0].SerializedPayload);
+            }
+            finally
+            {
+                Object.DestroyImmediate(clone);
+                Object.DestroyImmediate(go);
+            }
+        }
+
         [Fact]
         public void NativeGlyphSourceCachesByKeyDistinctFaceIndexAndInvalidatesOnFileChange()
         {
@@ -523,17 +567,22 @@ namespace CollectibleProbe
             try
             {
                 NativeGlyphSource.ClearCache();
+                var fontPath = Path.Combine(tmpDir, "sample.ttf");
+                var metaPath = fontPath + ".meta";
+                File.WriteAllBytes(fontPath, new byte[] { 1, 2, 3, 4 });
+                File.WriteAllText(metaPath, "fileFormatVersion: 2\n");
+                var escapedPath = System.Text.Json.JsonEncodedText.Encode(fontPath).ToString();
+
                 int calls = 0;
                 ulong nextHandle = 100;
+                bool failNext = false;
                 NativeGlyphSource.s_CallForTests = req =>
                 {
                     calls++;
+                    if (failNext) return "";
                     ulong h = ++nextHandle;
-                    return $"{{\"handle\":{h},\"unitsPerEm\":1000,\"ascender\":800,\"descender\":-200,\"lineGap\":0,\"yMax\":900,\"yMin\":-200,\"family\":\"TestFont\",\"style\":\"Regular\",\"found\":true}}";
+                    return $"{{\"handle\":{h},\"unitsPerEm\":1000,\"ascender\":800,\"descender\":-200,\"lineGap\":0,\"yMax\":900,\"yMin\":-200,\"family\":\"TestFont\",\"style\":\"Regular\",\"path\":\"{escapedPath}\",\"found\":true,\"settings\":{{\"fontSize\":16,\"textureCase\":-2,\"characterSpacing\":0,\"characterPadding\":1,\"fontNames\":[\"OriginalName\"],\"fallbackFonts\":[\"fb1\"],\"renderingMode\":0,\"ascentCalculationMode\":1,\"shouldRoundAdvanceValue\":true}}}}";
                 };
-
-                var fontPath = Path.Combine(tmpDir, "sample.ttf");
-                File.WriteAllBytes(fontPath, new byte[] { 1, 2, 3, 4 });
 
                 // Repeated opens of same (file, faceIndex=0) hit managed cache -> 1 FFI call.
                 var f0a = NativeGlyphSource.OpenFile(fontPath, faceIndex: 0, quiet: true);
@@ -564,24 +613,45 @@ namespace CollectibleProbe
                 Assert.True(b2.HasGlyphData);
                 Assert.Equal(4, calls);
 
-                // OpenGuid caches on normal import, bypasses on ReloadImported.
+                // OpenGuid caches with file + .meta stamps, clones Settings arrays, invalidates on .meta edit,
+                // bypasses on ReloadImported, and evicts on failed reload.
                 var g1 = NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789");
+                g1.Settings.FontNames[0] = "Mutated";
                 var g2 = NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789");
                 Assert.Equal(g1.Handle, g2.Handle);
+                Assert.Equal("OriginalName", g2.Settings.FontNames[0]);
                 Assert.Equal(5, calls);
-                var gReload = NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789", bypassCache: true);
-                Assert.NotEqual(g1.Handle, gReload.Handle);
+
+                // Editing .meta invalidates s_GuidCache cleanly.
+                File.WriteAllText(metaPath, "fileFormatVersion: 2\n# updated meta\n");
+                var gMetaEdited = NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789");
+                Assert.NotEqual(g1.Handle, gMetaEdited.Handle);
                 Assert.Equal(6, calls);
+
+                // Explicit bypassCache (ReloadImported) reloads.
+                var gReload = NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789", bypassCache: true);
+                Assert.NotEqual(gMetaEdited.Handle, gReload.Handle);
+                Assert.Equal(7, calls);
+
+                // Failed reload evicts stale cache entry so next open calls native again.
+                failNext = true;
+                Assert.Null(NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789", quiet: true, bypassCache: true));
+                Assert.Equal(8, calls);
+                failNext = false;
+                var gRecovered = NativeGlyphSource.OpenGuid("abcdef0123456789abcdef0123456789");
+                Assert.NotNull(gRecovered);
+                Assert.NotEqual(gReload.Handle, gRecovered.Handle);
+                Assert.Equal(9, calls);
 
                 // OpenNames and OpenEditorResource deduplicate repeat calls.
                 var n1 = NativeGlyphSource.OpenNames(new[] { "Arial" });
                 var n2 = NativeGlyphSource.OpenNames(new[] { "Arial" });
                 Assert.Equal(n1.Handle, n2.Handle);
-                Assert.Equal(7, calls);
+                Assert.Equal(10, calls);
                 var e1 = NativeGlyphSource.OpenEditorResource(42);
                 var e2 = NativeGlyphSource.OpenEditorResource(42);
                 Assert.Equal(e1.Handle, e2.Handle);
-                Assert.Equal(8, calls);
+                Assert.Equal(11, calls);
             }
             finally
             {

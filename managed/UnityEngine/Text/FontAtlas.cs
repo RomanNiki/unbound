@@ -64,6 +64,7 @@ namespace Unbound.Runtime
             public int YMin { get; set; }
             public string Family { get; set; }
             public string Style { get; set; }
+            public string Path { get; set; }
             public bool Found { get; set; } = true;
             public FontSettingsJson Settings { get; set; }
         }
@@ -84,12 +85,23 @@ namespace Unbound.Runtime
         /// <summary>Stands in for `Native.Call("font-open", request)` in tests.</summary>
         internal static Func<string, string> s_CallForTests;
 
+        sealed class CachedGuidOpen
+        {
+            internal string AssetPath;
+            internal long AssetLength;
+            internal long AssetLastWriteTicks;
+            internal bool HasMeta;
+            internal long MetaLength;
+            internal long MetaLastWriteTicks;
+            internal OpenJson Info;
+        }
+
         static readonly object s_CacheLock = new object();
         static readonly Dictionary<(string Path, int FaceIndex), (long Length, long LastWriteTicks, OpenJson Info)> s_FileCache =
             new Dictionary<(string, int), (long, long, OpenJson)>();
         static readonly Dictionary<string, OpenJson> s_BuiltinCache = new Dictionary<string, OpenJson>(StringComparer.Ordinal);
         static readonly Dictionary<long, OpenJson> s_EditorResourceCache = new Dictionary<long, OpenJson>();
-        static readonly Dictionary<string, OpenJson> s_GuidCache = new Dictionary<string, OpenJson>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, CachedGuidOpen> s_GuidCache = new Dictionary<string, CachedGuidOpen>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, OpenJson> s_NamesCache = new Dictionary<string, OpenJson>(StringComparer.Ordinal);
 
         internal static void ClearCache()
@@ -109,6 +121,23 @@ namespace Unbound.Runtime
             }
         }
 
+        static FontSettingsJson CloneSettings(FontSettingsJson s)
+        {
+            if (s == null) return null;
+            return new FontSettingsJson
+            {
+                FontSize = s.FontSize,
+                TextureCase = s.TextureCase,
+                CharacterSpacing = s.CharacterSpacing,
+                CharacterPadding = s.CharacterPadding,
+                FontNames = s.FontNames != null && s.FontNames.Length > 0 ? (string[])s.FontNames.Clone() : Array.Empty<string>(),
+                FallbackFonts = s.FallbackFonts != null && s.FallbackFonts.Length > 0 ? (string[])s.FallbackFonts.Clone() : Array.Empty<string>(),
+                RenderingMode = s.RenderingMode,
+                AscentCalculationMode = s.AscentCalculationMode,
+                ShouldRoundAdvanceValue = s.ShouldRoundAdvanceValue,
+            };
+        }
+
         static NativeGlyphSource FromInfo(OpenJson info)
         {
             if (info == null) return null;
@@ -123,7 +152,7 @@ namespace Unbound.Runtime
                 Family = info.Family ?? "",
                 Style = info.Style ?? "",
                 Found = info.Found,
-                Settings = info.Settings,
+                Settings = CloneSettings(info.Settings),
             };
         }
 
@@ -193,6 +222,7 @@ namespace Unbound.Runtime
             if (root.TryGetProperty("yMin", out p) && p.ValueKind == JsonValueKind.Number) info.YMin = p.GetInt32();
             if (root.TryGetProperty("family", out p) && p.ValueKind == JsonValueKind.String) info.Family = p.GetString();
             if (root.TryGetProperty("style", out p) && p.ValueKind == JsonValueKind.String) info.Style = p.GetString();
+            if (root.TryGetProperty("path", out p) && p.ValueKind == JsonValueKind.String) info.Path = p.GetString();
             if (root.TryGetProperty("found", out p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)) info.Found = p.GetBoolean();
             if (root.TryGetProperty("settings", out p) && p.ValueKind == JsonValueKind.Object)
             {
@@ -227,13 +257,40 @@ namespace Unbound.Runtime
             var key = guid ?? "";
             if (!bypassCache && key.Length > 0)
             {
+                CachedGuidOpen cached;
                 lock (s_CacheLock)
-                    if (s_GuidCache.TryGetValue(key, out var cached)) return FromInfo(cached);
+                    s_GuidCache.TryGetValue(key, out cached);
+                if (cached != null
+                    && TryGetFileStamp(cached.AssetPath, out long aLen, out long aTicks)
+                    && aLen == cached.AssetLength && aTicks == cached.AssetLastWriteTicks)
+                {
+                    bool hasMeta = TryGetFileStamp(cached.AssetPath + ".meta", out long mLen, out long mTicks);
+                    if (hasMeta == cached.HasMeta && (!hasMeta || (mLen == cached.MetaLength && mTicks == cached.MetaLastWriteTicks)))
+                        return FromInfo(cached.Info);
+                }
             }
             var info = CallOpenJson(WriteJsonObject(w => w.WriteString("guid", key)), quiet);
-            if (info != null && key.Length > 0)
+            if (key.Length > 0)
             {
-                lock (s_CacheLock) s_GuidCache[key] = info;
+                if (info != null && TryGetFileStamp(info.Path, out long assetLen, out long assetTicks))
+                {
+                    bool hasMeta = TryGetFileStamp(info.Path + ".meta", out long metaLen, out long metaTicks);
+                    var entry = new CachedGuidOpen
+                    {
+                        AssetPath = info.Path,
+                        AssetLength = assetLen,
+                        AssetLastWriteTicks = assetTicks,
+                        HasMeta = hasMeta,
+                        MetaLength = metaLen,
+                        MetaLastWriteTicks = metaTicks,
+                        Info = info,
+                    };
+                    lock (s_CacheLock) s_GuidCache[key] = entry;
+                }
+                else
+                {
+                    lock (s_CacheLock) s_GuidCache.Remove(key);
+                }
             }
             return FromInfo(info);
         }
@@ -260,6 +317,10 @@ namespace Unbound.Runtime
             if (info != null && hasStamp)
             {
                 lock (s_CacheLock) s_FileCache[key] = (len, ticks, info);
+            }
+            else
+            {
+                lock (s_CacheLock) s_FileCache.Remove(key);
             }
             return FromInfo(info);
         }
@@ -394,10 +455,15 @@ namespace Unbound.Runtime
         internal static NativeGlyphSource OsFace(string family)
         {
             if (string.IsNullOrEmpty(family) || !Native.IsReady) return null;
-            if (s_OsFaces.TryGetValue(family, out var face)) return face;
-            face = OpenOsFont(new[] { family });
-            s_OsFaces[family] = face;
-            return face;
+            lock (s_CacheLock)
+                if (s_OsFaces.TryGetValue(family, out var cached)) return cached;
+            var face = OpenOsFont(new[] { family });
+            lock (s_CacheLock)
+            {
+                if (s_OsFaces.TryGetValue(family, out var existing)) return existing;
+                s_OsFaces[family] = face;
+                return face;
+            }
         }
 
         static GlyphSource s_LegacyOsFallback;
@@ -409,16 +475,24 @@ namespace Unbound.Runtime
         {
             get
             {
-                if (s_LegacyOsFallbackOpened || !Native.IsReady) return s_LegacyOsFallback;
-                s_LegacyOsFallbackOpened = true;
+                lock (s_CacheLock)
+                    if (s_LegacyOsFallbackOpened || !Native.IsReady) return s_LegacyOsFallback;
                 var sources = new List<GlyphSource>();
                 foreach (var name in LegacyOsFallbackNames)
                 {
                     var face = OsFace(name);
                     if (face != null && !sources.Contains(face)) sources.Add(face);
                 }
-                s_LegacyOsFallback = sources.Count > 0 ? new ChainGlyphSource(sources) : null;
-                return s_LegacyOsFallback;
+                GlyphSource built = sources.Count > 0 ? new ChainGlyphSource(sources) : null;
+                lock (s_CacheLock)
+                {
+                    if (!s_LegacyOsFallbackOpened)
+                    {
+                        s_LegacyOsFallback = built;
+                        s_LegacyOsFallbackOpened = true;
+                    }
+                    return s_LegacyOsFallback;
+                }
             }
         }
 
@@ -429,16 +503,24 @@ namespace Unbound.Runtime
         {
             get
             {
-                if (s_OsFallbackOpened || !Native.IsReady) return s_OsFallback;
-                s_OsFallbackOpened = true;
+                lock (s_CacheLock)
+                    if (s_OsFallbackOpened || !Native.IsReady) return s_OsFallback;
                 var sources = new List<GlyphSource>();
                 foreach (var group in s_OsFallbackGroups)
                 {
                     var source = OpenOsFont(group);
                     if (source != null) sources.Add(source);
                 }
-                s_OsFallback = sources.Count > 0 ? new ChainGlyphSource(sources) : null;
-                return s_OsFallback;
+                GlyphSource built = sources.Count > 0 ? new ChainGlyphSource(sources) : null;
+                lock (s_CacheLock)
+                {
+                    if (!s_OsFallbackOpened)
+                    {
+                        s_OsFallback = built;
+                        s_OsFallbackOpened = true;
+                    }
+                    return s_OsFallback;
+                }
             }
         }
 
