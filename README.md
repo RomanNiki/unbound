@@ -27,8 +27,9 @@ The installer checks the archive's SHA-256 checksum, installs to `~/.unbound` an
 **Windows x86_64**
 
 Download `unbound-windows-x86_64.zip` from the [latest release](https://github.com/ShayperCool/unbound/releases/latest).
-Extract the whole archive, then add the extracted `unbound\bin` folder to your `PATH`.
-Open a new terminal and run `unbound --version` to check the installation.
+Extract the whole archive, then double-click `unbound\bin\unbound.exe` to open **Unbound Hub**.
+To use the CLI from a terminal, add the extracted `unbound\bin` folder to your `PATH`, open a new
+terminal, and run `unbound --version` to check the installation.
 
 ### Requirements
 
@@ -53,10 +54,11 @@ Unity Hub installation first. If needed, it asks before downloading a Unity arch
 
 ## Open a project
 
-Start **Unbound Hub** from your terminal.
+Start **Unbound Hub** by running `unbound` with no arguments (or double-clicking
+`unbound\bin\unbound.exe` on Windows).
 
 ```sh
-unbound edit --hub
+unbound
 ```
 
 1. Choose **Add from Disk**. Select the project folder containing `Assets` and `ProjectSettings`.
@@ -371,7 +373,7 @@ build time from the target Unity release's reference assemblies (cached by conte
 
 ```sh
 cargo build --release --locked -p unbound   # also builds the managed engine into target/managed
-target/release/unbound edit --hub
+target/release/unbound
 ```
 
 On Windows (x86_64, MSVC) you need Visual Studio 2022 Build Tools with the "Desktop development
@@ -381,7 +383,7 @@ on `PATH`, or set `PYTHON`) and the .NET 10 SDK (found through `DOTNET_ROOT`, `%
 
 ```powershell
 cargo build --release --locked -p unbound
-.\target\release\unbound.exe edit --hub
+.\target\release\unbound.exe
 ```
 
 Contributor tooling (shared build cache, probe runners, the landing gate) is described in
