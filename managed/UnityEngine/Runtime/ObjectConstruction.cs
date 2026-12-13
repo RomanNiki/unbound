@@ -18,13 +18,11 @@ namespace Unbound.Runtime
         sealed class ConstructorPlan
         {
             internal readonly Action<object> RunCtor;
-            internal readonly bool IsOwnCtor;
             internal readonly bool IsEngineComponentNonMono;
 
-            internal ConstructorPlan(Action<object> runCtor, bool isOwnCtor, bool isEngineComponentNonMono)
+            internal ConstructorPlan(Action<object> runCtor, bool isEngineComponentNonMono)
             {
                 RunCtor = runCtor;
-                IsOwnCtor = isOwnCtor;
                 IsEngineComponentNonMono = isEngineComponentNonMono;
             }
         }
@@ -76,10 +74,9 @@ namespace Unbound.Runtime
             il.Emit(OpCodes.Call, ctor);
             il.Emit(OpCodes.Ret);
             var runCtor = (Action<object>)dm.CreateDelegate(typeof(Action<object>));
-            bool isOwn = ctor.DeclaringType == type;
             bool isEngineNonMono = typeof(UnityEngine.Component).IsAssignableFrom(type)
                 && !typeof(UnityEngine.MonoBehaviour).IsAssignableFrom(type);
-            plan = new ConstructorPlan(runCtor, isOwn, isEngineNonMono);
+            plan = new ConstructorPlan(runCtor, isEngineNonMono);
             s_Plans.AddOrUpdate(type, plan);
             return plan;
         }

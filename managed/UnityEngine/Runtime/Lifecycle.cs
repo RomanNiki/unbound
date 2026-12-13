@@ -783,7 +783,7 @@ namespace Unbound.Runtime
             s_FixedUpdate.RemoveDomain(oldContext);
             s_PendingStart.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
             s_PendingStartSet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-            s_PendingStartRemoved = 0;
+            s_PendingStartRemoved = Math.Max(0, s_PendingStart.Count - s_PendingStartSet.Count);
             s_OnGUI.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
             s_OnGUISet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
             s_OnRenderObject.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));

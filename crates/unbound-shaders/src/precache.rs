@@ -83,8 +83,8 @@ impl DepRecorder {
     ) {
         self.resolved
             .entry(path)
-            .and_modify(|(_, existing_stamp)| {
-                if existing_stamp.is_none() {
+            .and_modify(|(existing_hash, existing_stamp)| {
+                if existing_stamp.is_none() && *existing_hash == hash {
                     *existing_stamp = stamp;
                 }
             })
