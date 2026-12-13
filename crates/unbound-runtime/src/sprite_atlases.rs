@@ -128,6 +128,9 @@ impl AtlasIndex {
     /// Returns the atlas GUIDs (in index order, including masters of referenced variants) that
     /// are either directly in `guids` or pack any texture GUID in `guids`.
     pub fn referenced_by(&self, guids: &HashSet<Guid>) -> Vec<Guid> {
+        if self.atlases.is_empty() || guids.is_empty() {
+            return Vec::new();
+        }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut include = |idx: usize| {
@@ -142,9 +145,20 @@ impl AtlasIndex {
                 out.push(entry.guid);
             }
         };
-        for (idx, entry) in self.atlases.iter().enumerate() {
-            if guids.contains(&entry.guid) {
+        if guids.len() < self.atlases.len() {
+            let mut matched_indices: Vec<usize> = guids
+                .iter()
+                .filter_map(|g| self.by_guid.get(g).copied())
+                .collect();
+            matched_indices.sort_unstable();
+            for idx in matched_indices {
                 include(idx);
+            }
+        } else {
+            for (idx, entry) in self.atlases.iter().enumerate() {
+                if guids.contains(&entry.guid) {
+                    include(idx);
+                }
             }
         }
         for g in guids {
