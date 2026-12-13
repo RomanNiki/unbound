@@ -398,6 +398,51 @@ namespace Unbound
             get { lock (s_Lock) return s_Registered.Count; }
         }
 
+        static readonly Assembly s_UnityEngineFacade = new UnityEngineFacadeAssembly();
+
+        /// <summary>Returns <see cref="AppDomain.GetAssemblies()"/> with a lightweight
+        /// <c>UnityEngine</c> facade proxy appended on standalone players when NativeAOT trimming
+        /// omits the pure type-forwarding <c>UnityEngine.dll</c> assembly. Plugins reflecting
+        /// <c>AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "UnityEngine")?.GetType("UnityEngine.Application")</c>
+        /// then resolve <see cref="UnityEngine.Application"/> and detect <c>RuntimePlatform.IPhonePlayer</c>
+        /// without duplicating types in <see cref="Assembly.GetTypes()"/>.</summary>
+        public static Assembly[] GetAssemblies(AppDomain domain)
+        {
+            if (domain is null) throw new NullReferenceException();
+            var loaded = domain.GetAssemblies();
+            if (!UnityEngine.ProjectInfo.IsStandalonePlayer)
+                return loaded;
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                if (string.Equals(loaded[i].GetName().Name, "UnityEngine", StringComparison.Ordinal))
+                    return loaded;
+            }
+            var result = new Assembly[loaded.Length + 1];
+            Array.Copy(loaded, result, loaded.Length);
+            result[loaded.Length] = s_UnityEngineFacade;
+            return result;
+        }
+
+        sealed class UnityEngineFacadeAssembly : Assembly
+        {
+            static readonly AssemblyName s_Name = new AssemblyName("UnityEngine")
+            {
+                Version = new Version(0, 0, 0, 0),
+            };
+            static readonly Assembly s_CoreModule = typeof(UnityEngine.Application).Assembly;
+
+            public override string FullName => "UnityEngine, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
+            public override string Location => string.Empty;
+            public override bool IsDynamic => false;
+            public override AssemblyName GetName() => (AssemblyName)s_Name.Clone();
+            public override AssemblyName GetName(bool copiedName) => (AssemblyName)s_Name.Clone();
+            public override Type[] GetTypes() => Array.Empty<Type>();
+            public override Type[] GetExportedTypes() => Array.Empty<Type>();
+            public override Type GetType(string name) => s_CoreModule.GetType(name, throwOnError: false, ignoreCase: false);
+            public override Type GetType(string name, bool throwOnError) => s_CoreModule.GetType(name, throwOnError, ignoreCase: false);
+            public override Type GetType(string name, bool throwOnError, bool ignoreCase) => s_CoreModule.GetType(name, throwOnError, ignoreCase);
+        }
+
         public static void add_AssemblyResolve(AppDomain domain, ResolveEventHandler value)
         {
             if (domain is null) throw new NullReferenceException();
