@@ -395,11 +395,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Build a standalone player package (`macos`, `linux`, `windows`, `ios`, `ios-sim`, `android`).
+    /// Build a standalone player package (`macos`, `linux`, `windows`, `ios`, `ios-sim`, `ios-xcode`, `android`).
     Build {
         #[command(subcommand)]
         subcommand: Option<BuildCommand>,
-        /// Build target when not using a target subcommand (`macos`, `linux`, `windows`, `ios`, `ios-sim`, `android`).
+        /// Build target when not using a target subcommand (`macos`, `linux`, `windows`, `ios`, `ios-sim`, `ios-xcode`, `android`).
         #[arg(long, value_name = "TARGET")]
         target: Option<String>,
         /// List all build targets with host availability and missing prerequisites, then exit.
@@ -438,6 +438,9 @@ enum Command {
         /// Skip managed C# script compilation.
         #[arg(long)]
         skip_scripts: bool,
+        /// Export a portable iOS Xcode project without invoking `xcodebuild` (valid with `--target ios`/`ios-sim`/`ios-xcode` on any host OS).
+        #[arg(long, visible_aliases = ["xcode-only", "project-only"])]
+        export_xcode: bool,
     },
 }
 
@@ -545,21 +548,21 @@ enum BuildCommand {
         key_pass: Option<String>,
     },
     /// Build a standalone iOS Xcode project, `.app` bundle, and optional `.ipa` directly from the
-    /// Unity project.
+    /// Unity project (or export a portable Xcode project on Linux/Windows/macOS with `--export-xcode`).
     Ios {
         /// The Unity project directory.
         #[arg(long, short, default_value = ".")]
         project: PathBuf,
-        /// Output directory (or `.ipa` path when packaging an archive).
+        /// Output directory (or `.ipa` path when packaging an archive on macOS).
         #[arg(long, short)]
-        out: PathBuf,
+        out: Option<PathBuf>,
         /// Target Apple Silicon iOS Simulator (`iphonesimulator`, `aarch64-apple-ios-sim`).
         #[arg(long, conflicts_with = "device")]
         simulator: bool,
         /// Target physical iOS arm64 devices (`iphoneos`, `aarch64-apple-ios`).
         #[arg(long)]
         device: bool,
-        /// Package the built `.app` into a `Payload/<App>.app` `.ipa` archive.
+        /// Package the built `.app` into a `Payload/<App>.app` `.ipa` archive (macOS only).
         #[arg(long)]
         ipa: bool,
         /// Size-optimized release build (default when `--debug` is not given).
@@ -580,10 +583,16 @@ enum BuildCommand {
         /// Skip managed C# script compilation (packs scenes, assets, and plugins only).
         #[arg(long)]
         skip_scripts: bool,
+        /// Export a portable, ready-to-build Xcode project on any host OS (Linux, Windows, or macOS) without requiring Xcode locally.
+        #[arg(long, visible_aliases = ["xcode-only", "project-only"])]
+        export_xcode: bool,
+        /// Materialize native iOS static libraries inside an exported Xcode project directory on macOS.
+        #[arg(long, value_name = "XCODE_DIR", conflicts_with = "export_xcode")]
+        build_exported_libs: Option<PathBuf>,
         /// Generate the Xcode project and Podfile without invoking `xcodebuild`.
         #[arg(long)]
         no_xcodebuild: bool,
-        /// Run `pod install` when a `Podfile` is present (also auto-detected when `pod` is installed).
+        /// Run `pod install` when a `Podfile` is present (also auto-detected on macOS when `pod` is installed).
         #[arg(long, conflicts_with = "no_pod_install")]
         pod_install: bool,
         /// Skip running `pod install` even when a `Podfile` and `pod` CLI are present.
@@ -887,6 +896,7 @@ fn main() -> anyhow::Result<()> {
             min_macos_version,
             scenes,
             skip_scripts,
+            export_xcode,
         } => {
             if list_targets {
                 let host_os = unbound_build::targets::current_host_os();
@@ -909,11 +919,11 @@ fn main() -> anyhow::Result<()> {
                         };
                         match &t.unavailable_reason {
                             Some(reason) => println!(
-                                "  {:8} [{:7}] {:9} ({status}: {reason})",
+                                "  {:9} [{:7}] {:9} ({status}: {reason})",
                                 t.target, t.kind, t.artifact_kind
                             ),
                             None => println!(
-                                "  {:8} [{:7}] {:9} ({status})",
+                                "  {:9} [{:7}] {:9} ({status})",
                                 t.target, t.kind, t.artifact_kind
                             ),
                         }
@@ -1043,12 +1053,36 @@ fn main() -> anyhow::Result<()> {
                         deployment_target,
                         team_id,
                         skip_scripts,
+                        export_xcode,
+                        build_exported_libs,
                         no_xcodebuild,
                         pod_install,
                         no_pod_install,
                         run_build_callbacks,
                         no_build_callbacks,
                     } => {
+                        if let Some(xcode_dir) = build_exported_libs {
+                            unbound_build::build_ios::build_exported_ios_libs(
+                                &unbound_build::build_ios::IosExportedLibsArgs {
+                                    xcode_dir,
+                                    simulator,
+                                    device,
+                                    release: if debug {
+                                        Some(false)
+                                    } else if release {
+                                        Some(true)
+                                    } else {
+                                        None
+                                    },
+                                },
+                            )?;
+                            return Ok(());
+                        }
+                        let out = out.ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing required output path `--out <PATH>` for `unbound build ios`"
+                            )
+                        })?;
                         let artifact = out.clone();
                         unbound_build::build_ios::build_ios(
                             &unbound_build::build_ios::IosBuildArgs {
@@ -1062,6 +1096,7 @@ fn main() -> anyhow::Result<()> {
                                 deployment_target,
                                 team_id,
                                 skip_scripts,
+                                export_xcode,
                                 no_xcodebuild,
                                 pod_install,
                                 no_pod_install,
@@ -1084,6 +1119,19 @@ fn main() -> anyhow::Result<()> {
                 })?;
                 let dev = development || debug;
                 let is_release = if dev { false } else { release || !dev };
+                if export_xcode
+                    && !matches!(
+                        target_id,
+                        unbound_build::targets::BuildTargetId::Ios
+                            | unbound_build::targets::BuildTargetId::IosSim
+                            | unbound_build::targets::BuildTargetId::IosXcode
+                    )
+                {
+                    anyhow::bail!(
+                        "`--export-xcode` is only valid for iOS targets (`ios`, `ios-sim`, `ios-xcode`), not `{}`",
+                        target_id.as_str()
+                    );
+                }
                 match target_id {
                     unbound_build::targets::BuildTargetId::Macos => {
                         let _ = unbound_build::build_desktop::build_desktop(
@@ -1170,13 +1218,16 @@ fn main() -> anyhow::Result<()> {
                         Ok(())
                     }
                     unbound_build::targets::BuildTargetId::Ios
-                    | unbound_build::targets::BuildTargetId::IosSim => {
+                    | unbound_build::targets::BuildTargetId::IosSim
+                    | unbound_build::targets::BuildTargetId::IosXcode => {
                         if !scenes.is_empty() {
                             anyhow::bail!(
                                 "--scene override is currently supported for desktop targets (macos, linux, windows); configure scenes via EditorBuildSettings for ios"
                             );
                         }
                         let is_sim = target_id == unbound_build::targets::BuildTargetId::IosSim;
+                        let is_export = export_xcode
+                            || target_id == unbound_build::targets::BuildTargetId::IosXcode;
                         let artifact = out.clone();
                         unbound_build::build_ios::build_ios(
                             &unbound_build::build_ios::IosBuildArgs {
@@ -1184,12 +1235,13 @@ fn main() -> anyhow::Result<()> {
                                 out,
                                 simulator: is_sim,
                                 device: !is_sim,
-                                ipa: !is_sim,
+                                ipa: !is_sim && !is_export,
                                 release: is_release,
                                 bundle_id,
                                 deployment_target: None,
                                 team_id: None,
                                 skip_scripts,
+                                export_xcode: is_export,
                                 no_xcodebuild: false,
                                 pod_install: false,
                                 no_pod_install: false,
@@ -1429,6 +1481,117 @@ mod cli_tests {
                 subcommand: Some(BuildCommand::Windows(_)),
                 ..
             })
+        ));
+
+        let ios_export = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "ios",
+            "--export-xcode",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/xcode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ios_export.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Ios {
+                    export_xcode: true,
+                    build_exported_libs: None,
+                    ..
+                }),
+                ..
+            })
+        ));
+
+        let ios_alias = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "ios",
+            "--xcode-only",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/xcode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ios_alias.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Ios {
+                    export_xcode: true,
+                    ..
+                }),
+                ..
+            })
+        ));
+
+        let ios_libs = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "ios",
+            "--build-exported-libs",
+            "/tmp/xcode",
+            "--device",
+            "--release",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ios_libs.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Ios {
+                    build_exported_libs: Some(_),
+                    device: true,
+                    release: true,
+                    out: None,
+                    ..
+                }),
+                ..
+            })
+        ));
+
+        let target_xcode = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "--target",
+            "ios-xcode",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/xcode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            target_xcode.command,
+            Some(Command::Build {
+                subcommand: None,
+                target: Some(ref t),
+                ..
+            }) if t == "ios-xcode"
+        ));
+
+        let target_ios_flag = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "--target",
+            "ios",
+            "--export-xcode",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/xcode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            target_ios_flag.command,
+            Some(Command::Build {
+                subcommand: None,
+                target: Some(ref t),
+                export_xcode: true,
+                ..
+            }) if t == "ios"
         ));
     }
 

@@ -13,6 +13,7 @@ pub enum BuildTargetId {
     Windows,
     Ios,
     IosSim,
+    IosXcode,
     Android,
 }
 
@@ -23,6 +24,7 @@ impl BuildTargetId {
         Self::Windows,
         Self::Ios,
         Self::IosSim,
+        Self::IosXcode,
         Self::Android,
     ];
 
@@ -33,9 +35,10 @@ impl BuildTargetId {
             "windows" | "win" | "win64" => Ok(Self::Windows),
             "ios" | "ios-device" | "iphoneos" => Ok(Self::Ios),
             "ios-sim" | "ios-simulator" | "iossim" | "iphonesimulator" => Ok(Self::IosSim),
+            "ios-xcode" | "ios-project" | "ios-export" | "xcode" => Ok(Self::IosXcode),
             "android" => Ok(Self::Android),
             other => bail!(
-                "unsupported build target '{other}': expected one of macos, linux, windows, ios, ios-sim, android"
+                "unsupported build target '{other}': expected one of macos, linux, windows, ios, ios-sim, ios-xcode, android"
             ),
         }
     }
@@ -47,6 +50,7 @@ impl BuildTargetId {
             Self::Windows => "windows",
             Self::Ios => "ios",
             Self::IosSim => "ios-sim",
+            Self::IosXcode => "ios-xcode",
             Self::Android => "android",
         }
     }
@@ -54,7 +58,7 @@ impl BuildTargetId {
     pub fn kind(self) -> &'static str {
         match self {
             Self::Macos | Self::Linux | Self::Windows => "desktop",
-            Self::Ios | Self::IosSim | Self::Android => "mobile",
+            Self::Ios | Self::IosSim | Self::IosXcode | Self::Android => "mobile",
         }
     }
 
@@ -64,6 +68,7 @@ impl BuildTargetId {
             Self::Linux | Self::Windows => "directory",
             Self::Ios => ".ipa",
             Self::IosSim => ".app",
+            Self::IosXcode => "xcodeproj",
             Self::Android => ".apk",
         }
     }
@@ -169,7 +174,8 @@ pub fn list_available_build_targets_with_probes(
                 BuildTargetId::Ios => {
                     if host != "macos" {
                         Some(format!(
-                            "iOS device builds require a macOS host with Xcode installed (current host: {host})."
+                            "Compiling/signing iOS (.ipa) requires a macOS host with Xcode installed (current host: {host}). \
+                             Use target 'ios-xcode' or `unbound build ios --export-xcode` to export a ready-to-build Xcode project from {host} and build it on macOS."
                         ))
                     } else {
                         probes.ios_device_error.clone()
@@ -178,12 +184,14 @@ pub fn list_available_build_targets_with_probes(
                 BuildTargetId::IosSim => {
                     if host != "macos" {
                         Some(format!(
-                            "iOS Simulator builds require a macOS host with Xcode installed (current host: {host})."
+                            "Compiling iOS Simulator (.app) requires a macOS host with Xcode installed (current host: {host}). \
+                             Use target 'ios-xcode' or `unbound build ios --export-xcode` to export a ready-to-build Xcode project from {host} and build it on macOS."
                         ))
                     } else {
                         probes.ios_sim_error.clone()
                     }
                 }
+                BuildTargetId::IosXcode => None,
                 BuildTargetId::Android => probes.android_error.clone(),
             };
             BuildTargetInfo {
@@ -226,6 +234,14 @@ mod tests {
             BuildTargetId::IosSim
         );
         assert_eq!(
+            BuildTargetId::parse("ios-xcode").unwrap(),
+            BuildTargetId::IosXcode
+        );
+        assert_eq!(
+            BuildTargetId::parse("xcode").unwrap(),
+            BuildTargetId::IosXcode
+        );
+        assert_eq!(
             BuildTargetId::parse("android").unwrap(),
             BuildTargetId::Android
         );
@@ -240,7 +256,7 @@ mod tests {
             android_error: Some("Android NDK not found".into()),
         };
         let list = list_available_build_targets_with_probes("macos", &probes);
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 7);
 
         let by_name = |name: &str| list.iter().find(|t| t.target == name).unwrap();
         assert!(by_name("macos").available);
@@ -270,6 +286,10 @@ mod tests {
         assert!(by_name("ios-sim").available);
         assert_eq!(by_name("ios-sim").artifact_kind, ".app");
 
+        assert!(by_name("ios-xcode").available);
+        assert_eq!(by_name("ios-xcode").artifact_kind, "xcodeproj");
+        assert!(by_name("ios-xcode").unavailable_reason.is_none());
+
         assert!(!by_name("ios").available);
         assert_eq!(by_name("ios").artifact_kind, ".ipa");
         assert!(
@@ -292,36 +312,57 @@ mod tests {
     }
 
     #[test]
-    fn list_targets_on_linux_disables_macos_windows_and_ios() {
+    fn list_targets_on_linux_enables_ios_xcode_and_guides_ios_compile() {
         let probes = HostToolchainProbes {
             ios_device_error: None,
             ios_sim_error: None,
             android_error: None,
         };
         let list = list_available_build_targets_with_probes("linux", &probes);
+        assert_eq!(list.len(), 7);
         let by_name = |name: &str| list.iter().find(|t| t.target == name).unwrap();
         assert!(by_name("linux").available);
         assert!(!by_name("macos").available);
         assert!(!by_name("windows").available);
         assert!(!by_name("ios").available);
+        assert!(
+            by_name("ios")
+                .unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("ios-xcode")
+        );
         assert!(!by_name("ios-sim").available);
+        assert!(
+            by_name("ios-sim")
+                .unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("--export-xcode")
+        );
+        assert!(by_name("ios-xcode").available);
+        assert_eq!(by_name("ios-xcode").artifact_kind, "xcodeproj");
+        assert!(by_name("ios-xcode").unavailable_reason.is_none());
         assert!(by_name("android").available);
     }
 
     #[test]
-    fn list_targets_on_windows_enables_windows_only_for_desktop() {
+    fn list_targets_on_windows_enables_windows_and_ios_xcode() {
         let probes = HostToolchainProbes {
             ios_device_error: None,
             ios_sim_error: None,
             android_error: Some("Android SDK not found".into()),
         };
         let list = list_available_build_targets_with_probes("windows", &probes);
+        assert_eq!(list.len(), 7);
         let by_name = |name: &str| list.iter().find(|t| t.target == name).unwrap();
         assert!(by_name("windows").available);
         assert!(!by_name("macos").available);
         assert!(!by_name("linux").available);
         assert!(!by_name("ios").available);
         assert!(!by_name("ios-sim").available);
+        assert!(by_name("ios-xcode").available);
+        assert_eq!(by_name("ios-xcode").artifact_kind, "xcodeproj");
         assert!(!by_name("android").available);
     }
 }

@@ -252,7 +252,7 @@ const DOMAINS: &[DomainInfo] = &[
     },
     DomainInfo {
         id: "build",
-        summary: "Standalone player builds for desktop (macos .app, linux, windows) and mobile (ios, ios-sim, android): list available targets and run builds.",
+        summary: "Standalone player builds for desktop (macos .app, linux, windows) and mobile (ios, ios-sim, ios-xcode, android): list available targets and run builds.",
         domain_tool: Some("build"),
         keywords: &[
             "build",
@@ -265,6 +265,8 @@ const DOMAINS: &[DomainInfo] = &[
             "linux",
             "windows",
             "ios",
+            "ios-xcode",
+            "xcode",
             "android",
             "apk",
             "ipa",
@@ -298,7 +300,15 @@ const SETTINGS_DOMAINS: &[&str] = &[
 
 const SETTINGS_ACTIONS: &[&str] = &["get", "set"];
 const BUILD_ACTIONS: &[&str] = &["list_targets", "run"];
-const BUILD_TARGETS: &[&str] = &["macos", "linux", "windows", "ios", "ios-sim", "android"];
+const BUILD_TARGETS: &[&str] = &[
+    "macos",
+    "linux",
+    "windows",
+    "ios",
+    "ios-sim",
+    "ios-xcode",
+    "android",
+];
 pub const DEFAULT_BUILD_TIMEOUT_SECONDS: u64 = 300;
 pub const MIN_BUILD_TIMEOUT_SECONDS: u64 = 5;
 pub const MAX_BUILD_TIMEOUT_SECONDS: u64 = 1800;
@@ -726,7 +736,7 @@ fn build_domain_tools() -> Vec<ToolDefinition> {
 
     out.push(ToolDefinition {
         name: "build".to_string(),
-        description: "Standalone player build facade for desktop (macos .app, linux, windows) and mobile (ios, ios-sim, android). Actions: list_targets, run.".to_string(),
+        description: "Standalone player build facade for desktop (macos .app, linux, windows) and mobile (ios, ios-sim, ios-xcode, android). Actions: list_targets, run.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -738,7 +748,7 @@ fn build_domain_tools() -> Vec<ToolDefinition> {
                 "target": {
                     "type": "string",
                     "enum": BUILD_TARGETS,
-                    "description": "Target platform for action 'run' (macos, linux, windows, ios, ios-sim, android)."
+                    "description": "Target platform for action 'run' (macos, linux, windows, ios, ios-sim, ios-xcode, android). Use 'ios-xcode' to export a portable Xcode project on any host OS."
                 },
                 "outputPath": {
                     "type": "string",
@@ -2273,6 +2283,19 @@ mod tests {
         assert_eq!(tool, "build");
         assert_eq!(args["target"], "macos");
         assert_eq!(args["development"], false);
+
+        let (tool, args) = resolve_domain_call(
+            "build",
+            json!({
+                "action": "run",
+                "target": "ios-xcode",
+                "outputPath": "/tmp/out-xcode"
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "build");
+        assert_eq!(args["target"], "ios-xcode");
+        assert_eq!(args["outputPath"], "/tmp/out-xcode");
 
         // Validation errors.
         assert!(resolve_domain_call("build", json!({ "action": "run" })).is_err());

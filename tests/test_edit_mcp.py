@@ -775,13 +775,15 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         )
         assert isinstance(build_targets.get("hostOs"), str) and build_targets["hostOs"]
         targets_by_name = {t["target"]: t for t in build_targets.get("targets", [])}
-        for expected_target in ("macos", "linux", "windows", "ios", "ios-sim", "android"):
+        for expected_target in ("macos", "linux", "windows", "ios", "ios-sim", "ios-xcode", "android"):
             assert expected_target in targets_by_name, f"Missing build target '{expected_target}': {targets_by_name}"
             entry = targets_by_name[expected_target]
             assert isinstance(entry.get("available"), bool)
             assert isinstance(entry.get("artifactKind"), str) and entry["artifactKind"]
             if not entry["available"]:
                 assert isinstance(entry.get("unavailableReason"), str) and entry["unavailableReason"]
+        assert targets_by_name["ios-xcode"]["available"] is True
+        assert targets_by_name["ios-xcode"]["artifactKind"] == "xcodeproj"
         if sys.platform == "darwin":
             assert targets_by_name["macos"]["available"] is True
             assert targets_by_name["macos"]["artifactKind"] == ".app"
@@ -797,6 +799,8 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         elif sys.platform.startswith("linux"):
             assert targets_by_name["linux"]["available"] is True
             assert targets_by_name["macos"]["available"] is False
+            assert targets_by_name["ios"]["available"] is False
+            assert "ios-xcode" in targets_by_name["ios"]["unavailableReason"]
             cross_res = client.call_tool(
                 "tool_call",
                 {"name": "build", "arguments": {"action": "run", "target": "macos"}},
