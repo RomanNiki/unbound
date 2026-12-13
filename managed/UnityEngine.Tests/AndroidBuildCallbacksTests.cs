@@ -295,8 +295,12 @@ namespace Unbound.Tests
         static readonly List<string> s_InitTrace = new();
         static bool s_ActivatorRegistered;
 
+        // Generic test fixtures keep UnityEngine.Tests.dll's Assembly.GetTypes() from exposing
+        // closed [InitializeOnLoad] / [InitializeOnLoadMethod] holders to unrelated tests that
+        // invoke EditorInitialization.BeforePlayMode() / LoadEditorDomain() earlier in the same
+        // process (which would pre-run static constructors once per process before this test).
         [InitializeOnLoad]
-        static class ThrowingInitOnLoad
+        static class ThrowingInitOnLoad<TMarker>
         {
             static ThrowingInitOnLoad()
             {
@@ -306,7 +310,7 @@ namespace Unbound.Tests
         }
 
         [InitializeOnLoad]
-        static class GoodInitOnLoad
+        static class GoodInitOnLoad<TMarker>
         {
             static GoodInitOnLoad()
             {
@@ -315,7 +319,7 @@ namespace Unbound.Tests
             }
         }
 
-        static class InitOnLoadMethodHolders
+        static class InitOnLoadMethodHolders<TMarker>
         {
             [InitializeOnLoadMethod]
             static void ThrowingInitMethod()
@@ -347,7 +351,7 @@ namespace Unbound.Tests
         }
 
         [InitializeOnLoad]
-        static class ParentAssemblyInitOnLoad
+        static class ParentAssemblyInitOnLoad<TMarker>
         {
             static ParentAssemblyInitOnLoad()
             {
@@ -356,7 +360,7 @@ namespace Unbound.Tests
         }
 
         [InitializeOnLoad]
-        static class ChildAssemblyInitOnLoad
+        static class ChildAssemblyInitOnLoad<TMarker>
         {
             static ChildAssemblyInitOnLoad()
             {
@@ -401,10 +405,10 @@ namespace Unbound.Tests
 
             var asm = new NamedMixedAssembly(
                 "TestInitOnLoadAssembly",
-                typeof(ThrowingInitOnLoad),
-                typeof(GoodInitOnLoad),
+                typeof(ThrowingInitOnLoad<int>),
+                typeof(GoodInitOnLoad<int>),
                 typeof(OpenGenericInitOnLoad<>),
-                typeof(InitOnLoadMethodHolders),
+                typeof(InitOnLoadMethodHolders<int>),
                 typeof(ActivatorDependentPreprocess));
 
             var discovered = BuildCallbackPipeline.Discover(new[] { asm });
@@ -412,10 +416,10 @@ namespace Unbound.Tests
             Assert.Equal(1, discovered.PreprocessCount);
 
             var initInvoked = BuildCallbackPipeline.RunInitializeOnLoad(new[] { asm });
-            Assert.Contains(typeof(GoodInitOnLoad).FullName, initInvoked);
-            Assert.Contains($"{typeof(InitOnLoadMethodHolders).FullName}.GoodInitMethod", initInvoked);
-            Assert.DoesNotContain(typeof(ThrowingInitOnLoad).FullName, initInvoked);
-            Assert.DoesNotContain($"{typeof(InitOnLoadMethodHolders).FullName}.ThrowingInitMethod", initInvoked);
+            Assert.Contains(typeof(GoodInitOnLoad<int>).FullName, initInvoked);
+            Assert.Contains($"{typeof(InitOnLoadMethodHolders<int>).FullName}.GoodInitMethod", initInvoked);
+            Assert.DoesNotContain(typeof(ThrowingInitOnLoad<int>).FullName, initInvoked);
+            Assert.DoesNotContain($"{typeof(InitOnLoadMethodHolders<int>).FullName}.ThrowingInitMethod", initInvoked);
             Assert.DoesNotContain("method:parameterized", s_InitTrace);
             Assert.DoesNotContain("ctor:generic", s_InitTrace);
 
@@ -444,8 +448,8 @@ namespace Unbound.Tests
 
             // Two-assembly dependency-order control: ChildAssembly (named alphabetically earlier)
             // references ParentAssembly, so ParentAssembly must initialize first.
-            var parentAsm = new NamedMixedAssembly("ZParentAsm", typeof(ParentAssemblyInitOnLoad));
-            var childAsm = new NamedMixedAssembly("AChildAsm", new[] { new AssemblyName("ZParentAsm") }, typeof(ChildAssemblyInitOnLoad));
+            var parentAsm = new NamedMixedAssembly("ZParentAsm", typeof(ParentAssemblyInitOnLoad<int>));
+            var childAsm = new NamedMixedAssembly("AChildAsm", new[] { new AssemblyName("ZParentAsm") }, typeof(ChildAssemblyInitOnLoad<int>));
             BuildCallbackPipeline.RunInitializeOnLoad(new[] { childAsm, parentAsm });
             int parentIdx = s_InitTrace.IndexOf("dep:parent");
             int childIdx = s_InitTrace.IndexOf("dep:child");
