@@ -1624,7 +1624,7 @@ namespace DotRecast.Detour
                 }
 
                 // Append intersection (evaluated in the polygon's surface frame when moved).
-                var surface = fromTile.data.surface;
+                var surface = fromPoly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_GROUND ? fromTile.data.surface : null;
                 bool moved = surface != null && surface.moved;
                 var segStart = moved ? surface.ToLocal(startPos) : startPos;
                 var segEnd = moved ? surface.ToLocal(endPos) : endPos;
@@ -1683,6 +1683,15 @@ namespace DotRecast.Detour
             return surface != null && surface.moved ? surface : null;
         }
 
+        /// Unbound: returns the moved surface owning a ground polygon when the straight-path funnel
+        /// should run in that surface's local frame (always on measured release families, and on
+        /// tilted surfaces on unmeasured families so pitched/rolled planes do not collapse to 1D).
+        DtSurface FunnelSurfaceOf(long polyRef)
+        {
+            var surface = MovedGroundSurfaceOf(polyRef);
+            return surface != null && (m_nav.apexTileFunnelFrame || surface.tilted) ? surface : null;
+        }
+
         public virtual DtStatus FindStraightPath(RcVec3f startPos, RcVec3f endPos,
             Span<long> path, int pathSize,
             Span<DtStraightPath> straightPath, out int straightPathCount, int maxStraightPath,
@@ -1726,8 +1735,7 @@ namespace DotRecast.Detour
                 // apex polygon's moved surface (world space on unmoved surfaces and off-mesh
                 // connections), transforming each newly emitted apex with the previous apex's
                 // surface before advancing the apex polygon (tests/projects/navpath place.links).
-                bool useApexFrame = m_nav.apexTileFunnelFrame;
-                DtSurface apexSurface = useApexFrame ? MovedGroundSurfaceOf(path[0]) : null;
+                DtSurface apexSurface = FunnelSurfaceOf(path[0]);
                 RcVec3f portalApex = apexSurface != null ? apexSurface.ToLocal(closestStartPos) : closestStartPos;
                 RcVec3f portalLeft = closestStartPos;
                 RcVec3f portalRight = closestStartPos;
@@ -1867,19 +1875,25 @@ namespace DotRecast.Detour
                             return stat;
                         }
 
-                        portalApex = apexSurface != null ? apexSurface.ToLocal(corner) : corner;
-                        portalLeft = corner;
-                        portalRight = corner;
-                        leftSide = default;
-                        rightSide = default;
                         apexIndex = cornerIndex;
                         leftIndex = apexIndex;
                         rightIndex = apexIndex;
                         apexPoly = cornerIndex + 1;
-                        if (useApexFrame)
+                        var nextApexSurface = apexPoly < pathSize ? FunnelSurfaceOf(path[apexPoly]) : null;
+                        if (m_nav.apexTileFunnelFrame)
                         {
-                            apexSurface = apexPoly < pathSize ? MovedGroundSurfaceOf(path[apexPoly]) : null;
+                            portalApex = apexSurface != null ? apexSurface.ToLocal(corner) : corner;
+                            apexSurface = nextApexSurface;
                         }
+                        else
+                        {
+                            apexSurface = nextApexSurface;
+                            portalApex = apexSurface != null ? apexSurface.ToLocal(corner) : corner;
+                        }
+                        portalLeft = corner;
+                        portalRight = corner;
+                        leftSide = default;
+                        rightSide = default;
 
                         // Restart
                         i = apexIndex;
@@ -1977,8 +1991,7 @@ namespace DotRecast.Detour
 
             // Unbound: ground polygons connect only within one surface, so the move runs in the
             // start polygon's surface frame when moved (matches the Unity 6000.0.71f1 Editor).
-            m_nav.GetTileAndPolyByRefUnsafe(startRef, out var startTile, out _);
-            DtSurface frame = startTile.data.surface is { moved: true } surface ? surface : null;
+            DtSurface frame = MovedGroundSurfaceOf(startRef);
             if (frame != null)
             {
                 startPos = frame.ToLocal(startPos);
@@ -2019,7 +2032,7 @@ namespace DotRecast.Detour
                 m_nav.GetTileAndPolyByRefUnsafe(curRef, out var curTile, out var curPoly);
 
                 // Collect vertices.
-                var curVerts = curTile.data.FrameVerts;
+                var curVerts = frame != null ? curTile.data.FrameVerts : curTile.data.verts;
                 int nverts = curPoly.vertCount;
                 for (int i = 0; i < nverts; ++i)
                 {
@@ -2404,7 +2417,7 @@ namespace DotRecast.Detour
                 return false;
             }
 
-            var verts = tile.data.FrameVerts;
+            var verts = poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_GROUND ? tile.data.FrameVerts : tile.data.verts;
             float lmin = verts[left + axis] + (verts[right + axis] - verts[left + axis]) * (link.bmin * s);
             float lmax = verts[left + axis] + (verts[right + axis] - verts[left + axis]) * (link.bmax * s);
             if (lmin > lmax)
@@ -2558,7 +2571,7 @@ namespace DotRecast.Detour
             // along x and z there (LinkContainsCrossing).
             RcVec3f worldStartPos = startPos;
             RcVec3f worldEndPos = endPos;
-            DtSurface frame = tile.data.surface;
+            DtSurface frame = poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_GROUND ? tile.data.surface : null;
             if (frame != null && frame.moved)
             {
                 startPos = frame.ToLocal(startPos);
@@ -2591,7 +2604,7 @@ namespace DotRecast.Detour
 
                 // Collect vertices.
                 int nv = 0;
-                var tileVerts = tile.data.FrameVerts;
+                var tileVerts = frame != null ? tile.data.FrameVerts : tile.data.verts;
                 for (int i = 0; i < poly.vertCount; ++i)
                 {
                     verts[nv] = tileVerts.ToVec3(poly.verts[i] * 3);
@@ -3259,8 +3272,7 @@ namespace DotRecast.Detour
 
             // Unbound: ground polygons connect only within one surface, so the local neighbourhood
             // check runs in the start polygon's surface frame when moved.
-            m_nav.GetTileAndPolyByRefUnsafe(startRef, out var startTile, out _);
-            DtSurface frame = startTile.data.surface is { moved: true } surface ? surface : null;
+            DtSurface frame = MovedGroundSurfaceOf(startRef);
             var localCenter = frame != null ? frame.ToLocal(centerPos) : centerPos;
 
             m_tinyNodePool.Clear();
@@ -3359,7 +3371,7 @@ namespace DotRecast.Detour
                     // Check that the polygon does not collide with existing polygons.
 
                     // Collect vertices of the neighbour poly.
-                    var neiVerts = neighbourTile.data.FrameVerts;
+                    var neiVerts = frame != null ? neighbourTile.data.FrameVerts : neighbourTile.data.verts;
                     int npa = neighbourPoly.vertCount;
                     for (int k = 0; k < npa; ++k)
                     {
@@ -3391,7 +3403,7 @@ namespace DotRecast.Detour
                         m_nav.GetTileAndPolyByRefUnsafe(pastRef, out var pastTile, out var pastPoly);
 
                         // Get vertices and test overlap
-                        var pastVerts = pastTile.data.FrameVerts;
+                        var pastVerts = frame != null ? pastTile.data.FrameVerts : pastTile.data.verts;
                         int npb = pastPoly.vertCount;
                         for (int k = 0; k < npb; ++k)
                         {
@@ -3681,8 +3693,7 @@ namespace DotRecast.Detour
 
             // Unbound: wall search runs in the start polygon's surface frame when moved
             // (matches the Unity 6000.0.71f1 Editor).
-            m_nav.GetTileAndPolyByRefUnsafe(startRef, out var startTile, out _);
-            DtSurface frame = startTile.data.surface is { moved: true } surface ? surface : null;
+            DtSurface frame = MovedGroundSurfaceOf(startRef);
             var localCenter = frame != null ? frame.ToLocal(centerPos) : centerPos;
 
             m_nodePool.Clear();
@@ -3714,7 +3725,7 @@ namespace DotRecast.Detour
                 // The API input has been checked already, skip checking internal data.
                 long bestRef = bestNode.id;
                 m_nav.GetTileAndPolyByRefUnsafe(bestRef, out var bestTile, out var bestPoly);
-                var bestVerts = bestTile.data.FrameVerts;
+                var bestVerts = frame != null ? bestTile.data.FrameVerts : bestTile.data.verts;
 
                 // Get parent poly and tile.
                 long parentRef = 0;

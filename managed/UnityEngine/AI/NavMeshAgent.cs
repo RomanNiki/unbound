@@ -678,7 +678,7 @@ namespace UnityEngine.AI
             // Keep the requested transform move pending. With updatePosition enabled, the next
             // synchronization follows it along the connected surface (navbaked warp.sync).
             m_WrittenPosition = m_NextPosition + GroundToWorldOffset();
-            m_PlacementMovePending = Compat.NavMeshIdleMoveMeasured;
+            m_PlacementMovePending = AgentSystem.NeedsPlacementMove(this);
             m_PathPlacementSync = Compat.NavMeshAgentQuerySyncMeasured && m_UpdatePosition;
             return true;
         }
@@ -950,7 +950,7 @@ namespace UnityEngine.AI
             ResetAreaCosts();
             ForgetPath();
             AgentSystem.Add(this);
-            m_PlacementMovePending = Compat.NavMeshIdleMoveMeasured && m_Crowd != null;
+            m_PlacementMovePending = AgentSystem.NeedsPlacementMove(this);
             m_PathPlacementSync = Compat.NavMeshAgentQuerySyncMeasured && m_Crowd != null && m_UpdatePosition;
             if (m_PathPlacementSync) m_PathPoseVersion = transform.m_PoseVersion;
         }
@@ -1593,7 +1593,7 @@ namespace Unbound.Runtime
                 // (Unity 6000.0.71f1, tests/projects/navlinks waitrebuild controls).
                 var restored = agent.m_Crowd;
                 restored.waitingForConnection = moving.waitingForConnection
-                    && restored.OverOffmeshConnection(restored.option.radius * DtCrowd.LinkTriggerRadiusScale);
+                    && restored.OverOffmeshConnection(restored.option.radius * DtCrowd.LinkTriggerRadiusScale, SurfaceOf(agent));
             }
             else if (finishing)
             {
@@ -1829,6 +1829,10 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static bool NeedsPlacementMove(NavMeshAgent agent) =>
+            agent.m_Crowd != null && agent.updatePosition
+            && (Compat.NavMeshIdleMoveMeasured || (SurfaceOf(agent) is { tilted: true } && agent.baseOffset != 0f));
+
         /// <summary>Refreshes placement on the current NavMesh. Synchronizing API calls take in
         /// transform changes. Status and owner reads report the last simulated placement (Unity
         /// 6000.0.71f1, tests/projects/navlinks staleQueries.*).</summary>
@@ -1836,7 +1840,10 @@ namespace Unbound.Runtime
         {
             SyncWorld();
             if (agent.m_Crowd == null && s_Agents.Contains(agent) && agent.WorldVersion != NavWorld.Changes)
-                Place(agent, agent.TransformGroundPosition());
+            {
+                if (Place(agent, agent.TransformGroundPosition()))
+                    agent.m_PlacementMovePending = NeedsPlacementMove(agent);
+            }
             if (followTransform || !Compat.NavMeshAgentQuerySyncMeasured) SyncPosition(agent);
         }
 
@@ -1882,7 +1889,6 @@ namespace Unbound.Runtime
             agent.SetOnNavMesh(true);
             // The transform stays until the agent's next early update (measured).
             DeferTransform(agent);
-            agent.m_PlacementMovePending = Compat.NavMeshIdleMoveMeasured && agent.updatePosition;
             return true;
         }
 

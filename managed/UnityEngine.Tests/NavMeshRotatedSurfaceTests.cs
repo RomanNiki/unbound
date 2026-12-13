@@ -258,7 +258,7 @@ namespace UnityEngine.Tests
                     Assert.Equal(NavMeshPathStatus.PathComplete, agent.pathStatus);
                     // After 2 frames at dt=0.02 the agent has barely accelerated, so remainingDistance
                     // is close to initial Euclidean distance along the surface.
-                    Assert.InRange(agent.remainingDistance, expectedDist - 0.5f, expectedDist + 0.05f);
+                    Assert.InRange(agent.remainingDistance, expectedDist - 0.05f, expectedDist + 0.05f);
                 }
                 else
                 {
@@ -386,6 +386,363 @@ namespace UnityEngine.Tests
             Assert.InRange(Mathf.Abs(afterWarp.x - 8f), 0f, 1e-3f);
             Assert.InRange(Mathf.Abs(afterWarp.y - surfaceY), 0f, 1e-3f);
             Assert.InRange(Mathf.Abs(afterWarp.z - (-7f)), 0f, 1e-3f);
+        }
+
+        [Theory]
+        [InlineData(-90f, 0f, 0f)]
+        [InlineData(0f, 0f, 90f)]
+        [InlineData(35f, 25f, -20f)]
+        public void UnmeasuredReleasePreservesRotatedSurfacePathsAndPlacement(float rx, float ry, float rz)
+        {
+            using var pinned = TestRelease.Pin(TestRelease.Unmeasured);
+            var level = BuildWalledLevel();
+            var built = NavMesh.AddNavMeshData(level);
+            var refPath = new NavMeshPath();
+            Assert.True(NavMesh.CalculatePath(new Vector3(-7f, 0f, -6f), new Vector3(6.5f, 0f, 6.5f), NavMesh.AllAreas, refPath));
+            float expectedLen = PathLength(refPath.corners);
+            Assert.True(NavMesh.SamplePosition(Vector3.zero, out var refHit, 2f, NavMesh.AllAreas));
+            float surfaceY = refHit.position.y;
+            NavMesh.RemoveNavMeshData(built);
+
+            var rot = Quaternion.Euler(rx, ry, rz);
+            var up = rot * Vector3.up;
+            m_Data.Add(NavMesh.AddNavMeshData(level, Vector3.zero, rot));
+
+            var path = new NavMeshPath();
+            Assert.True(NavMesh.CalculatePath(rot * new Vector3(-7f, 0f, -6f), rot * new Vector3(6.5f, 0f, 6.5f), NavMesh.AllAreas, path));
+            Assert.Equal(NavMeshPathStatus.PathComplete, path.status);
+            Assert.InRange(Mathf.Abs(PathLength(path.corners) - expectedLen), 0f, 5e-3f);
+
+            var go = new GameObject("unmeasured-agent");
+            m_Objects.Add(go);
+            go.SetActive(false);
+            go.transform.position = rot * new Vector3(-5f, 0f, 2f);
+            go.transform.localScale = new Vector3(1.2f, 1.4f, 1f);
+            var agent = go.AddComponent<NavMeshAgent>();
+            agent.radius = 0.2f;
+            agent.baseOffset = 0.15f;
+            go.SetActive(true);
+            agent.updateRotation = false;
+            agent.updateUpAxis = false;
+
+            Assert.True(agent.isOnNavMesh);
+            var expectedNext = rot * new Vector3(-5f, surfaceY, 2f) + up * (0.15f * 1.4f);
+            Assert.True((agent.nextPosition - expectedNext).magnitude < 2e-3f,
+                $"expected {expectedNext}, got {agent.nextPosition}");
+        }
+
+        [Fact]
+        public void RejoinDoesNotPullDeferredAgentBackToTransformOnRotatedSurface()
+        {
+            var data = BuildOpenFloor();
+            var rot = Quaternion.Euler(-90f, 0f, 0f);
+            var up = rot * Vector3.up;
+            m_Data.Add(NavMesh.AddNavMeshData(data, Vector3.zero, rot));
+            Assert.True(NavMesh.SamplePosition(Vector3.zero, out var refHit, 2f, NavMesh.AllAreas));
+            float surfaceZ = refHit.position.z;
+
+            var go = new GameObject("rejoin-agent");
+            m_Objects.Add(go);
+            go.transform.position = new Vector3(0f, 0f, 0f);
+            var agent = go.AddComponent<NavMeshAgent>();
+            agent.baseOffset = 0.15f;
+            agent.updateRotation = false;
+            agent.updateUpAxis = false;
+            Assert.True(agent.isOnNavMesh);
+
+            // Move agent along the surface while decoupled from transform, then re-enable
+            // updatePosition (which defers transform sync) and force a NavMesh rebuild (Rejoin).
+            agent.updatePosition = false;
+            var movedPos = new Vector3(4f, 3f, surfaceZ) + up * agent.baseOffset;
+            agent.nextPosition = movedPos;
+            Assert.True((agent.nextPosition - movedPos).magnitude < 2e-3f);
+            agent.updatePosition = true;
+
+            // Adding a second surface forces AgentSystem.SyncWorld() -> Rejoin().
+            var extra = NavMesh.AddNavMeshData(data, new Vector3(100f, 0f, 0f), rot);
+            m_Data.Add(extra);
+            Assert.True(agent.isOnNavMesh);
+            // Rejoin must NOT set m_PlacementMovePending and pull the agent back to transform (0,0,0).
+            Assert.True((agent.nextPosition - movedPos).magnitude < 2e-3f,
+                $"Rejoin pulled deferred agent from {movedPos} to {agent.nextPosition}");
+        }
+
+        [Theory]
+        [InlineData(TestRelease.Measured, NavMeshObstacleShape.Box)]
+        [InlineData(TestRelease.Measured, NavMeshObstacleShape.Capsule)]
+        [InlineData(TestRelease.Unmeasured, NavMeshObstacleShape.Box)]
+        [InlineData(TestRelease.Unmeasured, NavMeshObstacleShape.Capsule)]
+        public void BoxAndCapsuleObstacleAvoidanceWorksOnRotatedSurface(string release, NavMeshObstacleShape shape)
+        {
+            using var pinned = TestRelease.Pin(release);
+            var data = BuildOpenFloor();
+            var rot = Quaternion.Euler(-90f, 0f, 0f);
+            m_Data.Add(NavMesh.AddNavMeshData(data, Vector3.zero, rot));
+            Assert.True(NavMesh.SamplePosition(Vector3.zero, out var refHit, 2f, NavMesh.AllAreas));
+            float surfaceZ = refHit.position.z;
+
+            var walkerGo = new GameObject("walker");
+            m_Objects.Add(walkerGo);
+            walkerGo.transform.position = new Vector3(0f, -5f, surfaceZ);
+            var walker = walkerGo.AddComponent<NavMeshAgent>();
+            walker.radius = 0.4f;
+            walker.height = 1.5f;
+            walker.speed = 4f;
+            walker.acceleration = 20f;
+            walker.obstacleAvoidanceType = ObstacleAvoidanceType.HighQualityObstacleAvoidance;
+            walker.updateRotation = false;
+            walker.updateUpAxis = false;
+
+            var obsGo = new GameObject("obstacle");
+            m_Objects.Add(obsGo);
+            obsGo.transform.position = new Vector3(0.2f, 0f, surfaceZ);
+            obsGo.transform.rotation = rot;
+            var obs = obsGo.AddComponent<NavMeshObstacle>();
+            obs.shape = shape;
+            obs.carving = false;
+            obs.size = new Vector3(1.2f, 2f, 1.2f);
+            obs.radius = 0.6f;
+            obs.height = 2f;
+
+            var target = new Vector3(0f, 5f, surfaceZ);
+            Assert.True(walker.SetDestination(target));
+            bool deflected = false;
+            bool arrived = false;
+            for (int f = 0; f < 400; f++)
+            {
+                AgentSystem.Step();
+                if (Mathf.Abs(walker.nextPosition.x) > 0.25f) deflected = true;
+                if (f > 5 && (walker.nextPosition - target).magnitude < 0.08f && walker.velocity == Vector3.zero)
+                {
+                    arrived = true;
+                    break;
+                }
+            }
+            Assert.True(deflected, $"walker should deflect around {shape} obstacle on -90 deg X surface ({release})");
+            Assert.True(arrived, $"walker should reach destination past {shape} obstacle ({release})");
+        }
+
+        [Fact]
+        public void Crowded2DRotatedArenaPreservesLocalNeighboursAcrossSameXColumn()
+        {
+            var data = NavMeshBuilder.BuildNavMeshData(SmallTiles(), new List<NavMeshBuildSource>
+            {
+                Box(new Vector3(0f, -0.05f, 0f), new Vector3(12f, 0.1f, 90f), 0),
+            }, new Bounds(Vector3.zero, new Vector3(16f, 10f, 96f)), Vector3.zero, Quaternion.identity);
+            var rot = Quaternion.Euler(-90f, 0f, 0f);
+            m_Data.Add(NavMesh.AddNavMeshData(data, Vector3.zero, rot));
+            Assert.True(NavMesh.SamplePosition(Vector3.zero, out var refHit, 2f, NavMesh.AllAreas));
+            float surfaceZ = refHit.position.z;
+
+            // Place 72 distant idle agents in the exact same world-X column (x=0, far away along Y)
+            // so a 1D world-XZ proximity grid would saturate its 64-candidate cap and evict the nearby blocker.
+            for (int i = 0; i < 72; i++)
+            {
+                float y = (i < 36 ? -40f + i * 0.6f : 18f + (i - 36) * 0.6f);
+                var decGo = new GameObject($"crowd-{i}");
+                m_Objects.Add(decGo);
+                decGo.transform.position = new Vector3(0f, y, surfaceZ);
+                var dec = decGo.AddComponent<NavMeshAgent>();
+                dec.radius = 0.3f;
+                dec.speed = 0f;
+                dec.avoidancePriority = 10;
+                dec.updateRotation = false;
+                dec.updateUpAxis = false;
+            }
+
+            var walkerGo = new GameObject("walker");
+            m_Objects.Add(walkerGo);
+            walkerGo.transform.position = new Vector3(0f, -4f, surfaceZ);
+            var walker = walkerGo.AddComponent<NavMeshAgent>();
+            walker.radius = 0.4f;
+            walker.speed = 4f;
+            walker.acceleration = 20f;
+            walker.obstacleAvoidanceType = ObstacleAvoidanceType.HighQualityObstacleAvoidance;
+            walker.updateRotation = false;
+            walker.updateUpAxis = false;
+
+            var blockerGo = new GameObject("blocker");
+            m_Objects.Add(blockerGo);
+            blockerGo.transform.position = new Vector3(0.2f, 0f, surfaceZ);
+            var blocker = blockerGo.AddComponent<NavMeshAgent>();
+            blocker.radius = 0.45f;
+            blocker.speed = 0f;
+            blocker.avoidancePriority = 5;
+            blocker.updateRotation = false;
+            blocker.updateUpAxis = false;
+
+            var target = new Vector3(0f, 4f, surfaceZ);
+            Assert.True(walker.SetDestination(target));
+            bool deflected = false;
+            for (int f = 0; f < 250; f++)
+            {
+                AgentSystem.Step();
+                if (Mathf.Abs(walker.nextPosition.x) > 0.15f)
+                {
+                    deflected = true;
+                    break;
+                }
+            }
+            Assert.True(deflected, "walker should still see nearby blocker in crowded 2D XY column");
+        }
+
+        [Theory]
+        [InlineData(0f)]
+        [InlineData(2.5f)]
+        public void PointAndWideOffMeshLinksAttachTraverseAndRejoinOnRotatedSurface(float width)
+        {
+            var island = NavMeshBuilder.BuildNavMeshData(SmallTiles(), new List<NavMeshBuildSource>
+            {
+                Box(new Vector3(0f, -0.05f, 0f), new Vector3(8f, 0.1f, 8f), 0),
+            }, new Bounds(Vector3.zero, new Vector3(12f, 10f, 12f)), Vector3.zero, Quaternion.identity);
+
+            var rot = Quaternion.Euler(-90f, 0f, 0f);
+            // Two separate 2D islands stacked vertically along world Y (gap from y=4 to y=6).
+            var posA = new Vector3(0f, 0f, 0f);
+            var posB = new Vector3(0f, 10f, 0f);
+            m_Data.Add(NavMesh.AddNavMeshData(island, posA, rot));
+            m_Data.Add(NavMesh.AddNavMeshData(island, posB, rot));
+            Assert.True(NavMesh.SamplePosition(posA, out var hitA, 2f, NavMesh.AllAreas));
+            float surfaceZ = hitA.position.z;
+
+            var invRot = Quaternion.Inverse(rot);
+            var link = NavMesh.AddLink(new NavMeshLinkData
+            {
+                startPosition = invRot * new Vector3(0f, 3.2f, surfaceZ),
+                endPosition = invRot * new Vector3(0f, 6.8f, surfaceZ),
+                width = width,
+                bidirectional = true,
+                costModifier = -1f,
+                area = 0,
+            }, Vector3.zero, rot);
+
+            try
+            {
+                var path = new NavMeshPath();
+                Assert.True(NavMesh.CalculatePath(new Vector3(0f, -1f, surfaceZ), new Vector3(0f, 11f, surfaceZ), NavMesh.AllAreas, path));
+                Assert.Equal(NavMeshPathStatus.PathComplete, path.status);
+                Assert.True(path.corners.Length >= 4, $"expected link path with >=4 corners, got {path.corners.Length}");
+
+                // Manual link traversal + Rejoin check while waiting at link entry.
+                var go = new GameObject("link-agent");
+                m_Objects.Add(go);
+                go.transform.position = new Vector3(0.5f, 2.5f, surfaceZ);
+                var agent = go.AddComponent<NavMeshAgent>();
+                agent.speed = 5f;
+                agent.acceleration = 30f;
+                agent.autoTraverseOffMeshLink = false;
+                agent.updateRotation = false;
+                agent.updateUpAxis = false;
+                Assert.True(agent.SetDestination(new Vector3(0.5f, 11f, surfaceZ)));
+
+                bool reachedLink = false;
+                for (int f = 0; f < 120; f++)
+                {
+                    AgentSystem.Step();
+                    if (agent.isOnOffMeshLink)
+                    {
+                        reachedLink = true;
+                        break;
+                    }
+                }
+                Assert.True(reachedLink, $"agent should reach {(width > 0f ? "wide" : "point")} link on -90 deg X surface");
+
+                // Trigger a NavMesh rebuild while waiting on link, then complete and walk to goal.
+                var extra = NavMesh.AddNavMeshData(island, new Vector3(50f, 0f, 0f), rot);
+                m_Data.Add(extra);
+                AgentSystem.Step();
+                Assert.True(agent.isOnOffMeshLink);
+                agent.CompleteOffMeshLink();
+                Assert.False(agent.isOnOffMeshLink);
+
+                bool arrived = false;
+                for (int f = 0; f < 200; f++)
+                {
+                    AgentSystem.Step();
+                    if ((agent.nextPosition - new Vector3(0.5f, 11f, surfaceZ)).magnitude < 0.2f)
+                    {
+                        arrived = true;
+                        break;
+                    }
+                }
+                Assert.True(arrived, "agent should finish crossing onto second rotated island");
+            }
+            finally
+            {
+                NavMesh.RemoveLink(link);
+            }
+        }
+
+        [Theory]
+        [InlineData(-90f, 0f, 0f)]
+        [InlineData(35f, 25f, -20f)]
+        public void UpdateUpAxisAndUpdateRotationAlignAgentOnRotatedSurface(float rx, float ry, float rz)
+        {
+            var data = BuildOpenFloor();
+            var rot = Quaternion.Euler(rx, ry, rz);
+            var up = rot * Vector3.up;
+            m_Data.Add(NavMesh.AddNavMeshData(data, Vector3.zero, rot));
+            Assert.True(NavMesh.SamplePosition(Vector3.zero, out var refHit, 2f, NavMesh.AllAreas));
+
+            var go = new GameObject("oriented-agent");
+            m_Objects.Add(go);
+            go.transform.position = refHit.position;
+            var agent = go.AddComponent<NavMeshAgent>();
+            agent.speed = 4f;
+            agent.acceleration = 20f;
+            agent.angularSpeed = 720f;
+            agent.updateUpAxis = true;
+            agent.updateRotation = true;
+            Assert.True(agent.isOnNavMesh);
+
+            var dest = rot * new Vector3(6f, 0f, 0f);
+            var expectedForward = (rot * Vector3.right).normalized;
+            Assert.True(agent.SetDestination(dest));
+            for (int f = 0; f < 40; f++) AgentSystem.Step();
+
+            if (Compat.NavMeshOrientationMeasured)
+            {
+                Assert.True(Vector3.Dot(go.transform.up, up) > 0.99f,
+                    $"expected transform.up aligned to {up}, got {go.transform.up}");
+                Assert.True(Vector3.Dot(go.transform.forward, expectedForward) > 0.95f,
+                    $"expected transform.forward aligned to {expectedForward}, got {go.transform.forward}");
+            }
+            else
+            {
+                Assert.True(Vector3.Dot(go.transform.up, Vector3.up) > 0.99f,
+                    $"unmeasured release keeps world up, got {go.transform.up}");
+            }
+        }
+
+        [Fact]
+        public void SetLocalVertsRebuildsDetailVertsForRotatedTileLookup()
+        {
+            var data = BuildOpenFloor();
+            var rot = Quaternion.Euler(-90f, 0f, 0f);
+            var inst = NavMesh.AddNavMeshData(data, new Vector3(3f, -2f, 1f), rot);
+            m_Data.Add(inst);
+
+            var surface = NavWorld.Get(0);
+            Assert.NotNull(surface);
+            Assert.True(NavMesh.SamplePosition(new Vector3(3f, -2f, 1f), out var beforeHit, 2f, NavMesh.AllAreas));
+
+            // Simulate a carved tile on a moved/rotated surface losing its original local arrays and
+            // rebuilding them via DtSurface.SetLocalVerts (which also rebuilds localDetailVerts).
+            var mesh = surface.Mesh;
+            for (int i = 0; i < mesh.GetMaxTiles(); i++)
+            {
+                var tile = mesh.GetTile(i);
+                if (tile?.data?.surface == null) continue;
+                tile.data.localVerts = null;
+                tile.data.localDetailVerts = null;
+                tile.data.surface.SetLocalVerts(tile.data);
+                if (tile.data.detailVerts != null && tile.data.detailVerts.Length > 0)
+                    Assert.Equal(tile.data.detailVerts.Length, tile.data.localDetailVerts.Length);
+            }
+
+            Assert.True(NavMesh.SamplePosition(new Vector3(3f, -2f, 1f), out var afterHit, 2f, NavMesh.AllAreas));
+            Assert.True((afterHit.position - beforeHit.position).magnitude < 1e-3f,
+                $"expected {beforeHit.position}, got {afterHit.position}");
         }
 
         static float PathLength(Vector3[] corners)

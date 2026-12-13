@@ -701,9 +701,21 @@ namespace Unbound.Runtime
             foreach (var item in pending)
             {
                 if (item.Surface != surface || item.Instance.Stamp < after) continue;
-                var h = item.Placed.header;
-                if (p.X < h.bmin.X - snap || p.X > h.bmax.X + snap || p.Z < h.bmin.Z - snap || p.Z > h.bmax.Z + snap
-                    || p.Y < h.bmin.Y - climb || p.Y > h.bmax.Y + climb) continue;
+                var ms = item.MeshSurface;
+                if (ms != null && ms.tilted)
+                {
+                    var lp = ms.ToLocal(p);
+                    var bmin = item.Placed.FrameBmin;
+                    var bmax = item.Placed.FrameBmax;
+                    if (lp.X < bmin.X - snap || lp.X > bmax.X + snap || lp.Z < bmin.Z - snap || lp.Z > bmax.Z + snap
+                        || lp.Y < bmin.Y - climb || lp.Y > bmax.Y + climb) continue;
+                }
+                else
+                {
+                    var h = item.Placed.header;
+                    if (p.X < h.bmin.X - snap || p.X > h.bmax.X + snap || p.Z < h.bmin.Z - snap || p.Z > h.bmax.Z + snap
+                        || p.Y < h.bmin.Y - climb || p.Y > h.bmax.Y + climb) continue;
+                }
                 if (surface.Mesh.AttachesInData(item.Placed, p, snap, climb, out float rank) && rank < best)
                 {
                     best = rank;
@@ -731,13 +743,27 @@ namespace Unbound.Runtime
                 // Over the tile or within the snap radius of it: an end lands on a polygon of the
                 // tile it lies over up to the snap radius away (DtNavMesh.ConnectOffMeshEnd).
                 float snap = SnapRadius(surface);
+                var ms = tile.surface;
+                if (ms != null && ms.tilted)
+                {
+                    var bmin = tile.FrameBmin;
+                    var bmax = tile.FrameBmax;
+                    var le = ms.ToLocal(new RcVec3f(end.x, end.y, end.z));
+                    if (!(le.X < bmin.X - snap || le.X > bmax.X + snap || le.Z < bmin.Z - snap || le.Z > bmax.Z + snap)) ends++;
+                    var start = link.Start;
+                    var ls = ms.ToLocal(new RcVec3f(start.x, start.y, start.z));
+                    if (ls.X < bmin.X || ls.X > bmax.X || ls.Z < bmin.Z || ls.Z > bmax.Z) continue;
+                    if (s_Bindings.TryGetValue(link.Id, out var bound) && bound.Start != tile.ownerData) continue;
+                    add.Add((link, start, end));
+                    continue;
+                }
                 if (!(end.x < h.bmin.X - snap || end.x > h.bmax.X + snap || end.z < h.bmin.Z - snap || end.z > h.bmax.Z + snap)) ends++;
-                var start = link.Start;
-                if (start.x < h.bmin.X || start.x > h.bmax.X || start.z < h.bmin.Z || start.z > h.bmax.Z) continue;
+                var startWorld = link.Start;
+                if (startWorld.x < h.bmin.X || startWorld.x > h.bmax.X || startWorld.z < h.bmin.Z || startWorld.z > h.bmax.Z) continue;
                 // A bound point link starts in the data of its start's nearest polygon only (and
                 // nowhere while its start is unbound).
-                if (s_Bindings.TryGetValue(link.Id, out var bound) && bound.Start != tile.ownerData) continue;
-                add.Add((link, start, end));
+                if (s_Bindings.TryGetValue(link.Id, out var boundWorld) && boundWorld.Start != tile.ownerData) continue;
+                add.Add((link, startWorld, end));
             }
             // Three link slots per end that can land here. DotRecast's own tile builder reserves two
             // per end inside the tile for baked connections (DtNavMeshBuilder.CreateNavMeshData:

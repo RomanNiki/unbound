@@ -89,6 +89,9 @@ namespace DotRecast.Detour.Crowd
         /// <summary>The owning agent validates this newly applied stale path at its next update.</summary>
         public bool deferPathValidation;
 
+        /// Unbound: cached rotated surface frame during collision resolution (avoids repeated lookups across iterations).
+        internal DtSurface collisionFrame;
+
         /// Unbound: the first corner becomes the steering corner (none without corners).
         public void KeepSteer()
         {

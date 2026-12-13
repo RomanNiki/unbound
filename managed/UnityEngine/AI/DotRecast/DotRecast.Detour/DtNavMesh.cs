@@ -297,12 +297,18 @@ namespace DotRecast.Detour
 
 
         // TODO: These methods are duplicates from dtNavMeshQuery, but are needed for off-mesh connection finding.
-        /// Queries polygons within a tile.
+        /// Queries polygons within a tile using world bounds.
         private int QueryPolygonsInTile(DtMeshTile tile, RcVec3f qmin, RcVec3f qmax, Span<long> polys, int maxPolys)
         {
             // Unbound: the world box turned into the frame of the tile's surface.
             if (tile.data.surface != null)
                 tile.data.surface.ToLocalBox(qmin, qmax, out qmin, out qmax);
+            return QueryPolygonsInTileLocal(tile, qmin, qmax, polys, maxPolys);
+        }
+
+        /// Queries polygons within a tile using bounds already in the tile's surface frame.
+        private int QueryPolygonsInTileLocal(DtMeshTile tile, RcVec3f qmin, RcVec3f qmax, Span<long> polys, int maxPolys)
+        {
             if (tile.data.bvTree != null)
             {
                 int nodeIndex = 0;
@@ -1020,7 +1026,22 @@ namespace DotRecast.Detour
             var min = data.header.bmin;
             var max = data.header.bmax;
             if (data.surface != null)
-                data.surface.CellBounds(data.surfaceX, data.surfaceY, out min, out max);
+            {
+                data.surface.CellBounds(data.surfaceX, data.surfaceY, out var cmin, out var cmax);
+                if (data.surface.tilted)
+                {
+                    float climb = data.header.walkableClimb;
+                    float padX = MathF.Abs(data.surface.upAxis.X) * climb;
+                    float padZ = MathF.Abs(data.surface.upAxis.Z) * climb;
+                    min = RcVec3f.Min(cmin, new RcVec3f(min.X - padX, min.Y, min.Z - padZ));
+                    max = RcVec3f.Max(cmax, new RcVec3f(max.X + padX, max.Y, max.Z + padZ));
+                }
+                else
+                {
+                    min = cmin;
+                    max = cmax;
+                }
+            }
             CalcTileLoc(min, out int x0, out int y0);
             CalcTileLoc(max, out int x1, out int y1);
             for (int x = x0; x <= x1; ++x)
@@ -1059,16 +1080,51 @@ namespace DotRecast.Detour
         static bool EndCells(DtSurface surface, DtOffMeshConnection con, int end, out int x0, out int y0, out int x1, out int y1)
         {
             x0 = y0 = x1 = y1 = 0;
-            EndBounds(con, end, out var min, out var max);
-            min.Y = surface.bmin.Y;
-            max.Y = surface.bmax.Y;
-            if (!surface.QueryBox(min, max, out var lmin, out var lmax))
+            if (!surface.tilted)
+            {
+                EndBounds(con, end, out var min, out var max);
+                min.Y = surface.bmin.Y;
+                max.Y = surface.bmax.Y;
+                if (!surface.QueryBox(min, max, out var lmin, out var lmax))
+                    return false;
+                x0 = surface.CellX(lmin.X);
+                x1 = surface.CellX(lmax.X);
+                y0 = surface.CellY(lmin.Z);
+                y1 = surface.CellY(lmax.Z);
+                return true;
+            }
+            if (surface.localBmin.X > surface.localBmax.X)
                 return false;
-            x0 = surface.CellX(lmin.X);
-            x1 = surface.CellX(lmax.X);
-            y0 = surface.CellY(lmin.Z);
-            y1 = surface.CellY(lmax.Z);
+            RcVec3f tmin, tmax;
+            if (con.IsWide)
+            {
+                con.Edge(end, out var a, out var b);
+                var la = surface.ToLocal(a);
+                var lb = surface.ToLocal(b);
+                tmin = RcVec3f.Min(la, lb);
+                tmax = RcVec3f.Max(la, lb);
+            }
+            else
+            {
+                tmin = tmax = surface.ToLocal(con.pos[end]);
+            }
+            float cx0 = MathF.Max(tmin.X, surface.localBmin.X), cx1 = MathF.Min(tmax.X, surface.localBmax.X);
+            float cz0 = MathF.Max(tmin.Z, surface.localBmin.Z), cz1 = MathF.Min(tmax.Z, surface.localBmax.Z);
+            if (cx0 > cx1 || cz0 > cz1)
+                return false;
+            x0 = surface.CellX(cx0);
+            x1 = surface.CellX(cx1);
+            y0 = surface.CellY(cz0);
+            y1 = surface.CellY(cz1);
             return true;
+        }
+
+        static bool WithinLinkAttachment(DtSurface surface, RcVec3f nearestPt, RcVec3f p, float rad, float climb)
+        {
+            var diff = surface != null && surface.moved
+                ? RcVec3f.Subtract(surface.ToLocal(nearestPt), surface.ToLocal(p))
+                : RcVec3f.Subtract(nearestPt, p);
+            return RcMath.Sqr(diff.X) + RcMath.Sqr(diff.Z) <= RcMath.Sqr(rad) && MathF.Abs(diff.Y) <= climb;
         }
 
         /// Unbound: the tiles an end of a connection lies over, of every surface (in its frame: the
@@ -1171,15 +1227,8 @@ namespace DotRecast.Detour
             }
 
             // findNearestPoly may return too optimistic results, further check
-            // to make sure.
-
-            if (RcMath.Sqr(nearestPt.X - p.X) + RcMath.Sqr(nearestPt.Z - p.Z) > RcMath.Sqr(targetCon.rad))
-            {
-                return;
-            }
-
-            // Unbound: and within the climb in height (Unity's; measured, tests/projects/navpath link.snap).
-            if (MathF.Abs(nearestPt.Y - p.Y) > ClimbOf(targetCon, target))
+            // to make sure (within rad across and climb along the landing surface's frame).
+            if (!WithinLinkAttachment(land.data.surface, nearestPt, p, targetCon.rad, ClimbOf(targetCon, target)))
             {
                 return;
             }
@@ -1340,17 +1389,22 @@ namespace DotRecast.Detour
         {
             con.Edge(end, out var a, out var b);
             float climb = conTile.data.header.walkableClimb;
-            var qmin = RcVec3f.Min(a, b);
-            var qmax = RcVec3f.Max(a, b);
+            var landSurface = land.data.surface;
+            bool moved = landSurface != null && landSurface.moved;
+            var la = moved ? landSurface.ToLocal(a) : a;
+            var lb = moved ? landSurface.ToLocal(b) : b;
+            var qmin = RcVec3f.Min(la, lb);
+            var qmax = RcVec3f.Max(la, lb);
             qmin.Y -= climb;
             qmax.Y += climb;
             Span<long> found = stackalloc long[MaxWideEndCandidates];
-            int n = QueryPolygonsInTile(land, qmin, qmax, found, MaxWideEndCandidates);
+            int n = QueryPolygonsInTileLocal(land, qmin, qmax, found, MaxWideEndCandidates);
             int attached = 0;
             DtPoly conPoly = conTile.data.polys[con.poly];
             long landBase = GetPolyRefBase(land);
             long conRef = GetPolyRefBase(conTile) | (long)con.poly;
             Span<RcVec3f> verts = stackalloc RcVec3f[m_maxVertPerPoly];
+            var landVerts = land.data.FrameVerts;
             for (int k = 0; k < n; k++)
             {
                 int landIdx = DecodePolyIdPoly(found[k]);
@@ -1358,8 +1412,8 @@ namespace DotRecast.Detour
                 if (landPoly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_GROUND)
                     continue;
                 for (int j = 0; j < landPoly.vertCount; j++)
-                    verts[j] = land.data.verts.ToVec3(landPoly.verts[j] * 3);
-                if (!DtUtils.IntersectSegmentPoly2D(a, b, verts, landPoly.vertCount, out var tmin, out var tmax, out _, out _))
+                    verts[j] = landVerts.ToVec3(landPoly.verts[j] * 3);
+                if (!DtUtils.IntersectSegmentPoly2D(la, lb, verts, landPoly.vertCount, out var tmin, out var tmax, out _, out _))
                     continue;
                 byte bmin = (byte)(int)(Math.Clamp(tmin, 0f, 1f) * 255f);
                 byte bmax = (byte)(int)(Math.Clamp(tmax, 0f, 1f) * 255f);
@@ -1441,14 +1495,8 @@ namespace DotRecast.Detour
 
                 RcVec3f[] p = con.pos; // First vertex
                 // findNearestPoly may return too optimistic results, further check
-                // to make sure.
-                if (RcMath.Sqr(nearestPt.X - p[0].X) + RcMath.Sqr(nearestPt.Z - p[0].Z) > RcMath.Sqr(con.rad))
-                {
-                    continue;
-                }
-
-                // Unbound: and within the climb in height (Unity's; measured, tests/projects/navpath link.snap).
-                if (MathF.Abs(nearestPt.Y - p[0].Y) > ClimbOf(con, tile))
+                // to make sure (within rad across and climb along the tile's surface frame).
+                if (!WithinLinkAttachment(tile.data.surface, nearestPt, p[0], con.rad, ClimbOf(con, tile)))
                 {
                     continue;
                 }
@@ -1930,13 +1978,7 @@ namespace DotRecast.Detour
                 var ext = new RcVec3f(rad, climb, rad);
                 if (NearestPolyInTile(tile, p, ext, out var nearestPt, out float d) < 0)
                     return false;
-                var surface = data.surface;
-                var diff = surface != null && surface.moved
-                    ? RcVec3f.Subtract(surface.ToLocal(nearestPt), surface.ToLocal(p))
-                    : RcVec3f.Subtract(nearestPt, p);
-                if (RcMath.Sqr(diff.X) + RcMath.Sqr(diff.Z) > RcMath.Sqr(rad))
-                    return false;
-                if (MathF.Abs(diff.Y) > climb)
+                if (!WithinLinkAttachment(data.surface, nearestPt, p, rad, climb))
                     return false;
                 rank = d;
                 return true;
@@ -1956,18 +1998,18 @@ namespace DotRecast.Detour
         {
             nearestPt = RcVec3f.Zero;
 
-            RcVec3f bmin = RcVec3f.Subtract(center, halfExtents);
-            RcVec3f bmax = RcVec3f.Add(center, halfExtents);
+            var surface = tile.data.surface;
+            bool moved = surface != null && surface.moved;
+            var localCenter = moved ? surface.ToLocal(center) : center;
+
+            RcVec3f bmin = RcVec3f.Subtract(localCenter, halfExtents);
+            RcVec3f bmax = RcVec3f.Add(localCenter, halfExtents);
 
             // Get nearby polygons from proximity grid.
             RcFixedArray256<long> fixedArrayPolys = new RcFixedArray256<long>();
             var polys = fixedArrayPolys.AsSpan();
 
-            int polyCount = QueryPolygonsInTile(tile, bmin, bmax, polys, polys.Length);
-
-            var surface = tile.data.surface;
-            bool moved = surface != null && surface.moved;
-            var localCenter = moved ? surface.ToLocal(center) : center;
+            int polyCount = QueryPolygonsInTileLocal(tile, bmin, bmax, polys, polys.Length);
 
             // Find nearest polygon amongst the nearby polygons.
             long nearest = -1;
@@ -2243,7 +2285,22 @@ namespace DotRecast.Detour
                 // before and after (Unity's; measured, tests/projects/navlinks wide).
                 connection.Edge(idx0, out var a0, out var a1);
                 connection.Edge(idx1, out var b0, out var b1);
-                DtUtils.DistancePtSegSqr2D(agentPos, a0, a1, out float t);
+                DtSurface prevSurface = null;
+                if (prevRef != 0 && GetTileAndPolyByRef(prevRef, out var prevTile, out var prevPoly).Succeeded()
+                    && prevPoly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_GROUND
+                    && prevTile.data.surface is { moved: true } ps)
+                {
+                    prevSurface = ps;
+                }
+                float t;
+                if (prevSurface != null)
+                {
+                    DtUtils.DistancePtSegSqr2D(prevSurface.ToLocal(agentPos), prevSurface.ToLocal(a0), prevSurface.ToLocal(a1), out t);
+                }
+                else
+                {
+                    DtUtils.DistancePtSegSqr2D(agentPos, a0, a1, out t);
+                }
                 t = Math.Clamp(t, 0f, 1f);
                 const float s = 1f / 255f;
                 float ta = Math.Min(Math.Max(entry.bmin * s, t), Math.Min(entry.bmax * s, 1f));

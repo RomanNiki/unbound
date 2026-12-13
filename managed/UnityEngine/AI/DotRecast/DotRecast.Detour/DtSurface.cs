@@ -22,6 +22,8 @@ namespace DotRecast.Detour
         public readonly bool moved;
         /// <summary>Whether the surface rotation is not the identity.</summary>
         public readonly bool rotated;
+        /// <summary>Whether the surface rotation tilts its local +Y axis away from world +Y.</summary>
+        public readonly bool tilted;
         public readonly RcVec3f position;
         public readonly UnityEngine.Quaternion rotation;
         /// <summary>The surface's local +Y axis expressed in world space.</summary>
@@ -34,6 +36,9 @@ namespace DotRecast.Detour
         /// <summary>The world bounds of the surface's tiles (grown as tiles are added).</summary>
         public RcVec3f bmin = new RcVec3f(float.MaxValue, float.MaxValue, float.MaxValue);
         public RcVec3f bmax = new RcVec3f(float.MinValue, float.MinValue, float.MinValue);
+        /// <summary>The local-frame bounds of the surface's tiles (grown as tiles are added).</summary>
+        public RcVec3f localBmin = new RcVec3f(float.MaxValue, float.MaxValue, float.MaxValue);
+        public RcVec3f localBmax = new RcVec3f(float.MinValue, float.MinValue, float.MinValue);
 
         readonly Dictionary<long, DtMeshTile> m_Tiles = new Dictionary<long, DtMeshTile>();
 
@@ -48,6 +53,7 @@ namespace DotRecast.Detour
             rotated = !(rotation.x == 0f && rotation.y == 0f && rotation.z == 0f && (rotation.w == 1f || rotation.w == -1f));
             var up = rotated ? rotation * UnityEngine.Vector3.up : UnityEngine.Vector3.up;
             upAxis = new RcVec3f(up.x, up.y, up.z);
+            tilted = rotated && (MathF.Abs(upAxis.X) > 1e-5f || MathF.Abs(upAxis.Z) > 1e-5f || upAxis.Y < 0.99999f);
             m_Inverse = UnityEngine.Quaternion.Inverse(rotation);
             var ix = m_Inverse * UnityEngine.Vector3.right;
             var iy = m_Inverse * UnityEngine.Vector3.up;
@@ -171,6 +177,8 @@ namespace DotRecast.Detour
             }
             bmin = RcVec3f.Min(bmin, data.header.bmin);
             bmax = RcVec3f.Max(bmax, data.header.bmax);
+            localBmin = RcVec3f.Min(localBmin, data.FrameBmin);
+            localBmax = RcVec3f.Max(localBmax, data.FrameBmax);
         }
 
         internal void Remove(DtMeshTile tile)

@@ -880,9 +880,43 @@ namespace DotRecast.Detour.Crowd
 
             _grid.Clear();
 
+            // Unbound: when all walking agents share a single tilted surface (such as a 2D XY
+            // plane), hash the proximity grid in that surface's local XZ plane so agents spread
+            // across 2D rather than collapsing into a 1D world-XZ column.
+            DtSurface commonTilted = null;
+            bool mixedTilted = false;
+            for (var i = 0; i < agents.Count; i++)
+            {
+                var ag = agents[i];
+                if (ag.state != DtCrowdAgentState.DT_CROWDAGENT_STATE_WALKING) continue;
+                var surface = RotatedSurfaceOf(ag);
+                if (surface == null || !surface.tilted)
+                {
+                    mixedTilted = true;
+                    break;
+                }
+                if (commonTilted == null) commonTilted = surface;
+                else if (commonTilted != surface)
+                {
+                    mixedTilted = true;
+                    break;
+                }
+            }
+            _gridFrame = !mixedTilted ? commonTilted : null;
+
             // Cells are sized over every crowd's agents when the caller supplies the sizes,
-            // otherwise over this crowd's agents.
-            if (_gridCellX > 0f)
+            // otherwise over this crowd's agents (or in the tilted surface's local frame).
+            if (_gridFrame != null && agents.Count > 0)
+            {
+                float horizon = _obstacleQueryParams[0].horizTime, sx = 0f, sz = 0f;
+                for (var i = 0; i < agents.Count; i++)
+                {
+                    HorizontalExtents(agents[i], out float ex, out float ez, _gridFrame);
+                    AddToGridCell(ex, ez, _gridFrame.ToLocalDirection(agents[i].vel), horizon, ref sx, ref sz);
+                }
+                _grid.SetCellSize(GridCell(sx, agents.Count), GridCell(sz, agents.Count));
+            }
+            else if (_gridCellX > 0f)
             {
                 _grid.SetCellSize(_gridCellX, _gridCellY);
             }
@@ -897,11 +931,12 @@ namespace DotRecast.Detour.Crowd
             for (var i = 0; i < agents.Count; i++)
             {
                 var ag = agents[i];
-                RcVec3f p = ag.npos;
+                RcVec3f p = _gridFrame != null ? _gridFrame.ToLocal(ag.npos) : ag.npos;
                 if (_config.predictNeighbourBounds)
                 {
-                    HorizontalExtents(ag, out float ex, out float ez);
-                    PredictionBounds(p, ag.vel, ex, ez, _obstacleQueryParams[0].horizTime, out var min, out var max);
+                    RcVec3f vel = _gridFrame != null ? _gridFrame.ToLocalDirection(ag.vel) : ag.vel;
+                    HorizontalExtents(ag, out float ex, out float ez, _gridFrame);
+                    PredictionBounds(p, vel, ex, ez, _obstacleQueryParams[0].horizTime, out var min, out var max);
                     _grid.AddItem(ag, min.X, min.Z, max.X, max.Z);
                 }
                 else _grid.AddItem(ag, p.X, p.Z, p.X, p.Z);
@@ -938,6 +973,7 @@ namespace DotRecast.Detour.Crowd
         public const float MinGridCell = 1f;
 
         private float _gridCellX, _gridCellY;
+        private DtSurface _gridFrame;
 
         /// Unbound: the grid cells of the next updates, along x and z (see GridCell); zero: this
         /// crowd sizes them from its own agents.
@@ -1065,7 +1101,7 @@ namespace DotRecast.Detour.Crowd
         public static bool Avoids(DtCrowdAgent ag) => (ag.option.updateFlags & DtCrowdAgentUpdateFlags.DT_CROWD_OBSTACLE_AVOIDANCE) != 0;
 
         /// Unbound: the rotated surface owning an agent's current polygon, or null on flat/unrotated surfaces.
-        private DtSurface RotatedSurfaceOf(DtCrowdAgent ag)
+        internal DtSurface RotatedSurfaceOf(DtCrowdAgent ag)
         {
             var surface = _navQuery.MovedGroundSurfaceOf(ag.corridor.GetFirstPoly());
             return surface != null && surface.rotated ? surface : null;
@@ -1120,8 +1156,9 @@ namespace DotRecast.Detour.Crowd
             float range = NeighbourReach(skip, horizon);
 
             Span<int> ids = stackalloc int[NeighbourCandidates];
-            int nids = grid.QueryItems(pos.X - range, pos.Z - range,
-                pos.X + range, pos.Z + range,
+            RcVec3f queryPos = _gridFrame != null ? _gridFrame.ToLocal(pos) : pos;
+            int nids = grid.QueryItems(queryPos.X - range, queryPos.Z - range,
+                queryPos.X + range, queryPos.Z + range,
                 ids, ids.Length);
 
             RcVec3f heading = skip.dvel;
@@ -2020,6 +2057,14 @@ namespace DotRecast.Detour.Crowd
         {
             using var timer = _telemetry.ScopedTimer(DtCrowdTimerLabel.HandleCollisions);
 
+            for (var i = 0; i < agents.Count; i++)
+            {
+                var ag = agents[i];
+                ag.collisionFrame = ag.state == DtCrowdAgentState.DT_CROWDAGENT_STATE_WALKING && ag.nneis > 0
+                    ? RotatedSurfaceOf(ag)
+                    : null;
+            }
+
             for (int iter = 0; iter < 4; ++iter)
             {
                 for (var i = 0; i < agents.Count; i++)
@@ -2034,7 +2079,7 @@ namespace DotRecast.Detour.Crowd
                     ag.disp = RcVec3f.Zero;
 
                     float w = 0;
-                    var frame = RotatedSurfaceOf(ag);
+                    var frame = ag.collisionFrame;
 
                     for (int j = 0; j < ag.nneis; ++j)
                     {

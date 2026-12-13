@@ -259,6 +259,7 @@ namespace Unbound.Runtime
     using System.Collections.Generic;
     using System.Runtime.CompilerServices;
     using DotRecast.Core.Numerics;
+    using DotRecast.Detour;
     using DotRecast.Detour.Crowd;
     using UnityEngine;
     using UnityEngine.AI;
@@ -713,6 +714,33 @@ namespace Unbound.Runtime
                     ? Mathf.Abs(BoxAxisX.z) * BoxHalfExtents.x + Mathf.Abs(BoxAxisY.z) * BoxHalfExtents.y + Mathf.Abs(BoxAxisZ.z) * BoxHalfExtents.z
                     : Radius;
 
+            internal void ExtentsIn(DtSurface frame, out float ex, out float ez)
+            {
+                if (frame == null || !frame.rotated)
+                {
+                    ex = ExtentX;
+                    ez = ExtentZ;
+                    return;
+                }
+                if (IsCapsule)
+                {
+                    var axis = frame.ToLocalDirection(NavMesh.V(CapsuleAxis));
+                    ex = Radius + MathF.Abs(axis.X) * CapsuleHalfShaft;
+                    ez = Radius + MathF.Abs(axis.Z) * CapsuleHalfShaft;
+                    return;
+                }
+                if (IsBox)
+                {
+                    var ax = frame.ToLocalDirection(NavMesh.V(BoxAxisX));
+                    var ay = frame.ToLocalDirection(NavMesh.V(BoxAxisY));
+                    var az = frame.ToLocalDirection(NavMesh.V(BoxAxisZ));
+                    ex = MathF.Abs(ax.X) * BoxHalfExtents.x + MathF.Abs(ay.X) * BoxHalfExtents.y + MathF.Abs(az.X) * BoxHalfExtents.z;
+                    ez = MathF.Abs(ax.Z) * BoxHalfExtents.x + MathF.Abs(ay.Z) * BoxHalfExtents.y + MathF.Abs(az.Z) * BoxHalfExtents.z;
+                    return;
+                }
+                ex = ez = Radius;
+            }
+
             internal Circle(Vector3 center, float radius, float bottom, float top, Vector3 velocity,
                 NavMeshObstacle owner, bool isCapsule = false, Vector3 capsuleAxis = default, float capsuleHalfShaft = 0f,
                 bool isBox = false, Vector3 boxHalfExtents = default,
@@ -787,7 +815,7 @@ namespace Unbound.Runtime
             foreach (var c in s_Circles)
             {
                 var position = new RcVec3f(c.Center.x, c.UsesShapeCenter ? c.Center.y : c.Bottom, c.Center.z);
-                if (!NearAWalkingAgent(agents, position, c, cell, prediction, 1f / cellX, 1f / cellZ)) continue;
+                if (!NearAWalkingAgent(crowd, agents, position, c, cell, prediction, 1f / cellX, 1f / cellZ)) continue;
                 s_Near.Add(c);
                 s_NearPositions.Add(position);
             }
@@ -846,7 +874,7 @@ namespace Unbound.Runtime
         /// a walking agent of the crowd: its extent meets the square of the agent's neighbour reach
         /// in the grid selected for this update, with the crowd's height test passing (C6, C7).
         /// The legacy profile keeps its conservative radius-plus-cell test.</summary>
-        static bool NearAWalkingAgent(IList<DtCrowdAgent> agents, RcVec3f position, Circle circle, float cell,
+        static bool NearAWalkingAgent(DtCrowd crowd, IList<DtCrowdAgent> agents, RcVec3f position, Circle circle, float cell,
             bool prediction, float invX, float invZ)
         {
             float height = circle.Height;
@@ -857,8 +885,21 @@ namespace Unbound.Runtime
                 // Obstacle circles are never walking; agents on links or off the NavMesh do not look
                 // for neighbours.
                 if (ag.state != DtCrowdAgentState.DT_CROWDAGENT_STATE_WALKING) continue;
-                if (!circle.UsesShapeCenter && !DtCrowd.HeightsOverlap(ag, position, height)) continue;
+                var frame = crowd.RotatedSurfaceOf(ag);
+                if (!circle.UsesShapeCenter && !DtCrowd.HeightsOverlap(ag, position, height, frame)) continue;
                 float reach = DtCrowd.NeighbourReach(ag, horizon);
+                if (frame != null && frame.tilted)
+                {
+                    var agLocal = frame.ToLocal(ag.npos);
+                    var obsLocal = frame.ToLocal(position);
+                    var velLocal = frame.ToLocalDirection(NavMesh.V(circle.Velocity));
+                    circle.ExtentsIn(frame, out float ex, out float ez);
+                    float pad = MathF.Max(cell, DtCrowd.MinGridCell);
+                    float reachX = reach + ex + MathF.Abs(velLocal.X) * horizon + pad;
+                    float reachZ = reach + ez + MathF.Abs(velLocal.Z) * horizon + pad;
+                    if (MathF.Abs(agLocal.X - obsLocal.X) <= reachX && MathF.Abs(agLocal.Z - obsLocal.Z) <= reachZ) return true;
+                    continue;
+                }
                 if (prediction)
                 {
                     int x0 = Cell(ag.npos.X - reach, invX), x1 = Cell(ag.npos.X + reach, invX);
