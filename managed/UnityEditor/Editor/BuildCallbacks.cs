@@ -265,6 +265,12 @@ namespace UnityEditor.Build
         static bool IsConcreteClass(Type type) =>
             type != null && type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters;
 
+        static bool SafeIsAssignableFrom(Type target, Type candidate)
+        {
+            try { return target.IsAssignableFrom(candidate); }
+            catch { return false; }
+        }
+
         static int CompareEntries(OrderedEntry a, OrderedEntry b)
         {
             int cmp = a.Order.CompareTo(b.Order);
@@ -281,20 +287,20 @@ namespace UnityEditor.Build
                 {
                     if (IsConcreteClass(type))
                     {
-                        if (typeof(IPreprocessBuildWithReport).IsAssignableFrom(type))
+                        if (SafeIsAssignableFrom(typeof(IPreprocessBuildWithReport), type))
                             summary.PreprocessCount++;
 #pragma warning disable CS0618
-                        else if (typeof(IPreprocessBuild).IsAssignableFrom(type))
+                        else if (SafeIsAssignableFrom(typeof(IPreprocessBuild), type))
                             summary.PreprocessCount++;
 #pragma warning restore CS0618
 
-                        if (typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject).IsAssignableFrom(type))
+                        if (SafeIsAssignableFrom(typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject), type))
                             summary.PostGenerateGradleCount++;
 
-                        if (typeof(IPostprocessBuildWithReport).IsAssignableFrom(type))
+                        if (SafeIsAssignableFrom(typeof(IPostprocessBuildWithReport), type))
                             summary.PostprocessCount++;
 #pragma warning disable CS0618
-                        else if (typeof(IPostprocessBuild).IsAssignableFrom(type))
+                        else if (SafeIsAssignableFrom(typeof(IPostprocessBuild), type))
                             summary.PostprocessCount++;
 #pragma warning restore CS0618
                     }
@@ -318,13 +324,13 @@ namespace UnityEditor.Build
                     foreach (var type in SafeTypes(asm))
                     {
                         if (!IsConcreteClass(type)) continue;
-                        if (typeof(IPreprocessBuildWithReport).IsAssignableFrom(type))
+                        if (SafeIsAssignableFrom(typeof(IPreprocessBuildWithReport), type))
                         {
                             var inst = (IPreprocessBuildWithReport)Activator.CreateInstance(type, nonPublic: true);
                             entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report)));
                         }
 #pragma warning disable CS0618
-                        else if (typeof(IPreprocessBuild).IsAssignableFrom(type))
+                        else if (SafeIsAssignableFrom(typeof(IPreprocessBuild), type))
                         {
                             var inst = (IPreprocessBuild)Activator.CreateInstance(type, nonPublic: true);
                             entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report.summary.platform, report.summary.outputPath)));
@@ -346,7 +352,7 @@ namespace UnityEditor.Build
                     foreach (var type in SafeTypes(asm))
                     {
                         if (!IsConcreteClass(type)) continue;
-                        if (typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject).IsAssignableFrom(type))
+                        if (SafeIsAssignableFrom(typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject), type))
                         {
                             var inst = (UnityEditor.Android.IPostGenerateGradleAndroidProject)Activator.CreateInstance(type, nonPublic: true);
                             entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostGenerateGradleAndroidProject(gradlePath)));
@@ -368,13 +374,13 @@ namespace UnityEditor.Build
                     {
                         if (IsConcreteClass(type))
                         {
-                            if (typeof(IPostprocessBuildWithReport).IsAssignableFrom(type))
+                            if (SafeIsAssignableFrom(typeof(IPostprocessBuildWithReport), type))
                             {
                                 var inst = (IPostprocessBuildWithReport)Activator.CreateInstance(type, nonPublic: true);
                                 entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report)));
                             }
 #pragma warning disable CS0618
-                            else if (typeof(IPostprocessBuild).IsAssignableFrom(type))
+                            else if (SafeIsAssignableFrom(typeof(IPostprocessBuild), type))
                             {
                                 var inst = (IPostprocessBuild)Activator.CreateInstance(type, nonPublic: true);
                                 entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report.summary.platform, report.summary.outputPath)));
@@ -406,14 +412,16 @@ namespace UnityEditor.Build
             foreach (var m in methods)
             {
                 if (m.ContainsGenericParameters) continue;
-                var ps = m.GetParameters();
-                if (ps.Length != 2 || ps[0].ParameterType != typeof(BuildTarget) || ps[1].ParameterType != typeof(string))
-                    continue;
                 PostProcessBuildAttribute attr;
                 try { attr = m.GetCustomAttribute<PostProcessBuildAttribute>(inherit: true); }
                 catch { continue; }
-                if (attr != null)
-                    found.Add((m, attr.callbackOrder));
+                if (attr == null) continue;
+                ParameterInfo[] ps;
+                try { ps = m.GetParameters(); }
+                catch { continue; }
+                if (ps.Length != 2 || ps[0].ParameterType != typeof(BuildTarget) || ps[1].ParameterType != typeof(string))
+                    continue;
+                found.Add((m, attr.callbackOrder));
             }
             return found;
         }
