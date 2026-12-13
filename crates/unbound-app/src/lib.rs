@@ -671,9 +671,9 @@ fn run_internal(
         exiting: false,
         error: None,
     };
-    event_loop
-        .run_app(&mut app)
-        .context("running window event loop")?;
+    let run_result = event_loop.run_app(&mut app);
+    app.release_window_resources();
+    run_result.context("running window event loop")?;
     if let Some(error) = app.error.take() {
         return Err(error);
     }
@@ -797,6 +797,9 @@ impl ApplicationHandler for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.exiting {
+            return;
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -928,6 +931,9 @@ impl ApplicationHandler for App {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
+        if self.exiting {
+            return;
+        }
         if let DeviceEvent::MouseMotion { delta: (x, y) } = event {
             self.pending_mouse_motion
                 .push(Vec2::new(x as f32, y as f32));
@@ -962,7 +968,14 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.exiting = true;
         self.driver.stop();
+        self.release_window_resources();
+    }
+}
+
+impl App {
+    fn release_window_resources(&mut self) {
         if let Some(mut overlay) = self.overlay.take() {
             overlay.shutdown();
         }
@@ -971,17 +984,12 @@ impl ApplicationHandler for App {
         self.presenter = None;
         self.window = None;
     }
-}
 
-impl App {
     fn exit_app(&mut self, event_loop: &ActiveEventLoop) {
         self.exiting = true;
         self.driver.stop();
-        if let Some(mut overlay) = self.overlay.take() {
-            overlay.shutdown();
-        }
-        self.presenter = None;
-        self.window = None;
+        // Defer overlay/presenter/window teardown to `ApplicationHandler::exiting()` so the winit
+        // window is not destroyed synchronously inside an active event-loop callback.
         event_loop.exit();
     }
 
@@ -1903,7 +1911,7 @@ impl App {
     /// primary monitor. These APIs describe the host desktop, including in a remote session.
     /// Republished when the window changes monitor or the monitor's description changes.
     fn publish_display(&mut self, event_loop: &ActiveEventLoop) {
-        use unbound_runtime::display::{self, Display, DisplayMode, DisplaySnapshot};
+        use unbound_runtime::display::{self, Display, DisplaySnapshot};
         use wgpu::rwh::HasWindowHandle as _;
         let Some(window) = &self.window else {
             return;
@@ -2006,19 +2014,74 @@ impl App {
             refresh_ratio: None,
             points: None,
             scale_factor: monitor.scale_factor(),
-            modes: monitor
+            modes: collect_monitor_video_modes(monitor, size, refresh),
+        }));
+    }
+}
+
+/// Enumerates a monitor's reported video modes, catching panics from winit's Windows backend
+/// when a display driver (RDP, virtual display, headless, or Wine) returns a `DEVMODEW` without
+/// all fields winit asserts on. Falls back to the monitor's current mode so startup never aborts.
+fn collect_monitor_video_modes(
+    monitor: &MonitorHandle,
+    current_size: PhysicalSize<u32>,
+    current_refresh: Option<u32>,
+) -> Vec<unbound_runtime::display::DisplayMode> {
+    collect_video_modes_guarded(
+        || {
+            monitor
                 .video_modes()
                 .map(|mode| {
                     let mode_size = mode.size();
-                    DisplayMode {
+                    unbound_runtime::display::DisplayMode {
                         width: mode_size.width,
                         height: mode_size.height,
                         refresh_rate_millihertz: mode.refresh_rate_millihertz(),
                         refresh_ratio: None,
                     }
                 })
-                .collect(),
-        }));
+                .collect()
+        },
+        current_size.width,
+        current_size.height,
+        current_refresh,
+    )
+}
+
+fn collect_video_modes_guarded<F>(
+    enumerate: F,
+    fallback_width: u32,
+    fallback_height: u32,
+    fallback_refresh_millihertz: Option<u32>,
+) -> Vec<unbound_runtime::display::DisplayMode>
+where
+    F: FnOnce() -> Vec<unbound_runtime::display::DisplayMode>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(enumerate)) {
+        Ok(modes) => modes,
+        Err(payload) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                let reason = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic");
+                tracing::warn!(
+                    "Monitor video mode enumeration panicked ({reason}); falling back to current monitor mode"
+                );
+            }
+            if fallback_width > 0 && fallback_height > 0 {
+                vec![unbound_runtime::display::DisplayMode {
+                    width: fallback_width,
+                    height: fallback_height,
+                    refresh_rate_millihertz: fallback_refresh_millihertz.unwrap_or(0),
+                    refresh_ratio: None,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -3125,5 +3188,38 @@ mod warp_cursor_tests {
         assert_eq!(grab_mode(2, false, true), CursorGrabMode::None);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert_eq!(grab_mode(2, true, true), CursorGrabMode::Confined);
+    }
+
+    #[test]
+    fn collect_video_modes_guarded_returns_modes_and_recovers_from_panic() {
+        use unbound_runtime::display::DisplayMode;
+
+        let expected = vec![DisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_rate_millihertz: 60_000,
+            refresh_ratio: None,
+        }];
+        let ok = collect_video_modes_guarded(|| expected.clone(), 1280, 720, Some(60_000));
+        assert_eq!(ok, expected);
+
+        let fallback = collect_video_modes_guarded(
+            || panic!("assertion failed: has_flag(mode.dmFields, REQUIRED_FIELDS)"),
+            1600,
+            900,
+            Some(60_000),
+        );
+        assert_eq!(
+            fallback,
+            vec![DisplayMode {
+                width: 1600,
+                height: 900,
+                refresh_rate_millihertz: 60_000,
+                refresh_ratio: None,
+            }]
+        );
+
+        let empty = collect_video_modes_guarded(|| panic!("driver failed"), 0, 0, None);
+        assert!(empty.is_empty());
     }
 }
