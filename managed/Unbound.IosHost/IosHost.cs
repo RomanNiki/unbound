@@ -132,7 +132,14 @@ namespace Unbound.IosHost
                 }
                 catch (Exception e)
                 {
-                    Debug.LogException(e);
+                    try
+                    {
+                        Debug.LogException(e);
+                    }
+                    catch (Exception logErr)
+                    {
+                        IosHost.LogDirect(LogType.Exception, $"Unbound iOS initializer exception: {e} (logging failed: {logErr})");
+                    }
                 }
             }
         }
@@ -295,7 +302,7 @@ namespace Unbound.IosHost
             return Marshal.PtrToStringUTF8((IntPtr)ptr) ?? "";
         }
 
-        static void LogDirect(LogType type, string message)
+        internal static void LogDirect(LogType type, string message)
         {
             if (string.IsNullOrEmpty(message)) return;
             var bytes = Encoding.UTF8.GetBytes(message);

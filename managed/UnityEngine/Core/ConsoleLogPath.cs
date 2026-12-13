@@ -111,11 +111,22 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static Func<string, FileAttributes> s_GetAttributes = File.GetAttributes;
+
         static FileAttributes? Attributes(string path)
         {
-            try { return File.GetAttributes(path); }
+            try { return s_GetAttributes(path); }
             catch (FileNotFoundException) { return null; }
             catch (DirectoryNotFoundException) { return null; }
+            catch (OverflowException)
+            {
+                // Under sandboxed iOS Simulator / NativeAOT runtimes, File.GetAttributes computes
+                // FileAttributes.ReadOnly via POSIX getgroups() (Interop.Sys.IsMemberOfGroup),
+                // which can throw OverflowException. Fall back to stat-only existence checks.
+                if (Directory.Exists(path)) return FileAttributes.Directory;
+                if (File.Exists(path)) return FileAttributes.Normal;
+                return null;
+            }
         }
 
         static bool Inside(string path, string root) => root != null &&

@@ -307,36 +307,58 @@ namespace Unbound.Runtime
             return factory;
         }
 
-        static Func<object> BuildFactory(Type type)
+        static Func<object> BuildFactory(Type type) =>
+            BuildFactory(type, RuntimeFeature.IsDynamicCodeSupported);
+
+        internal static Func<object> BuildFactory(Type type, bool useDynamicCode)
         {
             if (type.IsValueType)
             {
                 var valueCtor = type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-                var dm = new DynamicMethod("UnboundNewVal_" + type.Name, typeof(object), Type.EmptyTypes, restrictedSkipVisibility: true);
-                var il = dm.GetILGenerator();
+                if (useDynamicCode)
+                {
+                    try
+                    {
+                        var dm = new DynamicMethod("UnboundNewVal_" + type.Name, typeof(object), Type.EmptyTypes, restrictedSkipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        if (valueCtor != null)
+                        {
+                            il.Emit(OpCodes.Newobj, valueCtor);
+                        }
+                        else
+                        {
+                            var loc = il.DeclareLocal(type);
+                            il.Emit(OpCodes.Ldloca_S, loc);
+                            il.Emit(OpCodes.Initobj, type);
+                            il.Emit(OpCodes.Ldloc, loc);
+                        }
+                        il.Emit(OpCodes.Box, type);
+                        il.Emit(OpCodes.Ret);
+                        return (Func<object>)dm.CreateDelegate(typeof(Func<object>));
+                    }
+                    catch (PlatformNotSupportedException) { }
+                }
                 if (valueCtor != null)
-                {
-                    il.Emit(OpCodes.Newobj, valueCtor);
-                }
-                else
-                {
-                    var loc = il.DeclareLocal(type);
-                    il.Emit(OpCodes.Ldloca_S, loc);
-                    il.Emit(OpCodes.Initobj, type);
-                    il.Emit(OpCodes.Ldloc, loc);
-                }
-                il.Emit(OpCodes.Box, type);
-                il.Emit(OpCodes.Ret);
-                return (Func<object>)dm.CreateDelegate(typeof(Func<object>));
+                    return () => valueCtor.Invoke(BindingFlags.DoNotWrapExceptions, binder: null, parameters: null, culture: null);
+                return () => RuntimeHelpers.GetUninitializedObject(type);
             }
             var ctor = type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
             if (ctor != null)
             {
-                var dm = new DynamicMethod("UnboundNewObj_" + type.Name, typeof(object), Type.EmptyTypes, restrictedSkipVisibility: true);
-                var il = dm.GetILGenerator();
-                il.Emit(OpCodes.Newobj, ctor);
-                il.Emit(OpCodes.Ret);
-                var raw = (Func<object>)dm.CreateDelegate(typeof(Func<object>));
+                Func<object> raw = null;
+                if (useDynamicCode)
+                {
+                    try
+                    {
+                        var dm = new DynamicMethod("UnboundNewObj_" + type.Name, typeof(object), Type.EmptyTypes, restrictedSkipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        il.Emit(OpCodes.Newobj, ctor);
+                        il.Emit(OpCodes.Ret);
+                        raw = (Func<object>)dm.CreateDelegate(typeof(Func<object>));
+                    }
+                    catch (PlatformNotSupportedException) { }
+                }
+                raw ??= () => ctor.Invoke(BindingFlags.DoNotWrapExceptions, binder: null, parameters: null, culture: null);
                 return () =>
                 {
                     try { return raw(); }
@@ -1158,41 +1180,113 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static Action<object, object, SerializedCopier> BuildPlan(Type type, bool guiStatePayload)
+        static Action<object, object, SerializedCopier> BuildPlan(Type type, bool guiStatePayload) =>
+            BuildPlan(type, guiStatePayload, RuntimeFeature.IsDynamicCodeSupported);
+
+        internal static Action<object, object, SerializedCopier> BuildPlan(Type type, bool guiStatePayload, bool useDynamicCode)
         {
             var members = SerializationRules.Members(type, guiStatePayload);
             if (members.Length == 0) return s_NoOp;
 
-            // Anonymous hosted DynamicMethod (no non-collectible owner Module) stays collectible.
-            var dm = new DynamicMethod(
-                "UnboundCopy_" + type.Name,
-                typeof(void),
-                new[] { typeof(object), typeof(object), typeof(SerializedCopier) },
-                restrictedSkipVisibility: true);
-            var il = dm.GetILGenerator();
-            Action<ILGenerator> loadSrc;
-            Action<ILGenerator> loadDst;
-            if (type.IsValueType)
+            if (useDynamicCode)
             {
-                loadSrc = g => { g.Emit(OpCodes.Ldarg_0); g.Emit(OpCodes.Unbox, type); };
-                loadDst = g => { g.Emit(OpCodes.Ldarg_1); g.Emit(OpCodes.Unbox, type); };
+                try
+                {
+                    // Anonymous hosted DynamicMethod (no non-collectible owner Module) stays collectible.
+                    var dm = new DynamicMethod(
+                        "UnboundCopy_" + type.Name,
+                        typeof(void),
+                        new[] { typeof(object), typeof(object), typeof(SerializedCopier) },
+                        restrictedSkipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    Action<ILGenerator> loadSrc;
+                    Action<ILGenerator> loadDst;
+                    if (type.IsValueType)
+                    {
+                        loadSrc = g => { g.Emit(OpCodes.Ldarg_0); g.Emit(OpCodes.Unbox, type); };
+                        loadDst = g => { g.Emit(OpCodes.Ldarg_1); g.Emit(OpCodes.Unbox, type); };
+                    }
+                    else
+                    {
+                        var srcLocal = il.DeclareLocal(type);
+                        var dstLocal = il.DeclareLocal(type);
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Castclass, type);
+                        il.Emit(OpCodes.Stloc, srcLocal);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.Emit(OpCodes.Castclass, type);
+                        il.Emit(OpCodes.Stloc, dstLocal);
+                        loadSrc = g => g.Emit(OpCodes.Ldloc, srcLocal);
+                        loadDst = g => g.Emit(OpCodes.Ldloc, dstLocal);
+                    }
+                    EmitCopyMembers(il, type, loadSrc, loadDst, guiStatePayload, inlineDepth: 0, copierArgIndex: 2);
+                    il.Emit(OpCodes.Ret);
+                    return (Action<object, object, SerializedCopier>)dm.CreateDelegate(typeof(Action<object, object, SerializedCopier>));
+                }
+                catch (PlatformNotSupportedException) { }
             }
-            else
+
+            return BuildReflectionPlan(members);
+        }
+
+        static Action<object, object, SerializedCopier> BuildReflectionPlan(SerializedMember[] members)
+        {
+            var plain = new bool[members.Length];
+            for (int i = 0; i < members.Length; i++)
+                plain[i] = IsPlainValueCopyable(members[i].Field.FieldType, members[i].Shape);
+
+            return (src, dst, copier) =>
             {
-                var srcLocal = il.DeclareLocal(type);
-                var dstLocal = il.DeclareLocal(type);
-                il.Emit(OpCodes.Ldarg_0);
-                il.Emit(OpCodes.Castclass, type);
-                il.Emit(OpCodes.Stloc, srcLocal);
-                il.Emit(OpCodes.Ldarg_1);
-                il.Emit(OpCodes.Castclass, type);
-                il.Emit(OpCodes.Stloc, dstLocal);
-                loadSrc = g => g.Emit(OpCodes.Ldloc, srcLocal);
-                loadDst = g => g.Emit(OpCodes.Ldloc, dstLocal);
-            }
-            EmitCopyMembers(il, type, loadSrc, loadDst, guiStatePayload, inlineDepth: 0, copierArgIndex: 2);
-            il.Emit(OpCodes.Ret);
-            return (Action<object, object, SerializedCopier>)dm.CreateDelegate(typeof(Action<object, object, SerializedCopier>));
+                for (int i = 0; i < members.Length; i++)
+                {
+                    var m = members[i];
+                    var field = m.Field;
+                    var value = field.GetValue(src);
+                    if (plain[i])
+                    {
+                        field.SetValue(dst, value);
+                        continue;
+                    }
+                    var fieldType = field.FieldType;
+                    switch (m.Shape)
+                    {
+                        case Shape.String:
+                            field.SetValue(dst, CopyString((string)value));
+                            break;
+                        case Shape.UnityObject:
+                            field.SetValue(dst, copier.RemapObject((Object)value));
+                            break;
+                        case Shape.AnimationCurve:
+                            field.SetValue(dst, CopyAnimationCurve((AnimationCurve)value));
+                            break;
+                        case Shape.Gradient:
+                            field.SetValue(dst, CopyGradient((Gradient)value));
+                            break;
+                        case Shape.RectOffset:
+                            field.SetValue(dst, CopyRectOffset((RectOffset)value));
+                            break;
+                        case Shape.GuiStyleState:
+                        case Shape.Composite:
+                            if (fieldType.IsValueType)
+                                field.SetValue(dst, copier.CopyCompositeStructBoxed(value, field.GetValue(dst), fieldType));
+                            else
+                                field.SetValue(dst, copier.CopyCompositeClass(value, fieldType, m.Shape == Shape.GuiStyleState));
+                            break;
+                        case Shape.ManagedReference:
+                            field.SetValue(dst, copier.CopyManagedReference(value));
+                            break;
+                        case Shape.LazyReference:
+                            field.SetValue(dst, copier.CopyLazyReference(value, fieldType));
+                            break;
+                        case Shape.Array:
+                            field.SetValue(dst, copier.CopyCollectionFallback(value, fieldType, Shape.Array, m.ElementType, m.ElementShape));
+                            break;
+                        case Shape.List:
+                            field.SetValue(dst, copier.CopyCollectionFallback(value, fieldType, Shape.List, m.ElementType, m.ElementShape));
+                            break;
+                    }
+                }
+            };
         }
 
         static void EmitLoadCopier(ILGenerator il, int argIndex)

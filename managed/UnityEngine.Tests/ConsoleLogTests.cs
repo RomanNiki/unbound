@@ -452,6 +452,30 @@ namespace UnityEngine.Tests
                 ConsoleLogPath.Validate(Path.Combine(allowed, "link/../session.log"), Project, Cache));
         }
 
+        [Fact]
+        public void Resolve_and_ExceptionText_survive_GetAttributes_OverflowException()
+        {
+            string allowed = Path.Combine(Cache, "unbound");
+            Directory.CreateDirectory(allowed);
+            var originalGetAttributes = ConsoleLogPath.s_GetAttributes;
+            try
+            {
+                ConsoleLogPath.s_GetAttributes = _ => throw new OverflowException("simulated sandbox getgroups overflow");
+                string validated = ConsoleLogPath.Validate(Path.Combine(allowed, "session.log"), Project, Cache);
+                Assert.Equal(Path.Combine(allowed, "session.log"), validated);
+
+                // Verify UnityStackTrace.ExceptionText + ProjectRootsSnapshot do not throw OverflowException.
+                ProjectInfo.ProjectPath = Project;
+                var formatted = UnityStackTrace.ExceptionText(new InvalidOperationException("boot probe"));
+                Assert.Contains("InvalidOperationException", formatted.Message);
+                Assert.Contains("boot probe", formatted.Message);
+            }
+            finally
+            {
+                ConsoleLogPath.s_GetAttributes = originalGetAttributes;
+            }
+        }
+
         public void Dispose()
         {
             ConsoleLog.Reset();
