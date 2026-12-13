@@ -2182,6 +2182,10 @@ pub struct UnityRenderer {
     screen_size: (u32, u32),
     /// The screen has been drawn into this frame.
     screen_touched: bool,
+    /// True between `Command::BeginFrame` and `Command::EndFrame`; false during standalone
+    /// offscreen batches (such as one-shot `CaptureScreenshotPng`, `Camera.Render`, or probe
+    /// bakes) that are frequently followed immediately by `ReadPixels`.
+    in_screen_frame: bool,
     /// The current unflushed pending batch contains a pass targeting the screen.
     screen_in_pending_batch: bool,
     frame_number: u64,
@@ -2523,6 +2527,7 @@ impl UnityRenderer {
             last_game_slot: None,
             screen_size: (1, 1),
             screen_touched: false,
+            in_screen_frame: false,
             screen_in_pending_batch: false,
             frame_number: 0,
             color_space: 0,
@@ -3118,9 +3123,12 @@ impl UnityRenderer {
                 tangents,
             } => {
                 let n = positions.len();
-                let target = self.meshes.get(&handle).and_then(|m| {
+                let target = self.meshes.get_mut(&handle).and_then(|m| {
                     if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes
                     {
+                        m.all_positions_zero = positions
+                            .iter()
+                            .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
                         Some((m.vertex.clone(), m.sections))
                     } else {
                         None
@@ -3211,6 +3219,10 @@ impl UnityRenderer {
                         "unbound indices",
                     )
                 };
+                let all_positions_zero = mesh
+                    .positions
+                    .iter()
+                    .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
                 self.meshes.insert(
                     handle,
                     GpuMesh {
@@ -3219,6 +3231,7 @@ impl UnityRenderer {
                         extra,
                         index,
                         submeshes,
+                        all_positions_zero,
                     },
                 );
             }
@@ -6496,6 +6509,7 @@ impl UnityRenderer {
                         }
                         self.screen_slot = next_slot;
                         self.screen_touched = false;
+                        self.in_screen_frame = true;
                         self.frame_number += 1;
                         self.readback.frame(self.frame_number);
                         self.readback_hub.prune_idle(self.frame_number);
@@ -6742,6 +6756,7 @@ impl UnityRenderer {
                             passes.push(Op::Pass(pass));
                         }
                         open = false;
+                        self.in_screen_frame = false;
                         end_frame = true;
                         end_frames_seen += 1;
                     }
@@ -8437,22 +8452,36 @@ impl UnityRenderer {
         draw: &commands::Draw,
         target: &Target,
         vertex_sections: resources::VertexSections,
+        all_positions_zero: bool,
     ) -> bool {
         if !self.compiled.async_compilation_enabled() {
+            return false;
+        }
+        // Standalone offscreen batches outside `BeginFrame..EndFrame` (such as Editor
+        // `CaptureScreenshotPng`, `Camera.Render`, `ReflectionProbe.RenderProbe`, or
+        // `ScreenCapture` superSize tiles) render one-shot frames often immediately read back
+        // via `ReadPixels`, with no subsequent frame to swap in background compilations.
+        if !self.in_screen_frame {
             return false;
         }
         if draw.pass == -4 || draw.pass == -2 {
             return false;
         }
-        // Explicit-pass procedural or offscreen unit-quad blits (URP Blitter, SSAO, Bloom,
-        // CopyColor, Graphics.Blit with explicit pass) stay synchronous so offscreen RTs and
-        // immediate readbacks never observe cyan placeholders.
+        // Explicit-pass procedural fullscreen blits (URP Blitter DrawTriangle/DrawQuad using
+        // all-zero procedural stand-in meshes, SSAO, Bloom, CopyColor, CopyDepth, UberPost,
+        // FinalBlit) and offscreen unit-quad blits stay synchronous so post-processing passes
+        // and offscreen RTs never disappear (a zero-position procedural triangle rasterizes
+        // zero pixels under the cyan placeholder) or show cyan placeholders.
+        // Instanced/indirect procedural draws (VFX Graph particles) carry `draw_setup.is_some()`
+        // and remain asynchronous (skipped cleanly while compiling).
         if draw.pass >= 0
             && (vertex_sections.vertices == 0
-                || (!target.screen_like
-                    && vertex_sections.vertices == 4
-                    && self.state.view == IDENTITY
-                    && draw.model == IDENTITY))
+                || (self.state.draw_setup.is_none()
+                    && draw.model == IDENTITY
+                    && ((all_positions_zero && vertex_sections.vertices <= 4)
+                        || (!target.screen_like
+                            && vertex_sections.vertices == 4
+                            && self.state.view == IDENTITY))))
         {
             return false;
         }
@@ -9207,8 +9236,12 @@ impl UnityRenderer {
         if shape.count > 0 {
             sub.count = sub.count.min(shape.count);
         }
-        let (vertex, vertex_sections, index) =
-            (mesh.vertex.clone(), mesh.sections, mesh.index.clone());
+        let (vertex, vertex_sections, index, all_positions_zero) = (
+            mesh.vertex.clone(),
+            mesh.sections,
+            mesh.index.clone(),
+            mesh.all_positions_zero,
+        );
         let has_mesh_extra = mesh.extra.is_some();
         let extra_size =
             u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
@@ -9487,7 +9520,8 @@ impl UnityRenderer {
         // made for the first such pass).
         let mut untinted_offset = None;
         let linear = space == 1;
-        let allow_async = self.draw_allows_async_shader(draw, target, vertex_sections);
+        let allow_async =
+            self.draw_allows_async_shader(draw, target, vertex_sections, all_positions_zero);
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
         if self.globals_index_revision != self.globals_revision {
             self.globals_index.refresh(&self.globals);
@@ -9846,6 +9880,7 @@ impl UnityRenderer {
             let (id, pipeline, stencil_ref) = if is_async_placeholder {
                 if self.state.draw_setup.is_some()
                     || vertex_sections.vertices == 0
+                    || all_positions_zero
                     || matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch)
                 {
                     continue;
@@ -9911,6 +9946,7 @@ impl UnityRenderer {
                             is_async_placeholder = true;
                             if self.state.draw_setup.is_some()
                                 || vertex_sections.vertices == 0
+                                || all_positions_zero
                                 || matches!(mode, InstancingMode::Dots | InstancingMode::GpuBatch)
                             {
                                 continue;
@@ -17529,6 +17565,32 @@ Shader "Tests/SrpCacheBuf" {
         write_solid_shader("Red.shader", "Tests/AsyncRed", "1, 0, 0, 1");
         write_solid_shader("Green.shader", "Tests/AsyncGreen", "0, 1, 0, 1");
         write_solid_shader("Blue.shader", "Tests/AsyncBlue", "0, 0, 1, 1");
+        write_solid_shader("Yellow.shader", "Tests/AsyncYellow", "1, 1, 0, 1");
+        std::fs::write(
+            tmp_dir.join("ProceduralBlit.shader"),
+            r#"Shader "Tests/AsyncProceduralBlit" {
+    SubShader {
+        Pass {
+            Cull Off
+            ZTest Always
+            ZWrite Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(uint vid : SV_VertexID) {
+                v2f o;
+                float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+                o.pos = float4(p, 0.0, 1.0);
+                return o;
+            }
+            float4 frag(v2f i) : SV_Target { return float4(1, 0, 1, 1); }
+            ENDHLSL
+        }
+    }
+}"#,
+        )
+        .unwrap();
 
         let shader_settings = unbound_shaders::Settings {
             unity_version: 6000071,
@@ -17555,9 +17617,12 @@ Shader "Tests/SrpCacheBuf" {
         );
 
         let mesh_h = 9501u64;
+        let proc_mesh_h = 9502u64;
         let mat_red = 9511u64;
         let mat_green = 9512u64;
         let mat_blue = 9513u64;
+        let mat_yellow = 9514u64;
+        let mat_proc = 9515u64;
         let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
         // Fullscreen clip-space triangle covering [-1, 1] x [-1, 1].
         renderer.apply(Upload::UploadMesh(
@@ -17577,10 +17642,30 @@ Shader "Tests/SrpCacheBuf" {
                 }],
             },
         ));
+        // Procedural 3-vertex stand-in mesh (all zero positions), matching ProceduralMeshes.Get.
+        renderer.apply(Upload::UploadMesh(
+            proc_mesh_h,
+            owned::Mesh {
+                positions: vec![v3(0.0, 0.0, 0.0); 3],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: Default::default(),
+                indices: vec![0, 1, 2],
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
         for (h, name) in [
             (mat_red, "Tests/AsyncRed"),
             (mat_green, "Tests/AsyncGreen"),
             (mat_blue, "Tests/AsyncBlue"),
+            (mat_yellow, "Tests/AsyncYellow"),
+            (mat_proc, "Tests/AsyncProceduralBlit"),
         ] {
             renderer.apply(Upload::UpdateMaterial(
                 h,
@@ -17826,6 +17911,89 @@ Shader "Tests/SrpCacheBuf" {
             blue_px,
             [0, 0, 255, 255],
             "blit draws (pass == -4) must compile synchronously even when async mode is enabled"
+        );
+        assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+
+        // Test 3b: Synchronous boundary control — Procedural fullscreen triangle blits
+        // (all-zero 3-vertex stand-in mesh, explicit pass >= 0, identity model, like URP Blitter
+        // DrawTriangle / UberPost / FinalBlit) must compile synchronously inside a screen frame
+        // so post-processing never drops to a degenerate zero-area placeholder triangle.
+        let proc_px = render_frame(
+            &mut renderer,
+            vec![Command::Draw(commands::Draw {
+                mesh: proc_mesh_h,
+                submesh: 0,
+                material: mat_proc,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                tint: commands::DrawTint::None,
+                main_texture: 0,
+                clip: None,
+                flip_winding: false,
+                raw_winding: false,
+                properties: commands::ArenaRange::EMPTY,
+            })],
+        );
+        assert_eq!(
+            proc_px,
+            [255, 0, 255, 255],
+            "procedural fullscreen triangle blits must compile synchronously even in async mode"
+        );
+        assert_eq!(renderer.compiled.in_flight_async_count(), 0);
+
+        // Test 3c: Synchronous boundary control — Standalone offscreen batches outside
+        // `BeginFrame..EndFrame` (such as Editor `CaptureScreenshotPng` / `Camera.Render` ->
+        // `ReadPixels`) must compile synchronously even when async mode is ON so one-shot
+        // captures targeting a fresh RT format never read back cyan placeholders.
+        let offscreen_rt = 9520u64;
+        renderer.apply(Upload::UploadTexture(
+            offscreen_rt,
+            owned::Texture {
+                width: 8,
+                height: 8,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: offscreen_rt,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: 1,
+                    color: [0.0, 0.0, 0.0, 0.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    clip_planes: Some([0.1, 100.0]),
+                    flags: 0,
+                },
+                draw_cmd(mat_yellow, -1),
+            ]
+            .into(),
+        );
+        let offscreen_px = renderer
+            .read_pixels(offscreen_rt, [4, 4, 1, 1], false)
+            .expect("read back offscreen pixel");
+        assert_eq!(
+            [
+                offscreen_px[0],
+                offscreen_px[1],
+                offscreen_px[2],
+                offscreen_px[3]
+            ],
+            [255, 255, 0, 255],
+            "standalone offscreen captures outside BeginFrame..EndFrame must compile synchronously"
         );
         assert_eq!(renderer.compiled.in_flight_async_count(), 0);
 
