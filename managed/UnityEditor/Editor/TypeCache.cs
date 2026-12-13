@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using Unbound.Runtime;
 
 namespace UnityEditor
@@ -17,30 +19,134 @@ namespace UnityEditor
         static IReadOnlyList<Assembly> s_CachedFor;
         static int s_CachedGeneration = -1;
         static int s_CachedAssemblyCount;
+        static Assembly[] s_DomainAssemblies;
+        static Type[][] s_DomainAssemblyTypes;
+        static HashSet<Assembly> s_GameAssemblies;
+        static Dictionary<string, List<Assembly>> s_DirectReferencers;
+        static Dictionary<string, HashSet<Assembly>> s_TransitiveReferencers;
+
+        static void ResetDomainStateUnlocked()
+        {
+            s_Cache.Clear();
+            s_CachedFor = null;
+            s_CachedGeneration = -1;
+            s_CachedAssemblyCount = 0;
+            s_DomainAssemblies = null;
+            s_DomainAssemblyTypes = null;
+            s_GameAssemblies = null;
+            s_DirectReferencers = null;
+            s_TransitiveReferencers = null;
+        }
 
         internal static void Clear()
         {
             lock (s_Cache)
-            {
-                s_Cache.Clear();
-                s_CachedFor = null;
-                s_CachedGeneration = -1;
-                s_CachedAssemblyCount = 0;
-            }
+                ResetDomainStateUnlocked();
         }
 
         internal static ulong GetCurrentAge() => 0;
 
-        static IEnumerable<Assembly> Assemblies(string assemblyName)
+        static void EnsureDomainSnapshotUnlocked()
         {
-            var seen = new HashSet<Assembly>();
-            var all = new List<Assembly>(GameDomain.Assemblies()) { typeof(UnityEngine.Object).Assembly, typeof(TypeCache).Assembly };
-            foreach (var a in all)
+            var current = GameDomain.Assemblies();
+            int gen = GameDomain.Generation;
+            int count = current.Count;
+            if (ReferenceEquals(s_CachedFor, current)
+                && s_CachedGeneration == gen
+                && s_CachedAssemblyCount == count
+                && s_DomainAssemblies != null)
             {
-                if (a == null || !seen.Add(a)) continue;
-                if (assemblyName != null && a.GetName().Name != assemblyName) continue;
-                yield return a;
+                return;
             }
+            ResetDomainStateUnlocked();
+            s_CachedFor = current;
+            s_CachedGeneration = gen;
+            s_CachedAssemblyCount = count;
+
+            var engineCore = typeof(UnityEngine.Object).Assembly;
+            var engineEditor = typeof(TypeCache).Assembly;
+            var seen = new HashSet<Assembly>();
+            var list = new List<Assembly>(count + 2);
+            var gameSet = new HashSet<Assembly>();
+            for (int i = 0; i < count; i++)
+            {
+                var a = current[i];
+                if (a != null && seen.Add(a))
+                {
+                    list.Add(a);
+                    if (a != engineCore && a != engineEditor)
+                        gameSet.Add(a);
+                }
+            }
+            if (seen.Add(engineCore)) list.Add(engineCore);
+            if (seen.Add(engineEditor)) list.Add(engineEditor);
+
+            s_DomainAssemblies = list.ToArray();
+            s_DomainAssemblyTypes = new Type[s_DomainAssemblies.Length][];
+            s_GameAssemblies = gameSet;
+            s_TransitiveReferencers = new Dictionary<string, HashSet<Assembly>>(StringComparer.Ordinal);
+        }
+
+        static HashSet<Assembly> TransitiveReferencersUnlocked(Type key)
+        {
+            if (key == null || s_GameAssemblies == null || !s_GameAssemblies.Contains(key.Assembly))
+                return null;
+            var keyName = key.Assembly.GetName().Name;
+            if (string.IsNullOrEmpty(keyName)) return null;
+            if (s_TransitiveReferencers.TryGetValue(keyName, out var cached)) return cached;
+
+            if (s_DirectReferencers == null)
+            {
+                var direct = new Dictionary<string, List<Assembly>>(StringComparer.Ordinal);
+                foreach (var a in s_DomainAssemblies)
+                {
+                    AssemblyName[] refs;
+                    try { refs = a.GetReferencedAssemblies(); }
+                    catch (Exception) { continue; }
+                    for (int r = 0; r < refs.Length; r++)
+                    {
+                        var refName = refs[r].Name;
+                        if (string.IsNullOrEmpty(refName)) continue;
+                        if (!direct.TryGetValue(refName, out var referencers))
+                            direct[refName] = referencers = new List<Assembly>();
+                        referencers.Add(a);
+                    }
+                }
+                s_DirectReferencers = direct;
+            }
+
+            var reached = new HashSet<Assembly>();
+            var queue = new Queue<string>();
+            var visitedNames = new HashSet<string>(StringComparer.Ordinal);
+            if (visitedNames.Add(keyName)) queue.Enqueue(keyName);
+            foreach (var a in s_DomainAssemblies)
+                if (a == key.Assembly || string.Equals(a.GetName().Name, keyName, StringComparison.Ordinal))
+                    reached.Add(a);
+            while (queue.Count > 0)
+            {
+                var name = queue.Dequeue();
+                if (!s_DirectReferencers.TryGetValue(name, out var referencers)) continue;
+                for (int i = 0; i < referencers.Count; i++)
+                {
+                    var refAsm = referencers[i];
+                    if (reached.Add(refAsm))
+                    {
+                        var nextName = refAsm.GetName().Name;
+                        if (!string.IsNullOrEmpty(nextName) && visitedNames.Add(nextName))
+                            queue.Enqueue(nextName);
+                    }
+                }
+            }
+            s_TransitiveReferencers[keyName] = reached;
+            return reached;
+        }
+
+        static Type[] CachedTypes(int assemblyIndex, Assembly[] assemblies, Type[][] typesCache)
+        {
+            var cached = Volatile.Read(ref typesCache[assemblyIndex]);
+            if (cached != null) return cached;
+            var loaded = Types(assemblies[assemblyIndex]);
+            return Interlocked.CompareExchange(ref typesCache[assemblyIndex], loaded, null) ?? loaded;
         }
 
         static Type[] Types(Assembly a)
@@ -49,25 +155,49 @@ namespace UnityEditor
             catch (ReflectionTypeLoadException e) { return Array.FindAll(e.Types, t => t != null); }
         }
 
-        static T[] Query<T>(string kind, Type key, string assemblyName, Func<Assembly, IEnumerable<T>> find)
+        static T[] Query<T>(string kind, Type key, string assemblyName, Func<Type[], List<T>> find)
         {
             lock (s_Cache)
             {
-                if (!ReferenceEquals(s_CachedFor, GameDomain.Assemblies())
-                    || s_CachedGeneration != GameDomain.Generation
-                    || s_CachedAssemblyCount != GameDomain.Assemblies().Count)
-                {
-                    s_Cache.Clear();
-                    s_CachedFor = GameDomain.Assemblies();
-                    s_CachedGeneration = GameDomain.Generation;
-                    s_CachedAssemblyCount = s_CachedFor.Count;
-                }
+                EnsureDomainSnapshotUnlocked();
                 if (s_Cache.TryGetValue((kind, key, assemblyName), out var cached)) return (T[])cached;
-                var list = new List<T>();
-                foreach (var a in Assemblies(assemblyName))
+
+                var assemblies = s_DomainAssemblies;
+                var typesCache = s_DomainAssemblyTypes;
+                var allowed = TransitiveReferencersUnlocked(key);
+                var targetIndices = new List<int>(allowed != null ? allowed.Count : assemblies.Length);
+                for (int i = 0; i < assemblies.Length; i++)
                 {
-                    try { list.AddRange(find(a)); }
-                    catch (Exception) { }
+                    var a = assemblies[i];
+                    if (assemblyName != null && !string.Equals(a.GetName().Name, assemblyName, StringComparison.Ordinal)) continue;
+                    if (allowed != null && !allowed.Contains(a)) continue;
+                    targetIndices.Add(i);
+                }
+
+                var list = new List<T>();
+                if (targetIndices.Count > 16 && Environment.ProcessorCount > 1)
+                {
+                    var buckets = new List<T>[targetIndices.Count];
+                    int workers = Math.Min(Environment.ProcessorCount, 12);
+                    Parallel.For(0, targetIndices.Count, new ParallelOptions { MaxDegreeOfParallelism = workers }, slot =>
+                    {
+                        try { buckets[slot] = find(CachedTypes(targetIndices[slot], assemblies, typesCache)); }
+                        catch (Exception) { }
+                    });
+                    for (int slot = 0; slot < buckets.Length; slot++)
+                        if (buckets[slot] != null) list.AddRange(buckets[slot]);
+                }
+                else
+                {
+                    for (int slot = 0; slot < targetIndices.Count; slot++)
+                    {
+                        try
+                        {
+                            var found = find(CachedTypes(targetIndices[slot], assemblies, typesCache));
+                            if (found != null) list.AddRange(found);
+                        }
+                        catch (Exception) { }
+                    }
                 }
                 var result = list.ToArray();
                 s_Cache[(kind, key, assemblyName)] = result;
@@ -77,14 +207,18 @@ namespace UnityEditor
 
         const BindingFlags Members = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly;
 
-        static IEnumerable<Type> Derived(Assembly a, Type parent)
+        static List<Type> Derived(Type[] types, Type parent)
         {
-            foreach (var t in Types(a))
+            List<Type> found = null;
+            bool isGenericDef = parent.IsGenericTypeDefinition;
+            for (int i = 0; i < types.Length; i++)
             {
+                var t = types[i];
                 if (t == parent) continue;
-                if (parent.IsGenericTypeDefinition ? DerivesFromGeneric(t, parent) : parent.IsAssignableFrom(t))
-                    yield return t;
+                if (isGenericDef ? DerivesFromGeneric(t, parent) : parent.IsAssignableFrom(t))
+                    (found ??= new List<Type>()).Add(t);
             }
+            return found;
         }
 
         static bool DerivesFromGeneric(Type t, Type definition)
@@ -96,24 +230,44 @@ namespace UnityEditor
             return false;
         }
 
-        static IEnumerable<Type> WithAttribute(Assembly a, Type attribute)
+        static List<Type> WithAttribute(Type[] types, Type attribute)
         {
-            foreach (var t in Types(a))
-                if (t.IsDefined(attribute, false)) yield return t;
+            List<Type> found = null;
+            for (int i = 0; i < types.Length; i++)
+            {
+                var t = types[i];
+                if (t.IsDefined(attribute, false))
+                    (found ??= new List<Type>()).Add(t);
+            }
+            return found;
         }
 
-        static IEnumerable<MethodInfo> MethodsWith(Assembly a, Type attribute)
+        static List<MethodInfo> MethodsWith(Type[] types, Type attribute)
         {
-            foreach (var t in Types(a))
-                foreach (var m in t.GetMethods(Members))
-                    if (m.IsDefined(attribute, false)) yield return m;
+            List<MethodInfo> found = null;
+            for (int i = 0; i < types.Length; i++)
+            {
+                var t = types[i];
+                if (t.IsEnum) continue;
+                var methods = t.GetMethods(Members);
+                for (int j = 0; j < methods.Length; j++)
+                    if (methods[j].IsDefined(attribute, false))
+                        (found ??= new List<MethodInfo>()).Add(methods[j]);
+            }
+            return found;
         }
 
-        static IEnumerable<FieldInfo> FieldsWith(Assembly a, Type attribute)
+        static List<FieldInfo> FieldsWith(Type[] types, Type attribute)
         {
-            foreach (var t in Types(a))
-                foreach (var f in t.GetFields(Members))
-                    if (f.IsDefined(attribute, false)) yield return f;
+            List<FieldInfo> found = null;
+            for (int i = 0; i < types.Length; i++)
+            {
+                var fields = types[i].GetFields(Members);
+                for (int j = 0; j < fields.Length; j++)
+                    if (fields[j].IsDefined(attribute, false))
+                        (found ??= new List<FieldInfo>()).Add(fields[j]);
+            }
+            return found;
         }
 
         public static TypeCollection GetTypesWithAttribute<T>() where T : Attribute => GetTypesWithAttribute(typeof(T));
@@ -130,16 +284,16 @@ namespace UnityEditor
         public static TypeCollection GetTypesDerivedFrom<T>(string assemblyName) => GetTypesDerivedFrom(typeof(T), assemblyName);
 
         public static TypeCollection GetTypesDerivedFrom(Type parentType, string assemblyName) =>
-            new TypeCollection(parentType == null ? null : Query("derived", parentType, assemblyName, a => Derived(a, parentType)));
+            new TypeCollection(parentType == null ? null : Query("derived", parentType, assemblyName, types => Derived(types, parentType)));
 
         public static TypeCollection GetTypesWithAttribute(Type attrType, string assemblyName) =>
-            new TypeCollection(attrType == null ? null : Query("types", attrType, assemblyName, a => WithAttribute(a, attrType)));
+            new TypeCollection(attrType == null ? null : Query("types", attrType, assemblyName, types => WithAttribute(types, attrType)));
 
         public static MethodCollection GetMethodsWithAttribute(Type attrType, string assemblyName) =>
-            new MethodCollection(attrType == null ? null : Query("methods", attrType, assemblyName, a => MethodsWith(a, attrType)));
+            new MethodCollection(attrType == null ? null : Query("methods", attrType, assemblyName, types => MethodsWith(types, attrType)));
 
         public static FieldInfoCollection GetFieldsWithAttribute(Type attrType, string assemblyName) =>
-            new FieldInfoCollection(attrType == null ? null : Query("fields", attrType, assemblyName, a => FieldsWith(a, attrType)));
+            new FieldInfoCollection(attrType == null ? null : Query("fields", attrType, assemblyName, types => FieldsWith(types, attrType)));
 
         public partial struct TypeCollection : IList<Type>, ICollection<Type>, IEnumerable<Type>, IEnumerable, IList, ICollection
         {

@@ -215,12 +215,33 @@ namespace UnityEditor
             foreach (var key in remove) s_Importing.Remove(key);
         }
 
+        /// <summary>Cached built-in engine importer types by YAML section name (engine assembly only).</summary>
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Type> s_BuiltinImporterTypes =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, Type>(StringComparer.Ordinal);
+
+        static Type ResolveBuiltinImporterType(string typeName)
+        {
+            if (string.IsNullOrEmpty(typeName)) return typeof(AssetImporter);
+            return s_BuiltinImporterTypes.GetOrAdd(typeName, static name =>
+            {
+                var asm = typeof(AssetImporter).Assembly;
+                var type = asm.GetType("UnityEditor." + name)
+                    ?? asm.GetType("UnityEditor.AssetImporters." + name)
+                    ?? asm.GetType("UnityEditor.U2D." + name)
+                    ?? asm.GetType("UnityEditor.VFX." + name)
+                    ?? asm.GetType("UnityEditorInternal." + name);
+                return type != null && typeof(AssetImporter).IsAssignableFrom(type) && !type.IsAbstract
+                    ? type
+                    : typeof(AssetImporter);
+            });
+        }
+
         static AssetImporter Create(string path, string guid)
         {
             // A project settings file has no .meta: it is a native-format file of default settings
             // (tests/projects/defaultasset native.settings).
             if (SettingsAssets.AtPath(path) != null)
-                return FromMeta(path, guid, "NativeFormatImporter", new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() });
+                return FromMeta(path, guid, "NativeFormatImporter", new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() }, cloneSettings: false);
             var settings = Native.LoadDocuments("meta:" + guid);
             if (settings.Count == 0) return null;
             var metaSection = settings[0].TypeName;
@@ -240,14 +261,14 @@ namespace UnityEditor
             {
                 typeName = "ShaderIncludeImporter";
             }
-            var importer = FromMeta(path, guid, typeName, settings[0].Body);
+            var importer = FromMeta(path, guid, typeName, settings[0].Body, cloneSettings: false);
             if (importer != null && metaSection != typeName) importer.m_MetaSectionName = metaSection;
             return importer;
         }
 
         /// <summary>The importer a .meta's importer section (<paramref name="typeName"/>:
         /// <paramref name="body"/>) describes.</summary>
-        internal static AssetImporter FromMeta(string path, string guid, string typeName, YNode body)
+        internal static AssetImporter FromMeta(string path, string guid, string typeName, YNode body, bool cloneSettings = true)
         {
             AssetImporter importer;
             using (ObjectRegistry.AsAssets())
@@ -259,21 +280,15 @@ namespace UnityEditor
                 }
                 else
                 {
-                    var type = typeof(AssetImporter).Assembly.GetType("UnityEditor." + typeName)
-                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.AssetImporters." + typeName)
-                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.U2D." + typeName)
-                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditor.VFX." + typeName)
-                        ?? typeof(AssetImporter).Assembly.GetType("UnityEditorInternal." + typeName);
-                    importer = type != null && typeof(AssetImporter).IsAssignableFrom(type) && !type.IsAbstract
-                        ? (AssetImporter)ObjectConstruction.CreateWithBacking(type)
-                        : (AssetImporter)ObjectConstruction.CreateWithBacking(typeof(AssetImporter));
+                    var type = ResolveBuiltinImporterType(typeName);
+                    importer = (AssetImporter)ObjectConstruction.CreateWithBacking(type);
                     importer.ReadExternalObjects(body);
                 }
             }
             if (importer == null) return null;
-            importer.m_Settings = MetaSettings.Clone(body);
+            importer.m_Settings = cloneSettings ? MetaSettings.Clone(body) : body;
             importer.m_SettingsType = typeName;
-            importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
+            importer.m_ImportedSettings = null;
             importer.m_AssetPath = path;
             importer.m_Guid = guid;
             importer.userData = body.Str("userData");
@@ -281,6 +296,7 @@ namespace UnityEditor
             // As the .meta holds them, in lower case: reading writes nothing.
             importer.ReadBundle(body);
             importer.ReadSettings(body);
+            importer.m_ImportedSettings ??= MetaSettings.ToJson(importer.m_Settings);
             importer.m_Loaded = true;
             EditorUtility.ClearDirty(importer);
             return importer;
@@ -311,13 +327,14 @@ namespace UnityEditor
             var documents = Native.LoadDocuments("meta:" + m_Guid);
             if (documents.Count == 0) return;
             var body = documents[0].Body;
-            m_Settings = MetaSettings.Clone(body);
-            m_ImportedSettings = MetaSettings.ToJson(m_Settings);
+            m_Settings = body;
+            m_ImportedSettings = null;
             m_UserData = body.Str("userData") ?? "";
             m_LoadedUserData = m_UserData;
             ReadBundle(body);
             ReadExternalObjects(body);
             ReadSettings(body);
+            m_ImportedSettings ??= MetaSettings.ToJson(m_Settings);
             if (this is AssetImporters.ScriptedImporter)
                 new YamlReader(new LoadedFile { Guid = m_Guid, Path = m_AssetPath }, metaNames: true).ReadScriptObject(this, body);
             ClearModifiedState();
@@ -557,9 +574,15 @@ namespace UnityEditor
             ".winmd",
         };
 
+        static readonly HashSet<string> s_PluginExtensionSet = new HashSet<string>(s_PluginExtensions, StringComparer.OrdinalIgnoreCase);
+
         /// <summary>Whether the PluginImporter imports the file or folder at the path, by its extension.</summary>
-        internal static bool IsPluginPath(string path) =>
-            Array.IndexOf(s_PluginExtensions, Path.GetExtension(path).ToLowerInvariant()) >= 0;
+        internal static bool IsPluginPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            var ext = Path.GetExtension(path.AsSpan());
+            return !ext.IsEmpty && s_PluginExtensionSet.GetAlternateLookup<ReadOnlySpan<char>>().Contains(ext);
+        }
 
         public static PluginImporter[] GetAllImporters()
         {

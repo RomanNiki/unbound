@@ -65,6 +65,24 @@ namespace UnityEditor
             s_PostprocessorTypesAssemblyCount = -1;
         }
 
+        /// <summary>Seeds both the concrete <see cref="AssetPostprocessor"/> type list and per-assembly
+        /// <c>OnPostprocessAllAssets</c> callbacks from the unified domain reflection pass.</summary>
+        internal static void SeedFromDomainScan(
+            int generation,
+            int assemblyCount,
+            List<Type> postprocessorTypes,
+            (Assembly Assembly, MethodInfo[] Callbacks)[] callbacksByAssembly)
+        {
+            s_PostprocessorTypes = postprocessorTypes;
+            s_PostprocessorTypesGeneration = generation;
+            s_PostprocessorTypesAssemblyCount = assemblyCount;
+            if (callbacksByAssembly != null)
+            {
+                for (int i = 0; i < callbacksByAssembly.Length; i++)
+                    s_Callbacks.AddOrUpdate(callbacksByAssembly[i].Assembly, callbacksByAssembly[i].Callbacks);
+            }
+        }
+
         internal static List<Type> CachedPostprocessorTypes()
         {
             var assemblies = GameDomain.Assemblies();
@@ -247,6 +265,17 @@ namespace UnityEditor
         static readonly Type[] s_FourArguments = { typeof(string[]), typeof(string[]), typeof(string[]), typeof(string[]) };
         static readonly Type[] s_FiveArguments = { typeof(string[]), typeof(string[]), typeof(string[]), typeof(string[]), typeof(bool) };
 
+        /// <summary>Finds a postprocessor type's static <c>OnPostprocessAllAssets</c> callback
+        /// (four-argument form first, else five-argument form).</summary>
+        internal static MethodInfo FindOnPostprocessAllAssetsMethod(Type type)
+        {
+            if (type == null || type == typeof(AssetPostprocessor) || !typeof(AssetPostprocessor).IsAssignableFrom(type)) return null;
+            if (type.IsDefined(typeof(Unbound.StubAttribute), false)) return null;
+            const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            return type.GetMethod(AllAssets, flags, null, s_FourArguments, null)
+                ?? type.GetMethod(AllAssets, flags, null, s_FiveArguments, null);
+        }
+
         /// <summary>Discovers OnPostprocessAllAssets methods on postprocessor classes in an assembly
         /// (Unity 6000.0.71f1, <c>tests/projects/firstimport</c>): every class derived from AssetPostprocessor,
         /// its static four-argument method, else its five-argument one.</summary>
@@ -256,12 +285,9 @@ namespace UnityEditor
             Type[] types;
             try { types = assembly.GetTypes(); }
             catch (ReflectionTypeLoadException e) { types = e.Types; }
-            const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
             foreach (var type in types)
             {
-                if (type == null || type == typeof(AssetPostprocessor) || !typeof(AssetPostprocessor).IsAssignableFrom(type)) continue;
-                if (type.IsDefined(typeof(Unbound.StubAttribute), false)) continue;
-                var method = type.GetMethod(AllAssets, flags, null, s_FourArguments, null) ?? type.GetMethod(AllAssets, flags, null, s_FiveArguments, null);
+                var method = FindOnPostprocessAllAssetsMethod(type);
                 if (method != null) callbacks.Add(method);
             }
             return callbacks.ToArray();

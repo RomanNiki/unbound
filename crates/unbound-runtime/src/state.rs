@@ -3497,6 +3497,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
         })
         .to_string()),
+        // Batch filter for SpriteImports.Imported: returns the subset of texture asset paths
+        // whose .meta may need a Single sprite ID (or could not be fast-skipped).
+        "textures-needing-sprite-id" => textures_needing_sprite_id(request),
         // The system clipboard's text (`GUIUtility.systemCopyBuffer`).
         "clipboard-get" => crate::clipboard::get(request),
         "clipboard-set" => crate::clipboard::set(request),
@@ -6017,13 +6020,18 @@ fn set_scripted_importers(request: &str) -> Result<String> {
             let Some(declared) = declared else {
                 continue;
             };
-            if let Some(named) = unbound_assets::meta::scripted_importer_of(&asset.file)
-                .map(|(guid, file_id)| (guid.to_ascii_lowercase(), file_id))
-                && registry.loaded.contains(&named.0)
-                && named != declared
-                && !unbound_assets::meta::has_importer_override(&asset.file)
-            {
-                stale.push(asset.path.clone());
+            let meta_path = format!("{}.meta", asset.file.display());
+            if let Ok(meta_text) = std::fs::read_to_string(&meta_path) {
+                let summary = unbound_assets::meta::parse_summary(&meta_text);
+                if let Some((guid, file_id)) = summary.scripted_importer {
+                    let named = (guid.to_ascii_lowercase(), file_id);
+                    if registry.loaded.contains(&named.0)
+                        && named != declared
+                        && !summary.has_importer_override
+                    {
+                        stale.push(asset.path.clone());
+                    }
+                }
             }
         }
     }
@@ -6082,8 +6090,8 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
         .by_guid(Guid::parse(guid).context("bad guid")?)
         .with_context(|| format!("no asset {guid}"))?;
     // The Assets folder and package roots have no .meta: their importer has the default settings.
-    let mut meta = if asset.is_root() {
-        unbound_yaml::Value::Map(Default::default())
+    let (mut meta, meta_text) = if asset.is_root() {
+        (unbound_yaml::Value::Map(Default::default()), None)
     } else {
         let meta_path = format!("{}.meta", asset.file.display());
         let text = std::fs::read_to_string(&meta_path)?;
@@ -6093,7 +6101,7 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
                 "The GUID inside '{meta_path}' cannot be extracted by the YAML Parser; recovered via string matching and default importer settings."
             );
         }
-        value
+        (value, Some(text))
     };
     // A .meta holding its GUID alone: the oldest settings of the importers that read those there
     // (a texture's, a sound's), as their imports read them, before a tree's settings apply.
@@ -6104,19 +6112,22 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
         }
     }
     if !asset.is_folder {
+        let summary = meta_text
+            .as_deref()
+            .map(unbound_assets::meta::parse_summary)
+            .unwrap_or_default();
         let registry = s.scripted_extensions.read_or_recover();
-        let named = unbound_assets::meta::scripted_importer_of(&asset.file);
+        let named = summary.scripted_importer;
         let override_hash = registry
             .as_ref()
             .filter(|r| !r.overrides.is_empty())
-            .and_then(|_| unbound_assets::meta::importer_override_hash(&asset.file));
+            .and_then(|_| summary.importer_override_hash);
         let ext = asset
             .file
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("");
-        let overridden =
-            named.is_some() && unbound_assets::meta::has_importer_override(&asset.file);
+        let overridden = named.is_some() && summary.has_importer_override;
         apply_effective_importer_meta(
             &mut meta,
             &asset.path,
@@ -6186,6 +6197,144 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
         body,
     };
     Ok(unbound_scene::encode_documents(&[doc]))
+}
+
+/// Conservative fast check for `textures-needing-sprite-id`: returns `true` ONLY when a texture
+/// `.meta` is plainly valid YAML with a `TextureImporter:` section (no scripted importer,
+/// importer override, conflict markers, document separators, or tabs) and definitely does NOT
+/// match `SpriteImports.NeedsSpriteId` (`textureType == 8 && spriteMode == 1 && empty spriteID`).
+/// Any missing, ambiguous, overridden, or unusual `.meta` returns `false` so managed
+/// `SpriteImports.Imported` inspects it via `load_importer_settings` with identical diagnostics.
+fn texture_meta_definitely_no_sprite_id(meta: &str) -> bool {
+    if meta.is_empty() || meta.contains('\t') || meta.contains("<<<<<<<") || meta.contains("---") {
+        return false;
+    }
+    let mut saw_guid = false;
+    let mut in_texture = false;
+    let mut saw_texture = false;
+    let mut in_sprite_sheet = false;
+    let mut texture_type: Option<i64> = None;
+    let mut sprite_mode: Option<i64> = None;
+    let mut sprite_id_non_empty = false;
+
+    for raw in meta.lines() {
+        let line = raw
+            .strip_prefix('\u{FEFF}')
+            .unwrap_or(raw)
+            .trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_sprite_sheet = false;
+            let trimmed = line.trim_end();
+            if trimmed == "TextureImporter:" {
+                if saw_texture {
+                    return false;
+                }
+                saw_texture = true;
+                in_texture = true;
+            } else {
+                in_texture = false;
+                if trimmed == "ScriptedImporter:"
+                    || trimmed == "importerOverride:"
+                    || trimmed.starts_with("TextureImporter:")
+                {
+                    return false;
+                }
+                if let Some(rest) = trimmed.strip_prefix("guid:")
+                    && !rest.trim().is_empty()
+                {
+                    saw_guid = true;
+                }
+            }
+            continue;
+        }
+        if !in_texture {
+            continue;
+        }
+        if !line.starts_with("   ") {
+            in_sprite_sheet = false;
+            if let Some(v) = line.strip_prefix("  textureType:") {
+                let Ok(n) = v.trim().parse::<i64>() else {
+                    return false;
+                };
+                texture_type = Some(n);
+            } else if let Some(v) = line.strip_prefix("  spriteMode:") {
+                let Ok(n) = v.trim().parse::<i64>() else {
+                    return false;
+                };
+                sprite_mode = Some(n);
+            } else if line.trim_end() == "  spriteSheet:" {
+                in_sprite_sheet = true;
+            } else if line.starts_with("  spriteSheet:") {
+                return false;
+            }
+        } else if in_sprite_sheet && let Some(v) = line.strip_prefix("    spriteID:") {
+            let val = v.trim();
+            let unquoted = val
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                .unwrap_or(val);
+            if !unquoted.is_empty()
+                && unquoted != "~"
+                && !unquoted.eq_ignore_ascii_case("null")
+                && unquoted
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                sprite_id_non_empty = true;
+            }
+        }
+    }
+    if !saw_guid || !saw_texture {
+        return false;
+    }
+    match (texture_type, sprite_mode) {
+        (Some(t), _) if t != 8 => true,
+        (Some(8), Some(m)) if m != 1 => true,
+        (Some(8), Some(1)) if sprite_id_non_empty => true,
+        _ => false,
+    }
+}
+
+/// Batch native filter for `SpriteImports.Imported`: scans `.meta` files in parallel and returns
+/// only the input paths that may need a Single sprite ID (preserving input order).
+fn textures_needing_sprite_id(request: &str) -> Result<String> {
+    use rayon::prelude::*;
+
+    #[derive(serde::Deserialize)]
+    struct Request {
+        paths: Vec<String>,
+    }
+    let Request { paths } = serde_json::from_str(request)?;
+    if paths.is_empty() {
+        return Ok(json!({ "paths": [] }).to_string());
+    }
+    let s = state();
+    let db = s.db();
+    let tree_textures = s.texture_importer.read_or_recover().tree_textures.clone();
+    let check = |path: &String| -> bool {
+        let Some(asset) = db.by_path(path) else {
+            return true;
+        };
+        if asset.is_root() || !tree_textures.trees(&asset.file).is_empty() {
+            return true;
+        }
+        let mut meta_path = asset.file.as_os_str().to_os_string();
+        meta_path.push(".meta");
+        match std::fs::read_to_string(meta_path) {
+            Ok(text) => !texture_meta_definitely_no_sprite_id(&text),
+            Err(_) => true,
+        }
+    };
+    let candidates: Vec<String> = if paths.len() >= 32 {
+        paths.par_iter().filter(|p| check(p)).cloned().collect()
+    } else {
+        paths.iter().filter(|p| check(p)).cloned().collect()
+    };
+    Ok(json!({ "paths": candidates }).to_string())
 }
 
 /// The settings the Editor gives a plug-in whose `.meta` has no platform settings (its GUID alone,
@@ -10687,5 +10836,44 @@ mod tests {
         assert_eq!(src3["width"].as_u64(), Some(16));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texture_meta_definitely_no_sprite_id_skips_safe_cases_and_keeps_candidates() {
+        let default_tex = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 0\n  spriteMode: 1\n  spriteSheet:\n    spriteID: \n";
+        assert!(super::texture_meta_definitely_no_sprite_id(default_tex));
+
+        let multi_sprite = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 2\n  spriteSheet:\n    spriteID: \n";
+        assert!(super::texture_meta_definitely_no_sprite_id(multi_sprite));
+
+        let single_with_id = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spriteSheet:\n    spriteID: 5e97eb03825dee720800000000000000\n";
+        assert!(super::texture_meta_definitely_no_sprite_id(single_with_id));
+
+        let single_empty_id = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spriteSheet:\n    spriteID: \n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(
+            single_empty_id
+        ));
+
+        let single_quoted_empty = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spriteSheet:\n    spriteID: \"\"\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(
+            single_quoted_empty
+        ));
+
+        let single_null_id = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spriteSheet:\n    spriteID: null\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(single_null_id));
+
+        let single_no_sheet = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(
+            single_no_sheet
+        ));
+
+        let with_override = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 0\nimporterOverride:\n  nativeImporterType: 2089858483\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(with_override));
+
+        let with_conflict = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\n<<<<<<< HEAD\nTextureImporter:\n  textureType: 0\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(with_conflict));
+
+        let missing_guid = "fileFormatVersion: 2\nTextureImporter:\n  textureType: 0\n";
+        assert!(!super::texture_meta_definitely_no_sprite_id(missing_guid));
     }
 }

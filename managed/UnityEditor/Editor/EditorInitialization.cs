@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using Unbound.Runtime;
 using UnityEditor.Build;
 using UnityEditor.Callbacks;
@@ -33,73 +34,135 @@ namespace UnityEditor
         const string ScriptReloadVariable = "UNBOUND_SCRIPT_RELOAD";
         static bool? s_ContinuesScriptReload;
 
-        /// <summary>Single-pass reflection cache for the current domain's initialization callbacks,
-        /// avoiding repeated full-domain <c>GetTypes</c>/<c>GetMethods</c>/<c>CustomAttributes</c>
-        /// sweeps during startup and domain reload.</summary>
-        sealed class DomainCallbackScan
+        /// <summary>Single-pass parallel reflection cache for the current domain's initialization
+        /// callbacks, postprocessors, and ScriptedImporters, avoiding repeated full-domain
+        /// <c>GetTypes</c>/<c>GetMethods</c>/<c>CustomAttributes</c> sweeps during startup and reload.</summary>
+        internal sealed class DomainCallbackScan
         {
             internal readonly Dictionary<Assembly, List<Type>> InitializeOnLoadByAssembly = new Dictionary<Assembly, List<Type>>();
             internal readonly List<MethodInfo> InitializeOnLoadMethods = new List<MethodInfo>();
             internal readonly List<MethodInfo> EnterPlayModeMethods = new List<MethodInfo>();
             internal readonly List<OrderedMethod> DidReloadScripts = new List<OrderedMethod>();
+            internal readonly List<Type> ScriptedImporterTypes = new List<Type>();
+
+            sealed class AssemblyBucket
+            {
+                internal List<Type> InitTypes;
+                internal List<MethodInfo> InitMethods;
+                internal List<MethodInfo> EnterPlayMethods;
+                internal List<OrderedMethod> DidReload;
+                internal List<(RuntimeInitializeLoadType LoadType, MethodInfo Method)> RuntimeInits;
+                internal List<Type> PostprocessorTypes;
+                internal List<MethodInfo> PostprocessAllCallbacks;
+                internal List<Type> ScriptedImporters;
+            }
+
+            static AssemblyBucket ScanAssembly(Assembly assembly)
+            {
+                var bucket = new AssemblyBucket();
+                var stubAttr = typeof(Unbound.StubAttribute);
+                var postprocessorBase = typeof(AssetPostprocessor);
+                var runtimeInitBase = typeof(RuntimeInitializeOnLoadMethodAttribute);
+                foreach (var type in TypesOf(assembly))
+                {
+                    if (Has(type, InitializeOnLoad))
+                        (bucket.InitTypes ??= new List<Type>()).Add(type);
+                    if (postprocessorBase.IsAssignableFrom(type) && type != postprocessorBase && !type.IsDefined(stubAttr, false))
+                    {
+                        if (!type.IsAbstract)
+                            (bucket.PostprocessorTypes ??= new List<Type>()).Add(type);
+                        var allAssets = AssetPostprocessing.FindOnPostprocessAllAssetsMethod(type);
+                        if (allAssets != null)
+                            (bucket.PostprocessAllCallbacks ??= new List<MethodInfo>()).Add(allAssets);
+                    }
+                    if (Unbound.Runtime.ScriptedImports.IsScriptedImporterType(type))
+                        (bucket.ScriptedImporters ??= new List<Type>()).Add(type);
+                    if (type.IsEnum) continue;
+                    foreach (var method in StaticMethods(type))
+                    {
+                        if (method.ContainsGenericParameters) continue;
+                        bool hasLoadMethod = false, hasEnterPlay = false, hasDidReload = false, hasRuntimeInit = false;
+                        try
+                        {
+                            var attrs = method.GetCustomAttributesData();
+                            for (int a = 0; a < attrs.Count; a++)
+                            {
+                                var attrType = attrs[a].AttributeType;
+                                var attrName = attrType.FullName;
+                                if (attrName == InitializeOnLoadMethod) hasLoadMethod = true;
+                                else if (attrName == InitializeOnEnterPlayMode) hasEnterPlay = true;
+                                else if (attrName == DidReloadScriptsName) hasDidReload = true;
+                                else if (runtimeInitBase.IsAssignableFrom(attrType)) hasRuntimeInit = true;
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            // An attribute type that does not load: not one of ours.
+                        }
+                        if (hasLoadMethod) (bucket.InitMethods ??= new List<MethodInfo>()).Add(method);
+                        if (hasEnterPlay) (bucket.EnterPlayMethods ??= new List<MethodInfo>()).Add(method);
+                        if (hasDidReload && TryGetAttribute(method, out DidReloadScripts attribute))
+                            (bucket.DidReload ??= new List<OrderedMethod>()).Add(new OrderedMethod(attribute.callbackOrder, method));
+                        if (hasRuntimeInit && method.GetParameters().Length == 0)
+                        {
+                            try
+                            {
+                                var rtAttr = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
+                                if (rtAttr != null)
+                                    (bucket.RuntimeInits ??= new List<(RuntimeInitializeLoadType, MethodInfo)>()).Add((rtAttr.loadType, method));
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+                return bucket;
+            }
 
             internal static DomainCallbackScan Collect()
             {
                 var scan = new DomainCallbackScan();
                 var runtimeByLoadType = new Dictionary<RuntimeInitializeLoadType, List<MethodInfo>>();
+                var postprocessorTypes = new List<Type>();
                 var assemblies = GameDomain.Assemblies();
                 int gen = GameDomain.Generation;
                 int count = assemblies.Count;
-                foreach (var assembly in assemblies)
+                var buckets = new AssemblyBucket[count];
+                if (count >= 4 && Environment.ProcessorCount > 1)
                 {
-                    List<Type> initTypes = null;
-                    foreach (var type in TypesOf(assembly))
+                    int workers = Math.Min(Environment.ProcessorCount, 12);
+                    Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = workers },
+                        i => buckets[i] = ScanAssembly(assemblies[i]));
+                }
+                else
+                {
+                    for (int i = 0; i < count; i++)
+                        buckets[i] = ScanAssembly(assemblies[i]);
+                }
+                var callbacksByAssembly = new (Assembly Assembly, MethodInfo[] Callbacks)[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var assembly = assemblies[i];
+                    var b = buckets[i];
+                    if (b.InitTypes != null) scan.InitializeOnLoadByAssembly[assembly] = b.InitTypes;
+                    if (b.InitMethods != null) scan.InitializeOnLoadMethods.AddRange(b.InitMethods);
+                    if (b.EnterPlayMethods != null) scan.EnterPlayModeMethods.AddRange(b.EnterPlayMethods);
+                    if (b.DidReload != null) scan.DidReloadScripts.AddRange(b.DidReload);
+                    if (b.RuntimeInits != null)
                     {
-                        if (Has(type, InitializeOnLoad))
-                            (initTypes ??= new List<Type>()).Add(type);
-                        foreach (var method in StaticMethods(type))
+                        foreach (var (loadType, method) in b.RuntimeInits)
                         {
-                            if (method.ContainsGenericParameters) continue;
-                            bool hasLoadMethod = false, hasEnterPlay = false, hasDidReload = false, hasRuntimeInit = false;
-                            try
-                            {
-                                foreach (var data in method.CustomAttributes)
-                                {
-                                    var attrName = data.AttributeType.FullName;
-                                    if (attrName == InitializeOnLoadMethod) hasLoadMethod = true;
-                                    else if (attrName == InitializeOnEnterPlayMode) hasEnterPlay = true;
-                                    else if (attrName == DidReloadScriptsName) hasDidReload = true;
-                                    else if (typeof(RuntimeInitializeOnLoadMethodAttribute).IsAssignableFrom(data.AttributeType)) hasRuntimeInit = true;
-                                }
-                            }
-                            catch (Exception)
-                            {
-                                // An attribute type that does not load: not one of ours.
-                            }
-                            if (hasLoadMethod) scan.InitializeOnLoadMethods.Add(method);
-                            if (hasEnterPlay) scan.EnterPlayModeMethods.Add(method);
-                            if (hasDidReload && TryGetAttribute(method, out DidReloadScripts attribute))
-                                scan.DidReloadScripts.Add(new OrderedMethod(attribute.callbackOrder, method));
-                            if (hasRuntimeInit && method.GetParameters().Length == 0)
-                            {
-                                try
-                                {
-                                    var rtAttr = method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>();
-                                    if (rtAttr != null)
-                                    {
-                                        if (!runtimeByLoadType.TryGetValue(rtAttr.loadType, out var list))
-                                            runtimeByLoadType[rtAttr.loadType] = list = new List<MethodInfo>();
-                                        list.Add(method);
-                                    }
-                                }
-                                catch (Exception) { }
-                            }
+                            if (!runtimeByLoadType.TryGetValue(loadType, out var list))
+                                runtimeByLoadType[loadType] = list = new List<MethodInfo>();
+                            list.Add(method);
                         }
                     }
-                    if (initTypes != null) scan.InitializeOnLoadByAssembly[assembly] = initTypes;
+                    if (b.PostprocessorTypes != null) postprocessorTypes.AddRange(b.PostprocessorTypes);
+                    callbacksByAssembly[i] = (assembly, b.PostprocessAllCallbacks != null ? b.PostprocessAllCallbacks.ToArray() : Array.Empty<MethodInfo>());
+                    if (b.ScriptedImporters != null) scan.ScriptedImporterTypes.AddRange(b.ScriptedImporters);
                 }
                 scan.DidReloadScripts.Sort(CompareOrder);
                 RuntimeInitializers.SeedFromDomainScan(gen, count, runtimeByLoadType);
+                AssetPostprocessing.SeedFromDomainScan(gen, count, postprocessorTypes, callbacksByAssembly);
                 return scan;
             }
         }
@@ -256,6 +319,7 @@ namespace UnityEditor
                 EditStartupDomainReload.Reload();
                 return false;
             }
+            var scan = GetOrCollectScan();
             if (!AssetPostprocessing.HasProjectOpenedCallbacks(start))
             {
                 if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
@@ -269,10 +333,11 @@ namespace UnityEditor
                 EditorSession.AsEditMode(() =>
                 {
                     AssetPostprocessing.ForgetOrder();
-                    Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
+                    Unbound.Runtime.ScriptedImports.RegisterExtensions(
+                        rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly,
+                        scannedGameImporters: scan.ScriptedImporterTypes);
                     s_ExtensionsRegistered = true;
                     MainView.Open();
-                    var scan = DomainCallbackScan.Collect();
                     DomainLoading = true;
                     try
                     {
@@ -378,16 +443,18 @@ namespace UnityEditor
             enteredPlayMode = enteringPlayMode;
             // A new domain orders its OnPostprocessAllAssets callbacks anew, as Unity's does.
             AssetPostprocessing.ForgetOrder();
+            long t0 = EditorSession.PlayPerfNow();
+            var scan = GetOrCollectScan();
+            double msScan = EditorSession.PlayPerfMs(t0);
             // The project's ScriptedImporters pick their files by extension; the first load writes
             // the `.meta` files that name another one, as the Editor's import as the project opens.
-            long t0 = EditorSession.PlayPerfNow();
-            Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
+            t0 = EditorSession.PlayPerfNow();
+            Unbound.Runtime.ScriptedImports.RegisterExtensions(
+                rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly,
+                scannedGameImporters: scan.ScriptedImporterTypes);
             s_ExtensionsRegistered = true;
             double msRegExt = EditorSession.PlayPerfMs(t0);
             MainView.Open();
-            t0 = EditorSession.PlayPerfNow();
-            var scan = GetOrCollectScan();
-            double msScan = EditorSession.PlayPerfMs(t0);
             DomainLoading = true;
             string preProblem = null;
             UnityEditor.SceneManagement.EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
@@ -718,7 +785,7 @@ namespace UnityEditor
             int Order { get; }
         }
 
-        readonly struct OrderedMethod : IOrdered
+        internal readonly struct OrderedMethod : IOrdered
         {
             internal readonly MethodInfo Method;
             public int Order { get; }
@@ -820,8 +887,9 @@ namespace UnityEditor
         {
             try
             {
-                foreach (var data in member.CustomAttributes)
-                    if (data.AttributeType.FullName == attribute) return true;
+                var attrs = member.GetCustomAttributesData();
+                for (int i = 0; i < attrs.Count; i++)
+                    if (attrs[i].AttributeType.FullName == attribute) return true;
             }
             catch (Exception)
             {

@@ -30,11 +30,48 @@ namespace UnityEditor
         internal static string SingleSpriteId =>
             SpriteId((long)ScriptedImports.XxHash64(System.Text.Encoding.UTF8.GetBytes("Type:" + SpriteClass + "->0")));
 
+        /// <summary>Minimum texture count before batching `.meta` pre-filtering through a single native call.</summary>
+        const int BatchFilterThreshold = 16;
+
         /// <summary>The project's import at the session's start found <paramref name="imported"/>:
         /// each Single sprite among them without a sprite ID gets it, and its .meta is written.</summary>
-        internal static void Imported(IEnumerable<string> imported) =>
-            Imported(imported, AssetDatabase.Kind, AssetDatabase.AssetPathToGUID, guid => Native.LoadDocuments("meta:" + guid),
+        internal static void Imported(IEnumerable<string> imported)
+        {
+            if (!Compat.SpriteFirstImportMeasured || UnityEngine.ProjectInfo.ReadOnly) return;
+            IEnumerable<string> paths = imported;
+            if (Native.IsReady)
+            {
+                var textures = new List<string>();
+                foreach (var path in imported)
+                {
+                    if (AssetDatabase.Kind(path) == "texture" && !AssetDatabase.IsImmutablePackagePath(path)
+                        && !string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path)))
+                        textures.Add(path);
+                }
+                if (textures.Count == 0) return;
+                paths = textures.Count >= BatchFilterThreshold ? FilterCandidatesNative(textures) : textures;
+            }
+            Imported(paths, AssetDatabase.Kind, AssetDatabase.AssetPathToGUID, guid => Native.LoadDocuments("meta:" + guid),
                 path => AssetImporter.GetAtPath(path) as TextureImporter, importer => ImporterMeta.Write(importer));
+        }
+
+        static List<string> FilterCandidatesNative(List<string> textures)
+        {
+            try
+            {
+                var reply = Native.Call("textures-needing-sprite-id",
+                    System.Text.Json.JsonSerializer.Serialize(new { paths = textures }));
+                using var doc = System.Text.Json.JsonDocument.Parse(reply);
+                var result = new List<string>();
+                foreach (var item in doc.RootElement.GetProperty("paths").EnumerateArray())
+                    if (item.GetString() is { } p) result.Add(p);
+                return result;
+            }
+            catch (Exception)
+            {
+                return textures;
+            }
+        }
 
         /// <summary><see cref="Imported(IEnumerable{string})"/> with the database's kind and GUID of a
         /// path, a .meta's documents by GUID, the session's importer of a path and the .meta write

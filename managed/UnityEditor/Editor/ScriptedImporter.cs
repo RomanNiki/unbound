@@ -735,10 +735,21 @@ namespace Unbound.Runtime
         /// (the `.meta`'s importer then decides, as before).
         /// For the measured release families only (Compat.ScriptedImporterSelectionMeasured):
         /// elsewhere the `.meta` decides, as before.</summary>
-        internal static void RegisterExtensions(bool rewriteStale)
+        internal static void RegisterExtensions(bool rewriteStale, IReadOnlyList<Type> scannedGameImporters = null)
         {
             if (!Compat.ScriptedImporterSelectionMeasured) return;
-            var types = ImporterTypes(GameDomain.Assemblies());
+            List<Type> types;
+            if (scannedGameImporters != null)
+            {
+                types = new List<Type>(s_EngineImporterTypes.Length + scannedGameImporters.Count);
+                types.AddRange(s_EngineImporterTypes);
+                foreach (var type in scannedGameImporters)
+                    if (!types.Contains(type)) types.Add(type);
+            }
+            else
+            {
+                types = ImporterTypes(GameDomain.Assemblies());
+            }
             var selection = Select(types, type => GameDomain.ScriptOf(type) is { FileId: 11500000 });
             foreach (var error in selection.Errors) Debug.LogError(error);
             foreach (var (ext, type) in selection.Plugin)
@@ -824,25 +835,37 @@ namespace Unbound.Runtime
                 WriteOwnSection(path.GetString());
         }
 
+        /// <summary>Engine-assembly ScriptedImporter types (immutable across domain reloads).</summary>
+        static readonly Type[] s_EngineImporterTypes = CollectImporterTypes(typeof(ScriptedImporter).Assembly).ToArray();
+
+        internal static bool IsScriptedImporterType(Type type) =>
+            type != null && !type.IsAbstract && typeof(ScriptedImporter).IsAssignableFrom(type)
+            && type.IsDefined(typeof(ScriptedImporterAttribute), false);
+
+        static List<Type> CollectImporterTypes(System.Reflection.Assembly assembly)
+        {
+            var types = new List<Type>();
+            Type[] all;
+            try { all = assembly.GetTypes(); }
+            catch (System.Reflection.ReflectionTypeLoadException e) { all = Array.FindAll(e.Types, t => t != null); }
+            foreach (var type in all)
+                if (IsScriptedImporterType(type)) types.Add(type);
+            return types;
+        }
+
         /// <summary>The ScriptedImporter classes Unity's TypeCache gives RegisterScriptedImporters:
         /// the concrete ones with the attribute, the Editor's own (SpeedTree9Importer) with those of
         /// the game's assemblies, so an extension a project's importer declares too is rejected for
         /// both.</summary>
         internal static List<Type> ImporterTypes(IEnumerable<System.Reflection.Assembly> domain)
         {
-            var types = new List<Type>();
-            var assemblies = new List<System.Reflection.Assembly> { typeof(ScriptedImporter).Assembly };
+            var types = new List<Type>(s_EngineImporterTypes);
+            var engineAssembly = typeof(ScriptedImporter).Assembly;
+            var seen = new HashSet<System.Reflection.Assembly> { engineAssembly };
             foreach (var assembly in domain)
-                if (!assemblies.Contains(assembly)) assemblies.Add(assembly);
-            foreach (var assembly in assemblies)
             {
-                Type[] all;
-                try { all = assembly.GetTypes(); }
-                catch (System.Reflection.ReflectionTypeLoadException e) { all = Array.FindAll(e.Types, t => t != null); }
-                foreach (var type in all)
-                    if (!type.IsAbstract && typeof(ScriptedImporter).IsAssignableFrom(type)
-                        && type.GetCustomAttributes(typeof(ScriptedImporterAttribute), false).Length > 0)
-                        types.Add(type);
+                if (assembly == null || !seen.Add(assembly)) continue;
+                types.AddRange(CollectImporterTypes(assembly));
             }
             return types;
         }
