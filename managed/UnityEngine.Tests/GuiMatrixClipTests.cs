@@ -258,6 +258,95 @@ namespace UnityEngine.Tests
             AssertRectClose(new Rect(100f, 720f - 350f, 400f, 300f), containerItem.Clip);
         }
 
+        [Fact]
+        public void RootDrawBoundsDoNotCullLargeTranslationsOrSmallScales()
+        {
+            using var f = new Fixture(1280f, 720f);
+            var tex = f.Texture(906);
+            f.Repaint(() =>
+            {
+                // Large translation past k_RootClip: draw lands on screen (100..300, 100..300).
+                GUI.matrix = Matrix4x4.Translate(new Vector3(-35000f, 0f, 0f));
+                GUI.DrawTexture(new Rect(35100f, 100f, 200f, 200f), tex);
+
+                // Small scale where k_RootClip * 0.01 would shrink inside the viewport: draw lands on (500..700, 100..300).
+                GUI.matrix = Matrix4x4.Scale(new Vector3(0.01f, 0.01f, 1f));
+                GUI.DrawTexture(new Rect(50000f, 10000f, 20000f, 20000f), tex);
+            });
+
+            var item = Assert.Single(f.Collect());
+            AssertRectClose(new Rect(0f, 0f, 1280f, 720f), item.Clip);
+            var positions = f.Positions();
+            Assert.Equal(8, positions.Count);
+            Assert.Equal(100f, positions[0].x, 3);
+            Assert.Equal(300f, positions[2].x, 3);
+            Assert.Equal(500f, positions[4].x, 3);
+            Assert.Equal(700f, positions[6].x, 3);
+        }
+
+        [Fact]
+        public void UnclipAndClipRectOverloadsAndPushClipFollowGuiMatrix()
+        {
+            using var f = new Fixture(1280f, 720f);
+            var tex = f.Texture(907);
+            Rect unclippedScaled = default, clippedScaled = default, unclippedRot = default, clippedRot = default;
+            f.Repaint(() =>
+            {
+                GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(0.8f, 0.8f, 1f));
+                GUI.BeginGroup(new Rect(100f, 400f, 400f, 200f));
+                unclippedScaled = GUIClip.Unclip(new Rect(20f, 30f, 50f, 40f));
+                clippedScaled = GUIClip.Clip(new Rect(20f, 30f, 50f, 40f));
+
+                // PushClip under scale(0.8) + group must apply GUI.matrix once:
+                // local (10..110, 20..70) + offset (100, 400) = (110..210, 420..470) * 0.8 = (88..168, 336..376).
+                GuiRender.PushClip(new Rect(10f, 20f, 100f, 50f));
+                GUI.DrawTexture(new Rect(0f, 0f, 200f, 100f), tex);
+                GuiRender.PopClip();
+                GUI.EndGroup();
+
+                // 90 deg rotation around origin: min (10, 20) -> (-20, 10), max (50, 40) -> (-40, 50), size (-20, 40).
+                GUI.matrix = Matrix4x4.Rotate(Quaternion.Euler(0f, 0f, 90f));
+                unclippedRot = GUIClip.Unclip(new Rect(10f, 20f, 40f, 20f));
+                clippedRot = GUIClip.Clip(unclippedRot);
+            });
+
+            AssertRectClose(new Rect(116f, 424f, 40f, 32f), unclippedScaled);
+            AssertRectClose(new Rect(-75f, -362.5f, 62.5f, 50f), clippedScaled);
+            AssertRectClose(new Rect(-20f, 10f, -20f, 40f), unclippedRot);
+            AssertRectClose(new Rect(10f, 20f, 40f, 20f), clippedRot);
+
+            var item = Assert.Single(f.Collect());
+            AssertRectClose(new Rect(88f, 720f - 376f, 80f, 40f), item.Clip);
+        }
+
+        [Fact]
+        public void SingularScaleAroundPivotPreservesMatrixAndSaveRestorePreservesContainerMode()
+        {
+            using var f = new Fixture(1280f, 720f);
+            var tex = f.Texture(908);
+            var expectedMatrix = Matrix4x4.TRS(new Vector3(15f, 25f, 0f), Quaternion.identity, new Vector3(0.8f, 0.8f, 1f));
+            Matrix4x4 afterSingular = default;
+            f.Repaint(() =>
+            {
+                GUI.matrix = expectedMatrix;
+                GUIUtility.ScaleAroundPivot(Vector2.zero, new Vector2(100f, 50f));
+                afterSingular = GUI.matrix;
+            });
+            Assert.Equal(expectedMatrix, afterSingular);
+
+            // Save container state, interrupt with a regular OnGUI Begin(), restore, and verify container clip is kept.
+            GuiRender.Clear();
+            Event.current = new Event { type = EventType.Repaint };
+            GUIClip.BeginContainer(new Vector2(100f, 50f), new Rect(100f, 50f, 400f, 300f));
+            GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(0.8f, 0.8f, 1f));
+            var saved = GUIClip.Save();
+            GUIClip.Begin(new Rect(0f, 0f, 1280f, 720f));
+            GUIClip.Restore(saved);
+            GUI.DrawTexture(new Rect(0f, 0f, 500f, 375f), tex);
+            var restoredItem = Assert.Single(f.Collect());
+            AssertRectClose(new Rect(100f, 720f - 350f, 400f, 300f), restoredItem.Clip);
+        }
+
         static void AssertRectClose(Rect expected, Rect actual)
         {
             Assert.Equal(expected.x, actual.x, 3);
@@ -278,6 +367,10 @@ namespace UnityEngine.Tests
                 this.height = height;
                 try
                 {
+                    Assert.False(Native.IsReady);
+                    Save(typeof(ObjectRegistry), "s_Objects", "s_NextRuntimeId", "s_NextAssetId");
+                    Save(typeof(ShaderPassInfo), "s_Cache");
+                    Save(typeof(FrameBuilder), "s_Sequence");
                     Save(typeof(GUIClip), "s_Stack", "s_Matrix", "s_Inverse", "s_WindowMouse", "s_DrawBounds", "s_IsContainer", "s_Enabled");
                     Save(typeof(GUI), "s_Color", "s_Enabled");
                     Save(typeof(Event), "s_Current");
