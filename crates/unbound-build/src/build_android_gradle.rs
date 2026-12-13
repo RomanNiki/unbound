@@ -540,10 +540,6 @@ pub fn collect_android_sdk_plugins(
             if file_name.ends_with(".meta") || file_name.starts_with('.') {
                 continue;
             }
-            let canon_file = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            if !seen_plugin_files.insert(canon_file) {
-                continue;
-            }
 
             let in_android_dir = path.starts_with(&android_dir);
             // Special Unity Android manifest & Gradle templates live directly in
@@ -551,33 +547,43 @@ pub fn collect_android_sdk_plugins(
             // `PluginImporter`), so handle them before plugin platform filtering.
             if in_android_dir && path.parent() == Some(android_dir.as_path()) {
                 match file_name {
-                    "AndroidManifest.xml" => {
-                        out.manifests.push(path.to_path_buf());
-                        out.project_manifests.push(path.to_path_buf());
-                        continue;
-                    }
-                    "mainTemplate.gradle" => {
-                        out.main_template_gradle = Some(path.to_path_buf());
-                        continue;
-                    }
-                    "launcherTemplate.gradle" => {
-                        out.launcher_template_gradle = Some(path.to_path_buf());
-                        continue;
-                    }
-                    "baseProjectTemplate.gradle" => {
-                        out.base_project_template_gradle = Some(path.to_path_buf());
-                        continue;
-                    }
-                    "settingsTemplate.gradle" => {
-                        out.settings_template_gradle = Some(path.to_path_buf());
-                        continue;
-                    }
-                    "gradleTemplate.properties" => {
-                        out.gradle_template_properties = Some(path.to_path_buf());
-                        continue;
-                    }
-                    "proguard-user.txt" => {
-                        out.proguard_user = Some(path.to_path_buf());
+                    "AndroidManifest.xml"
+                    | "mainTemplate.gradle"
+                    | "launcherTemplate.gradle"
+                    | "baseProjectTemplate.gradle"
+                    | "settingsTemplate.gradle"
+                    | "gradleTemplate.properties"
+                    | "proguard-user.txt" => {
+                        let canon_file =
+                            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                        if !seen_plugin_files.insert(canon_file) {
+                            continue;
+                        }
+                        match file_name {
+                            "AndroidManifest.xml" => {
+                                out.manifests.push(path.to_path_buf());
+                                out.project_manifests.push(path.to_path_buf());
+                            }
+                            "mainTemplate.gradle" => {
+                                out.main_template_gradle = Some(path.to_path_buf());
+                            }
+                            "launcherTemplate.gradle" => {
+                                out.launcher_template_gradle = Some(path.to_path_buf());
+                            }
+                            "baseProjectTemplate.gradle" => {
+                                out.base_project_template_gradle = Some(path.to_path_buf());
+                            }
+                            "settingsTemplate.gradle" => {
+                                out.settings_template_gradle = Some(path.to_path_buf());
+                            }
+                            "gradleTemplate.properties" => {
+                                out.gradle_template_properties = Some(path.to_path_buf());
+                            }
+                            "proguard-user.txt" => {
+                                out.proguard_user = Some(path.to_path_buf());
+                            }
+                            _ => {}
+                        }
                         continue;
                     }
                     _ => {}
@@ -590,6 +596,11 @@ pub fn collect_android_sdk_plugins(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !matches!(ext.as_str(), "so" | "jar" | "aar" | "java" | "kt") {
+                continue;
+            }
+
+            let canon_file = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if !seen_plugin_files.insert(canon_file) {
                 continue;
             }
 
@@ -2040,54 +2051,79 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
 /// Default Unity Android theme styles (`BaseUnityTheme`, `UnityThemeSelector`,
 /// `UnityThemeSelector.Translucent`). Emitted into the `unbound_compat` library module so custom
 /// `AndroidManifest.xml` files referencing `@style/UnityThemeSelector` link cleanly under AAPT2,
-/// while any project-supplied `res/values/styles.xml` in `app` takes precedence via AGP resource
-/// merging.
-pub const UNITY_DEFAULT_ANDROID_STYLES_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="BaseUnityTheme" parent="android:Theme.NoTitleBar.Fullscreen" />
-    <style name="UnityThemeSelector" parent="BaseUnityTheme" />
-    <style name="UnityThemeSelector.Translucent" parent="UnityThemeSelector">
-        <item name="android:windowIsTranslucent">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
-    </style>
-</resources>
-"#;
+/// while project-supplied, `.androidlib`, and AAR styles take precedence via AGP resource merging.
+const UNITY_DEFAULT_ANDROID_STYLES: &[(&str, &str)] = &[
+    (
+        "BaseUnityTheme",
+        "    <style name=\"BaseUnityTheme\" parent=\"android:Theme.NoTitleBar.Fullscreen\" />",
+    ),
+    (
+        "UnityThemeSelector",
+        "    <style name=\"UnityThemeSelector\" parent=\"BaseUnityTheme\" />",
+    ),
+    (
+        "UnityThemeSelector.Translucent",
+        "    <style name=\"UnityThemeSelector.Translucent\" parent=\"UnityThemeSelector\">\n        <item name=\"android:windowIsTranslucent\">true</item>\n        <item name=\"android:windowBackground\">@android:color/transparent</item>\n    </style>",
+    ),
+];
 
-/// Returns true if any XML file under `values*` in `res_dirs` already defines `UnityThemeSelector`.
-pub fn res_dirs_define_unity_theme_selector(res_dirs: &[PathBuf]) -> bool {
+/// Formats the full default Unity Android `res/values/styles.xml`.
+pub fn default_unity_android_styles_xml() -> String {
+    render_unity_android_styles_xml(UNITY_DEFAULT_ANDROID_STYLES)
+}
+
+fn render_unity_android_styles_xml(styles: &[(&str, &str)]) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n");
+    for &(_, body) in styles {
+        out.push_str(body);
+        out.push('\n');
+    }
+    out.push_str("</resources>\n");
+    out
+}
+
+/// Scans unqualified `values/` resource directories in `res_dirs` and returns a `styles.xml`
+/// document containing only the default Unity theme styles not already declared there (or `None`
+/// if all three are already defined). Qualified directories such as `values-v28/` do not collide
+/// with base `values/` in AAPT2 and are intentionally ignored.
+pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option<String> {
+    let mut defined: BTreeSet<String> = BTreeSet::new();
     for res_dir in res_dirs {
-        let Ok(entries) = fs::read_dir(res_dir) else {
+        let values_dir = res_dir.join("values");
+        let Ok(files) = fs::read_dir(&values_dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_values = path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == "values" || n.starts_with("values-"));
-            if !is_values {
+        for file in files.flatten() {
+            let fp = file.path();
+            if !fp
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+            {
                 continue;
             }
-            let Ok(files) = fs::read_dir(&path) else {
+            let Ok(raw) = fs::read_to_string(&fp) else {
                 continue;
             };
-            for file in files.flatten() {
-                let fp = file.path();
-                if fp
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-                    && let Ok(text) = fs::read_to_string(&fp)
-                    && (text.contains("name=\"UnityThemeSelector\"")
-                        || text.contains("name='UnityThemeSelector'"))
-                {
-                    return true;
+            let clean = strip_xml_comments(raw.trim_start_matches('\u{feff}'));
+            for el in extract_xml_elements(&clean, "style") {
+                if let Some(name) = extract_xml_attr(opening_tag_slice(&el), "name") {
+                    defined.insert(name);
                 }
             }
         }
     }
-    false
+
+    let missing: Vec<(&str, &str)> = UNITY_DEFAULT_ANDROID_STYLES
+        .iter()
+        .copied()
+        .filter(|&(name, _)| !defined.contains(name))
+        .collect();
+    if missing.is_empty() {
+        None
+    } else {
+        Some(render_unity_android_styles_xml(&missing))
+    }
 }
 
 fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<'_>) -> Result<()> {
@@ -2100,7 +2136,7 @@ fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<
     )?;
     fs::write(
         main_dir.join("res/values/styles.xml"),
-        UNITY_DEFAULT_ANDROID_STYLES_XML,
+        default_unity_android_styles_xml(),
     )?;
     write_full_java_compat_layer(&main_dir.join("java"))?;
     let build_gradle = format!(
@@ -2458,9 +2494,8 @@ fn generate_app_build_gradle(
         ""
     };
 
-    let mut deps = String::from(
-        "    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])\n    implementation project(':unbound_compat')\n",
-    );
+    let mut deps =
+        String::from("    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])\n");
     for sub in subprojects {
         deps.push_str(&format!("    implementation project(':{sub}')\n"));
     }
@@ -2496,6 +2531,9 @@ fn generate_app_build_gradle(
             deps.push_str("    }\n");
         }
     }
+    // Emit `:unbound_compat` last so project `.androidlib` subprojects, `.aar` plugins, and EDM4U
+    // dependencies take higher AGP resource-merge precedence over our fallback styles/resources.
+    deps.push_str("    implementation project(':unbound_compat')\n");
 
     Ok(format!(
         r#"plugins {{
@@ -3609,10 +3647,13 @@ PluginImporter:
         let assets = dir.join("Assets");
         let embedded_pkg = dir.join("Packages/com.example.embedded@1.0.0");
         let cached_pkg = dir.join("Library/PackageCache/com.example.cached@1.0.0");
+        let nested_child = dir.join("External/Group/Child");
+        let nested_parent = dir.join("External/Group");
         let builtin_pkg = dir.join("ExternalBuiltin/com.unity.modules.ai");
         fs::create_dir_all(&assets).unwrap();
         fs::create_dir_all(&embedded_pkg).unwrap();
         fs::create_dir_all(&cached_pkg).unwrap();
+        fs::create_dir_all(&nested_child).unwrap();
         fs::create_dir_all(&builtin_pkg).unwrap();
 
         let mk_pkg = |name: &str,
@@ -3639,6 +3680,17 @@ PluginImporter:
                 cached_pkg.clone(),
                 unbound_project::packages::PackageSource::Registry,
             ),
+            // Child listed before ancestor: ancestor must replace child cleanly.
+            mk_pkg(
+                "com.example.child",
+                nested_child.clone(),
+                unbound_project::packages::PackageSource::Local,
+            ),
+            mk_pkg(
+                "com.example.parent",
+                nested_parent.clone(),
+                unbound_project::packages::PackageSource::Local,
+            ),
             mk_pkg(
                 "com.unity.modules.ai",
                 builtin_pkg.clone(),
@@ -3649,23 +3701,24 @@ PluginImporter:
         let roots = collect_android_scan_roots(&dir, &packages);
         let canon_roots: Vec<PathBuf> =
             roots.iter().map(|r| fs::canonicalize(r).unwrap()).collect();
-        assert_eq!(canon_roots.len(), 3);
+        assert_eq!(canon_roots.len(), 4);
         assert!(canon_roots.contains(&fs::canonicalize(&assets).unwrap()));
         assert!(canon_roots.contains(&fs::canonicalize(dir.join("Packages")).unwrap()));
         assert!(canon_roots.contains(&fs::canonicalize(&cached_pkg).unwrap()));
+        assert!(canon_roots.contains(&fs::canonicalize(&nested_parent).unwrap()));
         assert!(!canon_roots.contains(&fs::canonicalize(&embedded_pkg).unwrap()));
+        assert!(!canon_roots.contains(&fs::canonicalize(&nested_child).unwrap()));
         assert!(!canon_roots.contains(&fs::canonicalize(&builtin_pkg).unwrap()));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn unity_theme_selector_styles_xml_and_detection() {
-        assert!(UNITY_DEFAULT_ANDROID_STYLES_XML.contains("name=\"BaseUnityTheme\""));
-        assert!(UNITY_DEFAULT_ANDROID_STYLES_XML.contains("name=\"UnityThemeSelector\""));
-        assert!(
-            UNITY_DEFAULT_ANDROID_STYLES_XML.contains("name=\"UnityThemeSelector.Translucent\"")
-        );
+    fn unity_theme_selector_styles_xml_and_partial_or_qualified_overrides() {
+        let defaults = default_unity_android_styles_xml();
+        assert!(defaults.contains("name=\"BaseUnityTheme\""));
+        assert!(defaults.contains("name=\"UnityThemeSelector\""));
+        assert!(defaults.contains("name=\"UnityThemeSelector.Translucent\""));
 
         let dir = std::env::temp_dir().join(format!(
             "unbound-android-styles-test-{}",
@@ -3673,20 +3726,130 @@ PluginImporter:
         ));
         let _ = fs::remove_dir_all(&dir);
         let values = dir.join("res/values");
+        let values_v28 = dir.join("res/values-v28");
         fs::create_dir_all(&values).unwrap();
+        fs::create_dir_all(&values_v28).unwrap();
+
+        // Commented-out style and qualified values-v28 override must not suppress base values defaults.
         fs::write(
             values.join("strings.xml"),
-            "<resources><string name=\"app_name\">Demo</string></resources>",
+            "<resources><!-- <style name=\"UnityThemeSelector\" parent=\"BaseUnityTheme\" /> --><string name=\"UnityThemeSelector\">not a style</string></resources>",
         )
         .unwrap();
-        assert!(!res_dirs_define_unity_theme_selector(&[dir.join("res")]));
+        fs::write(
+            values_v28.join("styles.xml"),
+            "<resources><style name=\"UnityThemeSelector\" parent=\"BaseUnityTheme\" /></resources>",
+        )
+        .unwrap();
+        let all_missing = generate_missing_unity_android_styles_xml(&[dir.join("res")]).unwrap();
+        assert!(all_missing.contains("name=\"BaseUnityTheme\""));
+        assert!(all_missing.contains("name=\"UnityThemeSelector\""));
+        assert!(all_missing.contains("name=\"UnityThemeSelector.Translucent\""));
 
+        // Partial override with whitespace around '=' emits only the remaining missing styles.
         fs::write(
             values.join("custom_styles.xml"),
-            "<resources><style name=\"UnityThemeSelector\" parent=\"android:Theme.Black\" /></resources>",
+            "<resources><style name = 'BaseUnityTheme' parent=\"android:Theme.Black\" /></resources>",
         )
         .unwrap();
-        assert!(res_dirs_define_unity_theme_selector(&[dir.join("res")]));
+        let partial = generate_missing_unity_android_styles_xml(&[dir.join("res")]).unwrap();
+        assert!(!partial.contains("name=\"BaseUnityTheme\""));
+        assert!(partial.contains("name=\"UnityThemeSelector\""));
+        assert!(partial.contains("name=\"UnityThemeSelector.Translucent\""));
+
+        // Defining all three in base values/ suppresses generation completely.
+        fs::write(values.join("custom_styles.xml"), defaults).unwrap();
+        assert!(generate_missing_unity_android_styles_xml(&[dir.join("res")]).is_none());
+
+        // Verify Gradle project generation emits `:unbound_compat` fallback styles and orders
+        // `:unbound_compat` after `.androidlib` subprojects and EDM4U dependencies.
+        let gradle_out = dir.join("gradle-out");
+        let stage_assets = dir.join("stage/assets");
+        let stage_java = dir.join("stage/java");
+        let stage_libs = dir.join("stage/libs");
+        let stage_res = dir.join("stage/res");
+        fs::create_dir_all(&stage_assets).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+        fs::create_dir_all(&stage_res).unwrap();
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.clone(),
+            ndk_root: PathBuf::new(),
+            ndk_llvm_bin: PathBuf::new(),
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.androidlibs.push(AndroidLibModule {
+            module_name: "androidlib_0_Custom".to_string(),
+            namespace: "com.example.custom".to_string(),
+            manifest: None,
+            res_dir: None,
+            assets_dir: None,
+            jars: Vec::new(),
+            aars: Vec::new(),
+            java_sources: Vec::new(),
+            kotlin_sources: Vec::new(),
+            native_libs: BTreeMap::new(),
+        });
+        plugins.edm.packages.insert(
+            "com.example:sdk".to_string(),
+            EdmAndroidPackage {
+                group: "com.example".to_string(),
+                artifact: "sdk".to_string(),
+                version: "1.0.0".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &gradle_out,
+            package_name: "com.example.demo",
+            product_name: "Demo",
+            version_name: "1.0",
+            version_code: 1,
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            signing: None,
+        })
+        .unwrap();
+        let compat_styles =
+            fs::read_to_string(gradle_out.join("unbound_compat/src/main/res/values/styles.xml"))
+                .unwrap();
+        assert!(compat_styles.contains("name=\"UnityThemeSelector\""));
+        let app_gradle = fs::read_to_string(gradle_out.join("app/build.gradle")).unwrap();
+        let sub_pos = app_gradle
+            .find("implementation project(':androidlib_0_Custom')")
+            .unwrap();
+        let edm_pos = app_gradle
+            .find("implementation(\"com.example:sdk:1.0.0\")")
+            .unwrap();
+        let compat_pos = app_gradle
+            .find("implementation project(':unbound_compat')")
+            .unwrap();
+        assert!(compat_pos > sub_pos);
+        assert!(compat_pos > edm_pos);
 
         let _ = fs::remove_dir_all(&dir);
     }

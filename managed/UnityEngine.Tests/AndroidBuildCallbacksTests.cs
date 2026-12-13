@@ -213,20 +213,61 @@ namespace Unbound.Tests
             public override Type[] GetTypes() => _types;
         }
 
+        static class WrongSignaturePostprocess
+        {
+            [PostProcessBuild(2)]
+            public static void OnPostBuildWrongSignature(string onlyPath)
+            {
+                s_Events.Add("wrong-sig");
+            }
+        }
+
+        sealed class ThrowingCtorPreprocess : IPreprocessBuildWithReport
+        {
+            public ThrowingCtorPreprocess() => throw new FileNotFoundException("Missing optional runtime assembly.");
+            public int callbackOrder => 0;
+            public void OnPreprocessBuild(BuildReport report) => s_Events.Add("throwing-ctor");
+        }
+
+        sealed class BrokenInterfacesType : TypeDelegator
+        {
+            public BrokenInterfacesType(Type delegatingType) : base(delegatingType) { }
+            public override Type UnderlyingSystemType =>
+                throw new FileNotFoundException("Could not load file or assembly 'MissingBase, Version=1.0.0.0'.");
+        }
+
+        sealed class BrokenAttributesType : TypeDelegator
+        {
+            public BrokenAttributesType(Type delegatingType) : base(delegatingType) { }
+            protected override TypeAttributes GetAttributeFlagsImpl() =>
+                throw new FileNotFoundException("Could not load file or assembly 'MissingAttr, Version=1.0.0.0'.");
+        }
+
         [Fact]
         public void BuildCallbackPipeline_SkipsMethodsWhoseParametersReferenceMissingAssemblies()
         {
             MethodInfo validPost = typeof(AttributePostprocess).GetMethod(
                 nameof(AttributePostprocess.OnPostBuild),
                 BindingFlags.Public | BindingFlags.Static)!;
+            MethodInfo wrongSigPost = typeof(WrongSignaturePostprocess).GetMethod(
+                nameof(WrongSignaturePostprocess.OnPostBuildWrongSignature),
+                BindingFlags.Public | BindingFlags.Static)!;
             var brokenUnattributed = new BrokenParamMethodInfo(validPost, hasPostProcessAttr: false);
             var brokenAttributed = new BrokenParamMethodInfo(validPost, hasPostProcessAttr: true);
             var syntheticType = new MixedMethodsType(
                 typeof(AttributePostprocess),
-                new MethodInfo[] { brokenUnattributed, brokenAttributed, validPost });
-            var syntheticAsm = new MixedMethodsAssembly(syntheticType);
+                new MethodInfo[] { brokenUnattributed, brokenAttributed, wrongSigPost, validPost });
+            var brokenInterfacesType = new BrokenInterfacesType(typeof(EarlyPreprocess));
+            var brokenAttributesType = new BrokenAttributesType(typeof(EarlyPreprocess));
+            var syntheticAsm = new MixedMethodsAssembly(
+                syntheticType,
+                brokenInterfacesType,
+                brokenAttributesType,
+                typeof(ThrowingCtorPreprocess),
+                typeof(EarlyPreprocess));
 
             var discovered = BuildCallbackPipeline.Discover(new[] { syntheticAsm });
+            Assert.Equal(2, discovered.PreprocessCount);
             Assert.Equal(1, discovered.PostprocessCount);
 
             s_Events.Clear();
@@ -240,9 +281,15 @@ namespace Unbound.Tests
                 TimeSpan.Zero,
                 DateTime.UtcNow);
             var report = BuildReport.Create(summary);
-            var invoked = BuildCallbackPipeline.RunPostprocessBuild(new[] { syntheticAsm }, report);
-            Assert.Single(invoked);
+            var preInvoked = BuildCallbackPipeline.RunPreprocessBuild(new[] { syntheticAsm }, report);
+            Assert.Single(preInvoked);
+            Assert.Contains("pre:-5", s_Events);
+            Assert.DoesNotContain("throwing-ctor", s_Events);
+
+            var postInvoked = BuildCallbackPipeline.RunPostprocessBuild(new[] { syntheticAsm }, report);
+            Assert.Single(postInvoked);
             Assert.Contains("attr:1:Android", s_Events);
+            Assert.DoesNotContain("wrong-sig", s_Events);
         }
     }
 }
