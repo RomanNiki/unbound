@@ -598,9 +598,6 @@ enum BuildCommand {
     },
 }
 
-/// Ends the process after a game ran, without the C library's exit handlers: NVIDIA's driver
-/// crashes in its own (status 139) while its threads still hold the device the renderer
-/// leaves to the operating system. Output is flushed first.
 fn validate_run_flags(
     headless: Option<u32>,
     screenshot: Option<&std::path::Path>,
@@ -619,6 +616,9 @@ fn validate_run_flags(
     Ok(())
 }
 
+/// Ends the process after a game ran, without the C library's exit handlers: NVIDIA's driver
+/// crashes in its own (status 139) while its threads still hold the device the renderer
+/// leaves to the operating system. Output is flushed first.
 fn exit_after(result: anyhow::Result<()>) -> anyhow::Result<()> {
     use std::io::Write;
     let code = match &result {

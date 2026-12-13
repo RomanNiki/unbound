@@ -200,14 +200,16 @@ namespace UnityEngine
         /// <summary>The innermost group's rect in absolute coordinates.</summary>
         internal static Rect GetTopRect() => Top.Rect;
 
-        /// <summary>The part of the innermost group that draws on screen: its visible rect
-        /// transformed through <see cref="GUI.matrix"/>, then intersected with the screen (or
-        /// container) draw bounds so <see cref="GUI.matrix"/> is not applied to the viewport.</summary>
+        /// <summary>The part of the innermost group that draws on screen: at the root pass the
+        /// viewport bounds directly (matching the root clip's post-matrix physical bounds); for a
+        /// nested group, its visible rect transformed through <see cref="GUI.matrix"/> and clamped
+        /// to the viewport so <see cref="GUI.matrix"/> is not applied to the viewport.</summary>
         internal static Rect ScreenDrawn
         {
             get
             {
-                if (s_Stack.Count == 1 && s_IsContainer) return s_DrawBounds;
+                if (s_Stack.Count == 1)
+                    return s_IsContainer ? s_DrawBounds : Intersect(Top.Visible, s_DrawBounds);
                 var visible = Top.Visible;
                 if (visible.width <= 0f || visible.height <= 0f) return Rect.zero;
                 return Intersect(ToScreen(visible), s_DrawBounds);
