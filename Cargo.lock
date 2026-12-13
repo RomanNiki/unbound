@@ -5376,7 +5376,7 @@ dependencies = [
 
 [[package]]
 name = "unbound"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "cc",
@@ -5407,7 +5407,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-android"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -5439,7 +5439,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-app"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "ash",
@@ -5472,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-assets"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "bcdec_rs",
@@ -5516,7 +5516,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-audio"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "flate2",
@@ -5530,7 +5530,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-build"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5556,7 +5556,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-bundle"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "cc",
@@ -5573,7 +5573,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-compat"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "serde",
@@ -5583,7 +5583,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-editor-ui"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "egui",
@@ -5607,7 +5607,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-gi"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "half",
@@ -5621,11 +5621,11 @@ dependencies = [
 
 [[package]]
 name = "unbound-graphics"
-version = "6.0.2"
+version = "6.0.3"
 
 [[package]]
 name = "unbound-host"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5639,7 +5639,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-ios"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "libc",
@@ -5666,7 +5666,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-jobs"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "rayon",
  "tracing",
@@ -5674,7 +5674,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-mcp"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -5690,7 +5690,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-mobile-runtime"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -5706,7 +5706,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-plugin-api"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "ash",
  "tracing",
@@ -5715,7 +5715,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-project"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5739,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-remote"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "axum",
  "blake3",
@@ -5754,7 +5754,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-render"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "ash",
@@ -5786,7 +5786,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-runtime"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5824,7 +5824,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-scene"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "tracing",
@@ -5835,7 +5835,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-shaders"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5854,7 +5854,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-source-identity"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "blake3",
  "tracing",
@@ -5862,7 +5862,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-world"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "rayon",
  "unbound-jobs",
@@ -5870,7 +5870,7 @@ dependencies = [
 
 [[package]]
 name = "unbound-yaml"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "anyhow",
  "rayon",
