@@ -1,12 +1,14 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Unbound.Runtime;
 using UnityEngine;
 
@@ -414,6 +416,12 @@ namespace UnityEditor
         {
             if (s_Base == null) return;
             if (s_BaseMatchesDisk && s_Written.Count == 0 && s_WrittenTrees.Count == 0) return;
+            if (s_Written.Count == 0 && s_WrittenTrees.Count == 0)
+            {
+                Save(RecordPath(), s_Base);
+                s_BaseMatchesDisk = true;
+                return;
+            }
             Settle(ProjectAssets(), RecordPath());
             s_BaseMatchesDisk = true;
         }
@@ -454,10 +462,12 @@ namespace UnityEditor
         {
             var root = ProjectInfo.ProjectPath;
             var packages = Packages();
-            var assets = new List<Asset>();
-            foreach (var path in AssetDatabase.GetAllAssetPaths())
+            var paths = AssetDatabase.GetAllAssetPaths();
+            var settings = SettingsAssets.ProjectFiles();
+            var assets = new List<Asset>(paths.Length + settings.Count);
+            foreach (var path in paths)
                 assets.Add(new Asset(path, AssetDatabase.AssetPathToGUID(path), Physical(root, packages, path)));
-            foreach (var path in SettingsAssets.ProjectFiles())
+            foreach (var path in settings)
                 assets.Add(new Asset(path, "", System.IO.Path.Combine(root, path)));
             return assets;
         }
@@ -498,27 +508,52 @@ namespace UnityEditor
             var moved = new List<string>();
             var movedFrom = new List<string>();
             var gone = new HashSet<string>(StringComparer.Ordinal);
-            now = new List<Entry>(assets.Count);
-            bool exact = old != null && old.Count == assets.Count;
-            for (int i = 0; i < assets.Count; i++)
+            int count = assets.Count;
+            var entries = new Entry[count];
+            var froms = old != null ? new Entry[count] : null;
+            if (count >= 64 && Environment.ProcessorCount > 1)
+            {
+                int workers = Math.Min(Environment.ProcessorCount, 16);
+                int rangeSize = Math.Clamp(count / (workers * 16), 16, 256);
+                Parallel.ForEach(
+                    Partitioner.Create(0, count, rangeSize),
+                    new ParallelOptions { MaxDegreeOfParallelism = workers },
+                    () => new HashScratch(),
+                    (range, _, scratch) =>
+                    {
+                        for (int i = range.Item1; i < range.Item2; i++)
+                            ObserveIndexed(assets, i, byPath, byGuid, current, entries, froms, scratch);
+                        return scratch;
+                    },
+                    scratch => scratch.Dispose());
+            }
+            else
+            {
+                using var scratch = new HashScratch();
+                for (int i = 0; i < count; i++)
+                    ObserveIndexed(assets, i, byPath, byGuid, current, entries, froms, scratch);
+            }
+            now = new List<Entry>(count);
+            bool exact = old != null && old.Count == count;
+            for (int i = 0; i < count; i++)
             {
                 var a = assets[i];
-                byPath.TryGetValue(a.Path, out var before);
-                Entry from = null;
-                if (before == null && a.Guid.Length > 0 && byGuid.TryGetValue(a.Guid, out var other) && !current.Contains(other.Path))
-                    from = other;
-                var entry = Observe(a, before ?? from);
+                var entry = entries[i];
                 now.Add(entry);
                 if (exact && !SameEntry(entry, old[i])) exact = false;
                 if (old == null) imported.Add(a.Path);
-                else if (from != null)
+                else if (froms[i] is { } from)
                 {
                     moved.Add(a.Path);
                     movedFrom.Add(from.Path);
                     gone.Add(from.Path);
                     if (!SameContent(entry, from)) imported.Add(a.Path);
                 }
-                else if (before == null || !SameContent(entry, before)) imported.Add(a.Path);
+                else
+                {
+                    byPath.TryGetValue(a.Path, out var before);
+                    if (before == null || !SameContent(entry, before)) imported.Add(a.Path);
+                }
             }
             var deleted = new List<string>();
             if (old != null)
@@ -532,6 +567,35 @@ namespace UnityEditor
             return changes;
         }
 
+        static void ObserveIndexed(
+            IReadOnlyList<Asset> assets,
+            int index,
+            Dictionary<string, Entry> byPath,
+            Dictionary<string, Entry> byGuid,
+            HashSet<string> current,
+            Entry[] entries,
+            Entry[] froms,
+            HashScratch scratch)
+        {
+            var a = assets[index];
+            byPath.TryGetValue(a.Path, out var before);
+            Entry from = null;
+            if (before == null && a.Guid.Length > 0 && byGuid.TryGetValue(a.Guid, out var other) && !current.Contains(other.Path))
+                from = other;
+            if (froms != null) froms[index] = from;
+            entries[index] = Observe(a, before ?? from, scratch);
+        }
+
+        sealed class HashScratch : IDisposable
+        {
+            internal readonly byte[] Buffer = new byte[BufferBytes];
+            IncrementalHash m_Sha256;
+
+            internal IncrementalHash Sha256 => m_Sha256 ??= IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+            public void Dispose() => m_Sha256?.Dispose();
+        }
+
         static bool SameEntry(Entry a, Entry b) =>
             a.Path == b.Path && a.Guid == b.Guid
             && a.Size == b.Size && a.Time == b.Time && a.Hash == b.Hash
@@ -542,14 +606,14 @@ namespace UnityEditor
 
         /// <summary>The asset's entry now; a file whose size and time are those recorded keeps its
         /// recorded hash, any other is hashed.</summary>
-        static Entry Observe(Asset a, Entry known)
+        static Entry Observe(Asset a, Entry known, HashScratch scratch = null)
         {
             var entry = new Entry { Path = a.Path, Guid = a.Guid };
-            Stat(a.File, known == null ? null : (known.Size, known.Time, known.Hash), out var size, out var time, out var hash);
+            Stat(a.File, known == null ? null : (known.Size, known.Time, known.Hash), scratch, out var size, out var time, out var hash);
             entry.Size = size;
             entry.Time = time;
             entry.Hash = hash;
-            Stat(a.File == null ? null : a.File + ".meta", known == null ? null : (known.MetaSize, known.MetaTime, known.MetaHash), out size, out time, out hash);
+            Stat(a.File == null ? null : a.File + ".meta", known == null ? null : (known.MetaSize, known.MetaTime, known.MetaHash), scratch, out size, out time, out hash);
             entry.MetaSize = size;
             entry.MetaTime = time;
             entry.MetaHash = hash;
@@ -558,20 +622,22 @@ namespace UnityEditor
 
         /// <summary>A file's size, time and content hash; a folder is <see cref="ContentHash.Folder"/>
         /// (its contents are assets of their own), what does not exist size -1.</summary>
-        static void Stat(string file, (long Size, long Time, ContentHash Hash)? known, out long size, out long time, out ContentHash hash)
+        static void Stat(string file, (long Size, long Time, ContentHash Hash)? known, HashScratch scratch, out long size, out long time, out ContentHash hash)
         {
             size = -1;
             time = 0;
             hash = ContentHash.Empty;
             if (file == null) return;
-            if (Directory.Exists(file))
+            var info = new FileInfo(file);
+            if (!info.Exists)
             {
-                size = 0;
-                hash = ContentHash.Folder;
+                if (Directory.Exists(file))
+                {
+                    size = 0;
+                    hash = ContentHash.Folder;
+                }
                 return;
             }
-            var info = new FileInfo(file);
-            if (!info.Exists) return;
             size = info.Length;
             time = info.LastWriteTimeUtc.Ticks;
             if (known is { } k && k.Size == size && k.Time == time && !k.Hash.IsEmpty)
@@ -581,9 +647,46 @@ namespace UnityEditor
             }
             try
             {
-                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, scratch != null ? 0 : BufferBytes);
                 Span<byte> digest = stackalloc byte[32];
-                SHA256.HashData(stream, digest);
+                if (scratch != null)
+                {
+                    var buffer = scratch.Buffer;
+                    int total = 0;
+                    while (total < buffer.Length)
+                    {
+                        int n = stream.Read(buffer, total, buffer.Length - total);
+                        if (n == 0) break;
+                        total += n;
+                    }
+                    if (total < buffer.Length)
+                    {
+                        SHA256.HashData(buffer.AsSpan(0, total), digest);
+                    }
+                    else
+                    {
+                        var hasher = scratch.Sha256;
+                        bool appended = false;
+                        try
+                        {
+                            hasher.AppendData(buffer, 0, total);
+                            appended = true;
+                            int n;
+                            while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
+                                hasher.AppendData(buffer, 0, n);
+                            hasher.TryGetHashAndReset(digest, out _);
+                            appended = false;
+                        }
+                        finally
+                        {
+                            if (appended) hasher.TryGetHashAndReset(digest, out _);
+                        }
+                    }
+                }
+                else
+                {
+                    SHA256.HashData(stream, digest);
+                }
                 hash = ContentHash.FromSha256(digest);
             }
             catch (IOException) { hash = ContentHash.Unreadable; }

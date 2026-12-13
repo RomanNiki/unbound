@@ -1332,6 +1332,130 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ParallelScanMatchesExactHashesAndOrderAcrossMixedFileSizesAndChanges()
+        {
+            var batchDir = Path.Combine(m_Root, "Assets", "Batch");
+            Directory.CreateDirectory(batchDir);
+            var assets = new List<ProjectImports.Asset>
+            {
+                new ProjectImports.Asset("Assets", "", Path.Combine(m_Root, "Assets")),
+                new ProjectImports.Asset("Assets/Batch", "batch0", batchDir),
+            };
+            var expectedSmall = new byte[123];
+            var expectedLarge = new byte[(64 * 1024) + 17321];
+            for (int b = 0; b < expectedLarge.Length; b++) expectedLarge[b] = (byte)((b * 31 + 7) & 0xFF);
+            for (int b = 0; b < expectedSmall.Length; b++) expectedSmall[b] = (byte)((b * 13 + 3) & 0xFF);
+            var expectedLargeHash = ProjectImports.ContentHash.FromSha256(System.Security.Cryptography.SHA256.HashData(expectedLarge));
+            var expectedSmallHash = ProjectImports.ContentHash.FromSha256(System.Security.Cryptography.SHA256.HashData(expectedSmall));
+            var expectedEmptyHash = ProjectImports.ContentHash.FromSha256(System.Security.Cryptography.SHA256.HashData(Array.Empty<byte>()));
+
+            // Create 96 assets (> 64 parallel threshold): empty, small, large (> 64 KiB), folder, missing.
+            for (int i = 0; i < 96; i++)
+            {
+                var rel = $"Assets/Batch/Item_{i:D3}.dat";
+                var full = Path.Combine(m_Root, rel);
+                var guid = $"g{i:D4}";
+                if (i == 10)
+                {
+                    Directory.CreateDirectory(full);
+                    File.WriteAllText(full + ".meta", $"guid: {guid}\n");
+                }
+                else if (i == 20)
+                {
+                    // Missing file + missing meta.
+                }
+                else if (i == 30)
+                {
+                    File.WriteAllBytes(full, Array.Empty<byte>());
+                    File.WriteAllText(full + ".meta", $"guid: {guid}\n");
+                }
+                else if (i % 16 == 0)
+                {
+                    File.WriteAllBytes(full, expectedLarge);
+                    File.WriteAllText(full + ".meta", $"guid: {guid}\n");
+                }
+                else
+                {
+                    File.WriteAllBytes(full, expectedSmall);
+                    File.WriteAllText(full + ".meta", $"guid: {guid}\n");
+                }
+                assets.Add(new ProjectImports.Asset(rel, guid, full));
+            }
+
+            var first = ProjectImports.Scan(assets, Record, out var firstEntries, out var firstMatches);
+            Assert.True(first.First);
+            Assert.False(firstMatches);
+            Assert.Equal(assets.Select(a => a.Path).ToArray(), first.Imported);
+            Assert.Equal(assets.Count, firstEntries.Count);
+            Assert.Equal(ProjectImports.ContentHash.Folder, firstEntries[1].Hash);
+            Assert.Equal(ProjectImports.ContentHash.Folder, firstEntries[2 + 10].Hash);
+            Assert.Equal(-1, firstEntries[2 + 20].Size);
+            Assert.Equal(ProjectImports.ContentHash.Empty, firstEntries[2 + 20].Hash);
+            Assert.Equal(expectedEmptyHash, firstEntries[2 + 30].Hash);
+            Assert.Equal(expectedLargeHash, firstEntries[2 + 0].Hash);
+            Assert.Equal(expectedLargeHash, firstEntries[2 + 16].Hash);
+            Assert.Equal(expectedSmallHash, firstEntries[2 + 1].Hash);
+
+            ProjectImports.Save(Record, firstEntries);
+            var second = ProjectImports.Scan(assets, Record, out _, out var secondMatches);
+            Assert.False(second.First);
+            Assert.True(secondMatches);
+            Assert.Empty(second.Imported);
+            Assert.Empty(second.Deleted);
+            Assert.Empty(second.Moved);
+
+            // Mutate one large file, move one small file, delete one file.
+            File.WriteAllText(Path.Combine(m_Root, "Assets/Batch/Item_016.dat"), "shrunk");
+            File.Move(Path.Combine(m_Root, "Assets/Batch/Item_005.dat"), Path.Combine(m_Root, "Assets/Batch/Moved_005.dat"));
+            File.Move(Path.Combine(m_Root, "Assets/Batch/Item_005.dat.meta"), Path.Combine(m_Root, "Assets/Batch/Moved_005.dat.meta"));
+            File.Delete(Path.Combine(m_Root, "Assets/Batch/Item_007.dat"));
+            File.Delete(Path.Combine(m_Root, "Assets/Batch/Item_007.dat.meta"));
+
+            var updated = new List<ProjectImports.Asset>(assets.Count);
+            foreach (var a in assets)
+            {
+                if (a.Path == "Assets/Batch/Item_005.dat")
+                    updated.Add(new ProjectImports.Asset("Assets/Batch/Moved_005.dat", a.Guid, Path.Combine(m_Root, "Assets/Batch/Moved_005.dat")));
+                else if (a.Path != "Assets/Batch/Item_007.dat")
+                    updated.Add(a);
+            }
+            var third = ProjectImports.Scan(updated, Record, out _, out var thirdMatches);
+            Assert.False(thirdMatches);
+            Assert.Equal(new[] { "Assets/Batch/Item_016.dat" }, third.Imported);
+            Assert.Equal(new[] { "Assets/Batch/Item_007.dat" }, third.Deleted);
+            Assert.Equal(new[] { "Assets/Batch/Moved_005.dat" }, third.Moved);
+            Assert.Equal(new[] { "Assets/Batch/Item_005.dat" }, third.MovedFrom);
+        }
+
+        [Fact]
+        public void SettleWithNoSessionWritesSavesBaseDirectly()
+        {
+            var assets = Initial();
+            ProjectImports.Scan(assets, Record, out var start);
+            var beforeProject = ProjectInfo.ProjectPath;
+            ProjectImports.ResetForTests();
+            ProjectImports.BaseForTests(start);
+            ProjectInfo.ProjectPath = m_Root;
+            try
+            {
+                Assert.False(File.Exists(Record));
+                // AssetDatabase has no list populated; zero-write Settle must persist s_Base directly.
+                ProjectImports.Settle();
+                Assert.True(File.Exists(Record));
+                var next = ProjectImports.Scan(assets, Record, out _, out var matches);
+                Assert.True(matches);
+                Assert.Empty(next.Imported);
+                Assert.Empty(next.Deleted);
+                Assert.Empty(next.Moved);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = beforeProject;
+                ProjectImports.ResetForTests();
+            }
+        }
+
         sealed class LogCapture : ILogHandler
         {
             internal readonly List<string> Lines = new List<string>();
