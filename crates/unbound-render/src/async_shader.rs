@@ -10,9 +10,9 @@
 //! Headless runs, parity probes, scripted captures, standalone `unbound run`, compute dispatches,
 //! `Graphics.Blit` / procedural draws, and explicit shader warm-up always compile synchronously.
 
+use crate::compiled::{Depthless, build_render_pipeline_for_program};
 #[cfg(feature = "runtime-shader-compile")]
-use crate::compiled::build_program_gpu;
-use crate::compiled::{Depthless, ProgramGpu, build_render_pipeline_for_program};
+use crate::compiled::{ProgramGpu, build_program_gpu};
 use crate::pipelines::PipelineKey;
 use crate::vulkan_pipeline_cache::VulkanPipelineCache;
 use rustc_hash::FxHashSet as HashSet;
