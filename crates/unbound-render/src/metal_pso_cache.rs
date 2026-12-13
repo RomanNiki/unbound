@@ -1,9 +1,9 @@
 //! Persistent macOS Metal PSO binary archive configuration and cache-key isolation.
 //!
 //! Stores sharded `MTLBinaryArchive` files under one isolated directory per
-//! `(format_version, device_name, os_build, msl_version, arch)` inside the global Unbound cache
-//! (`unbound_project::cache_root()/metal-pso-cache/`), so macOS / Metal driver updates or
-//! different GPUs never load incompatible compiled pipeline binaries.
+//! `(format_version, device_name, os_build, msl_version, arch, disk_lib_cache)` inside the global
+//! Unbound cache (`unbound_project::cache_root()/metal-pso-cache/`), so macOS / Metal driver
+//! updates, different GPUs, or AIR library-cache modes never load incompatible compiled binaries.
 use std::path::{Path, PathBuf};
 
 use objc2_metal::MTLDevice as _;
@@ -477,6 +477,13 @@ mod tests {
             assert_eq!(stats.archive_flushes, 1);
             assert_eq!(stats.library_hits - before.library_hits, 2);
             assert_eq!(stats.library_misses - before.library_misses, 3);
+            if !wgpu::hal::metal::Device::is_disk_library_cache_enabled() {
+                assert_eq!(stats.library_disk_hits, 0);
+                assert!(
+                    !archive_dir.join("msl-lib-v1").exists(),
+                    "default opt-out mode must not create offline msl-lib-v1 directory"
+                );
+            }
         }
 
         // Device 2 (warm + incremental miss): hits all 3 PSOs from shard 1, adds 1 new render
