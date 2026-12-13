@@ -303,6 +303,7 @@ pub struct RendererTable {
     pub layers: Vec<u8>,
     pub shadow_modes: Vec<u8>,
     pub rendering_layer_masks: Vec<u32>,
+    pub scene_culling_masks: Vec<u64>,
     pub sorting_layer_values: Vec<i16>,
     pub sorting_orders: Vec<i32>,
     pub renderer_priorities: Vec<i32>,
@@ -508,6 +509,7 @@ impl RendererTable {
         self.layers.clear();
         self.shadow_modes.clear();
         self.rendering_layer_masks.clear();
+        self.scene_culling_masks.clear();
         self.sorting_layer_values.clear();
         self.sorting_orders.clear();
         self.renderer_priorities.clear();
@@ -567,6 +569,7 @@ impl RendererTable {
         self.layers.push(layer & 31);
         self.shadow_modes.push(shadow_mode & 3);
         self.rendering_layer_masks.push(rendering_layer_mask);
+        self.scene_culling_masks.push(u64::MAX);
         self.sorting_layer_values.push(sorting_layer_value);
         self.sorting_orders.push(0);
         self.renderer_priorities.push(0);
@@ -624,6 +627,7 @@ impl RendererTable {
                 self.layers[to] = self.layers[i];
                 self.shadow_modes[to] = self.shadow_modes[i];
                 self.rendering_layer_masks[to] = self.rendering_layer_masks[i];
+                self.scene_culling_masks[to] = self.scene_culling_masks[i];
                 self.sorting_layer_values[to] = self.sorting_layer_values[i];
                 self.sorting_orders[to] = self.sorting_orders[i];
                 self.renderer_priorities[to] = self.renderer_priorities[i];
@@ -653,6 +657,7 @@ impl RendererTable {
         self.layers.truncate(to);
         self.shadow_modes.truncate(to);
         self.rendering_layer_masks.truncate(to);
+        self.scene_culling_masks.truncate(to);
         self.sorting_layer_values.truncate(to);
         self.sorting_orders.truncate(to);
         self.renderer_priorities.truncate(to);
@@ -836,6 +841,16 @@ impl RendererTable {
         self.sorting_layer_values[s] = sorting_layer_value;
         self.lod_group_slots[s] = lod_group_slot;
         self.lod_level_masks[s] = lod_level_mask;
+    }
+
+    /// Updates a renderer's 64-bit Unity scene culling mask (used for Preview / Prefab Stage isolation).
+    #[inline]
+    pub fn set_scene_culling_mask(&mut self, slot: u32, scene_culling_mask: u64) {
+        let s = slot as usize;
+        if s >= self.flags.len() || (self.flags[s] & RENDERER_FLAG_ALIVE) == 0 {
+            return;
+        }
+        self.scene_culling_masks[s] = scene_culling_mask;
     }
 
     /// Updates a renderer's sorting order, renderer priority, and enclosing sorting-group slot.

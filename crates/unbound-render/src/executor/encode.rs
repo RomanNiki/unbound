@@ -602,6 +602,67 @@ impl UnityRenderer {
                     }
                     continue;
                 }
+                Op::Desaturate(d) => {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &d.src_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &d.scratch_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        d.size,
+                    );
+                    let (pipeline, layout, uniform) = self.desaturate_pipeline(d.format);
+                    let mut param_bytes = [0u8; 32];
+                    for (i, f) in d.params.iter().enumerate() {
+                        param_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+                    }
+                    self.gpu.queue.write_buffer(&uniform, 0, &param_bytes);
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("unbound desaturate"),
+                        layout: &layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&d.scratch_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: uniform.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("unbound desaturate"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &d.dst_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: self
+                            .gpu
+                            .vulkan_timing
+                            .as_mut()
+                            .and_then(|t| t.render_pass_timestamp_writes()),
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rp.set_pipeline(&pipeline);
+                    rp.set_bind_group(0, &group, &[]);
+                    rp.draw(0..3, 0..1);
+                    continue;
+                }
                 Op::DepthCopy(c) => {
                     let filled = resources::filled_depth_copy(c.target.texture().format());
                     let (pipeline, layout) =

@@ -427,6 +427,43 @@ impl WindowCopy {
     }
 }
 
+pub(super) struct DesaturateOp {
+    pub(super) src_texture: wgpu::Texture,
+    pub(super) scratch_texture: wgpu::Texture,
+    pub(super) scratch_view: wgpu::TextureView,
+    pub(super) dst_view: wgpu::TextureView,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) size: wgpu::Extent3d,
+    pub(super) params: [f32; 8],
+}
+
+const DESATURATE_WGSL: &str = r#"
+struct DesaturateParams {
+    sat_bright: vec4<f32>,
+    tint: vec4<f32>,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: DesaturateParams;
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src_tex, vec2<i32>(pos.xy), 0);
+    let luma = dot(c.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let desat = mix(vec3<f32>(luma), c.rgb, params.sat_bright.x);
+    let dimmed = desat * params.sat_bright.y;
+    let out_rgb = mix(dimmed, params.tint.rgb, params.tint.a);
+    return vec4<f32>(out_rgb, c.a);
+}
+"#;
+
 /// A depth buffer drawn into another of its size (`CopyDepth`): each destination sample takes the
 /// source's sample of its index (equal sample counts) or its only or first one.
 pub(super) struct DepthBlit {
@@ -1554,6 +1591,194 @@ impl UnityRenderer {
             .depth_blit_pipelines
             .insert(key, (pipeline, layout));
         self.shaders.depth_blit_pipelines[&key].clone()
+    }
+
+    pub(super) fn plan_desaturate(
+        &mut self,
+        target: u64,
+        saturation: f32,
+        brightness: f32,
+        tint: [f32; 4],
+    ) -> Option<DesaturateOp> {
+        let color_space = self.targets.color_space;
+        let (src_texture, dst_view, dst_format, width, height) = if target == 0 {
+            let s = self.ensure_screen(self.targets.screen_slot);
+            let (view, fmt) = s.view(color_space);
+            (s.texture.clone(), view.clone(), fmt, s.width, s.height)
+        } else {
+            let t = self.resources.textures.get(&target)?;
+            if t.samples > 1 || t.width == 0 || t.height == 0 {
+                return None;
+            }
+            let raw_fmt = t.texture.format();
+            let (view, fmt) = if color_space == 1 {
+                if let Some(sv) = &t.srgb_view {
+                    (sv.clone(), raw_fmt.add_srgb_suffix())
+                } else {
+                    (t.view.clone(), raw_fmt)
+                }
+            } else {
+                (t.view.clone(), raw_fmt)
+            };
+            (t.texture.clone(), view, fmt, t.width, t.height)
+        };
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let tex_fmt = src_texture.format();
+        let reuse = self
+            .shaders
+            .desaturate_scratch
+            .as_ref()
+            .is_some_and(|(w, h, tf, vf, _, _)| {
+                *w == width && *h == height && *tf == tex_fmt && *vf == dst_format
+            });
+        if !reuse {
+            let view_formats_arr = [dst_format];
+            let view_formats: &[wgpu::TextureFormat] =
+                if dst_format != tex_fmt && self.gpu.view_formats_supported {
+                    &view_formats_arr
+                } else {
+                    &[]
+                };
+            let scratch = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unbound desaturate scratch"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: tex_fmt,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats,
+            });
+            let scratch_view = scratch.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(if view_formats.is_empty() {
+                    tex_fmt
+                } else {
+                    dst_format
+                }),
+                ..Default::default()
+            });
+            self.shaders.desaturate_scratch =
+                Some((width, height, tex_fmt, dst_format, scratch, scratch_view));
+        }
+        let (_, _, _, _, scratch_texture, scratch_view) =
+            self.shaders.desaturate_scratch.as_ref()?;
+        Some(DesaturateOp {
+            src_texture,
+            scratch_texture: scratch_texture.clone(),
+            scratch_view: scratch_view.clone(),
+            dst_view,
+            format: dst_format,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            params: [
+                saturation.clamp(0.0, 2.0),
+                brightness.clamp(0.0, 4.0),
+                0.0,
+                0.0,
+                tint[0],
+                tint[1],
+                tint[2],
+                tint[3].clamp(0.0, 1.0),
+            ],
+        })
+    }
+
+    pub(super) fn desaturate_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Buffer) {
+        let uniform = self
+            .shaders
+            .desaturate_uniform
+            .get_or_insert_with(|| {
+                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound desaturate params"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        if let Some((p, l)) = self.shaders.desaturate_pipelines.get(&format) {
+            return (p.clone(), l.clone(), uniform);
+        }
+        let device = &self.gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unbound desaturate"),
+            source: wgpu::ShaderSource::Wgsl(DESATURATE_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unbound desaturate"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(32),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("unbound desaturate"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("unbound desaturate"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: self
+                .gpu
+                .pipeline_cache
+                .as_deref()
+                .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
+        });
+        self.shaders
+            .desaturate_pipelines
+            .insert(format, (pipeline.clone(), layout.clone()));
+        (pipeline, layout, uniform)
     }
 
     /// A `GrabPass` into `name`: the texture (the target's size and format, made or remade as

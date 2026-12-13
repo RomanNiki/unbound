@@ -300,6 +300,7 @@ enum Op {
     Copy(Copy),
     DepthCopy(DepthCopy),
     DepthBlit(DepthBlit),
+    Desaturate(DesaturateOp),
     Dispatch(compute::DispatchOp),
     BufferCopy(compute::BufferCopyOp),
     /// A coalesced CPU-to-GPU buffer write copied from the submission's staging buffer in order.
@@ -611,6 +612,20 @@ struct ShaderAndBindingCache {
         (bool, u32, bool, wgpu::TextureFormat, u32, bool),
         (wgpu::RenderPipeline, wgpu::BindGroupLayout),
     >,
+    /// Fullscreen color-desaturation pipelines for Editor Prefab Stage In-Context GreyedOut mode.
+    desaturate_pipelines:
+        HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    /// Cached single-sample scratch texture for in-place `DesaturateTarget` passes.
+    desaturate_scratch: Option<(
+        u32,
+        u32,
+        wgpu::TextureFormat,
+        wgpu::TextureFormat,
+        wgpu::Texture,
+        wgpu::TextureView,
+    )>,
+    /// Uniform buffer carrying `[saturation, brightness, 0, 0, tint.rgba]` for `DesaturateTarget`.
+    desaturate_uniform: Option<wgpu::Buffer>,
     /// Integer copies of float textures that integer slots read, by texture and signedness.
     bit_views: HashMap<(u64, bool), (u32, u32, wgpu::TextureView)>,
     /// Main-texture bind groups of render targets' depth elements, by texture and color space,

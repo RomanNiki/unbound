@@ -542,6 +542,7 @@ pub struct SrpCullParams {
     pub transform_measured: i32,
     pub bounds_measured: i32,
     pub force_brute_force: i32,
+    pub scene_culling_mask: u64,
 }
 
 /// Counts returned from camera / shadow culling calls.
@@ -581,12 +582,20 @@ pub fn cull_camera_srp(
         PlaneSet::<10>::from_planes(&params.planes[..(params.plane_count as usize).min(10)]);
     let cull_pass = rw.lod_groups.next_cull_pass();
     let mask = params.culling_mask;
+    let scene_mask = if params.scene_culling_mask != 0 {
+        params.scene_culling_mask
+    } else {
+        u64::MAX
+    };
     let mark_visible = params.mark_visible != 0;
     let frame_count = params.frame_count;
 
     // Emit probe-anchor slots (always listed regardless of camera frustum/layer).
     let anchor_cap = out_probe_anchors.len();
     for &slot in &rw.renderers.probe_anchor_slots {
+        if (rw.renderers.scene_culling_masks[slot as usize] & scene_mask) == 0 {
+            continue;
+        }
         if (counts.probe_anchor_count as usize) < anchor_cap {
             out_probe_anchors[counts.probe_anchor_count as usize] = slot;
         }
@@ -597,6 +606,9 @@ pub fn cull_camera_srp(
     let gpu_cap = out_gpu_driven_newly_visible.len();
     for &slot in &rw.renderers.gpu_driven_slots {
         let s = slot as usize;
+        if (rw.renderers.scene_culling_masks[s] & scene_mask) == 0 {
+            continue;
+        }
         if mark_visible {
             rw.renderers.rendered_frames[s] = frame_count;
             if (rw.renderers.flags[s] & RENDERER_FLAG_VISIBLE) == 0 {
@@ -623,7 +635,9 @@ pub fn cull_camera_srp(
             {
                 continue;
             }
-            if (mask & (1u32 << rw.renderers.layers[s])) == 0 {
+            if (mask & (1u32 << rw.renderers.layers[s])) == 0
+                || (rw.renderers.scene_culling_masks[s] & scene_mask) == 0
+            {
                 continue;
             }
             if !rw.lod_groups.renderer_passes_lod(
@@ -710,7 +724,9 @@ pub fn cull_camera_srp(
                 let lane = hit_mask.trailing_zeros() as usize;
                 hit_mask &= hit_mask - 1;
                 let s = r.bvh.leaf_slots[start + lane] as usize;
-                if (mask & (1u32 << r.layers[s])) == 0 {
+                if (mask & (1u32 << r.layers[s])) == 0
+                    || (r.scene_culling_masks[s] & scene_mask) == 0
+                {
                     continue;
                 }
                 if !lods.renderer_passes_lod(
@@ -742,7 +758,7 @@ pub fn cull_camera_srp(
         {
             continue;
         }
-        if (mask & (1u32 << r.layers[s])) == 0 {
+        if (mask & (1u32 << r.layers[s])) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
             continue;
         }
         if !lods.renderer_passes_lod(
@@ -904,6 +920,7 @@ pub struct BuiltinCullParams {
     pub transform_measured: i32,
     pub bounds_measured: i32,
     pub force_brute_force: i32,
+    pub scene_culling_mask: u64,
 }
 
 /// Bit 31 of `out_visible[i]` when `include_untrusted != 0`: indicates the renderer passed
@@ -932,6 +949,11 @@ pub fn cull_camera_builtin(
     let planes = PlaneSet::<6>::from_gribb_hartmann(&params.vp_matrix);
     let cull_pass = rw.lod_groups.next_cull_pass();
     let mask = params.culling_mask;
+    let scene_mask = if params.scene_culling_mask != 0 {
+        params.scene_culling_mask
+    } else {
+        u64::MAX
+    };
     let has_dist = params.has_layer_distances != 0;
     let spherical = params.layer_cull_spherical != 0;
     let rendering_measured = params.rendering_measured != 0;
@@ -955,7 +977,9 @@ pub fn cull_camera_builtin(
                 continue;
             }
             let layer = rw.renderers.layers[s];
-            if (mask & (1u32 << layer)) == 0 {
+            if (mask & (1u32 << layer)) == 0
+                || (rw.renderers.scene_culling_masks[s] & scene_mask) == 0
+            {
                 continue;
             }
             if !rw.lod_groups.renderer_passes_lod(
@@ -1075,7 +1099,7 @@ pub fn cull_camera_builtin(
                     continue;
                 }
                 let layer = r.layers[s];
-                if (mask & (1u32 << layer)) == 0 {
+                if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
                     continue;
                 }
                 if has_dist
@@ -1132,7 +1156,7 @@ pub fn cull_camera_builtin(
             continue;
         }
         let layer = r.layers[s];
-        if (mask & (1u32 << layer)) == 0 {
+        if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
             continue;
         }
         if !lods.renderer_passes_lod(
@@ -1187,7 +1211,7 @@ pub fn cull_camera_builtin(
             {
                 continue;
             }
-            if (mask & (1u32 << r.layers[s])) == 0 {
+            if (mask & (1u32 << r.layers[s])) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
                 continue;
             }
             if !lods.renderer_passes_lod(
@@ -1354,6 +1378,7 @@ pub struct ShadowSplitCullParams {
     pub light_pos: [f32; 3],
     pub range_sq: f32,
     pub exclude_lightmapped: i32,
+    pub scene_culling_mask: u64,
 }
 
 #[inline]
@@ -1502,6 +1527,11 @@ pub fn cull_shadow_split(
     }
 
     let combined_layer_mask = params.camera_culling_mask & params.filter_layer_mask;
+    let scene_mask = if params.scene_culling_mask != 0 {
+        params.scene_culling_mask
+    } else {
+        u64::MAX
+    };
     if combined_layer_mask == 0 || params.filter_rendering_layer_mask == 0 {
         return counts;
     }
@@ -1552,7 +1582,9 @@ pub fn cull_shadow_split(
                 continue;
             }
             let layer = rw.renderers.layers[s];
-            if (combined_layer_mask & (1u32 << layer)) == 0 {
+            if (combined_layer_mask & (1u32 << layer)) == 0
+                || (rw.renderers.scene_culling_masks[s] & scene_mask) == 0
+            {
                 continue;
             }
             if (params.filter_rendering_layer_mask & rw.renderers.rendering_layer_masks[s]) == 0 {
@@ -1771,7 +1803,9 @@ pub fn cull_shadow_split(
                     continue;
                 }
                 let layer = r.layers[s];
-                if (combined_layer_mask & (1u32 << layer)) == 0 {
+                if (combined_layer_mask & (1u32 << layer)) == 0
+                    || (r.scene_culling_masks[s] & scene_mask) == 0
+                {
                     continue;
                 }
                 if (params.filter_rendering_layer_mask & r.rendering_layer_masks[s]) == 0 {
@@ -1865,7 +1899,9 @@ pub fn cull_shadow_split(
             continue;
         }
         let layer = r.layers[s];
-        if (combined_layer_mask & (1u32 << layer)) == 0 {
+        if (combined_layer_mask & (1u32 << layer)) == 0
+            || (r.scene_culling_masks[s] & scene_mask) == 0
+        {
             continue;
         }
         if (params.filter_rendering_layer_mask & r.rendering_layer_masks[s]) == 0 {
@@ -2001,6 +2037,7 @@ pub struct ShadowCasterBoundsParams {
     pub transform_measured: i32,
     pub bounds_measured: i32,
     pub exclude_lightmapped: i32,
+    pub scene_culling_mask: u64,
 }
 
 #[inline]
@@ -2056,6 +2093,11 @@ pub fn compute_shadow_caster_bounds(
 
     let slot_count = rw.renderers.slot_count();
     let mask = params.camera_culling_mask & params.light_culling_mask;
+    let scene_mask = if params.scene_culling_mask != 0 {
+        params.scene_culling_mask
+    } else {
+        u64::MAX
+    };
     if slot_count == 0 || mask == 0 {
         return None;
     }
@@ -2121,7 +2163,9 @@ pub fn compute_shadow_caster_bounds(
                 continue;
             }
             let layer = rw.renderers.layers[s];
-            if (mask & (1u32 << layer)) == 0 {
+            if (mask & (1u32 << layer)) == 0
+                || (rw.renderers.scene_culling_masks[s] & scene_mask) == 0
+            {
                 continue;
             }
             if !rw.lod_groups.renderer_passes_lod(
@@ -2291,7 +2335,8 @@ pub fn compute_shadow_caster_bounds(
                         continue;
                     }
                     let layer = r.layers[s];
-                    if (mask & (1u32 << layer)) == 0 {
+                    if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0
+                    {
                         continue;
                     }
                     let cx = r.world_cx[s];
@@ -2467,6 +2512,7 @@ pub struct BuiltinShadowCullParams {
     pub frame_count: i32,
     pub transform_measured: i32,
     pub bounds_measured: i32,
+    pub scene_culling_mask: u64,
 }
 
 /// Executes Built-in RP shadow caster culling (`FrameBuilder.Shadows.CollectCasters`).
@@ -2485,6 +2531,11 @@ pub fn cull_builtin_shadow_casters(
 
     let slot_count = rw.renderers.slot_count();
     let mask = params.camera_culling_mask & params.light_culling_mask;
+    let scene_mask = if params.scene_culling_mask != 0 {
+        params.scene_culling_mask
+    } else {
+        u64::MAX
+    };
     let mut counts = CullCounts::default();
     if slot_count == 0 || mask == 0 {
         return counts;
@@ -2550,7 +2601,9 @@ pub fn cull_builtin_shadow_casters(
                 continue;
             }
             let layer = rw.renderers.layers[s];
-            if (mask & (1u32 << layer)) == 0 {
+            if (mask & (1u32 << layer)) == 0
+                || (rw.renderers.scene_culling_masks[s] & scene_mask) == 0
+            {
                 continue;
             }
             if !rw.lod_groups.renderer_passes_lod(
@@ -2676,7 +2729,7 @@ pub fn cull_builtin_shadow_casters(
                     continue;
                 }
                 let layer = r.layers[s];
-                if (mask & (1u32 << layer)) == 0 {
+                if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
                     continue;
                 }
                 let cx = r.world_cx[s];
@@ -2727,7 +2780,7 @@ pub fn cull_builtin_shadow_casters(
             continue;
         }
         let layer = r.layers[s];
-        if (mask & (1u32 << layer)) == 0 {
+        if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
             continue;
         }
         if !lods.renderer_passes_lod(

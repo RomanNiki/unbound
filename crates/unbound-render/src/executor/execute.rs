@@ -1974,6 +1974,19 @@ impl UnityRenderer {
                             self.mark_depth_dirty(destination);
                         }
                     }
+                    &Command::DesaturateTarget {
+                        target,
+                        saturation,
+                        brightness,
+                        tint,
+                    } => {
+                        self.mark_pending_texture(target);
+                        open = false;
+                        if let Some(op) = self.plan_desaturate(target, saturation, brightness, tint)
+                        {
+                            passes.push(Op::Desaturate(op));
+                        }
+                    }
                 }
             }
             if end_frame && trace_render() {

@@ -28,7 +28,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 7;
+pub const RENDER_WORLD_API_VERSION: u32 = 8;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -308,6 +308,8 @@ pub struct RenderWorldApi {
         extern "C" fn(*mut NativeSortKey, u32, *const NativeSortLevel, u32, u32),
     pub sorting_groups_sync: extern "C" fn(*const NativeSortingGroupDesc, u32, *const i32, u32),
     pub renderer_set_sorting: extern "C" fn(u32, i32, i32, i32),
+    // Version 8: 64-bit scene culling mask per renderer for Preview / Prefab Stage isolation.
+    pub renderer_set_scene_culling_mask: extern "C" fn(u32, u64),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -355,6 +357,7 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     draw_table_sort_keys: rw_draw_table_sort_keys,
     sorting_groups_sync: rw_sorting_groups_sync,
     renderer_set_sorting: rw_renderer_set_sorting,
+    renderer_set_scene_culling_mask: rw_renderer_set_scene_culling_mask,
 };
 
 static API: WorldApi = WorldApi {
@@ -833,6 +836,15 @@ extern "C" fn rw_renderer_set_meta(
                 lod_level_mask,
             );
             rw.invalidate_draw_slot_all(slot as usize);
+        });
+    })
+}
+
+extern "C" fn rw_renderer_set_scene_culling_mask(slot: u32, scene_culling_mask: u64) {
+    ffi_guard!("rw_renderer_set_scene_culling_mask", (), {
+        render_world::with_render_world(|rw| {
+            rw.renderers
+                .set_scene_culling_mask(slot, scene_culling_mask);
         });
     })
 }

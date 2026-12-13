@@ -549,6 +549,14 @@ pub enum Command {
         destination: u64,
         destination_slice: i32,
     },
+    /// Desaturates and dims the color attachment of `target` (0: current screen) in place without
+    /// modifying its depth buffer (used by Editor Prefab Stage In-Context `GreyedOut` mode).
+    DesaturateTarget {
+        target: u64,
+        saturation: f32,
+        brightness: f32,
+        tint: [f32; 4],
+    },
     /// A native plugin's rendering callback (NativeApi 41): it runs when the work before it is
     /// done, with the current target bound for the plugin, before the work after it.
     Plugin(PluginCall),
@@ -977,6 +985,8 @@ mod op {
     pub const SRP_BATCHING: u8 = 47;
     /// Tags the current frame as Scene View (`1`) or Game View (`0`).
     pub const VIEWPORT_TAG: u8 = 48;
+    /// Desaturates and dims the color attachment of a render target without modifying depth.
+    pub const DESATURATE_TARGET: u8 = 49;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1863,6 +1873,12 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 destination: r.texture("CopyTextureAlpha destination")?,
                 destination_slice: r.i32()?,
             },
+            op::DESATURATE_TARGET => Command::DesaturateTarget {
+                target: r.texture("DesaturateTarget target")?,
+                saturation: r.f32()?,
+                brightness: r.f32()?,
+                tint: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+            },
             other => return Err(format!("unknown command {other} at byte {}", r.at - 1)),
         };
         out.commands.push(command);
@@ -2447,6 +2463,17 @@ impl Writer {
                 self.u64(*source);
                 self.u64(*destination);
                 self.u32(*destination_slice as u32);
+            }
+            Command::DesaturateTarget {
+                target,
+                saturation,
+                brightness,
+                tint,
+            } => {
+                self.bytes.push(op::DESATURATE_TARGET);
+                self.u64(*target);
+                self.floats(&[*saturation, *brightness]);
+                self.floats(tint);
             }
             Command::Draw(d) => {
                 let props = batch.properties(d.properties);
@@ -3413,5 +3440,24 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         reset_session_strings();
+    }
+
+    #[test]
+    fn desaturate_target_round_trip_and_truncation_rejection() {
+        let cmd = Command::DesaturateTarget {
+            target: 42,
+            saturation: 0.15,
+            brightness: 0.65,
+            tint: [0.85, 0.9, 1.0, 1.0],
+        };
+        let mut w = Writer::default();
+        w.write(&cmd);
+        assert_eq!(w.bytes[0], op::DESATURATE_TARGET);
+        assert_eq!(w.bytes.len(), 1 + 8 + 4 + 4 + 16);
+        let decoded = parse(&w.bytes).expect("desaturate target decode");
+        assert_eq!(decoded, CommandBatch::from(vec![cmd]));
+        for end in 1..w.bytes.len() {
+            assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
+        }
     }
 }
