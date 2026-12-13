@@ -27,7 +27,13 @@ fn close_abandoned_drag(prev: LiveDragUndoState, bridge: &EditorBridge) {
         if let NativeGuiCommand::AssetPropertySet { save, .. } = &mut final_cmd {
             *save = true;
         }
-        bridge.coalesce_command(prev.key, final_cmd, prev.label, prev.refresh);
+        bridge.coalesce_command(prev.key, final_cmd, prev.label.clone(), prev.refresh);
+    }
+    if let Some((pair_key, mut pair_cmd)) = prev.pending_abandon_pair {
+        if let NativeGuiCommand::AssetPropertySet { save, .. } = &mut pair_cmd {
+            *save = true;
+        }
+        bridge.coalesce_command(pair_key, pair_cmd, prev.label, prev.refresh);
     }
     if prev.undo_group_open {
         bridge.send_command(
@@ -89,6 +95,7 @@ pub fn commit_coalesced_edit(
                 undo_group_open: true,
                 last_preview_sent: now,
                 pending_abandon_cmd,
+                pending_abandon_pair: None,
                 refresh,
             });
         } else if let Some(cur) = active_live_drag.as_mut() {
@@ -134,6 +141,116 @@ pub fn commit_coalesced_edit(
             );
         }
         bridge.send_command(command, undo_group_name, refresh);
+    }
+}
+
+/// Coalesces two coupled drag writes (such as stretched `RectTransform` `m_AnchoredPosition` and
+/// `m_SizeDelta`) under ONE shared Undo group so interactive inset dragging never thrashes Undo
+/// groups or drops either property on release.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_coalesced_pair(
+    active_live_drag: &mut Option<LiveDragUndoState>,
+    bridge: &EditorBridge,
+    group_key: &str,
+    undo_group_name: &str,
+    key_a: &str,
+    cmd_a: NativeGuiCommand,
+    key_b: &str,
+    cmd_b: NativeGuiCommand,
+    change: DragChange,
+    refresh: RefreshFlags,
+) {
+    if change.dragging {
+        if !change.changed {
+            return;
+        }
+        let now = Instant::now();
+        let need_open = active_live_drag.as_ref().is_none_or(|d| d.key != group_key);
+        if need_open {
+            if let Some(prev) = active_live_drag.take() {
+                close_abandoned_drag(prev, bridge);
+            }
+            bridge.send_command(
+                NativeGuiCommand::UndoBeginGroup {
+                    name: undo_group_name.to_string(),
+                },
+                "Begin Drag Undo",
+                RefreshFlags::NONE,
+            );
+            bridge.coalesce_command(key_a, cmd_a, undo_group_name, RefreshFlags::NONE);
+            bridge.coalesce_command(key_b, cmd_b, undo_group_name, RefreshFlags::NONE);
+            *active_live_drag = Some(LiveDragUndoState {
+                key: group_key.to_string(),
+                label: undo_group_name.to_string(),
+                undo_group_open: true,
+                last_preview_sent: now,
+                pending_abandon_cmd: None,
+                pending_abandon_pair: None,
+                refresh,
+            });
+        } else if let Some(cur) = active_live_drag.as_mut() {
+            if now.saturating_duration_since(cur.last_preview_sent) >= LIVE_DRAG_PREVIEW_INTERVAL {
+                cur.pending_abandon_cmd = None;
+                cur.pending_abandon_pair = None;
+                bridge.coalesce_command(key_a, cmd_a, undo_group_name, RefreshFlags::NONE);
+                bridge.coalesce_command(key_b, cmd_b, undo_group_name, RefreshFlags::NONE);
+                cur.last_preview_sent = now;
+            } else {
+                cur.pending_abandon_cmd = Some(cmd_a);
+                cur.pending_abandon_pair = Some((key_b.to_string(), cmd_b));
+            }
+        }
+        return;
+    }
+
+    if change.stopped {
+        let was_active = active_live_drag
+            .as_ref()
+            .is_some_and(|d| d.key == group_key);
+        if was_active || change.changed {
+            bridge.coalesce_command(key_a, cmd_a, undo_group_name, RefreshFlags::NONE);
+            bridge.coalesce_command(key_b, cmd_b, undo_group_name, refresh);
+        }
+        if was_active
+            && let Some(prev) = active_live_drag.take()
+            && prev.undo_group_open
+        {
+            bridge.send_command(
+                NativeGuiCommand::UndoEndGroup { collapse: true },
+                "End Drag Undo",
+                RefreshFlags::NONE,
+            );
+        }
+        return;
+    }
+
+    if change.changed {
+        if active_live_drag
+            .as_ref()
+            .is_some_and(|d| d.key == group_key)
+            && let Some(prev) = active_live_drag.take()
+            && prev.undo_group_open
+        {
+            bridge.send_command(
+                NativeGuiCommand::UndoEndGroup { collapse: true },
+                "End Drag Undo",
+                RefreshFlags::NONE,
+            );
+        }
+        bridge.send_command(
+            NativeGuiCommand::UndoBeginGroup {
+                name: undo_group_name.to_string(),
+            },
+            "Begin Pair Undo",
+            RefreshFlags::NONE,
+        );
+        bridge.send_command(cmd_a, undo_group_name, RefreshFlags::NONE);
+        bridge.send_command(cmd_b, undo_group_name, refresh);
+        bridge.send_command(
+            NativeGuiCommand::UndoEndGroup { collapse: true },
+            "End Pair Undo",
+            RefreshFlags::NONE,
+        );
     }
 }
 
@@ -1633,7 +1750,31 @@ pub(crate) fn draw_serialized_prop_with_label(
             change,
         );
     } else if let Some(new_val) = pending_commit {
-        prop.value = new_val.clone();
+        if prop.property_type == "Enum"
+            && let Value::Object(map) = &mut prop.value
+        {
+            if let Some(opt_str) = new_val.as_str() {
+                let resolved_idx = map
+                    .get("enumNames")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().position(|n| {
+                            n.as_str().is_some_and(|s| s.eq_ignore_ascii_case(opt_str))
+                        })
+                    })
+                    .map(|i| i as i64);
+                map.insert("name".into(), Value::String(opt_str.to_string()));
+                if let Some(idx) = resolved_idx {
+                    map.insert("index".into(), json!(idx));
+                    map.insert("value".into(), json!(idx));
+                }
+            } else if let Some(idx) = new_val.as_i64() {
+                map.insert("index".into(), json!(idx));
+                map.insert("value".into(), json!(idx));
+            }
+        } else {
+            prop.value = new_val.clone();
+        }
         target.commit(
             bridge,
             &prop.property_path,
@@ -1940,12 +2081,13 @@ fn draw_array_prop(
                         if let Some(src) = dragging_idx
                             && src < row_rects.len()
                         {
+                            let primary_down = ui.input(|i| i.pointer.primary_down());
                             if let Some(pos) = pointer_pos {
-                                let mut dest = len.saturating_sub(1);
-                                let mut indicator_y = row_rects[dest].bottom();
+                                let mut insert_slot = len;
+                                let mut indicator_y = row_rects[len - 1].bottom();
                                 for (idx, r) in row_rects.iter().enumerate() {
                                     if pos.y < r.center().y {
-                                        dest = idx;
+                                        insert_slot = idx;
                                         indicator_y = r.top();
                                         break;
                                     }
@@ -1956,13 +2098,14 @@ fn draw_array_prop(
                                     [pos2(line_x0, indicator_y), pos2(line_x1, indicator_y)],
                                     egui::Stroke::new(2.0, theme.sem_prefab),
                                 );
-                                if pointer_released {
-                                    if dest != src {
-                                        move_from_to = Some((src, dest));
+                                if pointer_released || !primary_down {
+                                    let target = reorder_target_index(src, insert_slot, len);
+                                    if target != src {
+                                        move_from_to = Some((src, target));
                                     }
                                     ui.data_mut(|d| d.remove::<usize>(drag_id));
                                 }
-                            } else if pointer_released {
+                            } else if pointer_released || !primary_down {
                                 ui.data_mut(|d| d.remove::<usize>(drag_id));
                             }
                         }
@@ -2940,6 +3083,20 @@ fn extract_gradient_stops(v: &Value) -> Vec<(f32, [f32; 4])> {
         .collect()
 }
 
+/// Maps a `ReorderableList` drop insertion slot (`0..=len`, before row `insert_slot`) into the
+/// post-`remove(src)` insertion index for `items.insert(target, elem)`.
+pub(crate) fn reorder_target_index(src: usize, insert_slot: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = insert_slot.min(len);
+    if clamped > src {
+        (clamped - 1).min(len - 1)
+    } else {
+        clamped.min(len - 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3213,5 +3370,22 @@ mod tests {
             json_to_rgba(&json!({"r": 0.1, "g": 0.3, "b": 0.5, "a": 0.7})),
             [0.1, 0.3, 0.5, 0.7]
         );
+    }
+
+    #[test]
+    fn reorder_target_index_handles_downward_and_upward_drags_without_off_by_one() {
+        // List of 4 items [A, B, C, D]:
+        // Dragging A (0) to slot 0 or slot 1 (above B) is a no-op -> target 0.
+        assert_eq!(reorder_target_index(0, 0, 4), 0);
+        assert_eq!(reorder_target_index(0, 1, 4), 0);
+        // Dragging A (0) above C (slot 2) -> lands at index 1 (between B and C).
+        assert_eq!(reorder_target_index(0, 2, 4), 1);
+        // Dragging A (0) below D (slot 4) -> lands at index 3 (end).
+        assert_eq!(reorder_target_index(0, 4, 4), 3);
+        // Dragging D (3) above B (slot 1) -> lands at index 1.
+        assert_eq!(reorder_target_index(3, 1, 4), 1);
+        // Dragging D (3) to slot 3 or 4 -> no-op (index 3).
+        assert_eq!(reorder_target_index(3, 3, 4), 3);
+        assert_eq!(reorder_target_index(3, 4, 4), 3);
     }
 }

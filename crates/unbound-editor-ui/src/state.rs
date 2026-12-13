@@ -498,6 +498,9 @@ pub struct LiveDragUndoState {
     /// Latest un-flushed (or unsaved asset) typed command to commit if the drag ends via
     /// pointer-up outside the widget rather than `DragChange::stopped`.
     pub pending_abandon_cmd: Option<crate::bridge::NativeGuiCommand>,
+    /// Optional paired command (e.g. stretched `RectTransform` `m_SizeDelta` alongside
+    /// `m_AnchoredPosition`) flushed inside the same Undo group on drag end/abandon.
+    pub pending_abandon_pair: Option<(String, crate::bridge::NativeGuiCommand)>,
     pub refresh: crate::bridge::RefreshFlags,
 }
 

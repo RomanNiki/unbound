@@ -449,85 +449,90 @@ fn show_gameobject_inspector(
         show_prefab_bar(ui, state, bridge, theme, node);
     }
 
-    // 3. Transform / RectTransform Card (Unity replaces Transform with RectTransform on UI objects)
-    let rect_transform_comp_id = node
-        .components
-        .iter()
-        .find(|c| c.short_name == "RectTransform")
-        .map(|c| c.id.as_str());
-    if let Some(rect_id) = rect_transform_comp_id {
-        builtin_inspectors::draw_rect_transform_card(
-            ui,
-            state,
-            bridge,
-            &go_id,
-            rect_id,
-            node.is_prefab_instance,
-        );
-    } else {
-        let transform_comp_id = node
+    let is_read_only_stage =
+        state.status.prefab_stage_asset_path.is_some() && state.status.prefab_stage_read_only;
+
+    ui.add_enabled_ui(!is_read_only_stage, |ui| {
+        // 3. Transform / RectTransform Card (Unity replaces Transform with RectTransform on UI objects)
+        let rect_transform_comp_id = node
             .components
             .iter()
-            .find(|c| c.short_name == "Transform")
+            .find(|c| c.short_name == "RectTransform")
             .map(|c| c.id.as_str());
-        property_drawers::draw_transform_card(
-            ui,
-            state,
-            bridge,
-            &go_id,
-            transform_comp_id,
-            node.is_prefab_instance,
-        );
-    }
-
-    // 4. Component Cards (excluding Transform/RectTransform, which have their dedicated card above)
-    let overridden_paths: Option<HashSet<String>> = if node.is_prefab_instance {
-        state
-            .inspected_prefab_overrides
-            .as_ref()
-            .filter(|o| o.go_id == go_id)
-            .map(|o| o.overridden_paths.clone())
-    } else {
-        None
-    };
-    let available_layers = state.available_layers();
-    let total_comps = node.components.len();
-
-    for (comp_idx, comp) in node.components.iter().enumerate() {
-        if comp.short_name == "Transform" || comp.short_name == "RectTransform" {
-            continue;
+        if let Some(rect_id) = rect_transform_comp_id {
+            builtin_inspectors::draw_rect_transform_card(
+                ui,
+                state,
+                bridge,
+                &go_id,
+                rect_id,
+                node.is_prefab_instance,
+            );
+        } else {
+            let transform_comp_id = node
+                .components
+                .iter()
+                .find(|c| c.short_name == "Transform")
+                .map(|c| c.id.as_str());
+            property_drawers::draw_transform_card(
+                ui,
+                state,
+                bridge,
+                &go_id,
+                transform_comp_id,
+                node.is_prefab_instance,
+            );
         }
-        show_component_card(
-            ui,
-            state,
-            bridge,
-            theme,
-            &go_id,
-            node.is_prefab_instance,
-            comp,
-            comp_idx,
-            total_comps,
-            overridden_paths.as_ref(),
-            &available_layers,
-        );
-    }
 
-    // 5. Add Component Button & Searchable Categorized Popup
-    ui.add_space(14.);
-    let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 206.0);
-    ui.vertical_centered(|ui| {
-        if ui
-            .add_sized(
-                vec2(add_btn_w, 30.0),
-                widgets::action_button(theme, "Add Component"),
-            )
-            .clicked()
-        {
-            state.add_component_open = !state.add_component_open;
-            if state.add_component_open {
-                state.add_component_search.clear();
+        // 4. Component Cards (excluding Transform/RectTransform, which have their dedicated card above)
+        let overridden_paths: Option<HashSet<String>> = if node.is_prefab_instance {
+            state
+                .inspected_prefab_overrides
+                .as_ref()
+                .filter(|o| o.go_id == go_id)
+                .map(|o| o.overridden_paths.clone())
+        } else {
+            None
+        };
+        let available_layers = state.available_layers();
+        let total_comps = node.components.len();
+
+        for (comp_idx, comp) in node.components.iter().enumerate() {
+            if comp.short_name == "Transform" || comp.short_name == "RectTransform" {
+                continue;
             }
+            show_component_card(
+                ui,
+                state,
+                bridge,
+                theme,
+                &go_id,
+                node.is_prefab_instance,
+                comp,
+                comp_idx,
+                total_comps,
+                overridden_paths.as_ref(),
+                &available_layers,
+            );
         }
+
+        // 5. Add Component Button & Searchable Categorized Popup
+        ui.add_space(14.);
+        let add_btn_w = (ui.available_width() - 16.0).clamp(100.0, 206.0);
+        ui.vertical_centered(|ui| {
+            if ui
+                .add_sized(
+                    vec2(add_btn_w, 30.0),
+                    widgets::action_button(theme, "Add Component"),
+                )
+                .clicked()
+            {
+                state.add_component_open = !state.add_component_open;
+                if state.add_component_open {
+                    state.add_component_search.clear();
+                }
+            }
+        });
     });
 
     if state.add_component_open {

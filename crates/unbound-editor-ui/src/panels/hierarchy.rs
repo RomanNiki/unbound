@@ -485,7 +485,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                         "Save Prefab",
                                         RefreshFlags::new(true, true, true),
                                     );
-                                    state.toast(format!("Saved {short_name}"));
                                 }
                             }
                         });

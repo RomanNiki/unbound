@@ -19,6 +19,7 @@ namespace UnityEngine.Tests
         const uint MagicStatus = 0x31534255;
 
         const int OpGameObjectCreate = 50;
+        const int OpGameObjectModify = 53;
         const int OpPrefabEditOpen = 76;
         const int OpPrefabEditSave = 77;
         const int OpPrefabEditClose = 78;
@@ -336,6 +337,81 @@ namespace UnityEngine.Tests
             Assert.Same(mainGo, Selection.activeGameObject);
             status = DecodePrefabStageStatus(EditorGuiNativeBridge.ReadStatusBytesForTests());
             Assert.Equal("", status.StagePath);
+        }
+
+        static byte[] BuildModifyParentReq(string goId, byte parentMode, string parentId = null)
+        {
+            using var ms = new MemoryStream();
+            using (var w = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                w.Write(MagicOpReq);
+                WriteStr(w, goId);
+                w.Write((byte)0); // newName = None
+                w.Write((byte)0); // active = None
+                w.Write((byte)0); // tag = None
+                w.Write((byte)0); // layer = None
+                w.Write((byte)0); // isStatic = None
+                w.Write(parentMode);
+                if (parentMode == 2) WriteStr(w, parentId ?? "");
+                w.Write((byte)0); // worldStays = None
+                w.Write((byte)0); // siblingIdx = None
+                w.Write((byte)0); // undoName = None
+            }
+            return ms.ToArray();
+        }
+
+        [Fact]
+        public void PrefabStage_RejectsRootOrBoundaryReparentingAndReadOnlyModify()
+        {
+            var mainGo = new GameObject("MainTarget");
+            m_Made.Add(mainGo);
+            Selection.activeGameObject = mainGo;
+
+            // Open editable prefab stage.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditOpen, BuildOpenReq(PrefabPath))).Ok);
+            var stageRoot = Selection.activeGameObject;
+            Assert.NotNull(stageRoot);
+            Assert.Equal("StageHero", stageRoot.name);
+            Assert.True(stageRoot.transform.childCount >= 1);
+            var stageChild = stageRoot.transform.GetChild(0).gameObject;
+
+            // Unparenting a stage child to scene root is rejected.
+            var unparentResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpGameObjectModify, BuildModifyParentReq(stageChild.GetInstanceID().ToString(), parentMode: 1)));
+            Assert.False(unparentResp.Ok);
+            Assert.Equal("invalid_operation", unparentResp.ErrorCode);
+
+            // Reparenting the stage root under a main-scene object is rejected.
+            var reparentRootResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpGameObjectModify, BuildModifyParentReq(stageRoot.GetInstanceID().ToString(), parentMode: 2, mainGo.GetInstanceID().ToString())));
+            Assert.False(reparentRootResp.Ok);
+            Assert.Equal("invalid_operation", reparentRootResp.ErrorCode);
+
+            // Reparenting a stage child across the stage boundary into the main scene is rejected.
+            var crossSceneResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpGameObjectModify, BuildModifyParentReq(stageChild.GetInstanceID().ToString(), parentMode: 2, mainGo.GetInstanceID().ToString())));
+            Assert.False(crossSceneResp.Ok);
+            Assert.Equal("invalid_operation", crossSceneResp.ErrorCode);
+
+            // Switching directly from editable prefab -> read-only Model prefab preserves original main-scene return context.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditOpen, BuildOpenReq(ModelPath))).Ok);
+            var modelRoot = Selection.activeGameObject;
+            Assert.NotNull(modelRoot);
+            var roModifyResp = DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpGameObjectModify, BuildModifyParentReq(modelRoot.GetInstanceID().ToString(), parentMode: 0)));
+            Assert.False(roModifyResp.Ok);
+            Assert.Equal("read_only", roModifyResp.ErrorCode);
+
+            // Closing returns to the original mainGo selection even after switching stages.
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditClose)).Ok);
+            Assert.Same(mainGo, Selection.activeGameObject);
+
+            // A redundant close when no stage is open is a safe no-op and does not clobber a new selection.
+            var secondMain = new GameObject("SecondMain");
+            m_Made.Add(secondMain);
+            Selection.activeGameObject = secondMain;
+            Assert.True(DecodeOpResp(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpPrefabEditClose)).Ok);
+            Assert.Same(secondMain, Selection.activeGameObject);
         }
     }
 }

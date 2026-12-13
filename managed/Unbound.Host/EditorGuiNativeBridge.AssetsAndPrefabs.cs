@@ -29,7 +29,7 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         get
         {
-            if (s_GuiPrefabStageRoot == null) return false;
+            if (s_GuiPrefabStageRoot is null) return false;
             if (s_GuiPrefabStageRoot.m_Destroyed)
             {
                 CloseGuiPrefabStage(restoreContext: false);
@@ -73,11 +73,12 @@ public static unsafe partial class EditorGuiNativeBridge
         s_GuiPrefabStageHiddenRenderers.Clear();
     }
 
-    static void CloseGuiPrefabStage(bool restoreContext = false)
+    static void CloseGuiPrefabStage(bool restoreContext = false, bool preserveSavedContext = false)
     {
         RestorePrefabStageRenderers();
 
         var prev = s_GuiPrefabStageRoot;
+        bool hadStage = prev is not null;
         bool wasReadOnly = s_GuiPrefabStageReadOnly;
         var modelScene = s_GuiPrefabStageModelScene;
         s_GuiPrefabStageRoot = null;
@@ -86,7 +87,7 @@ public static unsafe partial class EditorGuiNativeBridge
         s_GuiPrefabStageDirty = false;
         s_GuiPrefabStageModelScene = default;
 
-        if (prev != null && !prev.m_Destroyed)
+        if (hadStage && !prev!.m_Destroyed)
         {
             try
             {
@@ -103,7 +104,7 @@ public static unsafe partial class EditorGuiNativeBridge
             catch (Exception e) { Debug.LogWarning($"Unbound: closing GUI model preview scene: {e.Message}"); }
         }
 
-        if (restoreContext)
+        if (restoreContext && hadStage)
         {
             if (s_GuiPrefabStageHasSavedCam)
             {
@@ -131,7 +132,7 @@ public static unsafe partial class EditorGuiNativeBridge
             }
             EditModeView.UpdatePivotFromSelection();
         }
-        if (restoreContext || prev == null)
+        if (!preserveSavedContext)
         {
             s_GuiPrefabStagePrevSelectionIds = null;
             s_GuiPrefabStageHasSavedCam = false;
@@ -268,6 +269,8 @@ public static unsafe partial class EditorGuiNativeBridge
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos), "gameObjectId");
         string assetPath = ValidateGuiAssetPath(ReadUtf8(req, ref pos), "assetPath");
         bool connect = ReadBool(req, ref pos);
+        if (connect && IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot connect a prefab instance inside a read-only Model Asset preview.");
         if (!assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
             throw new GuiOpError("invalid_argument", $"Prefab assetPath must end with '.prefab'.");
         EnsureGuiParentFolderExists(assetPath);
@@ -285,6 +288,8 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         RequireEditModeOp("prefab_unpack");
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot unpack prefabs inside a read-only Model Asset preview.");
         string modeStr = ReadUtf8(req, ref pos);
         if (!PrefabUtility.IsPartOfPrefabInstance(go))
             throw new GuiOpError("invalid_argument", $"GameObject '{go.name}' is not part of a prefab instance.");
@@ -436,6 +441,8 @@ public static unsafe partial class EditorGuiNativeBridge
         RequireEditModeOp("prefab_override_apply");
         RequireWritableProjectOp("prefab_override_apply");
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot apply prefab overrides inside a read-only Model Asset preview.");
         string? targetId = ReadOptStr(req, ref pos);
         string? propPath = ReadOptStr(req, ref pos);
         if (!PrefabUtility.IsPartOfPrefabInstance(go))
@@ -482,6 +489,8 @@ public static unsafe partial class EditorGuiNativeBridge
     {
         RequireEditModeOp("prefab_override_revert");
         var go = RequireGameObjectHandle(ReadUtf8(req, ref pos));
+        if (IsObjectInReadOnlyPrefabStage(go))
+            throw new GuiOpError("read_only", "Cannot revert prefab overrides inside a read-only Model Asset preview.");
         string? targetId = ReadOptStr(req, ref pos);
         string? propPath = ReadOptStr(req, ref pos);
         if (!PrefabUtility.IsPartOfPrefabInstance(go))
@@ -567,7 +576,7 @@ public static unsafe partial class EditorGuiNativeBridge
         }
         else
         {
-            CloseGuiPrefabStage(restoreContext: false);
+            CloseGuiPrefabStage(restoreContext: false, preserveSavedContext: true);
         }
 
         s_GuiPrefabStageRoot = root;

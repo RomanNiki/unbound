@@ -730,11 +730,11 @@ impl EditorBridge {
         label: impl Into<String>,
         refresh: RefreshFlags,
     ) {
-        let selection_seq = self.next_selection_seq(&command);
         let mut q = self
             .pending_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let selection_seq = self.next_selection_seq(&command);
         q.push_back(QueuedGuiCommand {
             command,
             label: label.into(),
@@ -756,11 +756,11 @@ impl EditorBridge {
     ) {
         let key = coalesce_key.into();
         let kind = command.kind_key();
-        let selection_seq = self.next_selection_seq(&command);
         let mut q = self
             .pending_commands
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let selection_seq = self.next_selection_seq(&command);
         for existing in q.iter_mut().rev() {
             if existing.coalesce_key.is_none() {
                 break;
@@ -770,8 +770,9 @@ impl EditorBridge {
             {
                 existing.command = command;
                 existing.refresh.merge(refresh);
-                if selection_seq.is_some() {
-                    existing.selection_seq = selection_seq;
+                if let Some(seq) = selection_seq {
+                    existing.selection_seq =
+                        Some(existing.selection_seq.map_or(seq, |p| p.max(seq)));
                 }
                 return;
             }

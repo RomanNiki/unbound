@@ -728,9 +728,23 @@ public static unsafe partial class EditorGuiNativeBridge
         string? undoName = ReadOptStr(req, ref pos);
 
         GameObject? newParent = null;
+        if (parentMode != 0 && HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null)
+        {
+            if (ReferenceEquals(go, s_GuiPrefabStageRoot))
+                throw new GuiOpError("invalid_operation", "Cannot reparent the Prefab Stage root object.");
+            if (parentMode == 1 && go.m_Scene == s_GuiPrefabStageRoot.m_Scene)
+                throw new GuiOpError("invalid_operation", "Cannot unparent objects to scene root inside Prefab Stage.");
+        }
         if (parentMode == 2)
         {
             newParent = RequireGameObjectHandle(parentId, "parentId");
+            if (IsObjectInReadOnlyPrefabStage(newParent))
+                throw new GuiOpError("read_only", "Cannot reparent objects inside a read-only Model Asset preview.");
+            if (HasActiveGuiPrefabStage && s_GuiPrefabStageRoot != null
+                && (go.m_Scene == s_GuiPrefabStageRoot.m_Scene) != (newParent.m_Scene == s_GuiPrefabStageRoot.m_Scene))
+            {
+                throw new GuiOpError("invalid_operation", "Cannot reparent objects across the Prefab Stage boundary.");
+            }
             if (newParent == go || newParent.transform.IsChildOf(go.transform))
                 throw new GuiOpError("invalid_argument", "Cannot parent a GameObject to itself or a descendant.");
         }

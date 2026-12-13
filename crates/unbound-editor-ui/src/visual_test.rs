@@ -2100,6 +2100,17 @@ fn inspector_parity_rect_transform_reorderable_list_and_builtins() {
     // 4. Prefab Stage Hierarchy + Inspector full workspace screenshot capture.
     if let Some(dir) = &capture_dir {
         let mut app = fixture();
+        app.state.scenes = vec![SceneTree {
+            name: "Player".into(),
+            path: "Assets/Prefabs/Player.prefab".into(),
+            is_active: true,
+            is_loaded: true,
+            roots: vec![node(
+                "Player",
+                vec![node("Model", vec![]), node("Rig", vec![])],
+            )],
+            ..Default::default()
+        }];
         app.bridge.shared().update_snapshot(|snap| {
             snap.phase = unbound_mcp::SessionPhase::Edit;
             snap.prefab_stage_asset_path = Some("Assets/Prefabs/Player.prefab".into());

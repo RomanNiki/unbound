@@ -773,6 +773,13 @@ pub fn draw_rect_transform_card(
         let reset_pos = [0.0, 0.0];
         let reset_size = [100.0, 100.0];
         let reset_piv = [0.5, 0.5];
+        bridge.send_command(
+            NativeGuiCommand::UndoBeginGroup {
+                name: "Reset RectTransform".into(),
+            },
+            "Begin Reset RectTransform",
+            RefreshFlags::NONE,
+        );
         for (path, v) in [
             ("m_AnchorMin", reset_min),
             ("m_AnchorMax", reset_max),
@@ -785,10 +792,10 @@ pub fn draw_rect_transform_card(
                     target_id: rect_comp_id.to_string(),
                     property_path: path.into(),
                     value: json!({ "x": v[0], "y": v[1] }),
-                    undo_group_name: Some("Reset RectTransform".into()),
+                    undo_group_name: None,
                 },
                 "Reset RectTransform",
-                RefreshFlags::new(false, true, false),
+                RefreshFlags::NONE,
             );
         }
         bridge.send_command(
@@ -800,10 +807,15 @@ pub fn draw_rect_transform_card(
                 euler_angles: None,
                 local_euler_angles: Some([0.0, 0.0, 0.0]),
                 local_scale: Some([1.0, 1.0, 1.0]),
-                undo_group_name: Some("Reset RectTransform".into()),
+                undo_group_name: None,
             },
             "Reset RectTransform",
             RefreshFlags::new(false, true, false),
+        );
+        bridge.send_command(
+            NativeGuiCommand::UndoEndGroup { collapse: true },
+            "End Reset RectTransform",
+            RefreshFlags::NONE,
         );
         if let Some(props) = state.inspected_component_props.get_mut(rect_comp_id) {
             set_vec2_prop(props, "m_AnchorMin", reset_min);
@@ -935,20 +947,55 @@ pub fn draw_rect_transform_card(
             }
         };
 
-    commit_rect_vec2(
-        "m_AnchoredPosition",
-        "Edit Anchored Position",
-        anchored_pos,
-        anchored_change,
-        state,
-    );
-    commit_rect_vec2(
-        "m_SizeDelta",
-        "Edit Size Delta",
-        size_delta,
-        size_change,
-        state,
-    );
+    if (anchored_change.changed || anchored_change.stopped)
+        && (size_change.changed || size_change.stopped)
+    {
+        if let Some(props) = state.inspected_component_props.get_mut(rect_comp_id) {
+            set_vec2_prop(props, "m_AnchoredPosition", anchored_pos);
+            set_vec2_prop(props, "m_SizeDelta", size_delta);
+        }
+        let pair_ch = anchored_change.merge(size_change);
+        let group_key = format!("rect::{rect_comp_id}::offsets");
+        let key_ap = format!("rect::{rect_comp_id}::m_AnchoredPosition");
+        let key_sd = format!("rect::{rect_comp_id}::m_SizeDelta");
+        property_drawers::commit_coalesced_pair(
+            &mut state.active_live_drag,
+            bridge,
+            &group_key,
+            "Edit RectTransform Offsets",
+            &key_ap,
+            NativeGuiCommand::PropertySet {
+                target_id: rect_comp_id.to_string(),
+                property_path: "m_AnchoredPosition".into(),
+                value: json!({ "x": anchored_pos[0], "y": anchored_pos[1] }),
+                undo_group_name: None,
+            },
+            &key_sd,
+            NativeGuiCommand::PropertySet {
+                target_id: rect_comp_id.to_string(),
+                property_path: "m_SizeDelta".into(),
+                value: json!({ "x": size_delta[0], "y": size_delta[1] }),
+                undo_group_name: None,
+            },
+            pair_ch,
+            RefreshFlags::new(false, true, false),
+        );
+    } else {
+        commit_rect_vec2(
+            "m_AnchoredPosition",
+            "Edit Anchored Position",
+            anchored_pos,
+            anchored_change,
+            state,
+        );
+        commit_rect_vec2(
+            "m_SizeDelta",
+            "Edit Size Delta",
+            size_delta,
+            size_change,
+            state,
+        );
+    }
     commit_rect_vec2(
         "m_AnchorMin",
         "Edit Anchor Min",
@@ -1073,9 +1120,21 @@ impl<'a> BuiltinCtx<'a> {
         props.iter().position(|p| p.name == name)
     }
 
-    fn mark_hidden(&mut self, props: &[SerializedProp], names: &[&str]) {
+    fn mark_internal_hidden(&mut self, props: &[SerializedProp], names: &[&str]) {
         for (i, p) in props.iter().enumerate() {
             if names.contains(&p.name.as_str()) {
+                self.consumed[i] = true;
+            }
+        }
+    }
+
+    /// Marks mode-irrelevant fields hidden unless they carry an active Prefab Override so
+    /// overridden properties are never silently concealed from the user.
+    fn mark_hidden(&mut self, props: &[SerializedProp], names: &[&str]) {
+        for (i, p) in props.iter().enumerate() {
+            if names.contains(&p.name.as_str())
+                && !property_drawers::is_path_overridden(self.overridden, &p.property_path)
+            {
                 self.consumed[i] = true;
             }
         }
@@ -1263,18 +1322,51 @@ fn prop_enum_name<'a>(props: &'a [SerializedProp], name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-fn prop_enum_index(props: &[SerializedProp], name: &str) -> i64 {
-    props
-        .iter()
-        .find(|p| p.name == name)
-        .and_then(|p| {
-            p.value
-                .get("index")
-                .and_then(|v| v.as_i64())
-                .or_else(|| p.value.get("value").and_then(|v| v.as_i64()))
-                .or_else(|| p.value.as_i64())
-        })
-        .unwrap_or(0)
+fn prop_enum_index(props: &[SerializedProp], name: &str) -> Option<i64> {
+    props.iter().find(|p| p.name == name).and_then(|p| {
+        p.value
+            .get("index")
+            .and_then(|v| v.as_i64())
+            .or_else(|| p.value.get("value").and_then(|v| v.as_i64()))
+            .or_else(|| p.value.as_i64())
+    })
+}
+
+fn enum_matches(
+    props: &[SerializedProp],
+    prop_name: &str,
+    expected_name: &str,
+    expected_idx: i64,
+) -> bool {
+    let name = prop_enum_name(props, prop_name);
+    if !name.is_empty() {
+        name.eq_ignore_ascii_case(expected_name)
+    } else {
+        prop_enum_index(props, prop_name).unwrap_or(0) == expected_idx
+    }
+}
+
+fn resolve_builtin_short_name(comp_type: &str) -> Option<&'static str> {
+    match comp_type {
+        "UnityEngine.Camera" | "Camera" => Some("Camera"),
+        "UnityEngine.Light" | "Light" => Some("Light"),
+        "UnityEngine.MeshFilter" | "MeshFilter" => Some("MeshFilter"),
+        "UnityEngine.MeshRenderer" | "MeshRenderer" => Some("MeshRenderer"),
+        "UnityEngine.SkinnedMeshRenderer" | "SkinnedMeshRenderer" => Some("SkinnedMeshRenderer"),
+        "UnityEngine.Canvas" | "Canvas" => Some("Canvas"),
+        "UnityEngine.UI.CanvasScaler" | "CanvasScaler" => Some("CanvasScaler"),
+        "UnityEngine.UI.Image" | "Image" => Some("Image"),
+        "UnityEngine.UI.RawImage" | "RawImage" => Some("RawImage"),
+        "UnityEngine.BoxCollider" | "BoxCollider" => Some("BoxCollider"),
+        "UnityEngine.SphereCollider" | "SphereCollider" => Some("SphereCollider"),
+        "UnityEngine.CapsuleCollider" | "CapsuleCollider" => Some("CapsuleCollider"),
+        "UnityEngine.MeshCollider" | "MeshCollider" => Some("MeshCollider"),
+        "UnityEngine.Rigidbody" | "Rigidbody" => Some("Rigidbody"),
+        "UnityEngine.AudioSource" | "AudioSource" => Some("AudioSource"),
+        "UnityEngine.SpriteRenderer" | "SpriteRenderer" => Some("SpriteRenderer"),
+        "UnityEngine.Animator" | "Animator" => Some("Animator"),
+        _ => None,
+    }
 }
 
 fn prop_bool(props: &[SerializedProp], name: &str) -> bool {
@@ -1300,29 +1392,9 @@ pub fn try_draw_builtin_component_body(
     active_live_drag: &mut Option<LiveDragUndoState>,
     bridge: &EditorBridge,
 ) -> bool {
-    let short = comp_type.rsplit('.').next().unwrap_or(comp_type);
-    if !matches!(
-        short,
-        "Camera"
-            | "Light"
-            | "MeshFilter"
-            | "MeshRenderer"
-            | "SkinnedMeshRenderer"
-            | "Canvas"
-            | "CanvasScaler"
-            | "Image"
-            | "RawImage"
-            | "BoxCollider"
-            | "SphereCollider"
-            | "CapsuleCollider"
-            | "MeshCollider"
-            | "Rigidbody"
-            | "AudioSource"
-            | "SpriteRenderer"
-            | "Animator"
-    ) {
+    let Some(short) = resolve_builtin_short_name(comp_type) else {
         return false;
-    }
+    };
 
     let mut ctx = BuiltinCtx::new(
         theme,
@@ -1334,7 +1406,7 @@ pub fn try_draw_builtin_component_body(
         bridge,
         props.len(),
     );
-    ctx.mark_hidden(props, &["m_Enabled", "m_GameObject", "m_Script"]);
+    ctx.mark_internal_hidden(props, &["m_Enabled", "m_GameObject", "m_Script"]);
 
     match short {
         "Camera" => draw_camera_body(ui, props, &mut ctx),
@@ -1505,11 +1577,9 @@ fn draw_camera_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Builtin
 }
 
 fn draw_light_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
-    let type_name = prop_enum_name(props, "m_Type").to_string();
-    let type_idx = prop_enum_index(props, "m_Type");
-    let is_spot = type_name.eq_ignore_ascii_case("Spot") || type_idx == 0;
-    let is_dir = type_name.eq_ignore_ascii_case("Directional") || type_idx == 1;
-    let is_point = type_name.eq_ignore_ascii_case("Point") || type_idx == 2;
+    let is_spot = enum_matches(props, "m_Type", "Spot", 0);
+    let is_dir = enum_matches(props, "m_Type", "Directional", 1);
+    let is_point = enum_matches(props, "m_Type", "Point", 2);
 
     ctx.draw(ui, props, "m_Type", Some("Type"));
     if is_spot || is_point {
@@ -1615,15 +1685,14 @@ fn draw_mesh_renderer_body(
 }
 
 fn draw_canvas_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
-    let mode_name = prop_enum_name(props, "m_RenderMode").to_string();
-    let mode_idx = prop_enum_index(props, "m_RenderMode");
-    let is_overlay = mode_name.eq_ignore_ascii_case("ScreenSpaceOverlay") || mode_idx == 0;
-    let is_cam = mode_name.eq_ignore_ascii_case("ScreenSpaceCamera") || mode_idx == 1;
-    let is_world = mode_name.eq_ignore_ascii_case("WorldSpace") || mode_idx == 2;
+    let is_overlay = enum_matches(props, "m_RenderMode", "ScreenSpaceOverlay", 0);
+    let is_cam = enum_matches(props, "m_RenderMode", "ScreenSpaceCamera", 1);
+    let is_world = enum_matches(props, "m_RenderMode", "WorldSpace", 2);
 
     ctx.draw(ui, props, "m_RenderMode", Some("Render Mode"));
     if is_overlay {
         ctx.draw(ui, props, "m_PixelPerfect", Some("Pixel Perfect"));
+        ctx.draw(ui, props, "m_OverrideSorting", Some("Override Sorting"));
         ctx.draw(ui, props, "m_SortingOrder", Some("Sort Order"));
         ctx.draw(ui, props, "m_TargetDisplay", Some("Target Display"));
         ctx.mark_hidden(props, &["m_Camera", "m_PlaneDistance", "m_SortingLayerID"]);
@@ -1631,11 +1700,13 @@ fn draw_canvas_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Builtin
         ctx.draw(ui, props, "m_PixelPerfect", Some("Pixel Perfect"));
         ctx.draw(ui, props, "m_Camera", Some("Render Camera"));
         ctx.draw(ui, props, "m_PlaneDistance", Some("Plane Distance"));
+        ctx.draw(ui, props, "m_OverrideSorting", Some("Override Sorting"));
         ctx.draw(ui, props, "m_SortingLayerID", Some("Sorting Layer"));
         ctx.draw(ui, props, "m_SortingOrder", Some("Order in Layer"));
         ctx.mark_hidden(props, &["m_TargetDisplay"]);
     } else if is_world {
         ctx.draw(ui, props, "m_Camera", Some("Event Camera"));
+        ctx.draw(ui, props, "m_OverrideSorting", Some("Override Sorting"));
         ctx.draw(ui, props, "m_SortingLayerID", Some("Sorting Layer"));
         ctx.draw(ui, props, "m_SortingOrder", Some("Order in Layer"));
         ctx.mark_hidden(
@@ -1649,16 +1720,13 @@ fn draw_canvas_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Builtin
         "m_AdditionalShaderChannelsFlag",
         Some("Additional Shader Channels"),
     );
-    ctx.mark_hidden(props, &["m_OverrideSorting"]);
     ctx.draw_remaining(ui, props);
 }
 
 fn draw_canvas_scaler_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
-    let mode_idx = prop_enum_index(props, "m_UiScaleMode");
-    let mode_name = prop_enum_name(props, "m_UiScaleMode").to_string();
-    let is_const_px = mode_name.eq_ignore_ascii_case("ConstantPixelSize") || mode_idx == 0;
-    let is_scale_screen = mode_name.eq_ignore_ascii_case("ScaleWithScreenSize") || mode_idx == 1;
-    let is_const_phys = mode_name.eq_ignore_ascii_case("ConstantPhysicalSize") || mode_idx == 2;
+    let is_const_px = enum_matches(props, "m_UiScaleMode", "ConstantPixelSize", 0);
+    let is_scale_screen = enum_matches(props, "m_UiScaleMode", "ScaleWithScreenSize", 1);
+    let is_const_phys = enum_matches(props, "m_UiScaleMode", "ConstantPhysicalSize", 2);
 
     ctx.draw(ui, props, "m_UiScaleMode", Some("UI Scale Mode"));
     if is_const_px {
@@ -1681,9 +1749,9 @@ fn draw_canvas_scaler_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut 
             "m_ReferenceResolution",
             Some("Reference Resolution"),
         );
-        let match_mode = prop_enum_index(props, "m_ScreenMatchMode");
+        let is_match_wh = enum_matches(props, "m_ScreenMatchMode", "MatchWidthOrHeight", 0);
         ctx.draw(ui, props, "m_ScreenMatchMode", Some("Screen Match Mode"));
-        if match_mode == 0 {
+        if is_match_wh {
             ctx.draw_float_slider(ui, props, "m_MatchWidthOrHeight", "Match", 0.0..=1.0);
         } else {
             ctx.mark_hidden(props, &["m_MatchWidthOrHeight"]);
@@ -1745,14 +1813,10 @@ fn draw_image_body(
     if is_raw {
         ctx.draw(ui, props, "m_UVRect", Some("UV Rect"));
     } else {
-        let img_type_idx = prop_enum_index(props, "m_Type");
-        let img_type_name = prop_enum_name(props, "m_Type").to_string();
-        let is_simple = img_type_name.eq_ignore_ascii_case("Simple") || img_type_idx == 0;
-        let is_sliced_or_tiled = img_type_name.eq_ignore_ascii_case("Sliced")
-            || img_type_name.eq_ignore_ascii_case("Tiled")
-            || img_type_idx == 1
-            || img_type_idx == 2;
-        let is_filled = img_type_name.eq_ignore_ascii_case("Filled") || img_type_idx == 3;
+        let is_simple = enum_matches(props, "m_Type", "Simple", 0);
+        let is_sliced_or_tiled =
+            enum_matches(props, "m_Type", "Sliced", 1) || enum_matches(props, "m_Type", "Tiled", 2);
+        let is_filled = enum_matches(props, "m_Type", "Filled", 3);
 
         ctx.draw(ui, props, "m_Type", Some("Image Type"));
         if is_sliced_or_tiled {
@@ -1794,47 +1858,46 @@ fn draw_image_body(
                 ],
             );
         }
+    }
 
-        // Unity's "Set Native Size" button on Image when a Sprite is assigned.
-        let has_sprite = props.iter().any(|p| {
-            p.name == "m_Sprite"
-                && p.value
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.is_empty())
+    // Unity's "Set Native Size" button on Image (when Sprite assigned) and RawImage (when Texture assigned).
+    let asset_prop_name = if is_raw { "m_Texture" } else { "m_Sprite" };
+    let has_media = props.iter().any(|p| {
+        p.name == asset_prop_name
+            && p.value
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+    });
+    if has_media {
+        widgets::property_row(ui, ctx.theme, "", false, |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Set Native Size")
+                            .size(FIELD_FONT)
+                            .color(ctx.theme.text),
+                    )
+                    .fill(ctx.theme.elevated)
+                    .stroke(Stroke::new(1.0, ctx.theme.border))
+                    .corner_radius(ctx.theme.small_radius()),
+                )
+                .on_hover_text("Reset RectTransform size to the native pixel dimensions")
+                .clicked()
+                && let PropTarget::Component { comp_id, .. } = ctx.target
+            {
+                ctx.bridge.send_command(
+                    NativeGuiCommand::PropertySet {
+                        target_id: comp_id.to_string(),
+                        property_path: "__SetNativeSize".into(),
+                        value: Value::Null,
+                        undo_group_name: Some("Set Native Size".into()),
+                    },
+                    "Set Native Size",
+                    RefreshFlags::new(false, true, false),
+                );
+            }
         });
-        if has_sprite {
-            widgets::property_row(ui, ctx.theme, "", false, |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Set Native Size")
-                                .size(FIELD_FONT)
-                                .color(ctx.theme.text),
-                        )
-                        .fill(ctx.theme.elevated)
-                        .stroke(Stroke::new(1.0, ctx.theme.border))
-                        .corner_radius(ctx.theme.small_radius()),
-                    )
-                    .on_hover_text(
-                        "Reset RectTransform size to the Sprite's native pixel dimensions",
-                    )
-                    .clicked()
-                    && let PropTarget::Component { comp_id, .. } = ctx.target
-                {
-                    ctx.bridge.send_command(
-                        NativeGuiCommand::PropertySet {
-                            target_id: comp_id.to_string(),
-                            property_path: "__SetNativeSize".into(),
-                            value: Value::Null,
-                            undo_group_name: Some("Set Native Size".into()),
-                        },
-                        "Set Native Size",
-                        RefreshFlags::new(false, true, false),
-                    );
-                }
-            });
-        }
     }
     ctx.draw_remaining(ui, props);
 }
@@ -2074,9 +2137,9 @@ fn draw_sprite_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
         }
     }
 
-    let draw_mode = prop_enum_index(props, "m_DrawMode");
+    let is_simple_draw = enum_matches(props, "m_DrawMode", "Simple", 0);
     ctx.draw(ui, props, "m_DrawMode", Some("Draw Mode"));
-    if draw_mode != 0 {
+    if !is_simple_draw {
         ctx.draw(ui, props, "m_Size", Some("Size"));
     } else {
         ctx.mark_hidden(props, &["m_Size"]);
@@ -2142,5 +2205,20 @@ mod tests {
                 "bottom mismatch: {b2} vs {bottom}"
             );
         }
+    }
+
+    #[test]
+    fn builtin_type_matcher_does_not_hijack_user_namespaced_scripts() {
+        assert_eq!(
+            resolve_builtin_short_name("UnityEngine.Camera"),
+            Some("Camera")
+        );
+        assert_eq!(
+            resolve_builtin_short_name("UnityEngine.UI.Image"),
+            Some("Image")
+        );
+        assert_eq!(resolve_builtin_short_name("MyGame.Camera"), None);
+        assert_eq!(resolve_builtin_short_name("MyGame.UI.Image"), None);
+        assert_eq!(resolve_builtin_short_name("ThirdParty.Light"), None);
     }
 }
