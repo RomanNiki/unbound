@@ -519,5 +519,113 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = prevHandler;
             }
         }
+
+        [Fact]
+        public void MainViewOpen_DefersWindowBackendAndLeavesClickDetectorUninitializedUntilAccessed()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
+            var editorDispatcherField = typeof(EventDispatcher).GetField("s_EditorEventDispatcher", BindingFlags.Static | BindingFlags.NonPublic);
+            var clickTimeProp = typeof(ClickDetector).GetProperty("s_DoubleClickTime", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            var rootField = typeof(Toolbar).GetField("m_Root", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(mainField);
+            Assert.NotNull(editorDispatcherField);
+            Assert.NotNull(clickTimeProp);
+            Assert.NotNull(rootField);
+
+            var prevMain = (MainView)mainField.GetValue(null);
+            var existingToolbar = Toolbar.get;
+            var prevDispatcher = editorDispatcherField.GetValue(null);
+            int prevClickTime = (int)clickTimeProp.GetValue(null);
+            MainView openedMain = null;
+            Toolbar openedToolbar = null;
+            try
+            {
+                mainField.SetValue(null, null);
+                EventDispatcher.ClearEditorDispatcher();
+                clickTimeProp.SetValue(null, -1);
+
+                MainView.Open();
+                openedMain = (MainView)mainField.GetValue(null);
+                openedToolbar = Toolbar.get;
+                Assert.NotNull(openedMain);
+                Assert.NotNull(openedToolbar);
+
+                // Startup MainView.Open() must not construct EventDispatcher or ClickDetector eagerly.
+                Assert.Null(editorDispatcherField.GetValue(null));
+                Assert.Equal(-1, (int)clickTimeProp.GetValue(null));
+
+                // Mutating GUIView properties before backend access keeps initialization deferred.
+                openedToolbar.resetPanelRenderingOnAssetChange = false;
+                Assert.Null(editorDispatcherField.GetValue(null));
+                Assert.Equal(-1, (int)clickTimeProp.GetValue(null));
+
+                var toolbarRoot = Assert.IsType<VisualElement>(rootField.GetValue(openedToolbar));
+                Assert.Null(toolbarRoot.parent);
+
+                // First read of windowBackend realizes DefaultWindowBackend, attaches m_Root, and syncs state.
+                var backend = Assert.IsType<UnityEditor.UIElements.DefaultWindowBackend>(openedToolbar.windowBackend);
+                Assert.NotNull(backend.panel);
+                Assert.False(backend.panel.resetPanelRenderingOnAssetChange);
+                Assert.Same(backend.visualTree, toolbarRoot.parent);
+                Assert.NotNull(editorDispatcherField.GetValue(null));
+                Assert.True((int)clickTimeProp.GetValue(null) > 0);
+            }
+            finally
+            {
+                mainField.SetValue(null, prevMain);
+                Toolbar.get = existingToolbar;
+                if (openedToolbar != null && !ReferenceEquals(openedToolbar, existingToolbar))
+                    Object.DestroyImmediate(openedToolbar, true);
+                if (openedMain != null) Object.DestroyImmediate(openedMain, true);
+                editorDispatcherField.SetValue(null, prevDispatcher);
+                clickTimeProp.SetValue(null, prevClickTime);
+            }
+        }
+
+        [Fact]
+        public void UIElementsRuntimeUtility_ClearDomainState_SkipsRuntimeDispatcherWhenUninitialized_AndResetsCaptureWhenInitialized()
+        {
+            var clickTimeProp = typeof(ClickDetector).GetProperty("s_DoubleClickTime", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            Assert.NotNull(clickTimeProp);
+
+            bool prevInitialized = UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized;
+            int prevClickTime = (int)clickTimeProp.GetValue(null);
+            try
+            {
+                // When no RuntimePanel has been created, ClearDomainState must not initialize
+                // RuntimePanel.s_EventDispatcher or ClickDetector.s_DoubleClickTime.
+                UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized = false;
+                clickTimeProp.SetValue(null, -1);
+                UIElementsRuntimeUtility.ClearDomainState(null);
+                Assert.False(UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized);
+                Assert.Equal(-1, (int)clickTimeProp.GetValue(null));
+
+                // When a RuntimePanel exists and holds pointer capture, ClearDomainState clears it.
+                var owner = ScriptableObject.CreateInstance<PanelSettings>();
+                try
+                {
+                    var panel = UIElementsRuntimeUtility.FindOrCreateRuntimePanel(owner, RuntimePanel.Create);
+                    Assert.True(UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized);
+                    var target = new VisualElement();
+                    panel.visualTree.Add(target);
+                    target.CapturePointer(PointerId.mousePointerId);
+                    panel.ProcessPointerCapture(PointerId.mousePointerId);
+                    Assert.Same(target, panel.GetCapturingElement(PointerId.mousePointerId));
+
+                    UIElementsRuntimeUtility.ClearDomainState(null);
+                    Assert.Null(RuntimePanel.s_EventDispatcher.m_UaPointerState.GetCapturingElement(PointerId.mousePointerId));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(owner);
+                }
+            }
+            finally
+            {
+                if (prevInitialized) UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized = true;
+                clickTimeProp.SetValue(null, prevClickTime);
+            }
+        }
     }
 }

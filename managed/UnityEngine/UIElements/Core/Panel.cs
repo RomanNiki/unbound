@@ -887,7 +887,16 @@ namespace UnityEngine.UIElements
 
     internal partial class RuntimePanel : BaseRuntimePanel, IRuntimePanel, IPanel, IDisposable
     {
-        internal static readonly EventDispatcher s_EventDispatcher = EventDispatcher.CreateDefault();
+        internal static readonly EventDispatcher s_EventDispatcher;
+
+        // Explicit static constructor disables beforefieldinit and records initialization on
+        // UIElementsRuntimeUtility so domain-reload teardown can reset pointer capture only when
+        // RuntimePanel has actually been used (avoiding eager ClickDetector initialization).
+        static RuntimePanel()
+        {
+            s_EventDispatcher = EventDispatcher.CreateDefault();
+            UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized = true;
+        }
         readonly PanelSettings m_PanelSettings;
 
         public PanelSettings panelSettings => m_PanelSettings;
@@ -896,6 +905,7 @@ namespace UnityEngine.UIElements
 
         RuntimePanel(ScriptableObject ownerObject) : base(ownerObject, s_EventDispatcher)
         {
+            UIElementsRuntimeUtility.s_RuntimeDispatcherInitialized = true;
             focusController = new FocusController(new VisualElementFocusRing(visualTree));
             m_PanelSettings = ownerObject as PanelSettings;
             name = m_PanelSettings != null ? m_PanelSettings.name : "RuntimePanel";

@@ -301,7 +301,8 @@ namespace UnityEditor
         int m_AntiAliasing;
         bool m_ResetPanelRenderingOnAssetChange;
         bool m_AutoRepaintOnSceneChange;
-        IWindowBackend m_WindowBackend;
+        protected IWindowBackend m_WindowBackend;
+        bool m_DeferWindowBackend;
 
         internal static event Action<GUIView> positionChanged;
 
@@ -315,6 +316,10 @@ namespace UnityEditor
         }
 
         internal void SetEventInterestsInternal(EventInterests value) => m_EventInterests = value;
+
+        internal void DeferWindowBackend() => m_DeferWindowBackend = true;
+
+        protected virtual void OnDeferredWindowBackendCreated() { }
 
         Vector2 IWindowModel.size => position.size;
         Action IWindowModel.onGUIHandler => OldOnGUI;
@@ -343,6 +348,12 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.GUIView.windowBackend");
                     return default;
                 }
+                if (m_WindowBackend == null && m_DeferWindowBackend)
+                {
+                    m_DeferWindowBackend = false;
+                    windowBackend = EditorWindowBackendManager.GetBackend(this);
+                    OnDeferredWindowBackendCreated();
+                }
                 return m_WindowBackend;
             }
             [Unbound.ImplementedIn("6000.0")]
@@ -353,11 +364,12 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.GUIView.windowBackend");
                     return;
                 }
+                m_DeferWindowBackend = false;
                 if (m_WindowBackend != null)
                     m_WindowBackend.OnDestroy(this);
                 m_WindowBackend = value;
                 m_WindowBackend?.OnCreate(this);
-                windowBackend?.SizeChanged();
+                m_WindowBackend?.SizeChanged();
             }
         }
 
@@ -388,7 +400,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests = value;
-                windowBackend?.EventInterestsChanged();
+                m_WindowBackend?.EventInterestsChanged();
             }
         }
 
@@ -413,7 +425,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests.wantsMouseMove = value;
-                windowBackend?.EventInterestsChanged();
+                m_WindowBackend?.EventInterestsChanged();
                 Stubs.Ignored("UnityEditor.GUIView.wantsMouseMove.native", "GUIView has no native view; Internal_SetWantsMouseMove is not called");
             }
         }
@@ -439,7 +451,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests.wantsMouseEnterLeaveWindow = value;
-                windowBackend?.EventInterestsChanged();
+                m_WindowBackend?.EventInterestsChanged();
                 Stubs.Ignored("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native", "GUIView has no native view; Internal_SetWantsMouseEnterLeaveWindow is not called");
             }
         }
@@ -565,7 +577,7 @@ namespace UnityEditor
                 if (m_ResetPanelRenderingOnAssetChange != value)
                 {
                     m_ResetPanelRenderingOnAssetChange = value;
-                    windowBackend?.ResetPanelRenderingOnAssetChangeChanged();
+                    m_WindowBackend?.ResetPanelRenderingOnAssetChangeChanged();
                 }
             }
         }
@@ -620,7 +632,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.GUIView.OnBackingScaleFactorChanged");
                 return;
             }
-            windowBackend?.OnBackingScaleFactorChanged();
+            m_WindowBackend?.OnBackingScaleFactorChanged();
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -635,7 +647,7 @@ namespace UnityEditor
             base.SetPosition(newPos);
             if (windowPosition != oldWin)
             {
-                windowBackend?.SizeChanged();
+                m_WindowBackend?.SizeChanged();
                 positionChanged?.Invoke(this);
                 Stubs.Ignored("UnityEditor.GUIView.SetPosition.native", "GUIView.SetPosition does not call native Internal_SetPosition or Repaint");
             }
@@ -1085,7 +1097,7 @@ namespace UnityEditor
                 s_Main.AttachChildInternal(toolbar, 0);
                 Toolbar.get = toolbar;
                 if (Compat.DefaultConstructorStateMeasured)
-                    toolbar.windowBackend = EditorWindowBackendManager.GetBackend(toolbar);
+                    toolbar.DeferWindowBackend();
             }
             Toolbar.get.CreateContents();
         }
@@ -1182,13 +1194,19 @@ namespace UnityEditor
             CreateContents(document);
         }
 
+        protected override void OnDeferredWindowBackendCreated()
+        {
+            if (m_Root != null && m_Root.parent == null && m_WindowBackend?.visualTree is VisualElement visualElement)
+                visualElement.Add(m_Root);
+        }
+
         /// <summary>The root container, holding a clone of <paramref name="document"/> (none without one)
         /// with the toolbar's style sheets.</summary>
         internal void CreateContents(VisualTreeAsset document)
         {
             m_Root?.RemoveFromHierarchy();
             m_Root = CreateRoot();
-            if (Compat.DefaultConstructorStateMeasured && windowBackend?.visualTree is VisualElement visualElement)
+            if (Compat.DefaultConstructorStateMeasured && m_WindowBackend?.visualTree is VisualElement visualElement)
                 visualElement.Add(m_Root);
             var contents = new VisualElement();
             contents.style.flexGrow = 1f;
@@ -1247,6 +1265,7 @@ namespace UnityEditor.UIElements
             {
                 m_Panel.visualTree.SetSize(m_Model.size);
                 m_Panel.IMGUIEventInterests = m_Model.eventInterests;
+                m_Panel.resetPanelRenderingOnAssetChange = m_Model.resetPanelRenderingOnAssetChange;
             }
             imguiContainer = new IMGUIContainer(m_Model?.onGUIHandler)
             {

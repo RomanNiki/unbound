@@ -57,6 +57,12 @@ namespace UnityEngine.UIElements
             }
         }
 
+        internal static bool s_RuntimeDispatcherInitialized;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void ResetRuntimeEventDispatcher() =>
+            RuntimePanel.s_EventDispatcher?.m_UaPointerState?.Reset();
+
         internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (s_Panels.Count > 0)
@@ -87,7 +93,8 @@ namespace UnityEngine.UIElements
                 && (oldContext == null || Unbound.Runtime.GameDomain.BelongsTo(activeEventSystem.GetType(), oldContext)))
                 activeEventSystem = null;
             s_DefaultEventSystem?.Reset();
-            RuntimePanel.s_EventDispatcher?.m_UaPointerState?.Reset();
+            if (s_RuntimeDispatcherInitialized)
+                ResetRuntimeEventDispatcher();
         }
 
         public static void RegisterPlayerloopCallback() => UaRuntimeHooks.Install();
