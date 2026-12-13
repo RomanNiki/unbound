@@ -269,4 +269,101 @@ public class CompilerRetentionTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void PluginMtimeRewriteWithIdenticalBytesKeepsCompileCacheHitAndRealChangeRecompiles()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var bclRefs = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);
+
+            // Emit a real precompiled plugin DLL to act as an auto-referenced plugin.
+            string CompilePlugin(string sourceCode, string outputPath)
+            {
+                var pluginReq = new CompileRequest
+                {
+                    CacheDir = Path.Combine(root, "plugin-build-cache"),
+                    LanguageVersion = "latest",
+                };
+                pluginReq.BclReferences.AddRange(bclRefs);
+                var pluginSrc = Path.Combine(root, "PluginSrc.cs");
+                File.WriteAllText(pluginSrc, sourceCode);
+                pluginReq.Assemblies.Add(new AssemblySpec { Name = "SamplePlugin", Sources = { pluginSrc } });
+                var res = new CompilerService().Compile(pluginReq);
+                Assert.Equal(0, res.Failed);
+                File.Copy(res.Assemblies[0].Dll!, outputPath, overwrite: true);
+                return outputPath;
+            }
+
+            var pluginDir = Path.Combine(root, "Plugins");
+            Directory.CreateDirectory(pluginDir);
+            var pluginDll = CompilePlugin(
+                "public static class SamplePluginApi { public const int Version = 1; }",
+                Path.Combine(pluginDir, "SamplePlugin.dll"));
+
+            var libSrc = Path.Combine(root, "Lib.cs");
+            var appSrc = Path.Combine(root, "App.cs");
+            File.WriteAllText(libSrc, "public static class Lib { public static int V() => SamplePluginApi.Version; }");
+            File.WriteAllText(appSrc, "#if FEATURE_X\npublic static class App { public static int V() => Lib.V() + 100; }\n#else\npublic static class App { public static int V() => Lib.V() + 1; }\n#endif\n");
+
+            CompileRequest MakeRequest(params string[] defines)
+            {
+                var req = new CompileRequest
+                {
+                    CacheDir = Path.Combine(root, "cache"),
+                    LanguageVersion = "latest",
+                };
+                req.BclReferences.AddRange(bclRefs);
+                var libSpec = new AssemblySpec { Name = "Lib", Sources = { libSrc }, Plugins = { pluginDll } };
+                var appSpec = new AssemblySpec { Name = "App", Sources = { appSrc }, References = { "Lib" }, Plugins = { pluginDll } };
+                libSpec.Defines.AddRange(defines);
+                appSpec.Defines.AddRange(defines);
+                req.Assemblies.Add(libSpec);
+                req.Assemblies.Add(appSpec);
+                return req;
+            }
+
+            var cold = new CompilerService().Compile(MakeRequest());
+            Assert.Equal(2, cold.Compiled);
+            Assert.Equal(0, cold.Cached);
+            Assert.Equal(0, cold.Failed);
+
+            // Rewrite the plugin DLL with identical bytes and a fresh mtime (as an installer
+            // script re-extracting bundled plugin DLLs during startup does): warm boot must hit
+            // the cache for all dependent assemblies with zero recompiles.
+            var identicalBytes = File.ReadAllBytes(pluginDll);
+            File.WriteAllBytes(pluginDll, identicalBytes);
+            File.SetLastWriteTimeUtc(pluginDll, DateTime.UtcNow.AddSeconds(5));
+            var afterIdenticalRewrite = new CompilerService().Compile(MakeRequest());
+            Assert.Equal(0, afterIdenticalRewrite.Compiled);
+            Assert.Equal(2, afterIdenticalRewrite.Cached);
+            Assert.Equal(0, afterIdenticalRewrite.Failed);
+
+            // Negative control 1: modifying the plugin DLL's actual bytes (even with identical
+            // mtime inside the racy window) must invalidate and recompile dependent assemblies.
+            var fixedStamp = DateTime.UtcNow;
+            CompilePlugin(
+                "public static class SamplePluginApi { public const int Version = 2; }",
+                pluginDll);
+            File.SetLastWriteTimeUtc(pluginDll, fixedStamp);
+            var afterPluginChange = new CompilerService().Compile(MakeRequest());
+            Assert.Equal(2, afterPluginChange.Compiled);
+            Assert.Equal(0, afterPluginChange.Cached);
+            Assert.Equal(0, afterPluginChange.Failed);
+
+            // Negative control 2: toggling an evaluated #if define must still recompile the
+            // affected assembly while leaving the unaffected assembly cached.
+            var afterDefineChange = new CompilerService().Compile(MakeRequest("FEATURE_X"));
+            Assert.Equal(1, afterDefineChange.Compiled);
+            Assert.Equal(1, afterDefineChange.Cached);
+            Assert.Equal(0, afterDefineChange.Failed);
+            Assert.Equal("compiled", afterDefineChange.Assemblies.Single(a => a.Name == "App").Status);
+            Assert.Equal("cached", afterDefineChange.Assemblies.Single(a => a.Name == "Lib").Status);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

@@ -111,13 +111,25 @@ internal sealed class FileHashCache
         return (info.FullName, info.LastWriteTimeUtc.Ticks, info.Length, true);
     }
 
-    /// <summary>Returns the memoized <c>path:ticks:length</c> identity string for this compile run.</summary>
+    /// <summary>Returns the memoized content-addressed <c>path=sha256</c> identity string for this
+    /// compile run (reusing the persisted stamp-validated SHA-256 cache when unchanged so mtime-only
+    /// rewrites of identical reference, plugin, or analyzer DLLs never invalidate compilation keys).</summary>
     internal string GetFileIdentity(string path)
     {
-        return _identities.GetOrAdd(path, static p =>
+        return _identities.GetOrAdd(path, p =>
         {
-            var (_, ticks, length, _) = StatTarget(p);
-            return $"{p}:{ticks}:{length}";
+            var (resolved, ticks, length, exists) = StatTarget(p);
+            if (!exists)
+                return $"{p}:missing";
+            try
+            {
+                var hash = GetHashWithStamp(resolved, p, ticks, length, out _);
+                return $"{p}={hash}";
+            }
+            catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
+            {
+                return $"{p}:missing";
+            }
         });
     }
 

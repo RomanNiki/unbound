@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-12";
+    const string FormatVersion = "unbound-compiler-13";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -172,6 +172,8 @@ public sealed partial class CompilerService
                 return sourcesDir;
             }, LazyThreadSafetyMode.ExecutionAndPublication);
 
+            PrewarmFileIdentities(request, hashCache);
+
             BclIdentitiesBlock = JoinIdentities(request.BclReferences, hashCache);
             NetStandardIdentitiesBlock = JoinIdentities(request.NetStandardReferences, hashCache);
             EngineIdentitiesBlock = JoinIdentities(request.EngineReferences, hashCache);
@@ -213,6 +215,27 @@ public sealed partial class CompilerService
             _netStandardConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.NetStandardReferences), LazyThreadSafetyMode.ExecutionAndPublication);
             _engineConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.EngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
             _runtimeEngineConditionals = new Lazy<ImmutableArray<string>>(() => UnionConditionals(request.RuntimeEngineReferences), LazyThreadSafetyMode.ExecutionAndPublication);
+        }
+
+        static void PrewarmFileIdentities(CompileRequest request, FileHashCache hashCache)
+        {
+            var unique = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var p in request.BclReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+            foreach (var p in request.NetStandardReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+            foreach (var p in request.EngineReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+            foreach (var p in request.RuntimeEngineReferences) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+            foreach (var p in request.Analyzers) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+            foreach (var asm in request.Assemblies)
+            {
+                foreach (var p in asm.Plugins) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+                foreach (var a in asm.AliasedReferences) if (!string.IsNullOrEmpty(a.Path)) unique.Add(a.Path);
+                foreach (var p in asm.Analyzers) if (!string.IsNullOrEmpty(p)) unique.Add(p);
+            }
+            if (unique.Count == 0) return;
+            if (unique.Count >= ParallelSourceFileThreshold)
+                Parallel.ForEach(unique, p => hashCache.GetFileIdentity(p));
+            else
+                foreach (var p in unique) hashCache.GetFileIdentity(p);
         }
 
         static string JoinIdentities(List<string> paths, FileHashCache hashCache)
