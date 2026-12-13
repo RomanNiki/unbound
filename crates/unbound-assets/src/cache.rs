@@ -212,6 +212,38 @@ impl AssetCache {
     }
 
     /// Ensures the disk cache blob for `(importer, source, meta)` exists, computing the entry key
+    /// only once and returning `(Some(output), key, Outcome::Imported)` when newly imported or
+    /// `(None, key, Outcome::Hit)` when the blob is already present on disk.
+    ///
+    /// Unlike calling `entry_key` followed by `get_or_import_shallow_traced`, this forwards the
+    /// source and `.meta` bytes already read while hashing directly into `finish_get_or_import`,
+    /// eliminating redundant file reads on cold pre-warm runs.
+    pub fn prewarm_traced<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+        hydrate: bool,
+    ) -> Result<(Option<Arc<I::Output>>, String, Outcome)> {
+        let (key, source_bytes, settings, meta_bytes) =
+            self.compute_entry_key(importer, source, meta)?;
+        if self.has_blob(I::KIND, &key) {
+            return Ok((None, key, Outcome::Hit));
+        }
+        let (output, outcome) = self.finish_get_or_import(
+            importer,
+            source,
+            meta,
+            hydrate,
+            key.clone(),
+            source_bytes,
+            settings,
+            meta_bytes,
+        )?;
+        Ok((Some(output), key, outcome))
+    }
+
+    /// Ensures the disk cache blob for `(importer, source, meta)` exists, computing the entry key
     /// only once and skipping disk read/deserialization when the blob is already present.
     pub fn warm_disk_cache<I: Importer>(
         &self,
@@ -219,21 +251,7 @@ impl AssetCache {
         source: &Path,
         meta: &Path,
     ) -> Result<()> {
-        let (key, source_bytes, settings, meta_bytes) =
-            self.compute_entry_key(importer, source, meta)?;
-        if self.has_blob(I::KIND, &key) {
-            return Ok(());
-        }
-        let _ = self.finish_get_or_import(
-            importer,
-            source,
-            meta,
-            true,
-            key,
-            source_bytes,
-            settings,
-            meta_bytes,
-        )?;
+        let _ = self.prewarm_traced(importer, source, meta, true)?;
         Ok(())
     }
 
@@ -1251,6 +1269,44 @@ mod tests {
         // `save()` persists index.bin and resets `dirty_updates()`.
         cache.save().unwrap();
         assert_eq!(cache.dirty_updates(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_traced_imports_once_and_invalidates_on_input_change() {
+        let dir = temp_dir("prewarm-traced");
+        let (source, meta) = (dir.join("a.png"), dir.join("a.png.meta"));
+        fs::write(&source, b"hello-world").unwrap();
+        fs::write(&meta, "n: 11\n").unwrap();
+        let importer = Counting(AtomicUsize::new(0));
+        let cache = AssetCache::new(dir.join("cache"));
+
+        let (out1, key1, outcome1) = cache
+            .prewarm_traced(&importer, &source, &meta, false)
+            .unwrap();
+        assert_eq!(outcome1, Outcome::Imported);
+        assert_eq!(*out1.expect("imported output"), (11, 11));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 1);
+
+        // Warm hit skips reading/deserializing the entry and returns None + Hit.
+        let (out2, key2, outcome2) = cache
+            .prewarm_traced(&importer, &source, &meta, false)
+            .unwrap();
+        assert_eq!(outcome2, Outcome::Hit);
+        assert!(out2.is_none());
+        assert_eq!(key2, key1);
+        assert_eq!(importer.0.load(Ordering::SeqCst), 1);
+
+        // Changing meta invalidates and re-imports once.
+        fs::write(&meta, "n: 99\n").unwrap();
+        let (out3, key3, outcome3) = cache
+            .prewarm_traced(&importer, &source, &meta, false)
+            .unwrap();
+        assert_eq!(outcome3, Outcome::Imported);
+        assert_eq!(*out3.expect("reimported output"), (11, 99));
+        assert_ne!(key3, key1);
+        assert_eq!(importer.0.load(Ordering::SeqCst), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

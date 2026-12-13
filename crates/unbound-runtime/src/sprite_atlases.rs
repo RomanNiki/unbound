@@ -34,7 +34,7 @@ const PAGE_BLOB_VERSION: u32 = 2;
 ///
 /// Packing an atlas holds its uncompressed member textures and working page buffers in RAM at
 /// once; bounding concurrency keeps peak RSS low on high-core hosts while staying parallel.
-pub(crate) const MAX_PACK_CONCURRENCY: usize = 2;
+pub(crate) const MAX_PACK_CONCURRENCY: usize = 4;
 
 /// The atlases packed for Play mode, by asset path.
 #[derive(Debug, Default)]

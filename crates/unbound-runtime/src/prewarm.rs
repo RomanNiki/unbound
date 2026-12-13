@@ -49,15 +49,24 @@ use unbound_yaml::Guid;
 
 /// Default upper bound on pre-warm worker threads so high-core hosts saturate I/O and CPU without
 /// multiplying peak decode memory.
-const DEFAULT_MAX_PREWARM_THREADS: usize = 8;
+const DEFAULT_MAX_PREWARM_THREADS: usize = 12;
 
-/// Source-file size threshold above which texture imports run on the bounded heavy-texture lane to
-/// cap simultaneous decoded RGBA + mip + compression working sets (a 1–2 MiB PNG can decode to a
-/// 64 MiB 4K RGBA8 buffer).
-const HEAVY_TEXTURE_BYTES: u64 = 1 << 20;
+/// Source-file size threshold above which LDR textures move to the bounded medium-heavy lane.
+const MEDIUM_TEXTURE_BYTES: u64 = 4 << 20;
 
-/// Maximum concurrent heavy texture decodes/compressions.
-const MAX_HEAVY_TEXTURES: usize = 2;
+/// Source-file size threshold above which LDR textures move to the strictly bounded ultra-heavy lane
+/// (e.g. 64–133 MiB uncompressed 4K TGA/TIFF sources).
+const ULTRA_HEAVY_TEXTURE_BYTES: u64 = 32 << 20;
+
+/// Source-file size threshold above which HDR (`.exr`/`.hdr`) textures move to the ultra-heavy lane
+/// (16 bytes/pixel float decode + 6-face cubemap buffers).
+const ULTRA_HEAVY_HDR_TEXTURE_BYTES: u64 = 16 << 20;
+
+/// Maximum concurrent medium-heavy texture decodes/compressions.
+const MAX_MEDIUM_TEXTURES: usize = 4;
+
+/// Maximum concurrent ultra-heavy texture decodes/compressions.
+const MAX_ULTRA_HEAVY_TEXTURES: usize = 2;
 
 /// Source-file size threshold above which model imports acquire a bounded heavy-asset permit.
 const HEAVY_MODEL_BYTES: u64 = 8 << 20;
@@ -810,29 +819,18 @@ impl<'a> PrewarmEngine<'a> {
             ..TextureImporter::default()
         };
 
-        let process_texture = |(asset_path, file, meta): &(String, PathBuf, PathBuf)| {
+        let process_texture = |(asset_path, file, meta, _): &(String, PathBuf, PathBuf, u64)| {
             if self.progress.is_cancelled() {
                 return;
             }
-            let key = match imports.entry_key(&tex_importer, file, meta) {
-                Ok(k) => k,
-                Err(err) => {
-                    self.record_failed(&tex_counters, &sample_errors, asset_path, &err);
-                    return;
-                }
-            };
-            if imports.has_blob(TextureImporter::KIND, &key) {
-                self.record_hit(&tex_counters, asset_path);
-                return;
-            }
-            match imports.get_or_import_shallow_traced(&tex_importer, file, meta) {
-                Ok((tex, Outcome::Hit)) => {
+            match imports.prewarm_traced(&tex_importer, file, meta, false) {
+                Ok((tex, _, Outcome::Hit)) => {
                     drop(tex);
                     self.record_hit(&tex_counters, asset_path);
                 }
-                Ok((tex, Outcome::Imported)) => {
+                Ok((tex, key, Outcome::Imported)) => {
                     let mut bytes = imports.blob_size(TextureImporter::KIND, &key).unwrap_or(0);
-                    if let Some(mips_key) = tex.mips_blob.as_deref() {
+                    if let Some(mips_key) = tex.as_ref().and_then(|t| t.mips_blob.as_deref()) {
                         bytes = bytes.saturating_add(
                             imports.blob_size("texture-mips", mips_key).unwrap_or(0),
                         );
@@ -847,17 +845,46 @@ impl<'a> PrewarmEngine<'a> {
         };
 
         let tex_total = texture_assets.len();
-        let (heavy_textures, normal_textures): (Vec<_>, Vec<_>) =
-            texture_assets.into_iter().partition(|(_, file, _)| {
-                std::fs::metadata(file).is_ok_and(|m| m.len() >= HEAVY_TEXTURE_BYTES)
-            });
+        let mut normal_textures: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
+        let mut medium_textures: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
+        let mut ultra_heavy_textures: Vec<(String, PathBuf, PathBuf, u64)> = Vec::new();
+        for (asset_path, file, meta) in texture_assets {
+            let size = std::fs::metadata(&file).map_or(0, |m| m.len());
+            let is_hdr = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exr") || e.eq_ignore_ascii_case("hdr"));
+            if size >= ULTRA_HEAVY_TEXTURE_BYTES
+                || (is_hdr && size >= ULTRA_HEAVY_HDR_TEXTURE_BYTES)
+            {
+                ultra_heavy_textures.push((asset_path, file, meta, size));
+            } else if size >= MEDIUM_TEXTURE_BYTES || is_hdr {
+                medium_textures.push((asset_path, file, meta, size));
+            } else {
+                normal_textures.push((asset_path, file, meta, size));
+            }
+        }
+        // Longest-Processing-Time (LPT) order inside every lane avoids late single-asset stragglers.
+        normal_textures.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+        medium_textures.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+        ultra_heavy_textures.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+
         pool.install(|| {
             normal_textures.par_iter().for_each(&process_texture);
         });
         if !self.progress.is_cancelled() {
-            let heavy_workers = MAX_HEAVY_TEXTURES.min(threads.max(1));
+            let medium_workers = MAX_MEDIUM_TEXTURES.min(threads.max(1));
             run_bounded_parallel(
-                &heavy_textures,
+                &medium_textures,
+                medium_workers,
+                &self.progress.cancelled,
+                process_texture,
+            );
+        }
+        if !self.progress.is_cancelled() {
+            let heavy_workers = MAX_ULTRA_HEAVY_TEXTURES.min(threads.max(1));
+            run_bounded_parallel(
+                &ultra_heavy_textures,
                 heavy_workers,
                 &self.progress.cancelled,
                 process_texture,
@@ -865,7 +892,8 @@ impl<'a> PrewarmEngine<'a> {
         }
         let textures_stats = tex_counters.finish(tex_total, tex_start);
         drop(normal_textures);
-        drop(heavy_textures);
+        drop(medium_textures);
+        drop(ultra_heavy_textures);
         if let Err(err) = imports.save() {
             tracing::warn!("cannot save import cache index after textures: {err:#}");
         }
@@ -911,6 +939,23 @@ impl<'a> PrewarmEngine<'a> {
                     },
                 );
             };
+            let mut master_atlases = master_atlases;
+            let mut variant_atlases = variant_atlases;
+            let sort_lpt = |paths: &mut [String]| {
+                paths.sort_unstable_by(|a, b| {
+                    let sa = db
+                        .by_path(a)
+                        .and_then(|asset| std::fs::metadata(&asset.file).ok())
+                        .map_or(0, |m| m.len());
+                    let sb = db
+                        .by_path(b)
+                        .and_then(|asset| std::fs::metadata(&asset.file).ok())
+                        .map_or(0, |m| m.len());
+                    sb.cmp(&sa)
+                });
+            };
+            sort_lpt(&mut master_atlases);
+            sort_lpt(&mut variant_atlases);
             run_atlas_batch(&master_atlases);
             if !self.progress.is_cancelled() {
                 run_atlas_batch(&variant_atlases);
@@ -948,23 +993,12 @@ impl<'a> PrewarmEngine<'a> {
             if self.progress.is_cancelled() {
                 return;
             }
-            let key = match imports.entry_key(&model_importer, file, meta) {
-                Ok(k) => k,
-                Err(err) => {
-                    self.record_failed(&model_counters, &sample_errors, asset_path, &err);
-                    return;
-                }
-            };
-            if imports.has_blob(ModelImporter::KIND, &key) {
-                self.record_hit(&model_counters, asset_path);
-                return;
-            }
-            match imports.get_or_import_traced(&model_importer, file, meta) {
-                Ok((model, Outcome::Hit)) => {
+            match imports.prewarm_traced(&model_importer, file, meta, true) {
+                Ok((model, _, Outcome::Hit)) => {
                     drop(model);
                     self.record_hit(&model_counters, asset_path);
                 }
-                Ok((model, Outcome::Imported)) => {
+                Ok((model, key, Outcome::Imported)) => {
                     drop(model);
                     let bytes = imports.blob_size(ModelImporter::KIND, &key).unwrap_or(0);
                     self.record_imported(&model_counters, asset_path, bytes);
