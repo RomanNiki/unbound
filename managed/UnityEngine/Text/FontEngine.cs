@@ -347,12 +347,15 @@ namespace UnityEngine.TextCore.LowLevel
         {
             fontRef = default;
             if (string.IsNullOrEmpty(familyName)) return false;
+            var candidates = Font.OsFonts().FacesOfFamily(familyName);
+            if (candidates == null || candidates.Count == 0) return false;
             bool anyStyle = string.IsNullOrEmpty(styleName);
+            string targetStyle = anyStyle ? RegularStyle : styleName;
             Font.OsFace found = null;
-            foreach (var face in Font.OsFonts().Faces)
+            for (int i = 0; i < candidates.Count; i++)
             {
-                if (!string.Equals(face.Family, familyName, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!string.Equals(face.Style, anyStyle ? RegularStyle : styleName, StringComparison.OrdinalIgnoreCase))
+                var face = candidates[i];
+                if (!string.Equals(face.Style, targetStyle, StringComparison.OrdinalIgnoreCase))
                 {
                     if (anyStyle) found ??= face;
                     continue;

@@ -225,6 +225,29 @@ namespace UnityEngine
             public string[] Names { get; set; } = Array.Empty<string>();
             public string[] Paths { get; set; } = Array.Empty<string>();
             public OsFace[] Faces { get; set; } = Array.Empty<OsFace>();
+
+            Dictionary<string, List<OsFace>> m_FacesByFamily;
+
+            internal List<OsFace> FacesOfFamily(string family)
+            {
+                if (string.IsNullOrEmpty(family)) return null;
+                var map = m_FacesByFamily;
+                if (map == null)
+                {
+                    var faces = Faces ?? Array.Empty<OsFace>();
+                    map = new Dictionary<string, List<OsFace>>(Math.Max(16, faces.Length / 2), StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < faces.Length; i++)
+                    {
+                        var face = faces[i];
+                        if (face == null || string.IsNullOrEmpty(face.Family)) continue;
+                        if (!map.TryGetValue(face.Family, out var list))
+                            map[face.Family] = list = new List<OsFace>(2);
+                        list.Add(face);
+                    }
+                    m_FacesByFamily = map;
+                }
+                return map.TryGetValue(family, out var found) ? found : null;
+            }
         }
 
         internal sealed class OsFace
