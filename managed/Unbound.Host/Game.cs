@@ -449,6 +449,40 @@ public static unsafe class Game
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     }
 
+    /// <summary>Installs the shared Editor/runtime assembly adaptation filter and cache identity
+    /// so <c>unbound run</c>, <c>unbound edit</c>, and <c>unbound build</c>/<c>--execute-method</c>
+    /// share identical IL compatibility semantics and <c>AdaptedAssemblies</c> cache entries.</summary>
+    internal static void InstallImageFilter(string facadeDir)
+    {
+        GameDomain.ImageFilter = (image, pdb) =>
+        {
+            AccessChecks.Symbols = pdb;
+            try
+            {
+                var filtered = NumberFormatShims.TryRedirect(FrameworkShims.Redirect(NativeCallbacks.KeepAlive(AccessChecks.Relax(ModuleNestedTypes.Repair(image)))));
+                if (Unbound.Runtime.Compat.ScriptFloatsWide) filtered = WideFloats.TryWiden(filtered);
+                filtered = LifetimeChecks.TryInstrument(filtered);
+                // A precompiled plugin's classes that miss implementations fail at their first use.
+                if (GameDomain.AdaptingPlugin) filtered = MissingImplementations.Repair(filtered);
+                return (filtered, AccessChecks.Symbols);
+            }
+            finally
+            {
+                AccessChecks.Symbols = null;
+            }
+        };
+        // The filters' code and the engine they redirect to: a rebuild of either adapts again.
+        LifetimeChecks.Load(facadeDir);
+        GameDomain.ImageFilterVersion = typeof(Game).Assembly.ManifestModule.ModuleVersionId + "|"
+            + typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId + "|"
+            + typeof(UnityEditor.Editor).Assembly.ManifestModule.ModuleVersionId
+            + (Unbound.Runtime.Compat.ScriptFloatsWide ? "|wide-floats" : "")
+            + "|lifetime-" + LifetimeChecks.Identity;
+        // Converted game assemblies call the converted math in this generated assembly.
+        GameDomain.GeneratedAssemblies.Clear();
+        if (Unbound.Runtime.Compat.ScriptFloatsWide) GameDomain.GeneratedAssemblies[WideFloats.EngineMathAssembly] = WideFloats.EngineMathImage;
+    }
+
     static void Configure(GameConfig c)
     {
         ProjectInfo.ProjectPath = c.ProjectPath;
@@ -500,33 +534,7 @@ public static unsafe class Game
         UnityEditor.EditorUserBuildSettingsInfo.SetTargetGroup(c.TargetGroup);
         UnityEditor.PlayerSettings.RefreshApplicationIdentifier();
         UnityEditor.PlayerSettings.SyncStackTraceTypesToApplication();
-        GameDomain.ImageFilter = (image, symbols) =>
-        {
-            AccessChecks.Symbols = symbols;
-            try
-            {
-                var filtered = NumberFormatShims.TryRedirect(FrameworkShims.Redirect(NativeCallbacks.KeepAlive(AccessChecks.Relax(ModuleNestedTypes.Repair(image)))));
-                if (Unbound.Runtime.Compat.ScriptFloatsWide) filtered = WideFloats.TryWiden(filtered);
-                filtered = LifetimeChecks.TryInstrument(filtered);
-                // A precompiled plugin's classes that miss implementations fail at their first use.
-                if (GameDomain.AdaptingPlugin) filtered = MissingImplementations.Repair(filtered);
-                return (filtered, AccessChecks.Symbols);
-            }
-            finally
-            {
-                AccessChecks.Symbols = null;
-            }
-        };
-        // The filters' code and the engine they redirect to: a rebuild of either adapts again.
-        LifetimeChecks.Load(c.FacadeDir);
-        GameDomain.ImageFilterVersion = typeof(Game).Assembly.ManifestModule.ModuleVersionId + "|"
-            + typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId + "|"
-            + typeof(UnityEditor.Editor).Assembly.ManifestModule.ModuleVersionId
-            + (Unbound.Runtime.Compat.ScriptFloatsWide ? "|wide-floats" : "")
-            + "|lifetime-" + LifetimeChecks.Identity;
-        // Converted game assemblies call the converted math in this generated assembly.
-        GameDomain.GeneratedAssemblies.Clear();
-        if (Unbound.Runtime.Compat.ScriptFloatsWide) GameDomain.GeneratedAssemblies[WideFloats.EngineMathAssembly] = WideFloats.EngineMathImage;
+        InstallImageFilter(c.FacadeDir);
         System.IO.Directory.CreateDirectory(c.PersistentDataPath);
         ProjectInfo.BuildScenes.Clear();
         foreach (var s in c.BuildScenes) ProjectInfo.BuildScenes.Add((s.Path, s.Guid));

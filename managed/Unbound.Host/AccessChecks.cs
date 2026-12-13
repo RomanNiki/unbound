@@ -220,17 +220,28 @@ static class AccessChecks
 sealed class GameAssemblyResolver : DefaultAssemblyResolver
 {
     readonly IReadOnlyDictionary<string, string> m_Game;
+    readonly Dictionary<string, AssemblyDefinition> m_GameCache = new(StringComparer.Ordinal);
 
     internal GameAssemblyResolver(IReadOnlyDictionary<string, string> game) => m_Game = game;
 
     public override AssemblyDefinition Resolve(AssemblyNameReference name)
     {
+        if (m_GameCache.TryGetValue(name.Name, out var cached))
+            return cached;
         if (m_Game.TryGetValue(name.Name, out var path) && File.Exists(path))
         {
             var assembly = AssemblyDefinition.ReadAssembly(path, new ReaderParameters { AssemblyResolver = this });
+            m_GameCache[name.Name] = assembly;
             RegisterAssembly(assembly);
             return assembly;
         }
         return base.Resolve(name);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            m_GameCache.Clear();
+        base.Dispose(disposing);
     }
 }

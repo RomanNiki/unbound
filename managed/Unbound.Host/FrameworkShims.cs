@@ -62,7 +62,8 @@ static class FrameworkShims
         // sort fields by MemberInfo.MetadataToken.
         [("System.Reflection.MemberInfo", "get_MetadataToken")] = typeof(Unbound.FrameworkCompat).GetMethod(nameof(Unbound.FrameworkCompat.get_MetadataToken))!,
         // Keep the pure type-forwarding UnityEngine facade discoverable in AppDomain.GetAssemblies()
-        // under NativeAOT so third-party plugins detecting UnityEngine.Application.platform succeed.
+        // under NativeAOT, and hide Unbound's temporary/unloading collectible contexts (ILPP, stale
+        // domain reloads) so callers inspecting DefinedTypes/GetTypes never hit 0x80131509.
         [("System.AppDomain", "GetAssemblies")] = typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.GetAssemblies))!,
     };
 
@@ -122,6 +123,7 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"),
         ("System.Reflection.Module", "get_Name"),
+        ("System.AppDomain", "GetAssemblies"),
     };
 
     internal static byte[] Redirect(byte[] image) => Redirect(image, playerOnly: false);

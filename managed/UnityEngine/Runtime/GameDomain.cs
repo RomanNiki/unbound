@@ -1229,7 +1229,33 @@ namespace Unbound.Runtime
             var resolved = Type.GetType(
                 qualifiedName,
                 assemblyResolver: name => ResolveAssemblyForType(name),
-                typeResolver: (asm, typeName, ignoreCase) => asm != null ? asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase) : Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase),
+                typeResolver: (asm, typeName, ignoreCase) =>
+                {
+                    if (asm != null)
+                    {
+                        var direct = asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                        if (direct != null) return direct;
+                        var asmName = asm.GetName().Name;
+                        if (!string.IsNullOrEmpty(asmName))
+                        {
+                            if (asmName.StartsWith("UnityEditor", StringComparison.OrdinalIgnoreCase)
+                                && EditorHooks.Current.EditorAssembly is { } editorAsm
+                                && !ReferenceEquals(asm, editorAsm))
+                            {
+                                var ed = editorAsm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                                if (ed != null) return ed;
+                            }
+                            if (asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
+                                && !ReferenceEquals(asm, typeof(UnityEngine.Object).Assembly))
+                            {
+                                var eng = typeof(UnityEngine.Object).Assembly.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                                if (eng != null) return eng;
+                            }
+                        }
+                        return null;
+                    }
+                    return Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase);
+                },
                 throwOnError: false);
             return resolved ?? Type.GetType(qualifiedName, throwOnError: false);
         }

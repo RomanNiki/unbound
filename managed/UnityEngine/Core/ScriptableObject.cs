@@ -263,7 +263,18 @@ namespace UnityEngine
             return operation;
         }
 
-        public bool isDone => RequireState().IsDone;
+        public bool isDone
+        {
+            get
+            {
+                var state = RequireState();
+                if (!state.IsDone && this is Networking.UnityWebRequestAsyncOperation uwr && uwr.webRequest != null)
+                {
+                    _ = uwr.webRequest.isDone;
+                }
+                return state.IsDone;
+            }
+        }
 
         public float progress
         {

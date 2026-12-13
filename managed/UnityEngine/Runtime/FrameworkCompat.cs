@@ -354,6 +354,15 @@ namespace Unbound
     /// </summary>
     public static class MonoAppDomain
     {
+        static bool IsUnboundTemporaryCollectible(Assembly assembly)
+        {
+            if (assembly == null) return false;
+            if (Unbound.Runtime.GameDomain.IsStaleCollectible(assembly)) return true;
+            var alc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly);
+            return alc != null && alc.IsCollectible
+                && alc.Name != null && alc.Name.StartsWith("ILPP context ", StringComparison.Ordinal);
+        }
+
         sealed class GuardedHandler
         {
             internal readonly AppDomain Domain;
@@ -400,27 +409,51 @@ namespace Unbound
 
         static readonly Assembly s_UnityEngineFacade = new UnityEngineFacadeAssembly();
 
-        /// <summary>Returns <see cref="AppDomain.GetAssemblies()"/> with a lightweight
-        /// <c>UnityEngine</c> facade proxy appended on standalone players when NativeAOT trimming
-        /// omits the pure type-forwarding <c>UnityEngine.dll</c> assembly. Plugins reflecting
-        /// <c>AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a => a.GetName().Name == "UnityEngine")?.GetType("UnityEngine.Application")</c>
-        /// then resolve <see cref="UnityEngine.Application"/> and detect <c>RuntimePlatform.IPhonePlayer</c>
-        /// without duplicating types in <see cref="Assembly.GetTypes()"/>.</summary>
+        /// <summary>Returns <see cref="AppDomain.GetAssemblies()"/> with Unbound's temporary or
+        /// unloaded collectible contexts (ILPP, stale domain reloads) excluded, and with a
+        /// lightweight <c>UnityEngine</c> facade proxy appended on standalone players when NativeAOT
+        /// trimming omits the pure type-forwarding <c>UnityEngine.dll</c> assembly.</summary>
         public static Assembly[] GetAssemblies(AppDomain domain)
         {
             if (domain is null) throw new NullReferenceException();
             var loaded = domain.GetAssemblies();
-            if (!UnityEngine.ProjectInfo.IsStandalonePlayer)
-                return loaded;
+            bool standalone = UnityEngine.ProjectInfo.IsStandalonePlayer;
+            bool hasUnityEngine = false;
+            System.Collections.Generic.List<Assembly> filtered = null;
             for (int i = 0; i < loaded.Length; i++)
             {
-                if (string.Equals(loaded[i].GetName().Name, "UnityEngine", StringComparison.Ordinal))
-                    return loaded;
+                var asm = loaded[i];
+                if (IsUnboundTemporaryCollectible(asm))
+                {
+                    if (filtered == null)
+                    {
+                        filtered = new System.Collections.Generic.List<Assembly>(loaded.Length);
+                        for (int j = 0; j < i; j++)
+                            filtered.Add(loaded[j]);
+                    }
+                    continue;
+                }
+                if (standalone && !hasUnityEngine
+                    && string.Equals(asm.GetName().Name, "UnityEngine", StringComparison.Ordinal))
+                {
+                    hasUnityEngine = true;
+                }
+                filtered?.Add(asm);
             }
-            var result = new Assembly[loaded.Length + 1];
-            Array.Copy(loaded, result, loaded.Length);
-            result[loaded.Length] = s_UnityEngineFacade;
-            return result;
+
+            if (standalone && !hasUnityEngine)
+            {
+                if (filtered != null)
+                {
+                    filtered.Add(s_UnityEngineFacade);
+                    return filtered.ToArray();
+                }
+                var result = new Assembly[loaded.Length + 1];
+                Array.Copy(loaded, result, loaded.Length);
+                result[loaded.Length] = s_UnityEngineFacade;
+                return result;
+            }
+            return filtered != null ? filtered.ToArray() : loaded;
         }
 
         sealed class UnityEngineFacadeAssembly : Assembly
@@ -597,10 +630,34 @@ namespace Unbound
             return Type.GetType(
                 typeName,
                 assemblyResolver: name => Unbound.Runtime.GameDomain.ResolveAssemblyForType(name, callerAlc),
-                typeResolver: (asm, name, ic) => asm != null
-                    ? asm.GetType(name, throwOnError: false, ignoreCase: ic)
-                    : caller?.GetType(name, throwOnError: false, ignoreCase: ic)
-                        ?? typeof(object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic),
+                typeResolver: (asm, name, ic) =>
+                {
+                    if (asm != null)
+                    {
+                        var direct = asm.GetType(name, throwOnError: false, ignoreCase: ic);
+                        if (direct != null) return direct;
+                        var asmName = asm.GetName().Name;
+                        if (!string.IsNullOrEmpty(asmName))
+                        {
+                            if (asmName.StartsWith("UnityEditor", StringComparison.OrdinalIgnoreCase)
+                                && Unbound.Runtime.EditorHooks.Current.EditorAssembly is { } editorAsm
+                                && !ReferenceEquals(asm, editorAsm))
+                            {
+                                var ed = editorAsm.GetType(name, throwOnError: false, ignoreCase: ic);
+                                if (ed != null) return ed;
+                            }
+                            if (asmName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)
+                                && !ReferenceEquals(asm, typeof(UnityEngine.Object).Assembly))
+                            {
+                                var eng = typeof(UnityEngine.Object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic);
+                                if (eng != null) return eng;
+                            }
+                        }
+                        return null;
+                    }
+                    return caller?.GetType(name, throwOnError: false, ignoreCase: ic)
+                        ?? typeof(object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic);
+                },
                 throwOnError: throwOnError,
                 ignoreCase: ignoreCase);
         }

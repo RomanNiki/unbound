@@ -195,6 +195,18 @@ namespace Unbound.Runtime
             else MainThreadContext.Instance.Post(static s => ((Action)s)(), action);
         }
         internal static bool QuitRequested => s_QuitRequested;
+
+        internal static void ResetQuitState()
+        {
+            s_QuitRequested = false;
+            s_EditorExit = false;
+            s_ExitCode = 0;
+        }
+
+        internal static void SetMainThreadToCurrent()
+        {
+            s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
+        }
         internal static int ExitCode => s_ExitCode;
 
         internal static PlayerLoopSystem CurrentLoop
