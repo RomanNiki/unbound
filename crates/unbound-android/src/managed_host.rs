@@ -6,6 +6,7 @@ use crate::asset_pack::{AndroidPackManifest, PackedTextureMeta};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub use unbound_mobile_runtime::assets::{dilate_transparent_edges_rgba8, flip_rows_rgba8};
@@ -213,9 +214,16 @@ impl Default for RawAndroidDisplayMetrics {
 }
 
 static DISPLAY_METRICS: OnceLock<Mutex<RawAndroidDisplayMetrics>> = OnceLock::new();
+static DISPLAY_METRICS_VERSION: AtomicU64 = AtomicU64::new(0);
 
 fn display_metrics_slot() -> &'static Mutex<RawAndroidDisplayMetrics> {
     DISPLAY_METRICS.get_or_init(|| Mutex::new(RawAndroidDisplayMetrics::default()))
+}
+
+/// Lock-free version counter bumped whenever `UnityPlayerActivity` reports updated display metrics.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_display_metrics_version() -> u64 {
+    DISPLAY_METRICS_VERSION.load(Ordering::Acquire)
 }
 
 /// Records fresh Android display metrics from `UnityPlayerActivity`.
@@ -230,7 +238,8 @@ pub fn set_android_display_metrics(
     raw_cutouts_ltrb: &[[i32; 4]],
 ) {
     if let Ok(mut slot) = display_metrics_slot().lock() {
-        slot.version = slot.version.wrapping_add(1).max(1);
+        let next_version = slot.version.wrapping_add(1).max(1);
+        slot.version = next_version;
         if dpi > 0.0 && dpi.is_finite() {
             slot.dpi = dpi;
         }
@@ -249,6 +258,7 @@ pub fn set_android_display_metrics(
         {
             *dst = *src;
         }
+        DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
     }
 }
 
@@ -2651,5 +2661,51 @@ mod tests {
         assert_eq!(utex_to_protocol_format(UtexFormat::Astc4x4, true), 47);
         assert_eq!(utex_to_protocol_format(UtexFormat::Astc6x6, false), 55);
         assert_eq!(utex_to_protocol_format(UtexFormat::Astc8x8, true), 50);
+    }
+
+    #[test]
+    fn android_display_metrics_version_and_orientation_rotation_flip_cleanly() {
+        let before = unbound_android_display_metrics_version();
+        set_android_display_metrics(420.0, 0, 128, 0, 48, 1, &[[492, 0, 610, 128]]);
+        let after = unbound_android_display_metrics_version();
+        assert!(after > before || (before == u64::MAX && after == 1));
+
+        let mut out = AndroidDisplayMetrics::default();
+        assert_eq!(
+            unsafe { unbound_android_get_display_metrics(1080, 2400, &mut out) },
+            1
+        );
+        assert_eq!(out.version, after);
+        assert_eq!(out.dpi, 420.0);
+        assert_eq!(out.orientation, 1);
+        assert_eq!(
+            (out.safe_x, out.safe_y, out.safe_width, out.safe_height),
+            (0.0, 48.0, 1080.0, 2224.0)
+        );
+        assert_eq!(out.cutout_count, 1);
+        assert_eq!(
+            out.cutouts[0],
+            AndroidCutoutRect {
+                x: 492.0,
+                y: 2272.0,
+                width: 118.0,
+                height: 128.0,
+            }
+        );
+
+        // Rotate to LandscapeLeft (2400x1080) with left cutout.
+        set_android_display_metrics(420.0, 128, 0, 0, 48, 3, &[[0, 481, 128, 599]]);
+        let rotated = unbound_android_display_metrics_version();
+        assert_ne!(rotated, after);
+        assert_eq!(
+            unsafe { unbound_android_get_display_metrics(2400, 1080, &mut out) },
+            1
+        );
+        assert_eq!(out.orientation, 3);
+        assert_eq!(
+            (out.safe_x, out.safe_y, out.safe_width, out.safe_height),
+            (128.0, 48.0, 2272.0, 1032.0)
+        );
+        assert_eq!(out.cutouts[0].y, 1080.0 - 599.0);
     }
 }

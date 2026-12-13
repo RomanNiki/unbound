@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Test serialization lock for crates testing the shared lifecycle queue concurrently.
@@ -89,6 +90,9 @@ impl MobileLifecycleEvent {
     }
 }
 
+static MESSAGE_PENDING: AtomicUsize = AtomicUsize::new(0);
+static LIFECYCLE_PENDING: AtomicUsize = AtomicUsize::new(0);
+
 fn message_queue() -> &'static Mutex<VecDeque<UnityMessage>> {
     static QUEUE: OnceLock<Mutex<VecDeque<UnityMessage>>> = OnceLock::new();
     QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -134,10 +138,11 @@ pub fn enqueue_unity_message(game_object: String, method: String, message: Strin
             return;
         }
     }
-    message_queue()
+    let mut queue = message_queue()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push_back(entry);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    queue.push_back(entry);
+    MESSAGE_PENDING.store(queue.len(), Ordering::Release);
 }
 
 /// Enqueues a `UnitySendMessage` from C NUL-terminated strings.
@@ -161,16 +166,23 @@ pub unsafe fn enqueue_unity_message_cstr(
 
 /// Drains all buffered `UnitySendMessage` deliveries in FIFO order.
 pub fn drain_unity_messages() -> Vec<UnityMessage> {
-    message_queue()
+    if MESSAGE_PENDING.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut queue = message_queue()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .drain(..)
-        .collect()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let drained = queue.drain(..).collect();
+    MESSAGE_PENDING.store(0, Ordering::Release);
+    drained
 }
 
 /// Dispatches all buffered `UnitySendMessage` deliveries to the registered sink, returning how
 /// many were delivered.
 pub fn dispatch_pending_unity_messages() -> usize {
+    if MESSAGE_PENDING.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     let sink = *message_sink()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -196,19 +208,24 @@ pub fn dispatch_pending_unity_messages() -> usize {
 
 /// Enqueues a mobile application lifecycle notification.
 pub fn enqueue_lifecycle_event(event: MobileLifecycleEvent) {
-    lifecycle_queue()
+    let mut queue = lifecycle_queue()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push_back(event);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    queue.push_back(event);
+    LIFECYCLE_PENDING.store(queue.len(), Ordering::Release);
 }
 
 /// Drains all buffered lifecycle events in FIFO order.
 pub fn drain_lifecycle_events() -> Vec<MobileLifecycleEvent> {
-    lifecycle_queue()
+    if LIFECYCLE_PENDING.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut queue = lifecycle_queue()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .drain(..)
-        .collect()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let drained = queue.drain(..).collect();
+    LIFECYCLE_PENDING.store(0, Ordering::Release);
+    drained
 }
 
 #[cfg(test)]

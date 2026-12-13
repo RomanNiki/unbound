@@ -191,6 +191,7 @@ pub struct AndroidUnifiedRenderer {
     resources: RenderResources,
     presenter: SurfacePresenter,
     gpu_identity: AndroidGpuIdentity,
+    latest: Arc<Mutex<Option<Presented>>>,
 }
 
 #[cfg(target_os = "android")]
@@ -248,7 +249,7 @@ impl AndroidUnifiedRenderer {
 
         let presenter = SurfacePresenter::new(&resources, surface, (w, h), PresentMode::AutoVsync)?;
 
-        {
+        let latest = {
             // Every newly created `wgpu::Device` (initial launch, resume fallback, or Activity
             // recreation in the same process) clears `latest` and reinstalls `UnityRenderer` so
             // `present_frame` never binds a `TextureView` created on a previous device.
@@ -291,7 +292,8 @@ impl AndroidUnifiedRenderer {
                     .max_color_attachment_bytes_per_sample,
                 snorm_renderable,
             ));
-        }
+            global.latest.clone()
+        };
 
         let info = &resources.adapter_info;
         let gpu_identity = AndroidGpuIdentity {
@@ -311,6 +313,7 @@ impl AndroidUnifiedRenderer {
             resources,
             presenter,
             gpu_identity,
+            latest,
         })
     }
 
@@ -345,14 +348,11 @@ impl AndroidUnifiedRenderer {
     }
 
     pub fn render_frame(&mut self) -> Result<()> {
-        let frame = {
-            let global = global_render().lock().unwrap_or_else(|e| e.into_inner());
-            global
-                .latest
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        };
+        let frame = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let _ = self.presenter.present_frame(frame.as_ref(), |_| {});
         Ok(())
     }
