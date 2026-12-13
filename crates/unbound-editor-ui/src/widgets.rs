@@ -57,51 +57,104 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
     painter.image(texture, dest, uv, color);
 }
 
-/// The right edge is reserved before laying out the name, even for a missing reference.
-pub fn object_field(
+/// Drag-and-drop highlight state for an Inspector `ObjectField`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObjectDropHighlight {
+    #[default]
+    None,
+    Valid,
+    Invalid,
+}
+
+/// Split interaction outcomes for an Inspector `ObjectField`: body click pings/highlights the
+/// assigned reference, the right-hand `⊙` bullseye opens the Object Picker, and hovering/releasing
+/// an active drag assigns a compatible object or asset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjectFieldResult {
+    pub body_clicked: bool,
+    pub picker_clicked: bool,
+    pub hovered: bool,
+}
+
+/// Modifier scaling for numeric label and axis-tag drag-scrubbing:
+/// `Shift` accelerates (5x), `Alt` or `Ctrl`/`Cmd` switches to fine precision (0.1x).
+pub fn drag_scrub_speed_multiplier(modifiers: egui::Modifiers) -> f64 {
+    if modifiers.shift {
+        5.0
+    } else if modifiers.alt || modifiers.ctrl || modifiers.command {
+        0.1
+    } else {
+        1.0
+    }
+}
+
+/// Unity-style ObjectField with split hit regions (body click pings assigned object, right-edge
+/// bullseye `⊙` opens picker), drag-and-drop highlight feedback, and mixed-value (`—`) display.
+#[allow(clippy::too_many_arguments)]
+pub fn object_field_ex(
     ui: &mut Ui,
     theme: &Theme,
     width: f32,
     name: &str,
     missing: bool,
     assigned: bool,
-) -> Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(width.max(FIELD_HEIGHT), FIELD_HEIGHT), Sense::click());
+    mixed: bool,
+    drop_highlight: ObjectDropHighlight,
+) -> (Response, ObjectFieldResult) {
+    let (rect, outer_resp) =
+        ui.allocate_exact_size(vec2(width.max(FIELD_HEIGHT), FIELD_HEIGHT), Sense::hover());
     let button = Rect::from_min_size(
         pos2(rect.right() - FIELD_HEIGHT, rect.top()),
         vec2(FIELD_HEIGHT, FIELD_HEIGHT),
     );
-    let hover = resp.hovered() && ui.is_enabled();
-    let border = if hover {
-        theme.sem_prefab
-    } else if missing {
-        theme.sem_err
-    } else {
-        theme.border
+    let body = Rect::from_min_max(rect.min, pos2(button.left(), rect.bottom()));
+
+    let body_resp = ui.interact(body, outer_resp.id.with("obj_body"), Sense::click());
+    let picker_resp = ui.interact(button, outer_resp.id.with("obj_picker"), Sense::click());
+    let hover =
+        (outer_resp.hovered() || body_resp.hovered() || picker_resp.hovered()) && ui.is_enabled();
+
+    let (fill, border, stroke_w) = match drop_highlight {
+        ObjectDropHighlight::Valid => (theme.sem_prefab.linear_multiply(0.18), theme.sem_ok, 1.6),
+        ObjectDropHighlight::Invalid => (theme.sem_err_bg, theme.sem_err, 1.5),
+        ObjectDropHighlight::None => {
+            let b = if hover {
+                theme.sem_prefab
+            } else if missing {
+                theme.sem_err
+            } else {
+                theme.border
+            };
+            let f = if missing {
+                theme.sem_err_bg
+            } else {
+                theme.input
+            };
+            (f, b, 1.0)
+        }
     };
+
     ui.painter().rect(
         rect,
         theme.small_radius(),
-        if missing {
-            theme.sem_err_bg
-        } else {
-            theme.input
-        },
-        Stroke::new(1., border),
+        fill,
+        Stroke::new(stroke_w, border),
         egui::StrokeKind::Inside,
     );
     let fg = if missing {
         theme.sem_err
+    } else if mixed {
+        theme.text_2
     } else if assigned {
         theme.text
     } else {
         theme.text_2
     };
+    let display_name = if mixed { "—" } else { name };
     let label = Rect::from_min_max(rect.left_top() + vec2(8., 0.), button.left_bottom());
     if label.width() > 0. {
         let mut job = egui::text::LayoutJob::simple_singleline(
-            name.to_owned(),
+            display_name.to_owned(),
             FontId::proportional(FIELD_FONT),
             fg,
         );
@@ -117,14 +170,100 @@ pub fn object_field(
         ui.painter(),
         Rect::from_center_size(button.center(), vec2(16., 16.)),
         IconKind::ObjectPicker,
-        if hover {
+        if picker_resp.hovered() || hover {
             theme.sem_prefab
         } else {
             theme.text_2
         },
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(name)
+    if body_resp.hovered() || picker_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let result = ObjectFieldResult {
+        body_clicked: body_resp.clicked(),
+        picker_clicked: picker_resp.clicked(),
+        hovered: hover,
+    };
+    let merged = body_resp.union(picker_resp).on_hover_text(display_name);
+    (merged, result)
+}
+
+/// The right edge is reserved before laying out the name, even for a missing reference.
+pub fn object_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    width: f32,
+    name: &str,
+    missing: bool,
+    assigned: bool,
+) -> Response {
+    let (resp, _) = object_field_ex(
+        ui,
+        theme,
+        width,
+        name,
+        missing,
+        assigned,
+        false,
+        ObjectDropHighlight::None,
+    );
+    resp
+}
+
+/// Indeterminate-capable checkbox for multi-object Inspector editing (`mixed = true` draws `—`).
+pub fn checkbox_mixed(
+    ui: &mut Ui,
+    theme: &Theme,
+    checked: &mut bool,
+    mixed: bool,
+    label: &str,
+) -> Response {
+    if !mixed {
+        return ui.checkbox(checked, label);
+    }
+    let mut resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let (rect, r) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+            let bg = if r.hovered() {
+                theme.hover
+            } else {
+                theme.input
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(3),
+                bg,
+                Stroke::new(
+                    1.0,
+                    if r.hovered() {
+                        theme.sem_prefab
+                    } else {
+                        theme.border_strong
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let y = rect.center().y;
+            ui.painter().line_segment(
+                [pos2(rect.left() + 3.0, y), pos2(rect.right() - 3.0, y)],
+                Stroke::new(1.8, theme.text),
+            );
+            if !label.is_empty() {
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(LABEL_FONT)
+                        .color(theme.text_2),
+                );
+            }
+            r
+        })
+        .inner;
+    if resp.clicked() {
+        *checked = true;
+        resp.mark_changed();
+    }
+    resp
 }
 
 /// Allocates a small icon widget and paints `icon`.
@@ -566,9 +705,10 @@ impl DragChange {
 }
 
 /// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`)
-/// returning both the widget response and merged axis-tag + drag-value drag lifecycle.
+/// supporting multi-object mixed-value (`—`) display and `Shift` (fast) / `Alt`/`Ctrl` (fine)
+/// label scrubbing modifiers.
 #[allow(clippy::too_many_arguments)]
-pub fn axis_drag_f32_styled_drag(
+pub fn axis_drag_f32_mixed_drag(
     ui: &mut Ui,
     theme: &Theme,
     axis: &str,
@@ -577,6 +717,7 @@ pub fn axis_drag_f32_styled_drag(
     value: &mut f32,
     speed: f64,
     width: f32,
+    mixed: bool,
 ) -> (Response, DragChange) {
     let cell_w = width.max(32.0);
     let total_h = FIELD_HEIGHT;
@@ -621,7 +762,9 @@ pub fn axis_drag_f32_styled_drag(
         tag_fg,
     );
 
-    // 2. Scrubbing on the left axis tag
+    // 2. Scrubbing on the left axis tag (with Shift=5x fast, Alt/Ctrl=0.1x fine)
+    let modifiers = ui.input(|i| i.modifiers);
+    let eff_speed = speed * drag_scrub_speed_multiplier(modifiers);
     let tag_resp = ui.interact(
         tag_rect,
         outer_resp.id.with(("axis_tag", axis)),
@@ -634,7 +777,7 @@ pub fn axis_drag_f32_styled_drag(
     if tag_resp.dragged() {
         let dx = tag_resp.drag_delta().x;
         if dx.abs() > 0.0 {
-            *value += dx * (speed as f32);
+            *value += dx * (eff_speed as f32);
             tag_changed = true;
         }
     }
@@ -645,11 +788,18 @@ pub fn axis_drag_f32_styled_drag(
     ));
     child.set_clip_rect(field_rect.intersect(ui.clip_rect()));
     apply_borderless_drag_style(&mut child, theme, field_rect, true);
+    let show_dash = mixed && !tag_changed;
     let mut dv_resp = child.add(
         egui::DragValue::new(value)
-            .speed(speed)
+            .speed(eff_speed)
             .max_decimals(3)
-            .custom_formatter(|v, _| format!("{}", (v * 1000.).round() / 1000. + 0.))
+            .custom_formatter(move |v, _| {
+                if show_dash {
+                    "—".to_string()
+                } else {
+                    format!("{}", (v * 1000.).round() / 1000. + 0.)
+                }
+            })
             .min_size(vec2(
                 field_rect.width().max(1.0),
                 field_rect.height().max(1.0),
@@ -683,6 +833,32 @@ pub fn axis_drag_f32_styled_drag(
         stopped: dv_resp.drag_stopped() || tag_resp.drag_stopped(),
     };
     (dv_resp, drag)
+}
+
+/// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`)
+/// returning both the widget response and merged axis-tag + drag-value drag lifecycle.
+#[allow(clippy::too_many_arguments)]
+pub fn axis_drag_f32_styled_drag(
+    ui: &mut Ui,
+    theme: &Theme,
+    axis: &str,
+    axis_color: Color32,
+    neutral_tag: bool,
+    value: &mut f32,
+    speed: f64,
+    width: f32,
+) -> (Response, DragChange) {
+    axis_drag_f32_mixed_drag(
+        ui,
+        theme,
+        axis,
+        axis_color,
+        neutral_tag,
+        value,
+        speed,
+        width,
+        false,
+    )
 }
 
 /// Unified single-bordered `.num-box` + flush `.axis-tag` numeric drag-scrub field (`f32`).
@@ -786,8 +962,9 @@ pub fn axis_drag_i32_drag(
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
     if tag_resp.dragged() {
+        let mult = drag_scrub_speed_multiplier(ui.input(|i| i.modifiers)) as f32;
         let mut accum = ui.data_mut(|d| d.get_temp::<f32>(tag_id).unwrap_or(0.0));
-        accum += tag_resp.drag_delta().x * 0.25;
+        accum += tag_resp.drag_delta().x * 0.25 * mult;
         let step = accum.trunc() as i32;
         if step != 0 {
             *value = value.saturating_add(step);
@@ -857,13 +1034,15 @@ pub fn axis_drag_i32(
     axis_drag_i32_drag(ui, theme, axis, axis_color, neutral_tag, value, width).0
 }
 
-/// Sleek single-bordered `.num-box` drag input for scalar `f32` inspector properties.
-pub fn scalar_drag_f32(
+/// Sleek single-bordered `.num-box` drag input for scalar `f32` inspector properties with
+/// optional mixed-value (`—`) display and `Shift`/`Alt`/`Ctrl` speed modifiers.
+pub fn scalar_drag_f32_mixed(
     ui: &mut Ui,
     theme: &Theme,
     value: &mut f32,
     speed: f64,
     max_decimals: usize,
+    mixed: bool,
 ) -> Response {
     let cell_w = ui.available_width().max(48.0);
     let total_h = FIELD_HEIGHT;
@@ -873,6 +1052,7 @@ pub fn scalar_drag_f32(
     ui.painter()
         .rect_filled(outer, CornerRadius::same(4), theme.input);
 
+    let eff_speed = speed * drag_scrub_speed_multiplier(ui.input(|i| i.modifiers));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(
         egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
     ));
@@ -880,10 +1060,82 @@ pub fn scalar_drag_f32(
     apply_borderless_drag_style(&mut child, theme, inner, false);
     let dv_resp = child.add(
         egui::DragValue::new(value)
-            .speed(speed)
+            .speed(eff_speed)
             .max_decimals(max_decimals)
-            .custom_formatter(|v, decimals| {
-                egui::emath::format_with_decimals_in_range(v, 0..=*decimals.end())
+            .custom_formatter(move |v, decimals| {
+                if mixed {
+                    "—".to_string()
+                } else {
+                    egui::emath::format_with_decimals_in_range(v, 0..=*decimals.end())
+                }
+            })
+            .min_size(vec2(inner.width().max(1.0), inner.height().max(1.0)))
+            .clip_text(true),
+    );
+
+    let is_focused = dv_resp.has_focus() || dv_resp.dragged();
+    let is_hovered = outer_resp.hovered() || dv_resp.hovered();
+    let border_col = if is_focused {
+        theme.sem_prefab
+    } else if is_hovered {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    ui.painter().rect_stroke(
+        outer,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border_col),
+        egui::StrokeKind::Inside,
+    );
+    dv_resp
+}
+
+/// Sleek single-bordered `.num-box` drag input for scalar `f32` inspector properties.
+pub fn scalar_drag_f32(
+    ui: &mut Ui,
+    theme: &Theme,
+    value: &mut f32,
+    speed: f64,
+    max_decimals: usize,
+) -> Response {
+    scalar_drag_f32_mixed(ui, theme, value, speed, max_decimals, false)
+}
+
+/// Sleek single-bordered `.num-box` drag input for scalar `i64` inspector properties with
+/// optional mixed-value (`—`) display and `Shift`/`Alt`/`Ctrl` speed modifiers.
+pub fn scalar_drag_i64_mixed(
+    ui: &mut Ui,
+    theme: &Theme,
+    value: &mut i64,
+    speed: f64,
+    mixed: bool,
+) -> Response {
+    let cell_w = ui.available_width().max(48.0);
+    let total_h = FIELD_HEIGHT;
+    let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
+    let inner = outer.shrink(1.0);
+
+    ui.painter()
+        .rect_filled(outer, CornerRadius::same(4), theme.input);
+
+    let eff_speed = (speed * drag_scrub_speed_multiplier(ui.input(|i| i.modifiers))).max(0.05);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+    ));
+    child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    apply_borderless_drag_style(&mut child, theme, inner, false);
+    let dv_resp = child.add(
+        egui::DragValue::new(value)
+            .speed(eff_speed)
+            .min_decimals(0)
+            .max_decimals(0)
+            .custom_formatter(move |v, _| {
+                if mixed {
+                    "—".to_string()
+                } else {
+                    format!("{}", v.round() as i64)
+                }
             })
             .min_size(vec2(inner.width().max(1.0), inner.height().max(1.0)))
             .clip_text(true),
@@ -909,44 +1161,78 @@ pub fn scalar_drag_f32(
 
 /// Sleek single-bordered `.num-box` drag input for scalar `i64` inspector properties.
 pub fn scalar_drag_i64(ui: &mut Ui, theme: &Theme, value: &mut i64, speed: f64) -> Response {
-    let cell_w = ui.available_width().max(48.0);
-    let total_h = FIELD_HEIGHT;
-    let (outer, outer_resp) = ui.allocate_exact_size(vec2(cell_w, total_h), Sense::hover());
-    let inner = outer.shrink(1.0);
+    scalar_drag_i64_mixed(ui, theme, value, speed, false)
+}
 
-    ui.painter()
-        .rect_filled(outer, CornerRadius::same(4), theme.input);
+/// Unity-style 3-component `Vector3` field with per-axis mixed-value bitmask (`bit 0=X, 1=Y, 2=Z`)
+/// returning both the merged drag lifecycle and the bitmask of axes changed on this frame.
+pub fn vec3_editor_mixed_drag(
+    ui: &mut Ui,
+    theme: &Theme,
+    v: &mut [f32; 3],
+    speed: f64,
+    mixed_mask: u8,
+) -> (DragChange, u8) {
+    let avail = ui.available_width().max(1.0);
+    let gap = if avail >= 180. { 7. } else { 3. };
+    let w = ((avail - gap * 2.0) / 3.0).floor().max(32.0);
+    let mut change = DragChange::default();
+    let mut axis_mask = 0u8;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let cx = axis_drag_f32_mixed_drag(
+            ui,
+            theme,
+            "X",
+            theme.sem_x,
+            false,
+            &mut v[0],
+            speed,
+            w,
+            (mixed_mask & 1) != 0,
+        )
+        .1;
+        if cx.changed || cx.stopped {
+            axis_mask |= 1;
+        }
+        change = change.merge(cx);
 
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(
-        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
-    ));
-    child.set_clip_rect(inner.intersect(ui.clip_rect()));
-    apply_borderless_drag_style(&mut child, theme, inner, false);
-    let dv_resp = child.add(
-        egui::DragValue::new(value)
-            .speed(speed)
-            .min_decimals(0)
-            .max_decimals(0)
-            .min_size(vec2(inner.width().max(1.0), inner.height().max(1.0)))
-            .clip_text(true),
-    );
+        let cy = axis_drag_f32_mixed_drag(
+            ui,
+            theme,
+            "Y",
+            theme.sem_y,
+            false,
+            &mut v[1],
+            speed,
+            w,
+            (mixed_mask & 2) != 0,
+        )
+        .1;
+        if cy.changed || cy.stopped {
+            axis_mask |= 2;
+        }
+        change = change.merge(cy);
 
-    let is_focused = dv_resp.has_focus() || dv_resp.dragged();
-    let is_hovered = outer_resp.hovered() || dv_resp.hovered();
-    let border_col = if is_focused {
-        theme.sem_prefab
-    } else if is_hovered {
-        theme.border_strong
-    } else {
-        theme.border
-    };
-    ui.painter().rect_stroke(
-        outer,
-        CornerRadius::same(4),
-        Stroke::new(1.0, border_col),
-        egui::StrokeKind::Inside,
-    );
-    dv_resp
+        let last_w = ui.available_width();
+        let cz = axis_drag_f32_mixed_drag(
+            ui,
+            theme,
+            "Z",
+            theme.sem_z,
+            false,
+            &mut v[2],
+            speed,
+            last_w,
+            (mixed_mask & 4) != 0,
+        )
+        .1;
+        if cz.changed || cz.stopped {
+            axis_mask |= 4;
+        }
+        change = change.merge(cz);
+    });
+    (change, axis_mask)
 }
 
 /// Unity-style 3-component `Vector3` field returning drag lifecycle for Undo coalescing.
@@ -1239,18 +1525,18 @@ pub fn rect_int_editor(ui: &mut Ui, theme: &Theme, r: &mut [i32; 4]) -> bool {
     rect_int_editor_drag(ui, theme, r).changed
 }
 
-/// Unity-style 2-column Inspector property row with optional Prefab Override blue bar & bold label.
-/// Strictly clamps label and value widths to prevent horizontal overflow or left-side label clipping.
-pub fn property_row(
+/// Unity-style 2-column Inspector property row with optional Prefab Override blue bar, bold label,
+/// and custom hover tooltip (from Unity's `[Tooltip("...")]` attribute).
+pub fn property_row_with_tooltip(
     ui: &mut Ui,
     theme: &Theme,
     label: &str,
+    tooltip: Option<&str>,
     is_overridden: bool,
     add_value: impl FnOnce(&mut Ui),
 ) {
     let row_start = ui.cursor().min;
     let avail_w = ui.available_width().max(120.0);
-    // Share the value edge, but let long names use the gutter up to the control.
     let gap = 2.;
     let label_w = (avail_w * 0.32 + 4.)
         .round()
@@ -1258,6 +1544,7 @@ pub fn property_row(
         .min((avail_w - 68.0).max(40.0));
     let val_w = (avail_w - label_w - gap).max(60.0);
 
+    let hover_tip = tooltip.filter(|t| !t.is_empty()).unwrap_or(label);
     let resp = ui.horizontal_top(|ui| {
         ui.set_max_width(avail_w);
         ui.spacing_mut().interact_size.y = FIELD_HEIGHT;
@@ -1278,7 +1565,7 @@ pub fn property_row(
                         .color(theme.text_2)
                 };
                 ui.add(egui::Label::new(lbl_text).truncate())
-                    .on_hover_text(label);
+                    .on_hover_text(hover_tip);
             },
         );
         ui.allocate_ui_with_layout(
@@ -1299,6 +1586,197 @@ pub fn property_row(
         ui.painter()
             .rect_filled(bar, CornerRadius::same(1), theme.sem_override);
     }
+}
+
+/// Unity-style 2-column Inspector property row whose label supports horizontal drag-scrubbing
+/// for `f32` fields (`Shift` = 5x fast, `Alt`/`Ctrl` = 0.1x fine) returning the label's `DragChange`.
+#[allow(clippy::too_many_arguments)]
+pub fn property_row_scrub_f32(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    tooltip: Option<&str>,
+    is_overridden: bool,
+    value: &mut f32,
+    speed: f64,
+    add_value: impl FnOnce(&mut Ui, &mut f32) -> DragChange,
+) -> DragChange {
+    let row_start = ui.cursor().min;
+    let avail_w = ui.available_width().max(120.0);
+    let gap = 2.;
+    let label_w = (avail_w * 0.32 + 4.)
+        .round()
+        .clamp(82.0, 149.0)
+        .min((avail_w - 68.0).max(40.0));
+    let val_w = (avail_w - label_w - gap).max(60.0);
+
+    let hover_tip = tooltip.filter(|t| !t.is_empty()).unwrap_or(label);
+    let mut label_drag = DragChange::default();
+    let mut value_drag = DragChange::default();
+
+    let resp = ui.horizontal_top(|ui| {
+        ui.set_max_width(avail_w);
+        ui.spacing_mut().interact_size.y = FIELD_HEIGHT;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            vec2(label_w, FIELD_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(label_w);
+                let lbl_text = if is_overridden {
+                    egui::RichText::new(label)
+                        .size(12.)
+                        .strong()
+                        .color(theme.text)
+                } else {
+                    egui::RichText::new(label)
+                        .size(LABEL_FONT)
+                        .color(theme.text_2)
+                };
+                let lbl_resp = ui
+                    .add(egui::Label::new(lbl_text).truncate().sense(Sense::drag()))
+                    .on_hover_text(hover_tip);
+                if lbl_resp.hovered() || lbl_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if lbl_resp.dragged() {
+                    let dx = lbl_resp.drag_delta().x;
+                    if dx.abs() > 0.0 {
+                        let mult = drag_scrub_speed_multiplier(ui.input(|i| i.modifiers));
+                        *value += (dx as f64 * speed * mult) as f32;
+                        label_drag.changed = true;
+                    }
+                    label_drag.dragging = true;
+                }
+                if lbl_resp.drag_stopped() {
+                    label_drag.stopped = true;
+                }
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(val_w, FIELD_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(val_w);
+                ui.set_max_width(val_w);
+                value_drag = add_value(ui, value);
+            },
+        );
+    });
+    if is_overridden {
+        let bar = Rect::from_min_max(
+            pos2(row_start.x - 6.0, resp.response.rect.top() + 1.0),
+            pos2(row_start.x - 3.5, resp.response.rect.bottom() - 1.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), theme.sem_override);
+    }
+    label_drag.merge(value_drag)
+}
+
+/// Unity-style 2-column Inspector property row whose label supports horizontal drag-scrubbing
+/// for `i64` fields (`Shift` = 5x fast, `Alt`/`Ctrl` = 0.1x fine) returning the label's `DragChange`.
+#[allow(clippy::too_many_arguments)]
+pub fn property_row_scrub_i64(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    tooltip: Option<&str>,
+    is_overridden: bool,
+    value: &mut i64,
+    speed: f64,
+    add_value: impl FnOnce(&mut Ui, &mut i64) -> DragChange,
+) -> DragChange {
+    let row_start = ui.cursor().min;
+    let avail_w = ui.available_width().max(120.0);
+    let gap = 2.;
+    let label_w = (avail_w * 0.32 + 4.)
+        .round()
+        .clamp(82.0, 149.0)
+        .min((avail_w - 68.0).max(40.0));
+    let val_w = (avail_w - label_w - gap).max(60.0);
+
+    let hover_tip = tooltip.filter(|t| !t.is_empty()).unwrap_or(label);
+    let mut label_drag = DragChange::default();
+    let mut value_drag = DragChange::default();
+
+    let resp = ui.horizontal_top(|ui| {
+        ui.set_max_width(avail_w);
+        ui.spacing_mut().interact_size.y = FIELD_HEIGHT;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.allocate_ui_with_layout(
+            vec2(label_w, FIELD_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(label_w);
+                let lbl_text = if is_overridden {
+                    egui::RichText::new(label)
+                        .size(12.)
+                        .strong()
+                        .color(theme.text)
+                } else {
+                    egui::RichText::new(label)
+                        .size(LABEL_FONT)
+                        .color(theme.text_2)
+                };
+                let lbl_resp = ui
+                    .add(egui::Label::new(lbl_text).truncate().sense(Sense::drag()))
+                    .on_hover_text(hover_tip);
+                let accum_id = lbl_resp.id.with("lbl_scrub_i64");
+                if lbl_resp.hovered() || lbl_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if lbl_resp.dragged() {
+                    let mult = drag_scrub_speed_multiplier(ui.input(|i| i.modifiers));
+                    let mut accum = ui.data_mut(|d| d.get_temp::<f64>(accum_id).unwrap_or(0.0));
+                    accum += lbl_resp.drag_delta().x as f64 * (speed * 0.25) * mult;
+                    let step = accum.trunc() as i64;
+                    if step != 0 {
+                        *value = value.saturating_add(step);
+                        accum -= step as f64;
+                        label_drag.changed = true;
+                    }
+                    ui.data_mut(|d| d.insert_temp(accum_id, accum));
+                    label_drag.dragging = true;
+                } else {
+                    ui.data_mut(|d| d.remove::<f64>(accum_id));
+                }
+                if lbl_resp.drag_stopped() {
+                    label_drag.stopped = true;
+                }
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(val_w, FIELD_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(val_w);
+                ui.set_max_width(val_w);
+                value_drag = add_value(ui, value);
+            },
+        );
+    });
+    if is_overridden {
+        let bar = Rect::from_min_max(
+            pos2(row_start.x - 6.0, resp.response.rect.top() + 1.0),
+            pos2(row_start.x - 3.5, resp.response.rect.bottom() - 1.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), theme.sem_override);
+    }
+    label_drag.merge(value_drag)
+}
+
+/// Unity-style 2-column Inspector property row with optional Prefab Override blue bar & bold label.
+/// Strictly clamps label and value widths to prevent horizontal overflow or left-side label clipping.
+pub fn property_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    label: &str,
+    is_overridden: bool,
+    add_value: impl FnOnce(&mut Ui),
+) {
+    property_row_with_tooltip(ui, theme, label, None, is_overridden, add_value);
 }
 
 /// Unity-style Color swatch with bottom alpha bar and optional HDR badge.

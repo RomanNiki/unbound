@@ -249,6 +249,7 @@ pub fn draw_rect_transform_card(
             local_scale: [1.0; 3],
             world_position: [0.0; 3],
             world_euler_angles: [0.0; 3],
+            ..Default::default()
         });
 
     let props_snapshot = state
@@ -1390,6 +1391,7 @@ pub fn try_draw_builtin_component_body(
     available_layers: &[(i32, String)],
     object_picker: &mut Option<ObjectPickerState>,
     active_live_drag: &mut Option<LiveDragUndoState>,
+    editing_collider_comp_id: &mut Option<String>,
     bridge: &EditorBridge,
 ) -> bool {
     let Some(short) = resolve_builtin_short_name(comp_type) else {
@@ -1422,7 +1424,7 @@ pub fn try_draw_builtin_component_body(
         "CanvasScaler" => draw_canvas_scaler_body(ui, props, &mut ctx),
         "Image" | "RawImage" => draw_image_body(ui, props, &mut ctx, short == "RawImage"),
         "BoxCollider" | "SphereCollider" | "CapsuleCollider" | "MeshCollider" => {
-            draw_collider_body(ui, props, &mut ctx, short);
+            draw_collider_body(ui, props, &mut ctx, short, editing_collider_comp_id);
         }
         "Rigidbody" => draw_rigidbody_body(ui, props, &mut ctx),
         "AudioSource" => draw_audio_source_body(ui, props, &mut ctx),
@@ -1907,7 +1909,65 @@ fn draw_collider_body(
     props: &mut [SerializedProp],
     ctx: &mut BuiltinCtx<'_>,
     short: &str,
+    editing_collider_comp_id: &mut Option<String>,
 ) {
+    // Unity's "Edit Collider" interactive Scene View handle toggle (Box/Sphere/Capsule).
+    if matches!(short, "BoxCollider" | "SphereCollider" | "CapsuleCollider")
+        && let PropTarget::Component {
+            comp_id,
+            extra_comp_ids,
+            ..
+        } = ctx.target
+        && extra_comp_ids.is_empty()
+    {
+        let is_editing = editing_collider_comp_id.as_deref() == Some(comp_id);
+        widgets::property_row(ui, ctx.theme, "Edit Collider", false, |ui| {
+            let btn_fill = if is_editing {
+                ctx.theme.sem_ok.linear_multiply(0.28)
+            } else {
+                ctx.theme.elevated
+            };
+            let btn_stroke = if is_editing {
+                ctx.theme.sem_ok
+            } else {
+                ctx.theme.border
+            };
+            let btn = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if is_editing {
+                            "Editing Bounds"
+                        } else {
+                            "Edit Bounds"
+                        })
+                        .size(FIELD_FONT)
+                        .color(if is_editing {
+                            ctx.theme.sem_ok
+                        } else {
+                            ctx.theme.text
+                        }),
+                    )
+                    .fill(btn_fill)
+                    .stroke(Stroke::new(1.0, btn_stroke))
+                    .corner_radius(ctx.theme.small_radius()),
+                )
+                .on_hover_text("Toggle interactive face handles in Scene View (Alt = symmetric)");
+            if btn.clicked() {
+                let next = if is_editing {
+                    None
+                } else {
+                    Some(comp_id.to_string())
+                };
+                *editing_collider_comp_id = next.clone();
+                ctx.bridge.send_command(
+                    NativeGuiCommand::ColliderEditSet { comp_id: next },
+                    "Toggle Edit Collider",
+                    RefreshFlags::NONE,
+                );
+            }
+        });
+    }
+
     if short == "MeshCollider" {
         ctx.draw(ui, props, "m_Convex", Some("Convex"));
     }

@@ -737,41 +737,88 @@ impl EditorApp {
     }
 
     fn request_inspector_refresh(&mut self) {
-        if let Some(go_id) = self.state.effective_inspected_go_id().map(str::to_string) {
-            if let Some(go_inst_id) = parse_instance_id_from_handle(&go_id) {
+        let inspected_ids = self.state.effective_inspected_go_ids();
+        if let Some(go_id) = inspected_ids.first().cloned() {
+            let mut go_inst_ids = Vec::with_capacity(inspected_ids.len());
+            for id in &inspected_ids {
+                if let Some(iid) = parse_instance_id_from_handle(id) {
+                    go_inst_ids.push(iid);
+                }
+            }
+            if let Some(&first_iid) = go_inst_ids.first() {
                 self.inspector_in_flight = true;
                 self.bridge
                     .request_native(NativeGuiRequest::InspectorTransform {
                         go_id: go_id.clone(),
-                        instance_id: go_inst_id,
+                        instance_id: first_iid,
+                        extra_instance_ids: go_inst_ids[1..].to_vec(),
                     });
             }
-            if let Some(node) = self.state.find_gameobject(&go_id).cloned() {
-                if node.is_prefab_instance && !self.state.status.is_playing {
+
+            let nodes: Vec<_> = inspected_ids
+                .iter()
+                .filter_map(|id| self.state.find_gameobject(id).cloned())
+                .collect();
+            let debug_mode = self.state.inspector_debug_mode;
+
+            // Exit Edit Collider mode if the edited collider is no longer on any selected GO.
+            if let Some(edit_cid) = self.state.editing_collider_comp_id.clone() {
+                let still_selected = nodes
+                    .iter()
+                    .any(|n| n.components.iter().any(|c| c.id == edit_cid));
+                if !still_selected {
+                    self.state.editing_collider_comp_id = None;
+                    self.bridge.send_command(
+                        NativeGuiCommand::ColliderEditSet { comp_id: None },
+                        "Exit Edit Collider",
+                        RefreshFlags::NONE,
+                    );
+                }
+            }
+
+            if let Some(primary) = nodes.first() {
+                if nodes.len() == 1 && primary.is_prefab_instance && !self.state.status.is_playing {
                     self.bridge
                         .request_native(NativeGuiRequest::PrefabOverrides {
                             go_id: go_id.clone(),
                         });
-                } else if !node.is_prefab_instance {
+                } else {
                     self.state.inspected_prefab_overrides = None;
                 }
-                for comp in &node.components {
-                    if comp.short_name == "Transform" {
+
+                // Match shared components across all selected GameObjects (by type & occurrence).
+                let shared_comps =
+                    crate::panels::inspector::collect_shared_component_groups(&nodes);
+                for group in shared_comps {
+                    let comp = group.primary;
+                    if comp.short_name == "Transform" && !debug_mode {
                         continue;
                     }
-                    if let Some(comp_inst_id) = parse_instance_id_from_handle(&comp.id) {
+                    let mut comp_inst_ids = Vec::with_capacity(group.comp_ids.len());
+                    for cid in &group.comp_ids {
+                        if let Some(iid) = parse_instance_id_from_handle(cid) {
+                            comp_inst_ids.push(iid);
+                        }
+                    }
+                    if let Some(&first_cid) = comp_inst_ids.first() {
                         self.bridge
                             .request_native(NativeGuiRequest::InspectorProps {
                                 go_id: go_id.clone(),
                                 comp_id: comp.id.clone(),
-                                instance_id: comp_inst_id,
+                                instance_id: first_cid,
+                                extra_instance_ids: comp_inst_ids[1..].to_vec(),
+                                debug_mode,
                             });
-                        self.bridge
-                            .request_native(NativeGuiRequest::InspectorCustomGui {
-                                go_id: go_id.clone(),
-                                comp_id: comp.id.clone(),
-                                instance_id: comp_inst_id,
-                            });
+                        if nodes.len() == 1 && !debug_mode {
+                            self.bridge
+                                .request_native(NativeGuiRequest::InspectorCustomGui {
+                                    go_id: go_id.clone(),
+                                    comp_id: comp.id.clone(),
+                                    instance_id: first_cid,
+                                });
+                        } else {
+                            self.state.inspected_custom_gui.remove(&comp.id);
+                        }
                     }
                 }
             }
@@ -856,8 +903,40 @@ impl EditorApp {
                     self.state.inspected_transform = Some(tf);
                 }
             }
-            NativeGuiResponse::InspectorProps { comp_id, props, .. } => {
-                self.state.inspected_component_props.insert(comp_id, props);
+            NativeGuiResponse::InspectorProps {
+                comp_id,
+                props,
+                meta,
+                ..
+            } => {
+                self.state
+                    .inspected_component_props
+                    .insert(comp_id.clone(), props);
+                self.state.inspected_component_meta.insert(comp_id, meta);
+            }
+            NativeGuiResponse::ComponentCatalog { generation, items } => {
+                self.state.component_catalog = items;
+                self.state.component_catalog_generation = generation;
+            }
+            NativeGuiResponse::FindReferencesInScene { label, matches } => {
+                let count = matches.len();
+                if count == 0 {
+                    self.state
+                        .toast(format!("No references to {label} found in scene"));
+                    self.state.inspector_find_refs_results = None;
+                } else {
+                    self.state.toast(format!(
+                        "Found {count} reference{} to {label} in scene",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                    if let Some(first) = matches.first() {
+                        self.state.reveal_in_hierarchy(&first.id);
+                    }
+                    self.state.inspector_find_refs_results = Some((label, matches));
+                }
+            }
+            NativeGuiResponse::MaterialProperties { path, props } => {
+                self.state.inspector_material_props.insert(path, props);
             }
             NativeGuiResponse::InspectorCustomGui {
                 comp_id, stream, ..
@@ -2291,6 +2370,7 @@ pub fn parse_serialized_props(v: &Value) -> Vec<SerializedProp> {
                 .into(),
             is_array: p.get("isArray").and_then(|x| x.as_bool()).unwrap_or(false),
             value: p.get("value").cloned().unwrap_or(Value::Null),
+            ..Default::default()
         })
         .collect()
 }

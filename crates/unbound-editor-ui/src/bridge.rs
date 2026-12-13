@@ -9,8 +9,8 @@
 use crate::{
     imgui_stream::{GuiEvent, GuiStreamSnapshot},
     state::{
-        AssetEntry, DynamicMenuItem, PrefabOverridesData, RuntimeStatsData, SceneTree,
-        SerializedProp, TransformData,
+        AssetEntry, ComponentCatalogItem, ComponentPropMeta, DynamicMenuItem, PrefabOverridesData,
+        RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp, TransformData,
     },
 };
 use serde_json::Value;
@@ -98,11 +98,22 @@ pub enum NativeGuiRequest {
     InspectorTransform {
         go_id: String,
         instance_id: i32,
+        extra_instance_ids: Vec<i32>,
     },
     InspectorProps {
         go_id: String,
         comp_id: String,
         instance_id: i32,
+        extra_instance_ids: Vec<i32>,
+        debug_mode: bool,
+    },
+    ComponentCatalog,
+    FindReferencesInScene {
+        target_id: String,
+        label: String,
+    },
+    MaterialProperties {
+        path: String,
     },
     InspectorCustomGui {
         go_id: String,
@@ -295,6 +306,55 @@ pub enum NativeGuiCommand {
         value: Value,
         undo_group_name: Option<String>,
     },
+    MultiGameObjectModify {
+        ids: Vec<String>,
+        name: Option<String>,
+        active: Option<bool>,
+        tag: Option<String>,
+        layer: Option<i32>,
+        static_flags_set_mask: u32,
+        static_flags_clear_mask: u32,
+        apply_to_children: bool,
+        undo_group_name: Option<String>,
+    },
+    MultiTransformSet {
+        ids: Vec<String>,
+        space: String,
+        local_position: Option<[f32; 3]>,
+        local_euler_angles: Option<[f32; 3]>,
+        local_scale: Option<[f32; 3]>,
+        pos_mask: u8,
+        rot_mask: u8,
+        scale_mask: u8,
+        undo_group_name: Option<String>,
+    },
+    MultiComponentAdd {
+        game_object_ids: Vec<String>,
+        type_name: String,
+    },
+    ComponentReset {
+        comp_ids: Vec<String>,
+    },
+    ComponentPasteAsNew {
+        game_object_ids: Vec<String>,
+        type_name: String,
+        source_comp_id: Option<String>,
+        fallback_props: Vec<(String, Value)>,
+    },
+    MultiPropertySet {
+        target_ids: Vec<String>,
+        property_path: String,
+        value: Value,
+        undo_group_name: Option<String>,
+    },
+    ObjectIconSet {
+        target_ids: Vec<String>,
+        preset_id: i32,
+        asset_path: Option<String>,
+    },
+    ColliderEditSet {
+        comp_id: Option<String>,
+    },
     UiCreate {
         kind: String,
         parent_id: Option<String>,
@@ -464,6 +524,14 @@ impl NativeGuiCommand {
             Self::ComponentSetEnabled { .. } => "component_set_enabled",
             Self::ComponentReorder { .. } => "component_reorder",
             Self::PropertySet { .. } => "property_set",
+            Self::MultiGameObjectModify { .. } => "multi_gameobject_modify",
+            Self::MultiTransformSet { .. } => "multi_transform_set",
+            Self::MultiComponentAdd { .. } => "multi_component_add",
+            Self::ComponentReset { .. } => "component_reset",
+            Self::ComponentPasteAsNew { .. } => "component_paste_as_new",
+            Self::MultiPropertySet { .. } => "multi_property_set",
+            Self::ObjectIconSet { .. } => "object_icon_set",
+            Self::ColliderEditSet { .. } => "collider_edit_set",
             Self::UiCreate { .. } => "ui_create",
             Self::PrefabInstantiate { .. } => "prefab_instantiate",
             Self::PrefabCreate { .. } => "prefab_create",
@@ -528,6 +596,19 @@ pub enum NativeGuiResponse {
     InspectorProps {
         go_id: String,
         comp_id: String,
+        props: Vec<SerializedProp>,
+        meta: ComponentPropMeta,
+    },
+    ComponentCatalog {
+        generation: u64,
+        items: Vec<ComponentCatalogItem>,
+    },
+    FindReferencesInScene {
+        label: String,
+        matches: Vec<SceneReferenceMatch>,
+    },
+    MaterialProperties {
+        path: String,
         props: Vec<SerializedProp>,
     },
     InspectorCustomGui {

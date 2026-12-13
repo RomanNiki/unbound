@@ -5,11 +5,11 @@
 use crate::{
     bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     state::{
-        AssetEntry, EditorState, LiveDragUndoState, ObjectPickerState, PickerTarget,
-        SerializedProp, TransformData,
+        AssetEntry, EditorState, LiveDragUndoState, ObjectPickerState, ObjectPickerTab,
+        PickerTarget, SerializedProp, TransformData,
     },
     theme::Theme,
-    widgets::{self, DragChange, IconKind},
+    widgets::{self, DragChange, IconKind, ObjectDropHighlight},
 };
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Ui, pos2, vec2};
 use serde_json::{Value, json};
@@ -254,12 +254,199 @@ pub(crate) fn commit_coalesced_pair(
     }
 }
 
+/// Transient drag-and-drop payload exposed to `ObjectField` drawers for the current frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectorDragPayload {
+    HierarchyObject {
+        id: String,
+        name: String,
+        component_short_names: Vec<String>,
+        component_full_names: Vec<String>,
+    },
+    ProjectAsset {
+        path: String,
+        asset_type: String,
+        short_type: String,
+    },
+}
+
+/// Ping request emitted when the user clicks an assigned `ObjectField` body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectPingRequest {
+    AssetPath { path: String, name: String },
+    SceneInstance { instance_id: i64, name: String },
+}
+
+pub(crate) fn set_frame_drag_payload(ctx: &egui::Context, payload: Option<InspectorDragPayload>) {
+    let key = egui::Id::NULL.with("unbound_inspector_drag_payload");
+    let ping_key = egui::Id::NULL.with("unbound_inspector_ping_req");
+    let consumed_key = egui::Id::NULL.with("unbound_inspector_drop_consumed");
+    ctx.data_mut(|d| {
+        match payload {
+            Some(p) => {
+                d.insert_temp(key, p);
+            }
+            None => d.remove::<InspectorDragPayload>(key),
+        }
+        d.remove::<ObjectPingRequest>(ping_key);
+        d.insert_temp(consumed_key, false);
+    });
+}
+
+pub(crate) fn take_frame_object_field_events(
+    ctx: &egui::Context,
+) -> (Option<ObjectPingRequest>, bool) {
+    let ping_key = egui::Id::NULL.with("unbound_inspector_ping_req");
+    let consumed_key = egui::Id::NULL.with("unbound_inspector_drop_consumed");
+    ctx.data_mut(|d| {
+        let ping = d.get_temp::<ObjectPingRequest>(ping_key);
+        d.remove::<ObjectPingRequest>(ping_key);
+        let consumed = d.get_temp::<bool>(consumed_key).unwrap_or(false);
+        d.insert_temp(consumed_key, false);
+        (ping, consumed)
+    })
+}
+
+/// Returns whether a Hierarchy or Project drag payload can be dropped onto an `ObjectField`
+/// expecting `expected_type` (e.g. `"Material"`, `"Texture2D"`, `"Transform"`, `"GameObject"`).
+pub fn is_drag_compatible_with_object_field(
+    payload: &InspectorDragPayload,
+    expected_type: &str,
+) -> bool {
+    let exp = expected_type.trim().to_ascii_lowercase();
+    if exp.is_empty() || exp == "object" {
+        return true;
+    }
+    match payload {
+        InspectorDragPayload::HierarchyObject {
+            component_short_names,
+            component_full_names,
+            ..
+        } => {
+            if exp == "gameobject" || exp == "transform" || exp == "component" {
+                return true;
+            }
+            component_short_names.iter().any(|s| {
+                let sl = s.to_ascii_lowercase();
+                sl == exp || sl.contains(&exp)
+            }) || component_full_names.iter().any(|s| {
+                let sl = s.to_ascii_lowercase();
+                sl == exp || sl.ends_with(&format!(".{exp}"))
+            }) || (exp == "monobehaviour"
+                && component_short_names
+                    .iter()
+                    .any(|s| s != "Transform" && s != "RectTransform"))
+                || (exp == "collider"
+                    && component_short_names
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains("collider")))
+                || (exp == "renderer"
+                    && component_short_names
+                        .iter()
+                        .any(|s| s.to_ascii_lowercase().contains("renderer")))
+        }
+        InspectorDragPayload::ProjectAsset {
+            path,
+            asset_type,
+            short_type,
+        } => {
+            let st = short_type.to_ascii_lowercase();
+            let at = asset_type.to_ascii_lowercase();
+            let lp = path.to_ascii_lowercase();
+            if st == exp || at == exp || at.ends_with(&format!(".{exp}")) {
+                return true;
+            }
+            match exp.as_str() {
+                "material" => lp.ends_with(".mat") || st.contains("material"),
+                "texture" | "texture2d" => {
+                    lp.ends_with(".png")
+                        || lp.ends_with(".jpg")
+                        || lp.ends_with(".jpeg")
+                        || lp.ends_with(".tga")
+                        || lp.ends_with(".psd")
+                        || lp.ends_with(".exr")
+                        || st.contains("texture")
+                }
+                "sprite" => {
+                    lp.ends_with(".png")
+                        || lp.ends_with(".jpg")
+                        || lp.ends_with(".tga")
+                        || st.contains("sprite")
+                        || st.contains("texture")
+                }
+                "mesh" => {
+                    lp.ends_with(".fbx")
+                        || lp.ends_with(".obj")
+                        || lp.ends_with(".glb")
+                        || lp.ends_with(".gltf")
+                        || lp.ends_with(".mesh")
+                        || st.contains("mesh")
+                }
+                "audioclip" => {
+                    lp.ends_with(".wav")
+                        || lp.ends_with(".ogg")
+                        || lp.ends_with(".mp3")
+                        || st.contains("audio")
+                }
+                "shader" => lp.ends_with(".shader") || st.contains("shader"),
+                "animationclip" => lp.ends_with(".anim") || st.contains("animationclip"),
+                "runtimeanimatorcontroller" | "animatorcontroller" => {
+                    lp.ends_with(".controller") || st.contains("animator")
+                }
+                "gameobject" => lp.ends_with(".prefab") || lp.ends_with(".fbx"),
+                "font" => lp.ends_with(".ttf") || lp.ends_with(".otf") || st.contains("font"),
+                "monoscript" => lp.ends_with(".cs") || st.contains("monoscript"),
+                "physicmaterial" | "physicsmaterial" => {
+                    lp.ends_with(".physicmaterial") || lp.ends_with(".physicsmaterial")
+                }
+                _ => st.contains(&exp) || at.contains(&exp),
+            }
+        }
+    }
+}
+
+/// Computes the Unity-style summary label for a `[Flags]` enum bitmask dropdown.
+pub fn flags_enum_summary(mask: i64, names: &[String], values: &[i64]) -> String {
+    if mask == 0 {
+        if let Some(pos) = values.iter().position(|&v| v == 0)
+            && let Some(n) = names.get(pos)
+        {
+            return n.clone();
+        }
+        return "Nothing".into();
+    }
+    if mask == -1 {
+        return "Everything".into();
+    }
+    let all_bits: i64 = values.iter().copied().fold(0i64, |acc, v| acc | v);
+    if all_bits != 0 && (mask & all_bits) == all_bits {
+        return "Everything".into();
+    }
+    if let Some(pos) = values.iter().position(|&v| v == mask)
+        && let Some(n) = names.get(pos)
+    {
+        return n.clone();
+    }
+    let mut matched = Vec::new();
+    for (name, &val) in names.iter().zip(values.iter()) {
+        if val != 0 && (mask & val) == val {
+            matched.push(name.as_str());
+        }
+    }
+    match matched.len() {
+        0 => format!("Mixed ({mask})"),
+        1 => matched[0].to_string(),
+        _ => "Mixed...".into(),
+    }
+}
+
 /// Identifies whether a serialized property edit targets a scene Component/GameObject or an Asset.
 #[derive(Clone, Copy, Debug)]
 pub enum PropTarget<'a> {
     Component {
         go_id: &'a str,
         comp_id: &'a str,
+        extra_comp_ids: &'a [String],
         comp_type: &'a str,
         is_prefab_instance: bool,
     },
@@ -300,8 +487,47 @@ impl<'a> PropTarget<'a> {
 
     fn picker_target(self) -> PickerTarget {
         match self {
-            Self::Component { comp_id, .. } => PickerTarget::Component(comp_id.to_string()),
+            Self::Component {
+                comp_id,
+                extra_comp_ids,
+                ..
+            } => {
+                if extra_comp_ids.is_empty() {
+                    PickerTarget::Component(comp_id.to_string())
+                } else {
+                    let mut all = Vec::with_capacity(1 + extra_comp_ids.len());
+                    all.push(comp_id.to_string());
+                    all.extend_from_slice(extra_comp_ids);
+                    PickerTarget::MultiComponent(all)
+                }
+            }
             Self::Asset { asset_path } => PickerTarget::Asset(asset_path.to_string()),
+        }
+    }
+
+    fn make_component_cmd(
+        comp_id: &str,
+        extra_comp_ids: &[String],
+        prop_path: &str,
+        value: Value,
+    ) -> NativeGuiCommand {
+        if extra_comp_ids.is_empty() {
+            NativeGuiCommand::PropertySet {
+                target_id: comp_id.to_string(),
+                property_path: prop_path.to_string(),
+                value,
+                undo_group_name: None,
+            }
+        } else {
+            let mut target_ids = Vec::with_capacity(1 + extra_comp_ids.len());
+            target_ids.push(comp_id.to_string());
+            target_ids.extend_from_slice(extra_comp_ids);
+            NativeGuiCommand::MultiPropertySet {
+                target_ids,
+                property_path: prop_path.to_string(),
+                value,
+                undo_group_name: None,
+            }
         }
     }
 
@@ -316,18 +542,17 @@ impl<'a> PropTarget<'a> {
     ) {
         let drag_key = format!("prop::{}::{prop_path}", self.id_key());
         match self {
-            Self::Component { comp_id, .. } => {
+            Self::Component {
+                comp_id,
+                extra_comp_ids,
+                ..
+            } => {
                 commit_coalesced_edit(
                     active_live_drag,
                     bridge,
                     &drag_key,
                     label,
-                    NativeGuiCommand::PropertySet {
-                        target_id: comp_id.to_string(),
-                        property_path: prop_path.to_string(),
-                        value,
-                        undo_group_name: None,
-                    },
+                    Self::make_component_cmd(comp_id, extra_comp_ids, prop_path, value),
                     change,
                     RefreshFlags::new(false, true, false),
                 );
@@ -353,14 +578,13 @@ impl<'a> PropTarget<'a> {
 
     fn commit(self, bridge: &EditorBridge, prop_path: &str, value: Value, label: &str) {
         match self {
-            Self::Component { comp_id, .. } => {
+            Self::Component {
+                comp_id,
+                extra_comp_ids,
+                ..
+            } => {
                 bridge.send_command(
-                    NativeGuiCommand::PropertySet {
-                        target_id: comp_id.to_string(),
-                        property_path: prop_path.to_string(),
-                        value,
-                        undo_group_name: None,
-                    },
+                    Self::make_component_cmd(comp_id, extra_comp_ids, prop_path, value),
                     label,
                     RefreshFlags::new(false, true, false),
                 );
@@ -435,12 +659,15 @@ pub fn is_path_overridden(overridden: Option<&HashSet<String>>, prop_path: &str)
 }
 
 /// Renders the Unity Transform component card with Position, Rotation, Scale RGB drag fields,
-/// Reset / Reset Position / Reset Rotation / Reset Scale menu, and Undo-backed `transform_set`.
+/// multi-object per-axis mixed-value `—` indicators, Reset / Reset Position / Reset Rotation /
+/// Reset Scale menu, and Undo-backed `transform_set` / `multi_transform_set`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_transform_card(
     ui: &mut Ui,
     state: &mut EditorState,
     bridge: &EditorBridge,
     go_id: &str,
+    extra_go_ids: &[String],
     transform_comp_id: Option<&str>,
     is_prefab_instance: bool,
 ) {
@@ -462,9 +689,10 @@ pub fn draw_transform_card(
             local_scale: [1.0; 3],
             world_position: [0.0; 3],
             world_euler_angles: [0.0; 3],
+            ..Default::default()
         });
 
-    let overridden_paths = if is_prefab_instance {
+    let overridden_paths = if is_prefab_instance && extra_go_ids.is_empty() {
         state
             .inspected_prefab_overrides
             .as_ref()
@@ -483,8 +711,11 @@ pub fn draw_transform_card(
     let mut reset_action: Option<&'static str> = None;
     let mut revert_prop: Option<&'static str> = None;
     let mut pos_change = DragChange::default();
+    let mut pos_axis_mask = 0u8;
     let mut rot_change = DragChange::default();
+    let mut rot_axis_mask = 0u8;
     let mut scale_change = DragChange::default();
+    let mut scale_axis_mask = 0u8;
 
     let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
@@ -558,8 +789,15 @@ pub fn draw_transform_card(
 
                     let pos_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Position", pos_overridden, |ui| {
-                            pos_change =
-                                widgets::vec3_editor_drag(ui, &theme, &mut tf.local_position, 0.05);
+                            let (c, m) = widgets::vec3_editor_mixed_drag(
+                                ui,
+                                &theme,
+                                &mut tf.local_position,
+                                0.05,
+                                tf.pos_mixed,
+                            );
+                            pos_change = c;
+                            pos_axis_mask = m;
                         });
                     });
                     if pos_overridden {
@@ -573,12 +811,15 @@ pub fn draw_transform_card(
 
                     let rot_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Rotation", rot_overridden, |ui| {
-                            rot_change = widgets::vec3_editor_drag(
+                            let (c, m) = widgets::vec3_editor_mixed_drag(
                                 ui,
                                 &theme,
                                 &mut tf.local_euler_angles,
                                 0.5,
+                                tf.rot_mixed,
                             );
+                            rot_change = c;
+                            rot_axis_mask = m;
                         });
                     });
                     if rot_overridden {
@@ -592,8 +833,15 @@ pub fn draw_transform_card(
 
                     let scale_row = ui.scope(|ui| {
                         widgets::property_row(ui, &theme, "Scale", scale_overridden, |ui| {
-                            scale_change =
-                                widgets::vec3_editor_drag(ui, &theme, &mut tf.local_scale, 0.02);
+                            let (c, m) = widgets::vec3_editor_mixed_drag(
+                                ui,
+                                &theme,
+                                &mut tf.local_scale,
+                                0.02,
+                                tf.scale_mixed,
+                            );
+                            scale_change = c;
+                            scale_axis_mask = m;
                         });
                     });
                     if scale_overridden {
@@ -616,74 +864,88 @@ pub fn draw_transform_card(
         }
     }
 
+    let make_tf_cmd = |local_position: Option<[f32; 3]>,
+                       local_euler_angles: Option<[f32; 3]>,
+                       local_scale: Option<[f32; 3]>,
+                       pos_mask: u8,
+                       rot_mask: u8,
+                       scale_mask: u8,
+                       undo_name: &str| {
+        if extra_go_ids.is_empty() {
+            NativeGuiCommand::TransformSet {
+                id: go_id.into(),
+                space: "local".into(),
+                position: None,
+                local_position,
+                euler_angles: None,
+                local_euler_angles,
+                local_scale,
+                undo_group_name: Some(undo_name.into()),
+            }
+        } else {
+            let mut ids = Vec::with_capacity(1 + extra_go_ids.len());
+            ids.push(go_id.to_string());
+            ids.extend_from_slice(extra_go_ids);
+            NativeGuiCommand::MultiTransformSet {
+                ids,
+                space: "local".into(),
+                local_position,
+                local_euler_angles,
+                local_scale,
+                pos_mask,
+                rot_mask,
+                scale_mask,
+                undo_group_name: Some(undo_name.into()),
+            }
+        }
+    };
+
     if let Some(action) = reset_action {
         match action {
             "all" => {
                 tf.local_position = [0.0; 3];
                 tf.local_euler_angles = [0.0; 3];
                 tf.local_scale = [1.0; 3];
+                tf.pos_mixed = 0;
+                tf.rot_mixed = 0;
+                tf.scale_mixed = 0;
                 bridge.send_command(
-                    NativeGuiCommand::TransformSet {
-                        id: go_id.into(),
-                        space: "local".into(),
-                        position: None,
-                        local_position: Some([0.0, 0.0, 0.0]),
-                        euler_angles: None,
-                        local_euler_angles: Some([0.0, 0.0, 0.0]),
-                        local_scale: Some([1.0, 1.0, 1.0]),
-                        undo_group_name: Some("Reset Transform".into()),
-                    },
+                    make_tf_cmd(
+                        Some([0.0, 0.0, 0.0]),
+                        Some([0.0, 0.0, 0.0]),
+                        Some([1.0, 1.0, 1.0]),
+                        7,
+                        7,
+                        7,
+                        "Reset Transform",
+                    ),
                     "Reset Transform",
                     RefreshFlags::new(false, true, false),
                 );
             }
             "pos" => {
                 tf.local_position = [0.0; 3];
+                tf.pos_mixed = 0;
                 bridge.send_command(
-                    NativeGuiCommand::TransformSet {
-                        id: go_id.into(),
-                        space: "local".into(),
-                        position: None,
-                        local_position: Some([0.0, 0.0, 0.0]),
-                        euler_angles: None,
-                        local_euler_angles: None,
-                        local_scale: None,
-                        undo_group_name: Some("Reset Position".into()),
-                    },
+                    make_tf_cmd(Some([0.0, 0.0, 0.0]), None, None, 7, 0, 0, "Reset Position"),
                     "Reset Position",
                     RefreshFlags::new(false, true, false),
                 );
             }
             "rot" => {
                 tf.local_euler_angles = [0.0; 3];
+                tf.rot_mixed = 0;
                 bridge.send_command(
-                    NativeGuiCommand::TransformSet {
-                        id: go_id.into(),
-                        space: "local".into(),
-                        position: None,
-                        local_position: None,
-                        euler_angles: None,
-                        local_euler_angles: Some([0.0, 0.0, 0.0]),
-                        local_scale: None,
-                        undo_group_name: Some("Reset Rotation".into()),
-                    },
+                    make_tf_cmd(None, Some([0.0, 0.0, 0.0]), None, 0, 7, 0, "Reset Rotation"),
                     "Reset Rotation",
                     RefreshFlags::new(false, true, false),
                 );
             }
             "scale" => {
                 tf.local_scale = [1.0; 3];
+                tf.scale_mixed = 0;
                 bridge.send_command(
-                    NativeGuiCommand::TransformSet {
-                        id: go_id.into(),
-                        space: "local".into(),
-                        position: None,
-                        local_position: None,
-                        euler_angles: None,
-                        local_euler_angles: None,
-                        local_scale: Some([1.0, 1.0, 1.0]),
-                        undo_group_name: Some("Reset Scale".into()),
-                    },
+                    make_tf_cmd(None, None, Some([1.0, 1.0, 1.0]), 0, 0, 7, "Reset Scale"),
                     "Reset Scale",
                     RefreshFlags::new(false, true, false),
                 );
@@ -708,64 +970,71 @@ pub fn draw_transform_card(
     }
 
     if pos_change.changed || pos_change.stopped {
+        let mask = if pos_axis_mask == 0 { 7 } else { pos_axis_mask };
+        tf.pos_mixed &= !mask;
         let key = format!("tf::pos::{go_id}");
         commit_coalesced_edit(
             &mut state.active_live_drag,
             bridge,
             &key,
             "Move Transform",
-            NativeGuiCommand::TransformSet {
-                id: go_id.into(),
-                space: "local".into(),
-                position: None,
-                local_position: Some(tf.local_position),
-                euler_angles: None,
-                local_euler_angles: None,
-                local_scale: None,
-                undo_group_name: Some("Move Transform".into()),
-            },
+            make_tf_cmd(
+                Some(tf.local_position),
+                None,
+                None,
+                mask,
+                0,
+                0,
+                "Move Transform",
+            ),
             pos_change,
             RefreshFlags::new(false, true, false),
         );
         state.inspected_transform = Some(tf);
     } else if rot_change.changed || rot_change.stopped {
+        let mask = if rot_axis_mask == 0 { 7 } else { rot_axis_mask };
+        tf.rot_mixed &= !mask;
         let key = format!("tf::rot::{go_id}");
         commit_coalesced_edit(
             &mut state.active_live_drag,
             bridge,
             &key,
             "Rotate Transform",
-            NativeGuiCommand::TransformSet {
-                id: go_id.into(),
-                space: "local".into(),
-                position: None,
-                local_position: None,
-                euler_angles: None,
-                local_euler_angles: Some(tf.local_euler_angles),
-                local_scale: None,
-                undo_group_name: Some("Rotate Transform".into()),
-            },
+            make_tf_cmd(
+                None,
+                Some(tf.local_euler_angles),
+                None,
+                0,
+                mask,
+                0,
+                "Rotate Transform",
+            ),
             rot_change,
             RefreshFlags::new(false, true, false),
         );
         state.inspected_transform = Some(tf);
     } else if scale_change.changed || scale_change.stopped {
+        let mask = if scale_axis_mask == 0 {
+            7
+        } else {
+            scale_axis_mask
+        };
+        tf.scale_mixed &= !mask;
         let key = format!("tf::scale::{go_id}");
         commit_coalesced_edit(
             &mut state.active_live_drag,
             bridge,
             &key,
             "Scale Transform",
-            NativeGuiCommand::TransformSet {
-                id: go_id.into(),
-                space: "local".into(),
-                position: None,
-                local_position: None,
-                euler_angles: None,
-                local_euler_angles: None,
-                local_scale: Some(tf.local_scale),
-                undo_group_name: Some("Scale Transform".into()),
-            },
+            make_tf_cmd(
+                None,
+                None,
+                Some(tf.local_scale),
+                0,
+                0,
+                mask,
+                "Scale Transform",
+            ),
             scale_change,
             RefreshFlags::new(false, true, false),
         );
@@ -890,8 +1159,22 @@ pub(crate) fn draw_serialized_prop_with_label(
 ) {
     let label = label_override
         .map(str::to_string)
+        .or_else(|| prop.inspector_name.clone())
         .unwrap_or_else(|| pretty_prop_label(&prop.name));
+    let tooltip = prop.tooltip.as_deref();
+    let mixed = prop.has_multiple_different_values;
     let overridden = is_path_overridden(overridden_paths, &prop.property_path);
+
+    // UBP2 Decorators: [Space] and [Header]
+    if let Some(space_h) = prop.space_height
+        && space_h > 0.0
+    {
+        ui.add_space(space_h.min(64.0));
+    }
+    for header in &prop.headers {
+        ui.add_space(6.0);
+        ui.label(RichText::new(header).size(11.5).strong().color(theme.text));
+    }
 
     let is_scalar_compound = matches!(
         prop.property_type.as_str(),
@@ -928,24 +1211,23 @@ pub(crate) fn draw_serialized_prop_with_label(
     let row_resp = ui.scope(|ui| match prop.property_type.as_str() {
         "Integer" | "ArraySize" => {
             let mut v = prop.value.as_i64().unwrap_or(0);
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                // CapsuleCollider.direction stores the local X, Y or Z axis as 0, 1 or 2.
-                // Leave out-of-range serialized values intact until the user edits them.
-                if matches!(
-                    target,
-                    PropTarget::Component {
-                        comp_type: "UnityEngine.CapsuleCollider",
-                        ..
-                    }
-                ) && prop.property_path == "m_Direction"
-                    && (0..=2).contains(&v)
-                {
-                    const AXES: [&str; 3] = ["X-Axis", "Y-Axis", "Z-Axis"];
+            if matches!(
+                target,
+                PropTarget::Component {
+                    comp_type: "UnityEngine.CapsuleCollider",
+                    ..
+                }
+            ) && prop.property_path == "m_Direction"
+                && (0..=2).contains(&v)
+            {
+                const AXES: [&str; 3] = ["X-Axis", "Y-Axis", "Z-Axis"];
+                widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                    let selected_txt = if mixed { "—" } else { AXES[v as usize] };
                     widgets::field_combo(
                         ui,
                         theme,
                         ("capsule_axis", target.id_key()),
-                        AXES[v as usize],
+                        selected_txt,
                     )
                     .show_ui(ui, |ui| {
                         for (i, axis) in AXES.iter().enumerate() {
@@ -954,37 +1236,89 @@ pub(crate) fn draw_serialized_prop_with_label(
                             }
                         }
                     });
-                } else {
-                    let resp = widgets::scalar_drag_i64(ui, theme, &mut v, 1.0);
-                    let change = DragChange::from_response(&resp);
-                    if change.changed || change.stopped {
-                        pending_drag = Some((json!(v), change));
-                    }
+                });
+            } else {
+                let min_clamp = prop.min_value.map(|m| m.ceil() as i64);
+                let range_attr = prop
+                    .range
+                    .map(|(lo, hi)| (lo.round() as i64, hi.round() as i64));
+                let change = widgets::property_row_scrub_i64(
+                    ui,
+                    theme,
+                    &label,
+                    tooltip,
+                    overridden,
+                    &mut v,
+                    1.0,
+                    |ui, val| {
+                        let resp = if let Some((lo, hi)) = range_attr {
+                            let val_w = ui.available_width().max(60.0);
+                            ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
+                            ui.add(egui::Slider::new(val, lo..=hi.max(lo)))
+                        } else {
+                            widgets::scalar_drag_i64_mixed(ui, theme, val, 1.0, mixed)
+                        };
+                        DragChange::from_response(&resp)
+                    },
+                );
+                if let Some((lo, hi)) = range_attr {
+                    v = v.clamp(lo, hi.max(lo));
                 }
-            });
-        }
-        "Float" => {
-            let mut v = prop.value.as_f64().unwrap_or(0.0) as f32;
-            let use_unit_slider =
-                is_unit_range_prop_name(&prop.name) && (-0.01..=1.01).contains(&v);
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let resp = if use_unit_slider {
-                    let val_w = ui.available_width().max(60.0);
-                    ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
-                    ui.add(egui::Slider::new(&mut v, 0.0..=1.0).max_decimals(3))
-                } else {
-                    widgets::scalar_drag_f32(ui, theme, &mut v, 0.05, 4)
-                };
-                let change = DragChange::from_response(&resp);
+                if let Some(mn) = min_clamp {
+                    v = v.max(mn);
+                }
                 if change.changed || change.stopped {
                     pending_drag = Some((json!(v), change));
                 }
-            });
+            }
+        }
+        "Float" => {
+            let mut v = prop.value.as_f64().unwrap_or(0.0) as f32;
+            let range_attr = prop.range;
+            let min_clamp = prop.min_value;
+            let use_unit_slider = range_attr.is_none()
+                && is_unit_range_prop_name(&prop.name)
+                && (-0.01..=1.01).contains(&v);
+            let change = widgets::property_row_scrub_f32(
+                ui,
+                theme,
+                &label,
+                tooltip,
+                overridden,
+                &mut v,
+                0.05,
+                |ui, val| {
+                    let resp = if let Some((lo, hi)) = range_attr {
+                        let val_w = ui.available_width().max(60.0);
+                        ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
+                        ui.add(egui::Slider::new(val, lo..=hi.max(lo)).max_decimals(3))
+                    } else if use_unit_slider {
+                        let val_w = ui.available_width().max(60.0);
+                        ui.spacing_mut().slider_width = (val_w - 58.0).max(36.0);
+                        ui.add(egui::Slider::new(val, 0.0..=1.0).max_decimals(3))
+                    } else {
+                        widgets::scalar_drag_f32_mixed(ui, theme, val, 0.05, 4, mixed)
+                    };
+                    DragChange::from_response(&resp)
+                },
+            );
+            if let Some((lo, hi)) = range_attr {
+                v = v.clamp(lo, hi.max(lo));
+            }
+            if let Some(mn) = min_clamp {
+                v = v.max(mn);
+            }
+            if change.changed || change.stopped {
+                pending_drag = Some((json!(v), change));
+            }
         }
         "Boolean" => {
             let mut v = prop.value.as_bool().unwrap_or(false);
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if ui.checkbox(&mut v, "").on_hover_text(&label).changed() {
+            widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                if widgets::checkbox_mixed(ui, theme, &mut v, mixed, "")
+                    .on_hover_text(tooltip.unwrap_or(&label))
+                    .changed()
+                {
                     pending_commit = Some(Value::Bool(v));
                 }
             });
@@ -994,20 +1328,64 @@ pub(crate) fn draw_serialized_prop_with_label(
             let edit_id = egui::Id::NULL.with(("prop_str", target.id_key(), &prop.property_path));
             let mut buf: String = ui
                 .data_mut(|d| d.get_temp::<String>(edit_id))
-                .unwrap_or_else(|| server_val.to_string());
+                .unwrap_or_else(|| {
+                    if mixed {
+                        String::new()
+                    } else {
+                        server_val.to_string()
+                    }
+                });
             let mut has_focus = false;
             let mut committed = false;
 
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let resp = ui.add(widgets::field_edit(&mut buf));
-                has_focus = resp.has_focus();
-                if resp.lost_focus() || (has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                {
-                    if buf != server_val {
+            if let Some((min_lines, max_lines)) = prop.text_area {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new(&label)
+                            .size(crate::theme::LABEL_FONT)
+                            .color(if overridden { theme.text } else { theme.text_2 }),
+                    )
+                    .on_hover_text(tooltip.unwrap_or(&label));
+                    let max_h = (max_lines.max(min_lines).clamp(2, 16) as f32) * 16.0 + 10.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("prop_textarea", target.id_key(), &prop.property_path))
+                        .max_height(max_h)
+                        .show(ui, |ui| {
+                            let mut edit = egui::TextEdit::multiline(&mut buf)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(min_lines.clamp(2, 12) as usize)
+                                .font(egui::FontId::proportional(crate::theme::FIELD_FONT));
+                            if mixed {
+                                edit = edit.hint_text("—");
+                            }
+                            let resp = ui.add(edit);
+                            has_focus = resp.has_focus();
+                            let ctrl_enter = has_focus
+                                && ui.input(|i| {
+                                    i.modifiers.command && i.key_pressed(egui::Key::Enter)
+                                });
+                            if (resp.lost_focus() || ctrl_enter) && (mixed || buf != server_val) {
+                                committed = true;
+                            }
+                        });
+                });
+            } else {
+                widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                    let mut edit = widgets::field_edit(&mut buf);
+                    if mixed {
+                        edit = edit.hint_text("—");
+                    }
+                    let resp = ui.add(edit);
+                    has_focus = resp.has_focus();
+                    if (resp.lost_focus()
+                        || (has_focus && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                        && (mixed && !buf.is_empty() || !mixed && buf != server_val)
+                    {
                         committed = true;
                     }
-                }
-            });
+                });
+            }
 
             if committed {
                 let final_val = if prop.property_type == "Character" {
@@ -1048,41 +1426,105 @@ pub(crate) fn draw_serialized_prop_with_label(
                 .unwrap_or_else(|| format!("Value ({cur_int})"));
 
             let options = enum_options_for_prop(prop);
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                widgets::field_combo(
-                    ui,
-                    theme,
-                    ("prop_enum", target.id_key(), &prop.property_path),
-                    &cur_name,
-                )
-                .show_ui(ui, |ui| {
-                    if !options.is_empty() {
-                        for (i, opt) in options.iter().enumerate() {
-                            let selected =
-                                opt.eq_ignore_ascii_case(&cur_name) || i as i64 == cur_idx;
-                            if ui.selectable_label(selected, opt).clicked() {
-                                pending_commit = Some(json!(opt));
+            let enum_values: Vec<i64> = prop
+                .value
+                .get("enumValues")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                .filter(|v: &Vec<i64>| v.len() == options.len())
+                .unwrap_or_else(|| (0..options.len()).map(|i| 1i64 << (i.min(62))).collect());
+
+            if prop.is_flags_enum && !options.is_empty() {
+                let mut mask = cur_int;
+                let summary = if mixed {
+                    "—".to_string()
+                } else {
+                    flags_enum_summary(mask, &options, &enum_values)
+                };
+                widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                    widgets::field_combo(
+                        ui,
+                        theme,
+                        ("prop_flags_enum", target.id_key(), &prop.property_path),
+                        &summary,
+                    )
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(!mixed && mask == 0, "Nothing")
+                            .clicked()
+                        {
+                            mask = 0;
+                            pending_commit = Some(json!(mask));
+                        }
+                        let all_bits: i64 =
+                            enum_values.iter().copied().fold(0i64, |acc, v| acc | v);
+                        if ui
+                            .selectable_label(
+                                !mixed
+                                    && (mask == -1
+                                        || (all_bits != 0 && (mask & all_bits) == all_bits)),
+                                "Everything",
+                            )
+                            .clicked()
+                        {
+                            mask = -1;
+                            pending_commit = Some(json!(mask));
+                        }
+                        ui.separator();
+                        for (opt, &bit) in options.iter().zip(enum_values.iter()) {
+                            if bit == 0 {
+                                continue;
+                            }
+                            let mut set = !mixed && (mask & bit) == bit;
+                            if ui.checkbox(&mut set, opt).changed() {
+                                if set {
+                                    mask |= bit;
+                                } else {
+                                    mask &= !bit;
+                                }
+                                pending_commit = Some(json!(mask));
                             }
                         }
-                    } else {
-                        let mut idx_val = cur_int as i32;
-                        ui.label(
-                            RichText::new(format!("Current: {cur_name}"))
-                                .size(10.5)
-                                .color(theme.text_3),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Index").size(11.0).color(theme.text_2));
-                            if ui
-                                .add(egui::DragValue::new(&mut idx_val).speed(1))
-                                .changed()
-                            {
-                                pending_commit = Some(json!(idx_val));
-                            }
-                        });
-                    }
+                    });
                 });
-            });
+            } else {
+                let selected_txt = if mixed { "—" } else { cur_name.as_str() };
+                widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                    widgets::field_combo(
+                        ui,
+                        theme,
+                        ("prop_enum", target.id_key(), &prop.property_path),
+                        selected_txt,
+                    )
+                    .show_ui(ui, |ui| {
+                        if !options.is_empty() {
+                            for (i, opt) in options.iter().enumerate() {
+                                let selected = !mixed
+                                    && (opt.eq_ignore_ascii_case(&cur_name) || i as i64 == cur_idx);
+                                if ui.selectable_label(selected, opt).clicked() {
+                                    pending_commit = Some(json!(opt));
+                                }
+                            }
+                        } else {
+                            let mut idx_val = cur_int as i32;
+                            ui.label(
+                                RichText::new(format!("Current: {cur_name}"))
+                                    .size(10.5)
+                                    .color(theme.text_3),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Index").size(11.0).color(theme.text_2));
+                                if ui
+                                    .add(egui::DragValue::new(&mut idx_val).speed(1))
+                                    .changed()
+                                {
+                                    pending_commit = Some(json!(idx_val));
+                                }
+                            });
+                        }
+                    });
+                });
+            }
         }
         "Vector2" => {
             let mut v = json_to_vec2(&prop.value);
@@ -1239,7 +1681,9 @@ pub(crate) fn draw_serialized_prop_with_label(
         "Color" => {
             let rgba = json_to_rgba(&prop.value);
             let lower = prop.name.to_ascii_lowercase();
-            let is_hdr = rgba[0] > 1.0
+            let (show_alpha, attr_hdr) = prop.color_usage.unwrap_or((true, false));
+            let is_hdr = attr_hdr
+                || rgba[0] > 1.0
                 || rgba[1] > 1.0
                 || rgba[2] > 1.0
                 || lower.contains("emission")
@@ -1247,8 +1691,23 @@ pub(crate) fn draw_serialized_prop_with_label(
             let popup_id = egui::Id::NULL.with(("color_pop", target.id_key(), &prop.property_path));
             let mut pop_open = ui.data_mut(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
 
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                if widgets::color_swatch_button(ui, theme, rgba, is_hdr).clicked() {
+            widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                let display_rgba = if show_alpha {
+                    rgba
+                } else {
+                    [rgba[0], rgba[1], rgba[2], 1.0]
+                };
+                let swatch = widgets::color_swatch_button(ui, theme, display_rgba, is_hdr);
+                if mixed {
+                    ui.painter().text(
+                        swatch.rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "—",
+                        egui::FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
+                }
+                if swatch.clicked() {
                     pop_open = !pop_open;
                     ui.data_mut(|d| d.insert_temp(popup_id, pop_open));
                 }
@@ -1286,7 +1745,7 @@ pub(crate) fn draw_serialized_prop_with_label(
                                     base_rgba[0] * mult,
                                     base_rgba[1] * mult,
                                     base_rgba[2] * mult,
-                                    base_rgba[3],
+                                    if show_alpha { base_rgba[3] } else { 1.0 },
                                 ];
                                 changed = true;
                             }
@@ -1317,33 +1776,40 @@ pub(crate) fn draw_serialized_prop_with_label(
                                         .range(0.0..=100.0),
                                 )
                                 .changed();
-                            ui.label(RichText::new("A").size(10.5).color(theme.text_2));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut edited[3])
-                                        .speed(0.01)
-                                        .range(0.0..=1.0),
-                                )
-                                .changed();
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("HDR Intensity")
-                                    .size(11.0)
-                                    .color(theme.text_2),
-                            );
-                            if ui
-                                .add(egui::Slider::new(&mut intensity, -4.0..=10.0).max_decimals(2))
-                                .changed()
-                            {
-                                let mult = 2.0f32.powf(intensity);
-                                edited[0] = base_rgba[0] * mult;
-                                edited[1] = base_rgba[1] * mult;
-                                edited[2] = base_rgba[2] * mult;
-                                changed = true;
+                            if show_alpha {
+                                ui.label(RichText::new("A").size(10.5).color(theme.text_2));
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut edited[3])
+                                            .speed(0.01)
+                                            .range(0.0..=1.0),
+                                    )
+                                    .changed();
                             }
                         });
+                        if is_hdr {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("HDR Intensity")
+                                        .size(11.0)
+                                        .color(theme.text_2),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut intensity, -4.0..=10.0)
+                                            .max_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    let mult = 2.0f32.powf(intensity);
+                                    edited[0] = base_rgba[0] * mult;
+                                    edited[1] = base_rgba[1] * mult;
+                                    edited[2] = base_rgba[2] * mult;
+                                    changed = true;
+                                }
+                            });
+                        }
                     });
 
                 if !open_flag {
@@ -1354,7 +1820,7 @@ pub(crate) fn draw_serialized_prop_with_label(
                         "r": edited[0],
                         "g": edited[1],
                         "b": edited[2],
-                        "a": edited[3],
+                        "a": if show_alpha { edited[3] } else { 1.0 },
                     }));
                 }
             }
@@ -1440,16 +1906,89 @@ pub(crate) fn draw_serialized_prop_with_label(
                 format!("None ({expected_type})")
             };
 
-            widgets::property_row(ui, theme, &label, overridden, |ui| {
-                let field = widgets::object_field(
+            let active_drag = ui.ctx().data(|d| {
+                d.get_temp::<InspectorDragPayload>(
+                    egui::Id::NULL.with("unbound_inspector_drag_payload"),
+                )
+            });
+            let drag_compatible = active_drag
+                .as_ref()
+                .map(|p| is_drag_compatible_with_object_field(p, &expected_type));
+            let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+            let pointer_released = ui.input(|i| i.pointer.any_released());
+
+            widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                // Predict drop rect before painting so valid/invalid highlight appears immediately on hover.
+                let next_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    vec2(
+                        ui.available_width().max(crate::theme::FIELD_HEIGHT),
+                        crate::theme::FIELD_HEIGHT,
+                    ),
+                );
+                let pointer_over = pointer_pos.is_some_and(|p| next_rect.contains(p));
+                let drop_hl = match (pointer_over, drag_compatible) {
+                    (true, Some(true)) => ObjectDropHighlight::Valid,
+                    (true, Some(false)) => ObjectDropHighlight::Invalid,
+                    _ => ObjectDropHighlight::None,
+                };
+                let (field, obj_res) = widgets::object_field_ex(
                     ui,
                     theme,
                     ui.available_width(),
                     &display,
                     is_missing,
                     is_assigned,
+                    mixed,
+                    drop_hl,
                 );
-                open_picker = field.clicked();
+                if pointer_over
+                    && pointer_released
+                    && drag_compatible == Some(true)
+                    && let Some(payload) = &active_drag
+                {
+                    let drop_val = match payload {
+                        InspectorDragPayload::HierarchyObject { id, .. } => json!(id),
+                        InspectorDragPayload::ProjectAsset { path, .. } => json!(path),
+                    };
+                    pending_commit = Some(drop_val);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::NULL.with("unbound_inspector_drop_consumed"), true);
+                    });
+                } else if obj_res.picker_clicked || (obj_res.body_clicked && !is_assigned) {
+                    open_picker = true;
+                } else if obj_res.body_clicked && is_assigned && !mixed {
+                    let ping_key = egui::Id::NULL.with("unbound_inspector_ping_req");
+                    if let Some(asset_path) = prop
+                        .value
+                        .get("assetPath")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                ping_key,
+                                ObjectPingRequest::AssetPath {
+                                    path: asset_path.to_string(),
+                                    name: display.clone(),
+                                },
+                            );
+                        });
+                    } else if let Some(inst_id) =
+                        prop.value.get("instanceId").and_then(|v| v.as_i64())
+                        && inst_id != 0
+                    {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                ping_key,
+                                ObjectPingRequest::SceneInstance {
+                                    instance_id: inst_id,
+                                    name: display.clone(),
+                                },
+                            );
+                        });
+                    }
+                }
                 if is_assigned {
                     field.on_hover_text(&expected_type).context_menu(|ui| {
                         if ui.button("Clear Reference").clicked() {
@@ -1625,8 +2164,10 @@ pub(crate) fn draw_serialized_prop_with_label(
             }
         }
         _ => {
+            let is_managed_ref =
+                prop.is_serialize_reference || prop.property_type == "ManagedReference";
             if let Some(map) = prop.value.as_object()
-                && !map.is_empty()
+                && (!map.is_empty() || is_managed_ref)
             {
                 let fold_id =
                     egui::Id::NULL.with(("prop_struct", target.id_key(), &prop.property_path));
@@ -1638,7 +2179,7 @@ pub(crate) fn draw_serialized_prop_with_label(
                         IconKind::ChevronRight
                     };
                     widgets::icon_widget(ui, 11.0, ico, theme.text_3);
-                    ui.add(
+                    let lbl_r = ui.add(
                         egui::Label::new(RichText::new(&label).size(11.5).color(if overridden {
                             theme.text
                         } else {
@@ -1646,7 +2187,26 @@ pub(crate) fn draw_serialized_prop_with_label(
                         }))
                         .truncate()
                         .sense(Sense::click()),
-                    )
+                    );
+                    if is_managed_ref {
+                        let badge_txt = if let Some(cur) = prop.managed_ref_current_type.as_deref()
+                        {
+                            cur.rsplit('.').next().unwrap_or(cur).to_string()
+                        } else if let Some(base) = prop.managed_ref_base_type.as_deref() {
+                            format!("Null ({})", base.rsplit('.').next().unwrap_or(base))
+                        } else {
+                            "SerializeReference".to_string()
+                        };
+                        widgets::pill_badge(
+                            ui,
+                            theme.elevated,
+                            theme.sem_prefab,
+                            theme.border_strong,
+                            &badge_txt,
+                            true,
+                        );
+                    }
+                    lbl_r
                 });
                 if hdr.inner.clicked() {
                     open = !open;
@@ -1656,6 +2216,14 @@ pub(crate) fn draw_serialized_prop_with_label(
                     let entries: Vec<(String, Value)> =
                         map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     ui.indent(fold_id, |ui| {
+                        if entries.is_empty() {
+                            ui.label(
+                                RichText::new("Null managed reference")
+                                    .size(10.5)
+                                    .italics()
+                                    .color(theme.text_3),
+                            );
+                        }
                         for (sub_k, sub_v) in entries {
                             let mut sub_prop = SerializedProp {
                                 property_path: format!("{}.{}", prop.property_path, sub_k),
@@ -1664,6 +2232,7 @@ pub(crate) fn draw_serialized_prop_with_label(
                                 type_name: String::new(),
                                 is_array: sub_v.is_array(),
                                 value: sub_v,
+                                ..Default::default()
                             };
                             draw_serialized_prop(
                                 ui,
@@ -1679,9 +2248,31 @@ pub(crate) fn draw_serialized_prop_with_label(
                         }
                     });
                 }
+            } else if is_managed_ref {
+                let badge_txt = if let Some(cur) = prop.managed_ref_current_type.as_deref() {
+                    cur.rsplit('.').next().unwrap_or(cur).to_string()
+                } else if let Some(base) = prop.managed_ref_base_type.as_deref() {
+                    format!("Null ({})", base.rsplit('.').next().unwrap_or(base))
+                } else {
+                    "Null".to_string()
+                };
+                widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
+                    widgets::pill_badge(
+                        ui,
+                        theme.elevated,
+                        theme.sem_prefab,
+                        theme.border_strong,
+                        &badge_txt,
+                        true,
+                    );
+                });
             } else {
-                let text = compact_value_preview(&prop.value);
-                widgets::property_row(ui, theme, &label, overridden, |ui| {
+                let text = if mixed {
+                    "—".to_string()
+                } else {
+                    compact_value_preview(&prop.value)
+                };
+                widgets::property_row_with_tooltip(ui, theme, &label, tooltip, overridden, |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(text).size(11.0).color(theme.text_3))
                             .truncate(),
@@ -2381,6 +2972,7 @@ fn open_picker_for(
         property_path,
         expected_type,
         search: String::new(),
+        active_tab: ObjectPickerTab::Assets,
         query_id: 0,
         results: Vec::new(),
     };
@@ -2443,23 +3035,52 @@ pub fn show_object_picker_modal(
 
             let query_lower = picker.search.trim().to_ascii_lowercase();
             let type_lower = picker.expected_type.to_ascii_lowercase();
-            let is_scene_candidate_type = matches!(picker.target, PickerTarget::Component(_))
-                && matches!(
-                    type_lower.as_str(),
-                    "" | "object"
-                        | "gameobject"
-                        | "transform"
-                        | "component"
-                        | "monobehaviour"
-                        | "behaviour"
-                        | "camera"
-                        | "light"
-                        | "rigidbody"
-                        | "collider"
-                        | "audiosource"
-                        | "animator"
-                        | "recttransform"
-                );
+            let is_scene_candidate_type = matches!(
+                picker.target,
+                PickerTarget::Component(_) | PickerTarget::MultiComponent(_)
+            ) && matches!(
+                type_lower.as_str(),
+                "" | "object"
+                    | "gameobject"
+                    | "transform"
+                    | "component"
+                    | "monobehaviour"
+                    | "behaviour"
+                    | "camera"
+                    | "light"
+                    | "rigidbody"
+                    | "collider"
+                    | "audiosource"
+                    | "animator"
+                    | "recttransform"
+            );
+
+            if is_scene_candidate_type {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .selectable_label(
+                            picker.active_tab == ObjectPickerTab::Assets,
+                            RichText::new("Assets").size(11.5),
+                        )
+                        .clicked()
+                    {
+                        picker.active_tab = ObjectPickerTab::Assets;
+                    }
+                    if ui
+                        .selectable_label(
+                            picker.active_tab == ObjectPickerTab::Scene,
+                            RichText::new("Scene").size(11.5),
+                        )
+                        .clicked()
+                    {
+                        picker.active_tab = ObjectPickerTab::Scene;
+                    }
+                });
+                ui.add_space(4.0);
+            } else {
+                picker.active_tab = ObjectPickerTab::Assets;
+            }
 
             // Merge RPC `asset_find` results with local cached `state.assets` fallback.
             let asset_items: Vec<&AssetEntry> = if !picker.results.is_empty() {
@@ -2520,8 +3141,8 @@ pub fn show_object_picker_modal(
                         picked_value = Some(Value::Null);
                     }
 
-                    // Scene GameObjects when picking scene-compatible object types
-                    if is_scene_candidate_type {
+                    // Scene GameObjects when Scene tab is active
+                    if is_scene_candidate_type && picker.active_tab == ObjectPickerTab::Scene {
                         let scene_gos = state.all_gameobjects_flat();
                         let matching_gos: Vec<_> = scene_gos
                             .into_iter()
@@ -2603,53 +3224,57 @@ pub fn show_object_picker_modal(
                         }
                     }
 
-                    // Project Assets
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("ASSETS ({})", asset_items.len()))
-                            .size(9.5)
-                            .strong()
-                            .color(theme.text_3),
-                    );
-                    for asset in asset_items {
-                        let (ico, col) = widgets::asset_icon_and_color(
-                            &asset.asset_type,
-                            &asset.path,
-                            asset.is_folder,
-                            &theme,
+                    // Project Assets when Assets tab is active
+                    if picker.active_tab == ObjectPickerTab::Assets {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("ASSETS ({})", asset_items.len()))
+                                .size(9.5)
+                                .strong()
+                                .color(theme.text_3),
                         );
-                        let resp = egui::Frame::NONE
-                            .fill(Color32::TRANSPARENT)
-                            .corner_radius(theme.small_radius())
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    widgets::icon_widget(ui, 13.0, ico, col);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        ui.label(
-                                            RichText::new(&asset.name).size(11.5).color(theme.text),
-                                        );
-                                        ui.label(
-                                            RichText::new(&asset.path)
-                                                .size(9.5)
-                                                .color(theme.text_3),
-                                        );
-                                    });
-                                });
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                theme.small_radius(),
-                                theme.sem_prefab.linear_multiply(0.12),
+                        for asset in asset_items {
+                            let (ico, col) = widgets::asset_icon_and_color(
+                                &asset.asset_type,
+                                &asset.path,
+                                asset.is_folder,
+                                &theme,
                             );
-                        }
-                        if resp.clicked() {
-                            picked_value = Some(json!(asset.path));
+                            let resp = egui::Frame::NONE
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(theme.small_radius())
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        widgets::icon_widget(ui, 13.0, ico, col);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            ui.label(
+                                                RichText::new(&asset.name)
+                                                    .size(11.5)
+                                                    .color(theme.text),
+                                            );
+                                            ui.label(
+                                                RichText::new(&asset.path)
+                                                    .size(9.5)
+                                                    .color(theme.text_3),
+                                            );
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    resp.rect,
+                                    theme.small_radius(),
+                                    theme.sem_prefab.linear_multiply(0.12),
+                                );
+                            }
+                            if resp.clicked() {
+                                picked_value = Some(json!(asset.path));
+                            }
                         }
                     }
                 });
@@ -2681,6 +3306,16 @@ pub fn show_object_picker_modal(
             PickerTarget::Component(comp_id) => bridge.send_command(
                 NativeGuiCommand::PropertySet {
                     target_id: comp_id,
+                    property_path: picker.property_path,
+                    value: val,
+                    undo_group_name: None,
+                },
+                "Assign Object Reference",
+                RefreshFlags::new(false, true, false),
+            ),
+            PickerTarget::MultiComponent(target_ids) => bridge.send_command(
+                NativeGuiCommand::MultiPropertySet {
+                    target_ids,
                     property_path: picker.property_path,
                     value: val,
                     undo_group_name: None,

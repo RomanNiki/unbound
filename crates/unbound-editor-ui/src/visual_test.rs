@@ -1770,6 +1770,7 @@ fn inspector_parity_rect_transform_reorderable_list_and_builtins() {
         type_name: type_name.into(),
         is_array: value.is_array(),
         value,
+        ..Default::default()
     };
 
     // 1. Materials ReorderableList + MeshRenderer at narrow (280px/288px) and wide (480px) widths.

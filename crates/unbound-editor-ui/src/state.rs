@@ -382,6 +382,57 @@ pub struct TransformData {
     pub local_scale: [f32; 3],
     pub world_position: [f32; 3],
     pub world_euler_angles: [f32; 3],
+    pub pos_mixed: u8,
+    pub rot_mixed: u8,
+    pub scale_mixed: u8,
+    pub static_flags_and: u32,
+    pub static_flags_or: u32,
+    pub primary_local_file_id: i64,
+    pub primary_instance_id: i32,
+    pub icon_preset_id: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ComponentPropMeta {
+    pub target_count: u32,
+    pub primary_instance_id: i32,
+    pub primary_local_file_id: i64,
+    pub is_debug_mode: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComponentCatalogItem {
+    pub menu_path: String,
+    pub category: String,
+    pub display_name: String,
+    pub type_name: String,
+    pub full_name: String,
+    pub is_script: bool,
+    pub order: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SceneReferenceMatch {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub component_name: String,
+    pub property_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum PendingChildrenConfirm {
+    Layer {
+        go_ids: Vec<String>,
+        layer: i32,
+        layer_name: String,
+    },
+    StaticFlags {
+        go_ids: Vec<String>,
+        set_mask: u32,
+        clear_mask: u32,
+        label: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -391,6 +442,23 @@ pub struct SerializedProp {
     pub property_type: String,
     pub type_name: String,
     pub is_array: bool,
+    pub has_multiple_different_values: bool,
+    pub is_hidden_in_inspector: bool,
+    pub is_flags_enum: bool,
+    pub is_serialize_reference: bool,
+    pub is_read_only: bool,
+    pub is_delayed: bool,
+    pub headers: Vec<String>,
+    pub space_height: Option<f32>,
+    pub tooltip: Option<String>,
+    pub range: Option<(f32, f32)>,
+    pub min_value: Option<f32>,
+    pub text_area: Option<(i32, i32)>,
+    pub color_usage: Option<(bool, bool)>,
+    pub formerly_serialized_as: Option<String>,
+    pub managed_ref_base_type: Option<String>,
+    pub managed_ref_current_type: Option<String>,
+    pub inspector_name: Option<String>,
     pub value: Value,
 }
 
@@ -456,9 +524,17 @@ pub struct CustomWindowEntry {
 #[derive(Clone, Debug)]
 pub enum PickerTarget {
     Component(String),
+    MultiComponent(Vec<String>),
     Asset(String),
     Inspector { go_id: String, comp_id: String },
     Window(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ObjectPickerTab {
+    #[default]
+    Assets,
+    Scene,
 }
 
 #[derive(Clone, Debug)]
@@ -467,6 +543,7 @@ pub struct ObjectPickerState {
     pub property_path: String,
     pub expected_type: String,
     pub search: String,
+    pub active_tab: ObjectPickerTab,
     pub query_id: u64,
     pub results: Vec<AssetEntry>,
 }
@@ -622,20 +699,35 @@ pub struct EditorState {
     // Inspector
     pub inspector_lock: bool,
     pub inspector_locked_id: Option<String>,
+    pub inspector_debug_mode: bool,
     pub inspected_transform: Option<TransformData>,
     pub active_live_drag: Option<LiveDragUndoState>,
     pub inspected_component_props: HashMap<String, Vec<SerializedProp>>,
+    pub inspected_component_meta: HashMap<String, ComponentPropMeta>,
     pub inspected_custom_gui: HashMap<String, GuiStreamSnapshot>,
     pub inspected_prefab_overrides: Option<PrefabOverridesData>,
     pub inspected_asset_path: Option<String>,
     pub inspected_asset_info: Option<Value>,
     pub inspected_asset_props: Vec<SerializedProp>,
+    pub inspector_material_props: HashMap<String, Vec<SerializedProp>>,
+    pub inspector_expanded_materials: HashSet<String>,
     pub inspector_collapsed_comps: HashSet<String>,
     pub inspector_custom_foldouts: HashMap<String, bool>,
     pub inspector_name_edit: Option<(String, String)>,
     pub inspector_clipboard: Option<(String, Vec<SerializedProp>)>,
+    pub inspector_clipboard_source_id: Option<String>,
+    pub component_catalog: Vec<ComponentCatalogItem>,
+    pub component_catalog_generation: u64,
     pub add_component_open: bool,
     pub add_component_search: String,
+    pub add_component_category_stack: Vec<String>,
+    pub add_component_selected_idx: usize,
+    pub add_component_anchor: Option<egui::Pos2>,
+    pub editing_collider_comp_id: Option<String>,
+    pub pending_children_confirm: Option<PendingChildrenConfirm>,
+    pub inspector_find_refs_results: Option<(String, Vec<SceneReferenceMatch>)>,
+    pub hierarchy_ping_id: Option<(String, Instant)>,
+    pub project_ping_path: Option<(String, Instant)>,
     pub object_picker: Option<ObjectPickerState>,
     pub prefab_overrides_popup_open: bool,
     pub pending_prefab_stage_exit: Option<PrefabStageExitAction>,
@@ -838,20 +930,35 @@ impl EditorState {
             hierarchy_flat_cache: crate::panels::hierarchy::HierarchyFlatCache::default(),
             inspector_lock: false,
             inspector_locked_id: None,
+            inspector_debug_mode: false,
             inspected_transform: None,
             active_live_drag: None,
             inspected_component_props: HashMap::new(),
+            inspected_component_meta: HashMap::new(),
             inspected_custom_gui: HashMap::new(),
             inspected_prefab_overrides: None,
             inspected_asset_path: None,
             inspected_asset_info: None,
             inspected_asset_props: Vec::new(),
+            inspector_material_props: HashMap::new(),
+            inspector_expanded_materials: HashSet::new(),
             inspector_collapsed_comps: HashSet::new(),
             inspector_custom_foldouts: HashMap::new(),
             inspector_name_edit: None,
             inspector_clipboard: None,
+            inspector_clipboard_source_id: None,
+            component_catalog: Vec::new(),
+            component_catalog_generation: u64::MAX,
             add_component_open: false,
             add_component_search: String::new(),
+            add_component_category_stack: Vec::new(),
+            add_component_selected_idx: 0,
+            add_component_anchor: None,
+            editing_collider_comp_id: None,
+            pending_children_confirm: None,
+            inspector_find_refs_results: None,
+            hierarchy_ping_id: None,
+            project_ping_path: None,
             object_picker: None,
             prefab_overrides_popup_open: false,
             pending_prefab_stage_exit: None,
@@ -1085,6 +1192,31 @@ impl EditorState {
                 .as_deref()
                 .or_else(|| self.selected_ids.first().map(String::as_str))
         }
+    }
+
+    /// Returns all GameObject IDs targeted by the Inspector (respecting lock), with the primary
+    /// active GameObject first.
+    pub fn effective_inspected_go_ids(&self) -> Vec<String> {
+        if self.inspector_lock {
+            return self
+                .inspector_locked_id
+                .iter()
+                .filter(|id| self.find_gameobject(id).is_some())
+                .cloned()
+                .collect();
+        }
+        let mut out = Vec::with_capacity(self.selected_ids.len().max(1));
+        if let Some(active) = self.active_selection_id.as_deref()
+            && self.find_gameobject(active).is_some()
+        {
+            out.push(active.to_string());
+        }
+        for id in &self.selected_ids {
+            if !out.iter().any(|x| x == id) && self.find_gameobject(id).is_some() {
+                out.push(id.clone());
+            }
+        }
+        out
     }
 
     /// Flattens all visible GameObjects in order (for Shift-range selection and Light Explorer).
