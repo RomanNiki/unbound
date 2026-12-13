@@ -262,13 +262,37 @@ namespace UnityEditor.Build
             catch { return Array.Empty<Type>(); }
         }
 
-        static bool IsConcreteClass(Type type) =>
-            type != null && type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters;
+        static bool IsConcreteClass(Type type)
+        {
+            if (type == null) return false;
+            try { return type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters; }
+            catch { return false; }
+        }
 
         static bool SafeIsAssignableFrom(Type target, Type candidate)
         {
             try { return target.IsAssignableFrom(candidate); }
             catch { return false; }
+        }
+
+        static bool TryCreateCallback<T>(Type type, out T instance, out int order) where T : class, IOrderedCallback
+        {
+            try
+            {
+                instance = (T)Activator.CreateInstance(type, nonPublic: true);
+                order = instance.callbackOrder;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                var root = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                if (root.GetType().FullName == "UnityEditor.Build.BuildFailedException")
+                    throw root;
+                Console.Error.WriteLine($"Warning: build callback '{type.FullName ?? type.Name}' could not be created ({root.GetType().Name}: {root.Message})");
+                instance = null;
+                order = 0;
+                return false;
+            }
         }
 
         static int CompareEntries(OrderedEntry a, OrderedEntry b)
@@ -326,14 +350,14 @@ namespace UnityEditor.Build
                         if (!IsConcreteClass(type)) continue;
                         if (SafeIsAssignableFrom(typeof(IPreprocessBuildWithReport), type))
                         {
-                            var inst = (IPreprocessBuildWithReport)Activator.CreateInstance(type, nonPublic: true);
-                            entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report)));
+                            if (TryCreateCallback<IPreprocessBuildWithReport>(type, out var inst, out int order))
+                                entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report)));
                         }
 #pragma warning disable CS0618
                         else if (SafeIsAssignableFrom(typeof(IPreprocessBuild), type))
                         {
-                            var inst = (IPreprocessBuild)Activator.CreateInstance(type, nonPublic: true);
-                            entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report.summary.platform, report.summary.outputPath)));
+                            if (TryCreateCallback<IPreprocessBuild>(type, out var inst, out int order))
+                                entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report.summary.platform, report.summary.outputPath)));
                         }
 #pragma warning restore CS0618
                     }
@@ -354,8 +378,8 @@ namespace UnityEditor.Build
                         if (!IsConcreteClass(type)) continue;
                         if (SafeIsAssignableFrom(typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject), type))
                         {
-                            var inst = (UnityEditor.Android.IPostGenerateGradleAndroidProject)Activator.CreateInstance(type, nonPublic: true);
-                            entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostGenerateGradleAndroidProject(gradlePath)));
+                            if (TryCreateCallback<UnityEditor.Android.IPostGenerateGradleAndroidProject>(type, out var inst, out int order))
+                                entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.OnPostGenerateGradleAndroidProject(gradlePath)));
                         }
                     }
                 }
@@ -376,14 +400,14 @@ namespace UnityEditor.Build
                         {
                             if (SafeIsAssignableFrom(typeof(IPostprocessBuildWithReport), type))
                             {
-                                var inst = (IPostprocessBuildWithReport)Activator.CreateInstance(type, nonPublic: true);
-                                entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report)));
+                                if (TryCreateCallback<IPostprocessBuildWithReport>(type, out var inst, out int order))
+                                    entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report)));
                             }
 #pragma warning disable CS0618
                             else if (SafeIsAssignableFrom(typeof(IPostprocessBuild), type))
                             {
-                                var inst = (IPostprocessBuild)Activator.CreateInstance(type, nonPublic: true);
-                                entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report.summary.platform, report.summary.outputPath)));
+                                if (TryCreateCallback<IPostprocessBuild>(type, out var inst, out int order))
+                                    entries.Add(new OrderedEntry(order, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report.summary.platform, report.summary.outputPath)));
                             }
 #pragma warning restore CS0618
                         }
@@ -404,24 +428,29 @@ namespace UnityEditor.Build
         static List<(MethodInfo Method, int Order)> FindPostProcessBuildMethods(Type type)
         {
             var found = new List<(MethodInfo, int)>();
-            if (type == null || type.ContainsGenericParameters) return found;
+            if (type == null) return found;
+            try
+            {
+                if (type.ContainsGenericParameters) return found;
+            }
+            catch { return found; }
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
             MethodInfo[] methods;
             try { methods = type.GetMethods(flags); }
             catch { return found; }
             foreach (var m in methods)
             {
-                if (m.ContainsGenericParameters) continue;
-                PostProcessBuildAttribute attr;
-                try { attr = m.GetCustomAttribute<PostProcessBuildAttribute>(inherit: true); }
+                try
+                {
+                    if (m.ContainsGenericParameters) continue;
+                    var attr = m.GetCustomAttribute<PostProcessBuildAttribute>(inherit: true);
+                    if (attr == null) continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length != 2 || ps[0].ParameterType != typeof(BuildTarget) || ps[1].ParameterType != typeof(string))
+                        continue;
+                    found.Add((m, attr.callbackOrder));
+                }
                 catch { continue; }
-                if (attr == null) continue;
-                ParameterInfo[] ps;
-                try { ps = m.GetParameters(); }
-                catch { continue; }
-                if (ps.Length != 2 || ps[0].ParameterType != typeof(BuildTarget) || ps[1].ParameterType != typeof(string))
-                    continue;
-                found.Add((m, attr.callbackOrder));
             }
             return found;
         }
