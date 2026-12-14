@@ -203,9 +203,16 @@ namespace Unbound.Runtime
             s_ExitCode = 0;
         }
 
-        internal static void SetMainThreadToCurrent()
+        internal static int SetMainThreadToCurrent()
         {
+            int previous = s_MainThreadId;
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
+            return previous;
+        }
+
+        internal static void RestoreMainThreadId(int previous)
+        {
+            s_MainThreadId = previous;
         }
         internal static int ExitCode => s_ExitCode;
 

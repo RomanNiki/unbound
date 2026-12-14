@@ -236,7 +236,7 @@ public static unsafe class BuildPipelineHost
         {
             RunInWorkingDirectory(s_SessionWorkingDirectory, () =>
             {
-                PlayerLoopDriver.SetMainThreadToCurrent();
+                int prevMainThread = PlayerLoopDriver.SetMainThreadToCurrent();
                 var prevSync = SynchronizationContext.Current;
                 SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
                 try
@@ -254,6 +254,7 @@ public static unsafe class BuildPipelineHost
                 finally
                 {
                     SynchronizationContext.SetSynchronizationContext(prevSync);
+                    PlayerLoopDriver.RestoreMainThreadId(prevMainThread);
                 }
             });
         }
@@ -332,7 +333,7 @@ public static unsafe class BuildPipelineHost
 
         RunInWorkingDirectory(workDir, () =>
         {
-            PlayerLoopDriver.SetMainThreadToCurrent();
+            int prevMainThread = PlayerLoopDriver.SetMainThreadToCurrent();
             var prevSync = SynchronizationContext.Current;
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
             try
@@ -348,6 +349,7 @@ public static unsafe class BuildPipelineHost
             finally
             {
                 SynchronizationContext.SetSynchronizationContext(prevSync);
+                PlayerLoopDriver.RestoreMainThreadId(prevMainThread);
             }
         });
 

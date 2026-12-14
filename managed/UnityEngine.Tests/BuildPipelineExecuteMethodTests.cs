@@ -251,7 +251,10 @@ namespace UnityEngine.Tests
             var prevCmd = Unbound.EditorProcess.s_CommandLine;
             var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
             var prevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            var prevSelectedGroup = EditorUserBuildSettings.selectedBuildTargetGroup;
+            var prevDev = EditorUserBuildSettings.development;
             var prevSwitch = EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch;
+            var prevScenes = EditorBuildSettings.scenes;
 
             try
             {
@@ -299,10 +302,15 @@ namespace UnityEngine.Tests
             finally
             {
                 BuildPipeline.s_NativeBuildPlayer = prevNative;
+                BuildPipeline.ResetBuildInvocationTracking();
                 Unbound.EditorProcess.s_CommandLine = prevCmd;
                 EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
                 EditorUserBuildSettingsInfo.ActiveGroup = prevGroup;
+                EditorUserBuildSettings.selectedBuildTargetGroup = prevSelectedGroup;
+                EditorUserBuildSettings.development = prevDev;
                 EditorUserBuildSettingsInfo.AllowHeadlessTargetSwitch = prevSwitch;
+                EditorBuildSettings.scenes = prevScenes;
+                PlayerLoopDriver.ResetQuitState();
             }
         }
 
@@ -349,38 +357,44 @@ namespace UnityEngine.Tests
         public void ExecuteMethod_HonorsEditorApplicationExitCode_AndResolvesNestedAndPrivateStaticMethods()
         {
             SampleBuildEntryPoints.Reset();
-
-            var exitResp = BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+            try
             {
-                MethodName = typeof(SampleBuildEntryPoints).FullName + ".ExitWithCustomCode",
-                TimeoutMs = 5_000,
-            });
-            Assert.True(exitResp.QuitRequested);
-            Assert.Equal(42, exitResp.ExitCode);
-            Assert.Equal(1, SampleBuildEntryPoints.AsyncTicks);
+                var exitResp = BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+                {
+                    MethodName = typeof(SampleBuildEntryPoints).FullName + ".ExitWithCustomCode",
+                    TimeoutMs = 5_000,
+                });
+                Assert.True(exitResp.QuitRequested);
+                Assert.Equal(42, exitResp.ExitCode);
+                Assert.Equal(1, SampleBuildEntryPoints.AsyncTicks);
 
-            // Private static method with optional parameter.
-            BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+                // Private static method with optional parameter.
+                BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest
+                {
+                    MethodName = typeof(SampleBuildEntryPoints).FullName + ".PrivateStaticMethodWithOptionalParam",
+                });
+                Assert.Equal(7, SampleBuildEntryPoints.SyncCalls);
+
+                // Nested type written in dot syntax (`Outer.Inner.Method`).
+                string dotNested = typeof(SampleBuildEntryPoints).FullName.Replace('+', '.') + ".NestedBuilder.Run";
+                BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest { MethodName = dotNested });
+                Assert.Equal(1, SampleBuildEntryPoints.NestedCalls);
+
+                // Negative controls: instance method (including overloaded), required parameter, and missing method fail loudly.
+                Assert.Throws<InvalidOperationException>(() =>
+                    BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".InstanceMethod"));
+                var overloadedEx = Assert.Throws<InvalidOperationException>(() =>
+                    BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".OverloadedInstanceMethod"));
+                Assert.Contains("instance method", overloadedEx.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.Throws<InvalidOperationException>(() =>
+                    BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".MethodWithRequiredParam"));
+                Assert.Throws<InvalidOperationException>(() =>
+                    BuildPipelineHost.ResolveStaticMethod("NoSuchNamespace.NoSuchType.Build"));
+            }
+            finally
             {
-                MethodName = typeof(SampleBuildEntryPoints).FullName + ".PrivateStaticMethodWithOptionalParam",
-            });
-            Assert.Equal(7, SampleBuildEntryPoints.SyncCalls);
-
-            // Nested type written in dot syntax (`Outer.Inner.Method`).
-            string dotNested = typeof(SampleBuildEntryPoints).FullName.Replace('+', '.') + ".NestedBuilder.Run";
-            BuildPipelineHost.ExecuteMethod(new ExecuteMethodRequest { MethodName = dotNested });
-            Assert.Equal(1, SampleBuildEntryPoints.NestedCalls);
-
-            // Negative controls: instance method (including overloaded), required parameter, and missing method fail loudly.
-            Assert.Throws<InvalidOperationException>(() =>
-                BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".InstanceMethod"));
-            var overloadedEx = Assert.Throws<InvalidOperationException>(() =>
-                BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".OverloadedInstanceMethod"));
-            Assert.Contains("instance method", overloadedEx.Message, StringComparison.OrdinalIgnoreCase);
-            Assert.Throws<InvalidOperationException>(() =>
-                BuildPipelineHost.ResolveStaticMethod(typeof(SampleBuildEntryPoints).FullName + ".MethodWithRequiredParam"));
-            Assert.Throws<InvalidOperationException>(() =>
-                BuildPipelineHost.ResolveStaticMethod("NoSuchNamespace.NoSuchType.Build"));
+                PlayerLoopDriver.ResetQuitState();
+            }
         }
 
         [Fact]
@@ -502,9 +516,9 @@ namespace UnityEngine.Tests
             string tempFile = Path.Combine(Path.GetTempPath(), "unbound-uwr-spin-" + Guid.NewGuid().ToString("N") + ".txt");
             const string payload = "postprocess-web-request-ok";
             File.WriteAllText(tempFile, payload);
+            int prevMainThread = PlayerLoopDriver.SetMainThreadToCurrent();
             try
             {
-                PlayerLoopDriver.SetMainThreadToCurrent();
                 using var request = UnityWebRequest.Get(new Uri(tempFile).AbsoluteUri);
                 var op = request.SendWebRequest();
 
@@ -523,39 +537,40 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                PlayerLoopDriver.RestoreMainThreadId(prevMainThread);
                 if (File.Exists(tempFile)) File.Delete(tempFile);
             }
         }
+    }
 
+    [Collection(CollectibleContexts.Name)]
+    public class BuildPipelineCollectibleContextTests
+    {
         [Fact]
         public void MonoAppDomainGetAssemblies_ExcludesTemporaryIlppCollectibleContexts_AndKeepsUserContexts()
         {
             byte[] ilppBytes = CompileTinyAssembly("UnboundTestIlppTemp");
             byte[] userBytes = CompileTinyAssembly("UnboundTestUserCollectible");
 
-            var ilppAlc = new AssemblyLoadContext("ILPP context 999999", isCollectible: true);
-            var userAlc = new AssemblyLoadContext("UserCustomCollectible", isCollectible: true);
-            try
+            CollectibleContexts.Use("ILPP context 999999", ilppAlc =>
             {
-                var ilppAsm = ilppAlc.LoadFromStream(new MemoryStream(ilppBytes));
-                var userAsm = userAlc.LoadFromStream(new MemoryStream(userBytes));
+                CollectibleContexts.Use("UserCustomCollectible", userAlc =>
+                {
+                    var ilppAsm = ilppAlc.LoadFromStream(new MemoryStream(ilppBytes));
+                    var userAsm = userAlc.LoadFromStream(new MemoryStream(userBytes));
 
-                // Control: raw AppDomain.CurrentDomain.GetAssemblies() includes both collectible contexts.
-                var raw = AppDomain.CurrentDomain.GetAssemblies();
-                Assert.Contains(ilppAsm, raw);
-                Assert.Contains(userAsm, raw);
+                    // Control: raw AppDomain.CurrentDomain.GetAssemblies() includes both collectible contexts.
+                    var raw = AppDomain.CurrentDomain.GetAssemblies();
+                    Assert.Contains(ilppAsm, raw);
+                    Assert.Contains(userAsm, raw);
 
-                // Filtered MonoAppDomain.GetAssemblies excludes temporary ILPP contexts while keeping user contexts.
-                var filtered = Unbound.MonoAppDomain.GetAssemblies(AppDomain.CurrentDomain);
-                Assert.DoesNotContain(ilppAsm, filtered);
-                Assert.Contains(userAsm, filtered);
-                Assert.Contains(typeof(BuildPipelineExecuteMethodTests).Assembly, filtered);
-            }
-            finally
-            {
-                ilppAlc.Unload();
-                userAlc.Unload();
-            }
+                    // Filtered MonoAppDomain.GetAssemblies excludes temporary ILPP contexts while keeping user contexts.
+                    var filtered = Unbound.MonoAppDomain.GetAssemblies(AppDomain.CurrentDomain);
+                    Assert.DoesNotContain(ilppAsm, filtered);
+                    Assert.Contains(userAsm, filtered);
+                    Assert.Contains(typeof(BuildPipelineCollectibleContextTests).Assembly, filtered);
+                });
+            });
         }
 
         static byte[] CompileTinyAssembly(string name)
