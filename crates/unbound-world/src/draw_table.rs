@@ -100,6 +100,8 @@ const GFX_OP_KEYWORD: u8 = 8;
 const GFX_OP_DRAW: u8 = 9;
 const GFX_OP_INSTANCED_BATCH: u8 = 45;
 const GFX_OP_DRAW_INDEX_RANGE: u8 = 46;
+/// `op::DRAW` flag bit matching `unbound_render::commands::DRAW_FLAG_REUSE_PROPERTIES`.
+const GFX_DRAW_FLAG_REUSE_PROPERTIES: u8 = 32;
 const GFX_PROP_VECTOR_KIND: u8 = 1;
 const GFX_PROP_TEXTURE_KIND: u8 = 2;
 const GFX_PROP_MATRIX_KIND: u8 = 4;
@@ -228,7 +230,8 @@ pub struct NativeSlotLighting {
     pub flags: u32,
     pub lightmap_index: i32,
     pub keyword_bits: u32,
-    pub _pad0: u32,
+    /// Optional 1-based index into `RenderWorld::wind_profiles` (`0` = no SpeedTree wind).
+    pub wind_profile_id: u32,
     pub lightmap_st: [f32; 4],
     pub lightmap_hdr: [f32; 4],
     pub sh: [[f32; 4]; 7],
@@ -304,6 +307,61 @@ impl NativeSlotLighting {
             return false;
         }
         true
+    }
+}
+
+/// One `(GfxStream string ID, float4)` wind shader property inside [`NativeWindProfileStore`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeWindProp {
+    pub str_id: u32,
+    pub value: [f32; 4],
+}
+
+/// Slice range inside [`NativeWindProfileStore::props`] for one wind profile ID.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeWindProfileRange {
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Per-frame table of shared SpeedTree wind uniform sets synced once per frame from managed
+/// `SpeedTreeWindSystem` so eligible wind trees stay on the zero-C#-replay native `DrawTable` path.
+#[derive(Default)]
+pub struct NativeWindProfileStore {
+    pub ranges: Vec<NativeWindProfileRange>,
+    pub props: Vec<NativeWindProp>,
+}
+
+impl NativeWindProfileStore {
+    pub fn clear(&mut self) {
+        self.ranges.clear();
+        self.props.clear();
+    }
+
+    pub fn set(&mut self, ranges: &[NativeWindProfileRange], props: &[NativeWindProp]) {
+        self.ranges.clear();
+        self.ranges.extend_from_slice(ranges);
+        self.props.clear();
+        self.props.extend_from_slice(props);
+    }
+
+    #[inline]
+    pub fn props_for(&self, profile_id: u32) -> &[NativeWindProp] {
+        if profile_id == 0 {
+            return &[];
+        }
+        let Some(range) = self.ranges.get(profile_id as usize) else {
+            return &[];
+        };
+        let start = range.offset as usize;
+        let end = start.saturating_add(range.len as usize);
+        if end <= self.props.len() {
+            &self.props[start..end]
+        } else {
+            &[]
+        }
     }
 }
 
@@ -3411,7 +3469,7 @@ impl DrawTable {
         let first_entry = self.entries.len() as u32;
         let lighting_index = if kind == DRAW_SLOT_NATIVE
             && let Some(l) = lighting
-            && l.flags != 0
+            && (l.flags != 0 || l.wind_profile_id != 0)
         {
             let idx = self.slot_lighting.len() as i32;
             self.slot_lighting.push(*l);
@@ -3663,6 +3721,7 @@ fn emit_sorted_segments(
     let mut seg_prev_mat = 0u64;
     let mut seg_prev_pass = i32::MIN;
     let mut seg_prev_srp = 0u64;
+    let mut seg_prev_props: Option<(usize, usize)> = None;
 
     // Cache last resolved per-object lights for multi-submesh renderers.
     let mut cached_light_slot = u32::MAX;
@@ -3684,6 +3743,7 @@ fn emit_sorted_segments(
                     (rw.draw_tables[table_id].stream_bytes.len() as u32) - seg.byte_offset;
                 rw.draw_tables[table_id].segments.push(seg);
                 seg_open = false;
+                seg_prev_props = None;
             }
             rw.draw_tables[table_id].segments.push(NativeEmitSegment {
                 fallback_index: !key.index,
@@ -3696,6 +3756,7 @@ fn emit_sorted_segments(
         if !seg_open {
             seg_open = true;
             current_kw_bits = global_kw_bits;
+            seg_prev_props = None;
             seg = NativeEmitSegment {
                 byte_offset: rw.draw_tables[table_id].stream_bytes.len() as u32,
                 byte_len: 0,
@@ -3722,6 +3783,7 @@ fn emit_sorted_segments(
         let head_lighting = rw.draw_tables[table_id]
             .slot_lighting_for_entry(&head)
             .copied();
+        let head_wind_profile_id = head_lighting.as_ref().map_or(0, |sl| sl.wind_profile_id);
 
         let head_obj_lights = if need_per_obj_lights {
             if head.renderer_slot == cached_light_slot {
@@ -3801,6 +3863,7 @@ fn emit_sorted_segments(
             }
             let has_spherical = !rw.builtin_lights.spherical_indices.is_empty();
 
+            let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
             let dt = &mut rw.draw_tables[table_id];
             emit_keyword_diff(
                 &mut dt.stream_bytes,
@@ -3845,6 +3908,8 @@ fn emit_sorted_segments(
                     None
                 },
                 builtin_sh.as_ref(),
+                head_wind_props,
+                &mut seg_prev_props,
             );
             record_draw_stats(
                 &mut seg,
@@ -3895,7 +3960,9 @@ fn emit_sorted_segments(
                         bl,
                         scale,
                         &string_ids,
+                        head_wind_props,
                     );
+                    seg_prev_props = None;
                     if kw_id != 0 && !already_global {
                         encode_keyword(&mut dt.stream_bytes, kw_id, false);
                     }
@@ -3994,6 +4061,7 @@ fn emit_sorted_segments(
                 batch_len += 1;
             }
             if batch_len >= 2 {
+                let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
                 let dt = &mut rw.draw_tables[table_id];
                 emit_keyword_diff(
                     &mut dt.stream_bytes,
@@ -4030,6 +4098,8 @@ fn emit_sorted_segments(
                     false,
                     None,
                     None,
+                    head_wind_props,
+                    &mut seg_prev_props,
                 );
             }
         }
@@ -4111,6 +4181,7 @@ fn emit_sorted_segments(
             }
             if batch_len >= 2 {
                 draw_mode = 1;
+                let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
                 let dt = &mut rw.draw_tables[table_id];
                 emit_keyword_diff(
                     &mut dt.stream_bytes,
@@ -4157,6 +4228,8 @@ fn emit_sorted_segments(
                     false,
                     None,
                     None,
+                    head_wind_props,
+                    &mut seg_prev_props,
                 );
             }
         }
@@ -4165,6 +4238,7 @@ fn emit_sorted_segments(
         // Path 3: Single draw.
         // -----------------------------------------------------------------
         if batch_len == 1 {
+            let head_wind_props = rw.wind_profiles.props_for(head_wind_profile_id);
             let dt = &mut rw.draw_tables[table_id];
             emit_keyword_diff(
                 &mut dt.stream_bytes,
@@ -4200,6 +4274,8 @@ fn emit_sorted_segments(
                 false,
                 None,
                 None,
+                head_wind_props,
+                &mut seg_prev_props,
             );
         }
 
@@ -4349,6 +4425,11 @@ fn lighting_compatible_for_batch(
     need_reflections: bool,
     static_batch: bool,
 ) -> bool {
+    let head_wind = head.map_or(0, |a| a.wind_profile_id);
+    let next_wind = next.map_or(0, |b| b.wind_profile_id);
+    if head_wind != next_wind {
+        return false;
+    }
     match (head, next) {
         (None, None) => true,
         (Some(a), Some(b)) => {
@@ -5176,6 +5257,8 @@ fn encode_draw_ex(
     _unused: bool,
     builtin_vertex_lights: Option<(&BuiltinLightStore, f32, f32)>,
     builtin_sh: Option<&[[f32; 4]; 7]>,
+    wind_props: &[NativeWindProp],
+    prev_props: &mut Option<(usize, usize)>,
 ) {
     let prop_count_pos = write_draw_header(buf, mesh, submesh, material, pass, model);
     let mut prop_count = 0u32;
@@ -5359,7 +5442,30 @@ fn encode_draw_ex(
         }
     }
 
+    for wp in wind_props {
+        if wp.str_id != 0 {
+            push_prop_vec4(buf, wp.str_id, &wp.value);
+            prop_count += 1;
+        }
+    }
+
     buf[prop_count_pos..prop_count_pos + 4].copy_from_slice(&prop_count.to_le_bytes());
+    if prop_count > 0 {
+        let cur_len = buf.len() - prop_count_pos;
+        if let Some((prev_start, prev_len)) = *prev_props
+            && prev_len == cur_len
+            && buf[prev_start..prev_start + prev_len]
+                == buf[prop_count_pos..prop_count_pos + cur_len]
+        {
+            // `flags` sits 17 bytes before `prop_count` (`raw[113]` vs `raw[130]`).
+            buf[prop_count_pos - 17] |= GFX_DRAW_FLAG_REUSE_PROPERTIES;
+            buf.truncate(prop_count_pos);
+        } else {
+            *prev_props = Some((prop_count_pos, cur_len));
+        }
+    } else {
+        *prev_props = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5373,6 +5479,7 @@ fn encode_builtin_forward_add_draw(
     bl: &NativeBuiltinLight,
     scale: f32,
     ids: &NativeDrawStringIds,
+    wind_props: &[NativeWindProp],
 ) {
     let prop_count_pos = write_draw_header(buf, mesh, submesh, material, add_pass, model);
     let mut prop_count = 0u32;
@@ -5419,6 +5526,13 @@ fn encode_builtin_forward_add_draw(
     if ids.light_texture_b0 != 0 && bl.tex_b0 != 0 {
         push_prop_tex(buf, ids.light_texture_b0, bl.tex_b0);
         prop_count += 1;
+    }
+
+    for wp in wind_props {
+        if wp.str_id != 0 {
+            push_prop_vec4(buf, wp.str_id, &wp.value);
+            prop_count += 1;
+        }
     }
 
     buf[prop_count_pos..prop_count_pos + 4].copy_from_slice(&prop_count.to_le_bytes());
@@ -7484,5 +7598,219 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wind_profile_emission_batching_and_reuse_properties() {
+        let mut rw = RenderWorld::default();
+        rw.wind_profiles.set(
+            &[
+                NativeWindProfileRange { offset: 0, len: 0 },
+                NativeWindProfileRange { offset: 0, len: 2 },
+                NativeWindProfileRange { offset: 2, len: 2 },
+            ],
+            &[
+                NativeWindProp {
+                    str_id: 71,
+                    value: [1.0, 2.0, 3.0, 4.0],
+                },
+                NativeWindProp {
+                    str_id: 72,
+                    value: [5.0, 6.0, 7.0, 8.0],
+                },
+                NativeWindProp {
+                    str_id: 71,
+                    value: [9.0, 10.0, 11.0, 12.0],
+                },
+                NativeWindProp {
+                    str_id: 72,
+                    value: [13.0, 14.0, 15.0, 16.0],
+                },
+            ],
+        );
+
+        let dt = rw.draw_table_mut(0);
+        dt.reset(1);
+        let mut seq = 0i64;
+        let e0 = make_entry(
+            10,
+            0,
+            20,
+            100,
+            1,
+            0,
+            0,
+            ENTRY_FLAG_HAS_MODEL | ENTRY_FLAG_AUTO_INSTANCING,
+            1,
+        );
+        let l1 = NativeSlotLighting {
+            wind_profile_id: 1,
+            ..Default::default()
+        };
+        let l2 = NativeSlotLighting {
+            wind_profile_id: 2,
+            ..Default::default()
+        };
+
+        // 1. Two compatible trees with wind_profile_id=1 coalesce into one instanced batch,
+        //    while a third tree with wind_profile_id=2 splits into its own draw (even in shadow pass).
+        dt.set_slot(
+            0,
+            1,
+            DRAW_SLOT_NATIVE,
+            ptr::null_mut(),
+            0,
+            0,
+            &[e0],
+            Some(&l1),
+            true,
+            0,
+            5000,
+            true,
+            0,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        dt.set_slot(
+            1,
+            1,
+            DRAW_SLOT_NATIVE,
+            ptr::null_mut(),
+            0,
+            0,
+            &[NativeDrawEntry {
+                renderer_slot: 1,
+                ..e0
+            }],
+            Some(&l1),
+            true,
+            0,
+            5000,
+            true,
+            0,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        dt.set_slot(
+            2,
+            1,
+            DRAW_SLOT_NATIVE,
+            ptr::null_mut(),
+            0,
+            0,
+            &[NativeDrawEntry {
+                renderer_slot: 2,
+                ..e0
+            }],
+            Some(&l2),
+            true,
+            0,
+            5000,
+            true,
+            0,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+
+        let params = NativeShadowEmitParams {
+            sequence_start: 0,
+            stamp: 1,
+            range_low: 0,
+            range_high: 5000,
+            sorting_criteria: SORT_CRITERIA_NONE,
+            per_object_data: 0,
+            global_keyword_bits: 0,
+            default_rendering_layer_mask: 1,
+            rendering_layer_str_id: 0,
+            use_queue: 1,
+            optimize_state: 0,
+            allow_auto_instancing: 1,
+            srp_batcher_set_pass: 0,
+            can_direct_emit: 1,
+            pass_mode: PASS_MODE_SRP_TAGGED,
+            direct_submit: 0,
+            all_sorting_layers: 1,
+            sorting_layer_min: 0,
+            sorting_layer_max: 0,
+            is_shadows: 1,
+            _pad0: [0; 3],
+        };
+        let mut res = NativeShadowEmitResult::default();
+        emit_sorted_segments(&mut rw, 0, &params, seq, &mut res);
+        assert_eq!(res.segment_count, 1);
+        let seg = rw.draw_tables[0].segments[0];
+        assert_eq!(
+            seg.draw_commands, 2,
+            "matching wind profiles coalesce, mismatched split"
+        );
+        // Batch 1: 6 + 2*64 (InstancedBatch) + 134 (Draw) + 2*21 (2 wind vec4s) = 310
+        // Draw 2: 134 (Draw) + 2*21 (2 wind vec4s) = 176 -> total 486
+        assert_eq!(res.stream_bytes_len, (6 + 128 + 134 + 42) + (134 + 42));
+
+        // 2. Non-instanced consecutive draws with identical wind profile emit DRAW_FLAG_REUSE_PROPERTIES,
+        //    and a fallback segment boundary resets reuse state so the next segment starts fresh.
+        let dt = rw.draw_table_mut(0);
+        dt.reset(2);
+        dt.sort_keys.clear();
+        seq = 0;
+        let non_inst = make_entry(10, 0, 20, 100, 1, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+        for slot in 0..3u32 {
+            dt.set_slot(
+                slot,
+                2,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                &[NativeDrawEntry {
+                    renderer_slot: slot,
+                    ..non_inst
+                }],
+                Some(&l1),
+                true,
+                0,
+                5000,
+                true,
+                0,
+                0.0,
+                0,
+                0,
+                &mut seq,
+            );
+        }
+        // Insert a fallback key between slot 1 and slot 2 by overriding sequence order.
+        dt.sort_keys[2].sequence = 10;
+        dt.sort_keys.push(NativeSortKey {
+            sequence: 5,
+            index: !0i32,
+            ..Default::default()
+        });
+        let params_no_inst = NativeShadowEmitParams {
+            allow_auto_instancing: 0,
+            stamp: 2,
+            ..params
+        };
+        let mut res2 = NativeShadowEmitResult::default();
+        emit_sorted_segments(&mut rw, 0, &params_no_inst, seq, &mut res2);
+        assert_eq!(res2.segment_count, 3);
+        let bytes = &rw.draw_tables[0].stream_bytes;
+        let seg0 = rw.draw_tables[0].segments[0];
+        let seg2 = rw.draw_tables[0].segments[2];
+        // Segment 0: draw 0 = 134 + 42 = 176 bytes (flags=0), draw 1 = 130 bytes (flags=32, reused!).
+        assert_eq!(seg0.byte_len, 176 + 130);
+        assert_eq!(bytes[seg0.byte_offset as usize + 113], 0);
+        assert_eq!(
+            bytes[seg0.byte_offset as usize + 176 + 113],
+            GFX_DRAW_FLAG_REUSE_PROPERTIES
+        );
+        // Segment 2 (after fallback): MUST NOT emit REUSE_PROPERTIES on its first draw!
+        assert_eq!(seg2.byte_len, 176);
+        assert_eq!(bytes[seg2.byte_offset as usize + 113], 0);
     }
 }

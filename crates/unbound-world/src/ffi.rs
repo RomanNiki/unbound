@@ -8,6 +8,7 @@ use crate::culling::{
 use crate::draw_table::{
     self, NativeBuiltinLight, NativeDrawEntry, NativeDrawStringIds, NativeShadowEmitParams,
     NativeShadowEmitResult, NativeSlotLighting, NativeSortKey, NativeVisibleEmitParams,
+    NativeWindProfileRange, NativeWindProp,
 };
 use crate::hierarchy::{self, TransformHierarchyHeader};
 use crate::light_indexing::{
@@ -28,7 +29,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 8;
+pub const RENDER_WORLD_API_VERSION: u32 = 9;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -310,6 +311,9 @@ pub struct RenderWorldApi {
     pub renderer_set_sorting: extern "C" fn(u32, i32, i32, i32),
     // Version 8: 64-bit scene culling mask per renderer for Preview / Prefab Stage isolation.
     pub renderer_set_scene_culling_mask: extern "C" fn(u32, u64),
+    // Version 9: Shared per-frame SpeedTree wind profiles for native `DrawTable` emission.
+    pub draw_table_set_wind_profiles:
+        extern "C" fn(*const NativeWindProfileRange, u32, *const NativeWindProp, u32),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -358,6 +362,7 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     sorting_groups_sync: rw_sorting_groups_sync,
     renderer_set_sorting: rw_renderer_set_sorting,
     renderer_set_scene_culling_mask: rw_renderer_set_scene_culling_mask,
+    draw_table_set_wind_profiles: rw_draw_table_set_wind_profiles,
 };
 
 static API: WorldApi = WorldApi {
@@ -1244,6 +1249,7 @@ extern "C" fn rw_reset_all() {
             rw.sorting_groups.clear();
             rw.per_object_lights.clear();
             rw.builtin_lights.clear();
+            rw.wind_profiles.clear();
             rw.clear_all_draw_tables();
         });
         terrain_trees::reset_all();
@@ -1619,6 +1625,29 @@ extern "C" fn rw_renderer_set_sorting(
             rw.renderers
                 .set_sorting(slot, sorting_order, renderer_priority, sorting_group_slot);
             rw.invalidate_draw_slot_all(slot as usize);
+        });
+    })
+}
+
+extern "C" fn rw_draw_table_set_wind_profiles(
+    ranges: *const NativeWindProfileRange,
+    range_count: u32,
+    props: *const NativeWindProp,
+    prop_count: u32,
+) {
+    ffi_guard!("rw_draw_table_set_wind_profiles", (), {
+        let range_slice = if ranges.is_null() || range_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ranges, range_count as usize) }
+        };
+        let prop_slice = if props.is_null() || prop_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(props, prop_count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.wind_profiles.set(range_slice, prop_slice);
         });
     })
 }

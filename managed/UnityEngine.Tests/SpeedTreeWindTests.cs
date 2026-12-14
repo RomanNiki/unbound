@@ -582,5 +582,82 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(parent.gameObject);
             }
         }
+
+        [Fact]
+        public void NativeWindProfileHandlesPlainZeroActiveMotionAndSphericalFallback()
+        {
+            var plainGo = new GameObject("PlainMesh");
+            var plainMr = plainGo.AddComponent<MeshRenderer>();
+            var simpleGo = new GameObject("SimpleTree");
+            var simpleMr = simpleGo.AddComponent<MeshRenderer>();
+            simpleGo.AddComponent<Tree>();
+            var treeGo = new GameObject("St9Tree");
+            var treeMr = treeGo.AddComponent<MeshRenderer>();
+            var tree = treeGo.AddComponent<Tree>();
+            var asset = new SpeedTreeWindAsset(1, new SpeedTreeWindConfig9());
+            tree.windAsset = asset;
+            WindZone dirZone = null;
+            WindZone sphZone = null;
+            try
+            {
+                SpeedTreeWindSystem.Update();
+
+                // Plain non-tree renderer uses profile 0 (no wind).
+                Assert.True(SpeedTreeWindSystem.TryGetNativeWindProfile(plainMr, out uint plainId, out var plainPending));
+                Assert.Equal(0u, plainId);
+                Assert.Null(plainPending);
+
+                // Non-SpeedTree simple wind Tree falls back to PrepareSimpleWind.
+                Assert.False(SpeedTreeWindSystem.TryGetNativeWindProfile(simpleMr, out _, out _));
+
+                // Undrawn SpeedTree 9 tree in calm world gets Zero9 profile (1) with no pending mark.
+                Assert.True(SpeedTreeWindSystem.TryGetNativeWindProfile(treeMr, out uint zeroId, out var zeroPending));
+                Assert.Equal(1u, zeroId);
+                Assert.Null(zeroPending);
+
+                // Starting directional wind bumps TreeRegistryEpoch and switches to active asset profile.
+                int epochBeforeWind = SpeedTreeWindSystem.TreeRegistryEpoch;
+                dirZone = new GameObject("DirWind").AddComponent<WindZone>();
+                dirZone.mode = WindZoneMode.Directional;
+                dirZone.windMain = 1f;
+                SpeedTreeWindSystem.Update();
+                Assert.NotEqual(epochBeforeWind, SpeedTreeWindSystem.TreeRegistryEpoch);
+
+                treeMr.motionVectorGenerationMode = MotionVectorGenerationMode.Camera;
+                Assert.True(SpeedTreeWindSystem.TryGetNativeWindProfile(treeMr, out uint camId, out var camPending));
+                Assert.True(camId >= 3u);
+                Assert.Same(tree, camPending);
+
+                treeMr.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+                Assert.True(SpeedTreeWindSystem.TryGetNativeWindProfile(treeMr, out uint objId, out var objPending));
+                Assert.Equal(camId + 1u, objId);
+                Assert.Same(tree, objPending);
+
+                // Once marked drawn with wind, pendingMarkTree becomes null.
+                tree.m_DrawnWithWind = true;
+                Assert.True(SpeedTreeWindSystem.TryGetNativeWindProfile(treeMr, out uint drawnId, out var drawnPending));
+                Assert.Equal(objId, drawnId);
+                Assert.Null(drawnPending);
+
+                // Activating a spherical WindZone bumps TreeRegistryEpoch and routes to fallback.
+                int epochBeforeSph = SpeedTreeWindSystem.TreeRegistryEpoch;
+                sphZone = new GameObject("SphWind").AddComponent<WindZone>();
+                sphZone.mode = WindZoneMode.Spherical;
+                sphZone.windMain = 1f;
+                SpeedTreeWindSystem.Update();
+                Assert.NotEqual(epochBeforeSph, SpeedTreeWindSystem.TreeRegistryEpoch);
+                Assert.False(SpeedTreeWindSystem.TryGetNativeWindProfile(treeMr, out _, out _));
+            }
+            finally
+            {
+                if (sphZone != null) Object.DestroyImmediate(sphZone.gameObject);
+                if (dirZone != null) Object.DestroyImmediate(dirZone.gameObject);
+                Object.DestroyImmediate(treeGo);
+                Object.DestroyImmediate(simpleGo);
+                Object.DestroyImmediate(plainGo);
+                Object.DestroyImmediate(asset);
+                SpeedTreeWindSystem.Update();
+            }
+        }
     }
 }

@@ -627,10 +627,27 @@ namespace UnityEngine
 
         internal static void Register(SpeedTreeWindAsset asset)
         {
-            if (!s_Assets.Contains(asset)) s_Assets.Add(asset);
+            if (asset.m_NativeWindIndex >= 0 && asset.m_NativeWindIndex < s_Assets.Count
+                && ReferenceEquals(s_Assets[asset.m_NativeWindIndex], asset))
+                return;
+            if (!s_Assets.Contains(asset))
+            {
+                asset.m_NativeWindIndex = s_Assets.Count;
+                s_Assets.Add(asset);
+                s_SyncedNativeWindEpoch = 0;
+            }
         }
 
-        internal static void Unregister(SpeedTreeWindAsset asset) => s_Assets.Remove(asset);
+        internal static void Unregister(SpeedTreeWindAsset asset)
+        {
+            if (!s_Assets.Remove(asset)) return;
+            asset.m_NativeWindIndex = -1;
+            for (int i = 0; i < s_Assets.Count; i++) s_Assets[i].m_NativeWindIndex = i;
+            s_TreeRegistryEpoch++;
+            s_SyncedNativeWindEpoch = 0;
+        }
+
+        internal static void TreeWindAssetChanged() => s_TreeRegistryEpoch++;
 
         internal static void TreeEnabled(Tree tree)
         {
@@ -655,6 +672,7 @@ namespace UnityEngine
             tree.m_LocalWind = null;
             local.Trees.Remove(tree);
             if (local.Trees.Count == 0 && local.TerrainTree == null) s_Locals.Remove(local);
+            s_TreeRegistryEpoch++;
         }
 
         /// <summary>Releases any active local wind owned by a placed Terrain SpeedTree instance.</summary>
@@ -670,6 +688,9 @@ namespace UnityEngine
         /// <summary>PreUpdate.WindUpdate.</summary>
         internal static void Update()
         {
+            bool prevSpherical = s_AnySpherical;
+            bool prevAnyWind = s_AnyWind;
+            bool prevHadLocals = s_Locals.Count > 0;
             var wind = Vector3.zero;
             s_AnySpherical = false;
             foreach (var zone in WindZone.All)
@@ -701,6 +722,12 @@ namespace UnityEngine
             s_Directional = wind;
             UpdateLocals(time);
             s_AnyWind = wind.x != 0f || wind.y != 0f || wind.z != 0f || s_AnySpherical || blowing || s_Locals.Count > 0;
+            if (s_AnySpherical != prevSpherical
+                || (!prevAnyWind && s_AnyWind)
+                || ((s_Locals.Count > 0) != prevHadLocals))
+            {
+                s_TreeRegistryEpoch++;
+            }
             if (s_Assets.Count > 0)
             {
                 s_WindEpoch = unchecked(++s_WindEpoch == 0 ? 1 : s_WindEpoch);
@@ -1097,6 +1124,164 @@ namespace UnityEngine
         internal static bool AnyWind => s_AnyWind;
         static int s_TreeRegistryEpoch = 1;
         static int s_WindEpoch = 1;
+        static int s_SyncedNativeWindEpoch;
+        static uint s_SyncedNativeStreamEpoch;
+        static int s_SyncedNativeResetEpoch;
+        static uint s_InternedWindStreamEpoch;
+        static uint[] s_NativeIds9;
+        static uint[] s_NativeIds8;
+        static uint s_NativeAnimation8;
+        static uint s_NativeAnimationHistory8;
+        static NativeWindProfileRange[] s_NativeWindRanges = Array.Empty<NativeWindProfileRange>();
+        static NativeWindProp[] s_NativeWindProps = Array.Empty<NativeWindProp>();
+
+        const uint NativeProfileZero9 = 1u;
+        const uint NativeProfileZero8 = 2u;
+        const uint NativeProfileAssetsBase = 3u;
+
+        /// <summary>
+        /// Resolves a standalone <see cref="MeshRenderer"/>'s native <c>DrawTable</c> SpeedTree wind
+        /// profile ID when it uses a shared asset/zero wind profile (no spherical/local wind and no
+        /// non-SpeedTree simple <c>_Wind</c>). Returns <c>false</c> when the renderer must stay on the
+        /// managed fallback path.
+        /// </summary>
+        internal static bool TryGetNativeWindProfile(MeshRenderer renderer, out uint profileId, out Tree pendingMarkTree)
+        {
+            profileId = 0u;
+            pendingMarkTree = null;
+            if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree))
+                return true;
+            var asset = tree.windAsset;
+            if (asset == null)
+                return false;
+            if (tree.m_LocalWind != null || s_AnySpherical)
+                return false;
+            int idx = asset.m_NativeWindIndex;
+            if (idx < 0 || idx >= s_Assets.Count || !ReferenceEquals(s_Assets[idx], asset))
+                return false;
+            bool drawn = tree.m_DrawnWithWind;
+            if (!drawn && !s_AnyWind)
+            {
+                profileId = asset.IsSpeedTree8 ? NativeProfileZero8 : NativeProfileZero9;
+                return true;
+            }
+            bool objectMotion = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object;
+            profileId = NativeProfileAssetsBase + (uint)(idx * 2 + (objectMotion ? 1 : 0));
+            pendingMarkTree = drawn ? null : tree;
+            return true;
+        }
+
+        /// <summary>Uploads the shared SpeedTree wind uniform profiles to native <c>RenderWorld</c>
+        /// once per frame (or stream/world reset) so native <c>DrawTable</c> passes emit wind trees
+        /// with zero managed fallback replay.</summary>
+        internal static void SyncNativeWindProfiles()
+        {
+            if (s_Trees.Count == 0 || !RenderWorldNative.HasNative) return;
+            uint streamEpoch = GfxStream.CurrentStreamEpoch;
+            int resetEpoch = RenderWorldNative.ResetEpoch;
+            if (s_WindEpoch == s_SyncedNativeWindEpoch
+                && streamEpoch == s_SyncedNativeStreamEpoch
+                && resetEpoch == s_SyncedNativeResetEpoch)
+                return;
+
+            if (s_NativeIds9 == null) s_NativeIds9 = new uint[s_Ids.Length];
+            if (s_NativeIds8 == null) s_NativeIds8 = new uint[s_Ids8.Length];
+            if (s_InternedWindStreamEpoch != streamEpoch)
+            {
+                for (int i = 0; i < s_Ids.Length; i++)
+                    s_NativeIds9[i] = GfxStream.InternPropertyIdForNative(s_Ids[i]);
+                for (int i = 0; i < s_Ids8.Length; i++)
+                    s_NativeIds8[i] = GfxStream.InternPropertyIdForNative(s_Ids8[i]);
+                s_NativeAnimation8 = GfxStream.InternPropertyIdForNative(s_Animation8);
+                s_NativeAnimationHistory8 = GfxStream.InternPropertyIdForNative(s_AnimationHistory8);
+                s_InternedWindStreamEpoch = GfxStream.CurrentStreamEpoch;
+            }
+
+            int assetCount = s_Assets.Count;
+            int rangeCount = (int)NativeProfileAssetsBase + assetCount * 2;
+            int totalProps = s_Ids.Length + s_Ids8.Length;
+            for (int k = 0; k < assetCount; k++)
+            {
+                var asset = s_Assets[k];
+                asset.m_NativeWindIndex = k;
+                totalProps += 2 * (asset.IsSpeedTree8 ? (s_Ids8.Length + 2) : s_Ids.Length);
+            }
+
+            if (s_NativeWindRanges.Length < rangeCount)
+                s_NativeWindRanges = new NativeWindProfileRange[Math.Max(rangeCount, s_NativeWindRanges.Length * 2)];
+            if (s_NativeWindProps.Length < totalProps)
+                s_NativeWindProps = new NativeWindProp[Math.Max(totalProps, s_NativeWindProps.Length * 2)];
+
+            s_NativeWindRanges[0] = default;
+            int propCursor = 0;
+
+            // Profile 1: Zero9 (undrawn SpeedTree 9 tree).
+            s_NativeWindRanges[NativeProfileZero9] = new NativeWindProfileRange
+            {
+                Offset = (uint)propCursor,
+                Len = (uint)s_Ids.Length,
+            };
+            for (int i = 0; i < s_Ids.Length; i++)
+                s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeIds9[i], Value = Vector4.zero };
+
+            // Profile 2: Zero8 (undrawn SpeedTree 8 tree, without _ST_WindAnimation).
+            s_NativeWindRanges[NativeProfileZero8] = new NativeWindProfileRange
+            {
+                Offset = (uint)propCursor,
+                Len = (uint)s_Ids8.Length,
+            };
+            for (int i = 0; i < s_Ids8.Length; i++)
+                s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeIds8[i], Value = Vector4.zero };
+
+            for (int k = 0; k < assetCount; k++)
+            {
+                var asset = s_Assets[k];
+                int baseProfile = (int)NativeProfileAssetsBase + k * 2;
+                if (asset.IsSpeedTree8)
+                {
+                    var eight = asset.Wind8.Constants;
+                    for (int m = 0; m < 2; m++)
+                    {
+                        var past = m != 0 ? eight : s_Zero8;
+                        s_NativeWindRanges[baseProfile + m] = new NativeWindProfileRange
+                        {
+                            Offset = (uint)propCursor,
+                            Len = (uint)(s_Ids8.Length + 2),
+                        };
+                        for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++)
+                            s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeIds8[i], Value = eight[i] };
+                        for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++)
+                            s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeIds8[i], Value = past[i] };
+                        s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeAnimation8, Value = Vector4.zero };
+                        s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeAnimationHistory8, Value = Vector4.zero };
+                    }
+                }
+                else
+                {
+                    var values = asset.Wind.Constants;
+                    for (int m = 0; m < 2; m++)
+                    {
+                        var history = m != 0 ? values : s_Zero;
+                        s_NativeWindRanges[baseProfile + m] = new NativeWindProfileRange
+                        {
+                            Offset = (uint)propCursor,
+                            Len = (uint)s_Ids.Length,
+                        };
+                        for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++)
+                            s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeIds9[i], Value = values[i] };
+                        for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++)
+                            s_NativeWindProps[propCursor++] = new NativeWindProp { StrId = s_NativeIds9[i], Value = history[i] };
+                    }
+                }
+            }
+
+            RenderWorldNative.DrawTableSetWindProfiles(
+                s_NativeWindRanges.AsSpan(0, rangeCount),
+                s_NativeWindProps.AsSpan(0, propCursor));
+            s_SyncedNativeWindEpoch = s_WindEpoch;
+            s_SyncedNativeStreamEpoch = GfxStream.CurrentStreamEpoch;
+            s_SyncedNativeResetEpoch = resetEpoch;
+        }
         static Dictionary<int, object> s_ZeroProps;
         static Dictionary<int, object> s_Zero8Props;
         static DrawPropertyBuffer s_ZeroBuffer;

@@ -3137,7 +3137,10 @@ namespace Unbound.Runtime
 
             uint epoch = GfxStream.CurrentStreamEpoch;
             if (epoch == s_SyncedStringIdsEpoch && (s_SyncedStringIdsMask & needed) == needed)
+            {
+                SpeedTreeWindSystem.SyncNativeWindProfiles();
                 return;
+            }
             if (epoch != s_SyncedStringIdsEpoch)
             {
                 s_NativeStringIds = default;
@@ -3212,6 +3215,7 @@ namespace Unbound.Runtime
             s_SyncedStringIdsEpoch = GfxStream.CurrentStreamEpoch;
             s_SyncedStringIdsMask |= missing;
             RenderWorldNative.DrawTableSetStringIds(in s_NativeStringIds);
+            SpeedTreeWindSystem.SyncNativeWindProfiles();
         }
 
         // Native SortingGroup sync state (zero work when no SortingGroups exist or unchanged).
@@ -5154,8 +5158,12 @@ namespace Unbound.Runtime
                 || !mr.HasNoPropertyBlocks
                 || !mr.HasNoVertexStreams
                 || mr.MaskInteraction != SpriteMaskInteraction.None
-                || (anyTextMesh && TextMesh.Of(mr.m_GameObject) != null)
-                || (hasWindTrees && SpeedTreeWindSystem.IsWindTree(mr.m_GameObject)))
+                || (anyTextMesh && TextMesh.Of(mr.m_GameObject) != null))
+                return false;
+
+            uint windProfileId = 0u;
+            Tree pendingWindMarkTree = null;
+            if (hasWindTrees && !SpeedTreeWindSystem.TryGetNativeWindProfile(mr, out windProfileId, out pendingWindMarkTree))
                 return false;
 
             var materials = mr.m_Materials;
@@ -5191,6 +5199,7 @@ namespace Unbound.Runtime
                 return false;
             if (reflections && !ReflectionProbe.FillNativeSlotReflection(mr, srp: false, ref slotLighting))
                 return false;
+            slotLighting.WindProfileId = windProfileId;
 
             TransformHierarchyHeader* modelHeader = null;
             uint modelSlot = 0;
@@ -5236,6 +5245,7 @@ namespace Unbound.Runtime
                 | RenderWorldNative.DrawEntryFlagIsLit
                 | (mr.receiveShadows ? RenderWorldNative.DrawEntryFlagReceivesShadows : 0u);
             int addedCount = 0;
+            bool anyInRange = false;
             for (int mi = 0; mi < matCount; mi++)
             {
                 var mat = materials[mi];
@@ -5243,6 +5253,7 @@ namespace Unbound.Runtime
                 uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, RenderWorldNative.PassModeBuiltinForward, null);
                 ref readonly var cm = ref table.Materials[matSlot];
                 if (!cm.HasPass || cm.HasDisabled) continue;
+                if (cm.Queue >= rangeLow && cm.Queue <= rangeHigh) anyInRange = true;
                 int localSubCount = submeshLimit > 0 ? submeshLimit : submeshes;
                 int localSub = Math.Min(mi, localSubCount - 1);
                 int submesh = staticBatchSubmeshes != null && localSub < staticBatchSubmeshes.Length
@@ -5280,12 +5291,19 @@ namespace Unbound.Runtime
                     Model = hasModel ? model : default,
                 };
             }
+            if (pendingWindMarkTree != null)
+            {
+                if (addedCount > 0 && !anyInRange)
+                    return true;
+                if (anyInRange)
+                    pendingWindMarkTree.m_DrawnWithWind = true;
+            }
             float exactDist = addedCount > 0 ? Distance(context, mr.BoundsFast.center) : 0f;
             byte kind = addedCount == 0 ? RenderWorldNative.DrawSlotSkip : RenderWorldNative.DrawSlotNative;
             RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, kind, modelHeader, modelSlot, modelVersion,
                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                 rangeLow, rangeHigh, true, ZeroDistKey, ref s_Sequence,
-                lighting: slotLighting.Flags != 0 ? &slotLighting : null, exactDistance: exactDist);
+                lighting: (slotLighting.Flags != 0 || slotLighting.WindProfileId != 0) ? &slotLighting : null, exactDistance: exactDist);
             table.EntryCount += addedCount;
             table.Populated = true;
             return true;
@@ -5297,12 +5315,14 @@ namespace Unbound.Runtime
             bool anyTextMesh, bool hasWindTrees, CameraContext context, List<DrawItem> listItems)
         {
             if (isShadows) r.m_RenderedFrame = frameCount;
+            uint windProfileId = 0u;
+            Tree pendingWindMarkTree = null;
             if (r is MeshRenderer mr
                 && mr.HasNoPropertyBlocks
                 && mr.HasNoVertexStreams
                 && mr.MaskInteraction == SpriteMaskInteraction.None
                 && (!anyTextMesh || TextMesh.Of(mr.m_GameObject) == null)
-                && (!hasWindTrees || !SpeedTreeWindSystem.IsWindTree(mr.m_GameObject)))
+                && (!hasWindTrees || SpeedTreeWindSystem.TryGetNativeWindProfile(mr, out windProfileId, out pendingWindMarkTree)))
             {
                 var materials = mr.m_Materials;
                 int matCount = materials.Length;
@@ -5325,6 +5345,7 @@ namespace Unbound.Runtime
                     bool lightingOk = isShadows || BakedLighting.TryFillNativeSlotLighting(mr, lightmaps, probes, proxyVolumes, isSrp: true, ref slotLighting);
                     if (lightingOk && !isShadows && reflections)
                         lightingOk = ReflectionProbe.FillNativeSlotReflection(mr, srp: true, ref slotLighting);
+                    slotLighting.WindProfileId = windProfileId;
 
                     bool usesCombined = mr.UsesCombinedStaticMesh(out var combined);
                     bool isStaticBatched = usesCombined && mr.m_StaticBatchSubMeshCount > 0;
@@ -5417,6 +5438,7 @@ namespace Unbound.Runtime
                                 | (mr.m_StaticBatched ? RenderWorldNative.DrawEntryFlagIsStaticBatched : 0u)
                                 | (rootlessStatic ? RenderWorldNative.DrawEntryFlagRootlessStatic : 0u);
                             int addedCount = 0;
+                            bool anyInRange = false;
 
                             for (int mi = 0; mi < matCount; mi++)
                             {
@@ -5424,6 +5446,7 @@ namespace Unbound.Runtime
                                 uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, passMode, passTags);
                                 ref readonly var cm = ref table.Materials[matSlot];
                                 if (!cm.HasPass || cm.HasDisabled) continue;
+                                if (cm.Queue >= rangeLow && cm.Queue <= rangeHigh) anyInRange = true;
                                 if (!meshPrepared)
                                 {
                                     meshPrepared = true;
@@ -5485,6 +5508,13 @@ namespace Unbound.Runtime
                                 };
                             }
 
+                            if (pendingWindMarkTree != null)
+                            {
+                                if (addedCount > 0 && !anyInRange)
+                                    return;
+                                if (anyInRange)
+                                    pendingWindMarkTree.m_DrawnWithWind = true;
+                            }
                             float exactDist = (!isShadows && (useFrontToBack || backToFront) && addedCount > 0)
                                 ? Distance(context, mr.BoundsFast.center)
                                 : 0f;
@@ -5495,7 +5525,7 @@ namespace Unbound.Runtime
                             RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, kind, modelHeader, modelSlot, modelVersion,
                                 s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
                                 rangeLow, rangeHigh, useQueue, distKey, ref s_Sequence,
-                                lighting: slotLighting.Flags != 0 ? &slotLighting : null, exactDistance: exactDist);
+                                lighting: (slotLighting.Flags != 0 || slotLighting.WindProfileId != 0) ? &slotLighting : null, exactDistance: exactDist);
                             table.EntryCount += addedCount;
                             table.Populated = true;
                             return;

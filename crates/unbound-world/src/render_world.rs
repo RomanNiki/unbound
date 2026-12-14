@@ -394,6 +394,7 @@ pub struct RenderWorld {
     pub draw_string_ids: crate::draw_table::NativeDrawStringIds,
     pub per_object_lights: crate::draw_table::PerObjectLightStore,
     pub builtin_lights: crate::draw_table::BuiltinLightStore,
+    pub wind_profiles: crate::draw_table::NativeWindProfileStore,
 }
 
 impl RenderWorld {

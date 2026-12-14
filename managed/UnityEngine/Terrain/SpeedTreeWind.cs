@@ -25,6 +25,7 @@ namespace UnityEngine
         internal DrawPropertyBuffer m_SharedWindMotionBuffer;
         internal int m_SharedWindStaticBufferEpoch;
         internal int m_SharedWindMotionBufferEpoch;
+        internal int m_NativeWindIndex = -1;
 
         internal SpeedTreeWindAsset(int version, SpeedTreeWindConfig9 config)
         {
@@ -157,7 +158,13 @@ namespace UnityEngine
             set
             {
                 // A local wind belongs to the asset it started from.
-                if (!ReferenceEquals(value, m_WindAsset)) SpeedTreeWindSystem.Detach(this);
+                if (!ReferenceEquals(value, m_WindAsset))
+                {
+                    SpeedTreeWindSystem.Detach(this);
+                    m_WindAsset = value;
+                    SpeedTreeWindSystem.TreeWindAssetChanged();
+                    return;
+                }
                 m_WindAsset = value;
             }
         }

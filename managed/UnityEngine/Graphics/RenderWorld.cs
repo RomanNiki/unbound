@@ -329,7 +329,7 @@ namespace Unbound.Runtime
         internal uint Flags;
         internal int LightmapIndex;
         internal uint KeywordBits;
-        internal uint Pad0;
+        internal uint WindProfileId;
         internal Vector4 LightmapST;
         internal Vector4 LightmapHDR;
         internal NativeVec4_7 SH;
@@ -342,6 +342,20 @@ namespace Unbound.Runtime
         internal Vector4 SpecMin1;
         internal Vector4 SpecMax1;
         internal Vector4 SpecPos1;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeWindProp
+    {
+        internal uint StrId;
+        internal Vector4 Value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeWindProfileRange
+    {
+        internal uint Offset;
+        internal uint Len;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -659,7 +673,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 8;
+        internal const uint CurrentVersion = 9;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -706,6 +720,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<NativeSortingGroupDesc*, uint, int*, uint, void> SortingGroupsSync;
         internal delegate* unmanaged[Cdecl]<uint, int, int, int, void> RendererSetSorting;
         internal delegate* unmanaged[Cdecl]<uint, ulong, void> RendererSetSceneCullingMask;
+        internal delegate* unmanaged[Cdecl]<NativeWindProfileRange*, uint, NativeWindProp*, uint, void> DrawTableSetWindProfiles;
     }
 
     /// <summary>
@@ -1919,6 +1934,17 @@ namespace Unbound.Runtime
             if (api == null || api->DrawTableSetStringIds == null) return;
             fixed (NativeDrawStringIds* ptr = &ids)
                 api->DrawTableSetStringIds(ptr);
+        }
+
+        internal static void DrawTableSetWindProfiles(
+            ReadOnlySpan<NativeWindProfileRange> ranges,
+            ReadOnlySpan<NativeWindProp> props)
+        {
+            var api = s_Api;
+            if (api == null || api->DrawTableSetWindProfiles == null) return;
+            fixed (NativeWindProfileRange* rPtr = ranges)
+            fixed (NativeWindProp* pPtr = props)
+                api->DrawTableSetWindProfiles(rPtr, (uint)ranges.Length, pPtr, (uint)props.Length);
         }
 
         internal static void DrawTableSetPerObjectLights(
