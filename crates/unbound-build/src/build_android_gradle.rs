@@ -219,15 +219,59 @@ pub fn find_gradle_executable() -> Option<PathBuf> {
         versions.sort();
         versions.reverse();
         for ver in versions {
-            let g = ver
-                .join("PlaybackEngines/AndroidPlayer/Tools/gradle/bin")
-                .join(gradle_name);
-            if g.is_file() {
-                return Some(g);
+            for rel in [
+                "Editor/Data/PlaybackEngines/AndroidPlayer/Tools/gradle",
+                "PlaybackEngines/AndroidPlayer/Tools/gradle",
+            ] {
+                let gradle_root = ver.join(rel);
+                let g = gradle_root.join("bin").join(gradle_name);
+                if g.is_file() {
+                    return Some(g);
+                }
+                if let Some(jar) = find_gradle_launcher_jar(&gradle_root.join("lib")) {
+                    return Some(jar);
+                }
             }
         }
     }
     None
+}
+
+fn find_gradle_launcher_jar(lib_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(lib_dir).ok()?;
+    let mut jars: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("gradle-launcher-") && n.ends_with(".jar"))
+        })
+        .collect();
+    jars.sort_by(|a, b| compare_version_strings(&a.to_string_lossy(), &b.to_string_lossy()));
+    jars.pop()
+}
+
+fn build_gradle_command(gradle_path: &Path, java_home: Option<&Path>) -> Command {
+    let is_launcher_jar = gradle_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+    if is_launcher_jar {
+        let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+        let java_bin = java_home
+            .map(|h| h.join("bin").join(java_name))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from(java_name));
+        let mut cmd = Command::new(java_bin);
+        cmd.arg("-Xmx4096m")
+            .arg("-classpath")
+            .arg(gradle_path)
+            .arg("org.gradle.launcher.GradleMain");
+        cmd
+    } else {
+        Command::new(gradle_path)
+    }
 }
 
 /// Detects the best Android Gradle Plugin version (prefers an already-cached AGP 8.x version).
@@ -2703,12 +2747,13 @@ pub fn invoke_gradle_build(
 
     println!("Running Gradle ({}) task {task}...", gradle_bin.display());
 
-    let mut cmd = Command::new(&gradle_bin);
+    let java_home = resolve_java_home_for_gradle(toolchain.java_home.as_deref());
+    let mut cmd = build_gradle_command(&gradle_bin, java_home.as_deref());
     cmd.current_dir(gradle_dir)
         .args([&task, "--no-daemon", "--console=plain"])
         .env("ANDROID_HOME", &toolchain.sdk_root)
         .env("ANDROID_SDK_ROOT", &toolchain.sdk_root);
-    if let Some(java_home) = resolve_java_home_for_gradle(toolchain.java_home.as_deref()) {
+    if let Some(ref java_home) = java_home {
         cmd.env("JAVA_HOME", java_home);
     }
 
@@ -3944,6 +3989,55 @@ PluginImporter:
                 .unwrap();
         let after_libs = after.direct_native_libs.get("arm64-v8a").unwrap();
         assert_eq!(after_libs, &vec![profile_so.clone()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradle_launcher_jar_discovery_and_command_construction() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_gradle_launcher_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let lib_dir = dir.join("lib");
+        let java_bin_dir = dir.join("jdk/bin");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&java_bin_dir).unwrap();
+
+        let jar_old = lib_dir.join("gradle-launcher-8.7.jar");
+        let jar_new = lib_dir.join("gradle-launcher-8.13.jar");
+        let unrelated = lib_dir.join("gradle-core-8.13.jar");
+        fs::write(&jar_old, b"old").unwrap();
+        fs::write(&jar_new, b"new").unwrap();
+        fs::write(&unrelated, b"core").unwrap();
+
+        let found = find_gradle_launcher_jar(&lib_dir).expect("should find gradle-launcher jar");
+        assert_eq!(found, jar_new);
+
+        let java_name = if cfg!(windows) { "java.exe" } else { "java" };
+        let fake_java = java_bin_dir.join(java_name);
+        fs::write(&fake_java, b"").unwrap();
+        let jar_cmd = build_gradle_command(&found, Some(&dir.join("jdk")));
+        assert_eq!(jar_cmd.get_program(), fake_java.as_os_str());
+        let args: Vec<String> = jar_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-Xmx4096m".to_string(),
+                "-classpath".to_string(),
+                found.to_string_lossy().into_owned(),
+                "org.gradle.launcher.GradleMain".to_string(),
+            ]
+        );
+
+        let bin_path = dir.join("bin/gradle");
+        let bin_cmd = build_gradle_command(&bin_path, Some(&dir.join("jdk")));
+        assert_eq!(bin_cmd.get_program(), bin_path.as_os_str());
+        assert_eq!(bin_cmd.get_args().count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

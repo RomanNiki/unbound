@@ -312,19 +312,8 @@ fn collect_reachable_assets(
     asset_db: &unbound_project::AssetDb,
     override_scenes: &[String],
 ) -> (ReachableAssetWalk, Vec<(String, PathBuf)>, Vec<PathBuf>) {
-    let resolved_override_scenes: Vec<(String, PathBuf)> = override_scenes
-        .iter()
-        .map(|s| {
-            let normalized = s.replace('\\', "/");
-            let p = PathBuf::from(&normalized);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                project.root.join(&normalized)
-            };
-            (normalized, full)
-        })
-        .collect();
+    let resolved_override_scenes =
+        crate::asset_discovery::resolve_override_scenes(project, override_scenes);
     let discovered = crate::asset_discovery::discover_mobile_assets_with_scenes(
         project,
         asset_db,

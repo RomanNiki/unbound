@@ -164,6 +164,26 @@ fn should_scan_body_for_guids(path: &Path) -> bool {
     )
 }
 
+/// Normalizes caller-supplied scene override paths into `(unity_path, absolute_path)` pairs.
+pub fn resolve_override_scenes(
+    project: &Project,
+    override_scenes: &[String],
+) -> Vec<(String, PathBuf)> {
+    override_scenes
+        .iter()
+        .map(|s| {
+            let normalized = s.replace('\\', "/");
+            let p = PathBuf::from(&normalized);
+            let full = if p.is_absolute() {
+                p
+            } else {
+                project.root.join(&normalized)
+            };
+            (normalized, full)
+        })
+        .collect()
+}
+
 /// Indexes `asset_db` and computes the transitive set of runtime assets reachable from the
 /// project's scenes, `Resources/`, `StreamingAssets/`, `ProjectSettings/`, and `preloadedAssets`.
 pub fn discover_mobile_assets(
@@ -573,6 +593,90 @@ mod tests {
         assert!(
             !reachable.contains(&assets_canon.join("Unreferenced.png")),
             "control: unreferenced texture must not be marked reachable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_override_scenes_and_reachable_large_audio_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_audio_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let scene_guid = "a0000000000000000000000000000001";
+        let audio_guid = "b0000000000000000000000000000002";
+        let unused_audio_guid = "c0000000000000000000000000000003";
+
+        let write_asset = |rel: &str, guid: &str, body: &[u8]| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", p.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        write_asset(
+            "Level.unity",
+            scene_guid,
+            format!("m_audioClip: {{fileID: 8300000, guid: {audio_guid}, type: 3}}\n").as_bytes(),
+        );
+        // Exceeds the 512 KiB fallback cap to confirm reachability-pruned builds include large audio.
+        let large_wav = vec![0u8; 600 * 1024];
+        write_asset("Theme.wav", audio_guid, &large_wav);
+        write_asset("Unused.wav", unused_audio_guid, &large_wav);
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes: []\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let asset_db = project.asset_db();
+        let overrides = resolve_override_scenes(&project, &["Assets\\Level.unity".to_string()]);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].0, "Assets/Level.unity");
+        assert_eq!(overrides[0].1, project.root.join("Assets/Level.unity"));
+
+        let discovered = discover_mobile_assets_with_scenes(
+            &project,
+            &asset_db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+            Some(&overrides),
+        );
+        let assets_canon = project.root.join("Assets");
+        assert!(
+            discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("Theme.wav")),
+            "reachable large audio clip must be discovered for mobile packing"
+        );
+        assert!(
+            !discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("Unused.wav")),
+            "control: unreferenced audio clip must not be marked reachable"
         );
         let _ = fs::remove_dir_all(&dir);
     }
