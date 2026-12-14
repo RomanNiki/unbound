@@ -319,6 +319,16 @@ namespace Unbound.Runtime
         internal static void ClearDomainCaches()
         {
             s_Bodies.Clear();
+            foreach (var entry in s_Vehicles)
+            {
+                var rb = entry.Key;
+                var v = entry.Value;
+                if (v.Native != 0 && v.Body != 0 && rb != null && v.Body == rb.m_Body)
+                    ua3_vehicle_destroy(v.Native);
+                v.Native = 0;
+                v.Body = 0;
+                v.Wheels = Array.Empty<WheelCollider>();
+            }
             s_Vehicles.Clear();
         }
     }

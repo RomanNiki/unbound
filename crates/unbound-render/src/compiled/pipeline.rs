@@ -853,12 +853,12 @@ impl CompiledPrograms {
     }
 
     /// Merges a prebuilt [`ProgramGpu`] (and any prebuilt render pipelines) into the variant and
-    /// canonical caches, deduplicating against existing entries.
+    /// canonical caches, deduplicating against existing entries. Returns the installed program ID.
     pub(crate) fn merge_or_install_program_gpu(
         &mut self,
         key: crate::async_shader::VariantKey,
         gpu: ProgramGpu,
-    ) {
+    ) -> u32 {
         if let Some(&existing_id) = self.variant_cache.get(&key) {
             if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
                 if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
@@ -868,7 +868,7 @@ impl CompiledPrograms {
                     existing_gpu.pipelines.entry(pk).or_insert(pipeline);
                 }
             }
-            return;
+            return existing_id;
         }
         let canonical_key = crate::async_shader::VariantKey::from_hash(
             key.program_hash,
@@ -886,10 +886,10 @@ impl CompiledPrograms {
                     existing_gpu.pipelines.entry(pk).or_insert(pipeline);
                 }
             }
-            return;
+            return existing_id;
         }
         let ptr_key = Arc::as_ptr(&gpu.program) as usize;
-        self.install_program_gpu(Some(ptr_key), Some(key), Some(canonical_key), gpu);
+        self.install_program_gpu(Some(ptr_key), Some(key), Some(canonical_key), gpu)
     }
 
     /// Installs a variant compilation outcome produced by scoped parallel batch pre-compilation.
@@ -898,10 +898,15 @@ impl CompiledPrograms {
         &mut self,
         key: crate::async_shader::VariantKey,
         shader: &str,
-        result: Result<ProgramGpu, String>,
+        result: Result<(ProgramGpu, Vec<(PipelineKey, String)>), String>,
     ) {
         match result {
-            Ok(gpu) => self.merge_or_install_program_gpu(key, gpu),
+            Ok((gpu, failed_psos)) => {
+                let id = self.merge_or_install_program_gpu(key, gpu);
+                for (pk, reason) in failed_psos {
+                    self.failed_pipelines.entry((id, pk)).or_insert(reason);
+                }
+            }
             Err(reason) => {
                 if !self.failed.contains(&key) {
                     tracing::warn!(
@@ -941,12 +946,13 @@ impl CompiledPrograms {
                 }
                 gpu.pipelines.entry(key).or_insert(pipeline);
             }
-            Err((_, depthless)) => {
+            Err((reason, depthless)) => {
                 if gpu.depthless.is_none()
                     && let Some(d) = depthless
                 {
                     gpu.depthless = Some(d);
                 }
+                self.failed_pipelines.entry((id, key)).or_insert(reason);
             }
         }
     }
@@ -1108,6 +1114,9 @@ impl CompiledPrograms {
             gpu.last_pipelines[0] = Some((key, p.clone()));
             return Ok(p);
         }
+        if let Some(reason) = self.failed_pipelines.get(&(id, key)) {
+            return Err(reason.clone());
+        }
         match build_render_pipeline_for_program(
             device,
             &gpu.shader,
@@ -1134,6 +1143,7 @@ impl CompiledPrograms {
                 if let Some(d) = depthless {
                     gpu.depthless = Some(d);
                 }
+                self.failed_pipelines.insert((id, key), reason.clone());
                 Err(reason)
             }
         }

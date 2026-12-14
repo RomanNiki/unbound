@@ -677,7 +677,7 @@ impl CompiledPrograms {
         #[cfg(feature = "runtime-shader-compile")]
         let async_settings = settings.clone();
         #[cfg(feature = "runtime-shader-compile")]
-        let worker_settings = settings.clone();
+        let worker_settings_candidate = settings.clone();
         #[cfg(feature = "runtime-shader-compile")]
         let compiler = settings.and_then(|s| match ShaderCompiler::new(s) {
             Ok(c) => Some(c),
@@ -686,6 +686,8 @@ impl CompiledPrograms {
                 None
             }
         });
+        #[cfg(feature = "runtime-shader-compile")]
+        let worker_settings = compiler.as_ref().and(worker_settings_candidate);
         #[cfg(not(feature = "runtime-shader-compile"))]
         let _ = settings;
         CompiledPrograms {
