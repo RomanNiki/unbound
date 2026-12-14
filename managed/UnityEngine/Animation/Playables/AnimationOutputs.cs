@@ -1952,6 +1952,18 @@ namespace Unbound.Runtime.Playables
 
         public void Stopped(PlayableGraphData graph) { }
 
+        internal static void ClearDomainState()
+        {
+            s_ByAnimator.Clear();
+            foreach (var pair in s_Pending)
+                ReturnList(pair.Value);
+            s_Pending.Clear();
+            foreach (var pair in s_Culled)
+                if (!pair.Value.Writing) Recycle(pair.Value);
+            s_Culled.Clear();
+            s_Replay.Clear();
+        }
+
         // Evaluate flushes all pending outputs. The early job movement still requires a
         // Manual graph, whose outputs are queued only by an explicit evaluation.
         public void Flush() => RunAllPending(explicitEvaluation: true);

@@ -2294,6 +2294,28 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static void ClearDomainState()
+        {
+            CompleteJobs();
+            for (int i = s_Systems.Count - 1; i >= 0; i--)
+            {
+                var ps = s_Systems[i];
+                if (ps == null || ps.m_Destroyed || !ps.m_Registered)
+                    s_Systems.RemoveAt(i);
+            }
+            Array.Clear(s_Snapshot);
+            s_Updated.Clear();
+            s_CompletionPending = false;
+            Array.Clear(s_StoppedRun);
+            s_StartedByParent.Clear();
+            s_Stopped.Clear();
+            s_JobSystems.Clear();
+            s_EventEmissions.Clear();
+            s_Flushing.Clear();
+            s_BirthRequests.Clear();
+            s_BirthBatch.Clear();
+        }
+
         /// <summary>Whether a stop action waits for the end of the frame's particle update.</summary>
         internal static bool Defer(ParticleSystem ps)
         {

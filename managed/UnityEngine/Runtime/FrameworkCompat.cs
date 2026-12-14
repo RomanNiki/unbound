@@ -1392,4 +1392,41 @@ namespace Unbound
             return true;
         }
     }
+
+    /// <summary>
+    /// Collectible-safe replacement for <see cref="System.Buffers.ArrayPool{T}.Shared"/>.
+    /// .NET's default <c>SharedArrayPool&lt;T&gt;</c> registers a <c>Gen2GcCallback</c> whose
+    /// delegate references the closed generic <c>SharedArrayPool&lt;T&gt;</c> inside <typeparamref name="T"/>'s
+    /// collectible <c>LoaderAllocator</c>, keeping <c>ArrayPool&lt;T&gt;.s_shared</c> alive across
+    /// every Gen2 GC and causing the callback to re-register itself indefinitely. Returning a
+    /// standalone <see cref="System.Buffers.ArrayPool{T}.Create()"/> pool when <typeparamref name="T"/>
+    /// belongs to a collectible load context avoids that cycle while delegating non-collectible
+    /// element types directly to <see cref="System.Buffers.ArrayPool{T}.Shared"/>.
+    /// </summary>
+    public static class MonoArrayPool
+    {
+        public static System.Buffers.ArrayPool<T> GetShared<T>() => Cache<T>.Instance;
+
+        static class Cache<T>
+        {
+            internal static readonly System.Buffers.ArrayPool<T> Instance =
+                IsCollectibleType(typeof(T))
+                    ? System.Buffers.ArrayPool<T>.Create()
+                    : System.Buffers.ArrayPool<T>.Shared;
+        }
+
+        static bool IsCollectibleType(Type type)
+        {
+            if (type == null) return false;
+            var alc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(type.Assembly);
+            if (alc != null && alc.IsCollectible) return true;
+            if (type.HasElementType && IsCollectibleType(type.GetElementType())) return true;
+            if (type.IsGenericType)
+            {
+                foreach (var arg in type.GetGenericArguments())
+                    if (IsCollectibleType(arg)) return true;
+            }
+            return false;
+        }
+    }
 }

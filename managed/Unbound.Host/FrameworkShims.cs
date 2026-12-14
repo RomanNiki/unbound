@@ -29,6 +29,7 @@ static class FrameworkShims
         foreach (var replaced in s_Replaced.Keys) s_Names.Add(replaced.Name);
         foreach (var replaced in s_ReplacedFields.Keys) s_Names.Add(replaced.Name);
         foreach (var replaced in s_ReplacedWithArguments.Keys) s_Names.Add(replaced.Name);
+        s_Names.Add("get_Shared");
     }
 
     /// <summary>Members .NET has that must answer as in the Editor's process instead: the
@@ -86,6 +87,9 @@ static class FrameworkShims
 
     static readonly System.Reflection.MethodInfo s_MonoStringGetHashCodeGeneric =
         typeof(Unbound.MonoString).GetMethod(nameof(Unbound.MonoString.GetHashCodeGeneric))!;
+
+    static readonly System.Reflection.MethodInfo s_MonoArrayPoolGetShared =
+        typeof(Unbound.MonoArrayPool).GetMethod(nameof(Unbound.MonoArrayPool.GetShared))!;
 
     /// <summary>Members .NET has, with parameters, that must answer as the Editor's Mono does: the
     /// replacement takes the same parameters (an instance member's takes the instance first, and a
@@ -169,6 +173,14 @@ static class FrameworkShims
                         changed = true;
                         continue;
                     }
+                    if (instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference arrayPoolPointed
+                        && !playerOnly
+                        && ReplacedArrayPoolShared(module, arrayPoolPointed) is MethodReference arrayPoolPointedReplacement)
+                    {
+                        instruction.Operand = arrayPoolPointedReplacement;
+                        changed = true;
+                        continue;
+                    }
                     if (instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference group
                         && !group.HasThis
                         && !(playerOnly && s_EditorOnlyReplaced.Contains((group.DeclaringType.FullName, group.Name)))
@@ -183,6 +195,15 @@ static class FrameworkShims
                     if ((instruction.OpCode != OpCodes.Call && instruction.OpCode != OpCodes.Callvirt) || instruction.Operand is not MethodReference target)
                         continue;
                     if (!s_Names.Contains(target.Name)) continue;
+                    if (!playerOnly
+                        && instruction.Previous?.OpCode != OpCodes.Constrained
+                        && ReplacedArrayPoolShared(module, target) is MethodReference arrayPoolReplacement)
+                    {
+                        instruction.OpCode = OpCodes.Call;
+                        instruction.Operand = arrayPoolReplacement;
+                        changed = true;
+                        continue;
+                    }
                     if (target.Parameters.Count == 0
                         && instruction.OpCode == OpCodes.Callvirt
                         && instruction.Previous is { OpCode.Code: Code.Constrained, Operand: Mono.Cecil.TypeReference constrainedType }
@@ -233,6 +254,22 @@ static class FrameworkShims
         using var output = new MemoryStream();
         AccessChecks.Write(assembly, output);
         return output.ToArray();
+    }
+
+    /// <summary>Redirects <c>System.Buffers.ArrayPool&lt;T&gt;.get_Shared()</c> to
+    /// <see cref="Unbound.MonoArrayPool.GetShared{T}"/> so collectible element types never register
+    /// an immortal <c>Gen2GcCallback</c> on .NET's <c>SharedArrayPool&lt;T&gt;</c>.</summary>
+    static MethodReference? ReplacedArrayPoolShared(Mono.Cecil.ModuleDefinition module, MethodReference target)
+    {
+        if (target.HasThis || target.Parameters.Count != 0 || target.Name != "get_Shared")
+            return null;
+        if (target.DeclaringType is not Mono.Cecil.GenericInstanceType git
+            || git.GenericArguments.Count != 1
+            || git.ElementType.FullName != "System.Buffers.ArrayPool`1")
+            return null;
+        var generic = new GenericInstanceMethod(module.ImportReference(s_MonoArrayPoolGetShared));
+        generic.GenericArguments.Add(git.GenericArguments[0]);
+        return generic;
     }
 
     /// <summary>The replacement of a call to a member in <see cref="s_ReplacedWithArguments"/>: the

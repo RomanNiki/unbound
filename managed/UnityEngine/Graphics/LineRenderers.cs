@@ -882,6 +882,8 @@ namespace UnityEngine
             m_Emitting = s.m_Emitting;
         }
 
+        internal static void ClearDomainState() => TrailSystem.ClearDomainState();
+
         /// <summary>The enabled trails, updated once a frame before rendering.</summary>
         static class TrailSystem
         {
@@ -944,8 +946,28 @@ namespace UnityEngine
             {
                 s_Snapshot.Clear();
                 s_Snapshot.AddRange(s_Trails);
-                foreach (var trail in s_Snapshot)
-                    if (trail != null) trail.UpdateTrail();
+                try
+                {
+                    foreach (var trail in s_Snapshot)
+                        if (trail != null) trail.UpdateTrail();
+                }
+                finally
+                {
+                    s_Snapshot.Clear();
+                }
+            }
+
+            internal static void ClearDomainState()
+            {
+                for (int i = s_Trails.Count - 1; i >= 0; i--)
+                {
+                    var trail = s_Trails[i];
+                    if (trail == null || trail.m_Destroyed)
+                        s_Trails.RemoveAt(i);
+                }
+                s_Snapshot.Clear();
+                s_DestroyRequests.Clear();
+                s_DestroyTargets.Clear();
             }
         }
     }
