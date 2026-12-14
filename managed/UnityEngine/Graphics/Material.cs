@@ -222,6 +222,7 @@ namespace UnityEngine
             internal readonly Dictionary<string, string> m_Tags = new Dictionary<string, string>(
                 Unbound.Runtime.Compat.ShaderSubShaderSelectionMeasured ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             internal ulong m_Handle;
+            internal Unbound.Runtime.GpuHandleLease m_NativeLease;
             internal bool m_Dirty = true;
             internal bool m_EnableInstancing;
             internal MaterialGlobalIlluminationFlags m_GIFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
@@ -739,7 +740,19 @@ namespace UnityEngine
         /// saved with it (the values of other saved names are kept for a later shader, unseen).</summary>
         internal HashSet<int> m_TextureNames { get => m_State.m_TextureNames; }
         internal Dictionary<string, string> m_Tags { get => m_State.m_Tags; }
-        internal ulong m_Handle { get => m_State.m_Handle; set => m_State.m_Handle = value; }
+        internal ulong m_Handle
+        {
+            get => m_State.m_Handle;
+            set
+            {
+                if (m_State.m_Handle != value)
+                {
+                    m_State.m_Handle = value;
+                    m_State.m_NativeLease = Unbound.Runtime.GpuHandleLease.Update(
+                        m_State.m_NativeLease, value, Unbound.Runtime.GpuHandleKind.Material);
+                }
+            }
+        }
         internal bool m_Dirty { get => m_State.m_Dirty; set => m_State.m_Dirty = value; }
         bool m_EnableInstancing { get => m_State.m_EnableInstancing; set => m_State.m_EnableInstancing = value; }
         MaterialGlobalIlluminationFlags m_GIFlags { get => m_State.m_GIFlags; set => m_State.m_GIFlags = value; }

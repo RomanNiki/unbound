@@ -23,7 +23,21 @@ namespace UnityEngine
         Bounds m_Bounds;
         internal int m_BoundsVersion;
         internal bool m_UsedByMeshFilter;
-        internal ulong m_Handle;
+        ulong m_NativeHandle;
+        Unbound.Runtime.GpuHandleLease m_NativeLease;
+        internal ulong m_Handle
+        {
+            get => m_NativeHandle;
+            set
+            {
+                if (m_NativeHandle != value)
+                {
+                    m_NativeHandle = value;
+                    m_NativeLease = Unbound.Runtime.GpuHandleLease.Update(
+                        m_NativeLease, value, Unbound.Runtime.GpuHandleKind.Mesh);
+                }
+            }
+        }
         internal static int s_AnyVersion;
         internal int m_ContentVersion;
         internal bool m_Dirty = true;

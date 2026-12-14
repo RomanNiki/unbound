@@ -88,15 +88,22 @@ namespace Unbound.Runtime
         internal void Release()
         {
             Released = true;
-            ReleaseGpu();
+            ReleaseGpu(fromFinalizer: false);
         }
 
-        void ReleaseGpu()
+        internal void ReleaseFromFinalizer()
+        {
+            Released = true;
+            ReleaseGpu(fromFinalizer: true);
+        }
+
+        void ReleaseGpu(bool fromFinalizer = false)
         {
             if (m_GpuReleased) return;
             m_GpuReleased = true;
             lock (s_Live) s_Live.Remove(Handle);
-            GfxStream.ReleaseBuffer(Handle);
+            if (!fromFinalizer || Native.IsReady)
+                GfxStream.ReleaseBuffer(Handle);
             FreeMirror();
         }
 
@@ -455,8 +462,8 @@ namespace UnityEngine
 
         ~GraphicsBuffer()
         {
-            if (m_Storage?.MeshOwned == true && m_Ptr != IntPtr.Zero)
-                MainThreadContext.Instance.Post(static state => ((GpuBufferStorage)state).ReleaseView(), m_Storage);
+            if (m_Ptr != IntPtr.Zero && m_Storage != null)
+                GpuHandleLease.EnqueueBufferRelease(m_Storage, meshView: m_Storage.MeshOwned);
             // A lock's array outlives a buffer collected without Release only as a released array.
             if (m_Locked) MainThreadContext.Instance.Post(static state => ReleaseLockSafety((AtomicSafetyHandle)state), m_Safety);
         }
@@ -539,7 +546,11 @@ namespace UnityEngine
             m_Ptr = (IntPtr)(long)m_Storage.Handle;
         }
 
-        ~ComputeBuffer() { }
+        ~ComputeBuffer()
+        {
+            if (m_Ptr != IntPtr.Zero && m_Storage != null)
+                GpuHandleLease.EnqueueBufferRelease(m_Storage, meshView: false);
+        }
 
         /// <summary>The GraphicsBuffer.Target flags of a compute buffer type.</summary>
         static uint Usage(ComputeBufferType type)

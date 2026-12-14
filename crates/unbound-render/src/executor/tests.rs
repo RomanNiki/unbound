@@ -2236,3 +2236,31 @@ fn post_end_frame_offscreen_work_coalesces_across_begin_frame_with_readback_orde
         .expect("async readback must complete");
     assert_eq!(got, pattern);
 }
+
+#[test]
+fn write_mesh_buffer_uses_exact_size_initially_and_pow2_on_growth() {
+    let Some((mut renderer, _guard)) = test_renderer() else {
+        return;
+    };
+    let initial = vec![1u8; 3000];
+    let buf = renderer.write_mesh_buffer(None, &initial, wgpu::BufferUsages::VERTEX, "test mesh");
+    assert_eq!(
+        buf.size(),
+        3000,
+        "initial static mesh upload must not round up to next_power_of_two"
+    );
+
+    // Growing an existing dynamic mesh buffer rounds up to next_power_of_two.
+    let grown_data = vec![2u8; 5000];
+    let grown = renderer.write_mesh_buffer(
+        Some(buf),
+        &grown_data,
+        wgpu::BufferUsages::VERTEX,
+        "test mesh",
+    );
+    assert_eq!(
+        grown.size(),
+        8192,
+        "growing an existing mesh buffer must amortize reallocations via next_power_of_two"
+    );
+}

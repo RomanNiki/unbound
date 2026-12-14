@@ -2213,6 +2213,9 @@ namespace Unbound.Editor
                 StaticBatchingUtility.ResetDomainState();
                 FrameBuilder.ClearDomainState();
                 PruneDestroyedRenderRegistrations();
+                RenderTexture.ReleaseTemporariesForDomainReload();
+                GpuHandleLease.DrainPendingReleases(flushStream: false);
+                if (Native.IsReady) GfxStream.Flush();
                 double msDestroy = PlayPerfMs(tDestroy);
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
