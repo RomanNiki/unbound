@@ -726,17 +726,32 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 let panel_hovered = ui
                     .input(|i| i.pointer.hover_pos())
                     .is_some_and(|p| panel_rect.contains(p));
-                if panel_hovered && rename_buf.is_none() && !ui.ctx().egui_wants_keyboard_input() {
-                    let (down, up, right, left, shift) = ui.input(|i| {
+                let modal_open = state.quick_search_open
+                    || state.add_component_open
+                    || state.object_picker.is_some()
+                    || state.pending_children_confirm.is_some()
+                    || state.pending_prefab_stage_exit.is_some()
+                    || state.save_scene_as_modal.is_some()
+                    || state.open_scene_modal_open
+                    || state.save_layout_modal.is_some();
+                let game_owns_input = state.status.is_playing && state.game_viewport_focused;
+                if panel_hovered
+                    && rename_buf.is_none()
+                    && !modal_open
+                    && !game_owns_input
+                    && !ui.ctx().egui_wants_keyboard_input()
+                {
+                    let (down, up, right, left, shift, blocked_mod) = ui.input(|i| {
                         (
                             i.key_pressed(Key::ArrowDown),
                             i.key_pressed(Key::ArrowUp),
                             i.key_pressed(Key::ArrowRight),
                             i.key_pressed(Key::ArrowLeft),
                             i.modifiers.shift,
+                            i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt,
                         )
                     });
-                    if down || up || right || left {
+                    if !blocked_mod && (down || up || right || left) {
                         let nav = navigate_hierarchy_arrow(
                             &state.hierarchy_flat_cache.rows,
                             &state.hierarchy_flat_cache.visible_ids,

@@ -920,6 +920,7 @@ pub fn parse_stack_frame_location(line: &str) -> Option<StackFrameLocation> {
         .unwrap_or(tail.len());
     let slice = tail[..end].trim();
     if let Some((path_part, rest)) = slice.rsplit_once(':') {
+        let candidate_path = path_part.trim();
         let trimmed_rest = rest.trim();
         let line_digits = trimmed_rest
             .strip_prefix("line ")
@@ -928,10 +929,11 @@ pub fn parse_stack_frame_location(line: &str) -> Option<StackFrameLocation> {
             .next()
             .unwrap_or("");
         if !line_digits.is_empty()
+            && is_supported_source_path(candidate_path)
             && let Ok(num) = line_digits.parse::<u32>()
         {
             return Some(StackFrameLocation {
-                path: path_part.trim().to_string(),
+                path: candidate_path.to_string(),
                 line: Some(num),
             });
         }
@@ -1042,6 +1044,15 @@ fn spec_for_editor_binary(
     path_str: &str,
     line: Option<u32>,
 ) -> Option<IdeLaunchSpec> {
+    spec_for_editor_binary_for_platform(raw_cmd, path_str, line, cfg!(target_os = "macos"))
+}
+
+fn spec_for_editor_binary_for_platform(
+    raw_cmd: &str,
+    path_str: &str,
+    line: Option<u32>,
+    is_macos: bool,
+) -> Option<IdeLaunchSpec> {
     // Reject obvious shell metacharacters so untrusted env/prefs never become shell scripts.
     if raw_cmd
         .chars()
@@ -1077,7 +1088,12 @@ fn spec_for_editor_binary(
 
     let mut args = extra_args;
     let display_name = match stem {
-        "code" | "code-insiders" | "codium" | "vscodium" => {
+        "code"
+        | "code-insiders"
+        | "codium"
+        | "vscodium"
+        | "visual studio code"
+        | "visual studio code - insiders" => {
             args.push("--goto".into());
             args.push(format_path_line(path_str, line));
             "VS Code".into()
@@ -1092,7 +1108,7 @@ fn spec_for_editor_binary(
             args.push(format_path_line(path_str, line));
             "Windsurf".into()
         }
-        "rider" | "rider64" => {
+        "rider" | "rider64" | "jetbrains rider" => {
             if let Some(l) = line {
                 args.push("--line".into());
                 args.push(l.to_string());
@@ -1100,7 +1116,7 @@ fn spec_for_editor_binary(
             args.push(path_str.to_string());
             "Rider".into()
         }
-        "subl" | "sublime_text" => {
+        "subl" | "sublime_text" | "sublime text" => {
             args.push(format_path_line(path_str, line));
             "Sublime Text".into()
         }
@@ -1129,6 +1145,20 @@ fn spec_for_editor_binary(
             stem.to_string()
         }
     };
+
+    // On macOS, `.app` paths are directories (application bundles) and cannot be exec'd directly.
+    if is_macos && base_name.ends_with(".app") {
+        let mut open_args = Vec::with_capacity(args.len() + 3);
+        open_args.push("-a".into());
+        open_args.push(program);
+        open_args.push("--args".into());
+        open_args.extend(args);
+        return Some(IdeLaunchSpec {
+            display_name,
+            program: "open".into(),
+            args: open_args,
+        });
+    }
 
     Some(IdeLaunchSpec {
         display_name,
@@ -1339,6 +1369,15 @@ mod tests {
             parse_stack_frame_location("UnityEngine.Debug:Log (object)"),
             None
         );
+        // Non-source asset paths followed by `: <number>` must NOT be misparsed as source links.
+        assert_eq!(
+            parse_stack_frame_location("Loaded Assets/Prefabs/Hero.prefab: 3 components"),
+            None
+        );
+        assert_eq!(
+            parse_stack_frame_location("Imported Assets/Textures/UI.png: 2048x2048"),
+            None
+        );
     }
 
     #[test]
@@ -1403,6 +1442,46 @@ mod tests {
         assert_eq!(
             injected.args,
             vec!["--goto", "/proj/Assets/Scripts/Player.cs:1"]
+        );
+
+        // macOS `.app` bundles must launch via `open -a <bundle> --args ...`
+        let mac_vscode = spec_for_editor_binary_for_platform(
+            "/Applications/Visual Studio Code.app",
+            "/proj/Assets/Scripts/Player.cs",
+            Some(42),
+            true,
+        )
+        .expect("macOS VS Code bundle spec");
+        assert_eq!(mac_vscode.program, "open");
+        assert_eq!(
+            mac_vscode.args,
+            vec![
+                "-a",
+                "/Applications/Visual Studio Code.app",
+                "--args",
+                "--goto",
+                "/proj/Assets/Scripts/Player.cs:42",
+            ]
+        );
+
+        let mac_rider = spec_for_editor_binary_for_platform(
+            "/Applications/Rider.app",
+            "/proj/Assets/Scripts/Player.cs",
+            Some(17),
+            true,
+        )
+        .expect("macOS Rider bundle spec");
+        assert_eq!(mac_rider.program, "open");
+        assert_eq!(
+            mac_rider.args,
+            vec![
+                "-a",
+                "/Applications/Rider.app",
+                "--args",
+                "--line",
+                "17",
+                "/proj/Assets/Scripts/Player.cs",
+            ]
         );
     }
 

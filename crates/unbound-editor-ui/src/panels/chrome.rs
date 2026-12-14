@@ -786,12 +786,11 @@ pub fn show_menu_bar(
                         render_layouts_menu_contents(ui, state, layout);
                     });
                     ui.separator();
-                    if menu_item_shortcut(ui, "Next Window", &format!("{cmd}+Tab"), true) {
+                    if menu_item_shortcut(ui, "Next Window", "Ctrl+Tab", true) {
                         layout.cycle_window(false);
                         ui.close();
                     }
-                    if menu_item_shortcut(ui, "Previous Window", &format!("{cmd}+Shift+Tab"), true)
-                    {
+                    if menu_item_shortcut(ui, "Previous Window", "Ctrl+Shift+Tab", true) {
                         layout.cycle_window(true);
                         ui.close();
                     }
@@ -893,10 +892,7 @@ pub fn show_menu_bar(
                         "Focus Panels (Scene..Console)",
                         &format!("{cmd}+1..5 / {cmd}+Shift+C"),
                     ),
-                    (
-                        "Next / Previous Window",
-                        &format!("{cmd}+Tab / {cmd}+Shift+Tab"),
-                    ),
+                    ("Next / Previous Window", "Ctrl+Tab / Ctrl+Shift+Tab"),
                 ];
                 egui::Grid::new("help_shortcuts_grid")
                     .num_columns(2)

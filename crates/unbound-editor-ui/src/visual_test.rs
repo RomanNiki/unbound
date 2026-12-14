@@ -3044,24 +3044,27 @@ fn e015_error_pause_shortcuts_dynamic_menu_and_status_progress() {
     let _ = drain_cmds(&bridge);
 
     // 2. Execute E015 shortcuts and verify typed Zero-JSON commands
-    app.execute_shortcuts(&[
-        ShortcutAction::Toggle2DMode,
-        ShortcutAction::AlignWithView,
-        ShortcutAction::MoveToView,
-        ShortcutAction::ToggleGridSnapping,
-        ShortcutAction::IncreaseGridSize,
-        ShortcutAction::DecreaseGridSize,
-        ShortcutAction::PushGridToSelected,
-        ShortcutAction::ResetGrid,
-        ShortcutAction::ToggleActiveSelf,
-        ShortcutAction::CreateEmptyChild,
-        ShortcutAction::ToggleVisibilitySelected,
-        ShortcutAction::TogglePickingSelected,
-        ShortcutAction::RefreshAssets,
-        ShortcutAction::SelectAll,
-        ShortcutAction::ExecuteDynamicMenu(0),
-        ShortcutAction::FocusConsole,
-    ]);
+    app.execute_shortcuts(
+        &[
+            ShortcutAction::Toggle2DMode,
+            ShortcutAction::AlignWithView,
+            ShortcutAction::MoveToView,
+            ShortcutAction::ToggleGridSnapping,
+            ShortcutAction::IncreaseGridSize,
+            ShortcutAction::DecreaseGridSize,
+            ShortcutAction::PushGridToSelected,
+            ShortcutAction::ResetGrid,
+            ShortcutAction::ToggleActiveSelf,
+            ShortcutAction::CreateEmptyChild,
+            ShortcutAction::ToggleVisibilitySelected,
+            ShortcutAction::TogglePickingSelected,
+            ShortcutAction::RefreshAssets,
+            ShortcutAction::SelectAll,
+            ShortcutAction::ExecuteDynamicMenu(0),
+            ShortcutAction::FocusConsole,
+        ],
+        false,
+    );
     let cmds = drain_cmds(&bridge);
     assert!(cmds.iter().any(|c| matches!(
         c,
@@ -3105,18 +3108,24 @@ fn e015_error_pause_shortcuts_dynamic_menu_and_status_progress() {
     assert!(app.layout.is_tab_visible(&EditorTab::Console));
 
     // Deselect All clears selection
-    app.execute_shortcuts(&[ShortcutAction::DeselectAll]);
+    app.execute_shortcuts(&[ShortcutAction::DeselectAll], false);
     assert!(app.state.selected_ids.is_empty());
     assert!(app.state.active_selection_id.is_none());
 
-    // Escape exits Prefab Stage when active and no modals are open
+    // Escape exits Prefab Stage when active and no modals were open, but must NOT exit
+    // Prefab Stage on the same keypress that dismissed an overlay/modal.
     shared.update_snapshot(|snap| {
         snap.prefab_stage_asset_path = Some("Assets/Prefabs/Hero.prefab".into());
         snap.prefab_stage_dirty = false;
     });
     app.sync_shared_and_responses(false);
     let _ = drain_cmds(&bridge);
-    app.execute_shortcuts(&[ShortcutAction::ExitPrefabStage]);
+    app.execute_shortcuts(&[ShortcutAction::ExitPrefabStage], true);
+    assert!(
+        drain_cmds(&bridge).is_empty(),
+        "Escape that closed a modal/drag must not also exit Prefab Stage"
+    );
+    app.execute_shortcuts(&[ShortcutAction::ExitPrefabStage], false);
     let exit_cmds = drain_cmds(&bridge);
     assert!(
         exit_cmds.contains(&NativeGuiCommand::PrefabEditClose {

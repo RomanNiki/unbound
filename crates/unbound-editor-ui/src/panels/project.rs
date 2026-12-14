@@ -1034,20 +1034,19 @@ fn show_two_column_body(
     let sidebar_hovered = ui
         .input(|i| i.pointer.hover_pos())
         .is_some_and(|p| edge.contains(p));
-    if sidebar_hovered
-        && rename_state.is_none()
-        && state.project_create_modal.is_none()
-        && !ui.ctx().egui_wants_keyboard_input()
-    {
-        let (down, up, right, left) = ui.input(|i| {
+    let nav_allowed = project_arrow_nav_allowed(state, rename_state.is_some());
+    if sidebar_hovered && nav_allowed && !ui.ctx().egui_wants_keyboard_input() {
+        let (down, up, right, left, blocked_mod) = ui.input(|i| {
             (
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowRight),
                 i.key_pressed(Key::ArrowLeft),
+                i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt,
             )
         });
-        if (down || up || right || left)
+        if !blocked_mod
+            && (down || up || right || left)
             && let Some(act) = navigate_project_sidebar_arrow(
                 &state.project_folder_children,
                 &state.assets,
@@ -1123,40 +1122,18 @@ fn show_two_column_body(
                 let sel_path = state.selected_asset_path.as_deref();
                 let sel_sub_id = state.selected_sub_asset.as_ref().map(|s| s.instance_id);
                 let frame_no = state.project_frame_counter;
-                let content_hovered = ui
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| panel_rect.contains(p));
-                if content_hovered
-                    && rename_state.is_none()
-                    && state.project_create_modal.is_none()
-                    && !ui.ctx().egui_wants_keyboard_input()
-                {
-                    let (down, up, right, left, enter) = ui.input(|i| {
-                        (
-                            i.key_pressed(Key::ArrowDown),
-                            i.key_pressed(Key::ArrowUp),
-                            i.key_pressed(Key::ArrowRight),
-                            i.key_pressed(Key::ArrowLeft),
-                            i.key_pressed(Key::Enter),
-                        )
-                    });
-                    if (down || up || right || left || enter)
-                        && let Some(act) = navigate_project_items_arrow(
-                            &display_items,
-                            1,
-                            sel_path,
-                            sel_sub_id,
-                            &state.project_expanded_sub_assets,
-                            search_active,
-                            down,
-                            up,
-                            right,
-                            left,
-                            enter,
-                        )
-                    {
-                        actions.push(act);
-                    }
+                if let Some(act) = try_navigate_project_content_arrows(
+                    ui,
+                    panel_rect,
+                    state,
+                    rename_state.is_some(),
+                    &display_items,
+                    1,
+                    sel_path,
+                    sel_sub_id,
+                    search_active,
+                ) {
+                    actions.push(act);
                 }
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let scroll_out = scroll.show_rows(ui, LIST_ROW_H, total_rows, |ui, row_range| {
@@ -1285,40 +1262,18 @@ fn show_two_column_body(
                 let sel_sub_id = state.selected_sub_asset.as_ref().map(|s| s.instance_id);
                 let frame_no = state.project_frame_counter;
 
-                let content_hovered = ui
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| panel_rect.contains(p));
-                if content_hovered
-                    && rename_state.is_none()
-                    && state.project_create_modal.is_none()
-                    && !ui.ctx().egui_wants_keyboard_input()
-                {
-                    let (down, up, right, left, enter) = ui.input(|i| {
-                        (
-                            i.key_pressed(Key::ArrowDown),
-                            i.key_pressed(Key::ArrowUp),
-                            i.key_pressed(Key::ArrowRight),
-                            i.key_pressed(Key::ArrowLeft),
-                            i.key_pressed(Key::Enter),
-                        )
-                    });
-                    if (down || up || right || left || enter)
-                        && let Some(act) = navigate_project_items_arrow(
-                            &display_items,
-                            cols,
-                            sel_path,
-                            sel_sub_id,
-                            &state.project_expanded_sub_assets,
-                            search_active,
-                            down,
-                            up,
-                            right,
-                            left,
-                            enter,
-                        )
-                    {
-                        actions.push(act);
-                    }
+                if let Some(act) = try_navigate_project_content_arrows(
+                    ui,
+                    panel_rect,
+                    state,
+                    rename_state.is_some(),
+                    &display_items,
+                    cols,
+                    sel_path,
+                    sel_sub_id,
+                    search_active,
+                ) {
+                    actions.push(act);
                 }
 
                 ui.spacing_mut().item_spacing = vec2(gap, gap);
@@ -1633,20 +1588,21 @@ fn show_one_column_body(
                     .input(|i| i.pointer.hover_pos())
                     .is_some_and(|p| panel_rect.contains(p));
                 if panel_hovered
-                    && rename_state.is_none()
-                    && state.project_create_modal.is_none()
+                    && project_arrow_nav_allowed(state, rename_state.is_some())
                     && !ui.ctx().egui_wants_keyboard_input()
                 {
-                    let (down, up, right, left, enter) = ui.input(|i| {
+                    let (down, up, right, left, enter, blocked_mod) = ui.input(|i| {
                         (
                             i.key_pressed(Key::ArrowDown),
                             i.key_pressed(Key::ArrowUp),
                             i.key_pressed(Key::ArrowRight),
                             i.key_pressed(Key::ArrowLeft),
                             i.key_pressed(Key::Enter),
+                            i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt,
                         )
                     });
-                    if (down || up || right || left || enter)
+                    if !blocked_mod
+                        && (down || up || right || left || enter)
                         && let Some(act) = navigate_project_one_col_arrow(
                             flat_rows,
                             state.selected_asset_path.as_deref(),
@@ -4481,6 +4437,71 @@ fn make_copy_path(source: &str, existing: &[AssetEntry]) -> String {
         }
     }
     format!("{source}.copy")
+}
+
+/// Returns whether Project Browser arrow-key / Enter navigation is permitted on this frame
+/// (suppressed during inline rename, active modals, or Play Mode when Game View owns input).
+fn project_arrow_nav_allowed(state: &EditorState, renaming: bool) -> bool {
+    let modal_open = state.project_create_modal.is_some()
+        || state.quick_search_open
+        || state.add_component_open
+        || state.object_picker.is_some()
+        || state.pending_children_confirm.is_some()
+        || state.pending_prefab_stage_exit.is_some()
+        || state.save_scene_as_modal.is_some()
+        || state.open_scene_modal_open
+        || state.save_layout_modal.is_some();
+    let game_owns_input = state.status.is_playing && state.game_viewport_focused;
+    !renaming && !modal_open && !game_owns_input
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_navigate_project_content_arrows(
+    ui: &Ui,
+    panel_rect: Rect,
+    state: &EditorState,
+    renaming: bool,
+    display_items: &ProjectDisplayList<'_>,
+    cols: usize,
+    sel_path: Option<&str>,
+    sel_sub_id: Option<i32>,
+    search_active: bool,
+) -> Option<ProjectAction> {
+    let content_hovered = ui
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| panel_rect.contains(p));
+    if !content_hovered
+        || !project_arrow_nav_allowed(state, renaming)
+        || ui.ctx().egui_wants_keyboard_input()
+    {
+        return None;
+    }
+    let (down, up, right, left, enter, blocked_mod) = ui.input(|i| {
+        (
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowRight),
+            i.key_pressed(Key::ArrowLeft),
+            i.key_pressed(Key::Enter),
+            i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt,
+        )
+    });
+    if blocked_mod || !(down || up || right || left || enter) {
+        return None;
+    }
+    navigate_project_items_arrow(
+        display_items,
+        cols,
+        sel_path,
+        sel_sub_id,
+        &state.project_expanded_sub_assets,
+        search_active,
+        down,
+        up,
+        right,
+        left,
+        enter,
+    )
 }
 
 /// Flattens visible sidebar folders in tree order for arrow-key navigation.

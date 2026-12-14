@@ -1677,7 +1677,7 @@ impl EditorApp {
         }
     }
 
-    fn execute_shortcuts(&mut self, actions: &[ShortcutAction]) {
+    fn execute_shortcuts(&mut self, actions: &[ShortcutAction], had_modal_or_drag: bool) {
         for &action in actions {
             match action {
                 ShortcutAction::SetTool(tool) => {
@@ -1907,7 +1907,8 @@ impl EditorApp {
                     }
                 }
                 ShortcutAction::ExitPrefabStage => {
-                    let any_modal_or_drag = self.state.quick_search_open
+                    let any_modal_or_drag = had_modal_or_drag
+                        || self.state.quick_search_open
                         || self.state.add_component_open
                         || self.state.object_picker.is_some()
                         || self.state.pending_children_confirm.is_some()
@@ -1915,6 +1916,7 @@ impl EditorApp {
                         || self.state.save_scene_as_modal.is_some()
                         || self.state.open_scene_modal_open
                         || self.state.save_layout_modal.is_some()
+                        || self.state.status_progress_popup_open
                         || self.state.project_create_modal.is_some()
                         || self.state.hierarchy_rename.is_some()
                         || self.state.hierarchy_drag_id.is_some()
@@ -3203,6 +3205,28 @@ impl EditorApp {
         self.state.scene_viewport_hovered = false;
         self.state.game_viewport_hovered = false;
 
+        let help_modal_open = self.ctx.data(|d| {
+            d.get_temp::<bool>(egui::Id::NULL.with("unbound_help_shortcuts_modal"))
+                .unwrap_or(false)
+                || d.get_temp::<bool>(egui::Id::NULL.with("unbound_help_about_modal"))
+                    .unwrap_or(false)
+        });
+        let had_modal_or_drag_before_ui = help_modal_open
+            || self.prewarm_modal.should_display()
+            || self.state.quick_search_open
+            || self.state.add_component_open
+            || self.state.object_picker.is_some()
+            || self.state.pending_children_confirm.is_some()
+            || self.state.pending_prefab_stage_exit.is_some()
+            || self.state.save_scene_as_modal.is_some()
+            || self.state.open_scene_modal_open
+            || self.state.save_layout_modal.is_some()
+            || self.state.status_progress_popup_open
+            || self.state.project_create_modal.is_some()
+            || self.state.hierarchy_rename.is_some()
+            || self.state.hierarchy_drag_id.is_some()
+            || self.state.project_drag_asset.is_some();
+
         let mut shortcut_actions = std::mem::take(&mut self.shortcut_actions_scratch);
         shortcut_actions.clear();
         let mut closed_custom_windows = Vec::new();
@@ -3341,7 +3365,7 @@ impl EditorApp {
             self.state.custom_windows.retain(|w| w.window_id != wid);
         }
 
-        self.execute_shortcuts(&shortcut_actions);
+        self.execute_shortcuts(&shortcut_actions, had_modal_or_drag_before_ui);
         shortcut_actions.clear();
         self.shortcut_actions_scratch = shortcut_actions;
         self.apply_pending_layout_actions();
@@ -4232,13 +4256,13 @@ fn show_save_scene_as_modal(ctx: &egui::Context, state: &mut EditorState, bridge
                     .desired_width(340.0)
                     .hint_text("Assets/Scenes/NewScene.unity"),
             );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let valid = !path_buf.trim().is_empty();
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
                 commit = true;
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let valid = !path_buf.trim().is_empty();
                     if ui.add_enabled(valid, egui::Button::new("Save")).clicked() {
                         commit = true;
                     }

@@ -196,10 +196,6 @@ pub fn collect_shortcuts_into(
                         out.push(ShortcutAction::FocusProject);
                         continue;
                     }
-                    Key::Tab => {
-                        out.push(ShortcutAction::NextWindow);
-                        continue;
-                    }
                     _ => {}
                 }
             }
@@ -207,7 +203,18 @@ pub fn collect_shortcuts_into(
                 out.push(ShortcutAction::FocusConsole);
                 continue;
             }
-            if cmd && shift && !alt && *key == Key::Tab {
+            // Unity uses physical Ctrl+Tab / Ctrl+Shift+Tab for window cycling on macOS too
+            // (Cmd+Tab is reserved by the OS app switcher).
+            let tab_mod = if cfg!(target_os = "macos") {
+                ctrl && !cmd
+            } else {
+                cmd || ctrl
+            };
+            if tab_mod && !shift && !alt && *key == Key::Tab {
+                out.push(ShortcutAction::NextWindow);
+                continue;
+            }
+            if tab_mod && shift && !alt && *key == Key::Tab {
                 out.push(ShortcutAction::PreviousWindow);
                 continue;
             }
@@ -259,16 +266,24 @@ pub fn collect_shortcuts_into(
                 out.push(ShortcutAction::DuplicateSelected);
                 continue;
             }
-            if *key == Key::Delete || (cfg!(target_os = "macos") && cmd && *key == Key::Backspace) {
+            if (!cmd && !shift && !alt && !ctrl && *key == Key::Delete)
+                || (cfg!(target_os = "macos")
+                    && cmd
+                    && !shift
+                    && !alt
+                    && !ctrl
+                    && *key == Key::Backspace)
+            {
                 out.push(ShortcutAction::DeleteSelected);
                 continue;
             }
-            if *key == Key::F2
+            if (!cmd && !shift && !alt && !ctrl && *key == Key::F2)
                 || (cfg!(target_os = "macos")
                     && hierarchy_focused
                     && !cmd
                     && !shift
                     && !alt
+                    && !ctrl
                     && *key == Key::Enter)
             {
                 out.push(ShortcutAction::RenameSelected);
@@ -947,8 +962,8 @@ mod tests {
                 key_event(Key::Num4, cmd),
                 key_event(Key::Num5, cmd),
                 key_event(Key::C, cmd_shift),
-                key_event(Key::Tab, cmd),
-                key_event(Key::Tab, cmd_shift),
+                key_event(Key::Tab, egui::Modifiers::CTRL),
+                key_event(Key::Tab, egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT)),
             ],
             false,
             true,
@@ -1123,5 +1138,55 @@ mod tests {
             &menus,
         );
         assert!(during_play.is_empty());
+
+        // Modified Delete / F2 chords must dispatch to dynamic `[MenuItem]` rather than
+        // colliding with unmodified DeleteSelected / RenameSelected.
+        let (mods_del, key_del) = parse_menu_shortcut_token("%DEL").unwrap();
+        let (mods_f2, key_f2) = parse_menu_shortcut_token("&F2").unwrap();
+        let chord_menus = vec![
+            DynamicMenuItem {
+                path: "Tools/Force Delete".into(),
+                display_label: "Force Delete".into(),
+                priority: 10,
+                enabled: true,
+                checked: false,
+                is_builtin: false,
+                shortcut_modifiers: mods_del,
+                shortcut_key: key_del,
+                shortcut_display: format_menu_shortcut_chord(mods_del, key_del),
+            },
+            DynamicMenuItem {
+                path: "Tools/Batch Rename".into(),
+                display_label: "Batch Rename".into(),
+                priority: 20,
+                enabled: true,
+                checked: false,
+                is_builtin: false,
+                shortcut_modifiers: mods_f2,
+                shortcut_key: key_f2,
+                shortcut_display: format_menu_shortcut_chord(mods_f2, key_f2),
+            },
+        ];
+        let modified_chords = run_chords(
+            vec![
+                key_event(Key::Delete, egui::Modifiers::COMMAND),
+                key_event(Key::F2, egui::Modifiers::ALT),
+                key_event(Key::Delete, egui::Modifiers::NONE),
+                key_event(Key::F2, egui::Modifiers::NONE),
+            ],
+            false,
+            false,
+            false,
+            &chord_menus,
+        );
+        assert_eq!(
+            modified_chords,
+            vec![
+                ShortcutAction::ExecuteDynamicMenu(0),
+                ShortcutAction::ExecuteDynamicMenu(1),
+                ShortcutAction::DeleteSelected,
+                ShortcutAction::RenameSelected,
+            ]
+        );
     }
 }
