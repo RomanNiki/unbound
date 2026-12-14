@@ -1285,5 +1285,117 @@ namespace UnityEngine.Tests
                 });
             }
         }
+
+        [Fact]
+        public void ArrayPoolSharedRedirectsCallAndLdftnForEditorAndUnloadsCollectibleAlc()
+        {
+            var image = Compile("""
+                using System;
+                using System.Buffers;
+
+                public struct CollectiblePoolItem { public int Value; }
+
+                public static class ArrayPoolProbe
+                {
+                    public static bool RunDirect()
+                    {
+                        var collectiblePool = ArrayPool<CollectiblePoolItem>.Shared;
+                        var buf = collectiblePool.Rent(4);
+                        buf[0].Value = 42;
+                        collectiblePool.Return(buf);
+
+                        var nonCollectiblePool = ArrayPool<byte>.Shared;
+                        return !ReferenceEquals(collectiblePool, null)
+                            && ReferenceEquals(nonCollectiblePool, ArrayPool<byte>.Shared);
+                    }
+
+                    public static bool RunViaDelegate()
+                    {
+                        Func<ArrayPool<CollectiblePoolItem>> getter = GetSharedPool;
+                        var pool = getter();
+                        var buf = pool.Rent(2);
+                        pool.Return(buf);
+                        return pool != null;
+                    }
+
+                    static ArrayPool<CollectiblePoolItem> GetSharedPool() => ArrayPool<CollectiblePoolItem>.Shared;
+                }
+                """);
+
+            // Add an explicit Ldftn of ArrayPool<CollectiblePoolItem>.get_Shared in IL to verify both Call and Ldftn rewrites.
+            byte[] withLdftn;
+            using (var ms = new MemoryStream(image))
+            using (var module = ModuleDefinition.ReadModule(ms))
+            {
+                var probe = module.GetType("ArrayPoolProbe");
+                var direct = probe.Methods.Single(m => m.Name == "RunDirect");
+                var getSharedRef = direct.Body.Instructions
+                    .Select(i => i.Operand as MethodReference)
+                    .First(m => m != null && m.Name == "get_Shared" && m.DeclaringType.FullName.Contains("CollectiblePoolItem"));
+
+                var viaLdftn = probe.Methods.Single(m => m.Name == "RunViaDelegate");
+                var ldftn = viaLdftn.Body.Instructions.Single(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ldftn);
+                ldftn.Operand = getSharedRef;
+
+                using var outMs = new MemoryStream();
+                module.Write(outMs);
+                withLdftn = outMs.ToArray();
+            }
+
+            // Control: player-only rewrite must NOT redirect ArrayPool<T>.Shared.
+            var playerRedirected = FrameworkShims.RedirectForPlayer(withLdftn);
+            Assert.Same(withLdftn, playerRedirected);
+
+            // Editor rewrite must redirect both Call and Ldftn to Unbound.MonoArrayPool.GetShared<T>().
+            var redirected = FrameworkShims.Redirect(withLdftn);
+            Assert.NotSame(withLdftn, redirected);
+
+            using (var ms = new MemoryStream(redirected))
+            using (var module = ModuleDefinition.ReadModule(ms))
+            {
+                var probe = module.GetType("ArrayPoolProbe");
+                var directRefs = probe.Methods.Single(m => m.Name == "RunDirect").Body.Instructions
+                    .Where(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Call && i.Operand is MethodReference)
+                    .Select(i => (MethodReference)i.Operand)
+                    .Where(m => m.DeclaringType.FullName == typeof(Unbound.MonoArrayPool).FullName && m.Name == nameof(Unbound.MonoArrayPool.GetShared))
+                    .ToList();
+                Assert.Equal(3, directRefs.Count);
+
+                var ldftnTarget = probe.Methods.Single(m => m.Name == "RunViaDelegate").Body.Instructions
+                    .Where(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ldftn && i.Operand is MethodReference)
+                    .Select(i => (MethodReference)i.Operand)
+                    .Single();
+                Assert.Equal(typeof(Unbound.MonoArrayPool).FullName, ldftnTarget.DeclaringType.FullName);
+                Assert.Equal(nameof(Unbound.MonoArrayPool.GetShared), ldftnTarget.Name);
+            }
+
+            // Execute rewritten assembly inside a collectible ALC and confirm the ALC collects cleanly.
+            var weakAlc = RunRedirectedArrayPoolProbe(redirected);
+            for (int i = 0; i < 15 && weakAlc.IsAlive; i++)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+            }
+            Assert.False(weakAlc.IsAlive, "Collectible ALC using rewritten ArrayPool<T>.Shared must unload cleanly");
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference RunRedirectedArrayPoolProbe(byte[] redirected)
+        {
+            var alc = new System.Runtime.Loader.AssemblyLoadContext("ArrayPoolShimProbe", isCollectible: true);
+            var weak = new WeakReference(alc, trackResurrection: true);
+            try
+            {
+                var asm = alc.LoadFromStream(new MemoryStream(redirected));
+                var probe = asm.GetType("ArrayPoolProbe");
+                Assert.True((bool)probe.GetMethod("RunDirect").Invoke(null, null));
+                Assert.True((bool)probe.GetMethod("RunViaDelegate").Invoke(null, null));
+            }
+            finally
+            {
+                alc.Unload();
+            }
+            return weak;
+        }
     }
 }

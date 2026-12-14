@@ -259,7 +259,7 @@ namespace Unbound.Runtime
             while (s_PendingBufferReleases.TryDequeue(out var buf))
             {
                 count++;
-                if (buf.MeshView) buf.Storage.ReleaseView();
+                if (buf.MeshView) buf.Storage.ReleaseView(fromFinalizer: true);
                 else buf.Storage.ReleaseFromFinalizer();
                 releasedBuffers = true;
             }

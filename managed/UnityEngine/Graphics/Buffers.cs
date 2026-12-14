@@ -36,9 +36,13 @@ namespace Unbound.Runtime
 
         internal void AddView() => m_Views++;
 
-        internal void ReleaseView()
+        internal void ReleaseView(bool fromFinalizer = false)
         {
-            if (--m_Views == 0 && m_OwnerReleased) Release();
+            if (--m_Views == 0 && m_OwnerReleased)
+            {
+                if (fromFinalizer) ReleaseFromFinalizer();
+                else Release();
+            }
         }
 
         internal void ReleaseMeshOwner()

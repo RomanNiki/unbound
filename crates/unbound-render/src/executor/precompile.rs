@@ -25,6 +25,8 @@ use unbound_shaders::{Program, ShaderCompiler, compute::ComputeProgram};
 #[cfg(feature = "runtime-shader-compile")]
 #[derive(Clone, Copy)]
 struct ScanTarget {
+    width: u32,
+    height: u32,
     format: Option<wgpu::TextureFormat>,
     depth_format: Option<wgpu::TextureFormat>,
     samples: u32,
@@ -44,6 +46,8 @@ impl ScanTarget {
             extra_alpha_one[i] = e.alpha_one;
         }
         Self {
+            width: t.width,
+            height: t.height,
             format: t.format,
             depth_format: t.depth_format,
             samples: t.samples,
@@ -94,7 +98,7 @@ enum PrecompileOutcome {
     Variant {
         key: VariantKey,
         shader: String,
-        result: Result<ProgramGpu, String>,
+        result: Result<(ProgramGpu, Vec<(PipelineKey, String)>), String>,
     },
     Pipeline {
         program_id: u32,
@@ -106,6 +110,7 @@ enum PrecompileOutcome {
 #[cfg(feature = "runtime-shader-compile")]
 struct ScanState<'a> {
     color_space: i32,
+    screen_size: (u32, u32),
     in_screen_frame: bool,
     screen_stand_in: u64,
     no_srgb_write: bool,
@@ -131,6 +136,7 @@ struct ScanState<'a> {
     has_draw_setup: bool,
     draw_shape: Option<DrawShape>,
     draw_indices_16: bool,
+    draw_index_range: Option<(u32, u32)>,
 }
 
 impl UnityRenderer {
@@ -147,17 +153,18 @@ impl UnityRenderer {
             || self.gpu.is_gles
             || !self.shaders.compiled.worker_gpu_create_allowed()
             || self.shaders.compiled.precompiled().is_some()
+            || self.shaders.compiled.worker_settings().is_none()
         {
             return;
         }
-        let Some(worker_settings) = self.shaders.compiled.worker_settings().cloned() else {
-            return;
-        };
 
         let jobs = self.collect_precompile_jobs(batch);
         if jobs.len() < 2 {
             return;
         }
+        let Some(worker_settings) = self.shaders.compiled.worker_settings().cloned() else {
+            return;
+        };
 
         let max_workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
@@ -241,6 +248,7 @@ impl UnityRenderer {
                                         &main_texture_layout,
                                         &mut local_native_placeholder,
                                     )?;
+                                    let mut failed_psos = Vec::new();
                                     for &pk in &vjob.pipeline_keys {
                                         match compiled::build_render_pipeline_for_program(
                                             &device,
@@ -263,16 +271,17 @@ impl UnityRenderer {
                                                 }
                                                 gpu.pipelines.entry(pk).or_insert(pipeline);
                                             }
-                                            Err((_, depthless)) => {
+                                            Err((reason, depthless)) => {
                                                 if gpu.depthless.is_none()
                                                     && let Some(d) = depthless
                                                 {
                                                     gpu.depthless = Some(d);
                                                 }
+                                                failed_psos.push((pk, reason));
                                             }
                                         }
                                     }
-                                    Ok(gpu)
+                                    Ok((gpu, failed_psos))
                                 }),
                             Err(err) => Err(err.clone()),
                         };
@@ -374,6 +383,7 @@ impl UnityRenderer {
 
         let mut scan = ScanState {
             color_space: self.targets.color_space,
+            screen_size: self.targets.screen_size,
             in_screen_frame: self.targets.in_screen_frame,
             screen_stand_in: self.targets.screen_stand_in,
             no_srgb_write: self.state.no_srgb_write,
@@ -392,23 +402,39 @@ impl UnityRenderer {
             pass_tags_id: Some(self.shader_state.pass_tags_id),
             pass_tags: &self.shader_state.pass_tags,
             graphics_stopped: false,
-            dots_flip: None,
-            has_instanced_batch: false,
-            has_mesh_instance: false,
-            has_draw_setup: false,
-            draw_shape: None,
-            draw_indices_16: false,
+            dots_flip: self.state.dots.map(|d| {
+                d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
+            }),
+            has_instanced_batch: self.state.instanced_batch.is_some(),
+            has_mesh_instance: self.state.mesh_instance.is_some(),
+            has_draw_setup: self.state.draw_setup.is_some(),
+            draw_shape: self.state.draw_shape,
+            draw_indices_16: self
+                .state
+                .draw_indices
+                .is_some_and(|(_, size, _, _)| size == commands::DRAW_INDEX_SIZE),
+            draw_index_range: self
+                .state
+                .draw_index_range
+                .map(|(first, count, _)| (first, count)),
         };
 
         for cmd in batch.iter() {
             match cmd {
-                &Command::BeginFrame { color_space, .. } => {
+                &Command::BeginFrame {
+                    screen_width,
+                    screen_height,
+                    color_space,
+                    ..
+                } => {
+                    scan.screen_size = (screen_width.max(1) as u32, screen_height.max(1) as u32);
                     scan.color_space = color_space.clamp(0, 1);
                     scan.in_screen_frame = true;
                     scan.target = None;
                     scan.depth_bias = [0.0; 2];
                     scan.state_override = None;
                     scan.has_instanced_batch = false;
+                    scan.draw_index_range = None;
                 }
                 Command::EndFrame => {
                     scan.in_screen_frame = false;
@@ -540,6 +566,13 @@ impl UnityRenderer {
                         index16: false,
                     });
                 }
+                &Command::DrawIndexRange {
+                    first_index,
+                    index_count,
+                    ..
+                } => {
+                    scan.draw_index_range = Some((first_index, index_count));
+                }
                 Command::Dispatch(d) => {
                     let keywords = batch.names(d.keywords);
                     let properties = batch.properties(d.properties);
@@ -583,6 +616,7 @@ impl UnityRenderer {
                     scan.has_draw_setup = false;
                     let draw_indices_16 = scan.draw_indices_16;
                     scan.draw_indices_16 = false;
+                    let draw_index_range = scan.draw_index_range.take();
                     let mut shape = scan.draw_shape.take().unwrap_or_default();
                     if draw_indices_16 {
                         shape.index16 = true;
@@ -597,8 +631,26 @@ impl UnityRenderer {
                     let Some(mesh) = self.resources.meshes.get(&draw.mesh) else {
                         continue;
                     };
-                    let Some(sub) = mesh.submeshes.get(draw.submesh as usize) else {
-                        continue;
+                    let submesh_index = draw.submesh.max(0) as usize;
+                    let sub_topology = if let Some((first_index, index_count)) = draw_index_range {
+                        let max_indices = (mesh.index.size() / 4) as u32;
+                        let clamped_start = first_index.min(max_indices);
+                        let clamped_count =
+                            index_count.min(max_indices.saturating_sub(clamped_start));
+                        if clamped_count == 0 {
+                            continue;
+                        }
+                        mesh.submeshes
+                            .get(submesh_index)
+                            .map_or(resources::Topology::Triangles, |s| s.topology)
+                    } else {
+                        let Some(sub) = mesh.submeshes.get(submesh_index) else {
+                            continue;
+                        };
+                        if sub.count == 0 {
+                            continue;
+                        }
+                        sub.topology
                     };
                     let Some(material) = self.resources.materials.get(&draw.material) else {
                         continue;
@@ -696,7 +748,7 @@ impl UnityRenderer {
                     let linear = scan.color_space == 1;
                     let multisampled = target.samples > 1;
                     let no_uav = scan.uav_textures == [0; 8];
-                    let topology = shape.topology.unwrap_or(sub.topology);
+                    let topology = shape.topology.unwrap_or(sub_topology);
                     let top_down = self.gpu.conventions.top_down(target.screen_like);
                     let mirrored = !draw.raw_winding && determinant3(&draw.model) < 0.0;
                     let flip = dots_flip.unwrap_or(false);
@@ -867,14 +919,13 @@ impl UnityRenderer {
     }
 
     #[cfg(feature = "runtime-shader-compile")]
-    fn scan_resolve_target(
+    fn scan_resolve_single_target(
         &self,
         scan: &ScanState<'_>,
         color: u64,
         depth: u64,
         mip: i32,
         slice: i32,
-        extra: &[u64],
     ) -> Option<ScanTarget> {
         if color == commands::NO_TEXTURE {
             return None;
@@ -899,6 +950,8 @@ impl UnityRenderer {
                 base
             };
             ScanTarget {
+                width: scan.screen_size.0,
+                height: scan.screen_size.1,
                 format: Some(format),
                 depth_format: Some(DEPTH_FORMAT),
                 samples: 1,
@@ -924,6 +977,8 @@ impl UnityRenderer {
                 return None;
             }
             let mip_u = mip as u32;
+            let width = (t.width >> mip_u).max(1);
+            let height = (t.height >> mip_u).max(1);
             let has_depth = t
                 .depth_texture
                 .as_ref()
@@ -933,6 +988,8 @@ impl UnityRenderer {
                     return None;
                 }
                 ScanTarget {
+                    width,
+                    height,
                     format: None,
                     depth_format: t.depth_format(),
                     samples: 1,
@@ -953,6 +1010,8 @@ impl UnityRenderer {
                 let mut packed_formats = [wgpu::MetalPackedFormat::None; 8];
                 packed_formats[0] = t.native_packed;
                 ScanTarget {
+                    width,
+                    height,
                     format: Some(t.target_format(space)),
                     depth_format: has_depth.then(|| t.depth_format()).flatten(),
                     samples,
@@ -973,32 +1032,67 @@ impl UnityRenderer {
                 .resources
                 .textures
                 .get(&depth)
-                .filter(|t| t.render_target)
-                .and_then(|t| t.depth_format());
+                .and_then(|d| d.depth.as_ref().and(d.depth_format()));
             target.depth_format = separate;
         }
+        if target.format.is_none() && target.depth_format.is_none() {
+            return None;
+        }
+        Some(target)
+    }
+
+    #[cfg(feature = "runtime-shader-compile")]
+    fn scan_resolve_target(
+        &self,
+        scan: &ScanState<'_>,
+        color: u64,
+        depth: u64,
+        mip: i32,
+        slice: i32,
+        extra: &[u64],
+    ) -> Option<ScanTarget> {
+        let mut target = self.scan_resolve_single_target(scan, color, depth, mip, slice)?;
 
         if !extra.is_empty() {
             let limits = self.gpu.device.limits();
             let max_attachments = limits.max_color_attachments as usize;
+            let max_bytes = limits.max_color_attachment_bytes_per_sample;
+            let mut used_bytes = target
+                .format
+                .and_then(|f| f.target_pixel_byte_cost())
+                .unwrap_or(0);
             let mut slot = 0usize;
             for &e in extra {
                 if 1 + slot >= max_attachments || slot >= 7 {
                     break;
                 }
-                let Some(et) = self
-                    .resources
-                    .textures
-                    .get(&e)
-                    .filter(|t| t.render_target && !t.depth_only)
+                let Some(et) =
+                    self.scan_resolve_single_target(scan, e, commands::NO_TEXTURE, mip, slice)
                 else {
                     continue;
                 };
-                target.extra_formats[slot] = Some(et.target_format(space));
-                let a1 = et.format == texture_format::RGB16_SNORM;
-                target.extra_alpha_one[slot] = a1;
-                target.any_alpha_one |= a1;
-                target.packed_formats[slot + 1] = et.native_packed;
+                if et.width != target.width
+                    || et.height != target.height
+                    || et.samples != target.samples
+                {
+                    continue;
+                }
+                let Some(format) = et.format else {
+                    continue;
+                };
+                let align = format.target_component_alignment().unwrap_or(1).max(1);
+                let cost = format.target_pixel_byte_cost().unwrap_or(0);
+                let next_bytes = used_bytes.next_multiple_of(align).saturating_add(cost);
+                if next_bytes > max_bytes {
+                    // Stop binding further color targets rather than skipping this slot,
+                    // matching execute.rs so PipelineKey attachments match identically.
+                    break;
+                }
+                used_bytes = next_bytes;
+                target.extra_formats[slot] = Some(format);
+                target.extra_alpha_one[slot] = et.alpha_one;
+                target.any_alpha_one |= et.alpha_one;
+                target.packed_formats[slot + 1] = et.packed_formats[0];
                 slot += 1;
             }
         }
@@ -1339,5 +1433,511 @@ Shader "Test/PrecompileB" {
         assert_eq!(b_progs, 1);
         assert_eq!(b_pipes, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_batch_precompile_populates_cold_pipelines_for_warm_variant_and_respects_guards() {
+        let Some((mut renderer, _guard)) = super::super::tests::test_renderer() else {
+            return;
+        };
+        if renderer.gpu.is_gles {
+            return;
+        }
+        renderer.shaders.compiled =
+            compiled::CompiledPrograms::new(Some(unbound_shaders::Settings::default()))
+                .with_worker_gpu_create(true);
+
+        let shader = r#"
+Shader "Test/PrecompilePso" {
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+            float4 frag() : SV_Target { return float4(1, 0, 0, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precompile-pso-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("PrecompilePso.shader"), shader).expect("write shader");
+        let compute_file = dir.join("c.compute");
+        std::fs::write(
+            &compute_file,
+            r#"
+#pragma kernel CSMain
+RWStructuredBuffer<uint> OutBuf;
+[numthreads(1,1,1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    OutBuf[id.x] = id.x;
+}
+"#,
+        )
+        .expect("write compute");
+        renderer.shaders.resolver =
+            Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+
+        renderer.apply(Upload::UploadMesh(
+            1,
+            owned::Mesh {
+                positions: vec![
+                    crate::protocol::Vector3 {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: 1.0,
+                        y: 0.0,
+                        z: 0.0,
+                    },
+                    crate::protocol::Vector3 {
+                        x: 0.0,
+                        y: 1.0,
+                        z: 0.0,
+                    },
+                ],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: std::array::from_fn(|_| Vec::new()),
+                indices: vec![0, 1, 2],
+                submeshes: vec![crate::protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            10,
+            owned::Material {
+                shader: "Test/PrecompilePso".into(),
+                render_queue: 2000,
+                ..owned::Material::default()
+            },
+        ));
+
+        // 1) Guard: when worker_gpu_create_allowed is false (OpenGL Core), precompile_batch is a no-op.
+        let mut guard_batch = CommandBatch::new();
+        let empty_targets = guard_batch.push_targets(&[]);
+        let empty_props = guard_batch.push_properties(std::iter::empty());
+        let empty_kw = guard_batch.push_names(std::iter::empty());
+        guard_batch.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 1,
+            fixed_game_view: false,
+        });
+        guard_batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: empty_targets,
+        });
+        guard_batch.push(Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 10,
+            main_texture: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            pass: -1,
+            properties: empty_props,
+        }));
+        guard_batch.push(Command::Dispatch(Dispatch {
+            file: PropName::intern(compute_file.to_str().unwrap()),
+            kernel: PropName::intern("CSMain"),
+            groups: [1, 1, 1],
+            indirect: None,
+            keywords: empty_kw,
+            properties: empty_props,
+        }));
+        guard_batch.push(Command::EndFrame);
+
+        renderer.shaders.compiled =
+            compiled::CompiledPrograms::new(Some(unbound_shaders::Settings::default()))
+                .with_worker_gpu_create(false);
+        renderer.precompile_batch(&guard_batch);
+        assert!(
+            renderer.shaders.kernels.is_empty(),
+            "worker_gpu_create_allowed == false must not precompile compute kernels"
+        );
+        assert_eq!(
+            renderer
+                .shaders
+                .compiled
+                .prepared_counts("Test/PrecompilePso"),
+            (0, 0),
+            "worker_gpu_create_allowed == false must not precompile graphics variants"
+        );
+
+        // 2) Async shader compilation enabled: skips async-eligible screen draws (pass -1),
+        //    but still precompiles compute dispatches and synchronous blit draws (pass -2).
+        renderer.shaders.compiled =
+            compiled::CompiledPrograms::new(Some(unbound_shaders::Settings::default()))
+                .with_worker_gpu_create(true);
+        let async_on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        renderer
+            .shaders
+            .compiled
+            .set_async_enabled_override(Some(Arc::clone(&async_on)));
+
+        let async_jobs_skipped = renderer.collect_precompile_jobs(&guard_batch);
+        assert_eq!(
+            async_jobs_skipped.len(),
+            1,
+            "async-eligible screen draw must be skipped, leaving only the compute dispatch"
+        );
+        assert!(matches!(async_jobs_skipped[0], PrecompileJob::Compute(_)));
+
+        let mut async_sync_batch = CommandBatch::new();
+        let empty_targets = async_sync_batch.push_targets(&[]);
+        let empty_props = async_sync_batch.push_properties(std::iter::empty());
+        let empty_kw = async_sync_batch.push_names(std::iter::empty());
+        async_sync_batch.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 1,
+            fixed_game_view: false,
+        });
+        async_sync_batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: empty_targets,
+        });
+        // pass == -2 (Graphics.Blit) is strictly synchronous even when async shaders are enabled.
+        async_sync_batch.push(Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 10,
+            main_texture: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            pass: -2,
+            properties: empty_props,
+        }));
+        async_sync_batch.push(Command::Dispatch(Dispatch {
+            file: PropName::intern(compute_file.to_str().unwrap()),
+            kernel: PropName::intern("CSMain"),
+            groups: [1, 1, 1],
+            indirect: None,
+            keywords: empty_kw,
+            properties: empty_props,
+        }));
+        async_sync_batch.push(Command::EndFrame);
+
+        let async_jobs_both = renderer.collect_precompile_jobs(&async_sync_batch);
+        assert_eq!(
+            async_jobs_both.len(),
+            2,
+            "synchronous pass -2 blit and compute dispatch must both precompile under async mode"
+        );
+        renderer.precompile_batch(&async_sync_batch);
+        assert_eq!(
+            renderer
+                .shaders
+                .compiled
+                .prepared_counts("Test/PrecompilePso"),
+            (1, 1)
+        );
+        assert_eq!(renderer.shaders.kernels.len(), 1);
+
+        // 3) PrecompileJob::Pipeline: variant is now warm; two new distinct render states
+        //    (e.g. different depth biases) emit two Pipeline jobs and install both PSOs in parallel.
+        renderer.shaders.compiled.set_async_enabled_override(None);
+        let mut pso_batch = CommandBatch::new();
+        let empty_targets = pso_batch.push_targets(&[]);
+        let empty_props = pso_batch.push_properties(std::iter::empty());
+        pso_batch.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 1,
+            fixed_game_view: false,
+        });
+        pso_batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: empty_targets,
+        });
+        pso_batch.push(Command::DepthBias {
+            bias: 1.0,
+            slope: 1.0,
+        });
+        pso_batch.push(Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 10,
+            main_texture: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            pass: -1,
+            properties: empty_props,
+        }));
+        pso_batch.push(Command::DepthBias {
+            bias: 2.0,
+            slope: 2.0,
+        });
+        pso_batch.push(Command::Draw(commands::Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 10,
+            main_texture: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+            pass: -1,
+            properties: empty_props,
+        }));
+        pso_batch.push(Command::EndFrame);
+
+        let pso_jobs = renderer.collect_precompile_jobs(&pso_batch);
+        assert_eq!(pso_jobs.len(), 2, "expected 2 cold Pipeline jobs");
+        assert!(
+            pso_jobs
+                .iter()
+                .all(|j| matches!(j, PrecompileJob::Pipeline(_))),
+            "warm variant must emit Pipeline jobs rather than Variant jobs"
+        );
+        renderer.precompile_batch(&pso_batch);
+        assert_eq!(
+            renderer
+                .shaders
+                .compiled
+                .prepared_counts("Test/PrecompilePso"),
+            (1, 3),
+            "both cold PSOs must be installed alongside the initial PSO"
+        );
+        assert!(
+            renderer.collect_precompile_jobs(&pso_batch).is_empty(),
+            "warm PSO batch must emit zero jobs"
+        );
+
+        // 4) Failed pipeline caching: recording a failed PSO prevents repeated precompile jobs.
+        let fake_key = PipelineKey {
+            state: crate::materials::RenderState::default(),
+            topology: resources::Topology::Triangles,
+            strip_index: None,
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            depth: Some(DEPTH_FORMAT),
+            samples: 1,
+            depth_bias: [99.0f32.to_bits(), 99.0f32.to_bits()],
+            extra: [None; 7],
+            packed: [wgpu::MetalPackedFormat::None; 8],
+        };
+        assert!(!renderer.shaders.compiled.has_pipeline(0, &fake_key));
+        renderer.shaders.compiled.install_precompiled_pipeline(
+            0,
+            fake_key,
+            Err(("synthetic incompatible target".into(), None)),
+        );
+        assert!(
+            renderer.shaders.compiled.has_pipeline(0, &fake_key),
+            "failed precompiled PSO must be cached so warm scans do not re-spawn workers"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_resolve_target_rejects_attachmentless_and_validates_mrt_extra_targets() {
+        let Some((mut renderer, _guard)) = super::super::tests::test_renderer() else {
+            return;
+        };
+        // Depth-only RT (DEPTH_ONLY + depth_bits 24).
+        renderer.apply(Upload::UploadTexture(
+            100,
+            owned::Texture {
+                width: 16,
+                height: 16,
+                layers: 1,
+                mip_count: 1,
+                format: texture_format::DEPTH_ONLY,
+                depth_bits: 24,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        // Primary color RT (16x16, RGBA32Float = 16 bytes/sample).
+        renderer.apply(Upload::UploadTexture(
+            101,
+            owned::Texture {
+                width: 16,
+                height: 16,
+                layers: 1,
+                mip_count: 1,
+                format: texture_format::RGBA32_FLOAT,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        // Mismatched-size RT (8x8).
+        renderer.apply(Upload::UploadTexture(
+            102,
+            owned::Texture {
+                width: 8,
+                height: 8,
+                layers: 1,
+                mip_count: 1,
+                format: texture_format::RGBA32_FLOAT,
+                render_target: true,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        // Matching-size RGBA32Float RTs for MRT byte-budget test.
+        for h in 103..=108u64 {
+            renderer.apply(Upload::UploadTexture(
+                h,
+                owned::Texture {
+                    width: 16,
+                    height: 16,
+                    layers: 1,
+                    mip_count: 1,
+                    format: texture_format::RGBA32_FLOAT,
+                    render_target: true,
+                    samples: 1,
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let scan = ScanState {
+            color_space: 1,
+            screen_size: (16, 16),
+            in_screen_frame: true,
+            screen_stand_in: 0,
+            no_srgb_write: false,
+            gamma_framebuffer_srgb: false,
+            overlay: false,
+            wireframe: false,
+            point_mode: false,
+            invert_culling: false,
+            state_override: None,
+            depth_bias: [0.0; 2],
+            uav_textures: [0; 8],
+            view_is_identity: true,
+            target: None,
+            kw_set_id: Some(0),
+            keywords_dirty: false,
+            pass_tags_id: Some(0),
+            pass_tags: &[],
+            graphics_stopped: false,
+            dots_flip: None,
+            has_instanced_batch: false,
+            has_mesh_instance: false,
+            has_draw_setup: false,
+            draw_shape: None,
+            draw_indices_16: false,
+            draw_index_range: None,
+        };
+
+        // Depth-only color paired with NO_TEXTURE depth has no attachments -> must return None.
+        assert!(
+            renderer
+                .scan_resolve_target(&scan, 100, commands::NO_TEXTURE, 0, 0, &[])
+                .is_none(),
+            "depth-only target paired with NO_TEXTURE depth must be rejected as attachmentless"
+        );
+        // Depth-only color paired with a color-only texture (no depth) -> must return None.
+        assert!(
+            renderer
+                .scan_resolve_target(&scan, 100, 101, 0, 0, &[])
+                .is_none(),
+            "depth-only target paired with depthless texture must be rejected as attachmentless"
+        );
+        // Depth-only color paired with itself -> valid depth-only target.
+        let valid_depth = renderer
+            .scan_resolve_target(&scan, 100, 100, 0, 0, &[])
+            .expect("depth-only target with its own depth is valid");
+        assert!(valid_depth.format.is_none());
+        assert!(valid_depth.depth_format.is_some());
+
+        // Mismatched-size extra MRT attachment must be skipped.
+        let mrt_mismatch = renderer
+            .scan_resolve_target(&scan, 101, commands::NO_TEXTURE, 0, 0, &[102])
+            .expect("primary color RT is valid");
+        assert_eq!(
+            mrt_mismatch.extra_formats[0], None,
+            "mismatched-size extra MRT attachment must not be bound"
+        );
+
+        // Byte-per-sample budget enforcement must match device limits and execute.rs identically.
+        let extra_handles = [103, 104, 105, 106, 107, 108];
+        let mrt_budget = renderer
+            .scan_resolve_target(&scan, 101, commands::NO_TEXTURE, 0, 0, &extra_handles)
+            .expect("primary color RT is valid");
+        let limits = renderer.gpu.device.limits();
+        let max_bytes = limits.max_color_attachment_bytes_per_sample;
+        let max_attachments = limits.max_color_attachments as usize;
+        let pixel_cost = mrt_budget
+            .format
+            .and_then(|f| f.target_pixel_byte_cost())
+            .expect("primary color RT has pixel byte cost");
+        let expected_extra = ((max_bytes / pixel_cost) as usize)
+            .min(max_attachments)
+            .min(8)
+            .saturating_sub(1);
+        let bound_extra = mrt_budget
+            .extra_formats
+            .iter()
+            .filter(|f| f.is_some())
+            .count();
+        assert_eq!(
+            bound_extra, expected_extra,
+            "MRT extra attachments must respect max_color_attachment_bytes_per_sample"
+        );
+        // Parity control: execute.rs must produce the exact same MRT attachment formats.
+        let mut mrt_batch = CommandBatch::new();
+        let extra_range = mrt_batch.push_targets(&extra_handles);
+        mrt_batch.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 1,
+            fixed_game_view: false,
+        });
+        mrt_batch.push(Command::SetTarget {
+            color: 101,
+            depth: commands::NO_TEXTURE,
+            mip: 0,
+            slice: 0,
+            extra: extra_range,
+        });
+        mrt_batch.push(Command::EndFrame);
+        renderer.execute(mrt_batch);
+        assert_eq!(
+            mrt_budget.extra_formats,
+            renderer.state.target.as_ref().unwrap().extra_formats(),
+            "scan_resolve_target MRT extra formats must match execute.rs"
+        );
     }
 }
