@@ -304,7 +304,7 @@ impl UnityRenderer {
             == unbound_compat::GraphicsDevice::Vulkan)
             .then(|| plugins_vulkan::VulkanPlugins::new(&device, &queue))
             .flatten();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let metal_plugins = (unbound_graphics::current_device()
             == unbound_compat::GraphicsDevice::Metal)
             .then(|| plugins_metal::MetalPlugins::new(&device, &queue))
@@ -333,16 +333,16 @@ impl UnityRenderer {
                 plugins: Default::default(),
                 #[cfg(target_os = "linux")]
                 vulkan_plugins,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 metal_plugins,
                 #[cfg(target_os = "macos")]
                 metal_timing,
                 #[cfg(target_os = "macos")]
                 metal_fence_queue,
                 vulkan_timing,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 plugin_target_drawn: false,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
                 plugin_redirect: Default::default(),
                 frames_completed: Default::default(),
                 plugin_pass_open: false,
@@ -828,13 +828,13 @@ impl UnityRenderer {
             .is_some_and(|p| p.has_shared(handle));
         #[cfg(not(target_os = "linux"))]
         let vulkan_shared = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         let metal_shared = self
             .gpu
             .metal_plugins
             .as_ref()
             .is_some_and(|p| p.has_shared(handle));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let metal_shared = false;
         self.batch.pending_texture_handles.contains(&handle)
             || self.texture_storage_pending(handle)

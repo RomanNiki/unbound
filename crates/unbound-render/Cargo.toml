@@ -75,6 +75,22 @@ wgpu = { version = "30", default-features = false, features = ["vulkan", "gles"]
 
 [target.'cfg(target_os = "ios")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSRange", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }

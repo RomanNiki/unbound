@@ -11,9 +11,9 @@ pub(crate) mod metal_timing;
 mod mipmaps;
 mod msaa;
 mod plugins;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod plugins_metal;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use plugins_metal::{provide_metal_plugin_interfaces, set_render_buffer_texture_resolver};
 #[cfg(target_os = "linux")]
 mod plugins_vulkan;
@@ -474,7 +474,7 @@ struct GpuContext {
     #[cfg(target_os = "linux")]
     vulkan_plugins: Option<plugins_vulkan::VulkanPlugins>,
     /// The Metal device's plugin interface (`plugins_metal`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     metal_plugins: Option<plugins_metal::MetalPlugins>,
     /// Metal hardware GPU frame timing (`metal_timing`).
     #[cfg(target_os = "macos")]
@@ -487,11 +487,11 @@ struct GpuContext {
     /// The Editor's Metal encoder over the current target exists: something was drawn into it
     /// since it was set, or a plugin's encoder was left begun, and no plugin ended it since
     /// (`plugins_metal`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     plugin_target_drawn: bool,
     /// Where a Metal plugin's next encoder goes: the current target until a plugin ends the
     /// encoder, then the screen until another target is set or drawn into (`plugins_metal`).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     plugin_redirect: plugins_metal::Redirect,
     /// The last frame (counted from 1) whose GPU work is done: plugins' `safeFrameNumber`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

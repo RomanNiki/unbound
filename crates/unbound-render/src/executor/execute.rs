@@ -217,7 +217,7 @@ impl UnityRenderer {
                             self.shader_state.camera_revision.wrapping_add(1).max(1);
                         self.targets.target_handles = (0, 0);
                         self.targets.target_extra_handles.clear();
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
                         {
                             // A frame begins its own encoder over the screen (unmeasured).
                             self.gpu.plugin_target_drawn = false;
@@ -334,7 +334,7 @@ impl UnityRenderer {
                         }
                         // A Metal plugin's encoder over the screen is a use of it: the frame's screen
                         // starts there, as at a pass's first use.
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
                         if self.gpu.metal_plugins.is_some()
                             && !self.targets.screen_touched
                             && (self.targets.target_handles.0 == 0
@@ -392,7 +392,7 @@ impl UnityRenderer {
                     } => {
                         let extra = batch.targets(extra);
                         let before_ops = passes.len();
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
                         {
                             self.gpu.plugin_target_drawn = false;
                             self.gpu.plugin_redirect = Default::default();
@@ -1019,7 +1019,7 @@ impl UnityRenderer {
                     }
                     Command::Draw(draw) => {
                         let mut draw = *draw;
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "ios"))]
                         {
                             self.gpu.plugin_target_drawn = true;
                             self.gpu.plugin_redirect = Default::default();
@@ -2033,7 +2033,7 @@ impl UnityRenderer {
         }
         drop(run_burst);
         // What plugins encoded from scripts this frame runs after its work.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if end_frame && self.gpu.metal_plugins.is_some() {
             plugins_metal::commit_outside();
             // Scripts' encoders are over the screen of the latest frame or callback.

@@ -410,6 +410,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Option<Result<String>>
         return Some(res.map_err(|e| anyhow::anyhow!(e)));
     }
     match method {
+        "display-info" => Some(crate::managed::handle_display_info(request)),
         "asset-info" => Some(handle_asset_info(request)),
         "resources-find" => Some(handle_resources_find(request)),
         "shader-find" => Some(handle_shader_find(request)),

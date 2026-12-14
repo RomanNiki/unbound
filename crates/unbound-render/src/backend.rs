@@ -1649,7 +1649,7 @@ impl RenderBackend for GpuBackend {
             .unwrap_or(0)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn render_buffer_texture(&self, texture: u64, image: u8) -> u64 {
         self.0
             .lend(|r| r.metal_render_buffer_texture(texture, image))

@@ -404,6 +404,9 @@ namespace Unbound.IosHost
                     s_LastLowPowerMode = metrics->LowPowerMode != 0 ? 1 : 0;
                 }
 
+                // Populate SystemInfo Metal GPU identity from the attached wgpu adapter before scripts run.
+                ConfigureMetalGpuIdentity();
+
                 // Ensure the `UnityEngine` type-forwarding facade is present in AppDomain.GetAssemblies()
                 // for plugins that detect Unity iOS via `Assembly("UnityEngine").GetType("UnityEngine.Application")`.
                 try { Assembly.Load("UnityEngine"); } catch { }
@@ -744,6 +747,29 @@ namespace Unbound.IosHost
             catch
             {
                 // Ignore assemblies that are not present or have no runtime initializers.
+            }
+        }
+
+        static void ConfigureMetalGpuIdentity()
+        {
+            try
+            {
+                string json = Native.Call("gpu-info", "{}");
+                if (string.IsNullOrEmpty(json)) return;
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("available", out var avail) || !avail.GetBoolean())
+                    return;
+                string name = root.TryGetProperty("name", out var n) ? n.GetString() : null;
+                string vendor = root.TryGetProperty("vendor", out var v) ? v.GetString() : "Apple";
+                string version = root.TryGetProperty("version", out var ver) ? ver.GetString() : "Metal";
+                int vendorId = root.TryGetProperty("vendorId", out var vid) ? (int)vid.GetUInt32() : 0;
+                int deviceId = root.TryGetProperty("deviceId", out var did) ? (int)did.GetUInt32() : 0;
+                int memoryMb = root.TryGetProperty("memoryMb", out var mem) ? (int)mem.GetUInt32() : 2048;
+                MachineIdentity.SetIosGpu(name, vendor, version, vendorId, deviceId, memoryMb);
+            }
+            catch
+            {
             }
         }
 
