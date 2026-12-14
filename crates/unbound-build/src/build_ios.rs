@@ -1754,20 +1754,49 @@ fn plugin_kind_for_binary_path(path: &Path) -> Option<IosPluginKind> {
     }
 }
 
-enum ForceLoadSimAction {
+enum ForceLoadAction {
     Keep,
+    Rewrite(String),
     PruneMissing,
     PruneDeviceOnly(PathBuf, IosPluginKind),
 }
 
-fn evaluate_force_load_for_simulator(xcode_dir: &Path, raw_path: &str) -> ForceLoadSimAction {
+fn remap_force_load_to_plugins_path(
+    xcode_dir: &Path,
+    raw_trimmed: &str,
+    resolved: &Path,
+) -> Option<(String, PathBuf)> {
+    let rel = resolved.strip_prefix(xcode_dir).ok()?;
+    let after_libs = rel.strip_prefix("Libraries").ok()?;
+    if after_libs.starts_with("Plugins") {
+        return None;
+    }
+    let candidate = xcode_dir.join("Libraries/Plugins").join(after_libs);
+    if !candidate.exists() {
+        return None;
+    }
+    let rewritten = if let Some(rest) = raw_trimmed.strip_prefix("Libraries/") {
+        format!("Libraries/Plugins/{rest}")
+    } else if let Some(idx) = raw_trimmed.find("/Libraries/") {
+        let mut s = String::with_capacity(raw_trimmed.len() + "/Plugins".len());
+        s.push_str(&raw_trimmed[..idx + "/Libraries/".len()]);
+        s.push_str("Plugins/");
+        s.push_str(&raw_trimmed[idx + "/Libraries/".len()..]);
+        s
+    } else {
+        return None;
+    };
+    Some((rewritten, candidate))
+}
+
+fn evaluate_force_load_entry(xcode_dir: &Path, raw_path: &str, sdk: IosSdk) -> ForceLoadAction {
     let trimmed = raw_path.trim().trim_matches('"');
     if trimmed.is_empty() {
-        return ForceLoadSimAction::Keep;
+        return ForceLoadAction::Keep;
     }
     // Never prune Unbound's own managed bootstrap or core static libraries.
     if trimmed.contains("libunbound_") {
-        return ForceLoadSimAction::Keep;
+        return ForceLoadAction::Keep;
     }
     let dir_str = xcode_dir.to_string_lossy();
     let expanded = trimmed
@@ -1778,7 +1807,7 @@ fn evaluate_force_load_for_simulator(xcode_dir: &Path, raw_path: &str) -> ForceL
     // Preserve flags using unexpanded Xcode build settings such as $(PODS_ROOT),
     // $(BUILT_PRODUCTS_DIR), $(CONFIGURATION_BUILD_DIR), $(SDKROOT), etc.
     if expanded.contains("$(") || expanded.contains("${") {
-        return ForceLoadSimAction::Keep;
+        return ForceLoadAction::Keep;
     }
     let resolved = {
         let p = PathBuf::from(&expanded);
@@ -1788,24 +1817,34 @@ fn evaluate_force_load_for_simulator(xcode_dir: &Path, raw_path: &str) -> ForceL
             xcode_dir.join(p)
         }
     };
-    // CocoaPods has not populated Pods/ yet when sanitize_pbxproj_for_ios_simulator runs.
+    // CocoaPods has not populated Pods/ yet when sanitize_postprocess_pbxproj runs.
     if resolved
         .strip_prefix(xcode_dir)
         .ok()
         .and_then(|rel| rel.components().next())
         .is_some_and(|c| c.as_os_str() == "Pods")
     {
-        return ForceLoadSimAction::Keep;
+        return ForceLoadAction::Keep;
     }
-    if !resolved.exists() {
-        return ForceLoadSimAction::PruneMissing;
-    }
-    if let Some(kind) = plugin_kind_for_binary_path(&resolved)
-        && !binary_supports_ios_simulator_arm64(&resolved, kind)
+    let (effective_path, rewritten_token) = if resolved.exists() {
+        (resolved, None)
+    } else if let Some((rewritten, candidate)) =
+        remap_force_load_to_plugins_path(xcode_dir, trimmed, &resolved)
     {
-        return ForceLoadSimAction::PruneDeviceOnly(resolved, kind);
+        (candidate, Some(rewritten))
+    } else {
+        return ForceLoadAction::PruneMissing;
+    };
+    if sdk == IosSdk::Simulator
+        && let Some(kind) = plugin_kind_for_binary_path(&effective_path)
+        && !binary_supports_ios_simulator_arm64(&effective_path, kind)
+    {
+        return ForceLoadAction::PruneDeviceOnly(effective_path, kind);
     }
-    ForceLoadSimAction::Keep
+    if let Some(rewritten) = rewritten_token {
+        return ForceLoadAction::Rewrite(rewritten);
+    }
+    ForceLoadAction::Keep
 }
 
 /// Iterates top-level `<GUID> [/* comment */] = { ... };` object blocks in a `project.pbxproj`,
@@ -1857,80 +1896,84 @@ fn for_each_pbx_object(raw: &str, mut f: impl FnMut(&str, &str)) {
     }
 }
 
-/// Sanitizes a postprocessed `Unity-iPhone.xcodeproj/project.pbxproj` for Apple Silicon iOS
-/// Simulator (`iphonesimulator`, `arm64`) builds:
-/// 1. Removes stale or device-only `-force_load <path>` entries in `OTHER_LDFLAGS`.
-/// 2. Unlinks postprocessor-added device-only `.framework`/`.a`/`.dylib`/`.xcframework` entries
-///    from `PBXFrameworksBuildPhase` and `PBXCopyFilesBuildPhase` while preserving
-///    `PBXFileReference` and `FRAMEWORK_SEARCH_PATHS` so plugin `.m`/`.mm` headers still compile.
+/// Sanitizes a postprocessed `Unity-iPhone.xcodeproj/project.pbxproj`:
+/// 1. Remaps postprocessor `-force_load` entries pointing at Unity's `Libraries/<subpath>` layout
+///    to Unbound's staged `Libraries/Plugins/<subpath>` layout when present, and prunes missing
+///    (or on Simulator, device-only) `-force_load` entries in `OTHER_LDFLAGS`.
+/// 2. On Apple Silicon iOS Simulator (`iphonesimulator`, `arm64`), unlinks postprocessor-added
+///    device-only `.framework`/`.a`/`.dylib`/`.xcframework` entries from `PBXFrameworksBuildPhase`
+///    and `PBXCopyFilesBuildPhase` while preserving `PBXFileReference` and `FRAMEWORK_SEARCH_PATHS`
+///    so plugin `.m`/`.mm` headers still compile.
 ///
-/// Returns the resolved binary file paths of all unlinked device-only postprocess items so weak
-/// Simulator stubs can be generated for their exported entries if referenced.
-fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> {
+/// Returns the resolved binary file paths of all unlinked device-only postprocess items (empty on
+/// `IosSdk::Device`) so weak Simulator stubs can be generated for their exported entries if needed.
+fn sanitize_postprocess_pbxproj(xcode_dir: &Path, sdk: IosSdk) -> Result<Vec<PathBuf>> {
     let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
     let Ok(raw) = fs::read_to_string(&pbxproj_path) else {
         return Ok(Vec::new());
     };
 
-    // 1. Identify PBXFileReference GUIDs pointing to local device-only binaries inside xcode_dir.
+    // 1. On Simulator, identify PBXFileReference GUIDs pointing to local device-only binaries inside xcode_dir.
     let mut device_only_file_refs: BTreeSet<String> = BTreeSet::new();
     let mut skipped_binaries: Vec<PathBuf> = Vec::new();
-    for_each_pbx_object(&raw, |guid, block| {
-        if !block.contains("isa = PBXFileReference;") {
-            return;
-        }
-        let Some(rel_path) = extract_pbx_prop(block, "path") else {
-            return;
-        };
-        let source_tree = extract_pbx_prop(block, "sourceTree").unwrap_or("<group>");
-        if matches!(
-            source_tree,
-            "SDKROOT" | "BUILT_PRODUCTS_DIR" | "DEVELOPER_DIR"
-        ) {
-            return;
-        }
-        if rel_path.starts_with("Pods/")
-            || rel_path.starts_with("System/")
-            || rel_path.starts_with("usr/")
-            || rel_path.contains("libunbound_")
-        {
-            return;
-        }
-        let full_path = expand_xcode_path(xcode_dir, rel_path);
-        let Some(kind) = plugin_kind_for_binary_path(&full_path) else {
-            return;
-        };
-        if !full_path.exists() {
-            return;
-        }
-        if !binary_supports_ios_simulator_arm64(&full_path, kind) {
-            println!(
-                "Skipping postprocess device-only iOS binary '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
-                rel_path
-            );
-            device_only_file_refs.insert(guid.to_string());
-            push_skipped_sim_binary_paths(&full_path, kind, &mut skipped_binaries);
-        }
-    });
-
-    // 2. Map those PBXFileReference GUIDs to PBXBuildFile GUIDs.
     let mut device_only_build_files: BTreeSet<String> = BTreeSet::new();
-    if !device_only_file_refs.is_empty() {
-        for_each_pbx_object(&raw, |bf_guid, block| {
-            if !block.contains("isa = PBXBuildFile;") {
+    if sdk == IosSdk::Simulator {
+        for_each_pbx_object(&raw, |guid, block| {
+            if !block.contains("isa = PBXFileReference;") {
                 return;
             }
-            if let Some(fref_raw) = extract_pbx_prop(block, "fileRef") {
-                let fref_guid = fref_raw.split_whitespace().next().unwrap_or(fref_raw);
-                if device_only_file_refs.contains(fref_guid) {
-                    device_only_build_files.insert(bf_guid.to_string());
-                }
+            let Some(rel_path) = extract_pbx_prop(block, "path") else {
+                return;
+            };
+            let source_tree = extract_pbx_prop(block, "sourceTree").unwrap_or("<group>");
+            if matches!(
+                source_tree,
+                "SDKROOT" | "BUILT_PRODUCTS_DIR" | "DEVELOPER_DIR"
+            ) {
+                return;
+            }
+            if rel_path.starts_with("Pods/")
+                || rel_path.starts_with("System/")
+                || rel_path.starts_with("usr/")
+                || rel_path.contains("libunbound_")
+            {
+                return;
+            }
+            let full_path = expand_xcode_path(xcode_dir, rel_path);
+            let Some(kind) = plugin_kind_for_binary_path(&full_path) else {
+                return;
+            };
+            if !full_path.exists() {
+                return;
+            }
+            if !binary_supports_ios_simulator_arm64(&full_path, kind) {
+                println!(
+                    "Skipping postprocess device-only iOS binary '{}' for iphonesimulator (arm64): no iOS Simulator arm64 slice",
+                    rel_path
+                );
+                device_only_file_refs.insert(guid.to_string());
+                push_skipped_sim_binary_paths(&full_path, kind, &mut skipped_binaries);
             }
         });
+
+        // 2. Map those PBXFileReference GUIDs to PBXBuildFile GUIDs.
+        if !device_only_file_refs.is_empty() {
+            for_each_pbx_object(&raw, |bf_guid, block| {
+                if !block.contains("isa = PBXBuildFile;") {
+                    return;
+                }
+                if let Some(fref_raw) = extract_pbx_prop(block, "fileRef") {
+                    let fref_guid = fref_raw.split_whitespace().next().unwrap_or(fref_raw);
+                    if device_only_file_refs.contains(fref_guid) {
+                        device_only_build_files.insert(bf_guid.to_string());
+                    }
+                }
+            });
+        }
     }
 
     // 3. Rewrite project.pbxproj: prune device-only PBXBuildFile entries from Frameworks and
-    //    CopyFiles phases, and prune missing/device-only `-force_load` flags from OTHER_LDFLAGS.
+    //    CopyFiles phases (Simulator), and remap/prune `-force_load` flags from OTHER_LDFLAGS.
     let lines: Vec<&str> = raw.lines().collect();
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut changed = false;
@@ -1980,22 +2023,38 @@ fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> 
                 i += 1;
                 continue;
             }
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let trailing_comma = if trimmed.ends_with(',') { "," } else { "" };
             let tok = unquote_pbx_token(trimmed);
             if let Some(rest) = tok.strip_prefix("-force_load ") {
-                match evaluate_force_load_for_simulator(xcode_dir, rest) {
-                    ForceLoadSimAction::Keep => {}
-                    ForceLoadSimAction::PruneMissing => {
+                match evaluate_force_load_entry(xcode_dir, rest, sdk) {
+                    ForceLoadAction::Keep => {}
+                    ForceLoadAction::Rewrite(rewritten) => {
                         println!(
-                            "Removed missing/device-only Simulator linker flag: -force_load {}",
+                            "Remapped postprocess linker flag: -force_load {} -> {}",
+                            rest.trim(),
+                            rewritten
+                        );
+                        out_lines.push(format!(
+                            "{indent}{}{trailing_comma}",
+                            pbx_quote(&format!("-force_load {rewritten}"))
+                        ));
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    ForceLoadAction::PruneMissing => {
+                        println!(
+                            "Removed missing postprocess linker flag: -force_load {}",
                             rest.trim()
                         );
                         changed = true;
                         i += 1;
                         continue;
                     }
-                    ForceLoadSimAction::PruneDeviceOnly(resolved, kind) => {
+                    ForceLoadAction::PruneDeviceOnly(resolved, kind) => {
                         println!(
-                            "Removed missing/device-only Simulator linker flag: -force_load {}",
+                            "Removed device-only Simulator linker flag: -force_load {}",
                             rest.trim()
                         );
                         push_skipped_sim_binary_paths(&resolved, kind, &mut skipped_binaries);
@@ -2006,20 +2065,34 @@ fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> 
                 }
             }
             if let Some(rest) = tok.strip_prefix("-Wl,-force_load,") {
-                match evaluate_force_load_for_simulator(xcode_dir, rest) {
-                    ForceLoadSimAction::Keep => {}
-                    ForceLoadSimAction::PruneMissing => {
+                match evaluate_force_load_entry(xcode_dir, rest, sdk) {
+                    ForceLoadAction::Keep => {}
+                    ForceLoadAction::Rewrite(rewritten) => {
                         println!(
-                            "Removed missing/device-only Simulator linker flag: -Wl,-force_load,{}",
+                            "Remapped postprocess linker flag: -Wl,-force_load,{} -> {}",
+                            rest.trim(),
+                            rewritten
+                        );
+                        out_lines.push(format!(
+                            "{indent}{}{trailing_comma}",
+                            pbx_quote(&format!("-Wl,-force_load,{rewritten}"))
+                        ));
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    ForceLoadAction::PruneMissing => {
+                        println!(
+                            "Removed missing postprocess linker flag: -Wl,-force_load,{}",
                             rest.trim()
                         );
                         changed = true;
                         i += 1;
                         continue;
                     }
-                    ForceLoadSimAction::PruneDeviceOnly(resolved, kind) => {
+                    ForceLoadAction::PruneDeviceOnly(resolved, kind) => {
                         println!(
-                            "Removed missing/device-only Simulator linker flag: -Wl,-force_load,{}",
+                            "Removed device-only Simulator linker flag: -Wl,-force_load,{}",
                             rest.trim()
                         );
                         push_skipped_sim_binary_paths(&resolved, kind, &mut skipped_binaries);
@@ -2030,23 +2103,41 @@ fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> 
                 }
             }
             if tok == "-force_load" && i + 1 < lines.len() {
-                let next_trimmed = lines[i + 1].trim();
+                let next_line = lines[i + 1];
+                let next_trimmed = next_line.trim();
                 if next_trimmed != ");" {
+                    let next_indent = &next_line[..next_line.len() - next_line.trim_start().len()];
+                    let next_comma = if next_trimmed.ends_with(',') { "," } else { "" };
                     let next_tok = unquote_pbx_token(next_trimmed);
-                    match evaluate_force_load_for_simulator(xcode_dir, next_tok) {
-                        ForceLoadSimAction::Keep => {}
-                        ForceLoadSimAction::PruneMissing => {
+                    match evaluate_force_load_entry(xcode_dir, next_tok, sdk) {
+                        ForceLoadAction::Keep => {}
+                        ForceLoadAction::Rewrite(rewritten) => {
                             println!(
-                                "Removed missing/device-only Simulator linker flag: -force_load {}",
+                                "Remapped postprocess linker flag: -force_load {} -> {}",
+                                next_tok.trim(),
+                                rewritten
+                            );
+                            out_lines.push(line.to_string());
+                            out_lines.push(format!(
+                                "{next_indent}{}{next_comma}",
+                                pbx_quote(&rewritten)
+                            ));
+                            changed = true;
+                            i += 2;
+                            continue;
+                        }
+                        ForceLoadAction::PruneMissing => {
+                            println!(
+                                "Removed missing postprocess linker flag: -force_load {}",
                                 next_tok.trim()
                             );
                             changed = true;
                             i += 2;
                             continue;
                         }
-                        ForceLoadSimAction::PruneDeviceOnly(resolved, kind) => {
+                        ForceLoadAction::PruneDeviceOnly(resolved, kind) => {
                             println!(
-                                "Removed missing/device-only Simulator linker flag: -force_load {}",
+                                "Removed device-only Simulator linker flag: -force_load {}",
                                 next_tok.trim()
                             );
                             push_skipped_sim_binary_paths(&resolved, kind, &mut skipped_binaries);
@@ -2072,6 +2163,83 @@ fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> 
     }
 
     Ok(skipped_binaries)
+}
+
+#[cfg(test)]
+fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> {
+    sanitize_postprocess_pbxproj(xcode_dir, IosSdk::Simulator)
+}
+
+/// Returns `true` when any `OTHER_LDFLAGS` entry in `project.pbxproj` enables `-all_load`.
+fn pbxproj_has_all_load(raw: &str) -> bool {
+    let mut in_other_ldflags = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "OTHER_LDFLAGS = (" {
+            in_other_ldflags = true;
+            continue;
+        }
+        if in_other_ldflags {
+            if trimmed == ");" {
+                in_other_ldflags = false;
+                continue;
+            }
+            let tok = unquote_pbx_token(trimmed);
+            if tok
+                .split_whitespace()
+                .any(|t| t == "-all_load" || t == "-Wl,-all_load")
+            {
+                return true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("OTHER_LDFLAGS = ") {
+            let val = unquote_pbx_token(rest.trim_end_matches(';'));
+            if val
+                .split_whitespace()
+                .any(|t| t == "-all_load" || t == "-Wl,-all_load")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deduplicates overlapping object members inside staged plugin static archives (`Libraries/Plugins/**/*.a`)
+/// when a postprocessor adds `-all_load` to `OTHER_LDFLAGS` (single-target Xcode projects apply
+/// `-all_load` to every linked static archive, which otherwise fails on upstream archives containing
+/// duplicate `.o` members).
+fn deduplicate_staged_plugin_archives_for_all_load(xcode_dir: &Path) -> Result<usize> {
+    let plugins_dir = xcode_dir.join("Libraries/Plugins");
+    if !plugins_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut total_removed = 0usize;
+    for entry in WalkDir::new(&plugins_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_static_lib = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("a"));
+        if !is_static_lib {
+            continue;
+        }
+        let removed = deduplicate_archive_members(path)?;
+        if removed > 0 {
+            println!(
+                "Deduplicated {removed} overlapping object member(s) in {} (-all_load safe)",
+                path.strip_prefix(xcode_dir).unwrap_or(path).display()
+            );
+            total_removed += removed;
+        }
+    }
+    Ok(total_removed)
 }
 
 fn filter_stubbable_c_export(raw_name: &str) -> Option<&str> {
@@ -4120,30 +4288,38 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
     let mut postprocess_exports: BTreeMap<String, SimExportKind> = BTreeMap::new();
     let mut postprocess_stubbed: BTreeMap<String, SimExportKind> = BTreeMap::new();
     let mut skipped_postprocess_count = 0usize;
-    if sdk == IosSdk::Simulator && mode == IosBuildMode::FullMacOsBuild {
-        let skipped_postprocess = sanitize_pbxproj_for_ios_simulator(xcode_dir)?;
-        skipped_postprocess_count = skipped_postprocess.len();
-        if !skipped_postprocess.is_empty() {
-            for bin in &skipped_postprocess {
-                extract_defined_sim_exports_from_binary(bin, &mut postprocess_exports);
-            }
-            let managed_lib = xcode_dir.join("Libraries/libunbound_managed.a");
-            if let Ok(needed) = undefined_c_exports_in_managed_lib(&managed_lib) {
-                for c_name in needed {
-                    let raw = format!("_{c_name}");
-                    if let Some(&kind) = postprocess_exports.get(&raw) {
-                        postprocess_stubbed.insert(raw, kind);
+    if mode == IosBuildMode::FullMacOsBuild {
+        let skipped_postprocess = sanitize_postprocess_pbxproj(xcode_dir, sdk)?;
+        if sdk == IosSdk::Simulator {
+            skipped_postprocess_count = skipped_postprocess.len();
+            if !skipped_postprocess.is_empty() {
+                for bin in &skipped_postprocess {
+                    extract_defined_sim_exports_from_binary(bin, &mut postprocess_exports);
+                }
+                let managed_lib = xcode_dir.join("Libraries/libunbound_managed.a");
+                if let Ok(needed) = undefined_c_exports_in_managed_lib(&managed_lib) {
+                    for c_name in needed {
+                        let raw = format!("_{c_name}");
+                        if let Some(&kind) = postprocess_exports.get(&raw) {
+                            postprocess_stubbed.insert(raw, kind);
+                        }
                     }
                 }
+                if !postprocess_stubbed.is_empty() {
+                    let _ = write_sim_postprocess_stubs_mm(xcode_dir, &postprocess_stubbed)?;
+                    println!(
+                        "Pre-generated {} weak Simulator stub(s) for {} postprocess device-only binary(ies)",
+                        postprocess_stubbed.len(),
+                        skipped_postprocess_count
+                    );
+                }
             }
-            if !postprocess_stubbed.is_empty() {
-                let _ = write_sim_postprocess_stubs_mm(xcode_dir, &postprocess_stubbed)?;
-                println!(
-                    "Pre-generated {} weak Simulator stub(s) for {} postprocess device-only binary(ies)",
-                    postprocess_stubbed.len(),
-                    skipped_postprocess_count
-                );
-            }
+        }
+        let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
+        if let Ok(pbx_after_sanitize) = fs::read_to_string(&pbxproj_path)
+            && pbxproj_has_all_load(&pbx_after_sanitize)
+        {
+            let _ = deduplicate_staged_plugin_archives_for_all_load(xcode_dir)?;
         }
     }
 
@@ -6288,16 +6464,18 @@ fn reanchor_nativeaot_archive_relocs(archive_path: &Path) -> Result<usize> {
     }
 }
 
-/// Removes duplicate object members inside a merged static archive (`libunbound_managed.a`) when
-/// two members share the same basename and define overlapping external Mach-O exports (e.g.
-/// duplicate minipal objects shipped by multiple .NET NativeAOT runtime static libs). This keeps
-/// the merged archive safe when an Xcode postprocessor adds `-all_load` to `OTHER_LDFLAGS`.
-fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
+/// Scans a single BSD `ar` slice (located at `base_offset` inside `file_for_macho`) and drops
+/// duplicate object members sharing a basename whose defined external Mach-O exports are all
+/// already provided by an earlier member. Returns `(dropped_count, deduplicated_bytes)` — when
+/// `dropped_count == 0`, returns `(0, None)` without allocating an output buffer.
+fn deduplicate_ar_slice_bytes(
+    file_for_macho: &mut fs::File,
+    raw: &[u8],
+    base_offset: u64,
+) -> (usize, Option<Vec<u8>>) {
     const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
-    let raw = fs::read(archive_path)
-        .with_context(|| format!("reading static archive {}", archive_path.display()))?;
     if raw.len() < AR_MAGIC.len() || &raw[..8] != AR_MAGIC {
-        return Ok(0);
+        return (0, None);
     }
 
     let mut seen_member_symbols: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -6305,29 +6483,28 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
     let mut dropped = 0usize;
 
     let mut pos = 8usize;
-    let mut file_for_macho = fs::File::open(archive_path)?;
     while pos + 60 <= raw.len() {
         let hdr = &raw[pos..pos + 60];
         if hdr[58] != b'`' || hdr[59] != b'\n' {
-            return Ok(0);
+            return (0, None);
         }
         let size_str = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
         let Ok(member_size) = size_str.parse::<usize>() else {
-            return Ok(0);
+            return (0, None);
         };
         let payload_start = pos + 60;
         let Some(payload_end) = payload_start.checked_add(member_size) else {
-            return Ok(0);
+            return (0, None);
         };
         if payload_end > raw.len() {
-            return Ok(0);
+            return (0, None);
         }
         let next_pos = payload_end + (payload_end & 1);
         let raw_name = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim();
         // SysV/GNU extended filename table (`//`) is referenced by `/<offset>` members; bail out
         // cleanly without modifying the archive (iOS static libraries use BSD `ar`).
         if raw_name == "//" {
-            return Ok(0);
+            return (0, None);
         }
         let is_sysv_symdef = raw_name == "/";
         let (member_name, obj_offset, obj_size) = if let Some(ext_len_str) =
@@ -6360,8 +6537,8 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
         if !is_symdef && !member_name.is_empty() && obj_size >= 28 {
             let mut exports: BTreeSet<String> = BTreeSet::new();
             visit_defined_macho_exports(
-                &mut file_for_macho,
-                obj_offset as u64,
+                file_for_macho,
+                base_offset + obj_offset as u64,
                 obj_size as u64,
                 &mut |sym_str, _| {
                     exports.insert(sym_str.to_string());
@@ -6388,10 +6565,9 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
     }
 
     if dropped == 0 {
-        return Ok(0);
+        return (0, None);
     }
 
-    let tmp_path = archive_path.with_extension(format!("dedup.{}.tmp", std::process::id()));
     let mut out = Vec::with_capacity(raw.len());
     out.extend_from_slice(AR_MAGIC);
     for (start, end) in kept_ranges {
@@ -6400,25 +6576,106 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
             out.push(b'\n');
         }
     }
-    fs::write(&tmp_path, &out)?;
-    fs::rename(&tmp_path, archive_path)?;
+    (dropped, Some(out))
+}
 
-    #[cfg(target_os = "macos")]
+/// Removes duplicate object members inside a thin or fat/universal static archive when two members
+/// share the same basename and define overlapping external Mach-O exports (e.g. duplicate minipal
+/// objects in `libunbound_managed.a` or duplicate proto objects in third-party `.a` archives).
+/// This keeps the archive safe when an Xcode postprocessor adds `-all_load` to `OTHER_LDFLAGS`.
+fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
+    const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+    let raw = fs::read(archive_path)
+        .with_context(|| format!("reading static archive {}", archive_path.display()))?;
+    let mut file_for_macho = fs::File::open(archive_path)?;
+
+    if raw.len() >= AR_MAGIC.len() && &raw[..8] == AR_MAGIC {
+        let (dropped, Some(out)) = deduplicate_ar_slice_bytes(&mut file_for_macho, &raw, 0) else {
+            return Ok(0);
+        };
+        let tmp_path = archive_path.with_extension(format!("dedup.{}.tmp", std::process::id()));
+        fs::write(&tmp_path, &out)?;
+        fs::rename(&tmp_path, archive_path)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let ranlib = Command::new("/usr/bin/ranlib")
+                .arg(archive_path)
+                .output()
+                .context("running ranlib after archive member deduplication")?;
+            if !ranlib.status.success() {
+                bail!(
+                    "ranlib failed on {}: {}",
+                    archive_path.display(),
+                    String::from_utf8_lossy(&ranlib.stderr).trim()
+                );
+            }
+        }
+        return Ok(dropped);
+    }
+
+    // Handle Mach-O universal/fat static archives by deduplicating the arm64 `ar` slice in-place.
+    if let Some(slices) = read_fat_slices(&mut file_for_macho, raw.len() as u64)
+        && let Some(&(_, slice_off, slice_size)) = slices
+            .iter()
+            .find(|(cputype, _, _)| *cputype == MACHO_CPU_TYPE_ARM64)
+        && let (Ok(off), Ok(sz)) = (usize::try_from(slice_off), usize::try_from(slice_size))
+        && off.checked_add(sz).is_some_and(|end| end <= raw.len())
     {
-        let ranlib = Command::new("/usr/bin/ranlib")
-            .arg(archive_path)
-            .output()
-            .context("running ranlib after archive member deduplication")?;
-        if !ranlib.status.success() {
-            bail!(
-                "ranlib failed on {}: {}",
-                archive_path.display(),
-                String::from_utf8_lossy(&ranlib.stderr).trim()
-            );
+        let (dropped, Some(out)) =
+            deduplicate_ar_slice_bytes(&mut file_for_macho, &raw[off..off + sz], slice_off)
+        else {
+            return Ok(0);
+        };
+        let tmp_slice =
+            archive_path.with_extension(format!("arm64.dedup.{}.a", std::process::id()));
+        fs::write(&tmp_slice, &out)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let ranlib = Command::new("/usr/bin/ranlib")
+                .arg(&tmp_slice)
+                .output()
+                .context("running ranlib on deduplicated arm64 fat archive slice")?;
+            if !ranlib.status.success() {
+                let _ = fs::remove_file(&tmp_slice);
+                bail!(
+                    "ranlib failed on {}: {}",
+                    tmp_slice.display(),
+                    String::from_utf8_lossy(&ranlib.stderr).trim()
+                );
+            }
+            let tmp_fat =
+                archive_path.with_extension(format!("fat.dedup.{}.a", std::process::id()));
+            let lipo = Command::new("/usr/bin/lipo")
+                .arg(archive_path)
+                .args(["-replace", "arm64"])
+                .arg(&tmp_slice)
+                .arg("-output")
+                .arg(&tmp_fat)
+                .output()
+                .context("running lipo -replace arm64 after archive member deduplication")?;
+            let _ = fs::remove_file(&tmp_slice);
+            if !lipo.status.success() {
+                let _ = fs::remove_file(&tmp_fat);
+                bail!(
+                    "lipo -replace arm64 failed on {}: {}",
+                    archive_path.display(),
+                    String::from_utf8_lossy(&lipo.stderr).trim()
+                );
+            }
+            fs::rename(&tmp_fat, archive_path)?;
+            return Ok(dropped);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::rename(&tmp_slice, archive_path)?;
+            return Ok(dropped);
         }
     }
 
-    Ok(dropped)
+    Ok(0)
 }
 
 fn pack_ios_scenes(
@@ -8384,7 +8641,14 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let format_path_array = |items: &BTreeSet<String>| -> String {
         let mut s = String::from("(\n\t\t\t\t\t\"$(inherited)\",\n");
         for item in items {
-            s.push_str(&format!("\t\t\t\t\t{},\n", pbx_quote(item)));
+            let formatted = if item.chars().any(char::is_whitespace)
+                && !(item.starts_with('"') && item.ends_with('"'))
+            {
+                pbx_quote(&format!("\"{item}\""))
+            } else {
+                pbx_quote(item)
+            };
+            s.push_str(&format!("\t\t\t\t\t{formatted},\n"));
         }
         s.push_str("\t\t\t\t)");
         s
@@ -11980,5 +12244,212 @@ ld: unresolved entries not found for architecture arm64
             false,
             missing_profile_log,
         ));
+    }
+
+    #[test]
+    fn sanitize_postprocess_pbxproj_remaps_force_load_to_plugins_on_device_and_prunes_missing() {
+        const N_SECT_EXT: u8 = 0x0e | MACHO_N_EXT;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-device-force-load-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let xcode_dir = dir.join("XcodeProject");
+        fs::create_dir_all(xcode_dir.join("Unity-iPhone.xcodeproj")).unwrap();
+        fs::create_dir_all(xcode_dir.join("Libraries/Plugins/SampleKit/Plugins/iOS")).unwrap();
+
+        let dev_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOS),
+            false,
+            &[("_sample_kit_entry", N_SECT_EXT)],
+        );
+        let dev_ar = make_synthetic_ar_archive(&[("sample.o", &dev_obj)]);
+        fs::write(
+            xcode_dir.join("Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a"),
+            &dev_ar,
+        )
+        .unwrap();
+
+        let pbxproj = r#"// !$*UTF8*$!
+{
+	objects = {
+		CCCC1111CCCC1111CCCC1111 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-force_load $(PROJECT_DIR)/Libraries/SampleKit/Plugins/iOS/libSample.a",
+					"-Wl,-force_load,$(SRCROOT)/Libraries/SampleKit/Plugins/iOS/libSample.a",
+					"-force_load",
+					"$(PROJECT_DIR)/Libraries/SampleKit/Plugins/iOS/libSample.a",
+					"-force_load $(PROJECT_DIR)/Libraries/MissingKit/libMissing.a",
+					"-force_load $(PODS_ROOT)/SamplePod/libPod.a",
+				);
+			};
+			name = Release;
+		};
+	};
+}
+"#;
+        let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
+        fs::write(&pbxproj_path, pbxproj).unwrap();
+
+        // Device build remaps Unity's Libraries/<subpath> to Libraries/Plugins/<subpath> and prunes truly missing flags.
+        let skipped_dev = sanitize_postprocess_pbxproj(&xcode_dir, IosSdk::Device).unwrap();
+        assert!(skipped_dev.is_empty());
+        let updated_dev = fs::read_to_string(&pbxproj_path).unwrap();
+        assert!(updated_dev.contains(
+            "\"-force_load $(PROJECT_DIR)/Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a\""
+        ));
+        assert!(updated_dev.contains(
+            "\"-Wl,-force_load,$(SRCROOT)/Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a\""
+        ));
+        assert!(
+            updated_dev
+                .contains("\"$(PROJECT_DIR)/Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a\"")
+        );
+        assert!(!updated_dev.contains("libMissing.a"));
+        assert!(updated_dev.contains("$(PODS_ROOT)/SamplePod/libPod.a"));
+
+        // Control: Simulator build prunes the remapped device-only archive and returns it for weak-stub extraction.
+        fs::write(&pbxproj_path, pbxproj).unwrap();
+        let skipped_sim = sanitize_postprocess_pbxproj(&xcode_dir, IosSdk::Simulator).unwrap();
+        assert!(!skipped_sim.is_empty());
+        assert!(
+            skipped_sim
+                .iter()
+                .all(|p| p.ends_with("Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a"))
+        );
+        let updated_sim = fs::read_to_string(&pbxproj_path).unwrap();
+        assert!(!updated_sim.contains("libSample.a"));
+        assert!(!updated_sim.contains("libMissing.a"));
+        assert!(updated_sim.contains("$(PODS_ROOT)/SamplePod/libPod.a"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_xcode_project_quotes_search_paths_with_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-spaced-search-paths-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let plugins = vec![
+            StagedPlugin {
+                xcode_rel_path:
+                    "Libraries/Plugins/Packages/com.example.haptics/Vendor v4.12/Plugins/iOS/SampleKit.framework"
+                        .into(),
+                name: "SampleKit.framework".into(),
+                kind: IosPluginKind::Framework,
+                embed: false,
+                compile_flags: None,
+                framework_dependencies: Vec::new(),
+            },
+            StagedPlugin {
+                xcode_rel_path: "Libraries/Plugins/CleanDir/CleanKit.framework".into(),
+                name: "CleanKit.framework".into(),
+                kind: IosPluginKind::Framework,
+                embed: false,
+                compile_flags: None,
+                framework_dependencies: Vec::new(),
+            },
+        ];
+        generate_xcode_project(
+            &dir,
+            &XcodeProjectSpec {
+                product_name: "SpaceTest",
+                bundle_id: "com.example.spacetest",
+                version_name: "1.0.0",
+                build_number: "1",
+                deployment_target: "15.0",
+                team_id: None,
+                has_google_service_plist: false,
+                has_managed_aot: false,
+                has_physx: false,
+                compile_launch_storyboard: false,
+                compile_asset_catalog: false,
+                fallback_bundle_icons: &[],
+                staged_plugins: &plugins,
+                needs_native_lib_build_phase: false,
+            },
+        )
+        .unwrap();
+
+        let pbx = fs::read_to_string(dir.join("Unity-iPhone.xcodeproj/project.pbxproj")).unwrap();
+        assert!(pbx.contains(
+            "\"\\\"$(SRCROOT)/Libraries/Plugins/Packages/com.example.haptics/Vendor v4.12/Plugins/iOS\\\"\""
+        ));
+        // Control: paths without whitespace remain cleanly single-quoted in pbxproj.
+        assert!(pbx.contains("\"$(SRCROOT)/Libraries/Plugins/CleanDir\""));
+        assert!(!pbx.contains("\"\\\"$(SRCROOT)/Libraries/Plugins/CleanDir\\\"\""));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deduplicate_staged_plugin_archives_handles_fat_archives_and_all_load_detection() {
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+
+        assert!(pbxproj_has_all_load(
+            "OTHER_LDFLAGS = (\n\t\"$(inherited)\",\n\t\"-all_load\",\n);\n"
+        ));
+        assert!(pbxproj_has_all_load(
+            "OTHER_LDFLAGS = \"-ObjC -all_load\";\n"
+        ));
+        assert!(!pbxproj_has_all_load(
+            "OTHER_LDFLAGS = (\n\t\"$(inherited)\",\n\t\"-ObjC\",\n);\n"
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-fat-dedup-archive-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let plugin_dir = dir.join("Libraries/Plugins/SampleRpc");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let dup_a = make_ranlib_valid_macho64_object(&["_proto_desc_init", "_proto_status_init"]);
+        let dup_b = make_ranlib_valid_macho64_object(&["_proto_desc_init", "_proto_status_init"]);
+        let unique = make_ranlib_valid_macho64_object(&["_rpc_channel_open"]);
+        let arm64_ar = make_synthetic_ar_archive(&[
+            ("descriptor.upb.o", &dup_a),
+            ("descriptor.upb.o", &dup_b),
+            ("channel.o", &unique),
+        ]);
+        let x86_obj = make_synthetic_macho64_object(
+            CPU_TYPE_X86_64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[("_x86_sim_only", 0x0e | MACHO_N_EXT)],
+        );
+        let x86_ar = make_synthetic_ar_archive(&[("x86.o", &x86_obj)]);
+        let fat_bytes = make_synthetic_fat_binary(&[
+            (CPU_TYPE_X86_64, &x86_ar),
+            (MACHO_CPU_TYPE_ARM64, &arm64_ar),
+        ]);
+        let fat_path = plugin_dir.join("libSampleFat.a");
+        fs::write(&fat_path, &fat_bytes).unwrap();
+
+        let removed = deduplicate_staged_plugin_archives_for_all_load(&dir).unwrap();
+        assert_eq!(removed, 1);
+        let mut surviving = BTreeSet::new();
+        visit_defined_binary_exports(&fat_path, &mut |sym, _| {
+            surviving.insert(sym.to_string());
+        });
+        assert!(surviving.contains("_proto_desc_init"));
+        assert!(surviving.contains("_proto_status_init"));
+        assert!(surviving.contains("_rpc_channel_open"));
+        // Control: second pass is a no-op.
+        assert_eq!(
+            deduplicate_staged_plugin_archives_for_all_load(&dir).unwrap(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
