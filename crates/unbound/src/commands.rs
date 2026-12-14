@@ -1267,12 +1267,13 @@ pub fn api_gaps(args: &ProjectArgs, top: usize, as_json: bool) -> Result<()> {
         tracing::warn!("{warning}");
     }
     // The runtime assemblies, compiled as `compile` does (cached, so usually instant).
-    let request = project.compile_request(
+    let mut request = project.compile_request(
         &graph,
         mode(args),
         false,
         unbound_project::CodeOptimization::at_startup(&[]),
     );
+    request.path_map = unbound_runtime::view::compile_path_map(&project);
     let runtime = unbound_host::ManagedRuntime::start()?;
     let compiled: unbound_project::compile::CompileResponse = runtime.call("compile", &request)?;
     for assembly in &compiled.assemblies {

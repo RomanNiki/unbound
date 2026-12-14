@@ -820,6 +820,7 @@ impl ApplicationHandler for App {
         {
             let scale = event_loop
                 .primary_monitor()
+                .or_else(|| event_loop.available_monitors().next())
                 .map(|m| m.scale_factor())
                 .unwrap_or(1.0);
             if x11_window_needs_borderless(

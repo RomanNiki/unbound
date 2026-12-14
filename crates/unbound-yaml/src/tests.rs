@@ -1334,13 +1334,13 @@ fn plain_scalar_continues_at_same_indent_in_indented_block_mapping() {
         Some("5e97eb03825dee720800000000000000")
     );
 
-    // Regular nested block mapping (not inside a sequence) behaves the same way.
-    let regular =
-        "MonoBehaviour:\n  a: hello\n  // same-indent continuation\n  b: world\n  n: 42\n";
+    // Regular nested block mapping (not inside a sequence) behaves the same way, including a
+    // wrapped bullet line without a `:` separator (measured in Unity 6000.0.71f1).
+    let regular = "MonoBehaviour:\n  a: hello\n  // same-indent continuation\n  - bullet\n  b: world\n  n: 42\n";
     let value = parse_value(regular).unwrap();
     assert_eq!(
         value.path("MonoBehaviour.a").unwrap().as_str(),
-        Some("hello // same-indent continuation")
+        Some("hello // same-indent continuation - bullet")
     );
     assert_eq!(
         value.path("MonoBehaviour.b").unwrap().as_str(),

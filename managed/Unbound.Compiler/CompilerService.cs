@@ -1242,7 +1242,6 @@ public sealed partial class CompilerService
         List<string> Ignored,
         string? RuleSet);
 
-    /// <summary>Options that change what the compiler does but that Unbound does not apply.</summary>
     static string EnsureDirectoryPrefix(string path)
     {
         char last = path[^1];
@@ -1251,6 +1250,7 @@ public sealed partial class CompilerService
             : path + Path.DirectorySeparatorChar;
     }
 
+    /// <summary>Options that change what the compiler does but that Unbound does not apply.</summary>
     static readonly string[] s_IgnoredOptions = { "analyzer", "a", "additionalfile", "resource", "res", "linkresource", "linkres",
         "link", "l", "addmodule", "keyfile", "keycontainer", "delaysign", "publicsign", "win32res", "win32icon", "win32manifest", "doc", "generatedfilesout",
         "features", "analyzerconfig", "globalconfig", "platform", "target", "t", "recurse", "lib", "main", "m", "out", "refout", "refonly",

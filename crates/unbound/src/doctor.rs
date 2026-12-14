@@ -117,12 +117,13 @@ fn message_coverage(
         tracing::warn!("{warning}");
     }
     // Editor Play mode runs the editor assemblies too (AssetPostprocessors' messages included).
-    let request = project.compile_request(
+    let mut request = project.compile_request(
         &graph,
         mode,
         mode == unbound_compat::CompileMode::EditorPlayMode,
         unbound_project::CodeOptimization::at_startup(&[]),
     );
+    request.path_map = unbound_runtime::view::compile_path_map(project);
     let facade_dir = unbound_project::cache_root()
         .join("facades")
         .join(project.version.to_string());

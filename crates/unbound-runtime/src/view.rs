@@ -60,14 +60,9 @@ pub fn compile_path_map(project: &Project) -> Vec<unbound_project::compile::Path
         }
     };
 
+    // Sort packages deterministically first so packages win any exact-path tie over Assets.
     let mut packages: Vec<&Package> = project.packages.iter().collect();
-    packages.sort_by(|a, b| {
-        b.root
-            .components()
-            .count()
-            .cmp(&a.root.components().count())
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
     for package in packages {
         let target = view.join("Packages").join(&package.name);
         push_pair(package.root.clone(), target.clone());
@@ -84,6 +79,17 @@ pub fn compile_path_map(project: &Project) -> Vec<unbound_project::compile::Path
     if landed_assets != assets_src {
         push_pair(landed_assets, assets_dst);
     }
+
+    // Sort all collected prefixes longest-first (including symlink `landing()` paths) so a
+    // shorter resolved prefix can never shadow a deeper package or nested prefix.
+    entries.sort_by(|a, b| {
+        b.from
+            .components()
+            .count()
+            .cmp(&a.from.components().count())
+            .then_with(|| a.from.cmp(&b.from))
+            .then_with(|| a.to.cmp(&b.to))
+    });
 
     entries
 }
@@ -1024,6 +1030,52 @@ mod tests {
             pkg_idx < assets_idx,
             "package prefixes must precede Assets: {map:?}"
         );
+
+        #[cfg(unix)]
+        {
+            // A symlinked package whose landed path is shorter than a nested child package's root
+            // must still be sorted after the deeper child package prefix.
+            let short_target = base.join("pkg-parent");
+            let nested_child = short_target.join("sub/pkg-child");
+            std::fs::create_dir_all(&nested_child).unwrap();
+            std::fs::write(
+                short_target.join("package.json"),
+                r#"{"name":"com.example.parent","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                nested_child.join("package.json"),
+                r#"{"name":"com.example.child","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            let deep_link_dir = proj_dir.join("Packages/com.example.parent");
+            std::os::unix::fs::symlink(&short_target, &deep_link_dir).unwrap();
+            std::fs::write(
+                proj_dir.join("Packages/manifest.json"),
+                format!(
+                    r#"{{"dependencies":{{"com.example.child":"file:{}"}}}}"#,
+                    nested_child.display()
+                ),
+            )
+            .unwrap();
+
+            let project = Project::open(&proj_dir).unwrap();
+            let map = compile_path_map(&project);
+            let child_canonical = unbound_project::landing(&nested_child);
+            let parent_canonical = unbound_project::landing(&short_target);
+            let child_idx = map
+                .iter()
+                .position(|e| e.from == child_canonical)
+                .expect("child package entry");
+            let parent_landed_idx = map
+                .iter()
+                .position(|e| e.from == parent_canonical)
+                .expect("parent landed entry");
+            assert!(
+                child_idx < parent_landed_idx,
+                "deeper child package must precede shorter landed parent prefix: {map:?}"
+            );
+        }
 
         std::fs::remove_dir_all(&base).unwrap();
     }

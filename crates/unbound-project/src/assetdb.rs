@@ -81,8 +81,8 @@ const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 const ASSET_META_CACHE_MAGIC: &[u8; 4] = b"UAMC";
 /// Bump whenever [`MetaHeader`] or [`authored_meta_guid_from_text`] parsing semantics change.
-const ASSET_META_CACHE_VERSION: u32 = 2;
-const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v2.bin";
+const ASSET_META_CACHE_VERSION: u32 = 3;
+const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v3.bin";
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedMetaHeader {
