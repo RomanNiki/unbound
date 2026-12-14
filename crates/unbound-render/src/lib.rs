@@ -237,6 +237,7 @@ pub fn install_unity_renderer_with_preview(
     )
 }
 
+#[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 pub fn install_unity_renderer_with_editor_slots(
     resources: &device::RenderResources,
