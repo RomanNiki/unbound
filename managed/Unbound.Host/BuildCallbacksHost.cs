@@ -740,7 +740,7 @@ public static class BuildCallbacksHost
     internal static ScanPluginTypesResponse ScanPluginTypes(ScanPluginTypesRequest request)
     {
         var response = new ScanPluginTypesResponse();
-        var entries = new List<(string Assembly, string FullName, string SimpleName, bool Concrete, string? BaseFull, string? BaseSimple)>();
+        var entries = new List<(string Assembly, string FullName, string SimpleName, bool Concrete, bool FromPluginDll, string? BaseFull, string? BaseSimple)>();
         var knownBases = new HashSet<string>(StringComparer.Ordinal)
         {
             "UnityEngine.MonoBehaviour",
@@ -758,10 +758,40 @@ public static class BuildCallbacksHost
             "UIBehaviour",
         };
 
+        var pluginPathSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string p in request.DllPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(p))
+                pluginPathSet.Add(Path.GetFullPath(p));
+        }
+
+        // Scan the union of precompiled plugin DLLs and all staged player DLLs for Unity Object
+        // inheritance hierarchies (including generic TypeSpecification bases such as
+        // `SingletonMonoBehaviour<T>`) so NativeAOT preserves inherited Unity lifecycle methods
+        // (`Awake`, `Start`, `Update`, `OnDestroy`, `OnBeforeSerialize`, etc.) and serialized
+        // fields declared on abstract or generic base classes in non-root assemblies.
+        var hierarchyScanPaths = new List<string>();
+        var seenScanPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string dllPath in request.DllPaths)
         {
             if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
                 continue;
+            string full = Path.GetFullPath(dllPath);
+            if (seenScanPaths.Add(full))
+                hierarchyScanPaths.Add(dllPath);
+        }
+        foreach (string dllPath in request.PreserveScanDllPaths)
+        {
+            if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
+                continue;
+            string full = Path.GetFullPath(dllPath);
+            if (seenScanPaths.Add(full))
+                hierarchyScanPaths.Add(dllPath);
+        }
+
+        foreach (string dllPath in hierarchyScanPaths)
+        {
+            bool fromPluginDll = pluginPathSet.Contains(Path.GetFullPath(dllPath));
             try
             {
                 using var fs = File.OpenRead(dllPath);
@@ -782,23 +812,11 @@ public static class BuildCallbacksHost
                     string simpleName = reader.GetString(td.Name);
                     bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0
                         || (td.Attributes & TypeAttributes.Interface) != 0;
-                    string? baseFull = null;
-                    string? baseSimple = null;
-                    if (td.BaseType.Kind == HandleKind.TypeReference)
+                    if (ResolveBaseTypeName(reader, td.BaseType, out string? baseFull, out string? baseSimple)
+                        && !string.IsNullOrEmpty(baseFull))
                     {
-                        var tr = reader.GetTypeReference((TypeReferenceHandle)td.BaseType);
-                        string bNs = reader.GetString(tr.Namespace);
-                        baseSimple = reader.GetString(tr.Name);
-                        baseFull = string.IsNullOrEmpty(bNs) ? baseSimple : $"{bNs}.{baseSimple}";
+                        entries.Add((asmName, fullName, simpleName, !isAbstract, fromPluginDll, baseFull, baseSimple));
                     }
-                    else if (td.BaseType.Kind == HandleKind.TypeDefinition)
-                    {
-                        var bHandle = (TypeDefinitionHandle)td.BaseType;
-                        baseFull = GetFullTypeName(reader, bHandle);
-                        baseSimple = reader.GetString(reader.GetTypeDefinition(bHandle).Name);
-                    }
-                    if (!string.IsNullOrEmpty(baseFull))
-                        entries.Add((asmName, fullName, simpleName, !isAbstract, baseFull, baseSimple));
                 }
             }
             catch
@@ -808,6 +826,8 @@ public static class BuildCallbacksHost
         }
 
         var matched = new HashSet<(string Assembly, string FullName)>();
+        var unityEntries = new List<(string Assembly, string FullName, string SimpleName, bool Concrete, bool FromPluginDll, string? BaseFull, string? BaseSimple)>();
+        var unityEntrySeen = new HashSet<(string Assembly, string FullName)>();
         bool changed = true;
         while (changed)
         {
@@ -818,7 +838,9 @@ public static class BuildCallbacksHost
                     || (e.BaseSimple != null && knownBases.Contains(e.BaseSimple));
                 if (!inherits) continue;
                 if (knownBases.Add(e.FullName)) changed = true;
-                if (e.Concrete && matched.Add((e.Assembly, e.FullName)))
+                if (unityEntrySeen.Add((e.Assembly, e.FullName)))
+                    unityEntries.Add(e);
+                if (e.FromPluginDll && e.Concrete && matched.Add((e.Assembly, e.FullName)))
                 {
                     response.Types.Add(new ScannedPluginType
                     {
@@ -826,6 +848,31 @@ public static class BuildCallbacksHost
                         FullName = e.FullName,
                     });
                 }
+            }
+        }
+
+        // Preserve any Unity Object base class (including abstract and open generic definitions
+        // such as `SingletonMonoBehaviour`1` or `SerializedMonoBehaviour`) that is inherited by at
+        // least one Unity subclass across the staged player/plugin assemblies, because preserving
+        // only the derived concrete type in ILC XML does not retain un-overridden lifecycle
+        // methods (`Awake`, `OnDestroy`, `OnEnable`, etc.) declared on the base class.
+        var inheritedBaseFullNames = new HashSet<string>(StringComparer.Ordinal);
+        var inheritedBaseSimpleNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var e in unityEntries)
+        {
+            if (!string.IsNullOrEmpty(e.BaseFull)) inheritedBaseFullNames.Add(e.BaseFull);
+            if (!string.IsNullOrEmpty(e.BaseSimple)) inheritedBaseSimpleNames.Add(e.BaseSimple);
+        }
+        foreach (var e in unityEntries)
+        {
+            if ((inheritedBaseFullNames.Contains(e.FullName) || inheritedBaseSimpleNames.Contains(e.SimpleName))
+                && matched.Add((e.Assembly, e.FullName)))
+            {
+                response.Types.Add(new ScannedPluginType
+                {
+                    Assembly = e.Assembly,
+                    FullName = e.FullName,
+                });
             }
         }
 
@@ -989,6 +1036,58 @@ public static class BuildCallbacksHost
                 return reader.GetString(reader.GetTypeDefinition(decl).Name);
         }
         return null;
+    }
+
+    static bool ResolveBaseTypeName(MetadataReader reader, EntityHandle baseType, out string? baseFull, out string? baseSimple)
+    {
+        baseFull = null;
+        baseSimple = null;
+        if (baseType.Kind == HandleKind.TypeReference)
+        {
+            var trHandle = (TypeReferenceHandle)baseType;
+            baseSimple = reader.GetString(reader.GetTypeReference(trHandle).Name);
+            baseFull = GetFullTypeRefName(reader, trHandle);
+            return !string.IsNullOrEmpty(baseFull);
+        }
+        if (baseType.Kind == HandleKind.TypeDefinition)
+        {
+            var tdHandle = (TypeDefinitionHandle)baseType;
+            baseFull = GetFullTypeName(reader, tdHandle);
+            baseSimple = reader.GetString(reader.GetTypeDefinition(tdHandle).Name);
+            return !string.IsNullOrEmpty(baseFull);
+        }
+        if (baseType.Kind == HandleKind.TypeSpecification)
+        {
+            try
+            {
+                var ts = reader.GetTypeSpecification((TypeSpecificationHandle)baseType);
+                var blob = reader.GetBlobReader(ts.Signature);
+                if (blob.RemainingBytes < 3) return false;
+                if (blob.ReadSignatureTypeCode() != SignatureTypeCode.GenericTypeInstance)
+                    return false;
+                byte kind = blob.ReadByte(); // ELEMENT_TYPE_CLASS (0x12) or ELEMENT_TYPE_VALUETYPE (0x11)
+                if (kind != 0x12 && kind != 0x11)
+                    return false;
+                var genericDef = blob.ReadTypeHandle();
+                if (genericDef.Kind == HandleKind.TypeReference || genericDef.Kind == HandleKind.TypeDefinition)
+                    return ResolveBaseTypeName(reader, genericDef, out baseFull, out baseSimple);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static string GetFullTypeRefName(MetadataReader reader, TypeReferenceHandle handle)
+    {
+        var tr = reader.GetTypeReference(handle);
+        string name = reader.GetString(tr.Name);
+        if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+            return $"{GetFullTypeRefName(reader, (TypeReferenceHandle)tr.ResolutionScope)}/{name}";
+        string ns = reader.GetString(tr.Namespace);
+        return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
     }
 
     static string GetFullTypeName(MetadataReader reader, TypeDefinitionHandle handle)
