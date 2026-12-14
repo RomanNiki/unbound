@@ -2147,6 +2147,14 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
             must_rewrite = true;
         }
     }
+    if matrix_lerp::matrix_lerp_may_apply(&text) {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Cow::Owned(next) = matrix_lerp::matrix_lerp_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+            must_rewrite = true;
+        }
+    }
     drop(toks);
 
     macro_rules! apply_cow {
@@ -2169,7 +2177,6 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
         must_rewrite = true;
     }
     apply_cow!(matrix_swizzles::matrix_swizzles_cow, true);
-    apply_cow!(matrix_lerp::matrix_lerp_cow, true);
     apply_cow!(half_literals_cow, false);
     apply_cow!(drop_duplicate_overloads_cow, true);
     apply_cow!(drop_empty_declarations_cow, false);
