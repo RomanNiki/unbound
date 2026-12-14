@@ -72,11 +72,43 @@ namespace Unbound.Runtime
         internal Vector2 RotBySpeedRange;
     }
 
+    /// <summary>Per-system simulation batch job mirroring <c>NativeParticleStepBatchJob</c> in
+    /// <c>crates/unbound-world/src/particles.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeParticleStepBatchJob
+    {
+        internal ParticleSystem.Particle* Particles;
+        internal byte* Marks;
+        internal Vector3* SlotPoints;
+        internal UnityEngine.Random.State* ForceRandom;
+        internal float* PreStepAges;
+        internal uint Count;
+        internal uint CfgIndex;
+    }
+
+    /// <summary>Parallel simulation batch request mirroring <c>NativeParticleStepBatchRequest</c> in
+    /// <c>crates/unbound-world/src/particles.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeParticleStepBatchRequest
+    {
+        internal uint StructSize;
+        internal uint JobSize;
+        internal NativeParticleStepBatchJob* Jobs;
+        internal uint JobCount;
+        internal uint CfgCount;
+        internal NativeParticleStepConfig* Cfgs;
+        internal NativeParticleCurve* Curves;
+        internal uint CurveCount;
+        internal uint KeyCount;
+        internal NativeParticleKeyframe* Keys;
+        internal uint* OutResults;
+    }
+
     /// <summary>Native particle simulation C function table (<c>crates/unbound-world/src/particles.rs</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleApi
     {
-        internal const uint CurrentVersion = 2;
+        internal const uint CurrentVersion = 3;
 
         internal uint Version;
         internal uint ParticleSize;
@@ -84,8 +116,9 @@ namespace Unbound.Runtime
         internal uint CurveSize;
         internal uint KeyframeSize;
         internal delegate* unmanaged[Cdecl]<float, float, float, float, float, int, int, float, float, float*, void> NoiseField;
-        internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, uint> StepParticles;
+        internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, float*, uint> StepParticles;
         internal delegate* unmanaged[Cdecl]<void*> MeshApi;
+        internal delegate* unmanaged[Cdecl]<NativeParticleStepBatchRequest*, uint> StepParticlesBatch;
     }
 
     /// <summary>
@@ -128,6 +161,7 @@ namespace Unbound.Runtime
         internal const uint CfgRotationBySpeedSeparateAxes = 1u << 28;
         internal const uint CfgDeathSubs = 1u << 29;
         internal const uint CfgStorage3DSize = 1u << 30;
+        internal const uint CfgSavePreStep = 1u << 31;
 
         internal const int CurveGravity = 0;
         internal const int CurveForceX = 1;
@@ -182,6 +216,7 @@ namespace Unbound.Runtime
 
         internal static bool HasNative => s_Api != null;
         internal static bool Enabled => s_Api != null && !ForceManagedFallback;
+        internal static bool HasStepBatch => Enabled && s_Api->StepParticlesBatch != null;
 
         internal static void Install(void* table)
         {
@@ -324,7 +359,9 @@ namespace Unbound.Runtime
             bool passForceRandom,
             byte* slotMarks,
             Vector3[] slotPoints,
-            bool passSlotPoints)
+            bool passSlotPoints,
+            float[] preStepAges,
+            bool passPreStepAges)
         {
             NativeParticleStepConfig cfg = config;
             fixed (ParticleSystem.Particle* pPtr = particles)
@@ -332,6 +369,7 @@ namespace Unbound.Runtime
             fixed (NativeParticleKeyframe* kPtr = keys)
             fixed (UnityEngine.Random.State* fPtr = passForceRandom ? forceRandom : null)
             fixed (Vector3* ptPtr = passSlotPoints ? slotPoints : null)
+            fixed (float* agePtr = passPreStepAges ? preStepAges : null)
             {
                 return s_Api->StepParticles(
                     pPtr,
@@ -343,8 +381,16 @@ namespace Unbound.Runtime
                     (uint)keyCount,
                     fPtr,
                     slotMarks,
-                    ptPtr);
+                    ptPtr,
+                    agePtr);
             }
+        }
+
+        internal static bool StepParticlesBatch(in NativeParticleStepBatchRequest request)
+        {
+            if (!HasStepBatch) return false;
+            var copy = request;
+            return s_Api->StepParticlesBatch(&copy) != 0;
         }
     }
 }
@@ -355,21 +401,18 @@ namespace UnityEngine
 
     public sealed partial class ParticleSystem
     {
-        /// <summary>Attempts to run the step's existing-particle integration loop in native Rust.
-        /// Returns false when modules requiring managed scene queries (collisions, triggers,
-        /// external force fields, birth sub-emitters, or invalid mismatched velocity curve modes)
-        /// are active or native support is unavailable.</summary>
-        unsafe bool TryStepParticlesNative(float dt, int count, SlotMark[] marks, bool deathSubs, out bool anyDead)
+        /// <summary>Returns whether this system's existing-particle integration is eligible for the
+        /// native Rust kernel (no collisions, triggers, external forces, unready noise random, or
+        /// mismatched velocity curve modes).</summary>
+        internal bool CanStepParticlesNative()
         {
-            anyDead = false;
             if (!ParticleNative.Enabled) return false;
-            if (m_Collision.enabled || m_Trigger.enabled || m_ExternalForces.enabled || m_Context.BirthSubs)
+            if (m_Collision.enabled || m_Trigger.enabled || m_ExternalForces.enabled)
                 return false;
             // Defer to managed when noise is enabled before playback random is initialized so
             // steps where no particle enters Move() never prematurely call EnsureModuleRandom().
             if (m_Noise.enabled && !m_InitialRandomReady)
                 return false;
-
             var V = m_Velocity;
             if (V.enabled)
             {
@@ -378,23 +421,35 @@ namespace UnityEngine
                 if (!linValid || !orbValid)
                     return false;
             }
+            return true;
+        }
 
-            var curves = ParticleNative.EnsureCurves(ParticleNative.CurveSlotsPerSystem);
-            var keys = ParticleNative.EnsureKeys(0);
-            int keyCount = 0;
-
+        /// <summary>Packs <see cref="NativeParticleStepConfig"/> and its module curves into
+        /// <paramref name="curves"/> starting at <paramref name="curveBase"/>.</summary>
+        internal void PackNativeStepConfig(
+            float dt,
+            bool deathSubs,
+            bool savePreStep,
+            NativeParticleCurve[] curves,
+            int curveBase,
+            ref NativeParticleKeyframe[] keys,
+            ref int keyCount,
+            out NativeParticleStepConfig cfg,
+            out bool passForceRandom)
+        {
             uint flags = 0;
             if (deathSubs) flags |= ParticleNative.CfgDeathSubs;
+            if (savePreStep) flags |= ParticleNative.CfgSavePreStep;
             if (m_Storage3DRotation) flags |= ParticleNative.CfgHas3DRotations;
             if (m_Storage3DSize) flags |= ParticleNative.CfgHasNonUniformSizes | ParticleNative.CfgStorage3DSize;
 
             if (m_Context.HasGravity)
             {
                 flags |= ParticleNative.CfgHasGravity;
-                ParticleNative.PackModuleCurve(in m_Main.gravityModifier, m_Main.gravityModifier.mode, ref curves[ParticleNative.CurveGravity], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in m_Main.gravityModifier, m_Main.gravityModifier.mode, ref curves[curveBase + ParticleNative.CurveGravity], ref keys, ref keyCount);
             }
 
-            bool passForceRandom = false;
+            passForceRandom = false;
             var F = m_Force;
             if (F.enabled)
             {
@@ -410,25 +465,26 @@ namespace UnityEngine
                     }
                 }
                 var mode = F.x.mode;
-                ParticleNative.PackModuleCurve(in F.x, mode, ref curves[ParticleNative.CurveForceX], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in F.y, mode, ref curves[ParticleNative.CurveForceY], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in F.z, mode, ref curves[ParticleNative.CurveForceZ], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in F.x, mode, ref curves[curveBase + ParticleNative.CurveForceX], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in F.y, mode, ref curves[curveBase + ParticleNative.CurveForceY], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in F.z, mode, ref curves[curveBase + ParticleNative.CurveForceZ], ref keys, ref keyCount);
             }
 
+            var V = m_Velocity;
             if (V.enabled)
             {
                 flags |= ParticleNative.CfgVelocityEnabled | ParticleNative.CfgVelLinValid | ParticleNative.CfgVelOrbValid;
-                ParticleNative.PackModuleCurve(in V.x, V.x.mode, ref curves[ParticleNative.CurveVelX], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.y, V.y.mode, ref curves[ParticleNative.CurveVelY], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.z, V.z.mode, ref curves[ParticleNative.CurveVelZ], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.speedModifier, V.speedModifier.mode, ref curves[ParticleNative.CurveVelSpeedMod], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.orbitalX, V.orbitalX.mode, ref curves[ParticleNative.CurveVelOrbX], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.orbitalY, V.orbitalY.mode, ref curves[ParticleNative.CurveVelOrbY], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.orbitalZ, V.orbitalZ.mode, ref curves[ParticleNative.CurveVelOrbZ], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.orbitalOffsetX, V.orbitalOffsetX.mode, ref curves[ParticleNative.CurveVelOrbOffX], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.orbitalOffsetY, V.orbitalOffsetY.mode, ref curves[ParticleNative.CurveVelOrbOffY], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.orbitalOffsetZ, V.orbitalOffsetZ.mode, ref curves[ParticleNative.CurveVelOrbOffZ], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in V.radial, V.radial.mode, ref curves[ParticleNative.CurveVelRadial], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.x, V.x.mode, ref curves[curveBase + ParticleNative.CurveVelX], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.y, V.y.mode, ref curves[curveBase + ParticleNative.CurveVelY], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.z, V.z.mode, ref curves[curveBase + ParticleNative.CurveVelZ], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.speedModifier, V.speedModifier.mode, ref curves[curveBase + ParticleNative.CurveVelSpeedMod], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.orbitalX, V.orbitalX.mode, ref curves[curveBase + ParticleNative.CurveVelOrbX], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.orbitalY, V.orbitalY.mode, ref curves[curveBase + ParticleNative.CurveVelOrbY], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.orbitalZ, V.orbitalZ.mode, ref curves[curveBase + ParticleNative.CurveVelOrbZ], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.orbitalOffsetX, V.orbitalOffsetX.mode, ref curves[curveBase + ParticleNative.CurveVelOrbOffX], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.orbitalOffsetY, V.orbitalOffsetY.mode, ref curves[curveBase + ParticleNative.CurveVelOrbOffY], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.orbitalOffsetZ, V.orbitalOffsetZ.mode, ref curves[curveBase + ParticleNative.CurveVelOrbOffZ], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in V.radial, V.radial.mode, ref curves[curveBase + ParticleNative.CurveVelRadial], ref keys, ref keyCount);
             }
 
             Vector3 noiseOffset = default;
@@ -443,36 +499,36 @@ namespace UnityEngine
                 if (m_NoiseSumEnabled) flags |= ParticleNative.CfgNoiseSumEnabled;
                 noiseFrequency = Mathf.Max(N.frequency, .000001f);
                 noiseOffset = GetStepNoiseOffset();
-                ParticleNative.PackModuleCurve(in N.strengthX, N.strengthX.mode, ref curves[ParticleNative.CurveNoiseStrengthX], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in N.strengthX, N.strengthX.mode, ref curves[curveBase + ParticleNative.CurveNoiseStrengthX], ref keys, ref keyCount);
                 if (N.separateAxes)
                 {
-                    ParticleNative.PackModuleCurve(in N.strengthY, N.strengthY.mode, ref curves[ParticleNative.CurveNoiseStrengthY], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in N.strengthZ, N.strengthZ.mode, ref curves[ParticleNative.CurveNoiseStrengthZ], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in N.strengthY, N.strengthY.mode, ref curves[curveBase + ParticleNative.CurveNoiseStrengthY], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in N.strengthZ, N.strengthZ.mode, ref curves[curveBase + ParticleNative.CurveNoiseStrengthZ], ref keys, ref keyCount);
                 }
                 if (N.remapEnabled)
                 {
-                    ParticleNative.PackModuleCurve(in N.remapX, N.remapX.mode, ref curves[ParticleNative.CurveNoiseRemapX], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in N.remapX, N.remapX.mode, ref curves[curveBase + ParticleNative.CurveNoiseRemapX], ref keys, ref keyCount);
                     if (N.separateAxes)
                     {
-                        ParticleNative.PackModuleCurve(in N.remapY, N.remapY.mode, ref curves[ParticleNative.CurveNoiseRemapY], ref keys, ref keyCount);
-                        ParticleNative.PackModuleCurve(in N.remapZ, N.remapZ.mode, ref curves[ParticleNative.CurveNoiseRemapZ], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in N.remapY, N.remapY.mode, ref curves[curveBase + ParticleNative.CurveNoiseRemapY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in N.remapZ, N.remapZ.mode, ref curves[curveBase + ParticleNative.CurveNoiseRemapZ], ref keys, ref keyCount);
                     }
                 }
-                ParticleNative.PackModuleCurve(in N.positionAmount, N.positionAmount.mode, ref curves[ParticleNative.CurveNoisePosAmount], ref keys, ref keyCount);
-                ParticleNative.PackModuleCurve(in N.rotationAmount, N.rotationAmount.mode, ref curves[ParticleNative.CurveNoiseRotAmount], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in N.positionAmount, N.positionAmount.mode, ref curves[curveBase + ParticleNative.CurveNoisePosAmount], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in N.rotationAmount, N.rotationAmount.mode, ref curves[curveBase + ParticleNative.CurveNoiseRotAmount], ref keys, ref keyCount);
                 if (m_LimitVelocity.enabled && m_LimitVelocity.multiplyDragByParticleSize)
-                    ParticleNative.PackModuleCurve(in N.sizeAmount, N.sizeAmount.mode, ref curves[ParticleNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in N.sizeAmount, N.sizeAmount.mode, ref curves[curveBase + ParticleNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
             }
 
             if (m_Context.InheritCurrent)
             {
                 flags |= ParticleNative.CfgInheritCurrent;
-                ParticleNative.PackModuleCurve(in m_InheritVelocity.curve, m_InheritVelocity.curve.mode, ref curves[ParticleNative.CurveInheritVelocity], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in m_InheritVelocity.curve, m_InheritVelocity.curve.mode, ref curves[curveBase + ParticleNative.CurveInheritVelocity], ref keys, ref keyCount);
             }
             else if (m_Context.InheritInitialOverLifetime)
             {
                 flags |= ParticleNative.CfgInheritInitialOverLifetime;
-                ParticleNative.PackModuleCurve(in m_InheritVelocity.curve, m_InheritVelocity.curve.mode, ref curves[ParticleNative.CurveInheritVelocity], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in m_InheritVelocity.curve, m_InheritVelocity.curve.mode, ref curves[curveBase + ParticleNative.CurveInheritVelocity], ref keys, ref keyCount);
             }
 
             Quaternion limitToModule = Quaternion.identity;
@@ -484,9 +540,9 @@ namespace UnityEngine
                 if (L.separateAxes)
                 {
                     flags |= ParticleNative.CfgLimitSeparateAxes;
-                    ParticleNative.PackModuleCurve(in L.limitX, L.limitX.mode, ref curves[ParticleNative.CurveLimitX], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in L.limitY, L.limitY.mode, ref curves[ParticleNative.CurveLimitY], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in L.limitZ, L.limitZ.mode, ref curves[ParticleNative.CurveLimitZ], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in L.limitX, L.limitX.mode, ref curves[curveBase + ParticleNative.CurveLimitX], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in L.limitY, L.limitY.mode, ref curves[curveBase + ParticleNative.CurveLimitY], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in L.limitZ, L.limitZ.mode, ref curves[curveBase + ParticleNative.CurveLimitZ], ref keys, ref keyCount);
                     bool convert = (L.space == ParticleSystemSimulationSpace.World) != (m_Main.simulationSpace == ParticleSystemSimulationSpace.World);
                     if (convert)
                     {
@@ -497,32 +553,32 @@ namespace UnityEngine
                 }
                 else
                 {
-                    ParticleNative.PackModuleCurve(in L.limit, L.limit.mode, ref curves[ParticleNative.CurveLimitScalar], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in L.limit, L.limit.mode, ref curves[curveBase + ParticleNative.CurveLimitScalar], ref keys, ref keyCount);
                 }
-                ParticleNative.PackModuleCurve(in L.drag, L.drag.mode, ref curves[ParticleNative.CurveLimitDrag], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in L.drag, L.drag.mode, ref curves[curveBase + ParticleNative.CurveLimitDrag], ref keys, ref keyCount);
                 if (L.multiplyDragByParticleSize)
                 {
                     flags |= ParticleNative.CfgLimitDragBySize;
                     if (m_Size.enabled)
                     {
                         flags |= ParticleNative.CfgSizeEnabled;
-                        ParticleNative.PackModuleCurve(in m_Size.x, m_Size.x.mode, ref curves[ParticleNative.CurveSizeX], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in m_Size.x, m_Size.x.mode, ref curves[curveBase + ParticleNative.CurveSizeX], ref keys, ref keyCount);
                         if (m_Size.separateAxes)
                         {
                             flags |= ParticleNative.CfgSizeSeparateAxes;
-                            ParticleNative.PackModuleCurve(in m_Size.y, m_Size.y.mode, ref curves[ParticleNative.CurveSizeY], ref keys, ref keyCount);
-                            ParticleNative.PackModuleCurve(in m_Size.z, m_Size.z.mode, ref curves[ParticleNative.CurveSizeZ], ref keys, ref keyCount);
+                            ParticleNative.PackModuleCurve(in m_Size.y, m_Size.y.mode, ref curves[curveBase + ParticleNative.CurveSizeY], ref keys, ref keyCount);
+                            ParticleNative.PackModuleCurve(in m_Size.z, m_Size.z.mode, ref curves[curveBase + ParticleNative.CurveSizeZ], ref keys, ref keyCount);
                         }
                     }
                     if (m_SizeBySpeed.enabled)
                     {
                         flags |= ParticleNative.CfgSizeBySpeedEnabled;
-                        ParticleNative.PackModuleCurve(in m_SizeBySpeed.x, m_SizeBySpeed.x.mode, ref curves[ParticleNative.CurveSizeBySpeedX], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in m_SizeBySpeed.x, m_SizeBySpeed.x.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedX], ref keys, ref keyCount);
                         if (m_SizeBySpeed.separateAxes)
                         {
                             flags |= ParticleNative.CfgSizeBySpeedSeparateAxes;
-                            ParticleNative.PackModuleCurve(in m_SizeBySpeed.y, m_SizeBySpeed.y.mode, ref curves[ParticleNative.CurveSizeBySpeedY], ref keys, ref keyCount);
-                            ParticleNative.PackModuleCurve(in m_SizeBySpeed.z, m_SizeBySpeed.z.mode, ref curves[ParticleNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
+                            ParticleNative.PackModuleCurve(in m_SizeBySpeed.y, m_SizeBySpeed.y.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedY], ref keys, ref keyCount);
+                            ParticleNative.PackModuleCurve(in m_SizeBySpeed.z, m_SizeBySpeed.z.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
                         }
                     }
                 }
@@ -533,34 +589,34 @@ namespace UnityEngine
             if (m_Rotation.enabled)
             {
                 flags |= ParticleNative.CfgRotationEnabled;
-                ParticleNative.PackModuleCurve(in m_Rotation.z, m_Rotation.z.mode, ref curves[ParticleNative.CurveRotZ], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in m_Rotation.z, m_Rotation.z.mode, ref curves[curveBase + ParticleNative.CurveRotZ], ref keys, ref keyCount);
                 if (m_Rotation.separateAxes)
                 {
                     flags |= ParticleNative.CfgRotationSeparateAxes;
-                    ParticleNative.PackModuleCurve(in m_Rotation.x, m_Rotation.x.mode, ref curves[ParticleNative.CurveRotX], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in m_Rotation.y, m_Rotation.y.mode, ref curves[ParticleNative.CurveRotY], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in m_Rotation.x, m_Rotation.x.mode, ref curves[curveBase + ParticleNative.CurveRotX], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in m_Rotation.y, m_Rotation.y.mode, ref curves[curveBase + ParticleNative.CurveRotY], ref keys, ref keyCount);
                 }
             }
             if (m_RotationBySpeed.enabled)
             {
                 flags |= ParticleNative.CfgRotationBySpeedEnabled;
-                ParticleNative.PackModuleCurve(in m_RotationBySpeed.z, m_RotationBySpeed.z.mode, ref curves[ParticleNative.CurveRotBySpeedZ], ref keys, ref keyCount);
+                ParticleNative.PackModuleCurve(in m_RotationBySpeed.z, m_RotationBySpeed.z.mode, ref curves[curveBase + ParticleNative.CurveRotBySpeedZ], ref keys, ref keyCount);
                 if (m_RotationBySpeed.separateAxes)
                 {
                     flags |= ParticleNative.CfgRotationBySpeedSeparateAxes;
-                    ParticleNative.PackModuleCurve(in m_RotationBySpeed.x, m_RotationBySpeed.x.mode, ref curves[ParticleNative.CurveRotBySpeedX], ref keys, ref keyCount);
-                    ParticleNative.PackModuleCurve(in m_RotationBySpeed.y, m_RotationBySpeed.y.mode, ref curves[ParticleNative.CurveRotBySpeedY], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in m_RotationBySpeed.x, m_RotationBySpeed.x.mode, ref curves[curveBase + ParticleNative.CurveRotBySpeedX], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in m_RotationBySpeed.y, m_RotationBySpeed.y.mode, ref curves[curveBase + ParticleNative.CurveRotBySpeedY], ref keys, ref keyCount);
                 }
             }
 
             var ringRange = m_Main.ringBufferLoopRange;
-            var cfg = new NativeParticleStepConfig
+            cfg = new NativeParticleStepConfig
             {
                 Flags = flags,
                 Dt = dt,
                 Nt = m_Context.Nt,
                 MaxParticles = m_Main.maxParticles,
-                CurveBase = 0,
+                CurveBase = (uint)curveBase,
                 SimSpace = (byte)m_Main.simulationSpace,
                 ForceSpace = (byte)F.space,
                 VelocitySpace = (byte)V.space,
@@ -585,6 +641,56 @@ namespace UnityEngine
                 SizeBySpeedRange = m_SizeBySpeed.range,
                 RotBySpeedRange = m_RotationBySpeed.range,
             };
+        }
+
+        /// <summary>Finishes managed post-step work (orphan trail carrier expiry and Birth
+        /// sub-emitter emissions) after native Rust particle integration.</summary>
+        void FinishNativeStep(float dt, int count, SlotMark[] marks, uint result, out bool anyDead)
+        {
+            anyDead = (result & ParticleNative.StepResultAnyDead) != 0;
+            if ((result & ParticleNative.StepResultAnyTrailCarrier) != 0)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (m_Particles[i].IsTrailCarrier && CarriedTrailSpent(m_Particles[i].m_TrailId))
+                    {
+                        marks[i] = SlotMark.Dead;
+                        anyDead = true;
+                    }
+                }
+            }
+            if (m_Context.BirthSubs)
+            {
+                var preAges = m_PreStepAges;
+                var prePoints = m_SlotPoints;
+                for (int i = 0; i < count; i++)
+                {
+                    if (marks[i] != 0 || m_Particles[i].IsTrailCarrier) continue;
+                    ref var p = ref m_Particles[i];
+                    if (p.m_AgePercent < 100f || m_Context.BirthsInFinalStep)
+                        BirthSubEmitters(ref p, preAges[i], p.m_StartLifetime - p.m_Lifetime, dt, prePoints[i], in m_Context.SimToWorld);
+                }
+            }
+        }
+
+        /// <summary>Attempts to run the step's existing-particle integration loop in native Rust.
+        /// Returns false when modules requiring managed scene queries (collisions, triggers,
+        /// external force fields, or invalid mismatched velocity curve modes) are active or
+        /// native support is unavailable.</summary>
+        unsafe bool TryStepParticlesNative(float dt, int count, SlotMark[] marks, bool deathSubs, out bool anyDead)
+        {
+            anyDead = false;
+            if (!CanStepParticlesNative()) return false;
+
+            bool savePreStep = m_Context.BirthSubs;
+            var preAges = savePreStep ? EnsurePreStepAges(count) : null;
+
+            var curves = ParticleNative.EnsureCurves(ParticleNative.CurveSlotsPerSystem);
+            var keys = ParticleNative.EnsureKeys(0);
+            int keyCount = 0;
+
+            PackNativeStepConfig(dt, deathSubs, savePreStep, curves, 0, ref keys, ref keyCount,
+                out var cfg, out bool passForceRandom);
 
             uint result;
             fixed (SlotMark* mPtr = marks)
@@ -601,21 +707,12 @@ namespace UnityEngine
                     passForceRandom,
                     (byte*)mPtr,
                     m_SlotPoints,
-                    deathSubs);
+                    deathSubs || savePreStep,
+                    preAges,
+                    savePreStep);
             }
 
-            anyDead = (result & ParticleNative.StepResultAnyDead) != 0;
-            if ((result & ParticleNative.StepResultAnyTrailCarrier) != 0)
-            {
-                for (int i = 0; i < count; i++)
-                {
-                    if (m_Particles[i].IsTrailCarrier && CarriedTrailSpent(m_Particles[i].m_TrailId))
-                    {
-                        marks[i] = SlotMark.Dead;
-                        anyDead = true;
-                    }
-                }
-            }
+            FinishNativeStep(dt, count, marks, result, out anyDead);
             return true;
         }
     }

@@ -846,12 +846,21 @@ namespace UnityEngine
         enum DeadSlotRemoval : byte { Drop, Death, DeathWithSubEmitters }
 
         [Flags]
-        enum SlotMark : byte { Dead = 1 }
+        internal enum SlotMark : byte { Dead = 1, SkipBirth = 2 }
 
         // Per-slot removal state and a point each slot carries through the compaction (a dying
         // particle's event position, a newborn's origin), reused by every step (grown, never shrunk).
-        SlotMark[] m_SlotMarks = Array.Empty<SlotMark>();
-        Vector3[] m_SlotPoints = Array.Empty<Vector3>();
+        internal SlotMark[] m_SlotMarks = Array.Empty<SlotMark>();
+        internal Vector3[] m_SlotPoints = Array.Empty<Vector3>();
+        /// <summary>Pinned pre-step age in seconds for Birth sub-emitters when integrating in native Rust.</summary>
+        internal float[] m_PreStepAges = Array.Empty<float>();
+        /// <summary>Per-frame parallel simulation batch handoff flags populated by
+        /// <see cref="ParticleSystemManager.PrepareSimBatchNative"/> and consumed in the same frame's
+        /// <see cref="CullingFrameUpdate"/> -> <see cref="FrameUpdate"/> -> <see cref="Step"/>.</summary>
+        internal bool m_BatchTracked;
+        internal bool m_BatchPreStepped;
+        internal bool m_BatchStepApplied;
+        internal uint m_BatchResultBits;
         /// <summary>The slots the current marks describe; a particle appended after them (by
         /// a sub-emitter cycle while the dead leave) is unmarked.</summary>
         int m_MarkedSlots;
@@ -883,7 +892,7 @@ namespace UnityEngine
             array = next;
         }
 
-        SlotMark[] SlotMarks(int count)
+        internal SlotMark[] SlotMarks(int count)
         {
             if (m_SlotMarks.Length < count)
             {
@@ -895,6 +904,13 @@ namespace UnityEngine
             m_MarkedFrom = 0;
             m_MarkedSlots = count;
             return m_SlotMarks;
+        }
+
+        internal float[] EnsurePreStepAges(int count)
+        {
+            if (m_PreStepAges.Length < count)
+                m_PreStepAges = GC.AllocateArray<float>(Math.Max(count, m_PreStepAges.Length * 2), pinned: true);
+            return m_PreStepAges;
         }
 
         /// <summary>Marks for the slots from <paramref name="from"/> to <paramref name="count"/>
@@ -1891,6 +1907,68 @@ namespace UnityEngine
             m_CullingMissed += dt;
         }
 
+        internal bool TryPrepareBatchStep(
+            out float usedDt,
+            out bool deathSubs,
+            out bool savePreStep,
+            out SlotMark[] marks)
+        {
+            usedDt = 0f;
+            deathSubs = false;
+            savePreStep = false;
+            marks = null;
+            if (m_SubEmitterParent != null || m_Count <= 0 || m_ProceduralPrewarm || m_IsPaused)
+                return false;
+            if (!m_IsPlaying && m_Count == 0 && !HasAliveTrails)
+                return false;
+            if (WaitsForSubEmitterParent())
+                return false;
+            var mode = m_Main.cullingMode;
+            if (Culling(mode) == CullingState.Culled)
+                return false;
+            float catchUp = mode == ParticleSystemCullingMode.PauseAndCatchup && m_TotalTime == m_CullingMissedFrom ? m_CullingMissed : 0f;
+            if (catchUp != 0f)
+                return false;
+            float raw = m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
+            float dt = raw * m_Main.simulationSpeed;
+            if (dt <= 0f)
+                return false;
+            float max = Time.maximumParticleDeltaTime;
+            if (max > 0f && dt > max)
+                return false;
+            float remaining = dt + m_StepRemainder;
+            if (remaining <= 1e-6f)
+                return false;
+            float used = Mathf.Min(dt, remaining);
+            if (remaining - used > 1e-6f)
+                return false;
+            if (!CanStepParticlesNative())
+                return false;
+
+            TrackEmitter(raw);
+            m_BatchTracked = true;
+            RefreshParticleStorage();
+            if (m_Noise.enabled && m_Count > 0)
+                m_NoiseScroll += m_Noise.scrollSpeed.Evaluate(StepEndNt(used), 1f) * used;
+            m_Context = MakeContext(used);
+            m_BatchPreStepped = true;
+
+            usedDt = used;
+            deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
+            savePreStep = m_Context.BirthSubs;
+            marks = SlotMarks(m_Count);
+            if (savePreStep) EnsurePreStepAges(m_Count);
+            return true;
+        }
+
+        internal void ClearBatchStepState()
+        {
+            m_BatchTracked = false;
+            m_BatchPreStepped = false;
+            m_BatchStepApplied = false;
+            m_BatchResultBits = 0;
+        }
+
         enum CullingState : byte { Simulated, Culled, SimulatedOffscreen }
 
         /// <summary>Whether <paramref name="mode"/> pauses the system this frame (see
@@ -2039,6 +2117,130 @@ namespace Unbound.Runtime
         static readonly List<ParticleSystem> s_Updated = new List<ParticleSystem>();
         static bool s_CompletionPending;
         static ParticleSystem[] s_StoppedRun = new ParticleSystem[16];
+        static readonly HashSet<ParticleSystem> s_BatchSubTargets = new HashSet<ParticleSystem>();
+        static ParticleSystem[] s_BatchSystems = new ParticleSystem[64];
+        static NativeParticleStepBatchJob[] s_BatchJobs = new NativeParticleStepBatchJob[64];
+        static NativeParticleStepConfig[] s_BatchCfgs = new NativeParticleStepConfig[64];
+        static NativeParticleCurve[] s_BatchCurves = new NativeParticleCurve[64 * ParticleNative.CurveSlotsPerSystem];
+        static uint[] s_BatchResults = new uint[64];
+        static int s_BatchCount;
+
+        static unsafe void PrepareSimBatchNative(ParticleSystem[] snapshot, int n)
+        {
+            s_BatchCount = 0;
+            if (n <= 1 || !ParticleNative.HasStepBatch) return;
+
+            // Skip any system that another system's sub-emitter module targets so Birth sub-emitter
+            // emissions during Pass 2 never observe pre-stepped child state out of order.
+            s_BatchSubTargets.Clear();
+            for (int i = 0; i < n; i++)
+            {
+                var ps = snapshot[i];
+                if (ps == null || !ps.m_Registered || !ps.m_SubEmitters.enabled) continue;
+                var emitters = ps.m_SubEmitters.emitters;
+                for (int e = 0; e < emitters.Count; e++)
+                {
+                    var child = emitters[e].system;
+                    if (child != null) s_BatchSubTargets.Add(child);
+                }
+            }
+
+            var keys = ParticleNative.EnsureKeys(0);
+            int keyCount = 0;
+            int jobCount = 0;
+
+            for (int i = 0; i < n; i++)
+            {
+                var ps = snapshot[i];
+                if (ps == null || !ps.m_Registered || s_BatchSubTargets.Contains(ps)) continue;
+                if (!ps.TryPrepareBatchStep(out float usedDt, out bool deathSubs, out bool savePreStep, out var marks))
+                    continue;
+
+                if (s_BatchSystems.Length <= jobCount)
+                {
+                    int next = Math.Max(jobCount + 1, s_BatchSystems.Length * 2);
+                    Array.Resize(ref s_BatchSystems, next);
+                    Array.Resize(ref s_BatchJobs, next);
+                    Array.Resize(ref s_BatchCfgs, next);
+                    Array.Resize(ref s_BatchResults, next);
+                    Array.Resize(ref s_BatchCurves, next * ParticleNative.CurveSlotsPerSystem);
+                }
+
+                int curveBase = jobCount * ParticleNative.CurveSlotsPerSystem;
+                ps.PackNativeStepConfig(usedDt, deathSubs, savePreStep, s_BatchCurves, curveBase,
+                    ref keys, ref keyCount, out s_BatchCfgs[jobCount], out bool passForceRandom);
+
+                s_BatchSystems[jobCount] = ps;
+                s_BatchJobs[jobCount] = new NativeParticleStepBatchJob
+                {
+                    Particles = (ParticleSystem.Particle*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                        ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_Particles)),
+                    Marks = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                        ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(marks)),
+                    SlotPoints = (deathSubs || savePreStep) && ps.m_SlotPoints.Length >= ps.m_Count
+                        ? (Vector3*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_SlotPoints))
+                        : null,
+                    ForceRandom = passForceRandom
+                        ? (Random.State*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_ForceRandom))
+                        : null,
+                    PreStepAges = savePreStep && ps.m_PreStepAges.Length >= ps.m_Count
+                        ? (float*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                            ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_PreStepAges))
+                        : null,
+                    Count = (uint)ps.m_Count,
+                    CfgIndex = (uint)jobCount,
+                };
+                jobCount++;
+            }
+
+            s_BatchCount = jobCount;
+            if (jobCount == 0) return;
+
+            fixed (NativeParticleStepBatchJob* jobsPtr = s_BatchJobs)
+            fixed (NativeParticleStepConfig* cfgsPtr = s_BatchCfgs)
+            fixed (NativeParticleCurve* curvesPtr = s_BatchCurves)
+            fixed (NativeParticleKeyframe* keysPtr = keyCount > 0 ? keys : null)
+            fixed (uint* outResPtr = s_BatchResults)
+            {
+                var req = new NativeParticleStepBatchRequest
+                {
+                    StructSize = (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<NativeParticleStepBatchRequest>(),
+                    JobSize = (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<NativeParticleStepBatchJob>(),
+                    Jobs = jobsPtr,
+                    JobCount = (uint)jobCount,
+                    CfgCount = (uint)jobCount,
+                    Cfgs = cfgsPtr,
+                    Curves = curvesPtr,
+                    CurveCount = (uint)(jobCount * ParticleNative.CurveSlotsPerSystem),
+                    KeyCount = (uint)keyCount,
+                    Keys = keysPtr,
+                    OutResults = outResPtr,
+                };
+                if (ParticleNative.StepParticlesBatch(in req))
+                {
+                    for (int j = 0; j < jobCount; j++)
+                    {
+                        var ps = s_BatchSystems[j];
+                        ps.m_BatchResultBits = s_BatchResults[j];
+                        ps.m_BatchStepApplied = true;
+                    }
+                }
+            }
+        }
+
+        static void ClearSimBatchState()
+        {
+            for (int j = 0; j < s_BatchCount; j++)
+            {
+                var ps = s_BatchSystems[j];
+                if (ps != null) ps.ClearBatchStepState();
+                s_BatchSystems[j] = null;
+            }
+            s_BatchCount = 0;
+            s_BatchSubTargets.Clear();
+        }
 
         static ParticleSystemManager()
         {
@@ -2076,6 +2278,7 @@ namespace Unbound.Runtime
             s_Deferring = true;
             try
             {
+                PrepareSimBatchNative(s_Snapshot, n);
                 for (int i = 0; i < n; i++)
                 {
                     var ps = s_Snapshot[i];
@@ -2084,7 +2287,11 @@ namespace Unbound.Runtime
                     catch (Exception e) { Debug.LogException(e, ps); }
                 }
             }
-            finally { s_Deferring = false; }
+            finally
+            {
+                ClearSimBatchState();
+                s_Deferring = false;
+            }
             FlushEventEmissions();
             for (int i = 0; i < n; i++)
             {

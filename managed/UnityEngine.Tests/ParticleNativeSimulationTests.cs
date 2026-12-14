@@ -808,5 +808,140 @@ namespace UnityEngine.Tests
                     if (systems[s] != null) Object.DestroyImmediate(systems[s].gameObject);
             }
         }
+
+        [Fact]
+        public void UpdateAllParallelBatchMatchesManagedIncludingBirthSubEmittersAndRingPause()
+        {
+            Assert.True(ParticleNative.HasStepBatch, "libunbound_world ParticleApi v3 batch simulation should be loaded");
+
+            static (ParticleSystem.Particle[][] parentParticles, ParticleSystem.Particle[] birthChildParticles) RunScenario(bool forceManaged)
+            {
+                var objects = new System.Collections.Generic.List<GameObject>();
+                var parents = new ParticleSystem[6];
+                ParticleSystem birthChild = null;
+                try
+                {
+                    ParticleNative.ForceManagedFallback = forceManaged;
+
+                    var childGo = new GameObject("BirthChild");
+                    objects.Add(childGo);
+                    birthChild = childGo.AddComponent<ParticleSystem>();
+                    birthChild.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    birthChild.useAutoRandomSeed = false;
+                    birthChild.randomSeed = 7777u;
+                    var childMain = birthChild.main;
+                    childMain.playOnAwake = false;
+                    childMain.maxParticles = 4096;
+                    childMain.startLifetime = 2f;
+                    childMain.startSpeed = 1.5f;
+                    var childEm = birthChild.emission;
+                    childEm.enabled = true;
+                    childEm.rateOverTime = 20f;
+
+                    for (int s = 0; s < parents.Length; s++)
+                    {
+                        var go = new GameObject($"BatchParent_{s}");
+                        objects.Add(go);
+                        var ps = go.AddComponent<ParticleSystem>();
+                        ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                        ps.useAutoRandomSeed = false;
+                        ps.randomSeed = (uint)(1001 + s * 37);
+                        var main = ps.main;
+                        main.playOnAwake = false;
+                        main.loop = true;
+                        main.maxParticles = 256;
+                        main.startLifetime = s == 2 ? 0.03f : 1.5f;
+                        main.startSpeed = 2f;
+                        main.gravityModifier = 0.5f;
+                        main.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+                        if (s == 2) main.ringBufferMode = ParticleSystemRingBufferMode.PauseUntilReplaced;
+                        var em = ps.emission;
+                        em.enabled = false;
+                        var force = ps.forceOverLifetime;
+                        force.enabled = true;
+                        force.randomized = true;
+                        force.x = new ParticleSystem.MinMaxCurve(-1f, 2f);
+                        var noise = ps.noise;
+                        noise.enabled = true;
+                        noise.quality = ParticleSystemNoiseQuality.Medium;
+                        noise.strength = 1.2f;
+                        noise.frequency = 0.6f;
+                        if (s == 0)
+                        {
+                            var sub = ps.subEmitters;
+                            sub.enabled = true;
+                            sub.AddSubEmitter(birthChild, ParticleSystemSubEmitterType.Birth, ParticleSystemSubEmitterProperties.InheritNothing);
+                        }
+                        ps.Play(false);
+                        ps.Emit(48);
+                        parents[s] = ps;
+                    }
+
+                    float prevDt = Time.s_DeltaTime;
+                    float prevUnscaled = Time.s_UnscaledDeltaTime;
+                    try
+                    {
+                        Time.s_DeltaTime = 0.016f;
+                        Time.s_UnscaledDeltaTime = 0.016f;
+                        for (int frame = 0; frame < 6; frame++)
+                        {
+                            Time.s_FrameCount++;
+                            ParticleSystemManager.UpdateAll();
+                            ParticleSystemManager.EndUpdateAll();
+                        }
+                    }
+                    finally
+                    {
+                        Time.s_DeltaTime = prevDt;
+                        Time.s_UnscaledDeltaTime = prevUnscaled;
+                    }
+
+                    var outParents = new ParticleSystem.Particle[parents.Length][];
+                    for (int s = 0; s < parents.Length; s++)
+                    {
+                        var buf = new ParticleSystem.Particle[parents[s].particleCount];
+                        parents[s].GetParticles(buf);
+                        outParents[s] = buf;
+                    }
+                    var outChild = new ParticleSystem.Particle[birthChild.particleCount];
+                    birthChild.GetParticles(outChild);
+                    return (outParents, outChild);
+                }
+                finally
+                {
+                    ParticleNative.ForceManagedFallback = false;
+                    foreach (var go in objects)
+                        if (go != null) Object.DestroyImmediate(go);
+                }
+            }
+
+            var (managedParents, managedChild) = RunScenario(forceManaged: true);
+            var (nativeParents, nativeChild) = RunScenario(forceManaged: false);
+
+            Assert.True(nativeChild.Length > 0, "Birth sub-emitter should have emitted particles");
+            Assert.Equal(managedChild.Length, nativeChild.Length);
+            for (int i = 0; i < managedChild.Length; i++)
+            {
+                Assert.Equal(managedChild[i].position.x, nativeChild[i].position.x, 4);
+                Assert.Equal(managedChild[i].position.y, nativeChild[i].position.y, 4);
+                Assert.Equal(managedChild[i].position.z, nativeChild[i].position.z, 4);
+                Assert.Equal(managedChild[i].remainingLifetime, nativeChild[i].remainingLifetime, 4);
+            }
+
+            for (int s = 0; s < managedParents.Length; s++)
+            {
+                Assert.Equal(managedParents[s].Length, nativeParents[s].Length);
+                for (int i = 0; i < managedParents[s].Length; i++)
+                {
+                    Assert.Equal(managedParents[s][i].position.x, nativeParents[s][i].position.x, 4);
+                    Assert.Equal(managedParents[s][i].position.y, nativeParents[s][i].position.y, 4);
+                    Assert.Equal(managedParents[s][i].position.z, nativeParents[s][i].position.z, 4);
+                    Assert.Equal(managedParents[s][i].velocity.x, nativeParents[s][i].velocity.x, 4);
+                    Assert.Equal(managedParents[s][i].velocity.y, nativeParents[s][i].velocity.y, 4);
+                    Assert.Equal(managedParents[s][i].velocity.z, nativeParents[s][i].velocity.z, 4);
+                    Assert.Equal(managedParents[s][i].remainingLifetime, nativeParents[s][i].remainingLifetime, 4);
+                }
+            }
+        }
     }
 }

@@ -87,7 +87,8 @@ namespace UnityEngine
         internal bool FrameUpdate(float catchUp = 0f)
         {
             float raw = m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
-            TrackEmitter(raw);
+            if (m_BatchTracked) m_BatchTracked = false;
+            else TrackEmitter(raw);
             if (m_IsPaused) return false;
             if (!m_IsPlaying && m_Count == 0 && !HasAliveTrails) return false;
             if (WaitsForSubEmitterParent()) return false;
@@ -344,10 +345,17 @@ namespace UnityEngine
             m_LastStepDt = dt;
             m_CustomStartRun = false;
             m_CustomRun++;
-            // Newborns sample the current scroll but only existing particles advance it.
-            if (m_Noise.enabled && m_Count > 0)
-                m_NoiseScroll += m_Noise.scrollSpeed.Evaluate(StepEndNt(dt), 1f) * dt;
-            m_Context = MakeContext(dt);
+            if (m_BatchPreStepped)
+            {
+                m_BatchPreStepped = false;
+            }
+            else
+            {
+                // Newborns sample the current scroll but only existing particles advance it.
+                if (m_Noise.enabled && m_Count > 0)
+                    m_NoiseScroll += m_Noise.scrollSpeed.Evaluate(StepEndNt(dt), 1f) * dt;
+                m_Context = MakeContext(dt);
+            }
             m_HasContext = true;
             m_LoggedNewbornError = false;
             m_LoggedUpdateError = false;
@@ -2024,8 +2032,17 @@ namespace UnityEngine
             }
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
             int count = m_Count;
-            var marks = SlotMarks(count);
             bool anyDead = false;
+            if (m_BatchStepApplied)
+            {
+                m_BatchStepApplied = false;
+                uint batchBits = m_BatchResultBits;
+                m_BatchResultBits = 0;
+                FinishNativeStep(dt, count, m_SlotMarks, batchBits, out anyDead);
+                if (anyDead) RemoveDeadSlots(0, deathSubs ? DeadSlotRemoval.DeathWithSubEmitters : DeadSlotRemoval.Death);
+                return;
+            }
+            var marks = SlotMarks(count);
             if (TryStepParticlesNative(dt, count, marks, deathSubs, out anyDead))
             {
                 if (anyDead) RemoveDeadSlots(0, deathSubs ? DeadSlotRemoval.DeathWithSubEmitters : DeadSlotRemoval.Death);

@@ -49,7 +49,7 @@ namespace UnityEngine
             return m_EmissionRandom.NextValue();
         }
 
-        readonly Random.State[] m_ForceRandom = global::System.GC.AllocateArray<Random.State>(4, pinned: true);
+        internal readonly Random.State[] m_ForceRandom = global::System.GC.AllocateArray<Random.State>(4, pinned: true);
         readonly Vector3[] m_ForceSamples = new Vector3[4];
         uint m_ModuleGroupSeed;
         int m_ModuleLane;

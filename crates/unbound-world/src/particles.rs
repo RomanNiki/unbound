@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Version of [`ParticleApi`]; both Rust and managed sides verify this before installing.
-pub const PARTICLE_API_VERSION: u32 = 2;
+pub const PARTICLE_API_VERSION: u32 = 3;
 
 // Particle flag bits (mirrored in `managed/UnityEngine/Particles/ParticleTypes.cs`).
 pub const FLAG_FLIP_ROTATION: u32 = 2;
@@ -19,6 +19,7 @@ pub const FLAG_KILLED: u32 = 64;
 
 // Slot mark bits (mirrored in `managed/UnityEngine/Particles/ParticleSystem.cs`).
 pub const SLOT_MARK_DEAD: u8 = 1;
+pub const SLOT_MARK_SKIP_BIRTH: u8 = 2;
 
 // Return bitmask from `step_particles`.
 pub const STEP_RESULT_ANY_DEAD: u32 = 1 << 0;
@@ -56,6 +57,7 @@ pub const CFG_ROTATION_BY_SPEED_ENABLED: u32 = 1 << 27;
 pub const CFG_ROTATION_BY_SPEED_SEPARATE_AXES: u32 = 1 << 28;
 pub const CFG_DEATH_SUBS: u32 = 1 << 29;
 pub const CFG_STORAGE_3D_SIZE: u32 = 1 << 30;
+pub const CFG_SAVE_PRE_STEP: u32 = 1 << 31;
 
 // Curve mode enum values (`ParticleSystemCurveMode`).
 pub const CURVE_MODE_CONSTANT: u8 = 0;
@@ -163,7 +165,7 @@ pub const CURVE_SLOTS_PER_SYSTEM: usize = 42;
 
 /// Zero-copy mirror of `UnityEngine.ParticleSystem.Particle` (176 bytes).
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NativeParticle {
     pub position: [f32; 3],
     pub velocity: [f32; 3],
@@ -280,7 +282,7 @@ pub struct NativeCurve {
 
 /// Per-step system parameters passed from managed `ParticleSystem` to native Rust.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NativeStepConfig {
     pub flags: u32,
     pub dt: f32,
@@ -310,6 +312,38 @@ pub struct NativeStepConfig {
     pub noise_octave_multiplier: f32,
     pub size_by_speed_range: [f32; 2],
     pub rot_by_speed_range: [f32; 2],
+}
+
+/// Descriptor for one particle system step inside a cross-system parallel simulation batch.
+/// Mirrored in `managed/UnityEngine/Particles/ParticleNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeParticleStepBatchJob {
+    pub particles: *mut NativeParticle,
+    pub marks: *mut u8,
+    pub slot_points: *mut [f32; 3],
+    pub force_random: *mut UnityRng,
+    pub pre_step_ages: *mut f32,
+    pub count: u32,
+    pub cfg_index: u32,
+}
+
+/// Request payload for stepping a batch of active particle systems in parallel across `unbound-jobs`.
+/// Mirrored in `managed/UnityEngine/Particles/ParticleNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeParticleStepBatchRequest {
+    pub struct_size: u32,
+    pub job_size: u32,
+    pub jobs: *const NativeParticleStepBatchJob,
+    pub job_count: u32,
+    pub cfg_count: u32,
+    pub cfgs: *const NativeStepConfig,
+    pub curves: *const NativeCurve,
+    pub curve_count: u32,
+    pub key_count: u32,
+    pub keys: *const NativeKeyframe,
+    pub out_results: *mut u32,
 }
 
 /// C API table for native particle simulation (`WorldApi.particle_api`).
@@ -343,8 +377,10 @@ pub struct ParticleApi {
         force_random: *mut UnityRng,
         slot_marks: *mut u8,
         slot_points: *mut [f32; 3],
+        pre_step_ages: *mut f32,
     ) -> u32,
     pub mesh_api: extern "C" fn() -> *const ParticleMeshApi,
+    pub step_particles_batch: extern "C" fn(request: *const NativeParticleStepBatchRequest) -> u32,
 }
 
 extern "C" fn ffi_mesh_api() -> *const ParticleMeshApi {
@@ -360,6 +396,7 @@ static PARTICLE_API: ParticleApi = ParticleApi {
     noise_field: ffi_noise_field,
     step_particles: ffi_step_particles,
     mesh_api: ffi_mesh_api,
+    step_particles_batch: ffi_step_particles_batch,
 };
 
 pub fn api() -> &'static ParticleApi {
@@ -1690,6 +1727,7 @@ fn step_chunk(
     particles: &mut [NativeParticle],
     marks: &mut [u8],
     mut slot_points: Option<&mut [[f32; 3]]>,
+    mut pre_step_ages: Option<&mut [f32]>,
     force_samples: Option<&[[f32; 3]]>,
     mut inline_force_rng: Option<&mut [UnityRng; 4]>,
     cfg: &NativeStepConfig,
@@ -1699,6 +1737,7 @@ fn step_chunk(
     debug_assert_eq!(base_idx & 3, 0);
     let flags = cfg.flags;
     let death_subs = (flags & CFG_DEATH_SUBS) != 0;
+    let save_pre_step = (flags & CFG_SAVE_PRE_STEP) != 0;
     let has_rot = (flags & (CFG_ROTATION_ENABLED | CFG_ROTATION_BY_SPEED_ENABLED)) != 0;
     let dt = cfg.dt;
     let limit_keep = if (flags & CFG_LIMIT_VELOCITY_ENABLED) != 0 {
@@ -1779,6 +1818,11 @@ fn step_chunk(
         }
         let age = particle_age01(p);
         p.custom_age = age;
+        let pre_age_seconds = if save_pre_step {
+            p.start_lifetime - p.lifetime
+        } else {
+            0.0_f32
+        };
 
         if p.age_percent <= 100.0_f32 {
             p.age_percent =
@@ -1800,6 +1844,9 @@ fn step_chunk(
             if cfg.ring_mode == RING_PAUSE_UNTIL_REPLACED {
                 p.age_percent = 100.0_f32;
                 p.lifetime = 0.0_f32;
+                if save_pre_step {
+                    marks[local_i] = SLOT_MARK_SKIP_BIRTH;
+                }
                 continue;
             }
             marks[local_i] = SLOT_MARK_DEAD;
@@ -1821,6 +1868,15 @@ fn step_chunk(
                 }
             }
             continue;
+        }
+
+        if save_pre_step {
+            if let Some(ref mut pts) = slot_points {
+                pts[local_i] = p.position;
+            }
+            if let Some(ref mut ages) = pre_step_ages {
+                ages[local_i] = pre_age_seconds;
+            }
         }
 
         let (_speed_mod, moving) = move_particle(
@@ -1888,6 +1944,20 @@ fn generate_force_samples(count: usize, force_random: &mut [UnityRng; 4]) -> For
     ForceSamplesGuard(samples)
 }
 
+#[inline(always)]
+fn work_per_particle(cfg: &NativeStepConfig) -> usize {
+    if (cfg.flags & CFG_NOISE_ENABLED) != 0 {
+        let oct = cfg.noise_octave_count.max(1) as usize;
+        match cfg.noise_quality {
+            NOISE_QUALITY_HIGH => oct * 12,
+            NOISE_QUALITY_MEDIUM => oct * 6,
+            _ => oct * 3,
+        }
+    } else {
+        1
+    }
+}
+
 /// Steps `particles[..count]` using `cfg`, `curves`, `keys`, parallelizing over 4-lane-aligned
 /// chunks on `unbound-jobs` when the workload exceeds the parallel dispatch threshold.
 pub fn step_particles_slice(
@@ -1898,6 +1968,7 @@ pub fn step_particles_slice(
     force_random: Option<&mut [UnityRng; 4]>,
     marks: &mut [u8],
     slot_points: Option<&mut [[f32; 3]]>,
+    pre_step_ages: Option<&mut [f32]>,
     allow_parallel: bool,
 ) -> u32 {
     let count = particles.len();
@@ -1915,19 +1986,9 @@ pub fn step_particles_slice(
         && (cfg.flags & CFG_FORCE_RANDOM_MODE) != 0;
 
     let noise_enabled = (cfg.flags & CFG_NOISE_ENABLED) != 0;
-    let work_per_particle: usize = if noise_enabled {
-        let oct = cfg.noise_octave_count.max(1) as usize;
-        match cfg.noise_quality {
-            NOISE_QUALITY_HIGH => oct * 12,
-            NOISE_QUALITY_MEDIUM => oct * 6,
-            _ => oct * 3,
-        }
-    } else {
-        1
-    };
     // Dispatch to `unbound-jobs` only when single-core work exceeds ~120-150us so small systems
     // stay on-thread with zero thread-pool wakeup or scheduling latency.
-    let total_work = count.saturating_mul(work_per_particle);
+    let total_work = count.saturating_mul(work_per_particle(cfg));
     if !allow_parallel || total_work < 12_000 {
         let inline_rng = if need_force_samples {
             force_random
@@ -1939,6 +2000,7 @@ pub fn step_particles_slice(
             particles,
             marks,
             slot_points,
+            pre_step_ages,
             None,
             inline_rng,
             cfg,
@@ -1983,6 +2045,7 @@ pub fn step_particles_slice(
     let p_ptr = MutPtr(particles.as_mut_ptr());
     let m_ptr = MutPtr(marks.as_mut_ptr());
     let pt_ptr = slot_points.map(|pts| MutPtr(pts.as_mut_ptr()));
+    let age_ptr = pre_step_ages.map(|ages| MutPtr(ages.as_mut_ptr()));
 
     unbound_jobs::parallel_for(num_chunks, |chunk_idx| {
         let start = chunk_idx * chunk_size;
@@ -1992,11 +2055,14 @@ pub fn step_particles_slice(
         let m_chunk = unsafe { std::slice::from_raw_parts_mut(m_ptr.get().add(start), len) };
         let pt_chunk =
             pt_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
+        let age_chunk =
+            age_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
         let (dead, carrier) = step_chunk(
             start,
             p_chunk,
             m_chunk,
             pt_chunk,
+            age_chunk,
             force_samples_ref,
             None,
             cfg,
@@ -2015,6 +2081,152 @@ pub fn step_particles_slice(
     });
 
     result_bits.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static BATCH_SIM_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Steps all systems in `req` in parallel across `unbound-jobs`, returning `1` on success or `0`
+/// on ABI/pointer validation failure.
+///
+/// # Safety
+/// All per-job mutable slices (`particles`, `marks`, `slot_points`, `force_random`,
+/// `pre_step_ages`) must be disjoint across jobs and valid for the duration of this call; all
+/// shared read-only slices (`jobs`, `cfgs`, `curves`, `keys`) must remain valid and immutable.
+pub unsafe fn step_particles_batch_parallel(req: &NativeParticleStepBatchRequest) -> u32 {
+    if req.struct_size as usize != std::mem::size_of::<NativeParticleStepBatchRequest>()
+        || req.job_size as usize != std::mem::size_of::<NativeParticleStepBatchJob>()
+    {
+        return 0;
+    }
+    let job_count = req.job_count as usize;
+    if job_count == 0 {
+        return 1;
+    }
+    if req.jobs.is_null() || req.cfgs.is_null() || req.curves.is_null() || req.out_results.is_null()
+    {
+        return 0;
+    }
+
+    #[derive(Clone, Copy)]
+    struct SyncReq(*const NativeParticleStepBatchRequest);
+    impl SyncReq {
+        #[inline(always)]
+        fn get(self) -> *const NativeParticleStepBatchRequest {
+            self.0
+        }
+    }
+    unsafe impl Send for SyncReq {}
+    unsafe impl Sync for SyncReq {}
+
+    let jobs = unsafe { std::slice::from_raw_parts(req.jobs, job_count) };
+    let cfgs = unsafe { std::slice::from_raw_parts(req.cfgs, req.cfg_count as usize) };
+    for job in jobs {
+        if (job.cfg_index as usize) >= cfgs.len() {
+            return 0;
+        }
+        if job.count > 0 && (job.particles.is_null() || job.marks.is_null()) {
+            return 0;
+        }
+    }
+
+    let sync_req = SyncReq(req as *const NativeParticleStepBatchRequest);
+    let run_one = |job_idx: usize, allow_inner_parallel: bool| {
+        let req = unsafe { &*sync_req.get() };
+        let job = unsafe { &*req.jobs.add(job_idx) };
+        let n = job.count as usize;
+        if n == 0 {
+            unsafe {
+                *req.out_results.add(job_idx) = 0;
+            }
+            return;
+        }
+        let cfg = unsafe { &*req.cfgs.add(job.cfg_index as usize) };
+        let curves = unsafe { std::slice::from_raw_parts(req.curves, req.curve_count as usize) };
+        let keys = if req.keys.is_null() || req.key_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(req.keys, req.key_count as usize) }
+        };
+        let p_slice = unsafe { std::slice::from_raw_parts_mut(job.particles, n) };
+        let marks_slice = unsafe { std::slice::from_raw_parts_mut(job.marks, n) };
+        let points_opt = if job.slot_points.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts_mut(job.slot_points, n) })
+        };
+        let ages_opt = if job.pre_step_ages.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts_mut(job.pre_step_ages, n) })
+        };
+        let force_rng_opt = if job.force_random.is_null() {
+            None
+        } else {
+            Some(unsafe { &mut *(job.force_random as *mut [UnityRng; 4]) })
+        };
+        let res = step_particles_slice(
+            p_slice,
+            cfg,
+            curves,
+            keys,
+            force_rng_opt,
+            marks_slice,
+            points_opt,
+            ages_opt,
+            allow_inner_parallel,
+        );
+        unsafe {
+            *req.out_results.add(job_idx) = res;
+        }
+    };
+
+    if job_count == 1 {
+        run_one(0, true);
+        return 1;
+    }
+
+    let mut total_work: usize = 0;
+    for job in jobs {
+        let cfg = &cfgs[job.cfg_index as usize];
+        total_work =
+            total_work.saturating_add((job.count as usize).saturating_mul(work_per_particle(cfg)));
+    }
+    if total_work < 1_024 {
+        for j in 0..job_count {
+            run_one(j, false);
+        }
+        return 1;
+    }
+
+    // Schedule heaviest systems first so long noise/large-count systems overlap with smaller ones.
+    let mut order = BATCH_SIM_ORDER.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    });
+    order.clear();
+    order.extend(0..job_count);
+    order.sort_unstable_by(|&a, &b| {
+        let wa = (jobs[a].count as usize)
+            .saturating_mul(work_per_particle(&cfgs[jobs[a].cfg_index as usize]));
+        let wb = (jobs[b].count as usize)
+            .saturating_mul(work_per_particle(&cfgs[jobs[b].cfg_index as usize]));
+        wb.cmp(&wa)
+    });
+    let order_slice = order.as_slice();
+    unbound_jobs::parallel_for(job_count, |ord_idx| {
+        run_one(order_slice[ord_idx], false);
+    });
+    BATCH_SIM_ORDER.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && order.capacity() > slot.capacity()
+        {
+            *slot = order;
+        }
+    });
+    1
 }
 
 // ---------------------------------------------------------------------------
@@ -2064,6 +2276,7 @@ extern "C" fn ffi_step_particles(
     force_random: *mut UnityRng,
     slot_marks: *mut u8,
     slot_points: *mut [f32; 3],
+    pre_step_ages: *mut f32,
 ) -> u32 {
     if count == 0
         || particles.is_null()
@@ -2090,6 +2303,11 @@ extern "C" fn ffi_step_particles(
         } else {
             Some(std::slice::from_raw_parts_mut(slot_points, n))
         };
+        let ages_opt = if pre_step_ages.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts_mut(pre_step_ages, n))
+        };
         let force_rng_opt = if force_random.is_null() {
             None
         } else {
@@ -2103,9 +2321,17 @@ extern "C" fn ffi_step_particles(
             force_rng_opt,
             marks_slice,
             points_opt,
+            ages_opt,
             true,
         )
     }
+}
+
+extern "C" fn ffi_step_particles_batch(request: *const NativeParticleStepBatchRequest) -> u32 {
+    if request.is_null() {
+        return 0;
+    }
+    unsafe { step_particles_batch_parallel(&*request) }
 }
 
 #[cfg(test)]
@@ -2626,6 +2852,7 @@ mod tests {
             Some(&mut frng_s),
             &mut marks_s,
             Some(&mut pts_s),
+            None,
             false,
         );
         let res_p = step_particles_slice(
@@ -2636,6 +2863,7 @@ mod tests {
             Some(&mut frng_p),
             &mut marks_p,
             Some(&mut pts_p),
+            None,
             true,
         );
 
@@ -2681,5 +2909,188 @@ mod tests {
                 parallel[i].age_percent.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn step_particles_batch_parallel_matches_single_system_and_save_pre_step() {
+        assert_eq!(size_of::<NativeParticleStepBatchJob>(), 48);
+
+        let sys_count = 6usize;
+        let per_sys = 64usize;
+        let mut cfgs = Vec::with_capacity(sys_count);
+        let mut all_curves = vec![NativeCurve::default(); sys_count * CURVE_SLOTS_PER_SYSTEM];
+        let mut seq_particles = Vec::with_capacity(sys_count);
+        let mut batch_particles = Vec::with_capacity(sys_count);
+        let mut seq_marks = Vec::with_capacity(sys_count);
+        let mut batch_marks = Vec::with_capacity(sys_count);
+        let mut seq_pts = Vec::with_capacity(sys_count);
+        let mut batch_pts = Vec::with_capacity(sys_count);
+        let mut seq_ages = Vec::with_capacity(sys_count);
+        let mut batch_ages = Vec::with_capacity(sys_count);
+        let mut seq_frngs = Vec::with_capacity(sys_count);
+        let mut batch_frngs = Vec::with_capacity(sys_count);
+
+        for s in 0..sys_count {
+            let base = s * CURVE_SLOTS_PER_SYSTEM;
+            all_curves[base + CURVE_GRAVITY].scalar = 1.0;
+            all_curves[base + CURVE_FORCE_X].mode = CURVE_MODE_TWO_CONSTANTS;
+            all_curves[base + CURVE_FORCE_X].min_scalar = -1.0;
+            all_curves[base + CURVE_FORCE_X].scalar = 2.5;
+            all_curves[base + CURVE_NOISE_STRENGTH_X].scalar = 1.5;
+            all_curves[base + CURVE_NOISE_POS_AMOUNT].scalar = 1.0;
+            all_curves[base + CURVE_ROT_Z].scalar = 0.7;
+
+            let save_pre = s % 2 == 0;
+            let ring_pause = s == 2;
+            let mut flags = CFG_HAS_GRAVITY
+                | CFG_FORCE_ENABLED
+                | CFG_FORCE_RANDOMIZED
+                | CFG_FORCE_RANDOM_MODE
+                | CFG_NOISE_ENABLED
+                | CFG_ROTATION_ENABLED
+                | CFG_DEATH_SUBS;
+            if save_pre {
+                flags |= CFG_SAVE_PRE_STEP;
+            }
+            cfgs.push(NativeStepConfig {
+                flags,
+                dt: 0.02,
+                nt: 0.25,
+                max_particles: per_sys as i32,
+                curve_base: base as u32,
+                sim_space: SIM_SPACE_WORLD,
+                force_space: SIM_SPACE_WORLD,
+                velocity_space: SIM_SPACE_WORLD,
+                ring_mode: if ring_pause {
+                    RING_PAUSE_UNTIL_REPLACED
+                } else {
+                    RING_DISABLED
+                },
+                gravity: [0.0, -9.81, 0.0],
+                world_to_sim: [0.0, 0.0, 0.0, 1.0],
+                emitter_rotation: [0.0, 0.0, 0.0, 1.0],
+                limit_to_module: [0.0, 0.0, 0.0, 1.0],
+                limit_from_module: [0.0, 0.0, 0.0, 1.0],
+                noise_frequency: 0.8,
+                noise_quality: NOISE_QUALITY_HIGH,
+                noise_octave_count: 2,
+                noise_octave_scale: 2.0,
+                noise_octave_multiplier: 0.5,
+                ..Default::default()
+            });
+
+            let mut ps = Vec::with_capacity(per_sys);
+            for i in 0..per_sys {
+                let mut p = NativeParticle::default();
+                p.position = [(i as f32) * 0.2, (s as f32) * 0.5, -(i as f32) * 0.1];
+                p.velocity = [0.4, 0.2, -0.3];
+                p.start_lifetime = 1.0;
+                p.lifetime = if i % 16 == 0 { 0.005 } else { 0.75 };
+                p.age_percent = (1.0 - p.lifetime / p.start_lifetime) * 100.0;
+                p.inv_start_lifetime = 1.0;
+                p.flags = FLAG_AGE_INITIALIZED;
+                if i == 3 {
+                    p.flags |= FLAG_ORPHAN_TRAIL;
+                }
+                p.random_seed = (s as u32 + 1)
+                    .wrapping_mul(2654435761)
+                    .wrapping_add(i as u32);
+                ps.push(p);
+            }
+            seq_particles.push(ps.clone());
+            batch_particles.push(ps);
+            seq_marks.push(vec![0u8; per_sys]);
+            batch_marks.push(vec![0u8; per_sys]);
+            seq_pts.push(vec![[0.0_f32; 3]; per_sys]);
+            batch_pts.push(vec![[0.0_f32; 3]; per_sys]);
+            seq_ages.push(vec![0.0_f32; per_sys]);
+            batch_ages.push(vec![0.0_f32; per_sys]);
+            let rng = [
+                UnityRng::from_seed(10 + s as u32),
+                UnityRng::from_seed(20 + s as u32),
+                UnityRng::from_seed(30 + s as u32),
+                UnityRng::from_seed(40 + s as u32),
+            ];
+            seq_frngs.push(rng);
+            batch_frngs.push(rng);
+        }
+
+        let mut seq_results = vec![0u32; sys_count];
+        for s in 0..sys_count {
+            let ages_opt = if (cfgs[s].flags & CFG_SAVE_PRE_STEP) != 0 {
+                Some(seq_ages[s].as_mut_slice())
+            } else {
+                None
+            };
+            seq_results[s] = step_particles_slice(
+                &mut seq_particles[s],
+                &cfgs[s],
+                &all_curves,
+                &[],
+                Some(&mut seq_frngs[s]),
+                &mut seq_marks[s],
+                Some(&mut seq_pts[s]),
+                ages_opt,
+                false,
+            );
+        }
+
+        let mut jobs = Vec::with_capacity(sys_count);
+        for s in 0..sys_count {
+            let save_pre = (cfgs[s].flags & CFG_SAVE_PRE_STEP) != 0;
+            jobs.push(NativeParticleStepBatchJob {
+                particles: batch_particles[s].as_mut_ptr(),
+                marks: batch_marks[s].as_mut_ptr(),
+                slot_points: batch_pts[s].as_mut_ptr(),
+                force_random: batch_frngs[s].as_mut_ptr(),
+                pre_step_ages: if save_pre {
+                    batch_ages[s].as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                count: per_sys as u32,
+                cfg_index: s as u32,
+            });
+        }
+        let mut batch_results = vec![0u32; sys_count];
+        let req = NativeParticleStepBatchRequest {
+            struct_size: size_of::<NativeParticleStepBatchRequest>() as u32,
+            job_size: size_of::<NativeParticleStepBatchJob>() as u32,
+            jobs: jobs.as_ptr(),
+            job_count: jobs.len() as u32,
+            cfg_count: cfgs.len() as u32,
+            cfgs: cfgs.as_ptr(),
+            curves: all_curves.as_ptr(),
+            curve_count: all_curves.len() as u32,
+            key_count: 0,
+            keys: std::ptr::null(),
+            out_results: batch_results.as_mut_ptr(),
+        };
+        assert_eq!(unsafe { step_particles_batch_parallel(&req) }, 1);
+        assert_eq!(seq_results, batch_results);
+        for s in 0..sys_count {
+            assert_eq!(seq_frngs[s], batch_frngs[s]);
+            assert_eq!(seq_marks[s], batch_marks[s]);
+            assert_eq!(seq_ages[s], batch_ages[s]);
+            for i in 0..per_sys {
+                assert_eq!(seq_pts[s][i], batch_pts[s][i]);
+                assert_eq!(seq_particles[s][i].position, batch_particles[s][i].position);
+                assert_eq!(seq_particles[s][i].velocity, batch_particles[s][i].velocity);
+                assert_eq!(seq_particles[s][i].rotation, batch_particles[s][i].rotation);
+                assert_eq!(
+                    seq_particles[s][i].age_percent.to_bits(),
+                    batch_particles[s][i].age_percent.to_bits()
+                );
+            }
+        }
+        // System 2 used RING_PAUSE_UNTIL_REPLACED + CFG_SAVE_PRE_STEP: paused particle at i=0 gets SLOT_MARK_SKIP_BIRTH.
+        assert_eq!(batch_marks[2][0], SLOT_MARK_SKIP_BIRTH);
+        assert_eq!(batch_marks[2][1], 0);
+        assert!((batch_ages[2][1] - 0.25).abs() < 1e-6);
+
+        // Bad ABI struct_size returns 0 cleanly.
+        let mut bad_req = req;
+        bad_req.struct_size = 0;
+        assert_eq!(unsafe { step_particles_batch_parallel(&bad_req) }, 0);
     }
 }
