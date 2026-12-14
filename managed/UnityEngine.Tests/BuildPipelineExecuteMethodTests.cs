@@ -652,15 +652,82 @@ namespace UnityEngine.Tests
             }
         }
 
-        static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source)
+        [Fact]
+        public void ScanPluginTypesPreservesAbstractAndGenericMonoBehaviourAncestorsAcrossAssemblies()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), $"unbound_scan_mb_base_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string baseDll = Path.Combine(tempDir, "SampleBasePkg.dll");
+                string derivedDll = Path.Combine(tempDir, "SampleGame.dll");
+
+                EmitAssemblyWithUnityRef(baseDll, "SampleBasePkg", """
+                    using UnityEngine;
+                    namespace SampleBase
+                    {
+                        public abstract class BaseServiceBehaviour : MonoBehaviour
+                        {
+                            protected virtual void OnEnable() { }
+                        }
+
+                        public abstract class SingletonBase<T> : BaseServiceBehaviour where T : MonoBehaviour
+                        {
+                            protected virtual void Awake() { }
+                            protected virtual void OnDestroy() { }
+                        }
+
+                        public abstract class PlainGenericBase<T>
+                        {
+                            public virtual void Touch() { }
+                        }
+                    }
+                    """);
+
+                EmitAssemblyWithUnityRef(derivedDll, "SampleGame", """
+                    using SampleBase;
+                    namespace SampleGame
+                    {
+                        public sealed class ConcreteManager : SingletonBase<ConcreteManager> { }
+                        public sealed class PlainDerived : PlainGenericBase<PlainDerived> { }
+                    }
+                    """, extraRefs: new[] { baseDll });
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { baseDll, derivedDll },
+                });
+
+                var baseTypes = resp.Types
+                    .Where(t => t.Assembly == "SampleBasePkg")
+                    .Select(t => t.FullName)
+                    .ToList();
+
+                Assert.Contains("SampleBase.BaseServiceBehaviour", baseTypes);
+                Assert.Contains("SampleBase.SingletonBase`1", baseTypes);
+                Assert.DoesNotContain("SampleBase.PlainGenericBase`1", baseTypes);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source, string[] extraRefs = null)
         {
             var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
-            var refs = new[]
+            var refs = new List<Microsoft.CodeAnalysis.MetadataReference>
             {
                 Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
                 Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(Assembly.Load("System.Runtime").Location),
                 Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(RuntimeInitializeOnLoadMethodAttribute).Assembly.Location),
             };
+            if (extraRefs != null)
+            {
+                foreach (var r in extraRefs)
+                    refs.Add(Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(r));
+            }
             var comp = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
                 assemblyName,
                 new[] { tree },
