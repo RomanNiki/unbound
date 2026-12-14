@@ -28,6 +28,8 @@ namespace UnityEngine.Tests
         static readonly List<ulong> s_Closes = new List<ulong>();
         static ulong s_NextId;
         static bool s_FailRead;
+        static string[] s_OpenFiles;
+        static Func<string, byte[]> s_LoadDocuments;
         readonly object previousApi, previousReady;
         readonly string file, offsetFile;
         readonly byte[] bytes = { 0x55, 0x6e, 0x69, 0x74, 0x79, 0x46, 0x53, 0x00, 1, 2, 3 };
@@ -45,6 +47,8 @@ namespace UnityEngine.Tests
                 s_Closes.Clear();
                 s_NextId = 9000;
                 s_FailRead = false;
+                s_OpenFiles = null;
+                s_LoadDocuments = null;
                 file = Path.Combine(Path.GetTempPath(), $"unbound-crc-{Guid.NewGuid():N}.bundle");
                 File.WriteAllBytes(file, bytes);
                 // The same archive three bytes into a file, for the offset routes (its header is read there).
@@ -64,6 +68,9 @@ namespace UnityEngine.Tests
             Application.logMessageReceivedThreaded -= Capture;
             foreach (var bundle in AssetBundle.GetAllLoadedAssetBundles_Native())
                 if (bundle.m_NativeId >= 9000) bundle.Unload(false);
+            s_FailRead = false;
+            s_OpenFiles = null;
+            s_LoadDocuments = null;
             Ready.SetValue(null, previousReady);
             Api.SetValue(null, previousApi);
             if (file != null && File.Exists(file)) File.Delete(file);
@@ -92,6 +99,8 @@ namespace UnityEngine.Tests
                     status = 1;
                     result = $"CRC mismatch: the AssetBundle's uncompressed content has CRC {Good}, not the expected {crc}";
                 }
+                else if (s_OpenFiles != null)
+                    result = JsonSerializer.Serialize(new { id = ++s_NextId, files = s_OpenFiles.Select(p => new { path = p, serialized = true }).ToArray(), unityVersion = "6000.0.71f1" });
                 else if (s_FailRead)
                     result = JsonSerializer.Serialize(new { id = ++s_NextId, files = new[] { new { path = "CAB-bad", serialized = true } }, unityVersion = "6000.0.71f1" });
                 else result = JsonSerializer.Serialize(new { id = ++s_NextId, files = Array.Empty<object>(), unityVersion = "6000.0.71f1" });
@@ -111,6 +120,18 @@ namespace UnityEngine.Tests
         [UnmanagedCallersOnly]
         static int LoadDocuments(byte* path, int pathLength, NativeBuffer* response)
         {
+            if (s_LoadDocuments != null)
+            {
+                string key = Encoding.UTF8.GetString(path, pathLength);
+                var data = s_LoadDocuments(key);
+                if (data != null)
+                {
+                    response->Data = (byte*)NativeMemory.Alloc((nuint)Math.Max(data.Length, 1));
+                    response->Length = data.Length;
+                    data.CopyTo(new Span<byte>(response->Data, data.Length));
+                    return 0;
+                }
+            }
             var err = Encoding.UTF8.GetBytes("corrupt serialized file");
             response->Data = (byte*)NativeMemory.Alloc((nuint)err.Length);
             response->Length = err.Length;
@@ -279,6 +300,146 @@ namespace UnityEngine.Tests
             finally
             {
                 s_FailRead = false;
+            }
+        }
+
+        static byte[] EncodeUyb1(params (int ClassId, long FileId, string TypeName, YNode Body)[] docs)
+        {
+            static void WriteU32(MemoryStream ms, uint v)
+            {
+                Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI32(MemoryStream ms, int v)
+            {
+                Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI64(MemoryStream ms, long v)
+            {
+                Span<byte> b = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteStr(MemoryStream ms, string s)
+            {
+                var utf8 = Encoding.UTF8.GetBytes(s ?? "");
+                WriteU32(ms, (uint)utf8.Length);
+                ms.Write(utf8);
+            }
+            static void WriteNode(MemoryStream ms, YNode n)
+            {
+                if (n == null || n.Kind == YKind.Null) { ms.WriteByte(0); return; }
+                if (n.Kind == YKind.Scalar) { ms.WriteByte(1); WriteStr(ms, n.Scalar); return; }
+                if (n.Kind == YKind.Seq)
+                {
+                    ms.WriteByte(2);
+                    WriteU32(ms, (uint)n.Items.Length);
+                    foreach (var item in n.Items) WriteNode(ms, item);
+                    return;
+                }
+                ms.WriteByte(3);
+                WriteU32(ms, (uint)n.Keys.Length);
+                for (int i = 0; i < n.Keys.Length; i++) { WriteStr(ms, n.Keys[i]); WriteNode(ms, n.Values[i]); }
+            }
+            using var ms = new MemoryStream();
+            ms.Write("UYB1"u8);
+            WriteU32(ms, (uint)docs.Length);
+            foreach (var (classId, fileId, typeName, body) in docs)
+            {
+                WriteI32(ms, classId);
+                WriteI64(ms, fileId);
+                ms.WriteByte(0);
+                WriteStr(ms, typeName);
+                WriteNode(ms, body);
+            }
+            return ms.ToArray();
+        }
+
+        [Fact]
+        public void SelectiveLoadAssetUsesIdsKeyPreservesIdentityAndFallsBackForIncompleteGameObjects()
+        {
+            var headerDoc = (142, 1L, "AssetBundle", TestYaml.DocumentBody(@"AssetBundle:
+  m_Name: selective
+  m_PreloadTable:
+  - {fileID: 100}
+  - {fileID: 200}
+  m_Container:
+  - first: assets/alpha.txt
+    second:
+      preloadIndex: 0
+      preloadSize: 1
+      asset: {fileID: 100}
+  - first: assets/beta.txt
+    second:
+      preloadIndex: 1
+      preloadSize: 1
+      asset: {fileID: 200}
+  - first: assets/bare.prefab
+    second:
+      preloadIndex: 0
+      preloadSize: 0
+      asset: {fileID: 300}
+"));
+            var alphaDoc = (49, 100L, "TextAsset", TestYaml.DocumentBody("TextAsset:\n  m_Name: alpha\n  m_Script: hello-alpha\n"));
+            var betaDoc = (49, 200L, "TextAsset", TestYaml.DocumentBody("TextAsset:\n  m_Name: beta\n  m_Script: hello-beta\n"));
+            var bareGoDoc = (1, 300L, "GameObject", TestYaml.DocumentBody("GameObject:\n  m_Name: bare\n  m_Component:\n  - component: {fileID: 301}\n"));
+            var bareTrDoc = (4, 301L, "Transform", TestYaml.DocumentBody("Transform:\n  m_GameObject: {fileID: 300}\n"));
+            var allDocs = new[] { headerDoc, alphaDoc, betaDoc, bareGoDoc, bareTrDoc };
+
+            var requestedKeys = new List<string>();
+            s_OpenFiles = new[] { "CAB-selective" };
+            s_LoadDocuments = key =>
+            {
+                requestedKeys.Add(key);
+                if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
+                    return EncodeUyb1(headerDoc);
+                if (key.StartsWith("bundle:ids:", StringComparison.Ordinal))
+                {
+                    int hash = key.LastIndexOf('#');
+                    var wanted = new HashSet<long>(key.Substring(hash + 1).Split(',', StringSplitOptions.RemoveEmptyEntries).Select(long.Parse));
+                    return EncodeUyb1(allDocs.Where(d => wanted.Contains(d.Item2)).ToArray());
+                }
+                return EncodeUyb1(allDocs);
+            };
+
+            var bundle = AssetBundle.LoadFromMemory(bytes);
+            Assert.NotNull(bundle);
+            try
+            {
+                // Opening only requests header documents, never the full archive.
+                Assert.Single(requestedKeys);
+                Assert.StartsWith("bundle:header:", requestedKeys[0]);
+
+                // Loading alpha selectively requests only id 100.
+                var alpha = bundle.LoadAsset<TextAsset>("assets/alpha.txt");
+                Assert.NotNull(alpha);
+                Assert.Equal("hello-alpha", alpha.text);
+                Assert.Equal(2, requestedKeys.Count);
+                Assert.EndsWith("#100", requestedKeys[1]);
+
+                // Re-loading alpha hits the already-built object with zero additional native calls.
+                Assert.Same(alpha, bundle.LoadAsset<TextAsset>("assets/alpha.txt"));
+                Assert.Equal(2, requestedKeys.Count);
+
+                // Loading bare.prefab (missing its Transform component 301 in subset) falls back to full load
+                // while preserving exact object identity for alpha and attaching the Transform cleanly.
+                var bare = bundle.LoadAsset<GameObject>("assets/bare.prefab");
+                Assert.NotNull(bare);
+                Assert.NotNull(bare.transform);
+                Assert.Contains(requestedKeys, k => k.StartsWith($"bundle:{bundle.m_NativeId}/CAB-selective", StringComparison.Ordinal));
+                Assert.Same(alpha, bundle.LoadAsset<TextAsset>("assets/alpha.txt"));
+
+                // LoadAllAssets returns the exact same alpha instance and beta without re-loading.
+                var all = bundle.LoadAllAssets();
+                Assert.Contains(all, o => ReferenceEquals(o, alpha));
+                Assert.Contains(all, o => o is TextAsset t && t.text == "hello-beta");
+            }
+            finally
+            {
+                bundle.Unload(true);
             }
         }
     }

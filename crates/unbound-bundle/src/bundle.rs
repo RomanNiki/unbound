@@ -1145,6 +1145,37 @@ impl Archive {
         prepare_documents_with(self, &mut docs)?;
         Ok(docs)
     }
+
+    /// Reads only the metadata objects (`AssetBundle` class 142 and `MonoScript` class 115) of a
+    /// serialized file so opening a bundle avoids decoding every asset until one is requested.
+    pub fn header_documents(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
+        let data = self.file_bytes(path)?;
+        crate::serialized::documents_with_filter(&data, external_reference, |class_id| {
+            class_id == 142 || class_id == 115
+        })
+    }
+
+    /// Reads only the objects whose `path_id` is in `ids`, with texture/mesh/shader conversions
+    /// applied, so `AssetBundle.LoadAsset` can load one asset and its preload closure without
+    /// decoding every other asset in a large bundle.
+    pub fn documents_for_ids(
+        &self,
+        path: &str,
+        ids: &[i64],
+    ) -> Result<Vec<unbound_yaml::Document>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: std::collections::HashSet<i64> = ids.iter().copied().collect();
+        let data = self.file_bytes(path)?;
+        let mut docs = crate::serialized::documents_with_object_filter(
+            &data,
+            external_reference,
+            |_, path_id| wanted.contains(&path_id),
+        )?;
+        prepare_documents_with(self, &mut docs)?;
+        Ok(docs)
+    }
 }
 
 impl StreamSource for Archive {
@@ -2311,6 +2342,71 @@ mod crc_tests {
                     arch.file_bytes(&f.path).unwrap().as_ref(),
                     f.data.as_slice()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn header_documents_and_documents_for_ids_decode_only_requested_objects() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles");
+        for kind in ["lz4", "lzma"] {
+            let path = base.join(kind).join("things");
+            let arch = Archive::open_file(&path, 0, 0).unwrap();
+            let serialized = arch
+                .nodes
+                .iter()
+                .find(|n| n.flags & NODE_SERIALIZED != 0)
+                .expect("serialized node");
+            let full = arch.documents(&serialized.path).unwrap();
+            assert!(full.len() > 2, "expected multiple objects in {kind}/things");
+
+            // header_documents decodes strictly AssetBundle (142) and MonoScript (115) objects.
+            let headers = arch.header_documents(&serialized.path).unwrap();
+            assert!(!headers.is_empty());
+            assert!(
+                headers
+                    .iter()
+                    .all(|d| d.class_id == 142 || d.class_id == 115)
+            );
+            let expected_header_ids: Vec<i64> = full
+                .iter()
+                .filter(|d| d.class_id == 142 || d.class_id == 115)
+                .map(|d| d.file_id)
+                .collect();
+            let actual_header_ids: Vec<i64> = headers.iter().map(|d| d.file_id).collect();
+            assert_eq!(actual_header_ids, expected_header_ids);
+
+            // Empty id list returns empty vec without error.
+            assert!(
+                arch.documents_for_ids(&serialized.path, &[])
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Single non-header id and multi-id subset decode exact matching documents.
+            let non_header: Vec<i64> = full
+                .iter()
+                .filter(|d| d.class_id != 142 && d.class_id != 115)
+                .take(2)
+                .map(|d| d.file_id)
+                .collect();
+            assert!(!non_header.is_empty());
+            let single = arch
+                .documents_for_ids(&serialized.path, &non_header[..1])
+                .unwrap();
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].file_id, non_header[0]);
+
+            let subset = arch
+                .documents_for_ids(&serialized.path, &non_header)
+                .unwrap();
+            let subset_ids: Vec<i64> = subset.iter().map(|d| d.file_id).collect();
+            assert_eq!(subset_ids, non_header);
+            for doc in &subset {
+                let full_doc = full.iter().find(|d| d.file_id == doc.file_id).unwrap();
+                assert_eq!(doc.class_id, full_doc.class_id);
+                assert_eq!(doc.type_name, full_doc.type_name);
             }
         }
     }

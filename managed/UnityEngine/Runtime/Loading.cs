@@ -64,6 +64,12 @@ namespace Unbound.Runtime
                             return local;
                         }
                     }
+                    if (Guid != null && Guid.StartsWith("bundle:", StringComparison.Ordinal))
+                    {
+                        local = BundleFiles.Load(Guid, reference.FileId);
+                        if (local != null) Objects[reference.FileId] = local;
+                        return local;
+                    }
                     return null;
                 }
                 // Reached through its own file's reference, a missing script's object counts as
@@ -357,13 +363,15 @@ namespace Unbound.Runtime
             }
 
             // Data.
+            YamlReader reader = null;
             foreach (var (go, doc) in gameObjects.Values)
                 go.m_Icon = file.Resolve(doc.Body.Ref("m_Icon"), typeof(Texture2D)) as Texture2D;
             foreach (var (c, doc) in components)
             {
                 try
                 {
-                    ReadComponent(c, doc.Body, file);
+                    if (c is MonoBehaviour) reader ??= new YamlReader(file);
+                    ReadComponent(c, doc.Body, file, reader);
                 }
                 catch (Exception e)
                 {
@@ -374,7 +382,8 @@ namespace Unbound.Runtime
             {
                 try
                 {
-                    ReadAsset(asset, doc, file);
+                    if (asset is ScriptableObject) reader ??= new YamlReader(file);
+                    ReadAsset(asset, doc, file, reader);
                 }
                 catch (Exception e)
                 {
@@ -412,7 +421,9 @@ namespace Unbound.Runtime
                         if (go != null && !go.m_Destroyed) go.m_Transform.InitializePoseSnapshot();
                 }
                 foreach (var (go, _) in gameObjects.Values)
-                    if (go != null) go.m_Transform.MarkChanged(deferDirty: false);
+                    if (go != null && go.m_Transform.m_Parent != null) go.m_Transform.InitializePoseSnapshot();
+                foreach (var (go, _) in gameObjects.Values)
+                    if (go != null && go.m_Transform.m_Parent == null) go.m_Transform.MarkChanged(layoutChanged: true, deferDirty: false);
             }
 
             // Attachment precedes serialized fields and may precede the Transform itself.
@@ -925,11 +936,11 @@ namespace Unbound.Runtime
             return asset;
         }
 
-        internal static void ReadComponent(Component c, YNode body, IReferenceResolver file)
+        internal static void ReadComponent(Component c, YNode body, IReferenceResolver file, YamlReader reader = null)
         {
             if (c is Behaviour b) ReadBehaviour(b, body);
             if (c is MonoBehaviour)
-                new YamlReader(file).ReadScriptObject(c, body);
+                (reader ?? new YamlReader(file)).ReadScriptObject(c, body);
             else
             {
                 c.ReadSerialized(body, file);
@@ -937,10 +948,10 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static void ReadAsset(Object asset, YDocument doc, LoadedFile file)
+        internal static void ReadAsset(Object asset, YDocument doc, LoadedFile file, YamlReader reader = null)
         {
             if (asset is ScriptableObject)
-                new YamlReader(file).ReadScriptObject(asset, doc.Body);
+                (reader ?? new YamlReader(file)).ReadScriptObject(asset, doc.Body);
             else if (AssetAdapters.TryRead(asset, doc.Body, file))
             {
                 Trace.NoteUnread(asset.GetType().Name, doc.Body);

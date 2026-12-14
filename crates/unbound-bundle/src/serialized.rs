@@ -625,6 +625,27 @@ pub fn documents_with(
     data: &[u8],
     guid_of: impl Fn(&External) -> String,
 ) -> Result<Vec<unbound_yaml::Document>> {
+    documents_with_filter(data, guid_of, |_| true)
+}
+
+/// Like [`documents_with`], but decodes only objects whose `class_id` satisfies `include_class`.
+/// Useful when opening an AssetBundle to read its `AssetBundle` header (142) and `MonoScript`
+/// entries (115) without decoding thousands of asset payloads until an asset is actually loaded.
+pub fn documents_with_filter(
+    data: &[u8],
+    guid_of: impl Fn(&External) -> String,
+    include_class: impl Fn(i32) -> bool,
+) -> Result<Vec<unbound_yaml::Document>> {
+    documents_with_object_filter(data, guid_of, |class_id, _| include_class(class_id))
+}
+
+/// Like [`documents_with`], but decodes only objects whose `(class_id, path_id)` satisfies
+/// `include_object`. Used both for header-only bundle opens and selective `LoadAsset` decoding.
+pub fn documents_with_object_filter(
+    data: &[u8],
+    guid_of: impl Fn(&External) -> String,
+    include_object: impl Fn(i32, i64) -> bool,
+) -> Result<Vec<unbound_yaml::Document>> {
     let file = SerializedFile::parse(data)?;
     let type_children: Vec<Vec<Vec<usize>>> = file
         .types
@@ -636,8 +657,11 @@ pub fn documents_with(
         .iter()
         .map(|r| children_table(&r.nodes))
         .collect();
-    let mut docs = Vec::with_capacity(file.objects.len());
+    let mut docs = Vec::new();
     for &o in &file.objects {
+        if !include_object(o.class_id, o.path_id) {
+            continue;
+        }
         let type_name = file.types[o.type_index]
             .1
             .first()

@@ -19,6 +19,7 @@ namespace UnityEngine
         internal readonly List<string> m_Files = new List<string>();
         internal readonly List<(string Name, int PreloadIndex, int PreloadSize, long Asset)> m_Container = new List<(string, int, int, long)>();
         internal readonly List<long> m_PreloadTable = new List<long>();
+        internal readonly List<bool> m_PreloadIsLocal = new List<bool>();
         internal string m_AssetFile;
         internal bool m_IsStreamedScene;
         /// <summary>The serialized <c>m_PathFlags</c>: which names find an asset (see <see cref="Lookup"/>).</summary>
@@ -287,7 +288,7 @@ namespace UnityEngine
                 // A built scene's documents load with the scene (its scripts are its shared assets').
                 bool isScene = !file.EndsWith(".sharedAssets", StringComparison.Ordinal) && file.StartsWith("BuildPlayer-", StringComparison.Ordinal);
                 if (isScene) continue;
-                var documents = BundleFiles.Documents(this, file);
+                var documents = BundleFiles.HeaderDocuments(this, file);
                 BundleFiles.RegisterScripts(file, documents);
                 BundleFiles.Register(this, file);
                 foreach (var doc in documents)
@@ -317,7 +318,10 @@ namespace UnityEngine
             m_IsStreamedScene = body.Bool("m_IsStreamedSceneAssetBundle");
             m_PathFlags = body.Get("m_PathFlags") != null ? body.Int("m_PathFlags") : PathFlagsAll;
             foreach (var p in body.Get("m_PreloadTable")?.Seq() ?? Array.Empty<YNode>())
+            {
                 m_PreloadTable.Add(p.Long("fileID"));
+                m_PreloadIsLocal.Add(string.IsNullOrEmpty(p.Str("guid")));
+            }
             foreach (var entry in body.Get("m_Container")?.Seq() ?? Array.Empty<YNode>())
             {
                 var second = entry.Get("second");
@@ -392,6 +396,19 @@ namespace UnityEngine
         public Object LoadAsset(string name) => LoadAsset(name, typeof(Object));
         public T LoadAsset<T>(string name) where T : Object => (T)LoadAsset(name, typeof(T));
 
+        void PreloadSubset((string Name, int PreloadIndex, int PreloadSize, long Asset) entry)
+        {
+            if (m_AssetFile == null || entry.Asset == 0) return;
+            var ids = new List<long>(1 + Math.Max(0, entry.PreloadSize)) { entry.Asset };
+            for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
+            {
+                long id = m_PreloadTable[i];
+                if (id != 0 && (i >= m_PreloadIsLocal.Count || m_PreloadIsLocal[i]) && !ids.Contains(id))
+                    ids.Add(id);
+            }
+            BundleFiles.LoadSubset("bundle:" + m_AssetFile, ids);
+        }
+
         public Object LoadAsset(string name, Type type)
         {
             CheckName(name);
@@ -399,6 +416,7 @@ namespace UnityEngine
             ThrowIfUnloaded();
             foreach (var entry in Lookup(name))
             {
+                PreloadSubset(entry);
                 var found = Typed(Resolve(entry.Asset), type);
                 if (found != null) return found;
                 // A sub-asset of the entry (a texture's sprite).
@@ -423,6 +441,7 @@ namespace UnityEngine
             var result = new List<Object>();
             foreach (var entry in Lookup(name))
             {
+                PreloadSubset(entry);
                 var o = Typed(Resolve(entry.Asset), type);
                 if (o != null && !result.Contains(o)) result.Add(o);
             }
@@ -762,6 +781,7 @@ namespace Unbound.Runtime
             internal string File;
             internal List<YDocument> Documents;
             internal LoadedFile Loaded;
+            internal bool FullyLoaded;
         }
 
         static readonly Dictionary<string, Entry> s_Files = new Dictionary<string, Entry>(StringComparer.Ordinal);
@@ -778,6 +798,22 @@ namespace Unbound.Runtime
             docs = Native.LoadDocuments($"bundle:{bundle.m_NativeId}/{file}");
             s_Documents[(bundle, file)] = new WeakReference<List<YDocument>>(docs);
             return docs;
+        }
+
+        /// <summary>Only the header documents (`AssetBundle` class 142 and `MonoScript` class 115)
+        /// for bundle open; falls back to full documents when a test pre-populates
+        /// <see cref="s_Documents"/> or when a host does not recognize `bundle:header:`.</summary>
+        internal static List<YDocument> HeaderDocuments(UnityEngine.AssetBundle bundle, string file)
+        {
+            if (s_Documents.TryGetValue((bundle, file), out var weak) && weak.TryGetTarget(out var docs)) return docs;
+            try
+            {
+                return Native.LoadDocuments($"bundle:header:{bundle.m_NativeId}/{file}");
+            }
+            catch (InvalidOperationException)
+            {
+                return Documents(bundle, file);
+            }
         }
 
         /// <summary>The classes the file's MonoScripts name (by assembly, namespace and class).</summary>
@@ -837,22 +873,98 @@ namespace Unbound.Runtime
         internal static void Register(UnityEngine.AssetBundle bundle, string file) =>
             s_Files["bundle:" + file] = new Entry { Bundle = bundle, File = file };
 
+        static void MergeLoaded(Entry entry, LoadedFile built)
+        {
+            if (entry.Loaded == null)
+            {
+                entry.Loaded = built;
+            }
+            else
+            {
+                foreach (var pair in built.Objects)
+                    entry.Loaded.Objects[pair.Key] = pair.Value;
+                foreach (var pair in entry.Loaded.Objects)
+                    built.Objects.TryAdd(pair.Key, pair.Value);
+            }
+            NameBuiltGraphs(entry);
+        }
+
+        /// <summary>Selectively decodes and builds only the requested local object IDs (an asset
+        /// and its preload closure) so <see cref="UnityEngine.AssetBundle.LoadAsset"/> avoids
+        /// decoding every unrelated asset in a large bundle.</summary>
+        internal static void LoadSubset(string guid, List<long> ids)
+        {
+            if (ids == null || ids.Count == 0 || !s_Files.TryGetValue(guid, out var entry) || entry.FullyLoaded) return;
+            // Pre-populated full documents (unit tests) already exist in memory.
+            if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _)) return;
+            var missing = new List<long>(ids.Count);
+            foreach (var id in ids)
+                if (id != 0 && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id)))
+                    missing.Add(id);
+            if (missing.Count == 0) return;
+            List<YDocument> docs;
+            try
+            {
+                var sb = new System.Text.StringBuilder($"bundle:ids:{entry.Bundle.m_NativeId}/{entry.File}#");
+                for (int i = 0; i < missing.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(missing[i]);
+                }
+                docs = Native.LoadDocuments(sb.ToString());
+            }
+            catch (InvalidOperationException)
+            {
+                return;
+            }
+            if (docs.Count == 0) return;
+            // Ensure every GameObject in the subset has all of its local components present (either
+            // already loaded or in this subset); otherwise let the full-file path handle it so
+            // component ownership stays complete.
+            HashSet<long> presentIds = null;
+            for (int i = 0; i < docs.Count; i++)
+            {
+                if (docs[i].ClassId != EngineTypes.GameObjectId) continue;
+                if (presentIds == null)
+                {
+                    presentIds = new HashSet<long>(docs.Count);
+                    for (int j = 0; j < docs.Count; j++) presentIds.Add(docs[j].FileId);
+                }
+                foreach (var compRef in ObjectGraphBuilder.ComponentReferences(docs[i].Body))
+                {
+                    if (!compRef.IsLocal || compRef.FileId == 0) continue;
+                    if (!presentIds.Contains(compRef.FileId) && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(compRef.FileId)))
+                        return;
+                }
+            }
+            ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+        }
+
         /// <summary>An object of a bundle file, its objects made on first use.</summary>
         internal static UnityEngine.Object Load(string guid, long fileId)
         {
             if (!s_Files.TryGetValue(guid, out var entry)) return null;
-            if (entry.Loaded == null)
+            if (entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var existing)) return existing;
+            if (!entry.FullyLoaded)
             {
+                entry.FullyLoaded = true;
                 var docs = Documents(entry.Bundle, entry.File);
-                // Named as soon as the file's objects exist, before any of them is read or a
-                // script's callback can run an effect.
-                entry.Loaded = ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f =>
+                if (entry.Loaded != null && entry.Loaded.Objects.Count > 0)
                 {
-                    entry.Loaded = f;
-                    NameBuiltGraphs(entry);
-                });
+                    var remaining = new List<YDocument>(docs.Count);
+                    foreach (var doc in docs)
+                        if (!entry.Loaded.Objects.ContainsKey(doc.FileId))
+                            remaining.Add(doc);
+                    docs = remaining;
+                }
+                if (docs.Count > 0)
+                {
+                    // Named as soon as the file's objects exist, before any of them is read or a
+                    // script's callback can run an effect.
+                    ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+                }
             }
-            return entry.Loaded.Objects.TryGetValue(fileId, out var obj) ? obj : null;
+            return entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var obj) ? obj : null;
         }
 
         /// <summary>A built VisualEffectAsset of a bundle's asset file learns the path its

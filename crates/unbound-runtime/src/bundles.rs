@@ -64,8 +64,30 @@ pub fn close(id: u64) {
 }
 
 /// The documents of a serialized file of a loaded archive, encoded for the managed side.
+/// Prefixing `key` with `header:` decodes only `AssetBundle` (142) and `MonoScript` (115)
+/// objects so opening an archive does not eagerly decode every asset payload; prefixing with
+/// `ids:` and suffixing `#id1,id2,...` decodes only those `path_id` objects.
 pub fn documents(key: &str) -> Result<Vec<u8>> {
-    let (id, file) = key
+    enum Mode {
+        Full,
+        Header,
+        Ids(Vec<i64>),
+    }
+    let (mode, rest) = if let Some(rest) = key.strip_prefix("header:") {
+        (Mode::Header, rest)
+    } else if let Some(rest) = key.strip_prefix("ids:") {
+        let (target, ids_str) = rest
+            .rsplit_once('#')
+            .context("a bundle ids key is bundle:ids:<id>/<file>#<id1>,<id2>,...")?;
+        let mut ids = Vec::new();
+        for part in ids_str.split(',').filter(|s| !s.is_empty()) {
+            ids.push(part.parse::<i64>().context("bad bundle object path_id")?);
+        }
+        (Mode::Ids(ids), target)
+    } else {
+        (Mode::Full, key)
+    };
+    let (id, file) = rest
         .split_once('/')
         .context("a bundle document key is bundle:<id>/<file>")?;
     let id: u64 = id.parse().context("a bundle id is a number")?;
@@ -75,7 +97,11 @@ pub fn documents(key: &str) -> Result<Vec<u8>> {
         .get(&id)
         .cloned()
         .with_context(|| format!("bundle {id} is not loaded"))?;
-    let docs = bundle.documents(file)?;
+    let docs = match mode {
+        Mode::Header => bundle.header_documents(file)?,
+        Mode::Ids(ids) => bundle.documents_for_ids(file, &ids)?,
+        Mode::Full => bundle.documents(file)?,
+    };
     Ok(unbound_scene::encode_documents(&docs))
 }
 
