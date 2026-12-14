@@ -35,6 +35,7 @@ namespace UnityEngine
             internal Unbound.Runtime.ShaderPassInfo m_PassInfo;
             internal int m_PassInfoLod = int.MinValue;
             internal int m_PassInfoGeneration = -1;
+            internal int m_PassInfoCacheCount = -1;
             internal sbyte m_InstancingSupport = -1;
             internal int m_InstancingSupportGen = -1;
             internal int m_InstancingSupportLod = int.MinValue;
@@ -368,6 +369,7 @@ namespace UnityEngine
         Unbound.Runtime.ShaderPassInfo m_PassInfo { get => m_State.m_PassInfo; set => m_State.m_PassInfo = value; }
         int m_PassInfoLod { get => m_State.m_PassInfoLod; set => m_State.m_PassInfoLod = value; }
         int m_PassInfoGeneration { get => m_State.m_PassInfoGeneration; set => m_State.m_PassInfoGeneration = value; }
+        int m_PassInfoCacheCount { get => m_State.m_PassInfoCacheCount; set => m_State.m_PassInfoCacheCount = value; }
         string m_PassInfoPipeline { get => m_State.m_PassInfoPipeline; set => m_State.m_PassInfoPipeline = value; }
         string m_PassInfoName { get => m_State.m_PassInfoName; set => m_State.m_PassInfoName = value; }
 
@@ -382,15 +384,20 @@ namespace UnityEngine
                 // A destroyed shader has none (Unity's null, as ShaderPassInfo.Of answered it).
                 if (this == null) return null;
                 int lod = EffectiveLOD;
+                bool nullCacheValid = m_PassInfo == null
+                    && Unbound.Runtime.ShaderPassInfo.s_CallForTests == null
+                    && Unbound.Runtime.Native.IsReady
+                    && m_PassInfoCacheCount == Unbound.Runtime.ShaderPassInfo.s_CacheCount;
                 if (m_PassInfoGeneration != Unbound.Runtime.ShaderPassInfo.s_Generation || lod != m_PassInfoLod
                     || (!ReferenceEquals(m_PassInfoPipeline, s_GlobalRenderPipeline) && !string.Equals(m_PassInfoPipeline, s_GlobalRenderPipeline, StringComparison.Ordinal))
-                    || !ReferenceEquals(m_PassInfoName, m_Name) || m_PassInfo == null)
+                    || !ReferenceEquals(m_PassInfoName, m_Name) || (m_PassInfo == null && !nullCacheValid))
                 {
                     m_PassInfo = Unbound.Runtime.ShaderPassInfo.OfName(DrawnName);
                     m_PassInfoLod = lod;
                     m_PassInfoPipeline = s_GlobalRenderPipeline;
                     m_PassInfoName = m_Name;
                     m_PassInfoGeneration = Unbound.Runtime.ShaderPassInfo.s_Generation;
+                    m_PassInfoCacheCount = Unbound.Runtime.ShaderPassInfo.s_CacheCount;
                 }
                 return m_PassInfo;
             }
@@ -947,6 +954,7 @@ namespace UnityEngine
             }
             m_PassInfo = null;
             m_PassInfoGeneration = -1;
+            m_PassInfoCacheCount = -1;
             m_SelectedQueue = null;
             m_SelectedQueueKept = false;
         }

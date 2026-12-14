@@ -357,6 +357,22 @@ namespace UnityEngine
                 return mask;
             }
 
+            long m_LastNativeRenderEpoch;
+            Camera m_LastNativeCamera;
+            ulong m_LastNativeBufferId;
+            ulong m_LastNativeMeshHandle;
+            int m_LastNativeStateVersion;
+            int m_LastNativeParticleCount;
+            ParticleSystemRenderMode m_LastNativeRenderMode;
+            ParticleSystemSortMode m_LastNativeSortMode;
+            Matrix4x4 m_LastNativeToWorld;
+            View m_LastNativeView;
+            int m_LastNativeStreamsCount;
+            int m_LastNativeTrailCount;
+            double m_LastNativeTrailTime;
+            Vector3 m_LastNativeEmitterScale;
+            bool m_LastNativeBuilt;
+
             /// <summary>Builds particle geometry straight into a reusable native Rust staging buffer
             /// and uploads it to a per-camera native mesh handle with zero managed <see cref="Mesh"/>
             /// or vertex/index array round-trips.</summary>
@@ -365,11 +381,46 @@ namespace UnityEngine
                 meshHandle = 0;
                 ulong bufferId = r.EnsureNativeMeshBuffer();
                 if (bufferId == 0) return false;
-                if (!TryBuildNativeCore(r, ps, in view, null, isStreaming: false, streamingCamera: null,
+                ulong candidateHandle = r.MeshHandleFor(camera);
+                long epoch = FrameBuilder.s_CameraRenderEpoch;
+                var toWorld = ps.SimulationToWorld();
+                var emitterScale = ps.EmitterScale();
+                if (epoch > 0
+                    && m_LastNativeRenderEpoch == epoch
+                    && ReferenceEquals(m_LastNativeCamera, camera)
+                    && m_LastNativeBufferId == bufferId
+                    && m_LastNativeMeshHandle == candidateHandle
+                    && m_LastNativeStateVersion == ps.m_ParticleStateVersion
+                    && m_LastNativeParticleCount == ps.m_Count
+                    && m_LastNativeRenderMode == r.m_RenderMode
+                    && m_LastNativeSortMode == r.m_SortMode
+                    && m_LastNativeStreamsCount == r.m_VertexStreams.Count
+                    && m_LastNativeToWorld.Equals(toWorld)
+                    && m_LastNativeEmitterScale == emitterScale
+                    && m_LastNativeView.ExactEquals(in view))
+                {
+                    if (!m_LastNativeBuilt) return false;
+                    meshHandle = candidateHandle;
+                    return true;
+                }
+                if (!TryBuildNativeCore(r, ps, in view, toWorld, isStreaming: false, streamingCamera: null,
                     nativeBufferId: bufferId, out _, out bool built))
                     return false;
+                m_LastNativeRenderEpoch = epoch;
+                m_LastNativeCamera = camera;
+                m_LastNativeBufferId = bufferId;
+                m_LastNativeMeshHandle = candidateHandle;
+                m_LastNativeStateVersion = ps.m_ParticleStateVersion;
+                m_LastNativeParticleCount = ps.m_Count;
+                m_LastNativeRenderMode = r.m_RenderMode;
+                m_LastNativeSortMode = r.m_SortMode;
+                m_LastNativeStreamsCount = r.m_VertexStreams.Count;
+                m_LastNativeToWorld = toWorld;
+                m_LastNativeEmitterScale = emitterScale;
+                m_LastNativeView = view;
+                m_LastNativeBuilt = built;
                 if (!built) return false;
-                meshHandle = r.MeshHandleFor(camera);
+                meshHandle = candidateHandle;
                 Native.UploadParticleMeshNative(meshHandle, bufferId);
                 return true;
             }
@@ -648,11 +699,46 @@ namespace UnityEngine
                 meshHandle = 0;
                 ulong bufferId = r.EnsureNativeTrailBuffer();
                 if (bufferId == 0) return false;
+                ulong candidateHandle = r.TrailMeshHandleFor(camera);
+                long epoch = FrameBuilder.s_CameraRenderEpoch;
+                var toWorld = ps.m_Trails.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld();
+                var emitterScale = ps.EmitterScale();
+                if (epoch > 0
+                    && m_LastNativeRenderEpoch == epoch
+                    && ReferenceEquals(m_LastNativeCamera, camera)
+                    && m_LastNativeBufferId == bufferId
+                    && m_LastNativeMeshHandle == candidateHandle
+                    && m_LastNativeStateVersion == ps.m_ParticleStateVersion
+                    && m_LastNativeParticleCount == ps.m_Count
+                    && m_LastNativeTrailCount == ps.m_TrailList.Count
+                    && m_LastNativeTrailTime == ps.m_TrailTime
+                    && m_LastNativeStreamsCount == (streams != null ? streams.Count : 0)
+                    && m_LastNativeToWorld.Equals(toWorld)
+                    && m_LastNativeEmitterScale == emitterScale
+                    && m_LastNativeView.ExactEquals(in view))
+                {
+                    if (!m_LastNativeBuilt) return false;
+                    meshHandle = candidateHandle;
+                    return true;
+                }
                 if (!TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: false, streamingCamera: null,
                     nativeBufferId: bufferId, out _, out bool built))
                     return false;
+                m_LastNativeRenderEpoch = epoch;
+                m_LastNativeCamera = camera;
+                m_LastNativeBufferId = bufferId;
+                m_LastNativeMeshHandle = candidateHandle;
+                m_LastNativeStateVersion = ps.m_ParticleStateVersion;
+                m_LastNativeParticleCount = ps.m_Count;
+                m_LastNativeTrailCount = ps.m_TrailList.Count;
+                m_LastNativeTrailTime = ps.m_TrailTime;
+                m_LastNativeStreamsCount = streams != null ? streams.Count : 0;
+                m_LastNativeToWorld = toWorld;
+                m_LastNativeEmitterScale = emitterScale;
+                m_LastNativeView = view;
+                m_LastNativeBuilt = built;
                 if (!built) return false;
-                meshHandle = r.TrailMeshHandleFor(camera);
+                meshHandle = candidateHandle;
                 Native.UploadParticleMeshNative(meshHandle, bufferId);
                 return true;
             }

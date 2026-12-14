@@ -7052,8 +7052,15 @@ namespace Unbound.Runtime
             finally { Destruction.ImmediateForbiddenDepth--; }
         }
 
+        /// <summary>Monotonically increasing counter bumped on each <see cref="RenderCameraCore"/>
+        /// invocation so per-camera render passes (e.g. shadow caster + main draw collection) can
+        /// safely reuse immutable frame geometry without risking staleness across repeated
+        /// <see cref="Camera.Render"/> calls in the same frame.</summary>
+        internal static long s_CameraRenderEpoch;
+
         static void RenderCameraCore(Camera camera, bool automatic, bool restoreActive)
         {
+            s_CameraRenderEpoch++;
             Unbound.Runtime.Profiling.RenderStats.BeginRender();
             using var temporaries = new CameraTemporaries();
             var previousCamera = Camera.current;

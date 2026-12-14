@@ -118,6 +118,7 @@ namespace Unbound.Runtime
         }
 
         static readonly Dictionary<(string Shader, string Pipeline), ShaderPassInfo> s_Cache = new Dictionary<(string, string), ShaderPassInfo>();
+        internal static int s_CacheCount => s_Cache.Count;
 
         /// <summary>The shader's passes under its maximum LOD (null before the renderer is up).</summary>
         internal static ShaderPassInfo Of(Shader shader) => shader?.PassInfo;
@@ -128,6 +129,7 @@ namespace Unbound.Runtime
             if (name == null) return null;
             var key = (name, Shader.globalRenderPipeline);
             if (s_Cache.TryGetValue(key, out var info)) return info;
+            if (s_CallForTests == null && !Native.IsReady) return null;
             try
             {
                 // The pipeline tag may still be in the stream.
@@ -175,6 +177,11 @@ namespace Unbound.Runtime
             }
             catch (Exception)
             {
+                // Cache failed lookups when connected to a live runtime (e.g. headless NullBackend
+                // where `shader-passes` has no renderer) so repeated draw-path queries do not throw
+                // and unwind every frame until ShaderPassInfo.InvalidateCache() runs.
+                if (s_CallForTests == null && Native.IsReady)
+                    s_Cache[key] = null;
                 return null;
             }
             s_Cache[key] = info;

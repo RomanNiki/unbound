@@ -633,13 +633,25 @@ namespace UnityEngine
             var emitter = m_GameObject.m_Transform.position;
             Vector3 min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), max = -min;
             bool any = false;
-            for (int i = 0; i < ps.m_Count; i++)
+            bool constantSize = !ps.m_Size.enabled && !ps.m_SizeBySpeed.enabled && !ps.m_Noise.enabled;
+            bool storage3DSize = ps.m_Storage3DSize;
+            var particles = ps.m_Particles;
+            int count = ps.m_Count;
+            for (int i = 0; i < count; i++)
             {
-                ref var p = ref ps.m_Particles[i];
+                ref var p = ref particles[i];
                 if (p.IsTrailCarrier) continue;
                 var w = toWorld.MultiplyPoint3x4(p.m_Position);
-                var s = ps.CurrentSize3D(ref p);
-                float baseReach = reach * LargestAxis(s);
+                float largestSize;
+                if (constantSize)
+                {
+                    largestSize = storage3DSize ? LargestAxis(p.m_StartSize) : Mathf.Abs(p.m_StartSize.x);
+                }
+                else
+                {
+                    largestSize = LargestAxis(ps.CurrentSize3D(ref p));
+                }
+                float baseReach = reach * largestSize;
                 float r = baseReach * maxScale;
                 if (speedReach > 0f)
                 {
@@ -1088,6 +1100,11 @@ namespace UnityEngine
                     Aspect = camera != null ? camera.aspect : 1f,
                 };
             }
+
+            internal bool ExactEquals(in View other) =>
+                Position == other.Position && Right == other.Right && Up == other.Up && Forward == other.Forward
+                && Orthographic == other.Orthographic && OrthographicSize == other.OrthographicSize
+                && TanHalfFov == other.TanHalfFov && Velocity == other.Velocity && Aspect == other.Aspect;
         }
 
         /// <summary>Builds the particles' vertices for one view, reusing its buffers.</summary>
