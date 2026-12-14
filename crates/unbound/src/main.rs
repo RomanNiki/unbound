@@ -245,10 +245,10 @@ enum Command {
         /// Initial editor theme (`noir`, `slate`, `classic`, `light`).
         #[arg(long, value_name = "THEME")]
         theme: Option<String>,
-        /// Write a PNG screenshot of the composed Editor window after `--frames` and exit.
+        /// Write a PNG screenshot of the Editor window (or headless offscreen frame) after `--frames` (default 5) and exit.
         #[arg(long, value_name = "FILE")]
         screenshot: Option<PathBuf>,
-        /// Run this many Editor frames, then exit (used with `--screenshot`).
+        /// Run this many Editor frames, then exit (5 with `--screenshot` by default).
         #[arg(long, value_name = "N")]
         frames: Option<u32>,
         /// Retain decoded scene documents in RAM across Edit/Play transitions for faster Play Mode
@@ -1824,6 +1824,28 @@ mod cli_tests {
                 no_prewarm: true,
                 ..
             })
+        ));
+
+        let with_headless_screenshot = Cli::try_parse_from([
+            "unbound",
+            "edit",
+            "-p",
+            "/tmp/sample",
+            "--headless",
+            "--frames",
+            "20",
+            "--screenshot",
+            "out.png",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_headless_screenshot.command,
+            Some(Command::Edit {
+                headless: true,
+                frames: Some(20),
+                screenshot: Some(ref path),
+                ..
+            }) if path == std::path::Path::new("out.png")
         ));
     }
 

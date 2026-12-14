@@ -2427,6 +2427,13 @@ pub fn launch_hub(
 }
 
 pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
+    let screenshot = edit
+        .screenshot
+        .as_deref()
+        .map(from_current_dir)
+        .transpose()?;
+    let frames = crate::edit_session::resolve_edit_frame_limit(edit.frames, screenshot.as_deref());
+
     // Open Unbound Hub when explicitly requested or when invoked without a project in a non-Unity folder.
     let should_open_hub = edit.hub
         || (!edit.headless
@@ -2435,7 +2442,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             && args.project == std::path::Path::new(".")
             && !unbound_editor_ui::launcher::is_valid_unity_project(&args.project));
     if should_open_hub {
-        return launch_hub(edit.theme, edit.screenshot, edit.frames);
+        return launch_hub(edit.theme, screenshot, frames);
     }
 
     // Redirect OS fd 1 -> stderr BEFORE any project/GPU/CoreCLR startup so `--mcp-stdio`
@@ -2555,6 +2562,11 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         if !edit.headless {
             return Err(anyhow::anyhow!("{e:#}"));
         }
+        if screenshot.is_some() {
+            return Err(anyhow::anyhow!(
+                "headless edit --screenshot requires an available GPU device: {e:#}"
+            ));
+        }
         tracing::warn!(
             "headless edit mode could not start GPU device ({e:#}); continuing without GPU screenshots"
         );
@@ -2631,7 +2643,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             headless_renderer,
             None,
         );
-        return session.run_headless_loop();
+        return session.run_headless_loop(frames, screenshot);
     }
 
     // Record opened project in Unbound Hub's recent projects store.
@@ -2703,8 +2715,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             title,
             width: width.max(1) as u32,
             height: height.max(1) as u32,
-            screenshot: edit.screenshot,
-            frames: edit.frames,
+            screenshot,
+            frames,
             snapshots: Vec::new(),
             shader_roots,
             shader_compiler: Some(shader_compiler),

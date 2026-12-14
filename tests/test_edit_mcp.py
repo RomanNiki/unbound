@@ -592,6 +592,132 @@ def check_no_project_pollution(project_dir: Path) -> None:
         )
 
 
+def run_headless_screenshot_e2e(unbound_bin: Path) -> None:
+    """Verify `unbound edit --headless` honors `--frames` and `--screenshot` and exits cleanly."""
+    temp_root = Path(tempfile.mkdtemp(prefix="unbound-headless-shot-"))
+    project_dir = temp_root / "TestProject"
+    data_dir = temp_root / "project-data"
+    shots_dir = temp_root / "shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        create_test_project(project_dir)
+
+        print("[H1/4] Testing `unbound edit --headless --size 640x360 --frames 5 --screenshot`...")
+        shot_abs = shots_dir / "edit-headless-5f.png"
+        res = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(data_dir),
+                "edit",
+                "-p",
+                str(project_dir),
+                "--headless",
+                "--no-prewarm",
+                "--size",
+                "640x360",
+                "--frames",
+                "5",
+                "--screenshot",
+                str(shot_abs),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res.returncode == 0, (
+            f"headless edit --frames 5 --screenshot failed (rc={res.returncode}):\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+        assert shot_abs.exists(), f"Expected screenshot at {shot_abs}"
+        verify_png(base64.b64encode(shot_abs.read_bytes()).decode("ascii"), 640, 360)
+        verify_png_not_all_black(shot_abs)
+        verify_png_not_uniform(shot_abs)
+
+        print("[H2/4] Testing default 5-frame capture and relative --screenshot path...")
+        res_rel = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(data_dir),
+                "edit",
+                "-p",
+                str(project_dir),
+                "--headless",
+                "--no-prewarm",
+                "--size",
+                "320x180",
+                "--screenshot",
+                "relative-default-5f.png",
+            ],
+            cwd=shots_dir,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_rel.returncode == 0, (
+            f"headless edit default-frame --screenshot failed (rc={res_rel.returncode}):\n"
+            f"STDERR:\n{res_rel.stderr}"
+        )
+        shot_rel = shots_dir / "relative-default-5f.png"
+        assert shot_rel.exists(), f"Expected relative screenshot at {shot_rel}"
+        verify_png(base64.b64encode(shot_rel.read_bytes()).decode("ascii"), 320, 180)
+        verify_png_not_all_black(shot_rel)
+
+        print("[H3/4] Testing `unbound edit --headless --frames 2` exits without hanging...")
+        res_frames = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(data_dir),
+                "edit",
+                "-p",
+                str(project_dir),
+                "--headless",
+                "--no-prewarm",
+                "--frames",
+                "2",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_frames.returncode == 0, (
+            f"headless edit --frames 2 failed (rc={res_frames.returncode}):\n"
+            f"STDERR:\n{res_frames.stderr}"
+        )
+
+        print("[H4/4] Testing control: `--frames 0 --screenshot` fails explicitly...")
+        shot_zero = shots_dir / "zero-frames.png"
+        res_zero = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(data_dir),
+                "edit",
+                "-p",
+                str(project_dir),
+                "--headless",
+                "--no-prewarm",
+                "--frames",
+                "0",
+                "--screenshot",
+                str(shot_zero),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert res_zero.returncode != 0, "Expected `--frames 0 --screenshot` to fail explicitly"
+        assert not shot_zero.exists(), "Failed screenshot must not leave an output PNG"
+        assert "no rendered frame" in res_zero.stderr.lower(), (
+            f"Expected clear error on stderr, got:\n{res_zero.stderr}"
+        )
+        check_no_project_pollution(project_dir)
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
 def run_compact_mode_e2e(unbound_bin: Path) -> int:
     """Tests default `compact` MCP Progressive Discovery mode (<=18 tools, <=14 KB,
     tool_search, tool_call, domain-consolidated facades, and batch_execute translation)."""
@@ -3169,6 +3295,7 @@ def main() -> int:
             print("Error: --unity-roundtrip requested, but Unity 6000.0.71f1 Editor not found.", file=sys.stderr)
             return 1
 
+    run_headless_screenshot_e2e(unbound_bin)
     compact_bytes = run_compact_mode_e2e(unbound_bin)
     run_e2e(unbound_bin, args.unity_roundtrip, unity_bin, compact_bytes=compact_bytes)
     return 0

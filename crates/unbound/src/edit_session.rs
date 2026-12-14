@@ -151,22 +151,43 @@ impl EditSession {
     }
 
     /// Runs the interactive headless Edit-mode main loop until `session_close`, stdin EOF,
-    /// or a game quit request.
-    pub fn run_headless_loop(mut self) -> Result<()> {
-        // Render one initial Edit frame so the GPU screen buffer and Edit camera are warm.
-        if !self.game.step_headless_frame(self.width, self.height) {
+    /// a game quit request, or the optional `max_frames` limit is reached.
+    /// When `screenshot` is provided, captures the final rendered offscreen GPU frame as a PNG
+    /// before shutting down and flushing GPU caches.
+    pub fn run_headless_loop(
+        mut self,
+        max_frames: Option<u32>,
+        screenshot: Option<PathBuf>,
+    ) -> Result<()> {
+        if screenshot.is_some() && self.headless_renderer.is_none() {
             self.finish_shutdown();
-            return Ok(());
+            anyhow::bail!(
+                "headless edit --screenshot requires an initialized offscreen GPU renderer"
+            );
         }
-        self.sync_status_from_managed();
 
-        while !self.should_quit && !self.mcp.shared().is_shutdown_requested() {
+        let mut stepped_frames: u32 = 0;
+
+        // Render one initial Edit frame so the GPU screen buffer and Edit camera are warm.
+        if max_frames != Some(0) {
+            if !self.game.step_headless_frame(self.width, self.height) {
+                self.should_quit = true;
+            } else {
+                stepped_frames = 1;
+                self.sync_status_from_managed();
+            }
+        }
+
+        while !self.should_quit
+            && !self.mcp.shared().is_shutdown_requested()
+            && max_frames.is_none_or(|limit| stepped_frames < limit)
+        {
             if self.pending.is_none() {
                 let is_playing = matches!(
                     self.mcp.shared().phase(),
                     SessionPhase::Play | SessionPhase::Paused
                 );
-                if is_playing {
+                if is_playing || max_frames.is_some() {
                     self.drain_commands();
                 } else {
                     // In idle Edit mode, block briefly for immediate <1 ms MCP response with near-zero CPU.
@@ -187,13 +208,27 @@ impl EditSession {
                 self.should_quit = true;
                 break;
             }
+            stepped_frames = stepped_frames.saturating_add(1);
 
             self.advance_pending_after_frame();
             self.sync_play_state_from_atomic();
         }
 
+        let capture_result = if let Some(path) = screenshot.as_deref() {
+            match self.headless_renderer.as_ref() {
+                Some(renderer) => {
+                    renderer.capture_png(self.width.max(1) as u32, self.height.max(1) as u32, path)
+                }
+                None => Err(anyhow::anyhow!(
+                    "headless edit --screenshot requires an initialized offscreen GPU renderer"
+                )),
+            }
+        } else {
+            Ok(())
+        };
+
         self.finish_shutdown();
-        Ok(())
+        capture_result
     }
 
     fn finish_shutdown(&mut self) {
@@ -4511,5 +4546,27 @@ mod tests {
 
         apply_prewarm_phase(&progress, SessionPhase::ShuttingDown);
         assert!(progress.is_cancelled());
+    }
+
+    #[test]
+    fn resolve_edit_frame_limit_defaults_to_five_for_screenshot_and_preserves_explicit_counts() {
+        let shot = std::path::Path::new("shot.png");
+        assert_eq!(resolve_edit_frame_limit(None, None), None);
+        assert_eq!(resolve_edit_frame_limit(None, Some(shot)), Some(5));
+        assert_eq!(resolve_edit_frame_limit(Some(20), Some(shot)), Some(20));
+        assert_eq!(resolve_edit_frame_limit(Some(10), None), Some(10));
+        assert_eq!(resolve_edit_frame_limit(Some(0), Some(shot)), Some(0));
+    }
+}
+
+/// Resolves the frame limit for `unbound edit`, defaulting to 5 frames when `--screenshot` is
+/// provided without `--frames` (matching `unbound run`).
+pub(crate) fn resolve_edit_frame_limit(
+    frames: Option<u32>,
+    screenshot: Option<&std::path::Path>,
+) -> Option<u32> {
+    match (frames, screenshot) {
+        (None, Some(_)) => Some(5),
+        (frames, _) => frames,
     }
 }

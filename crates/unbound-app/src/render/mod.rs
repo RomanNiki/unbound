@@ -1197,32 +1197,47 @@ fn present_mode(frame: &Presented, srgb: bool) -> [f32; 4] {
     ]
 }
 
+/// Creates a present blit bind group for a frame and parameters buffer.
+fn create_present_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    frame: &Presented,
+    params: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound present"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&frame.color),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: params.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 /// The present blit's bind group for a frame and parameters buffer.
 fn present_bind_group(
     presenter: &Presenter,
     frame: &Presented,
     params: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
-    presenter
-        .device
-        .create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unbound present"),
-            layout: &presenter.pipelines.blit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&frame.color),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&presenter.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
-            ],
-        })
+    create_present_bind_group(
+        &presenter.device,
+        &presenter.pipelines.blit_layout,
+        &presenter.sampler,
+        frame,
+        params,
+    )
 }
 
 /// Draws the presented frame into a pass on an output of `output` pixels: the whole output, or
@@ -1443,6 +1458,133 @@ fn write_png(image: &image::RgbaImage, path: &std::path::Path) -> anyhow::Result
         std::fs::create_dir_all(parent)?;
     }
     image.save_with_format(path, image::ImageFormat::Png)?;
+    Ok(())
+}
+
+/// Captures the latest presented offscreen frame from `captures` as a lossless PNG at `path`.
+pub(crate) fn capture_latest_png(
+    resources: &device::RenderResources,
+    captures: &WindowCaptures,
+    size: (u32, u32),
+    path: &std::path::Path,
+) -> anyhow::Result<()> {
+    captures.backend.flush();
+    let frame = captures.latest.lock().unwrap().clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no rendered frame available for headless screenshot (step at least 1 frame)"
+        )
+    })?;
+    let (width, height) = (size.0.max(1), size.1.max(1));
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = resources.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound headless capture"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let row_bytes = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = resources.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound headless capture"),
+        size: u64::from(row_bytes) * u64::from(height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let params = present_params(&resources.device);
+    resources.queue.write_buffer(
+        &params,
+        0,
+        bytemuck::cast_slice(&present_mode(&frame, format.is_srgb())),
+    );
+    let sampler = resources.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("unbound headless capture"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let mut pipelines = Pipelines::new(&resources.device, resources.pipeline_cache.clone());
+    let bind_group = create_present_bind_group(
+        &resources.device,
+        &pipelines.blit_layout,
+        &sampler,
+        &frame,
+        &params,
+    );
+    let pipeline = pipelines.blit(&resources.device, format);
+    let mut encoder = resources
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("unbound headless capture"),
+        });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("unbound headless capture"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &texture_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        draw_present(
+            &mut pass,
+            (&pipeline, &bind_group),
+            (width, height),
+            frame.size,
+            frame.fixed_game_view,
+        );
+    }
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(height),
+            },
+        },
+        extent,
+    );
+    resources.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    resources
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| anyhow::anyhow!("polling GPU device for headless screenshot failed: {e}"))?;
+    rx.recv()
+        .context("headless screenshot readback channel closed")?
+        .map_err(|e| anyhow::anyhow!("mapping headless screenshot buffer failed: {e}"))?;
+    let image = {
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            anyhow::anyhow!("reading mapped headless screenshot buffer failed: {e}")
+        })?;
+        rgba_rows(&mapped, width, height, row_bytes, format)
+    };
+    buffer.unmap();
+    let image = image?;
+    write_png(&image, path)?;
+    tracing::info!("headless screenshot written to {}", path.display());
     Ok(())
 }
 

@@ -515,12 +515,17 @@ fn publish_gpu_mobile_texture_bypass(features: wgpu::Features) {
 pub struct HeadlessRenderer {
     backend: Arc<GpuBackend>,
     resources: render::device::RenderResources,
-    _captures: render::WindowCaptures,
+    captures: render::WindowCaptures,
     #[cfg(target_os = "macos")]
     summary_logged: bool,
 }
 
 impl HeadlessRenderer {
+    /// Captures the latest rendered offscreen frame as a lossless PNG file at `path`.
+    pub fn capture_png(&self, width: u32, height: u32, path: &std::path::Path) -> Result<()> {
+        render::capture_latest_png(&self.resources, &self.captures, (width, height), path)
+    }
+
     /// Drains any queued render-thread work and flushes persistent Metal PSO binary archives and
     /// Vulkan pipeline caches to disk. Safe to call multiple times (logs the Metal summary once).
     pub fn flush_caches(&mut self) {
@@ -571,7 +576,7 @@ pub fn init_headless_renderer(
     Ok(HeadlessRenderer {
         backend: Arc::clone(backend),
         resources,
-        _captures: captures,
+        captures,
         #[cfg(target_os = "macos")]
         summary_logged: false,
     })
@@ -3453,7 +3458,7 @@ mod warp_cursor_tests {
             let headless = HeadlessRenderer {
                 backend: Arc::clone(&backend),
                 resources: resources.clone(),
-                _captures: captures,
+                captures,
                 summary_logged: false,
             };
 
