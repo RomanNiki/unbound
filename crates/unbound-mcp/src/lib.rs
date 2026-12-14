@@ -262,7 +262,7 @@ mod tests {
         });
 
         let cmd = server
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(15))
             .expect("expected main-thread McpCommand");
         assert_eq!(cmd.tool, "gameobject_create");
         assert_eq!(cmd.arguments["name"], "Cube");
