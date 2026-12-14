@@ -2122,8 +2122,15 @@ pub unsafe fn step_particles_batch_parallel(req: &NativeParticleStepBatchRequest
 
     let jobs = unsafe { std::slice::from_raw_parts(req.jobs, job_count) };
     let cfgs = unsafe { std::slice::from_raw_parts(req.cfgs, req.cfg_count as usize) };
+    let total_curves = req.curve_count as usize;
     for job in jobs {
-        if (job.cfg_index as usize) >= cfgs.len() {
+        let Some(cfg) = cfgs.get(job.cfg_index as usize) else {
+            return 0;
+        };
+        if (cfg.curve_base as usize)
+            .checked_add(CURVE_SLOTS_PER_SYSTEM)
+            .is_none_or(|end| end > total_curves)
+        {
             return 0;
         }
         if job.count > 0 && (job.particles.is_null() || job.marks.is_null()) {
@@ -2328,10 +2335,12 @@ extern "C" fn ffi_step_particles(
 }
 
 extern "C" fn ffi_step_particles_batch(request: *const NativeParticleStepBatchRequest) -> u32 {
-    if request.is_null() {
-        return 0;
-    }
-    unsafe { step_particles_batch_parallel(&*request) }
+    crate::ffi::ffi_guard!("ffi_step_particles_batch", 0, {
+        if request.is_null() {
+            return 0;
+        }
+        unsafe { step_particles_batch_parallel(&*request) }
+    })
 }
 
 #[cfg(test)]
@@ -3085,6 +3094,22 @@ mod tests {
         }
         // System 2 used RING_PAUSE_UNTIL_REPLACED + CFG_SAVE_PRE_STEP: paused particle at i=0 gets SLOT_MARK_SKIP_BIRTH.
         assert_eq!(batch_marks[2][0], SLOT_MARK_SKIP_BIRTH);
+
+        // Out-of-range or overflowing curve_base must be rejected cleanly without panicking.
+        let mut bad_cfgs = cfgs.clone();
+        bad_cfgs[0].curve_base = all_curves.len() as u32;
+        let bad_req = NativeParticleStepBatchRequest {
+            cfgs: bad_cfgs.as_ptr(),
+            ..req
+        };
+        assert_eq!(ffi_step_particles_batch(&bad_req), 0);
+
+        bad_cfgs[0].curve_base = u32::MAX;
+        let overflow_req = NativeParticleStepBatchRequest {
+            cfgs: bad_cfgs.as_ptr(),
+            ..req
+        };
+        assert_eq!(ffi_step_particles_batch(&overflow_req), 0);
         assert_eq!(batch_marks[2][1], 0);
         assert!((batch_ages[2][1] - 0.25).abs() < 1e-6);
 

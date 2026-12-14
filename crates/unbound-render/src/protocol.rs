@@ -752,11 +752,25 @@ pub mod owned {
     }
 
     const PREPACKED_POOL_BUCKETS: usize = 16;
-    const PREPACKED_POOL_MAX_PER_BUCKET: usize = 64;
     const PREPACKED_VERTEX_MIN_SHIFT: u32 = 12; // bucket 0 covers <= 4 KiB; bucket 15 covers <= 128 MiB
     const PREPACKED_INDEX_MIN_SHIFT: u32 = 10; // bucket 0 covers <= 1024 indices
     const PREPACKED_POOL_MAX_VERTEX_BYTES: usize = 4 * 1024 * 1024;
     const PREPACKED_POOL_MAX_INDICES: usize = 512 * 1024;
+
+    /// Tapered per-bucket pool limit: keep up to 64 small/medium particle buffers per bucket while
+    /// bounding static retention for large (>= 256 KiB / >= 1 MiB) buffers.
+    #[inline(always)]
+    const fn prepacked_pool_max_per_bucket(bucket: usize) -> usize {
+        if bucket >= 8 {
+            // >= 1 MiB vertex or >= 256K indices
+            4
+        } else if bucket >= 6 {
+            // >= 256 KiB vertex or >= 64K indices
+            16
+        } else {
+            64
+        }
+    }
 
     static PREPACKED_VERTEX_BUCKETS: [std::sync::Mutex<Vec<Vec<u8>>>; PREPACKED_POOL_BUCKETS] =
         [const { std::sync::Mutex::new(Vec::new()) }; PREPACKED_POOL_BUCKETS];
@@ -854,7 +868,7 @@ pub mod owned {
         {
             let b = cap_bucket(vcap, PREPACKED_VERTEX_MIN_SHIFT);
             if let Ok(mut pool) = PREPACKED_VERTEX_BUCKETS[b].lock()
-                && pool.len() < PREPACKED_POOL_MAX_PER_BUCKET
+                && pool.len() < prepacked_pool_max_per_bucket(b)
             {
                 pool.push(mesh.vertex_bytes);
             }
@@ -863,7 +877,7 @@ pub mod owned {
         if icap >= (1usize << PREPACKED_INDEX_MIN_SHIFT) && icap <= PREPACKED_POOL_MAX_INDICES {
             let b = cap_bucket(icap, PREPACKED_INDEX_MIN_SHIFT);
             if let Ok(mut pool) = PREPACKED_INDEX_BUCKETS[b].lock()
-                && pool.len() < PREPACKED_POOL_MAX_PER_BUCKET
+                && pool.len() < prepacked_pool_max_per_bucket(b)
             {
                 pool.push(mesh.indices);
             }

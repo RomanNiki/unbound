@@ -1931,16 +1931,16 @@ namespace UnityEngine
                 return false;
             float raw = m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime;
             float dt = raw * m_Main.simulationSpeed;
-            if (dt <= 0f)
+            if (!(dt > 0f) || float.IsInfinity(dt))
                 return false;
             float max = Time.maximumParticleDeltaTime;
             if (max > 0f && dt > max)
                 return false;
             float remaining = dt + m_StepRemainder;
-            if (remaining <= 1e-6f)
+            if (!(remaining > 1e-6f))
                 return false;
             float used = Mathf.Min(dt, remaining);
-            if (remaining - used > 1e-6f)
+            if (!(remaining - used <= 1e-6f))
                 return false;
             if (!CanStepParticlesNative())
                 return false;

@@ -943,5 +943,241 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void TryPrepareBatchStepRejectsNanAndInfiniteDeltaTime()
+        {
+            var go = new GameObject("NanInfBatchStepGuard");
+            float prevDt = Time.s_DeltaTime;
+            float prevUnscaled = Time.s_UnscaledDeltaTime;
+            try
+            {
+                var ps = go.AddComponent<ParticleSystem>();
+                ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                var main = ps.main;
+                main.playOnAwake = false;
+                main.startLifetime = 2f;
+                main.startSpeed = 1f;
+                main.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+                ps.Play(false);
+                ps.Emit(8);
+                Vector3 initialPos = ps.m_Particles[0].m_Position;
+
+                // NaN deltaTime must be rejected without stepping.
+                Time.s_DeltaTime = float.NaN;
+                Time.s_UnscaledDeltaTime = float.NaN;
+                Assert.False(ps.TryPrepareBatchStep(out _, out _, out _, out _));
+
+                // +Infinity deltaTime must be rejected without stepping.
+                Time.s_DeltaTime = float.PositiveInfinity;
+                Time.s_UnscaledDeltaTime = float.PositiveInfinity;
+                Assert.False(ps.TryPrepareBatchStep(out _, out _, out _, out _));
+
+                // NaN simulationSpeed must be rejected without stepping.
+                Time.s_DeltaTime = 0.016f;
+                Time.s_UnscaledDeltaTime = 0.016f;
+                main.simulationSpeed = float.NaN;
+                Assert.False(ps.TryPrepareBatchStep(out _, out _, out _, out _));
+                Assert.Equal(initialPos, ps.m_Particles[0].m_Position);
+
+                // Positive control: finite positive dt + simulationSpeed succeeds.
+                main.simulationSpeed = 1f;
+                Assert.True(ps.TryPrepareBatchStep(out float usedDt, out _, out _, out _));
+                Assert.Equal(0.016f, usedDt, 5);
+                ps.ClearBatchStepState();
+            }
+            finally
+            {
+                Time.s_DeltaTime = prevDt;
+                Time.s_UnscaledDeltaTime = prevUnscaled;
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        static int s_MockBatchCalls;
+        static int s_MockQuadJobs;
+        static int s_MockMeshJobs;
+        static int s_MockTrailJobs;
+        static ulong s_MockFirstMeshHandle;
+
+        [UnmanagedCallersOnly]
+        static uint MockBuildAndUploadParticleMeshesBatch(void* reqPtr)
+        {
+            if (reqPtr == null) return 0;
+            ref var req = ref Unsafe.AsRef<NativeParticleMeshBatchRequest>(reqPtr);
+            s_MockBatchCalls++;
+            int count = (int)req.JobCount;
+            for (int i = 0; i < count; i++)
+            {
+                ref readonly var job = ref req.Jobs[i];
+                if (i == 0) s_MockFirstMeshHandle = job.MeshHandle;
+                if (job.Kind == NativeParticleMeshBatchJob.KindQuads)
+                    s_MockQuadJobs++;
+                else if (job.Kind == NativeParticleMeshBatchJob.KindMeshes && job.SourceMeshCount > 0)
+                    s_MockMeshJobs++;
+                else if (job.Kind == NativeParticleMeshBatchJob.KindTrails && job.TrailInputCount > 0)
+                    s_MockTrailJobs++;
+
+                req.OutResults[i] = new NativeParticleMeshResult
+                {
+                    VertexCount = job.NeededVerts,
+                    IndexCount = job.NeededIndices,
+                    Center = new Vector3(1f, 2f, 3f),
+                };
+                req.OutStatus[i] = 1;
+            }
+            return 1;
+        }
+
+        [Fact]
+        public void PrepareBatchNativeHandlesQuadsMeshesTrailsZeroActiveAndMultiCameraCacheHits()
+        {
+            var objects = new System.Collections.Generic.List<GameObject>();
+            var prevOverride = Native.s_TestParticleMeshBatchOverride;
+            long prevEpoch = FrameBuilder.s_CameraRenderEpoch;
+            Mesh triMesh = null;
+            try
+            {
+                s_MockBatchCalls = 0;
+                s_MockQuadJobs = 0;
+                s_MockMeshJobs = 0;
+                s_MockTrailJobs = 0;
+                s_MockFirstMeshHandle = 0;
+
+                var mat = Material.Error;
+                triMesh = new Mesh
+                {
+                    vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                    triangles = new[] { 0, 1, 2 },
+                };
+
+                var camAGo = new GameObject("CamA");
+                objects.Add(camAGo);
+                var camA = camAGo.AddComponent<Camera>();
+                camAGo.transform.position = new Vector3(0f, 0f, -10f);
+
+                var camBGo = new GameObject("CamB");
+                objects.Add(camBGo);
+                var camB = camBGo.AddComponent<Camera>();
+                camBGo.transform.position = new Vector3(5f, 2f, -12f);
+
+                // 1. Quad particle system
+                var quadGo = new GameObject("BatchQuad");
+                objects.Add(quadGo);
+                var quadPs = quadGo.AddComponent<ParticleSystem>();
+                var quadR = quadGo.GetComponent<ParticleSystemRenderer>();
+                quadR.sharedMaterial = mat;
+                quadPs.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                quadPs.Play(false);
+                quadPs.Emit(12);
+
+                // 2. Mesh mode particle system
+                var meshGo = new GameObject("BatchMesh");
+                objects.Add(meshGo);
+                var meshPs = meshGo.AddComponent<ParticleSystem>();
+                var meshR = meshGo.GetComponent<ParticleSystemRenderer>();
+                meshR.renderMode = ParticleSystemRenderMode.Mesh;
+                meshR.mesh = triMesh;
+                meshR.sharedMaterial = mat;
+                meshPs.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                meshPs.Play(false);
+                meshPs.Emit(6);
+
+                // 3. Trail particle system
+                var trailGo = new GameObject("BatchTrail");
+                objects.Add(trailGo);
+                var trailPs = trailGo.AddComponent<ParticleSystem>();
+                var trailR = trailGo.GetComponent<ParticleSystemRenderer>();
+                trailR.sharedMaterial = mat;
+                trailR.trailMaterial = mat;
+                var tr = trailPs.trails;
+                tr.enabled = true;
+                tr.ratio = 1f;
+                tr.minVertexDistance = 0.01f;
+                var trMain = trailPs.main;
+                trMain.startSpeed = 4f;
+                trMain.startLifetime = 2f;
+                trailPs.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                trailPs.Play(false);
+                trailPs.Emit(4);
+                trailPs.Simulate(0.1f, false, false, false);
+                trailPs.Simulate(0.1f, false, false, false);
+
+                // 4. Zero-active particle system (should not dispatch a native job)
+                var emptyGo = new GameObject("BatchEmpty");
+                objects.Add(emptyGo);
+                var emptyPs = emptyGo.AddComponent<ParticleSystem>();
+                var emptyR = emptyGo.GetComponent<ParticleSystemRenderer>();
+                emptyR.sharedMaterial = mat;
+                emptyPs.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+                var visList = new System.Collections.Generic.List<uint>();
+                foreach (var r in new Renderer[] { quadR, meshR, trailR, emptyR })
+                {
+                    int slot = -1;
+                    int cap = RenderRegistry.Renderers.SlotCapacity;
+                    for (int s = 0; s < cap; s++)
+                    {
+                        if (ReferenceEquals(RenderRegistry.Renderers.SlotAt(s), r))
+                        {
+                            slot = s;
+                            break;
+                        }
+                    }
+                    Assert.True(slot >= 0, "renderer must be registered in RenderRegistry");
+                    visList.Add((uint)slot);
+                }
+                var visBuf = visList.ToArray();
+
+                var ctxA = new FrameBuilder.CameraContext
+                {
+                    Camera = camA,
+                    Position = camAGo.transform.position,
+                    Forward = Vector3.forward,
+                    View = camA.worldToCameraMatrix,
+                    Projection = camA.projectionMatrix,
+                    Orthographic = false,
+                };
+                var ctxB = new FrameBuilder.CameraContext
+                {
+                    Camera = camB,
+                    Position = camBGo.transform.position,
+                    Forward = Vector3.forward,
+                    View = camB.worldToCameraMatrix,
+                    Projection = camB.projectionMatrix,
+                    Orthographic = false,
+                };
+
+                Native.s_TestParticleMeshBatchOverride = &MockBuildAndUploadParticleMeshesBatch;
+
+                // Epoch 1, Camera A: dispatches quad (2: quadPs + trailPs main), mesh (1), trail (1).
+                FrameBuilder.s_CameraRenderEpoch = 1001;
+                ParticleSystemRenderer.PrepareBatchNative(ctxA, visBuf, visBuf.Length);
+                Assert.Equal(1, s_MockBatchCalls);
+                Assert.Equal(2, s_MockQuadJobs);
+                Assert.Equal(1, s_MockMeshJobs);
+                Assert.Equal(1, s_MockTrailJobs);
+                ulong handleCamA = s_MockFirstMeshHandle;
+                Assert.NotEqual(0UL, handleCamA);
+
+                // Same epoch + same Camera A must hit cache with 0 additional dispatches.
+                ParticleSystemRenderer.PrepareBatchNative(ctxA, visBuf, visBuf.Length);
+                Assert.Equal(1, s_MockBatchCalls);
+
+                // Different camera (Camera B) on next epoch must miss cache and use distinct per-camera mesh handle.
+                FrameBuilder.s_CameraRenderEpoch = 1002;
+                ParticleSystemRenderer.PrepareBatchNative(ctxB, visBuf, visBuf.Length);
+                Assert.Equal(2, s_MockBatchCalls);
+                Assert.NotEqual(handleCamA, s_MockFirstMeshHandle);
+            }
+            finally
+            {
+                FrameBuilder.s_CameraRenderEpoch = prevEpoch;
+                Native.s_TestParticleMeshBatchOverride = prevOverride;
+                if (triMesh != null) Object.DestroyImmediate(triMesh);
+                foreach (var go in objects)
+                    if (go != null) Object.DestroyImmediate(go);
+            }
+        }
     }
 }

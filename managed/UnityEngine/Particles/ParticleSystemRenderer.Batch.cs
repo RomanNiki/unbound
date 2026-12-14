@@ -94,10 +94,71 @@ namespace UnityEngine
             internal readonly List<Mesh> TempLiveMeshes = new List<Mesh>(4);
             internal readonly List<ParticleSystem.Trail> TempDrawTrails = new List<ParticleSystem.Trail>(32);
 
+            internal readonly struct ScratchMark
+            {
+                public readonly int JobCount, QuadCfgCount, TrailCfgCount, CurveCount, GradientCount;
+                public readonly int SpriteRectCount, StreamCount, SourceMeshCount;
+                public readonly int MeshVertCount, MeshNormCount, MeshTanCount, MeshColCount;
+                public readonly int MeshUv0Count, MeshUv1Count, MeshUv2Count, MeshUv3Count, MeshIdxCount;
+                public readonly int TrailInputCount, TrailPointCount, RibbonElemCount;
+
+                public ScratchMark(CameraBatchScratch s)
+                {
+                    JobCount = s.JobCount;
+                    QuadCfgCount = s.QuadCfgCount;
+                    TrailCfgCount = s.TrailCfgCount;
+                    CurveCount = s.CurveCount;
+                    GradientCount = s.GradientCount;
+                    SpriteRectCount = s.SpriteRectCount;
+                    StreamCount = s.StreamCount;
+                    SourceMeshCount = s.SourceMeshCount;
+                    MeshVertCount = s.MeshVertCount;
+                    MeshNormCount = s.MeshNormCount;
+                    MeshTanCount = s.MeshTanCount;
+                    MeshColCount = s.MeshColCount;
+                    MeshUv0Count = s.MeshUv0Count;
+                    MeshUv1Count = s.MeshUv1Count;
+                    MeshUv2Count = s.MeshUv2Count;
+                    MeshUv3Count = s.MeshUv3Count;
+                    MeshIdxCount = s.MeshIdxCount;
+                    TrailInputCount = s.TrailInputCount;
+                    TrailPointCount = s.TrailPointCount;
+                    RibbonElemCount = s.RibbonElemCount;
+                }
+            }
+
+            internal ScratchMark Mark() => new ScratchMark(this);
+
+            internal void Rollback(in ScratchMark m)
+            {
+                if (JobCount > m.JobCount)
+                    Array.Clear(Pending, m.JobCount, Math.Min(JobCount, Pending.Length) - m.JobCount);
+                JobCount = m.JobCount;
+                QuadCfgCount = m.QuadCfgCount;
+                TrailCfgCount = m.TrailCfgCount;
+                CurveCount = m.CurveCount;
+                GradientCount = m.GradientCount;
+                SpriteRectCount = m.SpriteRectCount;
+                StreamCount = m.StreamCount;
+                SourceMeshCount = m.SourceMeshCount;
+                MeshVertCount = m.MeshVertCount;
+                MeshNormCount = m.MeshNormCount;
+                MeshTanCount = m.MeshTanCount;
+                MeshColCount = m.MeshColCount;
+                MeshUv0Count = m.MeshUv0Count;
+                MeshUv1Count = m.MeshUv1Count;
+                MeshUv2Count = m.MeshUv2Count;
+                MeshUv3Count = m.MeshUv3Count;
+                MeshIdxCount = m.MeshIdxCount;
+                TrailInputCount = m.TrailInputCount;
+                TrailPointCount = m.TrailPointCount;
+                RibbonElemCount = m.RibbonElemCount;
+            }
+
             internal void Reset()
             {
                 if (JobCount > 0)
-                    Array.Clear(Pending, 0, JobCount);
+                    Array.Clear(Pending, 0, Math.Min(JobCount, Pending.Length));
                 JobCount = 0;
                 QuadCfgCount = 0;
                 TrailCfgCount = 0;
@@ -143,58 +204,84 @@ namespace UnityEngine
             var scratch = t_BatchScratch ??= new CameraBatchScratch();
             scratch.Reset();
 
-            var view = View.Of(context);
-            var camera = context.Camera;
-
-            var keys = ParticleNative.EnsureKeys(0);
-            int keyCount = 0;
-            var colorKeys = ParticleMeshNative.EnsureColorKeys(0);
-            int colorKeyCount = 0;
-            var alphaKeys = ParticleMeshNative.EnsureAlphaKeys(0);
-            int alphaKeyCount = 0;
-
-            for (int i = 0; i < visCount; i++)
-            {
-                var renderer = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
-                if (renderer is not ParticleSystemRenderer psr || !psr) continue;
-                var ps = psr.System;
-                if (ps == null || ps.m_DrawPending) continue;
-
-                // 1. Trails
-                if (ps.m_Trails.enabled && (ps.m_Trails.mode != ParticleSystemTrailMode.PerParticle || ps.m_TrailList.Count > 0))
-                {
-                    var trailMat = psr.trailMaterial;
-                    if (trailMat != null && !FrameBuilder.CollectingListDrops(trailMat))
-                    {
-                        TryEnqueueTrailsJob(
-                            psr, ps, in view, camera, epoch, scratch,
-                            ref keys, ref keyCount,
-                            ref colorKeys, ref colorKeyCount,
-                            ref alphaKeys, ref alphaKeyCount);
-                    }
-                }
-
-                // 2. Main particles (quads / stretched / meshes)
-                if (ps.m_Count > 0 && psr.m_RenderMode != ParticleSystemRenderMode.None)
-                {
-                    var mat = psr.m_Materials.Length > 0 ? psr.m_Materials[0] : null;
-                    if (mat == null) mat = Material.Error;
-                    if (mat != null && !FrameBuilder.CollectingListDrops(mat))
-                    {
-                        TryEnqueueMainJob(
-                            psr, ps, in view, camera, epoch, scratch,
-                            ref keys, ref keyCount,
-                            ref colorKeys, ref colorKeyCount,
-                            ref alphaKeys, ref alphaKeyCount);
-                    }
-                }
-            }
-
-            int jobCount = scratch.JobCount;
-            if (jobCount == 0) return;
-
             try
             {
+                var view = View.Of(context);
+                var camera = context.Camera;
+
+                var keys = ParticleNative.EnsureKeys(0);
+                int keyCount = 0;
+                var colorKeys = ParticleMeshNative.EnsureColorKeys(0);
+                int colorKeyCount = 0;
+                var alphaKeys = ParticleMeshNative.EnsureAlphaKeys(0);
+                int alphaKeyCount = 0;
+
+                for (int i = 0; i < visCount; i++)
+                {
+                    var renderer = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
+                    if (renderer is not ParticleSystemRenderer psr || !psr) continue;
+                    var ps = psr.System;
+                    if (ps == null || ps.m_DrawPending) continue;
+
+                    // 1. Trails
+                    if (ps.m_Trails.enabled && (ps.m_Trails.mode != ParticleSystemTrailMode.PerParticle || ps.m_TrailList.Count > 0))
+                    {
+                        var mark = scratch.Mark();
+                        int savedKeys = keyCount, savedCk = colorKeyCount, savedAk = alphaKeyCount;
+                        try
+                        {
+                            var trailMat = psr.trailMaterial;
+                            if (trailMat != null && !FrameBuilder.CollectingListDrops(trailMat))
+                            {
+                                TryEnqueueTrailsJob(
+                                    psr, ps, in view, camera, epoch, scratch,
+                                    ref keys, ref keyCount,
+                                    ref colorKeys, ref colorKeyCount,
+                                    ref alphaKeys, ref alphaKeyCount);
+                            }
+                        }
+                        catch (Exception e)
+                        {
+                            scratch.Rollback(in mark);
+                            keyCount = savedKeys;
+                            colorKeyCount = savedCk;
+                            alphaKeyCount = savedAk;
+                            Debug.LogException(e, psr);
+                        }
+                    }
+
+                    // 2. Main particles (quads / stretched / meshes)
+                    if (ps.m_Count > 0 && psr.m_RenderMode != ParticleSystemRenderMode.None)
+                    {
+                        var mark = scratch.Mark();
+                        int savedKeys = keyCount, savedCk = colorKeyCount, savedAk = alphaKeyCount;
+                        try
+                        {
+                            var mat = psr.m_Materials.Length > 0 ? psr.m_Materials[0] : null;
+                            if (mat == null) mat = Material.Error;
+                            if (mat != null && !FrameBuilder.CollectingListDrops(mat))
+                            {
+                                TryEnqueueMainJob(
+                                    psr, ps, in view, camera, epoch, scratch,
+                                    ref keys, ref keyCount,
+                                    ref colorKeys, ref colorKeyCount,
+                                    ref alphaKeys, ref alphaKeyCount);
+                            }
+                        }
+                        catch (Exception e)
+                        {
+                            scratch.Rollback(in mark);
+                            keyCount = savedKeys;
+                            colorKeyCount = savedCk;
+                            alphaKeyCount = savedAk;
+                            Debug.LogException(e, psr);
+                        }
+                    }
+                }
+
+                int jobCount = scratch.JobCount;
+                if (jobCount == 0) return;
+
                 // Flush any pending command stream referencing a mesh handle we are about to overwrite.
                 for (int j = 0; j < jobCount; j++)
                     GfxStream.FlushForMesh(scratch.Jobs[j].MeshHandle);

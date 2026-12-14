@@ -2739,3 +2739,208 @@ fn selection_outline_renders_primary_and_child_on_single_sample_and_msaa_and_ski
         .into(),
     );
 }
+
+#[test]
+fn prepacked_mesh_in_place_direct_staging_handles_updates_and_budget_fallback() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound-prepacked-direct-stage-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("VertexColor.shader"),
+        r#"Shader "Tests/PrepackedVertexColor" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+        struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; };
+        v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.color = v.color; return o; }
+        float4 frag(v2f i) : SV_Target { return i.color; }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    let shader_settings = unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let mesh_h = 9701u64;
+    let mat_h = 9702u64;
+    let rt_h = 9703u64;
+
+    let make_tri = |rgba: [u8; 4]| {
+        let positions = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+        let colors = [rgba; 3];
+        let indices = [0i32, 1, 2];
+        owned::pack_particle_mesh_soa(&positions, &[], &[], &colors, [&[]; 8], &indices, 3)
+    };
+
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/PrepackedVertexColor".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    // 1. Initial upload creates GpuMesh buffers.
+    renderer.apply(Upload::UploadMeshPrepacked(
+        mesh_h,
+        make_tri([255, 0, 0, 255]),
+    ));
+    let (v_buf_initial, i_buf_initial) = {
+        let m = renderer.resources.meshes.get(&mesh_h).expect("mesh exists");
+        (m.vertex.clone(), m.index.clone())
+    };
+
+    // 2. Steady-state in-place batch update twice to the SAME handle: must reuse existing GPU
+    //    buffers, track targets in `pre_stage_direct_targets`, and draw the LAST color (green).
+    renderer.apply(Upload::UploadMeshPrepackedBatch(vec![
+        (mesh_h, make_tri([0, 0, 255, 255])),
+        (mesh_h, make_tri([0, 255, 0, 255])),
+    ]));
+    {
+        let m = renderer.resources.meshes.get(&mesh_h).expect("mesh exists");
+        assert_eq!(
+            m.vertex, v_buf_initial,
+            "steady-state direct update must reuse vertex buffer"
+        );
+        assert_eq!(
+            m.index, i_buf_initial,
+            "steady-state direct update must reuse index buffer"
+        );
+        assert!(
+            renderer
+                .batch
+                .pre_stage_direct_targets
+                .contains(&v_buf_initial),
+            "in-place direct staging must track vertex buffer target"
+        );
+    }
+
+    let draw_and_read = |renderer: &mut UnityRenderer| -> [u8; 4] {
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: rt_h,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: 1,
+                    color: [0.0, 0.0, 0.0, 0.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::Camera {
+                    view: IDENTITY,
+                    projection: IDENTITY,
+                    clip_planes: Some([0.1, 100.0]),
+                    flags: 0,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: mesh_h,
+                    submesh: 0,
+                    material: mat_h,
+                    pass: -1,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    properties: commands::ArenaRange::EMPTY,
+                    flip_winding: false,
+                    raw_winding: false,
+                    tint: commands::DrawTint::None,
+                }),
+            ]
+            .into(),
+        );
+        let px = renderer
+            .read_pixels(rt_h, [4, 4, 1, 1], false)
+            .expect("read back pixel");
+        [px[0], px[1], px[2], px[3]]
+    };
+
+    assert_eq!(
+        draw_and_read(&mut renderer),
+        [0, 255, 0, 255],
+        "repeated in-place direct update to the same mesh handle must render the latest payload"
+    );
+    assert!(
+        renderer.batch.pre_stage_direct_targets.is_empty(),
+        "execute must clear pre_stage_direct_targets"
+    );
+
+    // 3. Staging-budget exhaustion fallback: push staged byte accounting to MAX_STAGING_BATCH_BYTES
+    //    so direct in-place staging declines and falls back cleanly to queue write_buffer.
+    renderer.batch.pre_stage_direct_bytes = super::uploads::MAX_STAGING_BATCH_BYTES;
+    renderer.apply(Upload::UploadMeshPrepacked(
+        mesh_h,
+        make_tri([0, 0, 255, 255]),
+    ));
+    renderer.batch.pre_stage_direct_bytes = 0;
+    assert_eq!(
+        draw_and_read(&mut renderer),
+        [0, 0, 255, 255],
+        "staging-budget fallback must still upload and render the updated mesh"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

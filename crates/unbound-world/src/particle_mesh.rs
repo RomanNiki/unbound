@@ -4274,6 +4274,7 @@ fn build_trails_impl(
     alpha_keys: &[NativeGradientAlphaKey],
     streams: &[u8],
     outputs: &NativeParticleMeshOutputs,
+    allow_inner_parallel: bool,
 ) -> Option<NativeParticleMeshResult> {
     let measured = (cfg.flags & TRAIL_FLAG_MEASURED) != 0;
     let v_cap = outputs.vertex_capacity as usize;
@@ -4282,7 +4283,8 @@ fn build_trails_impl(
     // For measured PerParticle trails (`!ribbon`), every non-empty trail produces an exact
     // `n_pts = point_count + 1` points (`2 * n_pts` vertices, `6 * (n_pts - 1)` indices), so
     // disjoint output offsets can be precomputed in O(trails.len()) and fanned out across cores.
-    let can_parallel = measured
+    let can_parallel = allow_inner_parallel
+        && measured
         && trails.len() >= PARALLEL_TRAIL_MIN_TRAILS
         && !outputs.positions.is_null()
         && !outputs.indices.is_null()
@@ -4558,6 +4560,59 @@ extern "C" fn ffi_build_quads(
     outputs: *const NativeParticleMeshOutputs,
     out_result: *mut NativeParticleMeshResult,
 ) -> u32 {
+    build_quads_raw(
+        particles,
+        count,
+        config,
+        curves,
+        curve_count,
+        keys,
+        key_count,
+        gradients,
+        gradient_count,
+        color_keys,
+        color_key_count,
+        alpha_keys,
+        alpha_key_count,
+        sprite_rects,
+        sprite_rect_count,
+        streams,
+        custom1,
+        custom1_len,
+        custom2,
+        custom2_len,
+        outputs,
+        out_result,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_quads_raw(
+    particles: *const NativeParticle,
+    count: u32,
+    config: *const NativeParticleBuildConfig,
+    curves: *const NativeCurve,
+    curve_count: u32,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    gradients: *const NativeGradient,
+    gradient_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    sprite_rects: *const [f32; 4],
+    sprite_rect_count: u32,
+    streams: *const u8,
+    custom1: *const [f32; 4],
+    custom1_len: u32,
+    custom2: *const [f32; 4],
+    custom2_len: u32,
+    outputs: *const NativeParticleMeshOutputs,
+    out_result: *mut NativeParticleMeshResult,
+    allow_inner_parallel: bool,
+) -> u32 {
     if out_result.is_null() {
         return 0;
     }
@@ -4666,7 +4721,7 @@ extern "C" fn ffi_build_quads(
         }
 
         let pre = QuadPrecomputed::of(cfg);
-        let (min_pt, max_pt) = if drawn >= PARALLEL_QUAD_THRESHOLD {
+        let (min_pt, max_pt) = if allow_inner_parallel && drawn >= PARALLEL_QUAD_THRESHOLD {
             let sync_out = SyncOutputs(*out);
             let order_slice = order.as_slice();
             let chunks = drawn.div_ceil(QUAD_CHUNK_SIZE);
@@ -4760,6 +4815,63 @@ extern "C" fn ffi_build_meshes(
     source_mesh_count: u32,
     outputs: *const NativeParticleMeshOutputs,
     out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    build_meshes_raw(
+        particles,
+        count,
+        config,
+        curves,
+        curve_count,
+        keys,
+        key_count,
+        gradients,
+        gradient_count,
+        color_keys,
+        color_key_count,
+        alpha_keys,
+        alpha_key_count,
+        sprite_rects,
+        sprite_rect_count,
+        streams,
+        custom1,
+        custom1_len,
+        custom2,
+        custom2_len,
+        source_meshes,
+        source_mesh_count,
+        outputs,
+        out_result,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_meshes_raw(
+    particles: *const NativeParticle,
+    count: u32,
+    config: *const NativeParticleBuildConfig,
+    curves: *const NativeCurve,
+    curve_count: u32,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    gradients: *const NativeGradient,
+    gradient_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    sprite_rects: *const [f32; 4],
+    sprite_rect_count: u32,
+    streams: *const u8,
+    custom1: *const [f32; 4],
+    custom1_len: u32,
+    custom2: *const [f32; 4],
+    custom2_len: u32,
+    source_meshes: *const NativeSourceMesh,
+    source_mesh_count: u32,
+    outputs: *const NativeParticleMeshOutputs,
+    out_result: *mut NativeParticleMeshResult,
+    allow_inner_parallel: bool,
 ) -> u32 {
     if out_result.is_null() {
         return 0;
@@ -4912,7 +5024,10 @@ extern "C" fn ffi_build_meshes(
             return false;
         }
 
-        let (min_pt, max_pt) = if total_verts >= PARALLEL_MESH_VERTEX_THRESHOLD && drawn >= 2 {
+        let (min_pt, max_pt) = if allow_inner_parallel
+            && total_verts >= PARALLEL_MESH_VERTEX_THRESHOLD
+            && drawn >= 2
+        {
             let sync_out = SyncOutputs(*out);
             let sync_meshes = SyncPtr(meshes_slice.as_ptr());
             let order_slice = order.as_slice();
@@ -5034,6 +5149,53 @@ extern "C" fn ffi_build_trails(
     outputs: *const NativeParticleMeshOutputs,
     out_result: *mut NativeParticleMeshResult,
 ) -> u32 {
+    build_trails_raw(
+        trails,
+        trail_count,
+        points,
+        point_count,
+        times,
+        time_count,
+        ribbon_widths,
+        ribbon_colors,
+        ribbon_elem_count,
+        config,
+        keys,
+        key_count,
+        color_keys,
+        color_key_count,
+        alpha_keys,
+        alpha_key_count,
+        streams,
+        outputs,
+        out_result,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_trails_raw(
+    trails: *const NativeTrailInput,
+    trail_count: u32,
+    points: *const [f32; 3],
+    point_count: u32,
+    times: *const f32,
+    time_count: u32,
+    ribbon_widths: *const f32,
+    ribbon_colors: *const [u8; 4],
+    ribbon_elem_count: u32,
+    config: *const NativeTrailBuildConfig,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    streams: *const u8,
+    outputs: *const NativeParticleMeshOutputs,
+    out_result: *mut NativeParticleMeshResult,
+    allow_inner_parallel: bool,
+) -> u32 {
     if out_result.is_null() {
         return 0;
     }
@@ -5103,6 +5265,7 @@ extern "C" fn ffi_build_trails(
         ak_slice,
         stream_slice,
         out,
+        allow_inner_parallel,
     ) else {
         return 0;
     };
@@ -5729,7 +5892,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
     let sync_slots = SyncSlots(slots.as_mut_ptr());
     let pack_ref = &pack_job;
 
-    let run_one = |job_idx: usize| {
+    let run_one = |job_idx: usize, allow_inner_parallel: bool| {
         let req = unsafe { &*sync_req.get() };
         let job = unsafe { &*req.jobs.add(job_idx) };
         let mut res = NativeParticleMeshResult::default();
@@ -5767,7 +5930,10 @@ pub unsafe fn build_batch_parallel<T: Send>(
 
             if job_stream_count > 0
                 && (req.streams.is_null()
-                    || job.stream_offset.saturating_add(job_stream_count) > req.stream_count)
+                    || job
+                        .stream_offset
+                        .checked_add(job_stream_count)
+                        .is_none_or(|end| end > req.stream_count))
             {
                 return None;
             }
@@ -5791,11 +5957,18 @@ pub unsafe fn build_batch_parallel<T: Send>(
                 BATCH_JOB_QUADS => {
                     if req.curves.is_null()
                         || req.gradients.is_null()
-                        || job.curve_offset.saturating_add(job.curve_count) > req.curve_count
-                        || job.gradient_offset.saturating_add(job.gradient_count)
-                            > req.gradient_count
-                        || job.sprite_rect_offset.saturating_add(job.sprite_rect_count)
-                            > req.sprite_rect_count
+                        || job
+                            .curve_offset
+                            .checked_add(job.curve_count)
+                            .is_none_or(|end| end > req.curve_count)
+                        || job
+                            .gradient_offset
+                            .checked_add(job.gradient_count)
+                            .is_none_or(|end| end > req.gradient_count)
+                        || job
+                            .sprite_rect_offset
+                            .checked_add(job.sprite_rect_count)
+                            .is_none_or(|end| end > req.sprite_rect_count)
                     {
                         0
                     } else {
@@ -5808,7 +5981,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
                             } else {
                                 unsafe { req.sprite_rects.add(job.sprite_rect_offset as usize) }
                             };
-                        ffi_build_quads(
+                        build_quads_raw(
                             job.particles,
                             job.particle_count,
                             cfg_ptr,
@@ -5831,6 +6004,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
                             job.custom2_len,
                             &outputs,
                             &mut res,
+                            allow_inner_parallel,
                         )
                     }
                 }
@@ -5838,13 +6012,22 @@ pub unsafe fn build_batch_parallel<T: Send>(
                     if req.curves.is_null()
                         || req.gradients.is_null()
                         || req.source_meshes.is_null()
-                        || job.curve_offset.saturating_add(job.curve_count) > req.curve_count
-                        || job.gradient_offset.saturating_add(job.gradient_count)
-                            > req.gradient_count
-                        || job.sprite_rect_offset.saturating_add(job.sprite_rect_count)
-                            > req.sprite_rect_count
-                        || job.source_mesh_offset.saturating_add(job.source_mesh_count)
-                            > req.source_mesh_count
+                        || job
+                            .curve_offset
+                            .checked_add(job.curve_count)
+                            .is_none_or(|end| end > req.curve_count)
+                        || job
+                            .gradient_offset
+                            .checked_add(job.gradient_count)
+                            .is_none_or(|end| end > req.gradient_count)
+                        || job
+                            .sprite_rect_offset
+                            .checked_add(job.sprite_rect_count)
+                            .is_none_or(|end| end > req.sprite_rect_count)
+                        || job
+                            .source_mesh_offset
+                            .checked_add(job.source_mesh_count)
+                            .is_none_or(|end| end > req.source_mesh_count)
                     {
                         0
                     } else {
@@ -5859,7 +6042,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
                             };
                         let sm_ptr =
                             unsafe { req.source_meshes.add(job.source_mesh_offset as usize) };
-                        ffi_build_meshes(
+                        build_meshes_raw(
                             job.particles,
                             job.particle_count,
                             cfg_ptr,
@@ -5884,20 +6067,23 @@ pub unsafe fn build_batch_parallel<T: Send>(
                             job.source_mesh_count,
                             &outputs,
                             &mut res,
+                            allow_inner_parallel,
                         )
                     }
                 }
                 BATCH_JOB_TRAILS => {
                     if req.trail_inputs.is_null()
-                        || job.trail_input_offset.saturating_add(job.trail_input_count)
-                            > req.trail_input_count
+                        || job
+                            .trail_input_offset
+                            .checked_add(job.trail_input_count)
+                            .is_none_or(|end| end > req.trail_input_count)
                     {
                         0
                     } else {
                         let cfg_ptr = unsafe { req.trail_cfgs.add(job.cfg_index as usize) };
                         let ti_ptr =
                             unsafe { req.trail_inputs.add(job.trail_input_offset as usize) };
-                        ffi_build_trails(
+                        build_trails_raw(
                             ti_ptr,
                             job.trail_input_count,
                             req.trail_points,
@@ -5917,6 +6103,7 @@ pub unsafe fn build_batch_parallel<T: Send>(
                             streams_ptr,
                             &outputs,
                             &mut res,
+                            allow_inner_parallel,
                         )
                     }
                 }
@@ -5946,19 +6133,29 @@ pub unsafe fn build_batch_parallel<T: Send>(
     };
 
     if job_count == 1 {
-        run_one(0);
+        run_one(0, true);
     } else {
         // Schedule heaviest jobs (by needed vertex count) first so long mesh/trail jobs overlap
-        // cleanly with smaller quad jobs across worker cores.
+        // cleanly with smaller quad jobs across worker cores. Take the scratch `Vec` out before
+        // `parallel_for` so no `RefCell` borrow is held across work-stealing execution.
+        let mut order = BATCH_DISPATCH_ORDER.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        });
+        order.clear();
+        order.extend(0..job_count);
+        order.sort_unstable_by(|&a, &b| jobs[b].needed_verts.cmp(&jobs[a].needed_verts));
+        let order_slice = order.as_slice();
+        unbound_jobs::parallel_for(job_count, |dispatch_idx| {
+            run_one(order_slice[dispatch_idx], false);
+        });
         BATCH_DISPATCH_ORDER.with(|cell| {
-            let mut order = cell.borrow_mut();
-            order.clear();
-            order.extend(0..job_count);
-            order.sort_unstable_by(|&a, &b| jobs[b].needed_verts.cmp(&jobs[a].needed_verts));
-            let order_slice = order.as_slice();
-            unbound_jobs::parallel_for(job_count, |dispatch_idx| {
-                run_one(order_slice[dispatch_idx]);
-            });
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && order.capacity() > slot.capacity()
+            {
+                *slot = order;
+            }
         });
     }
 
@@ -7096,6 +7293,7 @@ mod tests {
             &alpha_keys,
             &streams,
             &par_out,
+            true,
         )
         .expect("parallel trails build");
 
@@ -7606,5 +7804,425 @@ mod tests {
         let mut bad_req = req;
         bad_req.struct_size = 0;
         assert!(unsafe { build_batch_parallel(&bad_req, |_, _, _| Some(())) }.is_none());
+    }
+
+    #[test]
+    fn parallel_batch_covers_meshes_mixed_streams_and_large_quad_counts() {
+        let make_particle = |i: usize| NativeParticle {
+            position: [(i % 25) as f32 * 0.4, (i / 25) as f32 * 0.3, 1.0],
+            velocity: [0.2, 1.0, 0.0],
+            start_size: [0.5, 0.5, 0.5],
+            start_color: [(i as u8).wrapping_mul(17), 180, 90, 255],
+            random_seed: (i as u32 + 1).wrapping_mul(2654435761),
+            lifetime: 0.75,
+            start_lifetime: 1.0,
+            age_percent: 0.25,
+            inv_start_lifetime: 1.0,
+            ..Default::default()
+        };
+
+        // Job 0: large quad system (>= PARALLEL_QUAD_THRESHOLD) with full normals+tangents+colors+UV0+UV1
+        let large_count = PARALLEL_QUAD_THRESHOLD + 88;
+        let large_particles: Vec<NativeParticle> = (0..large_count).map(make_particle).collect();
+        // Job 1: Mesh mode system with source mesh (normals + tangents + UV0 + UV1)
+        let mesh_particles: Vec<NativeParticle> = (0..12).map(make_particle).collect();
+        // Job 2: minimal quad system (positions + colors + UV0 only — no normals/tangents/UV1)
+        let min_particles: Vec<NativeParticle> = (0..10).map(make_particle).collect();
+
+        let src_verts = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let src_norms = [[0.0f32, 0.0, 1.0]; 3];
+        let src_tans = [[1.0f32, 0.0, 0.0, 1.0]; 3];
+        let src_cols = [[255u8, 255, 255, 255]; 3];
+        let src_uv0 = [
+            [0.0f32, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ];
+        let src_uv1 = [
+            [0.25f32, 0.25, 0.0, 0.0],
+            [0.75, 0.25, 0.0, 0.0],
+            [0.25, 0.75, 0.0, 0.0],
+        ];
+        let src_idx = [0i32, 1, 2];
+        let source_meshes = [NativeSourceMesh {
+            vertices: src_verts.as_ptr(),
+            normals: src_norms.as_ptr(),
+            tangents: src_tans.as_ptr(),
+            colors: src_cols.as_ptr(),
+            uvs: [
+                src_uv0.as_ptr(),
+                src_uv1.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ],
+            uv_lens: [3, 3, 0, 0],
+            indices: src_idx.as_ptr(),
+            vertex_count: 3,
+            normal_count: 3,
+            tangent_count: 3,
+            color_count: 3,
+            index_count: 3,
+            bounds_size: [1.0, 1.0, 0.0],
+        }];
+
+        // Stream sets:
+        // [0..6]: Pos, Normal, Tangent, Color, UV, UV2 (full)
+        // [6..9]: Pos, Color, UV (minimal)
+        let streams = [
+            STREAM_POSITION,
+            STREAM_NORMAL,
+            STREAM_TANGENT,
+            STREAM_COLOR,
+            STREAM_UV,
+            STREAM_UV2,
+            STREAM_POSITION,
+            STREAM_COLOR,
+            STREAM_UV,
+        ];
+        let curves = vec![NativeCurve::default(); MESH_CURVE_SLOTS * 3];
+        let gradients = vec![NativeGradient::default(); MESH_GRADIENT_SLOTS * 3];
+
+        let cfg_large_quad = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_TANGENTS
+                | BUILD_FLAG_STREAM_COLORS,
+            render_mode: RENDER_MODE_BILLBOARD,
+            stream_count: 6,
+            uv_channel_count: 2,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            max_particle_size: 1.0,
+            normal_direction: 1.0,
+            view: default_view(),
+            ..Default::default()
+        };
+        let cfg_mesh = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_TANGENTS
+                | BUILD_FLAG_STREAM_COLORS
+                | BUILD_FLAG_MESH_UV1,
+            render_mode: RENDER_MODE_MESH,
+            stream_count: 6,
+            uv_channel_count: 2,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            max_particle_size: 1.0,
+            normal_direction: 1.0,
+            renderer_mesh_count: 1,
+            view: default_view(),
+            ..Default::default()
+        };
+        let cfg_min_quad = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED | BUILD_FLAG_STREAM_COLORS | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_BILLBOARD,
+            stream_count: 3,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            max_particle_size: 1.0,
+            normal_direction: 1.0,
+            view: default_view(),
+            ..Default::default()
+        };
+
+        // Single-system references
+        let mut ref_large_buf = NativeParticleMeshBuffer::new();
+        let ref_large_out =
+            ref_large_buf.prepare(large_count * 4, large_count * 6, true, true, true, 0b11);
+        let mut ref_large_res = NativeParticleMeshResult::default();
+        assert_eq!(
+            ffi_build_quads(
+                large_particles.as_ptr(),
+                large_particles.len() as u32,
+                &cfg_large_quad,
+                curves.as_ptr(),
+                MESH_CURVE_SLOTS as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                MESH_GRADIENT_SLOTS as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                streams.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &ref_large_out,
+                &mut ref_large_res,
+            ),
+            1
+        );
+        ref_large_buf.vertex_count = ref_large_res.vertex_count as usize;
+        ref_large_buf.index_count = ref_large_res.index_count as usize;
+
+        let mut ref_mesh_buf = NativeParticleMeshBuffer::new();
+        let ref_mesh_out = ref_mesh_buf.prepare(
+            mesh_particles.len() * 3,
+            mesh_particles.len() * 3,
+            true,
+            true,
+            true,
+            0b11,
+        );
+        let mut ref_mesh_res = NativeParticleMeshResult::default();
+        assert_eq!(
+            ffi_build_meshes(
+                mesh_particles.as_ptr(),
+                mesh_particles.len() as u32,
+                &cfg_mesh,
+                curves.as_ptr(),
+                MESH_CURVE_SLOTS as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                MESH_GRADIENT_SLOTS as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                streams.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                source_meshes.as_ptr(),
+                1,
+                &ref_mesh_out,
+                &mut ref_mesh_res,
+            ),
+            1
+        );
+        ref_mesh_buf.vertex_count = ref_mesh_res.vertex_count as usize;
+        ref_mesh_buf.index_count = ref_mesh_res.index_count as usize;
+
+        let quad_cfgs = [cfg_large_quad, cfg_mesh, cfg_min_quad];
+        // Include an extra job (idx 3) with u32::MAX curve_offset to prove checked_add rejects overflow cleanly.
+        let jobs = [
+            NativeParticleMeshBatchJob {
+                mesh_handle: 201,
+                particles: large_particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: large_particles.len() as u32,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: (large_count * 4) as u32,
+                needed_indices: (large_count * 6) as u32,
+                cfg_index: 0,
+                curve_offset: 0,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: 0,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 0,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 0b11,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            NativeParticleMeshBatchJob {
+                mesh_handle: 202,
+                particles: mesh_particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: mesh_particles.len() as u32,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: (mesh_particles.len() * 3) as u32,
+                needed_indices: (mesh_particles.len() * 3) as u32,
+                cfg_index: 1,
+                curve_offset: MESH_CURVE_SLOTS as u32,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: MESH_GRADIENT_SLOTS as u32,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 0,
+                source_mesh_offset: 0,
+                source_mesh_count: 1,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_MESHES,
+                uv_channel_mask: 0b11,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            NativeParticleMeshBatchJob {
+                mesh_handle: 203,
+                particles: min_particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: min_particles.len() as u32,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: (min_particles.len() * 4) as u32,
+                needed_indices: (min_particles.len() * 6) as u32,
+                cfg_index: 2,
+                curve_offset: (MESH_CURVE_SLOTS * 2) as u32,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: (MESH_GRADIENT_SLOTS * 2) as u32,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 6,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 0b01,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            NativeParticleMeshBatchJob {
+                mesh_handle: 204,
+                particles: min_particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: min_particles.len() as u32,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: (min_particles.len() * 4) as u32,
+                needed_indices: (min_particles.len() * 6) as u32,
+                cfg_index: 2,
+                curve_offset: u32::MAX,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: 0,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 6,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 0b01,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        ];
+
+        let mut out_results = [NativeParticleMeshResult::default(); 4];
+        let mut out_status = [0u8; 4];
+        let req = NativeParticleMeshBatchRequest {
+            struct_size: size_of::<NativeParticleMeshBatchRequest>() as u32,
+            job_size: size_of::<NativeParticleMeshBatchJob>() as u32,
+            jobs: jobs.as_ptr(),
+            job_count: jobs.len() as u32,
+            quad_cfg_count: quad_cfgs.len() as u32,
+            quad_cfgs: quad_cfgs.as_ptr(),
+            trail_cfgs: std::ptr::null(),
+            trail_cfg_count: 0,
+            curve_count: curves.len() as u32,
+            curves: curves.as_ptr(),
+            keys: std::ptr::null(),
+            key_count: 0,
+            gradient_count: gradients.len() as u32,
+            gradients: gradients.as_ptr(),
+            color_keys: std::ptr::null(),
+            color_key_count: 0,
+            alpha_key_count: 0,
+            alpha_keys: std::ptr::null(),
+            sprite_rects: std::ptr::null(),
+            sprite_rect_count: 0,
+            stream_count: streams.len() as u32,
+            streams: streams.as_ptr(),
+            source_meshes: source_meshes.as_ptr(),
+            source_mesh_count: source_meshes.len() as u32,
+            trail_input_count: 0,
+            trail_inputs: std::ptr::null(),
+            trail_points: std::ptr::null(),
+            trail_point_count: 0,
+            trail_time_count: 0,
+            trail_times: std::ptr::null(),
+            ribbon_widths: std::ptr::null(),
+            ribbon_colors: std::ptr::null(),
+            ribbon_elem_count: 0,
+            _pad: 0,
+            out_results: out_results.as_mut_ptr(),
+            out_status: out_status.as_mut_ptr(),
+        };
+
+        let packed = unsafe {
+            build_batch_parallel(&req, |_, _, snap| {
+                Some((
+                    snap.positions.to_vec(),
+                    snap.normals.to_vec(),
+                    snap.tangents.to_vec(),
+                    snap.colors.to_vec(),
+                    snap.uvs[0].to_vec(),
+                    snap.uvs[1].to_vec(),
+                    snap.indices.to_vec(),
+                ))
+            })
+        }
+        .expect("mixed batch build succeeded");
+
+        assert_eq!(out_status, [1, 1, 1, 0]);
+        assert_eq!(packed.len(), 3);
+
+        // Large quad job (>= PARALLEL_QUAD_THRESHOLD) matches single-system parallel reference byte-for-byte.
+        let ref_l = ref_large_buf.snapshot();
+        assert_eq!(packed[0].0, 201);
+        assert_eq!(packed[0].1.0, ref_l.positions);
+        assert_eq!(packed[0].1.1, ref_l.normals);
+        assert_eq!(packed[0].1.2, ref_l.tangents);
+        assert_eq!(packed[0].1.3, ref_l.colors);
+        assert_eq!(packed[0].1.4, ref_l.uvs[0]);
+        assert_eq!(packed[0].1.5, ref_l.uvs[1]);
+        assert_eq!(packed[0].1.6, ref_l.indices);
+
+        // Mesh mode job matches single-system ffi_build_meshes byte-for-byte.
+        let ref_m = ref_mesh_buf.snapshot();
+        assert_eq!(packed[1].0, 202);
+        assert_eq!(packed[1].1.0, ref_m.positions);
+        assert_eq!(packed[1].1.1, ref_m.normals);
+        assert_eq!(packed[1].1.2, ref_m.tangents);
+        assert_eq!(packed[1].1.3, ref_m.colors);
+        assert_eq!(packed[1].1.4, ref_m.uvs[0]);
+        assert_eq!(packed[1].1.5, ref_m.uvs[1]);
+        assert_eq!(packed[1].1.6, ref_m.indices);
+
+        // Minimal quad job reusing WORKER_MESH_BUF does NOT leak normals/tangents/UV1 from earlier jobs.
+        assert_eq!(packed[2].0, 203);
+        assert_eq!(packed[2].1.0.len(), min_particles.len() * 4);
+        assert!(
+            packed[2].1.1.is_empty(),
+            "minimal stream job must not emit stale normals"
+        );
+        assert!(
+            packed[2].1.2.is_empty(),
+            "minimal stream job must not emit stale tangents"
+        );
+        assert_eq!(packed[2].1.3.len(), min_particles.len() * 4);
+        assert_eq!(packed[2].1.4.len(), min_particles.len() * 4);
+        assert!(
+            packed[2].1.5.is_empty(),
+            "minimal stream job must not emit stale UV1"
+        );
     }
 }

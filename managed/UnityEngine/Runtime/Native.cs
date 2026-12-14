@@ -950,13 +950,18 @@ namespace Unbound.Runtime
 
         internal static bool HasUploadParticleMeshNative => s_Ready && s_Api.UploadMesh != null;
 
+        internal static delegate* unmanaged<void*, uint> s_TestParticleMeshBatchOverride;
+
         internal static bool HasBuildAndUploadParticleMeshesBatch =>
-            s_Ready && s_Api.BuildAndUploadParticleMeshesBatch != null;
+            s_TestParticleMeshBatchOverride != null
+            || (s_Ready && s_Api.BuildAndUploadParticleMeshesBatch != null);
 
         internal static bool BuildAndUploadParticleMeshesBatch(in NativeParticleMeshBatchRequest req)
         {
-            var fn = s_Api.BuildAndUploadParticleMeshesBatch;
-            if (!s_Ready || fn == null) return false;
+            var fn = s_TestParticleMeshBatchOverride != null
+                ? s_TestParticleMeshBatchOverride
+                : (s_Ready ? s_Api.BuildAndUploadParticleMeshesBatch : null);
+            if (fn == null) return false;
             var copy = req;
             return fn(&copy) != 0;
         }

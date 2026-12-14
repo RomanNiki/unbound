@@ -956,14 +956,17 @@ impl UnityRenderer {
             return true;
         }
         let aligned = len.next_multiple_of(4);
+        let slot_bytes = aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
         let staged_bytes = self.batch.pre_stage_uploads.len()
             + self.batch.pre_stage_direct_bytes
             + self.batch.staging_uploads.len();
-        if aligned > MAX_COALESCED_UPLOAD_BYTES || staged_bytes + aligned > MAX_STAGING_BATCH_BYTES
+        if slot_bytes > MAX_COALESCED_UPLOAD_BYTES
+            || staged_bytes.saturating_add(slot_bytes) > MAX_STAGING_BATCH_BYTES
         {
             return false;
         }
         let aligned_u64 = aligned as u64;
+        let slot_u64 = slot_bytes as u64;
         let end_dst = dst_offset + aligned_u64;
         // Drop any earlier staged copy whose destination range is fully overwritten by this write.
         // Fast path: when this buffer has not been direct-staged yet in this batch (typical for
@@ -987,13 +990,13 @@ impl UnityRenderer {
             .batch
             .pre_stage_direct_chunks
             .last()
-            .is_none_or(|c| c.chunk.buffer.size().saturating_sub(c.written) < aligned_u64);
+            .is_none_or(|c| c.chunk.buffer.size().saturating_sub(c.written) < slot_u64);
         if need_new_chunk {
             // Scale subsequent chunks in the same frame (256 KiB -> 512 KiB -> 1 MiB -> 2 MiB) so
             // heavy dynamic particle/mesh upload frames reuse a handful of larger mapped chunks
             // instead of churning dozens of 256 KiB buffers past `MAX_RETAINED_CHUNKS`.
             let min_chunk = (256 * 1024u64) << self.batch.pre_stage_direct_chunks.len().min(3);
-            let req = aligned_u64.max(min_chunk);
+            let req = slot_u64.max(min_chunk);
             let Some(chunk) =
                 self.batch
                     .staging_ring
@@ -1021,8 +1024,10 @@ impl UnityRenderer {
             mapped.slice(len..aligned).fill(0);
         }
         drop(mapped);
-        dc.written += aligned_u64;
-        self.batch.pre_stage_direct_bytes += aligned;
+        // Advance by `wgpu::MAP_ALIGNMENT` (8 bytes) so subsequent `get_mapped_range_mut()`
+        // calls on the same chunk stay properly aligned even after 4-byte-aligned index writes.
+        dc.written += slot_u64;
+        self.batch.pre_stage_direct_bytes += slot_bytes;
         if !already_direct_targeted {
             self.batch.pre_stage_direct_targets.insert(buffer.clone());
         }
@@ -1147,19 +1152,19 @@ impl UnityRenderer {
         // `GpuMesh`, allocating a fresh `Vec<SubMesh>`, or churning `wgpu::Buffer` handles.
         let v_len = mesh.vertex_bytes.len();
         let v_aligned = v_len.next_multiple_of(4);
+        let v_slot = v_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
         let v_size = (v_aligned as u64).max(16);
         let idx_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
         let i_len = idx_bytes.len();
         let i_aligned = i_len.next_multiple_of(4);
+        let i_slot = i_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
         let i_size = (i_aligned as u64).max(16);
         let staged_bytes = self.batch.pre_stage_uploads.len()
             + self.batch.pre_stage_direct_bytes
             + self.batch.staging_uploads.len();
-        let both_fit_staging = v_aligned <= MAX_COALESCED_UPLOAD_BYTES
-            && i_aligned <= MAX_COALESCED_UPLOAD_BYTES
-            && staged_bytes
-                .saturating_add(v_aligned)
-                .saturating_add(i_aligned)
+        let both_fit_staging = v_slot <= MAX_COALESCED_UPLOAD_BYTES
+            && i_slot <= MAX_COALESCED_UPLOAD_BYTES
+            && staged_bytes.saturating_add(v_slot).saturating_add(i_slot)
                 <= MAX_STAGING_BATCH_BYTES;
         if both_fit_staging
             && mesh.extra_vertices.is_none()
