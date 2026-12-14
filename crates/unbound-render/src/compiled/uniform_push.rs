@@ -729,6 +729,7 @@ pub(super) fn push_program_uniforms(
         true,
         allow_identity,
         None,
+        None,
         caches,
     )
     .0
@@ -783,6 +784,7 @@ pub(super) fn push_program_uniforms_with_hints(
     has_constant_buffers: bool,
     allow_identity_cache: bool,
     dots_hint: Option<DotsPushHint>,
+    props_range: Option<(u32, u32)>,
     caches: &mut UniformCaches,
 ) -> (DrawOffsets, bool) {
     use std::hash::{Hash, Hasher};
@@ -802,24 +804,37 @@ pub(super) fn push_program_uniforms_with_hints(
         return (DrawOffsets { offsets, count: 0 }, false);
     }
 
+    let effective_props_range = props_range.or_else(|| dots_hint.and_then(|h| h.props_range));
+
     // Resolve all taken draw overrides against `layout.override_targets` in one pass using integer
-    // `PropName` IDs so later stages avoid re-hashing every override name.
-    caches.override_scratch.clear();
+    // `PropName` IDs so later stages avoid re-hashing every override name. When consecutive draws
+    // alias the same immutable submission `draw.properties` slice (e.g. `DRAW_FLAG_REUSE_PROPERTIES`
+    // or DOTS batches), reuse the previous scan and `override_scratch` in O(1).
     let mut override_mask = 0u8;
     let mut array_override_mask = 0u8;
-    let mut simple_overrides =
+    let plain_instance =
         values.instance.is_none() && !values.instance_empty && values.element.is_none();
+    let mut simple_overrides = plain_instance;
     let mut any_non_tex_derived = false;
     if block.is_some() && !values.overrides.is_empty() {
-        let empty_key = if values.hidden.is_none()
-            && let Some(hint) = dots_hint
-            && let Some((p_start, p_len)) = hint.props_range
-        {
-            Some((program_id, p_start, p_len))
+        let scan_key = if values.hidden.is_none() && plain_instance {
+            effective_props_range.map(|(p_start, p_len)| (program_id, p_start, p_len))
         } else {
             None
         };
-        if empty_key.is_none() || caches.last_empty_override != empty_key {
+        if let Some((sk_prog, sk_start, sk_len)) = scan_key
+            && let Some((lp, ls, ll, om, aom, so, ntd)) = caches.last_override_scan
+            && lp == sk_prog
+            && ls == sk_start
+            && ll == sk_len
+        {
+            override_mask = om;
+            array_override_mask = aom;
+            simple_overrides = so;
+            any_non_tex_derived = ntd;
+        } else {
+            caches.override_scratch.clear();
+            caches.last_override_scan = None;
             let hidden = values.hidden;
             for (idx, (property, value)) in values.overrides.iter().enumerate() {
                 if hidden == Some(*property) {
@@ -849,12 +864,21 @@ pub(super) fn push_program_uniforms_with_hints(
                     caches.override_scratch.push((idx as u32, target));
                 }
             }
-            if let Some(k) = empty_key
-                && caches.override_scratch.is_empty()
-            {
-                caches.last_empty_override = Some(k);
+            if let Some((sk_prog, sk_start, sk_len)) = scan_key {
+                caches.last_override_scan = Some((
+                    sk_prog,
+                    sk_start,
+                    sk_len,
+                    override_mask,
+                    array_override_mask,
+                    simple_overrides,
+                    any_non_tex_derived,
+                ));
             }
         }
+    } else if !caches.override_scratch.is_empty() || caches.last_override_scan.is_some() {
+        caches.override_scratch.clear();
+        caches.last_override_scan = None;
     }
 
     let can_cache_draw = block.is_some() && values.element.is_none();
@@ -887,8 +911,14 @@ pub(super) fn push_program_uniforms_with_hints(
     let mut pending_dots_identity_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32, u32, u32)>;
         MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_dots_identity_count = 0usize;
-    let mut pending_override_cache: [std::mem::MaybeUninit<(u64, SharedBindingKey, u32, u32, u32)>;
-        MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
+    let mut pending_override_cache: [std::mem::MaybeUninit<(
+        u64,
+        SharedBindingKey,
+        u32,
+        u32,
+        u32,
+        Option<(u32, u32)>,
+    )>; MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_override_count = 0usize;
 
     for (k, bp) in layout.bindings.iter().enumerate() {
@@ -1078,12 +1108,28 @@ pub(super) fn push_program_uniforms_with_hints(
 
             // Fast path 3: collision-free override-keyed dedup for non-per-draw bindings with
             // simple scalar/vector/matrix draw overrides (e.g. shared wind parameters).
-            let mut override_cache_entry: Option<(u64, u32, u32)> = None;
+            let mut override_cache_entry: Option<(u64, u32, u32, Option<(u32, u32)>)> = None;
             if !bp.has_per_draw_builtin
                 && (override_mask & bit) != 0
                 && simple_overrides
                 && !any_non_tex_derived
             {
+                let ov_props = if values.hidden.is_none() {
+                    effective_props_range
+                } else {
+                    None
+                };
+                if k < MAX_UNIFORM_BINDINGS
+                    && let Some((p_start, p_len)) = ov_props
+                    && let Some((lk, ls, ll, cached_at)) = caches.last_override_props[k]
+                    && lk == key
+                    && ls == p_start
+                    && ll == p_len
+                {
+                    offsets[k] = cached_at;
+                    shared_mask |= bit;
+                    continue;
+                }
                 caches.override_sig_scratch.clear();
                 let mut valid = true;
                 for &(idx, target) in caches.override_scratch.iter() {
@@ -1137,6 +1183,11 @@ pub(super) fn push_program_uniforms_with_hints(
                                         == *caches.override_sig_scratch.as_slice()
                             })
                     {
+                        if k < MAX_UNIFORM_BINDINGS
+                            && let Some((p_start, p_len)) = ov_props
+                        {
+                            caches.last_override_props[k] = Some((key, p_start, p_len, cached_at));
+                        }
                         offsets[k] = cached_at;
                         shared_mask |= bit;
                         continue;
@@ -1146,7 +1197,7 @@ pub(super) fn push_program_uniforms_with_hints(
                     caches
                         .override_key_arena
                         .extend_from_slice(&caches.override_sig_scratch);
-                    override_cache_entry = Some((sig_hash, arena_start, arena_len));
+                    override_cache_entry = Some((sig_hash, arena_start, arena_len, ov_props));
                 }
             }
 
@@ -1230,7 +1281,7 @@ pub(super) fn push_program_uniforms_with_hints(
                         .write((id_key, p_start, p_len, at));
                     pending_dots_identity_count += 1;
                 }
-                if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
+                if let Some((sig_hash, arena_start, arena_len, ov_props)) = override_cache_entry
                     && pending_override_count < MAX_UNIFORM_BINDINGS
                 {
                     pending_override_cache[pending_override_count].write((
@@ -1239,6 +1290,7 @@ pub(super) fn push_program_uniforms_with_hints(
                         arena_start,
                         arena_len,
                         at,
+                        ov_props,
                     ));
                     pending_override_count += 1;
                 }
@@ -1559,7 +1611,7 @@ pub(super) fn push_program_uniforms_with_hints(
     }
     for item in &pending_override_cache[..pending_override_count] {
         // SAFETY: slots `0..pending_override_count` were initialized above.
-        let (sig_hash, key, arena_start, arena_len, at) = unsafe { item.assume_init() };
+        let (sig_hash, key, arena_start, arena_len, at, ov_props) = unsafe { item.assume_init() };
         let arena = &caches.override_key_arena;
         caches.shared_override_bindings.insert_unique(
             sig_hash,
@@ -1571,6 +1623,12 @@ pub(super) fn push_program_uniforms_with_hints(
                 h.finish()
             },
         );
+        let bk = key.binding as usize;
+        if bk < MAX_UNIFORM_BINDINGS
+            && let Some((p_start, p_len)) = ov_props
+        {
+            caches.last_override_props[bk] = Some((key, p_start, p_len, at));
+        }
     }
 
     let metadata_prewritten = layout.all_dots_metadata_cacheable

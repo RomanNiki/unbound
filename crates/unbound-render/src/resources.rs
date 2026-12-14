@@ -131,7 +131,7 @@ impl Topology {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct SubMesh {
     pub start: u32,
     pub count: u32,

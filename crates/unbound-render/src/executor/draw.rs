@@ -412,16 +412,60 @@ impl UnityRenderer {
         (vp, sc)
     }
 
+    #[inline]
+    fn resolve_submesh(
+        mesh: &resources::GpuMesh,
+        submesh_index: i32,
+        index_range: Option<(u32, u32, i32)>,
+        shape: DrawShape,
+    ) -> Option<resources::SubMesh> {
+        let mut sub = if let Some((first_index, index_count, base_vertex)) = index_range {
+            let max_indices = (mesh.index.size() / 4) as u32;
+            let clamped_start = first_index.min(max_indices);
+            let clamped_count = index_count.min(max_indices.saturating_sub(clamped_start));
+            if clamped_count == 0 {
+                return None;
+            }
+            let topology = mesh
+                .submeshes
+                .get(submesh_index.max(0) as usize)
+                .map_or(resources::Topology::Triangles, |s| s.topology);
+            resources::SubMesh {
+                start: clamped_start,
+                count: clamped_count,
+                topology,
+                base_vertex,
+                quad_start: 0,
+                quad_count: 0,
+            }
+        } else {
+            let sub = *mesh.submeshes.get(submesh_index.max(0) as usize)?;
+            if sub.count == 0 {
+                return None;
+            }
+            sub
+        };
+        if let Some(topology) = shape.topology {
+            sub.topology = topology;
+        }
+        if shape.count > 0 {
+            sub.count = sub.count.min(shape.count);
+        }
+        Some(sub)
+    }
+
     /// Shared SRP cache-hit matcher and uniform emitter used by both
-    /// [`Self::try_plan_simple_srp_draw`] and [`Self::plan_draw`].
+    /// [`Self::try_plan_simple_srp_draw`] and [`Self::plan_draw`]. Looks up `draw.mesh` once and
+    /// reuses it for both submesh resolution and buffer handles on hit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_plan_srp_cache_hit(
         &mut self,
         draw: &commands::Draw,
         overrides: &[(PropName, owned::PropertyValue)],
+        props_range: Option<(u32, u32)>,
         target: &Target,
         time: f32,
-        sub: &resources::SubMesh,
+        index_range: Option<(u32, u32, i32)>,
         viewport: [f32; 4],
         scissor: [u32; 4],
         draw_instancing_mode: InstancingMode,
@@ -436,7 +480,13 @@ impl UnityRenderer {
         target_format_key: TargetFormatKey,
         has_texture_override: bool,
         gpu_batch_fallback: &mut bool,
-    ) -> Option<PlannedDraw> {
+    ) -> SimpleSrpResult {
+        let Some(mesh) = self.resources.meshes.get(&draw.mesh) else {
+            return SimpleSrpResult::Miss;
+        };
+        let Some(sub) = Self::resolve_submesh(mesh, draw.submesh, index_range, shape) else {
+            return SimpleSrpResult::Skip;
+        };
         let space = self.targets.color_space;
         let (tw, th) = (target.width, target.height);
         let top_down = self.gpu.conventions.top_down(target.screen_like);
@@ -466,7 +516,9 @@ impl UnityRenderer {
         let global_buffers_revision = self.shader_state.global_buffers_revision;
         let target_generation = self.targets.target_generation;
 
-        let mat = self.resources.materials.get_mut(&draw.material)?;
+        let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
+            return SimpleSrpResult::Miss;
+        };
         let mut found = None;
         for (i, slot) in mat.srp_cache.iter().enumerate() {
             let Some(cached) = slot.as_deref() else {
@@ -567,7 +619,9 @@ impl UnityRenderer {
             found = Some(i);
             break;
         }
-        let idx = found?;
+        let Some(idx) = found else {
+            return SimpleSrpResult::Miss;
+        };
         if idx > 0 {
             mat.srp_cache[0..=idx].rotate_right(1);
         }
@@ -583,9 +637,8 @@ impl UnityRenderer {
                 .gpu_instanced(id, inst.flags, inst.count)
         {
             *gpu_batch_fallback = true;
-            return None;
+            return SimpleSrpResult::Miss;
         }
-        let mesh = self.resources.meshes.get(&draw.mesh)?;
         let vertex = mesh.vertex.clone();
         let vertex_sections = mesh.sections;
         let index = mesh.index.clone();
@@ -741,7 +794,7 @@ impl UnityRenderer {
             && draw_instancing_mode != InstancingMode::MeshReplay;
         let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
             vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
-            props_range: Some((draw.properties.start, draw.properties.len)),
+            props_range,
         });
         let (program_offsets, metadata_prewritten) = self.shaders.compiled.push_with_hints(
             id,
@@ -751,6 +804,7 @@ impl UnityRenderer {
             has_any_cb,
             allow_identity,
             dots_hint,
+            props_range,
         );
         if let Some((inst, inst_floats)) = instanced_batch {
             self.shaders.compiled.write_instanced_batch(
@@ -801,7 +855,7 @@ impl UnityRenderer {
             sub.start..sub.start + sub.count
         };
         let instances = instanced_batch.map_or(1, |(inst, _)| inst.count);
-        Some(PlannedDraw {
+        SimpleSrpResult::Hit(PlannedDraw {
             bindings: DrawBindings::Srp(Arc::clone(&cached.bindings)),
             vertex,
             vertex_sections,
@@ -891,43 +945,6 @@ impl UnityRenderer {
         } else {
             0
         };
-        let Some(mesh) = self.resources.meshes.get(&draw.mesh) else {
-            return SimpleSrpResult::Miss;
-        };
-        let mut sub = if let Some((first_index, index_count, base_vertex)) = index_range {
-            let max_indices = (mesh.index.size() / 4) as u32;
-            let clamped_start = first_index.min(max_indices);
-            let clamped_count = index_count.min(max_indices.saturating_sub(clamped_start));
-            if clamped_count == 0 {
-                return SimpleSrpResult::Skip;
-            }
-            let topology = mesh
-                .submeshes
-                .get(draw.submesh.max(0) as usize)
-                .map_or(resources::Topology::Triangles, |s| s.topology);
-            resources::SubMesh {
-                start: clamped_start,
-                count: clamped_count,
-                topology,
-                base_vertex,
-                quad_start: 0,
-                quad_count: 0,
-            }
-        } else {
-            let Some(sub) = mesh.submeshes.get(draw.submesh.max(0) as usize) else {
-                return SimpleSrpResult::Skip;
-            };
-            if sub.count == 0 {
-                return SimpleSrpResult::Skip;
-            }
-            sub.clone()
-        };
-        if let Some(topology) = shape.topology {
-            sub.topology = topology;
-        }
-        if shape.count > 0 {
-            sub.count = sub.count.min(shape.count);
-        }
         let state_flags = pack_state_flags(
             self.state.overlay,
             self.state.invert_culling,
@@ -940,9 +957,10 @@ impl UnityRenderer {
         match self.try_plan_srp_cache_hit(
             draw,
             overrides,
+            Some(prop_key),
             target,
             time,
-            &sub,
+            index_range,
             viewport,
             scissor,
             draw_instancing_mode,
@@ -958,7 +976,7 @@ impl UnityRenderer {
             prop_summary.has_texture_override,
             &mut ignored,
         ) {
-            Some(d) => {
+            SimpleSrpResult::Hit(d) => {
                 if is_indirect_args
                     && self.gpu.conventions.vertex_id_from_draw_start
                     && !self.shaders.compiled.program(d.program.0).vertex_inputs
@@ -968,7 +986,8 @@ impl UnityRenderer {
                     SimpleSrpResult::Hit(d)
                 }
             }
-            None => SimpleSrpResult::Miss,
+            SimpleSrpResult::Skip => SimpleSrpResult::Skip,
+            SimpleSrpResult::Miss => SimpleSrpResult::Miss,
         }
     }
 
@@ -979,6 +998,7 @@ impl UnityRenderer {
         &mut self,
         draw: &commands::Draw,
         overrides: &[(PropName, owned::PropertyValue)],
+        props_range: Option<(u32, u32)>,
         target: &Target,
         time: f32,
         mesh_instance: Option<MeshInstanceSlot>,
@@ -1134,12 +1154,13 @@ impl UnityRenderer {
             } else {
                 0
             };
-            if let Some(d) = self.try_plan_srp_cache_hit(
+            match self.try_plan_srp_cache_hit(
                 draw,
                 overrides,
+                props_range,
                 target,
                 time,
-                &sub,
+                index_range,
                 viewport,
                 scissor,
                 draw_instancing_mode,
@@ -1155,8 +1176,12 @@ impl UnityRenderer {
                 prop_summary.has_texture_override,
                 gpu_batch_fallback,
             ) {
-                planned.push(Planned::Draw(d));
-                return None;
+                SimpleSrpResult::Hit(d) => {
+                    planned.push(Planned::Draw(d));
+                    return None;
+                }
+                SimpleSrpResult::Skip => return None,
+                SimpleSrpResult::Miss => {}
             }
             if *gpu_batch_fallback {
                 return None;
@@ -2150,7 +2175,7 @@ impl UnityRenderer {
                 && draw_instancing_mode != InstancingMode::MeshReplay;
             let dots_hint = dots.map(|(d, vis)| compiled::DotsPushHint {
                 vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
-                props_range: Some((draw.properties.start, draw.properties.len)),
+                props_range,
             });
             let (program_offsets, metadata_prewritten) = self.shaders.compiled.push_with_hints(
                 id,
@@ -2160,6 +2185,7 @@ impl UnityRenderer {
                 has_any_cb,
                 allow_identity,
                 dots_hint,
+                props_range,
             );
             if let Some((inst, inst_floats)) = instanced_batch {
                 self.shaders.compiled.write_instanced_batch(

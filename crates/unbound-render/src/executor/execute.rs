@@ -16,6 +16,8 @@ impl UnityRenderer {
         self.batch.last_prop_summary = None;
         if !resuming {
             self.reset_pending_batch();
+        } else {
+            self.shaders.compiled.clear_batch_props_caches();
         }
         let time = self.frame.started.elapsed().as_secs_f32();
         let time_bits = time.to_bits();
@@ -1071,8 +1073,9 @@ impl UnityRenderer {
                         // cache miss.
                         let simple_draw_setup_ok = match self.state.draw_setup {
                             None => true,
+                            Some((_, 0, _, _)) => true,
                             Some((_, args, offset, indexed)) => {
-                                args != 0
+                                self.gpu.indirect_execution
                                     && self.gpu.conventions.indirect_instance_id_from_start
                                     && self.resources.buffers.get(&args).is_some_and(|b| {
                                         let size = if indexed { INDIRECT_ARGS_SLOT } else { 16 };
@@ -1098,7 +1101,8 @@ impl UnityRenderer {
                                 .as_ref()
                                 .map(|b| (b, instanced_floats.as_slice()));
                             let simple_shape = raw_shape.unwrap_or_default();
-                            let is_indirect_args = self.state.draw_setup.is_some();
+                            let is_indirect_args =
+                                matches!(self.state.draw_setup, Some((_, args, _, _)) if args != 0);
                             if open
                                 && let Some(Op::Pass(pass)) = passes.last_mut()
                                 && self
@@ -1135,19 +1139,25 @@ impl UnityRenderer {
                                             }
                                         }
                                         let mut has_indirect = false;
-                                        if let Some((_, args, offset, indexed)) =
+                                        if let Some((instances, args, offset, indexed)) =
                                             self.state.draw_setup.take()
                                         {
-                                            self.batch.pending_buffer_handles.insert(args);
-                                            let source = self
-                                                .resources
-                                                .buffers
-                                                .get(&args)
-                                                .expect("validated indirect args")
-                                                .buffer
-                                                .clone();
-                                            d.indirect = Some((source, u64::from(offset), indexed));
-                                            has_indirect = true;
+                                            if args != 0 {
+                                                self.batch.pending_buffer_handles.insert(args);
+                                                let source = self
+                                                    .resources
+                                                    .buffers
+                                                    .get(&args)
+                                                    .expect("validated indirect args")
+                                                    .buffer
+                                                    .clone();
+                                                d.instances = instances.max(1);
+                                                d.indirect =
+                                                    Some((source, u64::from(offset), indexed));
+                                                has_indirect = true;
+                                            } else {
+                                                d.instances = instances;
+                                            }
                                         }
                                         let window_copy = d.window.take();
                                         let need_new_pass = pass.writes_buffers
@@ -1234,18 +1244,24 @@ impl UnityRenderer {
                                                 d.instances = vis_len as u32;
                                             }
                                         }
-                                        if let Some((_, args, offset, indexed)) =
+                                        if let Some((instances, args, offset, indexed)) =
                                             self.state.draw_setup.take()
                                         {
-                                            self.batch.pending_buffer_handles.insert(args);
-                                            let source = self
-                                                .resources
-                                                .buffers
-                                                .get(&args)
-                                                .expect("validated indirect args")
-                                                .buffer
-                                                .clone();
-                                            d.indirect = Some((source, u64::from(offset), indexed));
+                                            if args != 0 {
+                                                self.batch.pending_buffer_handles.insert(args);
+                                                let source = self
+                                                    .resources
+                                                    .buffers
+                                                    .get(&args)
+                                                    .expect("validated indirect args")
+                                                    .buffer
+                                                    .clone();
+                                                d.instances = instances.max(1);
+                                                d.indirect =
+                                                    Some((source, u64::from(offset), indexed));
+                                            } else {
+                                                d.instances = instances;
+                                            }
                                         }
                                         self.sync_msaa_targets(Some(&target), &mut passes);
                                         let mut pass = self.new_pass(target);
@@ -1336,6 +1352,7 @@ impl UnityRenderer {
                             self.plan_draw(
                                 &draw,
                                 overrides,
+                                Some((draw.properties.start, draw.properties.len)),
                                 &target,
                                 time,
                                 mesh_instance,
@@ -1441,10 +1458,17 @@ impl UnityRenderer {
                                     added: 0,
                                     mirrored: false,
                                 });
+                                let fb_props_range = if has_lm || has_lod || has_tp || still_motion
+                                {
+                                    None
+                                } else {
+                                    Some((draw.properties.start, draw.properties.len))
+                                };
                                 self.batch.last_prop_summary = None;
                                 self.plan_draw(
                                     &draw,
                                     inst_overrides,
+                                    fb_props_range,
                                     &target,
                                     time,
                                     fb_mesh_inst,

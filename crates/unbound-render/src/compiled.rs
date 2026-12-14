@@ -385,9 +385,13 @@ struct UniformCaches {
     /// keyed by `(SharedBindingKey, props_start, props_len) -> byte offset`.
     shared_dots_identity_bindings: HashMap<(SharedBindingKey, u32, u32), u32>,
     last_dots_identity_binding: [Option<((SharedBindingKey, u32, u32), u32)>; MAX_UNIFORM_BINDINGS],
-    /// 1-entry cache remembering `(program_id, props_start, props_len)` when scanning `overrides`
-    /// matched zero declared uniform overrides (typical of DOTS batches with metadata-only props).
-    last_empty_override: Option<(u32, u32, u32)>,
+    /// 1-entry cache remembering `(program_id, props_start, props_len, override_mask,
+    /// array_override_mask, simple_overrides, any_non_tex_derived)` alongside `override_scratch`
+    /// so consecutive draws sharing an immutable `draw.properties` slice skip rescanning.
+    last_override_scan: Option<(u32, u32, u32, u8, u8, bool, bool)>,
+    /// Per-binding 1-entry MRU cache mapping `(SharedBindingKey, props_start, props_len) -> offset`
+    /// for Fast Path 3 shared override bindings, avoiding signature building and hashing on repeats.
+    last_override_props: [Option<(SharedBindingKey, u32, u32, u32)>; MAX_UNIFORM_BINDINGS],
 }
 
 /// Optional per-draw hints for DOTS instancing uniform packing.
@@ -409,6 +413,19 @@ impl UniformCaches {
         } else {
             self.fallback_dst_offset + self.data.len() as u64
         }
+    }
+
+    /// Clears caches keyed by `CommandBatch::properties` arena ranges (`(start, len)`) when a
+    /// new `CommandBatch` resumes into an existing deferred submission whose property arena
+    /// restarted at offset 0.
+    pub(super) fn clear_batch_props_caches(&mut self) {
+        self.shared_dots_metadata.clear();
+        self.last_dots_metadata = None;
+        self.shared_dots_identity_bindings.clear();
+        self.last_dots_identity_binding = [None; MAX_UNIFORM_BINDINGS];
+        self.override_scratch.clear();
+        self.last_override_scan = None;
+        self.last_override_props = [None; MAX_UNIFORM_BINDINGS];
     }
 
     fn clear(&mut self) {
@@ -436,7 +453,9 @@ impl UniformCaches {
         self.last_dots_metadata = None;
         self.shared_dots_identity_bindings.clear();
         self.last_dots_identity_binding = [None; MAX_UNIFORM_BINDINGS];
-        self.last_empty_override = None;
+        self.override_scratch.clear();
+        self.last_override_scan = None;
+        self.last_override_props = [None; MAX_UNIFORM_BINDINGS];
     }
 }
 
@@ -867,6 +886,12 @@ impl CompiledPrograms {
         self.used_list.clear();
     }
 
+    /// Clears `CommandBatch::properties`-range caches when another `CommandBatch` resumes into an
+    /// already-open deferred submission without calling [`Self::begin_frame`].
+    pub fn clear_batch_props_caches(&mut self) {
+        self.caches.clear_batch_props_caches();
+    }
+
     /// A draw's uniform bindings; returns each binding's offset in this frame's buffer.
     pub fn push(
         &mut self,
@@ -874,7 +899,7 @@ impl CompiledPrograms {
         values: &DrawValues,
         block: Option<&MaterialBlock>,
     ) -> DrawOffsets {
-        self.push_with_hints(id, values, block, 0, true, false, None)
+        self.push_with_hints(id, values, block, 0, true, false, None, None)
             .0
     }
 
@@ -893,6 +918,7 @@ impl CompiledPrograms {
         has_constant_buffers: bool,
         allow_identity_cache: bool,
         dots_hint: Option<DotsPushHint>,
+        props_range: Option<(u32, u32)>,
     ) -> (DrawOffsets, bool) {
         let idx = id as usize;
         if !self.used_mask[idx] {
@@ -919,6 +945,7 @@ impl CompiledPrograms {
             has_constant_buffers,
             allow_identity,
             dots_hint,
+            props_range,
             &mut self.caches,
         )
     }

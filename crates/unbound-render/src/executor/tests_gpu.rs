@@ -197,6 +197,7 @@ fn mapped_uniform_streaming_rollover_readback_and_idle_shrink() {
             false,
             false,
             None,
+            None,
         );
         if i == 0 || i == 1023 || i == 1024 || i == 1199 {
             expected_samples.push((
@@ -323,6 +324,7 @@ fn mapped_uniform_streaming_rollover_readback_and_idle_shrink() {
             false,
             false,
             None,
+            None,
         );
     }
     let peak_size = renderer
@@ -375,6 +377,7 @@ fn mapped_uniform_streaming_rollover_readback_and_idle_shrink() {
             1,
             false,
             false,
+            None,
             None,
         );
         shrunk_size = renderer

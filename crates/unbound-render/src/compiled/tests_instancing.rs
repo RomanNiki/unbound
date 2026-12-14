@@ -1686,6 +1686,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
         true,
         false,
         None,
+        None,
         &mut caches,
     );
     let (o_no_id_2, _) = push_program_uniforms_with_hints(
@@ -1699,6 +1700,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
         &cam1,
         true,
         false,
+        None,
         None,
         &mut caches,
     );
@@ -1868,6 +1870,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         false,
         true,
         hint_a,
+        None,
         &mut caches,
     );
     let (o2, pre2) = push_program_uniforms_with_hints(
@@ -1882,6 +1885,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         false,
         true,
         hint_a,
+        None,
         &mut caches,
     );
     assert!(pre1 && pre2);
@@ -1917,6 +1921,7 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         false,
         true,
         hint_b,
+        None,
         &mut caches,
     );
     assert!(pre3);
@@ -2002,4 +2007,233 @@ fn gpu_instancing_layout_rejects_scalar_previous_matrix_and_accepts_instanced_ar
 
     let scalar_prev = GpuInstancingLayout::of(&make(vec![o2w, prev_scalar]));
     assert!(!scalar_prev.supported_for(0, 2));
+}
+
+#[test]
+fn props_range_deduplicates_non_dots_shared_override_binding() {
+    let program = Compiled {
+        vertex: String::new(),
+        fragment: String::new(),
+        vertex_entry: String::new(),
+        fragment_entry: String::new(),
+        uniforms: vec![Uniform {
+            name: "_ST_WindVector".into(),
+            offset: 0,
+            scalar: Scalar::Float,
+            rows: 4,
+            columns: 1,
+            count: 1,
+            stride: 0,
+            unread: false,
+        }],
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: None,
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 16,
+        uniform_bindings: vec![unbound_shaders::UniformBinding {
+            offset: 0,
+            size: 16,
+        }],
+        textures: Vec::new(),
+        texture_dims: Vec::new(),
+        main_texture: false,
+        keywords: Vec::new(),
+        texture_slots: Vec::new(),
+        texture_aliases: Vec::new(),
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        blocks: Vec::new(),
+        vertex_inputs: true,
+        extra_vertex_inputs: false,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    };
+    let plan: Vec<Source> = program
+        .uniforms
+        .iter()
+        .map(|u| Source::of(&u.name))
+        .collect();
+    let dots = crate::dots::DotsLayout::of(&program);
+    let layout = ProgramBindings::of(&program, &plan);
+    let mat = Material::default();
+    let lab = ShaderLab::default();
+    let globals: Vec<(PropName, PropertyValue)> = Vec::new();
+    let globals_index = crate::protocol::owned::NameIndex::default();
+    let size = |_: PropName| None;
+    let cb = |_: PropName| None;
+    let block = material_block(&program, &plan, &layout, &mat, &lab, false);
+    let mut caches = UniformCaches::default();
+    let wind_prop = PropName::intern("_ST_WindVector");
+    let ov_a = [(wind_prop, PropertyValue::Vector([1.0, 2.0, 3.0, 4.0]))];
+    let ov_b = [(wind_prop, PropertyValue::Vector([5.0, 6.0, 7.0, 8.0]))];
+    let ident = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let v_a = DrawValues {
+        gizmo_draw: false,
+        default_rendering_layer: 1,
+        color: [1.0; 4],
+        sprite_color: [1.0; 4],
+        model: ident,
+        view: ident,
+        proj: ident,
+        gpu_proj: ident,
+        flipped: false,
+        reversed_z: true,
+        camera_view: ident,
+        camera_proj: ident,
+        camera_clip_planes: None,
+        screen: [64.0, 64.0],
+        time: 0.0,
+        linear: false,
+        material: &mat,
+        overrides: &ov_a,
+        hidden: None,
+        lab: &lab,
+        globals: &globals,
+        globals_index: &globals_index,
+        globals_revision: 1,
+        textures_generation: 1,
+        main_texture_handle: 0,
+        texture_size: &size,
+        constant_buffer: &cb,
+        instance: None,
+        instance_empty: false,
+        element: None,
+    };
+    let cam = CachedCamera::compute(1, CameraInput::from_values(&v_a), &v_a);
+    let (o1, _) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_a,
+        &cam,
+        false,
+        true,
+        None,
+        Some((100, 1)),
+        &mut caches,
+    );
+    let len_after_first = caches.data.len();
+    let (o2, _) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_a,
+        &cam,
+        false,
+        true,
+        None,
+        Some((100, 1)),
+        &mut caches,
+    );
+    assert_eq!(o1.offsets[0], o2.offsets[0]);
+    assert_eq!(
+        caches.data.len(),
+        len_after_first,
+        "shared props_range must hit MRU override cache without allocating"
+    );
+    let f0 = f32::from_le_bytes(
+        caches.data[o1.offsets[0] as usize..o1.offsets[0] as usize + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(f0, 1.0);
+
+    // Control 1: distinct props_range allocates a fresh slot with new override values.
+    let v_b = DrawValues {
+        overrides: &ov_b,
+        ..v_a
+    };
+    let (o3, _) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_b,
+        &cam,
+        false,
+        true,
+        None,
+        Some((200, 1)),
+        &mut caches,
+    );
+    assert_ne!(o3.offsets[0], o1.offsets[0]);
+    let f3 = f32::from_le_bytes(
+        caches.data[o3.offsets[0] as usize..o3.offsets[0] as usize + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(f3, 5.0);
+
+    // Control 2: hiding the overridden property bypasses the MRU props_range cache.
+    let v_hidden = DrawValues {
+        hidden: Some(wind_prop),
+        ..v_b
+    };
+    let (o4, _) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_hidden,
+        &cam,
+        false,
+        true,
+        None,
+        Some((200, 1)),
+        &mut caches,
+    );
+    assert_ne!(o4.offsets[0], o3.offsets[0]);
+    let f4 = f32::from_le_bytes(
+        caches.data[o4.offsets[0] as usize..o4.offsets[0] as usize + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(f4, 0.0);
+
+    // Control 3: a coalesced second CommandBatch reusing the same `(100, 1)` props_range with
+    // different override values must not alias after `clear_batch_props_caches`.
+    let ov_c = [(wind_prop, PropertyValue::Vector([9.0, 10.0, 11.0, 12.0]))];
+    let v_c = DrawValues {
+        overrides: &ov_c,
+        ..v_a
+    };
+    caches.clear_batch_props_caches();
+    let (o5, _) = push_program_uniforms_with_hints(
+        0,
+        &program,
+        &plan,
+        &layout,
+        &dots,
+        Some(&block),
+        &v_c,
+        &cam,
+        false,
+        true,
+        None,
+        Some((100, 1)),
+        &mut caches,
+    );
+    assert_ne!(o5.offsets[0], o1.offsets[0]);
+    let f5 = f32::from_le_bytes(
+        caches.data[o5.offsets[0] as usize..o5.offsets[0] as usize + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(f5, 9.0);
 }
