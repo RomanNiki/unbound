@@ -19,6 +19,8 @@ liblzma = { version = "0.4", features = ["static"], optional = true }
 # Optional rayon for parallel multi-block LZ4/uncompressed decompression and parallel CRC-32.
 rayon = { workspace = true, optional = true }
 lzma-rs = "0.3"
+serde.workspace = true
+serde_json.workspace = true
 texture2ddecoder = "0.1"
 unbound-yaml.workspace = true
 

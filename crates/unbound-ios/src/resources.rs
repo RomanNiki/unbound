@@ -350,6 +350,22 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
     *slot = next;
 }
 
+/// Resolves a packed iOS raw asset file (e.g. binary `LightingData.asset`) by asset GUID.
+pub fn resolve_asset_raw_guid(guid: &str) -> Option<PathBuf> {
+    let g_lower = guid.to_ascii_lowercase();
+    let idx = index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = idx.assets_by_guid.get(&g_lower)?;
+    if !entry.raw_path.is_empty()
+        && let Ok(p) = idx.resolve_unbound_file(&entry.raw_path)
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    None
+}
+
 /// Resolves a packed iOS font file by asset GUID (`Data/unbound/fonts/<guid>.{ttf,otf,ttc}` or
 /// `resources.json` `raw_path`).
 pub fn resolve_font_guid(guid: &str) -> Option<PathBuf> {

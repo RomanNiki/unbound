@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use unbound_assets::{
     AssetCache,
-    lighting::{BuiltinLightingImporter, ObjectPtr},
+    lighting::{
+        BuiltinLightingImporter, json_floats, lighting_data_to_json, try_read_light_probes_bytes,
+    },
     serialized_mesh::SerializedMeshImporter,
     serialized_texture::SerializedTextureImporter,
     texture::unity_format,
@@ -80,7 +82,7 @@ pub fn lighting_data(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64) 
         return Ok(Json::Null);
     };
     if !is_builtin_file(guid) {
-        return read_lighting_data(&file, guid, file_id);
+        return read_lighting_data(db, unity_data, &file, guid, file_id);
     }
     let key = (file, file_id);
     if let Some(reply) = BUILTIN_LIGHTING
@@ -91,7 +93,7 @@ pub fn lighting_data(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64) 
     {
         return Ok(reply.clone());
     }
-    let reply = read_lighting_data(&key.0, guid, file_id)?;
+    let reply = read_lighting_data(db, unity_data, &key.0, guid, file_id)?;
     BUILTIN_LIGHTING
         .lock()
         .unwrap()
@@ -100,7 +102,13 @@ pub fn lighting_data(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64) 
     Ok(reply)
 }
 
-fn read_lighting_data(file: &Path, guid: &str, file_id: i64) -> Result<Json> {
+fn read_lighting_data(
+    db: &AssetDb,
+    unity_data: &Path,
+    file: &Path,
+    guid: &str,
+    file_id: i64,
+) -> Result<Json> {
     let cache = AssetCache::new(unbound_project::cache_root().join("builtin"));
     let importer = BuiltinLightingImporter { path_id: file_id };
     let data = cache
@@ -112,81 +120,44 @@ fn read_lighting_data(file: &Path, guid: &str, file_id: i64) -> Result<Json> {
     let Some(data) = data.as_ref() else {
         return Ok(Json::Null);
     };
-    let reference = |p: &Option<ObjectPtr>| match p {
-        Some(p) => json!({ "guid": p.guid.as_deref().unwrap_or(guid), "fileId": p.path_id }),
-        None => Json::Null,
+    let external_probes = if data.probes.is_none()
+        && let Some(ext) = &data.external_probes
+        && let Some(ext_guid) = &ext.guid
+        && let Some(ext_file) = try_serialized_file(db, unity_data, ext_guid)?
+    {
+        let bytes = std::fs::read(&ext_file).with_context(|| {
+            format!(
+                "reading external LightProbes {} of {}",
+                ext.path_id,
+                ext_file.display()
+            )
+        })?;
+        try_read_light_probes_bytes(&bytes, ext.path_id, data.has_realtime_gi).with_context(
+            || {
+                format!(
+                    "decoding external LightProbes {} of {}",
+                    ext.path_id,
+                    ext_file.display()
+                )
+            },
+        )?
+    } else {
+        None
     };
-    let probes = data.probes.as_ref().map(|p| {
-        json!({
-            "positions": floats(p.positions.iter().flatten()),
-            "coefficients": floats(p.coefficients.iter().flatten()),
-            "tetrahedra": p.tetrahedra.iter().map(|t| json!({
-                "indices": t.indices,
-                "neighbors": t.neighbors,
-                "matrix": floats(&t.matrix),
-            })).collect::<Vec<_>>(),
-            "hullRays": floats(p.hull_rays.iter().flatten()),
-            "occlusion": p.occlusion.iter().map(|o| json!({
-                "lights": o.light_index,
-                "values": floats(&o.occlusion),
-                "channels": o.mask_channel,
-            })).collect::<Vec<_>>(),
-        })
-    });
-    Ok(json!({
-        "name": data.name,
-        "lightmapsMode": data.lightmaps_mode,
-        "ambientProbe": floats(&data.ambient_probe),
-        "defaultReflection": reference(&data.default_reflection),
-        "reflectionProbes": data.reflection_probes.iter().map(|(id, cubemap)| json!({
-            "object": id.object,
-            "prefab": id.prefab,
-            "cubemap": reference(cubemap),
-        })).collect::<Vec<_>>(),
-        "lightmaps": data.lightmaps.iter().map(|[color, dir, mask]| json!({
-            "color": reference(color),
-            "dir": reference(dir),
-            "shadowMask": reference(mask),
-        })).collect::<Vec<_>>(),
-        "renderers": data.renderers.iter().map(|r| json!({
-            "object": r.id.object,
-            "prefab": r.id.prefab,
-            "index": r.lightmap_index,
-            "st": floats(&r.lightmap_st),
-            "indexDynamic": r.lightmap_index_dynamic,
-            "stDynamic": floats(&r.lightmap_st_dynamic),
-        })).collect::<Vec<_>>(),
-        "lights": data.lights.iter().map(|l| json!({
-            "object": l.id.object,
-            "prefab": l.id.prefab,
-            "probeOcclusionLightIndex": l.probe_occlusion_light_index,
-            "occlusionMaskChannel": l.occlusion_mask_channel,
-            "lightmapBakeType": l.lightmap_bake_type,
-            "mixedLightingMode": l.mixed_lighting_mode,
-            "isBaked": l.is_baked,
-        })).collect::<Vec<_>>(),
-        "probes": probes,
-    }))
+    Ok(lighting_data_to_json(data, guid, external_probes.as_ref()))
 }
 
 /// A float of the lighting data and realtime GI replies: a number, or for a non-finite value its name, which
 /// serde_json would write as null. Bakes hold such values: the lightmap scale and offset of a
 /// renderer whose lightmap UVs have no area (infinite scale, NaN offset; tests/projects/lightingdatanan),
 /// unused hull rays and matrix rows of light probe cells (NaN).
+#[cfg(test)]
 fn float(value: f32) -> Json {
-    if value.is_finite() {
-        Json::from(value)
-    } else if value.is_nan() {
-        Json::from("NaN")
-    } else if value > 0.0 {
-        Json::from("Infinity")
-    } else {
-        Json::from("-Infinity")
-    }
+    unbound_assets::lighting::json_float(value)
 }
 
 pub(crate) fn floats<'a>(values: impl IntoIterator<Item = &'a f32>) -> Json {
-    Json::Array(values.into_iter().map(|&v| float(v)).collect())
+    json_floats(values)
 }
 
 /// Uploads a texture or cubemap of a serialized file under `handle`: `{ name, width, height,

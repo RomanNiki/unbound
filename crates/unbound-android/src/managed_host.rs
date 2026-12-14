@@ -1505,7 +1505,29 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(b"\"\"".to_vec()) };
             0
         }
-        "lighting-data" | "realtime-gi-load" => {
+        "lighting-data" => {
+            let resolve = |guid: &str| {
+                let hex = guid.to_ascii_lowercase();
+                let table = extracted_assets().lock().ok()?;
+                let indexed = table.by_guid.get(&hex)?;
+                indexed
+                    .local_file
+                    .is_file()
+                    .then(|| indexed.local_file.clone())
+            };
+            match unbound_mobile_runtime::lighting::lighting_data_request(&req_str, resolve) {
+                Ok(json) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                    0
+                }
+                Err(e) => {
+                    let err = format!("lighting-data failed: {e:#}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "realtime-gi-load" => {
             unsafe { *out_buf = NativeBuffer::from_vec(b"null".to_vec()) };
             0
         }
