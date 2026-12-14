@@ -382,6 +382,7 @@ public static unsafe class BuildPipelineHost
         CollectDelayAssemblies(beforeDelay, driverAssemblies);
 
         var sw = Stopwatch.StartNew();
+        long buildMsBaseline = BuildPipeline.s_BuildPlayerElapsedMs;
 
         // If the invoked method only scheduled an EditorApplication.delayCall (no immediate
         // EditorApplication.update subscription), run one tick to execute that delayCall and
@@ -404,7 +405,8 @@ public static unsafe class BuildPipelineHost
                 break;
             }
 
-            if (sw.ElapsedMilliseconds > timeoutMs)
+            long nonBuildElapsedMs = sw.ElapsedMilliseconds - Math.Max(0, BuildPipeline.s_BuildPlayerElapsedMs - buildMsBaseline);
+            if (nonBuildElapsedMs > timeoutMs)
                 throw new TimeoutException(
                     $"Custom build pipeline timed out after {timeoutMs} ms while waiting for EditorApplication.update callbacks to finish.");
 

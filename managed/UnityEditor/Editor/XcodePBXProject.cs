@@ -477,6 +477,21 @@ namespace UnityEditor.iOS.Xcode
         string m_UnityMainTargetGuid;
         string m_UnityFrameworkTargetGuid;
         string m_UnityTestTargetGuid;
+        readonly PbxProjectSectionCompat m_ProjectSection = new PbxProjectSectionCompat();
+
+        // Internal projection for UnityEditor.iOS.Xcode compatibility when postprocessors reflect
+        // on PBXProject.project.project.entitlementsFile.
+        internal PbxProjectSectionCompat project => m_ProjectSection;
+
+        internal sealed class PbxProjectSectionCompat
+        {
+            internal PbxProjectObjectDataCompat project { get; } = new PbxProjectObjectDataCompat();
+        }
+
+        internal sealed class PbxProjectObjectDataCompat
+        {
+            internal string entitlementsFile;
+        }
 
         static readonly Dictionary<string, (string FileType, string Phase)> s_ExtensionInfo =
             new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase)
@@ -891,6 +906,14 @@ namespace UnityEditor.iOS.Xcode
             string phaseGuid = ResolvePhaseForFile(targetGuid, fileGuid);
             if (!string.IsNullOrEmpty(phaseGuid))
                 AddFileToBuildSectionInternal(targetGuid, phaseGuid, fileGuid, compileFlags: compileFlags, weak: false, attributes: null);
+        }
+
+        internal void AddBuildFileImpl(string targetGuid, string fileGuid, bool weak, string compileFlags)
+        {
+            if (string.IsNullOrEmpty(targetGuid) || string.IsNullOrEmpty(fileGuid)) return;
+            string phaseGuid = ResolvePhaseForFile(targetGuid, fileGuid);
+            if (!string.IsNullOrEmpty(phaseGuid))
+                AddFileToBuildSectionInternal(targetGuid, phaseGuid, fileGuid, compileFlags: compileFlags, weak: weak, attributes: null);
         }
 
         public void AddFileToBuildSection(string targetGuid, string sectionGuid, string fileGuid)
@@ -1445,5 +1468,67 @@ namespace UnityEditor.iOS.Xcode.Extensions
             if (!string.IsNullOrEmpty(linkToTargetGuid))
                 proj.AddFileToBuild(linkToTargetGuid, fileGuid);
         }
+    }
+}
+
+namespace UnityEditor.iOS.Xcode.PBX
+{
+    internal enum PBXFileType
+    {
+        NotBuildable = 0,
+        Framework = 1,
+        Source = 2,
+        Header = 3,
+        Resource = 4,
+        CopyFile = 5,
+        ShellScript = 6,
+    }
+
+    internal partial class FileTypeUtils
+    {
+        internal partial class FileTypeDesc
+        {
+            public string name;
+            public PBXFileType type;
+            public bool isExplicit;
+
+            public FileTypeDesc(string typeName, PBXFileType type)
+            {
+                this.name = typeName;
+                this.type = type;
+                this.isExplicit = false;
+            }
+
+            public FileTypeDesc(string typeName, PBXFileType type, bool isExplicit)
+            {
+                this.name = typeName;
+                this.type = type;
+                this.isExplicit = isExplicit;
+            }
+        }
+
+        private static Dictionary<string, FileTypeDesc> types = new Dictionary<string, FileTypeDesc>
+        {
+            { "a", new FileTypeDesc("archive.ar", PBXFileType.Framework) },
+            { "app", new FileTypeDesc("wrapper.application", PBXFileType.NotBuildable, true) },
+            { "appex", new FileTypeDesc("wrapper.app-extension", PBXFileType.CopyFile) },
+            { "bundle", new FileTypeDesc("wrapper.plug-in", PBXFileType.Resource) },
+            { "c", new FileTypeDesc("sourcecode.c.c", PBXFileType.Source) },
+            { "cc", new FileTypeDesc("sourcecode.cpp.cpp", PBXFileType.Source) },
+            { "cpp", new FileTypeDesc("sourcecode.cpp.cpp", PBXFileType.Source) },
+            { "dylib", new FileTypeDesc("compiled.mach-o.dylib", PBXFileType.Framework) },
+            { "framework", new FileTypeDesc("wrapper.framework", PBXFileType.Framework) },
+            { "h", new FileTypeDesc("sourcecode.c.h", PBXFileType.Header) },
+            { "hpp", new FileTypeDesc("sourcecode.cpp.h", PBXFileType.Header) },
+            { "m", new FileTypeDesc("sourcecode.c.objc", PBXFileType.Source) },
+            { "mm", new FileTypeDesc("sourcecode.cpp.objcpp", PBXFileType.Source) },
+            { "plist", new FileTypeDesc("text.plist.xml", PBXFileType.Resource) },
+            { "png", new FileTypeDesc("image.png", PBXFileType.Resource) },
+            { "swift", new FileTypeDesc("sourcecode.swift", PBXFileType.Source) },
+            { "tbd", new FileTypeDesc("sourcecode.text-based-dylib-definition", PBXFileType.Framework) },
+            { "xcassets", new FileTypeDesc("folder.assetcatalog", PBXFileType.Resource) },
+            { "xcframework", new FileTypeDesc("wrapper.xcframework", PBXFileType.Framework) },
+            { "xib", new FileTypeDesc("file.xib", PBXFileType.Resource) },
+        };
     }
 }

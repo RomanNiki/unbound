@@ -65,6 +65,8 @@ static class FrameworkShims
         // under NativeAOT, and hide Unbound's temporary/unloading collectible contexts (ILPP, stale
         // domain reloads, and their tracked dynamic assemblies) so reflection scans never hit 0x80131509.
         [("System.AppDomain", "GetAssemblies")] = typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.GetAssemblies))!,
+        // Mono on Unix parses single-quoted tokens in ProcessStartInfo.Arguments (e.g. `/bin/bash -c '...'`).
+        [("System.Diagnostics.Process", "Start")] = typeof(Unbound.MonoProcess).GetMethod(nameof(Unbound.MonoProcess.Start), new[] { typeof(System.Diagnostics.Process) })!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -106,6 +108,8 @@ static class FrameworkShims
             typeof(Unbound.MonoType).GetMethods().Where(m => m.Name == nameof(Unbound.MonoType.GetType)).ToArray(),
         [("System.Reflection.Emit.AssemblyBuilder", "DefineDynamicAssembly")] =
             typeof(Unbound.MonoAssemblyBuilder).GetMethods().Where(m => m.Name == nameof(Unbound.MonoAssemblyBuilder.DefineDynamicAssembly)).ToArray(),
+        [("System.Diagnostics.Process", "Start")] =
+            typeof(Unbound.MonoProcess).GetMethods().Where(m => m.Name == nameof(Unbound.MonoProcess.Start) && m.GetParameters().Length > 0 && m.GetParameters()[0].ParameterType != typeof(System.Diagnostics.Process)).ToArray(),
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
@@ -125,6 +129,7 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"),
         ("System.Reflection.Module", "get_Name"),
+        ("System.Diagnostics.Process", "Start"),
     };
 
     internal static byte[] Redirect(byte[] image) => Redirect(image, playerOnly: false);
@@ -166,6 +171,7 @@ static class FrameworkShims
                     }
                     if (instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference group
                         && !group.HasThis
+                        && !(playerOnly && s_EditorOnlyReplaced.Contains((group.DeclaringType.FullName, group.Name)))
                         && ReplacedWithArguments(module, group) is MethodReference groupReplacement)
                     {
                         // A delegate made of a member with parameters
@@ -206,6 +212,7 @@ static class FrameworkShims
                         continue;
                     }
                     if (!(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name)))
+                        && !(playerOnly && s_EditorOnlyReplaced.Contains((target.DeclaringType.FullName, target.Name)))
                         && instruction.Previous?.OpCode != OpCodes.Constrained
                         && ReplacedWithArguments(module, target) is MethodReference withArguments)
                     {

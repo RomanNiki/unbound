@@ -251,5 +251,45 @@ namespace UnityEngine.Tests
                 Directory.Delete(dir, true);
             }
         }
+
+        [Fact]
+        public void PBXProject_InternalPostprocessCompatMembers_AndFileTypeUtilsWork()
+        {
+            var proj = new PBXProject();
+            proj.ReadFromString(SamplePbxproj);
+
+            // FileTypeUtils exposes Xcode extension metadata used by postprocess reflection helpers.
+            var fileTypeUtils = typeof(PBXProject).Assembly.GetType("UnityEditor.iOS.Xcode.PBX.FileTypeUtils");
+            Assert.NotNull(fileTypeUtils);
+            var typesField = fileTypeUtils.GetField("types", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(typesField);
+            var typesDict = Assert.IsAssignableFrom<System.Collections.IDictionary>(typesField.GetValue(null));
+            Assert.True(typesDict.Contains("xcframework"));
+            Assert.True(typesDict.Contains("framework"));
+            Assert.True(typesDict.Contains("a"));
+            Assert.True(typesDict.Contains("tbd"));
+
+            // AddBuildFileImpl adds a PBXBuildFile entry for an added file reference into the target's build phase.
+            string targetGuid = proj.GetUnityMainTargetGuid();
+            string fileGuid = proj.AddFile("Frameworks/Extra.framework", "Frameworks/Extra.framework", PBXSourceTree.Source);
+            var addBuildFileImpl = typeof(PBXProject).GetMethod("AddBuildFileImpl", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(addBuildFileImpl);
+            addBuildFileImpl.Invoke(proj, new object[] { targetGuid, fileGuid, false, null });
+            Assert.Contains(fileGuid, proj.WriteToString());
+
+            // Internal project.project.entitlementsFile member reflects target entitlements assignment.
+            var projectProp = typeof(PBXProject).GetProperty("project", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(projectProp);
+            object projData = projectProp.GetValue(proj);
+            Assert.NotNull(projData);
+            var innerProjectProp = projData.GetType().GetProperty("project", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(innerProjectProp);
+            object innerProject = innerProjectProp.GetValue(projData);
+            Assert.NotNull(innerProject);
+            var entField = innerProject.GetType().GetField("entitlementsFile", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(entField);
+            entField.SetValue(innerProject, "App.entitlements");
+            Assert.Equal("App.entitlements", entField.GetValue(innerProject));
+        }
     }
 }

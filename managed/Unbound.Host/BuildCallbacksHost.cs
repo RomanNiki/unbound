@@ -112,6 +112,7 @@ internal sealed class ImportScriptedAssetsResponse
 internal sealed class ScanPluginTypesRequest
 {
     public List<string> DllPaths { get; set; } = new();
+    public List<string> PreserveScanDllPaths { get; set; } = new();
 }
 
 internal sealed class ScannedPluginType
@@ -123,6 +124,8 @@ internal sealed class ScannedPluginType
 internal sealed class ScanPluginTypesResponse
 {
     public List<ScannedPluginType> Types { get; set; } = new();
+    public List<string> RootAssemblies { get; set; } = new();
+    public List<string> InitializerAssemblies { get; set; } = new();
 }
 
 internal sealed class BakeScriptedAssetItem
@@ -774,7 +777,7 @@ public static class BuildCallbacksHost
                     var td = reader.GetTypeDefinition(handle);
                     if (td.BaseType.IsNil) continue;
                     string fullName = GetFullTypeName(reader, handle);
-                    if (string.IsNullOrEmpty(fullName) || fullName.Contains('`') || fullName.Contains('<'))
+                    if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
                         continue;
                     string simpleName = reader.GetString(td.Name);
                     bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0
@@ -825,7 +828,167 @@ public static class BuildCallbacksHost
                 }
             }
         }
+
+        // Also scan player/plugin assemblies for Unity linker preservation attributes
+        // (`[Preserve]`, `[RuntimeInitializeOnLoadMethod]`, `[assembly: AlwaysLinkAssembly]`,
+        // `[assembly: Preserve]`) so NativeAOT (`TrimMode=full`) honors UnityLinker contracts on
+        // precompiled plugins and static/nested types loaded by reflection.
+        var preservePaths = request.PreserveScanDllPaths.Count > 0
+            ? request.PreserveScanDllPaths
+            : request.DllPaths;
+        var rootAsmSet = new HashSet<string>(StringComparer.Ordinal);
+        var initAsmSet = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string dllPath in preservePaths)
+        {
+            if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
+                continue;
+            try
+            {
+                using var fs = File.OpenRead(dllPath);
+                using var pe = new PEReader(fs);
+                if (!pe.HasMetadata) continue;
+                var reader = pe.GetMetadataReader();
+                string asmName = reader.IsAssembly
+                    ? reader.GetString(reader.GetAssemblyDefinition().Name)
+                    : Path.GetFileNameWithoutExtension(dllPath);
+
+                bool asmAlwaysLink = false;
+                bool asmPreserve = false;
+                if (reader.IsAssembly)
+                {
+                    foreach (var attrHandle in reader.GetAssemblyDefinition().GetCustomAttributes())
+                    {
+                        string? attrName = GetCustomAttributeSimpleName(reader, attrHandle);
+                        if (attrName == "AlwaysLinkAssemblyAttribute")
+                            asmAlwaysLink = true;
+                        else if (attrName == "PreserveAttribute")
+                            asmPreserve = true;
+                    }
+                }
+
+                int preservedInAsm = 0;
+                foreach (var handle in reader.TypeDefinitions)
+                {
+                    var td = reader.GetTypeDefinition(handle);
+                    string rawName = reader.GetString(td.Name);
+                    if (rawName == "<Module>" || rawName.Contains('<'))
+                        continue;
+                    string fullName = GetFullTypeName(reader, handle);
+                    if (string.IsNullOrEmpty(fullName) || fullName.Contains('<'))
+                        continue;
+
+                    bool preserveType = HasUnityPreserveAttribute(reader, td.GetCustomAttributes(), out bool hasInit);
+                    if (!preserveType || !hasInit)
+                    {
+                        foreach (var m in td.GetMethods())
+                        {
+                            if (HasUnityPreserveAttribute(reader, reader.GetMethodDefinition(m).GetCustomAttributes(), out bool mInit))
+                                preserveType = true;
+                            if (mInit) hasInit = true;
+                            if (preserveType && hasInit) break;
+                        }
+                    }
+                    if (!preserveType)
+                    {
+                        foreach (var f in td.GetFields())
+                        {
+                            if (HasUnityPreserveAttribute(reader, reader.GetFieldDefinition(f).GetCustomAttributes(), out _))
+                            {
+                                preserveType = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!preserveType)
+                    {
+                        foreach (var p in td.GetProperties())
+                        {
+                            if (HasUnityPreserveAttribute(reader, reader.GetPropertyDefinition(p).GetCustomAttributes(), out _))
+                            {
+                                preserveType = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!preserveType)
+                    {
+                        foreach (var ev in td.GetEvents())
+                        {
+                            if (HasUnityPreserveAttribute(reader, reader.GetEventDefinition(ev).GetCustomAttributes(), out _))
+                            {
+                                preserveType = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (hasInit && initAsmSet.Add(asmName))
+                        response.InitializerAssemblies.Add(asmName);
+
+                    if (preserveType)
+                    {
+                        preservedInAsm++;
+                        if (matched.Add((asmName, fullName)))
+                        {
+                            response.Types.Add(new ScannedPluginType
+                            {
+                                Assembly = asmName,
+                                FullName = fullName,
+                            });
+                        }
+                    }
+                }
+
+                if ((asmPreserve || (asmAlwaysLink && preservedInAsm == 0)) && rootAsmSet.Add(asmName))
+                    response.RootAssemblies.Add(asmName);
+            }
+            catch
+            {
+                // Skip native or non-CLI DLLs cleanly.
+            }
+        }
+
         return response;
+    }
+
+    static bool HasUnityPreserveAttribute(MetadataReader reader, CustomAttributeHandleCollection attrs, out bool hasRuntimeInit)
+    {
+        hasRuntimeInit = false;
+        bool preserved = false;
+        foreach (var h in attrs)
+        {
+            string? name = GetCustomAttributeSimpleName(reader, h);
+            if (name == "PreserveAttribute")
+            {
+                preserved = true;
+            }
+            else if (name == "RuntimeInitializeOnLoadMethodAttribute")
+            {
+                preserved = true;
+                hasRuntimeInit = true;
+            }
+        }
+        return preserved;
+    }
+
+    static string? GetCustomAttributeSimpleName(MetadataReader reader, CustomAttributeHandle handle)
+    {
+        var ctor = reader.GetCustomAttribute(handle).Constructor;
+        if (ctor.Kind == HandleKind.MemberReference)
+        {
+            var parent = reader.GetMemberReference((MemberReferenceHandle)ctor).Parent;
+            if (parent.Kind == HandleKind.TypeReference)
+                return reader.GetString(reader.GetTypeReference((TypeReferenceHandle)parent).Name);
+            if (parent.Kind == HandleKind.TypeDefinition)
+                return reader.GetString(reader.GetTypeDefinition((TypeDefinitionHandle)parent).Name);
+        }
+        else if (ctor.Kind == HandleKind.MethodDefinition)
+        {
+            var decl = reader.GetMethodDefinition((MethodDefinitionHandle)ctor).GetDeclaringType();
+            if (!decl.IsNil)
+                return reader.GetString(reader.GetTypeDefinition(decl).Name);
+        }
+        return null;
     }
 
     static string GetFullTypeName(MetadataReader reader, TypeDefinitionHandle handle)

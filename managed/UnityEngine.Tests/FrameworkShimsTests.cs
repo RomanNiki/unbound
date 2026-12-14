@@ -1232,5 +1232,58 @@ namespace UnityEngine.Tests
                     ? LoadFromStream(new MemoryStream(m_DepBytes))
                     : null;
         }
+
+        [Fact]
+        public void MonoProcess_SplitsUnixSingleQuotedArguments_AndRedirectsProcessStart()
+        {
+            var tokens = new List<string>();
+            Assert.True(Unbound.MonoProcess.TrySplitUnixArguments("'/bin/sh' -c 'echo hello world'", tokens));
+            Assert.Equal(new[] { "/bin/sh", "-c", "echo hello world" }, tokens);
+
+            // Escaped quote & adjacent quoted/unquoted segments.
+            tokens.Clear();
+            Assert.True(Unbound.MonoProcess.TrySplitUnixArguments("-o 'path/with spaces/out.txt' --flag=\"a b\"", tokens));
+            Assert.Equal(new[] { "-o", "path/with spaces/out.txt", "--flag=a b" }, tokens);
+
+            // Unterminated single quote returns false so caller falls back cleanly.
+            tokens.Clear();
+            Assert.False(Unbound.MonoProcess.TrySplitUnixArguments("-c 'unterminated", tokens));
+
+            // End-to-end Process.Start redirect on Unix executes single-quoted args properly.
+            if (!OperatingSystem.IsWindows())
+            {
+                var image = Compile("""
+                    using System.Diagnostics;
+
+                    public static class ProcessProbe
+                    {
+                        public static string Run()
+                        {
+                            var psi = new ProcessStartInfo
+                            {
+                                FileName = "/bin/sh",
+                                Arguments = "-c 'printf ok-single-quote'",
+                                UseShellExecute = false,
+                                RedirectStandardOutput = true,
+                                CreateNoWindow = true,
+                            };
+                            using var p = Process.Start(psi);
+                            string stdout = p.StandardOutput.ReadToEnd();
+                            p.WaitForExit();
+                            return stdout;
+                        }
+                    }
+                    """);
+
+                var redirected = FrameworkShims.Redirect(image);
+                Assert.NotSame(image, redirected);
+                CollectibleContexts.Use(nameof(MonoProcess_SplitsUnixSingleQuotedArguments_AndRedirectsProcessStart), context =>
+                {
+                    var asm = context.LoadFromStream(new MemoryStream(redirected));
+                    var output = (string)asm.GetType("ProcessProbe").GetMethod("Run").Invoke(null, null);
+                    Assert.Equal("ok-single-quote", output);
+                });
+            }
+        }
     }
 }
