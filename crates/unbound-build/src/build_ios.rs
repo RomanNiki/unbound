@@ -2907,7 +2907,7 @@ struct MachoExtSym<'a> {
     is_weak_def: bool,
 }
 
-/// Shared pure-Rust Mach-O external symbol visitor.
+/// Shared pure-Rust Mach-O external entry visitor.
 /// Invokes `visitor` for every non-STAB external entry in `LC_SYMTAB` without external tools.
 fn visit_macho_ext_symbols(
     file: &mut fs::File,
@@ -11738,7 +11738,7 @@ end
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Incomplete universal simulator archive: arm64 wrapper references an internal core symbol
+        // 1. Incomplete universal simulator archive: arm64 wrapper references an internal core export
         //    that is omitted from arm64 but strongly defined in x86_64.
         let arm64_wrapper = make_synthetic_macho64_object(
             MACHO_CPU_TYPE_ARM64,
@@ -11788,7 +11788,7 @@ end
         assert!(exports.contains("CSharp_AudioInit"));
         assert!(exports.contains("x64_extra_c_export"));
 
-        // 2. Control: complete universal simulator archive where arm64 defines the core symbol.
+        // 2. Control: complete universal simulator archive where arm64 defines the core export.
         let arm64_core = make_synthetic_macho64_object(
             MACHO_CPU_TYPE_ARM64,
             Some(MACHO_PLATFORM_IOSSIMULATOR),
@@ -11812,7 +11812,7 @@ end
             IosPluginKind::StaticLib
         ));
 
-        // 3. Control: weak/linkonce symbol in x86_64 referenced by arm64 does not reject the slice.
+        // 3. Control: weak/linkonce export in x86_64 referenced by arm64 does not reject the slice.
         let arm64_weak_ref = make_synthetic_macho64_object(
             MACHO_CPU_TYPE_ARM64,
             Some(MACHO_PLATFORM_IOSSIMULATOR),
@@ -12260,7 +12260,7 @@ ld: unresolved entries not found for architecture arm64
     fn unsigned_device_retry_only_applies_to_implicit_project_team_signing_failures() {
         let missing_profile_log = "Unity-iPhone.xcodeproj: error: No profiles for 'com.example.app' were found: Xcode couldn't find any iOS App Development provisioning profiles matching 'com.example.app'. Automatic signing is disabled and unable to generate a profile.";
         let no_cert_log = "error: No signing certificate \"iOS Development\" found: No \"iOS Development\" signing certificate matching team ID \"TEAM123456\" with a private key was found.";
-        let linker_error_log = "Undefined symbols for architecture arm64:\n  \"_missing_symbol\", referenced from:\n      _main in main.o\nld: symbol(s) not found for architecture arm64";
+        let linker_error_log = "clang: error: linker command failed with exit code 1 (use -v to see invocation)\nld: unresolved reference \"_missing_entry\" for architecture arm64";
 
         // Implicit team ID from ProjectSettings + missing profile / cert -> retry unsigned.
         assert!(should_retry_unsigned_device_build(
