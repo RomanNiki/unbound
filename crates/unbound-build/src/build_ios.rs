@@ -3401,6 +3401,7 @@ pub(crate) struct IosXcodeFinalizePlan {
     pub(crate) product_name: String,
     pub(crate) deployment_target: String,
     pub(crate) team_id: Option<String>,
+    pub(crate) team_id_explicit: bool,
     pub(crate) staged_local_pods: Option<BTreeMap<String, String>>,
     pub(crate) wants_pod_install: bool,
     pub(crate) pod_install_explicit: bool,
@@ -3526,7 +3527,14 @@ pub(crate) fn generate_ios_xcode_project(
             project.settings.ios_target_os_version.trim().to_string()
         }
     });
-    let team_id = args.team_id.clone().or_else(|| {
+    let explicit_team_id = args
+        .team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToString::to_string);
+    let team_id_explicit = explicit_team_id.is_some();
+    let team_id = explicit_team_id.or_else(|| {
         let t = project.settings.apple_developer_team_id.trim();
         (!t.is_empty()).then(|| t.to_string())
     });
@@ -4031,6 +4039,7 @@ pub(crate) fn generate_ios_xcode_project(
         product_name,
         deployment_target,
         team_id,
+        team_id_explicit,
         staged_local_pods,
         wants_pod_install,
         pod_install_explicit: args.pod_install,
@@ -4039,6 +4048,39 @@ pub(crate) fn generate_ios_xcode_project(
         pod_bin,
         start,
     }))
+}
+
+/// Returns `true` when `xcodebuild` output indicates an iOS code-signing or provisioning-profile
+/// failure (for example, a project's committed `appleDeveloperTeamID` has no matching profile or
+/// signing certificate installed on the current macOS host).
+fn is_xcode_code_signing_error(log: &str) -> bool {
+    const SIGNING_ERROR_MARKERS: &[&str] = &[
+        "error: No profiles for '",
+        "error: No signing certificate ",
+        "error: Automatic signing is disabled",
+        "error: Signing for \"",
+        "requires a provisioning profile",
+        "doesn't include signing certificate",
+        "Code Signing Error:",
+    ];
+    SIGNING_ERROR_MARKERS.iter().any(|m| log.contains(m))
+        || (log.contains("Provisioning profile \"")
+            && (log.contains("doesn't match")
+                || log.contains("doesn't support")
+                || log.contains("cannot be used")
+                || log.contains("has expired")))
+}
+
+fn should_retry_unsigned_device_build(
+    sdk: IosSdk,
+    team_id: Option<&str>,
+    team_id_explicit: bool,
+    log: &str,
+) -> bool {
+    sdk == IosSdk::Device
+        && team_id.is_some()
+        && !team_id_explicit
+        && is_xcode_code_signing_error(log)
 }
 
 pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<()> {
@@ -4207,54 +4249,58 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
     let build_products_root = out_dir.join("BuildProducts");
     let obj_root = out_dir.join("BuildIntermediates");
 
-    let run_target_build =
-        |proj_rel: &str, target_name: &str| -> std::result::Result<(), (anyhow::Error, String)> {
-            let mut cmd = Command::new("xcodebuild");
+    let run_target_build = |proj_rel: &str,
+                            target_name: &str,
+                            force_unsigned: bool|
+     -> std::result::Result<(), (anyhow::Error, String)> {
+        let mut cmd = Command::new("xcodebuild");
+        cmd.args([
+            "-project",
+            proj_rel,
+            "-target",
+            target_name,
+            "-sdk",
+            sdk.xcode_sdk_name(),
+            "-configuration",
+            config_name,
+        ])
+        .arg(format!("SYMROOT={}", build_products_root.display()))
+        .arg(format!("OBJROOT={}", obj_root.display()))
+        .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
+        if force_unsigned || sdk == IosSdk::Simulator || plan.team_id.is_none() {
             cmd.args([
-                "-project",
-                proj_rel,
-                "-target",
-                target_name,
-                "-sdk",
-                sdk.xcode_sdk_name(),
-                "-configuration",
-                config_name,
-            ])
-            .arg(format!("SYMROOT={}", build_products_root.display()))
-            .arg(format!("OBJROOT={}", obj_root.display()))
-            .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-            if sdk == IosSdk::Simulator || plan.team_id.is_none() {
-                cmd.args([
-                    "CODE_SIGNING_ALLOWED=NO",
-                    "CODE_SIGNING_REQUIRED=NO",
-                    "CODE_SIGN_IDENTITY=",
-                ]);
-            }
-            cmd.arg("build").current_dir(xcode_dir);
-            let output = cmd
-                .output()
-                .context("running xcodebuild")
-                .map_err(|e| (e, String::new()))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let full_log = format!("{stdout}\n{stderr}");
-                let err = anyhow::anyhow!(
-                    "xcodebuild ({proj_rel} / {target_name}) failed ({}):\n{}\n{}",
-                    output.status,
-                    tail_lines(&stdout, 60),
-                    tail_lines(&stderr, 60)
-                );
-                return Err((err, full_log));
-            }
-            Ok(())
-        };
+                "CODE_SIGNING_ALLOWED=NO",
+                "CODE_SIGNING_REQUIRED=NO",
+                "CODE_SIGN_IDENTITY=",
+            ]);
+        }
+        cmd.arg("build").current_dir(xcode_dir);
+        let output = cmd
+            .output()
+            .context("running xcodebuild")
+            .map_err(|e| (e, String::new()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let full_log = format!("{stdout}\n{stderr}");
+            let err = anyhow::anyhow!(
+                "xcodebuild ({proj_rel} / {target_name}) failed ({}):\n{}\n{}",
+                output.status,
+                tail_lines(&stdout, 60),
+                tail_lines(&stderr, 60)
+            );
+            return Err((err, full_log));
+        }
+        Ok(())
+    };
 
-    let run_unity_app_build =
-        |build_pods_first: bool| -> std::result::Result<PathBuf, (anyhow::Error, String)> {
+    let mut pods_built = false;
+    let mut workspace_missing_dest = false;
+    let mut run_unity_app_build =
+        |force_unsigned: bool| -> std::result::Result<PathBuf, (anyhow::Error, String)> {
             let mut resolved_products =
                 build_products_root.join(sdk.build_products_subdir(config_name));
-            if use_workspace {
+            if use_workspace && !workspace_missing_dest {
                 let destination = match sdk {
                     IosSdk::Simulator => "generic/platform=iOS Simulator",
                     IosSdk::Device => "generic/platform=iOS",
@@ -4275,7 +4321,7 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                 ])
                 .arg(out_dir.join("DerivedData"))
                 .args(["ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO"]);
-                if sdk == IosSdk::Simulator || plan.team_id.is_none() {
+                if force_unsigned || sdk == IosSdk::Simulator || plan.team_id.is_none() {
                     cmd.args([
                         "CODE_SIGNING_ALLOWED=NO",
                         "CODE_SIGNING_REQUIRED=NO",
@@ -4303,13 +4349,19 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                         && (stderr.contains("Unable to find a destination")
                             || stderr.contains("Found no destinations"));
                     if missing_dest && xcode_dir.join("Pods/Pods.xcodeproj").is_dir() {
-                        if build_pods_first {
+                        workspace_missing_dest = true;
+                        if !pods_built {
                             println!(
                                 "Xcode scheme destination unavailable for this SDK runtime; building Pods-Unity-iPhone + Unity-iPhone targets directly..."
                             );
-                            run_target_build("Pods/Pods.xcodeproj", "Pods-Unity-iPhone")?;
+                            run_target_build(
+                                "Pods/Pods.xcodeproj",
+                                "Pods-Unity-iPhone",
+                                force_unsigned,
+                            )?;
+                            pods_built = true;
                         }
-                        run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
+                        run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone", force_unsigned)?;
                     } else {
                         let full_log = format!("{stdout}\n{stderr}");
                         let err = anyhow::anyhow!(
@@ -4321,46 +4373,66 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
                         return Err((err, full_log));
                     }
                 }
+            } else if use_workspace && workspace_missing_dest {
+                if !pods_built && xcode_dir.join("Pods/Pods.xcodeproj").is_dir() {
+                    run_target_build("Pods/Pods.xcodeproj", "Pods-Unity-iPhone", force_unsigned)?;
+                    pods_built = true;
+                }
+                run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone", force_unsigned)?;
             } else {
                 println!(
                     "Invoking xcodebuild ({}, {config_name})...",
                     sdk.xcode_sdk_name()
                 );
-                run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone")?;
+                run_target_build("Unity-iPhone.xcodeproj", "Unity-iPhone", force_unsigned)?;
             }
             Ok(resolved_products)
         };
 
-    let products_dir = match run_unity_app_build(true) {
+    let products_dir = match run_unity_app_build(false) {
         Ok(dir) => dir,
         Err((err, full_log)) => {
-            let undefs = if sdk == IosSdk::Simulator && !postprocess_exports.is_empty() {
-                parse_ld_undefined_symbols(&full_log)
+            if should_retry_unsigned_device_build(
+                sdk,
+                plan.team_id.as_deref(),
+                plan.team_id_explicit,
+                &full_log,
+            ) {
+                eprintln!(
+                    "Warning: iOS code signing failed for project team '{}' (no matching signing certificate/provisioning profile on this host); retrying unsigned device build (CODE_SIGNING_ALLOWED=NO). Pass --team-id <TEAM> to require signed device builds.",
+                    plan.team_id.as_deref().unwrap_or("<project>")
+                );
+                run_unity_app_build(true).map_err(|(retry_err, _)| retry_err)?
             } else {
-                BTreeSet::new()
-            };
-            if !undefs.is_empty() && undefs.iter().all(|s| postprocess_exports.contains_key(s)) {
-                let mut newly_added = 0usize;
-                for sym in &undefs {
-                    if let Some(&kind) = postprocess_exports.get(sym)
-                        && postprocess_stubbed.insert(sym.clone(), kind).is_none()
-                    {
-                        newly_added += 1;
+                let undefs = if sdk == IosSdk::Simulator && !postprocess_exports.is_empty() {
+                    parse_ld_undefined_symbols(&full_log)
+                } else {
+                    BTreeSet::new()
+                };
+                if !undefs.is_empty() && undefs.iter().all(|s| postprocess_exports.contains_key(s))
+                {
+                    let mut newly_added = 0usize;
+                    for sym in &undefs {
+                        if let Some(&kind) = postprocess_exports.get(sym)
+                            && postprocess_stubbed.insert(sym.clone(), kind).is_none()
+                        {
+                            newly_added += 1;
+                        }
                     }
-                }
-                if newly_added > 0 {
-                    let _ = write_sim_postprocess_stubs_mm(xcode_dir, &postprocess_stubbed)?;
-                    println!(
-                        "Generated {} weak Simulator stub(s) for {} postprocess device-only binary(ies); relinking...",
-                        postprocess_stubbed.len(),
-                        skipped_postprocess_count
-                    );
-                    run_unity_app_build(false).map_err(|(retry_err, _)| retry_err)?
+                    if newly_added > 0 {
+                        let _ = write_sim_postprocess_stubs_mm(xcode_dir, &postprocess_stubbed)?;
+                        println!(
+                            "Generated {} weak Simulator stub(s) for {} postprocess device-only binary(ies); relinking...",
+                            postprocess_stubbed.len(),
+                            skipped_postprocess_count
+                        );
+                        run_unity_app_build(false).map_err(|(retry_err, _)| retry_err)?
+                    } else {
+                        return Err(err);
+                    }
                 } else {
                     return Err(err);
                 }
-            } else {
-                return Err(err);
             }
         }
     };
@@ -11855,5 +11927,58 @@ ld: unresolved entries not found for architecture arm64
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn unsigned_device_retry_only_applies_to_implicit_project_team_signing_failures() {
+        let missing_profile_log = "Unity-iPhone.xcodeproj: error: No profiles for 'com.example.app' were found: Xcode couldn't find any iOS App Development provisioning profiles matching 'com.example.app'. Automatic signing is disabled and unable to generate a profile.";
+        let no_cert_log = "error: No signing certificate \"iOS Development\" found: No \"iOS Development\" signing certificate matching team ID \"TEAM123456\" with a private key was found.";
+        let linker_error_log = "Undefined symbols for architecture arm64:\n  \"_missing_symbol\", referenced from:\n      _main in main.o\nld: symbol(s) not found for architecture arm64";
+
+        // Implicit team ID from ProjectSettings + missing profile / cert -> retry unsigned.
+        assert!(should_retry_unsigned_device_build(
+            IosSdk::Device,
+            Some("TEAM123456"),
+            false,
+            missing_profile_log,
+        ));
+        assert!(should_retry_unsigned_device_build(
+            IosSdk::Device,
+            Some("TEAM123456"),
+            false,
+            no_cert_log,
+        ));
+
+        // Control: explicit CLI --team-id must NOT silently fall back to unsigned.
+        assert!(!should_retry_unsigned_device_build(
+            IosSdk::Device,
+            Some("TEAM123456"),
+            true,
+            missing_profile_log,
+        ));
+
+        // Control: non-signing linker/compiler failures must NOT trigger unsigned retry.
+        assert!(!should_retry_unsigned_device_build(
+            IosSdk::Device,
+            Some("TEAM123456"),
+            false,
+            linker_error_log,
+        ));
+
+        // Control: Simulator builds already disable signing and must NOT trigger device retry.
+        assert!(!should_retry_unsigned_device_build(
+            IosSdk::Simulator,
+            Some("TEAM123456"),
+            false,
+            missing_profile_log,
+        ));
+
+        // Control: no team ID already disabled signing on the first attempt.
+        assert!(!should_retry_unsigned_device_build(
+            IosSdk::Device,
+            None,
+            false,
+            missing_profile_log,
+        ));
     }
 }
