@@ -588,6 +588,8 @@ namespace UnityEditor.iOS.Xcode
             m_UnityMainTargetGuid = null;
             m_UnityFrameworkTargetGuid = null;
             m_UnityTestTargetGuid = null;
+            m_ProjectSection.project.entitlementsFile =
+                GetBuildPropertyForAnyConfig(GetUnityMainTargetGuid(), "CODE_SIGN_ENTITLEMENTS");
         }
 
         public void WriteToFile(string path)
@@ -1225,6 +1227,8 @@ namespace UnityEditor.iOS.Xcode
                 settings.Remove(name);
             else
                 settings.SetString(name, value);
+            if (string.Equals(name, "CODE_SIGN_ENTITLEMENTS", StringComparison.Ordinal))
+                m_ProjectSection.project.entitlementsFile = value;
         }
 
         public void SetBuildPropertyForConfig(IEnumerable<string> configGuids, string name, string value)
@@ -1392,6 +1396,7 @@ namespace UnityEditor.iOS.Xcode
             if (capability.requiresEntitlements && !string.IsNullOrEmpty(entitlementsFilePath))
             {
                 SetBuildProperty(targetGuid, "CODE_SIGN_ENTITLEMENTS", entitlementsFilePath);
+                m_ProjectSection.project.entitlementsFile = entitlementsFilePath;
                 if (!ContainsFileByProjectPath(entitlementsFilePath))
                     AddFile(entitlementsFilePath, entitlementsFilePath, PBXSourceTree.Source);
             }
@@ -1408,7 +1413,8 @@ namespace UnityEditor.iOS.Xcode
 
         public string GetEntitlementFilePathForTarget(string targetGuid)
         {
-            return GetBuildPropertyForAnyConfig(targetGuid, "CODE_SIGN_ENTITLEMENTS");
+            return GetBuildPropertyForAnyConfig(targetGuid, "CODE_SIGN_ENTITLEMENTS")
+                ?? m_ProjectSection.project.entitlementsFile;
         }
 
         public string AddShellScriptBuildPhase(string targetGuid, string name, string shellPath, string shellScript)
