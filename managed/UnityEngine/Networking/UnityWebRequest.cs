@@ -143,7 +143,10 @@ namespace UnityEngine.Networking
             {
                 if (value == null) throw new ArgumentNullException(nameof(value));
                 CheckModifiable("URL");
-                m_Url = value.IsAbsoluteUri ? value.AbsoluteUri : value.OriginalString;
+                if (!OperatingSystem.IsWindows() && value.IsAbsoluteUri && value.IsFile && value.IsUnc)
+                    m_Url = NormalizeUrl(value.OriginalString);
+                else
+                    m_Url = value.IsAbsoluteUri ? value.AbsoluteUri : value.OriginalString;
             }
         }
 
@@ -151,9 +154,35 @@ namespace UnityEngine.Networking
         static string NormalizeUrl(string url)
         {
             if (string.IsNullOrEmpty(url)) return "";
+            if (!OperatingSystem.IsWindows()
+                && url.StartsWith("file://", StringComparison.OrdinalIgnoreCase)
+                && !url.StartsWith("file:///", StringComparison.OrdinalIgnoreCase)
+                && !url.StartsWith("file://localhost/", StringComparison.OrdinalIgnoreCase))
+                return "file:///" + url.Substring("file://".Length);
             if (url.Contains("://", StringComparison.Ordinal)) return url;
             if (url.StartsWith("/", StringComparison.Ordinal)) return "file://" + url;
             return "http://" + url;
+        }
+
+        /// <summary>Resolves a file:// URI to a local path. On POSIX platforms, two-slash file URLs
+        /// (e.g. <c>file://Users/...</c> produced when a Uri is constructed from a path missing its
+        /// third slash) parse as Windows UNC paths (<c>\\users\...</c>) in .NET; normalize those
+        /// back to a rooted POSIX path while preserving unescaped characters.</summary>
+        internal static string ResolveLocalFilePath(Uri target, string rawUrl)
+        {
+            if (!OperatingSystem.IsWindows() && target.IsUnc && !string.IsNullOrEmpty(rawUrl)
+                && rawUrl.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+            {
+                var rest = rawUrl.Substring("file://".Length);
+                if (rest.StartsWith("localhost/", StringComparison.OrdinalIgnoreCase))
+                    rest = rest.Substring("localhost".Length);
+                var queryOrFrag = rest.IndexOfAny(new[] { '?', '#' });
+                if (queryOrFrag >= 0)
+                    rest = rest.Substring(0, queryOrFrag);
+                var unescaped = Uri.UnescapeDataString(rest);
+                return unescaped.StartsWith("/", StringComparison.Ordinal) ? unescaped : "/" + unescaped;
+            }
+            return target.LocalPath;
         }
 
         public string method
@@ -408,7 +437,8 @@ namespace UnityEngine.Networking
                     System.IO.FileStream file;
                     try
                     {
-                        file = new System.IO.FileStream(target.LocalPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                        var localPath = ResolveLocalFilePath(target, m_Url);
+                        file = new System.IO.FileStream(localPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
                             System.IO.FileShare.Read, 4096, useAsync: true);
                     }
                     catch (System.IO.IOException e) when (Compat.LocalFileRequestStatusMeasured
