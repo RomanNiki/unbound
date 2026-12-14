@@ -144,11 +144,82 @@ pub fn show_menu_bar(
                         ui.close();
                     }
                     ui.separator();
-                    let has_sel = state.active_selection_id.is_some();
-                    if menu_item_shortcut(ui, "Duplicate", &format!("{cmd}+D"), has_sel) {
-                        if let Some(id) = state.active_selection_id.clone() {
+                    let has_sel =
+                        !state.selected_ids.is_empty() || state.active_selection_id.is_some();
+                    if menu_item_shortcut(ui, "Cut", &format!("{cmd}+X"), has_sel) {
+                        let ids = if state.selected_ids.is_empty() {
+                            state.active_selection_id.clone().into_iter().collect()
+                        } else {
+                            state.selected_ids.clone()
+                        };
+                        if !ids.is_empty() {
+                            state.hierarchy_clipboard_count = ids.len();
                             bridge.send_command(
-                                NativeGuiCommand::GameObjectDuplicate { id },
+                                NativeGuiCommand::GameObjectCopyPaste {
+                                    action: 1,
+                                    ids,
+                                    target_parent_id: None,
+                                    target_scene: None,
+                                },
+                                "Cut",
+                                RefreshFlags::new(true, true, false),
+                            );
+                        }
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Copy", &format!("{cmd}+C"), has_sel) {
+                        let ids = if state.selected_ids.is_empty() {
+                            state.active_selection_id.clone().into_iter().collect()
+                        } else {
+                            state.selected_ids.clone()
+                        };
+                        if !ids.is_empty() {
+                            state.hierarchy_clipboard_count = ids.len();
+                            bridge.send_command(
+                                NativeGuiCommand::GameObjectCopyPaste {
+                                    action: 0,
+                                    ids,
+                                    target_parent_id: None,
+                                    target_scene: None,
+                                },
+                                "Copy",
+                                RefreshFlags::new(false, false, false),
+                            );
+                        }
+                        ui.close();
+                    }
+                    if menu_item_shortcut(
+                        ui,
+                        "Paste",
+                        &format!("{cmd}+V"),
+                        state.hierarchy_clipboard_count > 0,
+                    ) {
+                        bridge.send_command(
+                            NativeGuiCommand::GameObjectCopyPaste {
+                                action: 2,
+                                ids: Vec::new(),
+                                target_parent_id: state.active_selection_id.clone(),
+                                target_scene: None,
+                            },
+                            "Paste",
+                            RefreshFlags::new(true, true, false),
+                        );
+                        ui.close();
+                    }
+                    if menu_item_shortcut(ui, "Duplicate", &format!("{cmd}+D"), has_sel) {
+                        let ids = if state.selected_ids.is_empty() {
+                            state.active_selection_id.clone().into_iter().collect()
+                        } else {
+                            state.selected_ids.clone()
+                        };
+                        if !ids.is_empty() {
+                            bridge.send_command(
+                                NativeGuiCommand::GameObjectCopyPaste {
+                                    action: 4,
+                                    ids,
+                                    target_parent_id: None,
+                                    target_scene: None,
+                                },
                                 "Duplicate",
                                 RefreshFlags::new(true, true, false),
                             );

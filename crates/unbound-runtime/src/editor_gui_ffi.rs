@@ -1499,6 +1499,21 @@ pub fn decode_asset_list(bytes: &[u8]) -> Result<Vec<NativeAssetEntry>> {
         let flags = r.read_u8()?;
         let is_folder = (flags & 1) != 0;
         let has_sub_assets = is_v2 && (flags & 2) != 0;
+        let labels = if is_v2 {
+            let label_count = r.read_u8()? as usize;
+            let mut out = Vec::with_capacity(label_count);
+            for _ in 0..label_count {
+                let lbl_idx = r.read_u32()? as usize;
+                if let Some(lbl) = strings.get(lbl_idx)
+                    && !lbl.is_empty()
+                {
+                    out.push(lbl.clone());
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let asset_type = strings
             .get(type_idx)
             .cloned()
@@ -1522,7 +1537,7 @@ pub fn decode_asset_list(bytes: &[u8]) -> Result<Vec<NativeAssetEntry>> {
             is_folder,
             has_sub_assets,
             parent_folder,
-            labels: Vec::new(),
+            labels,
         });
     }
     Ok(assets)
@@ -2176,6 +2191,27 @@ mod tests {
         assert_eq!(assets[0].name, "Wood.mat");
         assert_eq!(assets[0].parent_folder, "Assets/Mats");
         assert_eq!(assets[0].short_type, "Material");
+        assert!(assets[0].labels.is_empty());
+
+        // UBA2 with has_sub_assets flag and interned asset labels round-trip
+        let mut abuf2 = Vec::new();
+        abuf2.extend_from_slice(&MAGIC_ASSETS_V2.to_le_bytes());
+        abuf2.extend_from_slice(&3u32.to_le_bytes());
+        push_str(&mut abuf2, "UnityEngine.Texture2D");
+        push_str(&mut abuf2, "HeroProp");
+        push_str(&mut abuf2, "UI");
+        abuf2.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut abuf2, "Assets/Sprites/Sheet.png");
+        push_str(&mut abuf2, "feedbeef");
+        abuf2.extend_from_slice(&0u32.to_le_bytes());
+        abuf2.push(2); // has_sub_assets
+        abuf2.push(2); // 2 labels
+        abuf2.extend_from_slice(&1u32.to_le_bytes());
+        abuf2.extend_from_slice(&2u32.to_le_bytes());
+        let assets2 = decode_asset_list(&abuf2).expect("decode uba2 assets");
+        assert_eq!(assets2.len(), 1);
+        assert!(assets2[0].has_sub_assets);
+        assert_eq!(assets2[0].labels, vec!["HeroProp", "UI"]);
 
         let mut pbuf = Vec::new();
         pbuf.extend_from_slice(&MAGIC_PROPS_V1.to_le_bytes());

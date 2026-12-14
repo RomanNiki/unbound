@@ -538,5 +538,174 @@ namespace UnityEngine.Tests
             Assert.Equal(32L, spriteThumb["width"]);
             Assert.Equal(32L, spriteThumb["height"]);
         }
+
+        [Fact]
+        public void SceneVisibility_IsolateSubsetNarrowsInsteadOfExiting_AndIdenticalSelectionTogglesOff()
+        {
+            var a = new GameObject("IsoA");
+            var aChild = new GameObject("IsoAChild");
+            aChild.transform.SetParent(a.transform, false);
+            var b = new GameObject("IsoB");
+            m_CreatedObjects.Add(a);
+            m_CreatedObjects.Add(b);
+
+            byte[] IsolateReq(params GameObject[] targets) => BuildReq(w =>
+            {
+                w.Write((byte)3); // Isolate
+                w.Write((byte)1); // includeDescendants
+                w.Write((uint)targets.Length);
+                for (int i = 0; i < targets.Length; i++) WriteStr(w, MakeGoHandle(targets[i]));
+            });
+
+            // 1. Isolate A (includes aChild); B is hidden.
+            var r1 = DecodeOpOkObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneVisibilitySet, IsolateReq(a)));
+            Assert.Equal(true, r1["isIsolated"]);
+            Assert.False(SceneVisibilityManager.instance.IsHidden(a));
+            Assert.False(SceneVisibilityManager.instance.IsHidden(aChild));
+            Assert.True(SceneVisibilityManager.instance.IsHidden(b));
+
+            // 2. Isolating a strict subset (aChild) must narrow isolation instead of exiting!
+            var r2 = DecodeOpOkObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneVisibilitySet, IsolateReq(aChild)));
+            Assert.Equal(true, r2["isIsolated"]);
+            Assert.True(SceneVisibilityManager.instance.IsHidden(a));
+            Assert.False(SceneVisibilityManager.instance.IsHidden(aChild));
+            Assert.True(SceneVisibilityManager.instance.IsHidden(b));
+
+            // 3. Re-isolating the exact currently isolated selection (aChild) toggles isolation off.
+            var r3 = DecodeOpOkObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneVisibilitySet, IsolateReq(aChild)));
+            Assert.Equal(false, r3["isIsolated"]);
+            Assert.False(SceneVisibilityManager.instance.IsHidden(a));
+            Assert.False(SceneVisibilityManager.instance.IsHidden(aChild));
+            Assert.False(SceneVisibilityManager.instance.IsHidden(b));
+        }
+
+        [Fact]
+        public void PrefabStage_PasteWithStageRootSelected_ParentsUnderStageRootAndTogglesIsolation()
+        {
+            string prefabPath = "Assets/StageRootTest.prefab";
+            string prefabGuid = Guid.NewGuid().ToString("N");
+            var prefabFile = new LoadedFile { Path = prefabPath, Guid = prefabGuid };
+            using (ObjectRegistry.AsAssets())
+            {
+                var root = new GameObject("StageRoot", bare: true) { m_IsActive = true, m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var rootT = (Transform)ComponentFactory.Create(typeof(Transform), root, deserializing: true);
+                rootT.IsPersistentAsset = true;
+                rootT.localPosition = Vector3.zero;
+                rootT.localRotation = Quaternion.identity;
+                rootT.localScale = Vector3.one;
+                root.m_Transform = rootT;
+                root.m_Components.Add(rootT);
+                prefabFile.Objects[100] = root;
+                prefabFile.Objects[101] = rootT;
+
+                var child = new GameObject("ChildA", bare: true) { m_IsActive = true, m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var childT = (Transform)ComponentFactory.Create(typeof(Transform), child, deserializing: true);
+                childT.IsPersistentAsset = true;
+                childT.localPosition = Vector3.zero;
+                childT.localRotation = Quaternion.identity;
+                childT.localScale = Vector3.one;
+                child.m_Transform = childT;
+                child.m_Components.Add(childT);
+                childT.m_Parent = rootT;
+                rootT.m_Children.Add(childT);
+                prefabFile.Objects[200] = child;
+                prefabFile.Objects[201] = childT;
+
+                prefabFile.MainObject = root;
+                prefabFile.Roots.Add(root);
+            }
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
+            m_LoadedFiles.Add(prefabFile);
+            Assert.True(PrefabAssets.Save(prefabFile));
+            File.WriteAllText(Path.Combine(m_Project, prefabPath + ".meta"), $"fileFormatVersion: 2\nguid: {prefabGuid}\n");
+            AssetDatabase.Refresh();
+            m_CreatedAssetPaths.Add(prefabPath);
+
+            var stage = PrefabStageUtility.OpenPrefab(prefabPath);
+            Assert.NotNull(stage);
+            try
+            {
+                var root = stage.prefabContentsRoot;
+                Assert.NotNull(root);
+                var childA = root.transform.GetChild(0).gameObject;
+
+                // Copy ChildA, then Paste with StageRoot selected -> must parent under StageRoot (not create invisible second root).
+                EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCopyPaste, BuildReq(w =>
+                {
+                    w.Write((byte)0); // Copy
+                    WriteOptStr(w, null);
+                    WriteOptStr(w, null);
+                    w.Write((uint)1);
+                    WriteStr(w, MakeGoHandle(childA));
+                }));
+                EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpGameObjectCopyPaste, BuildReq(w =>
+                {
+                    w.Write((byte)2); // Paste
+                    WriteOptStr(w, MakeGoHandle(root));
+                    WriteOptStr(w, null);
+                    w.Write((uint)0);
+                }));
+                Assert.Equal(2, root.transform.childCount);
+                Assert.Single(stage.scene.GetRootGameObjects());
+
+                // Isolate ChildA inside Prefab Stage, then toggle off with identical selection.
+                byte[] Iso(GameObject g) => BuildReq(w =>
+                {
+                    w.Write((byte)3);
+                    w.Write((byte)1);
+                    w.Write((uint)1);
+                    WriteStr(w, MakeGoHandle(g));
+                });
+                var iso1 = DecodeOpOkObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneVisibilitySet, Iso(childA)));
+                Assert.Equal(true, iso1["isIsolated"]);
+                Assert.True(SceneVisibilityManager.instance.IsHidden(root));
+                Assert.False(SceneVisibilityManager.instance.IsHidden(childA));
+
+                var iso2 = DecodeOpOkObj(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(OpSceneVisibilitySet, Iso(childA)));
+                Assert.Equal(false, iso2["isIsolated"]);
+                Assert.False(SceneVisibilityManager.instance.IsHidden(root));
+            }
+            finally
+            {
+                StageUtility.GoToMainStage();
+            }
+        }
+
+        [Fact]
+        public void ReadAssetList_UBA2_EncodesAssetLabelsForSearchAndDropdown()
+        {
+            string labeledPath = "Assets/LabeledMat.mat";
+            string guid = "99990000111122223333444455556666";
+            File.WriteAllText(Path.Combine(m_Project, labeledPath), "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: LabeledMat\n");
+            File.WriteAllText(Path.Combine(m_Project, labeledPath + ".meta"),
+                $"fileFormatVersion: 2\nguid: {guid}\nlabels:\n- HeroProp\n- Foliage\nNativeFormatImporter:\n");
+            AssetDatabase.Refresh();
+            m_CreatedAssetPaths.Add(labeledPath);
+
+            byte[] bytes = EditorGuiNativeBridge.ReadAssetListBytesForTests(500);
+            using var ms = new MemoryStream(bytes);
+            using var r = new BinaryReader(ms, Encoding.UTF8);
+            Assert.Equal(0x32414255u, r.ReadUInt32()); // "UBA2"
+            uint strCount = r.ReadUInt32();
+            var strings = new string[strCount];
+            for (uint i = 0; i < strCount; i++) strings[i] = ReadStr(r);
+            uint count = r.ReadUInt32();
+            List<string>? foundLabels = null;
+            for (uint i = 0; i < count; i++)
+            {
+                string path = ReadStr(r);
+                _ = ReadStr(r); // guid
+                _ = r.ReadUInt32(); // typeIdx
+                _ = r.ReadByte(); // flags
+                byte labelCount = r.ReadByte();
+                var labels = new List<string>(labelCount);
+                for (int li = 0; li < labelCount; li++)
+                    labels.Add(strings[r.ReadUInt32()]);
+                if (path == labeledPath)
+                    foundLabels = labels;
+            }
+            Assert.NotNull(foundLabels);
+            Assert.Equal(new[] { "HeroProp", "Foliage" }, foundLabels);
+        }
     }
 }

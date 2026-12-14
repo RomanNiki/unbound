@@ -586,6 +586,9 @@ public static unsafe partial class EditorGuiNativeBridge
 
     [UnmanagedCallersOnly]
     public static int ReadAssetList(int limit, byte** outPtr, int* outLen)
+        => ReadAssetListCore(limit, outPtr, outLen);
+
+    static int ReadAssetListCore(int limit, byte** outPtr, int* outLen)
     {
         if (outPtr == null || outLen == null) return 1;
         *outPtr = null;
@@ -622,6 +625,11 @@ public static unsafe partial class EditorGuiNativeBridge
                     if (isFolder) assetFlags |= 1;
                     else if (AssetMayHaveSubAssets(p)) assetFlags |= 2;
                     body.Write(assetFlags);
+                    var labels = AssetDatabase.GetLabelsByPathInternal(p);
+                    int labelCount = Math.Min(labels.Length, 255);
+                    body.Write((byte)labelCount);
+                    for (int li = 0; li < labelCount; li++)
+                        body.Write(s_Strings.Intern(labels[li] ?? string.Empty));
                 }
                 body.Flush();
             }

@@ -16,10 +16,14 @@ pub enum ShortcutAction {
     Undo,
     Redo,
     SaveScene,
+    CopySelected,
+    CutSelected,
+    PasteSelected,
     DuplicateSelected,
     DeleteSelected,
     RenameSelected,
     CreateEmpty,
+    ToggleIsolateSelected,
     TogglePlay,
     TogglePause,
     StepFrame,
@@ -108,6 +112,18 @@ pub fn collect_shortcuts(
                 actions.push(ShortcutAction::CreateEmpty);
                 continue;
             }
+            if cmd && !shift && !alt && *key == Key::C {
+                actions.push(ShortcutAction::CopySelected);
+                continue;
+            }
+            if cmd && !shift && !alt && *key == Key::X {
+                actions.push(ShortcutAction::CutSelected);
+                continue;
+            }
+            if cmd && !shift && !alt && *key == Key::V {
+                actions.push(ShortcutAction::PasteSelected);
+                continue;
+            }
             if cmd && !shift && !alt && *key == Key::D {
                 actions.push(ShortcutAction::DuplicateSelected);
                 continue;
@@ -135,6 +151,10 @@ pub fn collect_shortcuts(
 
             if shift && *key == Key::F {
                 actions.push(ShortcutAction::ToggleLockToSelected);
+                continue;
+            }
+            if shift && *key == Key::H {
+                actions.push(ShortcutAction::ToggleIsolateSelected);
                 continue;
             }
             if shift {
@@ -223,5 +243,42 @@ mod tests {
             actions,
             vec![ShortcutAction::OpenQuickSearch, ShortcutAction::TogglePlay]
         );
+    }
+
+    #[test]
+    fn shortcuts_map_clipboard_and_isolation_chords() {
+        let ctx = Context::default();
+        let mut raw = egui::RawInput::default();
+        for (key, modifiers) in [
+            (Key::C, egui::Modifiers::COMMAND),
+            (Key::X, egui::Modifiers::COMMAND),
+            (Key::V, egui::Modifiers::COMMAND),
+            (Key::D, egui::Modifiers::COMMAND),
+            (Key::H, egui::Modifiers::SHIFT),
+        ] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+        }
+        ctx.begin_pass(raw);
+        let actions = collect_shortcuts(&ctx, false, true, false);
+        let during_play = collect_shortcuts(&ctx, false, true, true);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(
+            actions,
+            vec![
+                ShortcutAction::CopySelected,
+                ShortcutAction::CutSelected,
+                ShortcutAction::PasteSelected,
+                ShortcutAction::DuplicateSelected,
+                ShortcutAction::ToggleIsolateSelected,
+            ]
+        );
+        assert!(during_play.is_empty());
     }
 }

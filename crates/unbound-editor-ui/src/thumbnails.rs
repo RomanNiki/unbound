@@ -14,6 +14,29 @@ pub const DEFAULT_THUMBNAIL_CAPACITY: usize = 256;
 pub const DEFAULT_THUMBNAIL_SIZE: u32 = 128;
 pub const DEFAULT_PER_FRAME_BUDGET: usize = 2;
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 4;
+const MAX_BLIT_RETRIES: u8 = 2;
+
+/// Dispatched thumbnail render request tagged with the cache epoch at dispatch time so stale
+/// responses arriving after `invalidate_path` / `invalidate_all` are discarded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailRequest {
+    pub path: String,
+    pub sub_asset_id: i32,
+    pub epoch: u64,
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
 
 /// Cache key identifying either a main asset (`sub_asset_id == 0`) or a specific sub-asset.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -101,8 +124,14 @@ pub struct ThumbnailCache {
     free_slots: Vec<usize>,
     pending_requests: VecDeque<ThumbnailKey>,
     queued_set: HashSet<ThumbnailKey>,
-    in_flight: HashSet<ThumbnailKey>,
+    /// Key -> cache epoch when the request was dispatched.
+    in_flight: HashMap<ThumbnailKey, u64>,
     pending_blits: Vec<PendingThumbnailBlit>,
+    /// Tracks consecutive failed GPU blits per key (e.g. unfilterable float textures) so a
+    /// permanently unblittable texture falls back to a vector icon instead of looping forever.
+    blit_retries: HashMap<ThumbnailKey, u8>,
+    /// Monotonic invalidation epoch incremented on `invalidate_path` / `invalidate_all` / `release_gpu`.
+    epoch: u64,
     /// Reusable lookup key so steady-state `lookup_or_enqueue` hits allocate zero Strings.
     scratch_key: ThumbnailKey,
 }
@@ -131,8 +160,10 @@ impl ThumbnailCache {
             free_slots: Vec::new(),
             pending_requests: VecDeque::new(),
             queued_set: HashSet::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             pending_blits: Vec::new(),
+            blit_retries: HashMap::new(),
+            epoch: 1,
             scratch_key: ThumbnailKey {
                 path: String::with_capacity(128),
                 sub_asset_id: 0,
@@ -188,37 +219,36 @@ impl ThumbnailCache {
         if is_folder {
             return false;
         }
-        let lower_path = path.to_ascii_lowercase();
-        if lower_path.ends_with(".png")
-            || lower_path.ends_with(".jpg")
-            || lower_path.ends_with(".jpeg")
-            || lower_path.ends_with(".tga")
-            || lower_path.ends_with(".psd")
-            || lower_path.ends_with(".bmp")
-            || lower_path.ends_with(".tif")
-            || lower_path.ends_with(".tiff")
-            || lower_path.ends_with(".gif")
-            || lower_path.ends_with(".webp")
-            || lower_path.ends_with(".exr")
-            || lower_path.ends_with(".hdr")
-            || lower_path.ends_with(".mat")
-            || lower_path.ends_with(".prefab")
-            || lower_path.ends_with(".fbx")
-            || lower_path.ends_with(".obj")
-            || lower_path.ends_with(".glb")
-            || lower_path.ends_with(".gltf")
-            || lower_path.ends_with(".dae")
-            || lower_path.ends_with(".3ds")
-            || lower_path.ends_with(".blend")
-            || lower_path.ends_with(".mesh")
+        if let Some((_, ext)) = path.rsplit_once('.')
+            && (ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("tga")
+                || ext.eq_ignore_ascii_case("psd")
+                || ext.eq_ignore_ascii_case("bmp")
+                || ext.eq_ignore_ascii_case("tif")
+                || ext.eq_ignore_ascii_case("tiff")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("webp")
+                || ext.eq_ignore_ascii_case("exr")
+                || ext.eq_ignore_ascii_case("hdr")
+                || ext.eq_ignore_ascii_case("mat")
+                || ext.eq_ignore_ascii_case("prefab")
+                || ext.eq_ignore_ascii_case("fbx")
+                || ext.eq_ignore_ascii_case("obj")
+                || ext.eq_ignore_ascii_case("glb")
+                || ext.eq_ignore_ascii_case("gltf")
+                || ext.eq_ignore_ascii_case("dae")
+                || ext.eq_ignore_ascii_case("3ds")
+                || ext.eq_ignore_ascii_case("blend")
+                || ext.eq_ignore_ascii_case("mesh"))
         {
             return true;
         }
-        let ty = asset_type.to_ascii_lowercase();
-        ty.contains("texture")
-            || ty.contains("sprite")
-            || ty.contains("material")
-            || ty.contains("mesh")
+        contains_ascii_ci(asset_type, "texture")
+            || contains_ascii_ci(asset_type, "sprite")
+            || contains_ascii_ci(asset_type, "material")
+            || contains_ascii_ci(asset_type, "mesh")
     }
 
     /// Returns true if a sub-asset short type can produce a live GPU thumbnail.
@@ -259,7 +289,8 @@ impl ThumbnailCache {
         }
 
         if !self.queued_set.contains(&self.scratch_key)
-            && !self.in_flight.contains(&self.scratch_key)
+            && !self.in_flight.contains_key(&self.scratch_key)
+            && !self.pending_blits.iter().any(|b| b.key == self.scratch_key)
         {
             // Cap the pending queue to avoid unbounded growth while scrolling quickly through
             // thousands of assets; oldest off-screen requests drop first.
@@ -279,9 +310,11 @@ impl ThumbnailCache {
         None
     }
 
-    /// Drains up to `per_frame_budget` requests while keeping total in-flight requests bounded.
-    pub fn take_requests(&mut self) -> Vec<ThumbnailKey> {
-        let available_slots = self.max_in_flight.saturating_sub(self.in_flight.len());
+    /// Drains up to `per_frame_budget` requests while bounding `in_flight + pending_blits` by
+    /// `max_in_flight` so the managed thumbnail RT ring is never overwritten before GPU blits run.
+    pub fn take_requests(&mut self) -> Vec<ThumbnailRequest> {
+        let active_rt_slots = self.in_flight.len() + self.pending_blits.len();
+        let available_slots = self.max_in_flight.saturating_sub(active_rt_slots);
         let take_count = self
             .per_frame_budget
             .min(available_slots)
@@ -289,28 +322,42 @@ impl ThumbnailCache {
         if take_count == 0 {
             return Vec::new();
         }
+        let req_epoch = self.epoch;
         let mut out = Vec::with_capacity(take_count);
         for _ in 0..take_count {
             if let Some(key) = self.pending_requests.pop_front() {
                 self.queued_set.remove(&key);
                 if !self.entries.contains_key(&key) {
-                    self.in_flight.insert(key.clone());
-                    out.push(key);
+                    self.in_flight.insert(key.clone(), req_epoch);
+                    out.push(ThumbnailRequest {
+                        path: key.path,
+                        sub_asset_id: key.sub_asset_id,
+                        epoch: req_epoch,
+                    });
                 }
             }
         }
         out
     }
 
-    /// Records the managed `AssetThumbnailRender` response, queuing a GPU blit for the next
-    /// `EditorApp::render` pass (or marking `FallbackIcon` if `texture_handle == 0`).
-    pub fn on_render_response(&mut self, result: NativeThumbnailResult, frame: u64) {
+    /// Records the managed `AssetThumbnailRender` response, discarding stale responses whose
+    /// `request_epoch` predates an invalidation, or queuing a GPU blit for the next render pass.
+    pub fn on_render_response(
+        &mut self,
+        result: NativeThumbnailResult,
+        request_epoch: u64,
+        frame: u64,
+    ) {
         let key = ThumbnailKey {
             path: result.path,
             sub_asset_id: result.sub_asset_id,
         };
+        if self.in_flight.get(&key).copied() != Some(request_epoch) {
+            return;
+        }
         self.in_flight.remove(&key);
         if result.texture_handle == 0 || result.kind == "icon" {
+            self.blit_retries.remove(&key);
             self.evict_if_full();
             self.entries.insert(
                 key,
@@ -375,6 +422,7 @@ impl ThumbnailCache {
                 let w = if blit.width > 0 { blit.width } else { src_w };
                 let h = if blit.height > 0 { blit.height } else { src_h };
                 let egui_id = slot.egui_id;
+                self.blit_retries.remove(&blit.key);
                 self.entries.insert(
                     blit.key,
                     ThumbnailRecord {
@@ -388,12 +436,38 @@ impl ThumbnailCache {
                     },
                 );
             } else {
-                // Handle was not yet published or expired; return slot if newly acquired and
-                // re-queue once on next visibility check (no permanent fallback).
+                // Handle was not yet published or uses an unfilterable format (e.g. float HDR/EXR).
+                // Allow up to MAX_BLIT_RETRIES for a 1-frame publish race, then fall back to a
+                // crisp vector icon so we never spin in an infinite thumbnail render loop.
                 if existing_slot.is_none() {
                     self.free_slots.push(slot_idx);
                 }
+                self.record_blit_failure(blit.key, frame);
             }
+        }
+    }
+
+    fn record_blit_failure(&mut self, key: ThumbnailKey, frame: u64) {
+        let attempts = {
+            let entry = self.blit_retries.entry(key.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if attempts >= MAX_BLIT_RETRIES {
+            self.blit_retries.remove(&key);
+            if let Some(removed) = self.entries.remove(&key)
+                && let RecordState::Ready { slot_idx, .. } = removed.state
+            {
+                self.free_slots.push(slot_idx);
+            }
+            self.evict_if_full();
+            self.entries.insert(
+                key,
+                ThumbnailRecord {
+                    state: RecordState::FallbackIcon,
+                    last_used_frame: frame,
+                },
+            );
         }
     }
 
@@ -491,6 +565,7 @@ impl ThumbnailCache {
     /// Invalidates all cached thumbnails (main asset + any sub-assets) for `path` (e.g. on
     /// AssetReimport, Material edit, or Prefab save).
     pub fn invalidate_path(&mut self, path: &str) {
+        self.epoch = self.epoch.wrapping_add(1);
         let mut freed = Vec::new();
         self.entries.retain(|k, r| {
             if k.path.eq_ignore_ascii_case(path) {
@@ -506,7 +581,9 @@ impl ThumbnailCache {
         self.pending_blits
             .retain(|b| !b.key.path.eq_ignore_ascii_case(path));
         self.in_flight
-            .retain(|k| !k.path.eq_ignore_ascii_case(path));
+            .retain(|k, _| !k.path.eq_ignore_ascii_case(path));
+        self.blit_retries
+            .retain(|k, _| !k.path.eq_ignore_ascii_case(path));
         self.pending_requests
             .retain(|k| !k.path.eq_ignore_ascii_case(path));
         self.queued_set
@@ -515,6 +592,7 @@ impl ThumbnailCache {
 
     /// Invalidates all cached thumbnails (keeps allocated GPU slots ready for reuse).
     pub fn invalidate_all(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.entries.clear();
         self.free_slots.clear();
         for idx in (0..self.gpu_slots.len()).rev() {
@@ -524,10 +602,12 @@ impl ThumbnailCache {
         self.queued_set.clear();
         self.in_flight.clear();
         self.pending_blits.clear();
+        self.blit_retries.clear();
     }
 
     /// Releases all GPU texture resources (called when the `wgpu` renderer shuts down).
     pub fn release_gpu(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.entries.clear();
         self.gpu_slots.clear();
         self.free_slots.clear();
@@ -535,6 +615,7 @@ impl ThumbnailCache {
         self.queued_set.clear();
         self.in_flight.clear();
         self.pending_blits.clear();
+        self.blit_retries.clear();
     }
 
     #[cfg(test)]
@@ -618,12 +699,97 @@ mod tests {
                 height: 0,
                 is_render_target: false,
             },
+            batch1[0].epoch,
             3,
         );
         assert_eq!(cache.in_flight_count(), 3);
         let batch4 = cache.take_requests();
         assert_eq!(batch4.len(), 1);
         assert_eq!(batch4[0].path, "Assets/E.png");
+    }
+
+    #[test]
+    fn thumbnail_cache_bounds_in_flight_plus_pending_blits_and_deduplicates_pending_blits() {
+        let mut cache = ThumbnailCache::new(16, 128, 2);
+        for path in [
+            "Assets/A.mat",
+            "Assets/B.mat",
+            "Assets/C.mat",
+            "Assets/D.mat",
+            "Assets/E.mat",
+        ] {
+            assert!(cache.lookup_or_enqueue(path, 0, 1).is_none());
+        }
+        let b1 = cache.take_requests();
+        let b2 = cache.take_requests();
+        assert_eq!(cache.in_flight_count(), 4);
+
+        // Response moves A from in_flight to pending_blits (RT still unblitted!).
+        cache.on_render_response(
+            NativeThumbnailResult {
+                path: "Assets/A.mat".into(),
+                sub_asset_id: 0,
+                kind: "material".into(),
+                texture_handle: 42,
+                width: 128,
+                height: 128,
+                is_render_target: true,
+            },
+            b1[0].epoch,
+            2,
+        );
+        assert_eq!(cache.in_flight_count(), 3);
+        assert_eq!(cache.pending_blits.len(), 1);
+        // Combined active RT slots == 4 == max_in_flight, so E must wait until A is blitted.
+        assert!(cache.take_requests().is_empty());
+        // Looking up A while in pending_blits must not re-enqueue A.
+        assert!(cache.lookup_or_enqueue("Assets/A.mat", 0, 2).is_none());
+        assert_eq!(cache.pending_request_count(), 1);
+        let _ = b2;
+    }
+
+    #[test]
+    fn thumbnail_cache_discards_stale_responses_after_invalidation_and_caps_blit_retries() {
+        let mut cache = ThumbnailCache::new(16, 128, 2);
+        assert!(cache.lookup_or_enqueue("Assets/Sky.exr", 0, 1).is_none());
+        let first = cache.take_requests();
+        assert_eq!(first.len(), 1);
+
+        // Invalidate path while request is in flight, then re-enqueue.
+        cache.invalidate_path("Assets/Sky.exr");
+        assert!(cache.lookup_or_enqueue("Assets/Sky.exr", 0, 2).is_none());
+        let second = cache.take_requests();
+        assert_eq!(second.len(), 1);
+        assert_ne!(first[0].epoch, second[0].epoch);
+
+        // Stale response from the first epoch must be ignored without clearing the new in-flight request.
+        cache.on_render_response(
+            NativeThumbnailResult {
+                path: "Assets/Sky.exr".into(),
+                sub_asset_id: 0,
+                kind: "texture".into(),
+                texture_handle: 99,
+                width: 128,
+                height: 128,
+                is_render_target: false,
+            },
+            first[0].epoch,
+            3,
+        );
+        assert_eq!(cache.in_flight_count(), 1);
+        assert!(cache.pending_blits.is_empty());
+
+        // Exhaust MAX_BLIT_RETRIES -> transitions to FallbackIcon so lookup stops re-enqueueing.
+        let key = ThumbnailKey::main_asset("Assets/Sky.exr");
+        cache.record_blit_failure(key.clone(), 4);
+        assert!(!cache.entries.contains_key(&key));
+        cache.record_blit_failure(key.clone(), 5);
+        assert!(matches!(
+            cache.entries.get(&key).map(|r| &r.state),
+            Some(RecordState::FallbackIcon)
+        ));
+        assert!(cache.lookup_or_enqueue("Assets/Sky.exr", 0, 6).is_none());
+        assert_eq!(cache.pending_request_count(), 0);
     }
 
     #[test]

@@ -21,7 +21,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static Light? s_AssetPreviewKeyLight;
     static Light? s_AssetPreviewFillLight;
     static RenderTexture? s_AssetPreviewRt;
-    static readonly RenderTexture?[] s_AssetThumbnailRts = new RenderTexture?[4];
+    static readonly RenderTexture?[] s_AssetThumbnailRts = new RenderTexture?[8];
     static int s_AssetThumbnailRtCursor;
     static GameObject? s_AssetPreviewPrimitiveGo;
     static MeshFilter? s_AssetPreviewPrimitiveFilter;
@@ -1030,7 +1030,6 @@ public static unsafe partial class EditorGuiNativeBridge
         if (target is GameObject || target is Mesh)
         {
             EnsureAssetPreviewScene(Math.Max(size, 64), Math.Max(size, 64));
-            var thumbRt = AcquireThumbnailRenderTarget(size);
             bool prevObjActive = s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed && s_AssetPreviewObjectRoot.activeSelf;
             bool prevPrimActive = s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed && s_AssetPreviewPrimitiveGo.activeSelf;
             GameObject? tempRoot = null;
@@ -1092,6 +1091,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (verts == 0 && tempRoot.GetComponentsInChildren<SpriteRenderer>(includeInactive: false).Length == 0)
                     return MakeIconThumbnailResponse(path, subAssetInstanceId);
 
+                var thumbRt = AcquireThumbnailRenderTarget(size);
                 RenderThumbnailSceneToTarget(thumbRt, bounds, yawDeg: -30f, pitchDeg: 20f, zoom: 1.05f);
                 ulong rtHandle = TextureHandles.Of(thumbRt);
                 string kind = target is Mesh ? "mesh"

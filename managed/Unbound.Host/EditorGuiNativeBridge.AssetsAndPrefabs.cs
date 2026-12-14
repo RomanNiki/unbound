@@ -813,6 +813,22 @@ public static unsafe partial class EditorGuiNativeBridge
         finally { FreeBufferCore(outPtr); }
     }
 
+    internal static byte[] ReadAssetListBytesForTests(int limit = 5000)
+    {
+        byte* outPtr = null;
+        int outLen = 0;
+        int rc = ReadAssetListCore(limit, &outPtr, &outLen);
+        if (rc != 0) throw new InvalidOperationException($"ReadAssetList returned {rc}");
+        try
+        {
+            if (outPtr == null || outLen <= 0) return Array.Empty<byte>();
+            var copy = new byte[outLen];
+            new ReadOnlySpan<byte>(outPtr, outLen).CopyTo(copy);
+            return copy;
+        }
+        finally { FreeBufferCore(outPtr); }
+    }
+
     internal static byte[] ReadHierarchyBytesForTests()
     {
         byte* outPtr = null;

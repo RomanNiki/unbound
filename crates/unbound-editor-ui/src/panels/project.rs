@@ -828,10 +828,51 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     });
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum ProjectDisplayItem<'a> {
     Main(&'a AssetEntry),
     SubAsset(&'a SubAssetEntry),
+}
+
+/// Zero-allocation fast path when no sub-assets are expanded; only materializes an inline
+/// `Vec<ProjectDisplayItem>` when one or more assets have expanded sub-assets.
+enum ProjectDisplayList<'a> {
+    Direct(&'a [AssetEntry]),
+    Expanded(Vec<ProjectDisplayItem<'a>>),
+}
+
+impl<'a> ProjectDisplayList<'a> {
+    fn from_entries(
+        entries: &'a [AssetEntry],
+        expanded_sub_assets: &HashSet<String>,
+        sub_assets_map: &'a std::collections::HashMap<String, Vec<SubAssetEntry>>,
+    ) -> Self {
+        if expanded_sub_assets.is_empty() {
+            Self::Direct(entries)
+        } else {
+            Self::Expanded(build_project_display_items(
+                entries,
+                expanded_sub_assets,
+                sub_assets_map,
+            ))
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct(s) => s.len(),
+            Self::Expanded(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> ProjectDisplayItem<'a> {
+        match self {
+            Self::Direct(s) => ProjectDisplayItem::Main(&s[idx]),
+            Self::Expanded(v) => v[idx],
+        }
+    }
 }
 
 pub(crate) fn build_project_display_items<'a>(
@@ -1040,7 +1081,7 @@ fn show_two_column_body(
                     });
                 });
             } else if is_list_mode {
-                let display_items = build_project_display_items(
+                let display_items = ProjectDisplayList::from_entries(
                     visible_entries,
                     &state.project_expanded_sub_assets,
                     &state.project_sub_assets,
@@ -1053,7 +1094,7 @@ fn show_two_column_body(
                 let scroll_out = scroll.show_rows(ui, LIST_ROW_H, total_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for idx in row_range {
-                        match &display_items[idx] {
+                        match display_items.get(idx) {
                             ProjectDisplayItem::Main(asset) => {
                                 let is_selected =
                                     sel_path == Some(asset.path.as_str()) && sel_sub_id.is_none();
@@ -1134,15 +1175,18 @@ fn show_two_column_body(
                                         Some(format!("{} / {}", sub.asset_path, sub.name));
                                 }
                                 if resp.clicked() {
-                                    actions.push(ProjectAction::SelectSubAsset((*sub).clone()));
+                                    actions.push(ProjectAction::SelectSubAsset(sub.clone()));
                                 }
                                 if resp.drag_started() {
-                                    *new_drag_sub_asset = Some((*sub).clone());
+                                    *new_drag_sub_asset = Some(sub.clone());
                                 }
                             }
                         }
                     }
                 });
+                if state.project_thumbnails.has_pending_work() {
+                    ui.ctx().request_repaint();
+                }
                 paint_project_empty_context_menu(
                     ui,
                     panel_rect,
@@ -1155,7 +1199,7 @@ fn show_two_column_body(
             } else {
                 // Virtualized tight, dense icon tile grid with live GPU thumbnails and inline
                 // expandable sub-assets (`>` button on sprite sheets, models/FBX, etc.).
-                let display_items = build_project_display_items(
+                let display_items = ProjectDisplayList::from_entries(
                     visible_entries,
                     &state.project_expanded_sub_assets,
                     &state.project_sub_assets,
@@ -1179,11 +1223,10 @@ fn show_two_column_body(
                     for row_idx in row_range {
                         let start = row_idx * cols;
                         let end = (start + cols).min(display_items.len());
-                        let chunk = &display_items[start..end];
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            for item in chunk {
-                                match item {
+                            for idx in start..end {
+                                match display_items.get(idx) {
                                     ProjectDisplayItem::Main(asset) => {
                                         let is_selected = sel_path == Some(asset.path.as_str())
                                             && sel_sub_id.is_none();
@@ -1273,12 +1316,11 @@ fn show_two_column_body(
                                                 Some(format!("{} / {}", sub.asset_path, sub.name));
                                         }
                                         if resp.clicked() {
-                                            actions.push(ProjectAction::SelectSubAsset(
-                                                (*sub).clone(),
-                                            ));
+                                            actions
+                                                .push(ProjectAction::SelectSubAsset(sub.clone()));
                                         }
                                         if resp.drag_started() {
-                                            *new_drag_sub_asset = Some((*sub).clone());
+                                            *new_drag_sub_asset = Some(sub.clone());
                                         }
                                     }
                                 }
@@ -3347,6 +3389,7 @@ fn apply_project_action(
                 if from_search {
                     state.project_search.clear();
                     state.project_type_filter.clear();
+                    state.project_label_filter.clear();
                 }
                 expand_ancestors(&asset.path, &mut state.project_expanded_folders);
                 state.project_expanded_folders.insert(asset.path.clone());
@@ -3491,6 +3534,9 @@ fn apply_project_action(
             if state.project_expanded_folders.insert(target_folder) {
                 state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
             }
+            state.project_thumbnails.invalidate_path(&source_path);
+            state.project_sub_assets.remove(&source_path);
+            state.project_sub_assets_in_flight.remove(&source_path);
             bridge.send_command(
                 NativeGuiCommand::AssetMove {
                     source_path,

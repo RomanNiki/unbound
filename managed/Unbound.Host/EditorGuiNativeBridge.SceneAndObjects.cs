@@ -2598,17 +2598,10 @@ public static unsafe partial class EditorGuiNativeBridge
                 var gos = ResolveGameObjectHandles(req, ref pos);
                 if (gos.Count > 0)
                 {
-                    if (svm.IsCurrentStageIsolated())
+                    if (svm.IsCurrentStageIsolated() && IsExactIsolatedSelection(svm, gos, includeDescendants))
                     {
-                        // If all targets are already the sole visible objects, toggle off isolation.
-                        bool allVisible = true;
-                        for (int i = 0; i < gos.Count; i++)
-                            if (svm.IsHidden(gos[i])) { allVisible = false; break; }
-                        if (allVisible && ActiveStageRoot == null)
-                        {
-                            svm.ExitIsolation();
-                            break;
-                        }
+                        svm.ExitIsolation();
+                        break;
                     }
                     svm.Isolate(gos.ToArray(), includeDescendants);
                     if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
@@ -2673,6 +2666,51 @@ public static unsafe partial class EditorGuiNativeBridge
             ["isIsolated"] = BinVal.Bool(svm.IsCurrentStageIsolated()),
             ["visibilityEnabled"] = BinVal.Bool(svm.enableSceneVisibility),
         });
+    }
+
+    static bool IsExactIsolatedSelection(SceneVisibilityManager svm, List<GameObject> targets, bool includeDescendants)
+    {
+        var expectedVisible = new HashSet<int>();
+        void AddExpected(GameObject go)
+        {
+            expectedVisible.Add(go.GetInstanceID());
+            if (!includeDescendants) return;
+            var tr = go.transform;
+            for (int i = 0; i < tr.childCount; i++)
+                AddExpected(tr.GetChild(i).gameObject);
+        }
+        for (int i = 0; i < targets.Count; i++)
+            AddExpected(targets[i]);
+
+        bool MatchesTree(GameObject go)
+        {
+            bool shouldBeVisible = expectedVisible.Contains(go.GetInstanceID());
+            bool isVisible = !svm.IsHidden(go);
+            if (isVisible != shouldBeVisible) return false;
+            var tr = go.transform;
+            for (int i = 0; i < tr.childCount; i++)
+                if (!MatchesTree(tr.GetChild(i).gameObject)) return false;
+            return true;
+        }
+
+        if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+            return MatchesTree(stageRoot);
+
+        for (int s = 0; s < SceneManager.sceneCount; s++)
+        {
+            var sc = SceneManager.GetSceneAt(s);
+            if (!sc.isLoaded) continue;
+            var data = SceneRegistry.Get(new SceneHandle(sc.m_Handle));
+            if (data == null) continue;
+            var roots = data.Roots;
+            for (int r = 0; r < roots.Count; r++)
+            {
+                var root = roots[r];
+                if (root == null || root.m_Destroyed) continue;
+                if (!MatchesTree(root)) return false;
+            }
+        }
+        return true;
     }
 
     static BinVal OpScenePickingSet(ReadOnlySpan<byte> req, ref int pos)
@@ -2966,11 +3004,14 @@ public static unsafe partial class EditorGuiNativeBridge
                             destScene = SceneRegistry.Get(targetGo.m_Scene);
                     }
                 }
-                else if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                if (parentTr == null && ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
                 {
+                    // Inside a Prefab Stage, pasting with the stage root (or nothing) selected must
+                    // parent under stageRoot so the pasted subtree stays visible and saved with the prefab.
                     parentTr = stageRoot.transform;
+                    destScene = null;
                 }
-                else if (!string.IsNullOrEmpty(targetSceneName) && ResolveSceneByRef(targetSceneName) is { } sc)
+                else if (parentTr == null && destScene == null && !string.IsNullOrEmpty(targetSceneName) && ResolveSceneByRef(targetSceneName) is { } sc)
                 {
                     destScene = SceneRegistry.Get(new SceneHandle(sc.m_Handle));
                 }

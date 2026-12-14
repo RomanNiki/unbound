@@ -52,6 +52,7 @@ pub fn apply_importer_draft(
             ImporterApplyAction::ExtractMaterials => "Extract Materials",
             ImporterApplyAction::ExtractTextures => "Extract Textures",
         };
+        let asset_path = draft.asset_path.clone();
         bridge.send_command(
             NativeGuiCommand::ImporterApply {
                 data: draft,
@@ -61,6 +62,9 @@ pub fn apply_importer_draft(
             RefreshFlags::new(false, true, true),
         );
         state.asset_preview.dirty = true;
+        state.project_thumbnails.invalidate_path(&asset_path);
+        state.project_sub_assets.remove(&asset_path);
+        state.project_sub_assets_in_flight.remove(&asset_path);
     }
 }
 
@@ -267,6 +271,7 @@ pub fn show_specialized_asset_inspector(
             RefreshFlags::new(false, true, false),
         );
         state.asset_preview.dirty = true;
+        state.project_thumbnails.invalidate_path(asset_path);
     }
     if let Some(mode) = trigger_open_scene {
         bridge.send_command(

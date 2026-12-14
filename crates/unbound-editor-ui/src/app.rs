@@ -957,6 +957,7 @@ impl EditorApp {
                         path: req.path,
                         sub_asset_id: req.sub_asset_id,
                         size: thumb_size,
+                        epoch: req.epoch,
                     });
             }
         }
@@ -1482,11 +1483,11 @@ impl EditorApp {
                 self.state.project_sub_assets_in_flight.remove(&path);
                 self.state.project_sub_assets.insert(path, sub_assets);
             }
-            NativeGuiResponse::AssetThumbnailRendered { result } => {
+            NativeGuiResponse::AssetThumbnailRendered { result, epoch } => {
                 let frame = self.frame_counter;
                 self.state
                     .project_thumbnails
-                    .on_render_response(result, frame);
+                    .on_render_response(result, epoch, frame);
             }
             NativeGuiResponse::AnimationClip { data, .. } => {
                 self.state.animation_clip_raw = data;
@@ -1515,6 +1516,29 @@ impl EditorApp {
                     }
                     if refresh.assets {
                         self.state.assets_dirty = true;
+                        if let Some(sel) = self.state.selected_asset_path.clone() {
+                            self.state.project_thumbnails.invalidate_path(&sel);
+                            self.state.project_sub_assets.remove(&sel);
+                            self.state.project_sub_assets_in_flight.remove(&sel);
+                        }
+                        if let Some(prefab_path) = self.state.status.prefab_stage_asset_path.clone()
+                        {
+                            self.state.project_thumbnails.invalidate_path(&prefab_path);
+                            self.state.project_sub_assets.remove(&prefab_path);
+                            self.state.project_sub_assets_in_flight.remove(&prefab_path);
+                        }
+                    } else if matches!(
+                        label.as_str(),
+                        "Set Material Shader"
+                            | "Edit Material"
+                            | "Set Material Property"
+                            | "Apply Import Settings"
+                            | "Save Prefab"
+                    ) && let Some(sel) = self.state.selected_asset_path.clone()
+                    {
+                        self.state.project_thumbnails.invalidate_path(&sel);
+                        self.state.project_sub_assets.remove(&sel);
+                        self.state.project_sub_assets_in_flight.remove(&sel);
                     }
                 }
             }
@@ -1621,12 +1645,104 @@ impl EditorApp {
                         );
                     }
                 }
-                ShortcutAction::DuplicateSelected => {
-                    if let Some(id) = self.state.active_selection_id.clone() {
+                ShortcutAction::CopySelected => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if !ids.is_empty() {
+                        self.state.hierarchy_clipboard_count = ids.len();
                         self.bridge.send_command(
-                            NativeGuiCommand::GameObjectDuplicate { id },
+                            NativeGuiCommand::GameObjectCopyPaste {
+                                action: 0,
+                                ids,
+                                target_parent_id: None,
+                                target_scene: None,
+                            },
+                            "Copy",
+                            RefreshFlags::NONE,
+                        );
+                    }
+                }
+                ShortcutAction::CutSelected => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if !ids.is_empty() {
+                        self.state.hierarchy_clipboard_count = ids.len();
+                        self.bridge.send_command(
+                            NativeGuiCommand::GameObjectCopyPaste {
+                                action: 1,
+                                ids,
+                                target_parent_id: None,
+                                target_scene: None,
+                            },
+                            "Cut",
+                            RefreshFlags::new(true, true, false),
+                        );
+                    }
+                }
+                ShortcutAction::PasteSelected => {
+                    if self.state.hierarchy_clipboard_count > 0 {
+                        self.bridge.send_command(
+                            NativeGuiCommand::GameObjectCopyPaste {
+                                action: 2,
+                                ids: Vec::new(),
+                                target_parent_id: self.state.active_selection_id.clone(),
+                                target_scene: None,
+                            },
+                            "Paste",
+                            RefreshFlags::new(true, true, false),
+                        );
+                    }
+                }
+                ShortcutAction::DuplicateSelected => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if !ids.is_empty() {
+                        self.bridge.send_command(
+                            NativeGuiCommand::GameObjectCopyPaste {
+                                action: 4,
+                                ids,
+                                target_parent_id: None,
+                                target_scene: None,
+                            },
                             "Duplicate",
                             RefreshFlags::new(true, true, false),
+                        );
+                    }
+                }
+                ShortcutAction::ToggleIsolateSelected => {
+                    let ids: Vec<String> = if self.state.selected_ids.is_empty() {
+                        self.state.active_selection_id.clone().into_iter().collect()
+                    } else {
+                        self.state.selected_ids.clone()
+                    };
+                    if !ids.is_empty() {
+                        self.bridge.send_command(
+                            NativeGuiCommand::SceneVisibilitySet {
+                                action: 3, // Isolate / toggle off when identical
+                                include_descendants: true,
+                                ids,
+                            },
+                            "Isolate Visibility",
+                            RefreshFlags::new(true, false, false),
+                        );
+                    } else if self.state.hierarchy_stage_isolated {
+                        self.bridge.send_command(
+                            NativeGuiCommand::SceneVisibilitySet {
+                                action: 4, // ExitIsolation
+                                include_descendants: true,
+                                ids: Vec::new(),
+                            },
+                            "Exit Isolation",
+                            RefreshFlags::new(true, false, false),
                         );
                     }
                 }
@@ -3305,10 +3421,11 @@ fn build_project_folder_children(
 /// Saves the active Prefab Stage when inside one (matching Unity's `File > Save` and `Ctrl+S`),
 /// or saves open Scenes when in Main Stage.
 pub(crate) fn trigger_save_active_stage(state: &mut EditorState, bridge: &EditorBridge) {
-    if state.status.prefab_stage_asset_path.is_some() {
+    if let Some(prefab_path) = state.status.prefab_stage_asset_path.clone() {
         if state.status.prefab_stage_read_only {
             state.toast("Model asset is read-only and cannot be saved");
         } else {
+            state.project_thumbnails.invalidate_path(&prefab_path);
             bridge.send_command(
                 NativeGuiCommand::PrefabEditSave,
                 "Save Prefab",

@@ -61,6 +61,9 @@ pub(crate) struct HierarchyFlatCache {
     key: Option<HierarchyCacheKey>,
     pub(crate) rows: Vec<FlatHierarchyRow>,
     pub(crate) visible_ids: Vec<String>,
+    pub(crate) hidden_count: usize,
+    pub(crate) locked_count: usize,
+    pub(crate) scene_vis_summaries: Vec<(bool, bool, bool, bool)>,
     pub(crate) rebuild_count: u64,
 }
 
@@ -99,6 +102,11 @@ impl HierarchyFlatCache {
         };
         self.rows.clear();
         self.visible_ids.clear();
+        let (hidden_count, locked_count, scene_vis_summaries) =
+            summarize_scenes_vis_and_picking(scenes);
+        self.hidden_count = hidden_count;
+        self.locked_count = locked_count;
+        self.scene_vis_summaries = scene_vis_summaries;
         let mut path_stack = Vec::with_capacity(8);
         for (scene_idx, scene) in scenes.iter().enumerate() {
             let sref = scene_ref(scene);
@@ -396,8 +404,21 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
         });
 
+    let query = state.hierarchy_search.trim().to_ascii_lowercase();
+    // Refresh cached flattened row table & visibility summary only when scenes, expansion state,
+    // or query changes (zero per-frame O(N) tree walks).
+    state.hierarchy_flat_cache.ensure_fresh(
+        &state.scenes,
+        state.hierarchy_cache_version,
+        &state.hierarchy_expanded,
+        state.hierarchy_expanded_version,
+        in_prefab_stage,
+        &query,
+    );
+
     // Scene Visibility / Picking summary strip when any objects are hidden, unpickable, or isolated.
-    let (hidden_count, locked_count) = count_scene_vis_and_picking(&state.scenes);
+    let hidden_count = state.hierarchy_flat_cache.hidden_count;
+    let locked_count = state.hierarchy_flat_cache.locked_count;
     if hidden_count > 0 || locked_count > 0 || state.hierarchy_stage_isolated {
         egui::Panel::top(ui.scope_id().with("hierarchy_vis_strip"))
             .show_separator_line(false)
@@ -598,6 +619,11 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                     .on_hover_text("Save Prefab asset changes to disk (Ctrl+S)")
                                     .clicked()
                                 {
+                                    if let Some(prefab_path) =
+                                        state.status.prefab_stage_asset_path.as_deref()
+                                    {
+                                        state.project_thumbnails.invalidate_path(prefab_path);
+                                    }
                                     bridge.send_command(
                                         NativeGuiCommand::PrefabEditSave,
                                         "Save Prefab",
@@ -623,7 +649,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
     }
 
-    let query = state.hierarchy_search.trim().to_ascii_lowercase();
     let pointer_down = ui.input(|i| i.pointer.primary_down());
     let pointer_released = ui.input(|i| i.pointer.primary_released());
     let escape_pressed = ui.input(|i| i.key_pressed(Key::Escape));
@@ -638,16 +663,6 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .as_deref()
         .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
         .map(str::to_string);
-
-    // Refresh cached flattened row table only when scenes, expansion state, or query changes.
-    state.hierarchy_flat_cache.ensure_fresh(
-        &state.scenes,
-        state.hierarchy_cache_version,
-        &state.hierarchy_expanded,
-        state.hierarchy_expanded_version,
-        in_prefab_stage,
-        &query,
-    );
 
     let selected_set: HashSet<&str> = state.selected_ids.iter().map(String::as_str).collect();
     let drag_descendants: HashSet<String> = active_go_drag
@@ -771,10 +786,17 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 let Some(scene) = state.scenes.get(*scene_idx) else {
                                     continue;
                                 };
+                                let vis_summary = state
+                                    .hierarchy_flat_cache
+                                    .scene_vis_summaries
+                                    .get(*scene_idx)
+                                    .copied()
+                                    .unwrap_or((false, false, false, false));
                                 let (header_resp, eye_clicked, hand_clicked) = paint_scene_header(
                                     ui,
                                     &theme,
                                     scene,
+                                    vis_summary,
                                     *is_collapsed,
                                     active_go_drag.is_some() || active_prefab_drag.is_some(),
                                 );
@@ -1748,6 +1770,7 @@ fn paint_scene_header(
     ui: &mut Ui,
     theme: &Theme,
     scene: &SceneTree,
+    vis_summary: (bool, bool, bool, bool),
     is_collapsed: bool,
     drag_active: bool,
 ) -> (Response, bool, bool) {
@@ -1789,8 +1812,8 @@ fn paint_scene_header(
             );
         }
 
-        // Scene-level Eye & Hand visibility/picking gutter toggles.
-        let (all_hidden, any_hidden, all_locked, any_locked) = scene_vis_summary(scene);
+        // Scene-level Eye & Hand visibility/picking gutter toggles (precomputed in HierarchyFlatCache).
+        let (all_hidden, any_hidden, all_locked, any_locked) = vis_summary;
         let gutter_sep_x = rect.left() + GUTTER_WIDTH;
         painter.line_segment(
             [
@@ -1971,67 +1994,62 @@ fn paint_hand_icon(
     }
 }
 
-fn scene_vis_summary(scene: &SceneTree) -> (bool, bool, bool, bool) {
-    if scene.roots.is_empty() {
-        return (false, false, false, false);
-    }
-    let mut all_hidden = true;
-    let mut any_hidden = false;
-    let mut all_locked = true;
-    let mut any_locked = false;
+fn summarize_scenes_vis_and_picking(
+    scenes: &[SceneTree],
+) -> (usize, usize, Vec<(bool, bool, bool, bool)>) {
+    let mut total_hidden = 0usize;
+    let mut total_locked = 0usize;
+    let mut summaries = Vec::with_capacity(scenes.len());
+
     fn visit(
         n: &GameObjectNode,
+        total_h: &mut usize,
+        total_l: &mut usize,
         all_h: &mut bool,
         any_h: &mut bool,
         all_l: &mut bool,
         any_l: &mut bool,
     ) {
         if n.is_hidden_in_scene {
+            *total_h += 1;
             *any_h = true;
         } else {
             *all_h = false;
         }
         if n.is_picking_disabled {
+            *total_l += 1;
             *any_l = true;
         } else {
             *all_l = false;
         }
         for c in &n.children {
-            visit(c, all_h, any_h, all_l, any_l);
+            visit(c, total_h, total_l, all_h, any_h, all_l, any_l);
         }
     }
-    for root in &scene.roots {
-        visit(
-            root,
-            &mut all_hidden,
-            &mut any_hidden,
-            &mut all_locked,
-            &mut any_locked,
-        );
-    }
-    (all_hidden, any_hidden, all_locked, any_locked)
-}
 
-fn count_scene_vis_and_picking(scenes: &[SceneTree]) -> (usize, usize) {
-    let mut hidden = 0usize;
-    let mut locked = 0usize;
-    fn visit(n: &GameObjectNode, hidden: &mut usize, locked: &mut usize) {
-        if n.is_hidden_in_scene {
-            *hidden += 1;
+    for scene in scenes {
+        if scene.roots.is_empty() {
+            summaries.push((false, false, false, false));
+            continue;
         }
-        if n.is_picking_disabled {
-            *locked += 1;
+        let mut all_hidden = true;
+        let mut any_hidden = false;
+        let mut all_locked = true;
+        let mut any_locked = false;
+        for root in &scene.roots {
+            visit(
+                root,
+                &mut total_hidden,
+                &mut total_locked,
+                &mut all_hidden,
+                &mut any_hidden,
+                &mut all_locked,
+                &mut any_locked,
+            );
         }
-        for c in &n.children {
-            visit(c, hidden, locked);
-        }
+        summaries.push((all_hidden, any_hidden, all_locked, any_locked));
     }
-    for s in scenes {
-        for r in &s.roots {
-            visit(r, &mut hidden, &mut locked);
-        }
-    }
-    (hidden, locked)
+    (total_hidden, total_locked, summaries)
 }
 
 fn paint_drop_indicator(

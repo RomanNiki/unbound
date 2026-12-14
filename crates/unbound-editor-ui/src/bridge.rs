@@ -214,6 +214,7 @@ pub enum NativeGuiRequest {
         path: String,
         sub_asset_id: i32,
         size: u32,
+        epoch: u64,
     },
     AnimationClipGet {
         path: String,
@@ -806,6 +807,7 @@ pub enum NativeGuiResponse {
     },
     AssetThumbnailRendered {
         result: NativeThumbnailResult,
+        epoch: u64,
     },
     AnimationClip {
         path: String,

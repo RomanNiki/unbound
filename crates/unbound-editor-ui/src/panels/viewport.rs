@@ -841,6 +841,11 @@ fn show_scene_prefab_stage_bar(
                             .on_hover_text("Save Prefab changes (Ctrl+S)")
                             .clicked()
                         {
+                            if let Some(prefab_path) =
+                                state.status.prefab_stage_asset_path.as_deref()
+                            {
+                                state.project_thumbnails.invalidate_path(prefab_path);
+                            }
                             bridge.send_command(
                                 NativeGuiCommand::PrefabEditSave,
                                 "Save Prefab",

@@ -1933,6 +1933,15 @@ namespace UnityEditor
         /// <summary>The labels the asset's .meta lists.</summary>
         public static string[] GetLabels(Object obj) => (string[])(EntryOf(obj)?.Labels ?? Array.Empty<string>()).Clone();
 
+        internal static string[] GetLabelsByPathInternal(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return Array.Empty<string>();
+            _ = Entries;
+            return s_ByPath.TryGetValue(path, out var e) && e.Labels != null
+                ? e.Labels
+                : Array.Empty<string>();
+        }
+
         /// <summary>The labels assigned to the asset identified by <paramref name="guid"/>
         /// (matches Unity 6000.0.71f1, tests/projects/assetdbhelpers labels.*).</summary>
         [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]

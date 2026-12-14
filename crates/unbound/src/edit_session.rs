@@ -1290,6 +1290,7 @@ impl EditSession {
                 path,
                 sub_asset_id,
                 size,
+                epoch,
             } => {
                 let mut w = BinOpWriter::new();
                 w.write_str(&path)
@@ -1324,7 +1325,7 @@ impl EditSession {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 };
-                NativeGuiResponse::AssetThumbnailRendered { result }
+                NativeGuiResponse::AssetThumbnailRendered { result, epoch }
             }
             NativeGuiRequest::AnimationClipGet { path } => {
                 let mut w = BinOpWriter::new();
@@ -3485,7 +3486,10 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
             sub_assets: Vec::new(),
         },
         NativeGuiRequest::AssetThumbnailRender {
-            path, sub_asset_id, ..
+            path,
+            sub_asset_id,
+            epoch,
+            ..
         } => NativeGuiResponse::AssetThumbnailRendered {
             result: unbound_runtime::editor_gui_ffi::NativeThumbnailResult {
                 path,
@@ -3493,6 +3497,7 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
                 kind: "icon".into(),
                 ..Default::default()
             },
+            epoch,
         },
         NativeGuiRequest::AnimationClipGet { path } => NativeGuiResponse::AnimationClip {
             path,
