@@ -19,9 +19,11 @@ namespace Unbound.Editor
     {
         static GameObject s_CameraObject;
         static Camera s_Camera;
+        static SceneView s_SceneView;
         static bool s_ShowGrid = true;
         static bool s_ShowGizmos = true;
         static bool s_ShowSkybox = true;
+        static bool s_ShowPostProcessing = true;
         static bool s_SceneLighting = true;
         static bool s_Is2DMode;
         static bool s_SnapEnabled;
@@ -82,14 +84,53 @@ namespace Unbound.Editor
         internal static bool ShowColliders { get; set; }
         internal static bool ShowMarkers { get; set; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
-        internal static bool ShowSkybox { get => s_ShowSkybox; set { s_ShowSkybox = value; ApplyCameraClearFlags(); } }
-        internal static bool SceneLighting { get => s_SceneLighting; set => s_SceneLighting = value; }
+        internal static bool ShowSkybox
+        {
+            get => s_ShowSkybox;
+            set
+            {
+                s_ShowSkybox = value;
+                ApplyCameraClearFlags();
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeShowSkybox(value);
+            }
+        }
+        internal static bool ShowPostProcessing
+        {
+            get => s_ShowPostProcessing;
+            set
+            {
+                s_ShowPostProcessing = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeShowImageEffects(value);
+            }
+        }
+        internal static bool SceneLighting
+        {
+            get => s_SceneLighting;
+            set
+            {
+                s_SceneLighting = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeSceneLighting(value);
+            }
+        }
         internal static bool Is2DMode { get => s_Is2DMode; set => Set2DMode(value); }
         internal static bool SnapEnabled { get => s_SnapEnabled; set => s_SnapEnabled = value; }
         internal static float MoveSnapStep { get => s_MoveSnapStep; set => s_MoveSnapStep = Mathf.Clamp(value, 0.001f, 1000f); }
         internal static float RotateSnapStep { get => s_RotateSnapStep; set => s_RotateSnapStep = Mathf.Clamp(value, 0.1f, 180f); }
         internal static float ScaleSnapStep { get => s_ScaleSnapStep; set => s_ScaleSnapStep = Mathf.Clamp(value, 0.01f, 100f); }
-        internal static int ShadingMode { get => s_ShadingMode; set => s_ShadingMode = Mathf.Clamp(value, 0, 2); }
+        internal static int ShadingMode
+        {
+            get => s_ShadingMode;
+            set
+            {
+                s_ShadingMode = Mathf.Clamp(value, 0, 2);
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeDrawMode(CurrentDrawCameraMode());
+            }
+        }
+        internal static SceneView BackingSceneView => s_SceneView;
         internal static int GameViewDisplay { get => s_GameViewDisplay; set => s_GameViewDisplay = Mathf.Clamp(value, 0, 7); }
         internal static bool MuteAudio
         {
@@ -199,6 +240,46 @@ namespace Unbound.Editor
                 UpdateDynamicClipPlanes(cam);
             }
             ApplyCameraClearFlags();
+            if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                s_SceneView.SetEditModeIs2D(s_Is2DMode);
+        }
+
+        static DrawCameraMode CurrentDrawCameraMode() => s_ShadingMode switch
+        {
+            1 => DrawCameraMode.Wireframe,
+            2 => DrawCameraMode.TexturedWire,
+            _ => DrawCameraMode.Textured,
+        };
+
+        /// <summary>Ensures a backing <see cref="SceneView"/> registered in
+        /// <see cref="SceneView.sceneViews"/> owns <paramref name="cam"/> so SRP/URP
+        /// SceneView queries (such as <c>CoreUtils.ArePostProcessesEnabled</c>,
+        /// <c>CoreUtils.IsSceneViewFogEnabled</c>, depth-priming wireframe checks, and
+        /// <see cref="SceneView.currentDrawingSceneView"/>) match the Unity 6000.0.71f1 Editor.</summary>
+        internal static SceneView SyncBackingSceneView(Camera cam)
+        {
+            if (cam == null || cam.m_Destroyed) return null;
+            if (s_SceneView == null || s_SceneView.m_Destroyed)
+            {
+                s_SceneView = SceneView.CreateBackingForCamera(cam);
+                if (s_SceneView == null) return null;
+                s_SceneView.ApplyEditModeSettings(
+                    s_ShowSkybox,
+                    s_ShowPostProcessing,
+                    s_SceneLighting,
+                    s_Is2DMode,
+                    CurrentDrawCameraMode());
+            }
+            float viewSize = cam.orthographic ? cam.orthographicSize : Mathf.Max(0.25f, s_PivotDistance * 0.5f);
+            s_SceneView.SyncBackingCameraAndTransform(cam, s_Pivot, cam.transform.rotation, viewSize, cam.orthographic);
+            return s_SceneView;
+        }
+
+        internal static void DisposeBackingSceneView()
+        {
+            if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                Object.DestroyImmediate(s_SceneView, true);
+            s_SceneView = null;
         }
 
         internal static string CurrentPivotModeName() =>
@@ -447,15 +528,18 @@ namespace Unbound.Editor
             var cam = EnsureCamera();
             ConfigureCameraForCurrentStage(cam);
             UpdateDynamicClipPlanes(cam);
+            var backingSv = SyncBackingSceneView(cam);
             bool overrideSize = SceneViewportWidth >= 64 && SceneViewportHeight >= 64
                 && (SceneViewportWidth != Screen.width || SceneViewportHeight != Screen.height);
             var prevSize = overrideSize ? Screen.PushTemporarySize(SceneViewportWidth, SceneViewportHeight) : default;
             bool prev = s_RenderingEditCamera;
+            var prevDrawingSv = SceneView.SetCurrentDrawingSceneView(backingSv);
             s_RenderingEditCamera = true;
             try { FrameBuilder.RenderEditView(cam); }
             catch (Exception e) { Debug.LogException(e); }
             finally
             {
+                SceneView.SetCurrentDrawingSceneView(prevDrawingSv);
                 s_RenderingEditCamera = prev;
                 if (overrideSize) Screen.PopTemporarySize(prevSize);
             }
@@ -1156,7 +1240,15 @@ namespace Unbound.Editor
 
             var rt = RenderTexture.GetTemporary(width, height, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
             bool prevEdit = s_RenderingEditCamera;
-            if (isEditorCam) s_RenderingEditCamera = true;
+            SceneView prevDrawingSv = null;
+            bool pushedDrawingSv = false;
+            if (isEditorCam)
+            {
+                var backingSv = SyncBackingSceneView(s_CaptureCameras[0]);
+                prevDrawingSv = SceneView.SetCurrentDrawingSceneView(backingSv);
+                pushedDrawingSv = true;
+                s_RenderingEditCamera = true;
+            }
             try
             {
                 FrameBuilder.RenderCamerasToTarget(s_CaptureCameras, rt, drawOverlayCanvases);
@@ -1192,6 +1284,7 @@ namespace Unbound.Editor
             }
             finally
             {
+                if (pushedDrawingSv) SceneView.SetCurrentDrawingSceneView(prevDrawingSv);
                 s_RenderingEditCamera = prevEdit;
                 s_CaptureCameras.Clear();
                 RenderTexture.ReleaseTemporary(rt);

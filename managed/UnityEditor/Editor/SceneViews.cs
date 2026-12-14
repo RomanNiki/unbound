@@ -103,7 +103,9 @@ namespace UnityEditor
         [SerializeField] SceneViewState m_SceneViewState;
         VisualElement m_CameraViewVisualElement;
         [NonSerialized] Camera m_Camera;
+        [NonSerialized] bool m_OwnsCamera = true;
         [NonSerialized] bool m_IsUsingSceneFiltering;
+        [ThreadStatic] static Camera s_PendingExternalCamera;
 
         Action<CameraMode> m_OnCameraModeChanged;
         Action<bool> m_GridVisibilityChanged;
@@ -193,8 +195,103 @@ namespace UnityEditor
 
         void DestroyCamera()
         {
-            if (m_Camera != null)
-                DestroyImmediate(m_Camera.gameObject, true);
+            if (m_OwnsCamera)
+            {
+                if (m_Camera != null)
+                    DestroyImmediate(m_Camera.gameObject, true);
+            }
+            else
+            {
+                m_Camera = null;
+            }
+        }
+
+        internal static SceneView CreateBackingForCamera(Camera camera)
+        {
+            if (camera == null || camera.m_Destroyed) return null;
+            if (!Compat.DefaultConstructorStateMeasured || !Compat.SceneViewHelpersMeasured)
+                return null;
+            s_PendingExternalCamera = camera;
+            try
+            {
+                var sv = CreateInstance<SceneView>();
+                sv.hideFlags = HideFlags.HideAndDontSave;
+                if (sv.m_Camera == null)
+                {
+                    sv.m_Camera = camera;
+                    sv.m_OwnsCamera = false;
+                }
+                sv.m_SceneViewState ??= new SceneViewState();
+                if (!s_SceneViews.Contains(sv))
+                    s_SceneViews.Add(sv);
+                return sv;
+            }
+            finally
+            {
+                s_PendingExternalCamera = null;
+            }
+        }
+
+        internal static SceneView SetCurrentDrawingSceneView(SceneView sv)
+        {
+            var prev = s_CurrentDrawingSceneView;
+            s_CurrentDrawingSceneView = sv;
+            return prev;
+        }
+
+        internal void SyncBackingCameraAndTransform(Camera camera, Vector3 pivot, Quaternion rotation, float size, bool ortho)
+        {
+            if (camera != null && !camera.m_Destroyed)
+            {
+                m_Camera = camera;
+                m_OwnsCamera = false;
+            }
+            EnsureAnimFields();
+            m_Position.value = pivot;
+            m_Rotation.value = rotation;
+            m_Size.value = ValidateSceneSize(Mathf.Abs(size));
+            m_Ortho.value = ortho;
+            if (Compat.SceneViewHelpersMeasured && !s_SceneViews.Contains(this))
+                s_SceneViews.Add(this);
+        }
+
+        internal void ApplyEditModeSettings(bool showSkybox, bool showImageEffects, bool sceneLighting, bool is2DMode, DrawCameraMode drawMode)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.showSkybox = showSkybox;
+            m_SceneViewState.showImageEffects = showImageEffects;
+            m_SceneIsLit = sceneLighting;
+            m_2DMode = is2DMode;
+            if (m_CameraMode.drawMode != drawMode || string.IsNullOrEmpty(m_CameraMode.name))
+                m_CameraMode = GetBuiltinCameraMode(drawMode);
+        }
+
+        internal void SetEditModeShowSkybox(bool showSkybox)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.showSkybox = showSkybox;
+        }
+
+        internal void SetEditModeShowImageEffects(bool showImageEffects)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.showImageEffects = showImageEffects;
+        }
+
+        internal void SetEditModeSceneLighting(bool sceneLighting)
+        {
+            m_SceneIsLit = sceneLighting;
+        }
+
+        internal void SetEditModeIs2D(bool is2DMode)
+        {
+            m_2DMode = is2DMode;
+        }
+
+        internal void SetEditModeDrawMode(DrawCameraMode drawMode)
+        {
+            if (m_CameraMode.drawMode != drawMode || string.IsNullOrEmpty(m_CameraMode.name))
+                m_CameraMode = GetBuiltinCameraMode(drawMode);
         }
 
         void UnregisterSceneView()
@@ -1205,7 +1302,15 @@ namespace UnityEditor
                 sceneViewGrids.OnEnable(this);
                 ResetGridPivot();
                 sceneViewGrids.gridVisibilityChanged += GridOnGridVisibilityChanged;
-                CreateCamera();
+                if (s_PendingExternalCamera != null)
+                {
+                    m_Camera = s_PendingExternalCamera;
+                    m_OwnsCamera = false;
+                }
+                else
+                {
+                    CreateCamera();
+                }
                 if (!s_SceneViews.Contains(this))
                     s_SceneViews.Add(this);
             }

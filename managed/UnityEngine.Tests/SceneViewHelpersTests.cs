@@ -1,6 +1,7 @@
 #pragma warning disable CS0618
 using System;
 using System.Collections.Generic;
+using Unbound.Editor;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEngine.UIElements;
@@ -838,6 +839,127 @@ namespace UnityEngine.Tests
             Selection.objects = new Object[] { uB, uA };
             Assert.Equal(new Vector3(10f, 0f, 0f), Tools.handlePosition);
             Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)", StringComparison.Ordinal));
+        }
+
+        static bool HasPostProcessingEnabledForSceneCamera(Camera camera)
+        {
+            if (camera == null || camera.cameraType != CameraType.SceneView) return true;
+            for (int i = 0; i < SceneView.sceneViews.Count; i++)
+            {
+                if (SceneView.sceneViews[i] is SceneView sv
+                    && sv.camera == camera
+                    && sv.sceneViewState.imageEffectsEnabled
+                    && sv.cameraMode.drawMode != DrawCameraMode.Wireframe)
+                    return true;
+            }
+            return false;
+        }
+
+        static bool HasFogEnabledForSceneCamera(Camera camera)
+        {
+            if (camera == null || camera.cameraType != CameraType.SceneView) return true;
+            for (int i = 0; i < SceneView.sceneViews.Count; i++)
+            {
+                if (SceneView.sceneViews[i] is SceneView sv
+                    && sv.camera == camera
+                    && sv.sceneViewState.fogEnabled)
+                    return true;
+            }
+            return false;
+        }
+
+        [Fact]
+        public void EditModeViewBackingSceneView_EnablesPostProcessingAndFogAndRespectsWireframeAndFxControls()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            int prevShading = EditModeView.ShadingMode;
+            bool prevSkybox = EditModeView.ShowSkybox;
+            bool prevPost = EditModeView.ShowPostProcessing;
+            bool prevLighting = EditModeView.SceneLighting;
+            bool prev2D = EditModeView.Is2DMode;
+            EditModeView.DisposeBackingSceneView();
+            try
+            {
+                var cam = EditModeView.EnsureCamera();
+                Assert.Equal(CameraType.SceneView, cam.cameraType);
+
+                // Negative control before sync: no backing SceneView registered yet, so URP's
+                // SceneView post-process/fog scan sees no matching SceneView.
+                Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
+                Assert.False(HasFogEnabledForSceneCamera(cam));
+
+                // Syncing registers a backing SceneView bound to EditModeView's camera with
+                // default FX enabled (post-processing, fog, skybox) and Textured draw mode.
+                EditModeView.ShadingMode = 0;
+                EditModeView.ShowPostProcessing = true;
+                EditModeView.ShowSkybox = true;
+                EditModeView.SceneLighting = true;
+                var sv = EditModeView.SyncBackingSceneView(cam);
+                Assert.NotNull(sv);
+                Assert.Same(cam, sv.camera);
+                Assert.True(SceneView.sceneViews.Contains(sv));
+                Assert.True(HasPostProcessingEnabledForSceneCamera(cam));
+                Assert.True(HasFogEnabledForSceneCamera(cam));
+                Assert.True(sv.sceneViewState.skyboxEnabled);
+                Assert.Equal(DrawCameraMode.Textured, sv.cameraMode.drawMode);
+                Assert.True(sv.sceneLighting);
+
+                // Wireframe shading mode must disable post-processing (matches CoreUtils.ArePostProcessesEnabled).
+                EditModeView.ShadingMode = 1;
+                Assert.Equal(DrawCameraMode.Wireframe, sv.cameraMode.drawMode);
+                Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
+
+                // Shaded Wireframe re-enables post-processing.
+                EditModeView.ShadingMode = 2;
+                Assert.Equal(DrawCameraMode.TexturedWire, sv.cameraMode.drawMode);
+                Assert.True(HasPostProcessingEnabledForSceneCamera(cam));
+
+                // Disabling ShowPostProcessing disables imageEffectsEnabled without disabling fog.
+                EditModeView.ShowPostProcessing = false;
+                Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
+                Assert.True(HasFogEnabledForSceneCamera(cam));
+                EditModeView.ShowPostProcessing = true;
+                Assert.True(HasPostProcessingEnabledForSceneCamera(cam));
+
+                // Editor script toggling sceneViewState.fxEnabled = false must survive subsequent frame syncs.
+                sv.sceneViewState.fxEnabled = false;
+                Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
+                Assert.False(HasFogEnabledForSceneCamera(cam));
+                EditModeView.SyncBackingSceneView(cam);
+                Assert.False(sv.sceneViewState.fxEnabled);
+                Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
+                sv.sceneViewState.fxEnabled = true;
+
+                // SceneLighting and currentDrawingSceneView push/pop round-trip.
+                EditModeView.SceneLighting = false;
+                Assert.False(sv.sceneLighting);
+                var prevDrawing = SceneView.SetCurrentDrawingSceneView(sv);
+                Assert.Same(sv, SceneView.currentDrawingSceneView);
+                SceneView.SetCurrentDrawingSceneView(prevDrawing);
+                Assert.Same(prevDrawing, SceneView.currentDrawingSceneView);
+
+                // Disposing the backing SceneView unregisters it without destroying EditModeView's camera.
+                EditModeView.DisposeBackingSceneView();
+                Assert.False(SceneView.sceneViews.Contains(sv));
+                Assert.False(cam.m_Destroyed);
+                Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
+
+                // Unmeasured release control: returns null without logging NotImplemented.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Null(EditModeView.SyncBackingSceneView(cam));
+                }
+                AssertNoNotImplementedLogs();
+            }
+            finally
+            {
+                EditModeView.DisposeBackingSceneView();
+                EditModeView.ShadingMode = prevShading;
+                EditModeView.ShowSkybox = prevSkybox;
+                EditModeView.ShowPostProcessing = prevPost;
+                EditModeView.SceneLighting = prevLighting;
+                EditModeView.Is2DMode = prev2D;
+            }
         }
     }
 }
