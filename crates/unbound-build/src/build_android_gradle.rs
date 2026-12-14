@@ -150,11 +150,10 @@ pub fn find_gradle_executable() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Some(h) = std::env::var_os("GRADLE_HOME") {
-        let g = PathBuf::from(h).join("bin").join(gradle_name);
-        if g.is_file() {
-            return Some(g);
-        }
+    if let Some(h) = std::env::var_os("GRADLE_HOME")
+        && let Some(found) = find_gradle_in_root(&PathBuf::from(h), gradle_name)
+    {
+        return Some(found);
     }
     if let Some(path) = std::env::var_os("PATH")
         && let Some(found) = std::env::split_paths(&path)
@@ -201,40 +200,20 @@ pub fn find_gradle_executable() -> Option<PathBuf> {
         }
     }
     // Check Unity Hub AndroidPlayer bundled Gradle.
-    let hub_dirs: Vec<PathBuf> = if cfg!(target_os = "macos") {
-        vec![PathBuf::from("/Applications/Unity/Hub/Editor")]
-    } else if let Some(home) = home_dir() {
-        vec![home.join("Unity/Hub/Editor")]
-    } else {
-        Vec::new()
-    };
-    for hub in hub_dirs {
-        let Ok(entries) = fs::read_dir(&hub) else {
-            continue;
-        };
-        let mut versions: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        versions.sort();
-        versions.reverse();
-        for ver in versions {
-            for rel in [
-                "Editor/Data/PlaybackEngines/AndroidPlayer/Tools/gradle",
-                "PlaybackEngines/AndroidPlayer/Tools/gradle",
-            ] {
-                let gradle_root = ver.join(rel);
-                let g = gradle_root.join("bin").join(gradle_name);
-                if g.is_file() {
-                    return Some(g);
-                }
-                if let Some(jar) = find_gradle_launcher_jar(&gradle_root.join("lib")) {
-                    return Some(jar);
-                }
-            }
+    for player in crate::build_android::unity_android_player_roots() {
+        if let Some(found) = find_gradle_in_root(&player.join("Tools/gradle"), gradle_name) {
+            return Some(found);
         }
     }
     None
+}
+
+fn find_gradle_in_root(gradle_root: &Path, gradle_name: &str) -> Option<PathBuf> {
+    let g = gradle_root.join("bin").join(gradle_name);
+    if g.is_file() {
+        return Some(g);
+    }
+    find_gradle_launcher_jar(&gradle_root.join("lib"))
 }
 
 fn find_gradle_launcher_jar(lib_dir: &Path) -> Option<PathBuf> {
@@ -2798,7 +2777,7 @@ pub fn invoke_gradle_build(
     if !build_aab {
         let mut verify = Command::new(&toolchain.apksigner);
         verify.arg("verify").arg(out_path);
-        if let Some(java_home) = resolve_java_home_for_gradle(toolchain.java_home.as_deref()) {
+        if let Some(ref java_home) = java_home {
             verify.env("JAVA_HOME", java_home);
         }
         let vout = verify.output().context("invoking apksigner verify")?;

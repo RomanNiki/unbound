@@ -6251,17 +6251,9 @@ fn pack_ios_scenes(
     let mut clear_found = false;
 
     let enabled_scenes: Vec<PathBuf> = if !override_scenes.is_empty() {
-        override_scenes
-            .iter()
-            .map(|s| {
-                let normalized = s.replace('\\', "/");
-                let p = PathBuf::from(&normalized);
-                if p.is_absolute() {
-                    p
-                } else {
-                    project.root.join(&normalized)
-                }
-            })
+        crate::asset_discovery::resolve_override_scenes(project, override_scenes)
+            .into_iter()
+            .map(|(_, path)| path)
             .filter(|p| p.is_file())
             .collect()
     } else {

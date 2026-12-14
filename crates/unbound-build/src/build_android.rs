@@ -262,7 +262,7 @@ fn bat_or_plain(name: &str) -> String {
     }
 }
 
-fn unity_android_player_roots() -> Vec<PathBuf> {
+pub(crate) fn unity_android_player_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let hub_dirs: Vec<PathBuf> = if cfg!(target_os = "macos") {
         vec![PathBuf::from("/Applications/Unity/Hub/Editor")]
