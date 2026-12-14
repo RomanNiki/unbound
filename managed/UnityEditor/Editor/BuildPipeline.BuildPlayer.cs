@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using Unbound.Runtime;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
+using Debug = UnityEngine.Debug;
 
 namespace UnityEditor
 {
@@ -20,10 +22,16 @@ namespace UnityEditor
 
         internal static BuildReport s_LastBuildReport;
 
+        /// <summary>Cumulative wall-clock milliseconds spent inside synchronous native
+        /// <see cref="BuildPlayer(BuildPlayerOptions)"/> calls so editor update pipeline pumps
+        /// do not count player compilation time against idle update-loop timeouts.</summary>
+        internal static long s_BuildPlayerElapsedMs;
+
         internal static void ResetBuildInvocationTracking()
         {
             s_BuildInvocationCount = 0;
             s_LastBuildReport = null;
+            s_BuildPlayerElapsedMs = 0;
         }
 
         public static BuildReport BuildPlayer(EditorBuildSettingsScene[] levels, string locationPathName, BuildTarget target, BuildOptions options)
@@ -131,6 +139,7 @@ namespace UnityEditor
             }
 
             s_IsBuildingPlayer = true;
+            var buildSw = Stopwatch.StartNew();
             try
             {
                 var report = nativeBuilder(opts) ?? FailedBuildReport(opts, startedAt, "Native build returned null BuildReport.");
@@ -148,6 +157,8 @@ namespace UnityEditor
             }
             finally
             {
+                buildSw.Stop();
+                s_BuildPlayerElapsedMs += buildSw.ElapsedMilliseconds;
                 s_IsBuildingPlayer = false;
             }
         }

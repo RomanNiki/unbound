@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Text;
 
 namespace Unbound
 {
@@ -1221,6 +1224,172 @@ namespace Unbound
                 }
             }
             return con;
+        }
+    }
+
+    /// <summary>
+    /// Mono-compatible Unix <see cref="ProcessStartInfo.Arguments"/> splitting for
+    /// <see cref="Process.Start()"/>, <see cref="Process.Start(ProcessStartInfo)"/>, and
+    /// <see cref="Process.Start(string, string)"/>. On Unix, Unity's Mono runtime parses single-quoted
+    /// segments (<c>'...'</c>) in <see cref="ProcessStartInfo.Arguments"/> (used by Editor build scripts
+    /// invoking <c>/bin/bash -c '...'</c>), whereas .NET Core's <see cref="Process"/> only recognizes
+    /// double quotes. Editor assemblies' calls are redirected here when they load
+    /// (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoProcess
+    {
+        public static bool Start(Process process)
+        {
+            if (process == null) throw new NullReferenceException();
+            var startInfo = process.StartInfo;
+            if (TryPrepareUnixSingleQuoteArgs(startInfo, out var savedArgs))
+            {
+                try
+                {
+                    return process.Start();
+                }
+                finally
+                {
+                    startInfo.ArgumentList.Clear();
+                    startInfo.Arguments = savedArgs;
+                }
+            }
+            return process.Start();
+        }
+
+        public static Process Start(ProcessStartInfo startInfo)
+        {
+            if (startInfo == null) throw new ArgumentNullException(nameof(startInfo));
+            if (TryPrepareUnixSingleQuoteArgs(startInfo, out var savedArgs))
+            {
+                try
+                {
+                    return Process.Start(startInfo);
+                }
+                finally
+                {
+                    startInfo.ArgumentList.Clear();
+                    startInfo.Arguments = savedArgs;
+                }
+            }
+            return Process.Start(startInfo);
+        }
+
+        public static Process Start(string fileName, string arguments)
+        {
+            if (!OperatingSystem.IsWindows()
+                && !string.IsNullOrEmpty(arguments)
+                && arguments.IndexOf('\'') >= 0)
+            {
+                var startInfo = new ProcessStartInfo(fileName, arguments);
+                return Start(startInfo);
+            }
+            return Process.Start(fileName, arguments);
+        }
+
+        internal static bool TryPrepareUnixSingleQuoteArgs(ProcessStartInfo startInfo, out string savedArgs)
+        {
+            savedArgs = null;
+            if (OperatingSystem.IsWindows() || startInfo == null || startInfo.UseShellExecute)
+                return false;
+            if (startInfo.ArgumentList.Count > 0)
+                return false;
+            var args = startInfo.Arguments;
+            if (string.IsNullOrEmpty(args) || args.IndexOf('\'') < 0)
+                return false;
+
+            var tokens = new List<string>();
+            if (!TrySplitUnixArguments(args, tokens))
+                return false;
+
+            savedArgs = args;
+            startInfo.Arguments = string.Empty;
+            for (int i = 0; i < tokens.Count; i++)
+                startInfo.ArgumentList.Add(tokens[i]);
+            return true;
+        }
+
+        internal static bool TrySplitUnixArguments(string arguments, List<string> tokens)
+        {
+            if (arguments == null) return false;
+            var current = new StringBuilder();
+            bool inSingle = false;
+            bool inDouble = false;
+            bool hasToken = false;
+
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                char c = arguments[i];
+                if (inSingle)
+                {
+                    if (c == '\'')
+                        inSingle = false;
+                    else
+                        current.Append(c);
+                    continue;
+                }
+                if (inDouble)
+                {
+                    if (c == '"')
+                    {
+                        inDouble = false;
+                    }
+                    else if (c == '\\' && i + 1 < arguments.Length)
+                    {
+                        char next = arguments[i + 1];
+                        if (next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n')
+                        {
+                            current.Append(next);
+                            i++;
+                        }
+                        else
+                        {
+                            current.Append(c);
+                        }
+                    }
+                    else
+                    {
+                        current.Append(c);
+                    }
+                    continue;
+                }
+
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                {
+                    if (hasToken)
+                    {
+                        tokens.Add(current.ToString());
+                        current.Clear();
+                        hasToken = false;
+                    }
+                    continue;
+                }
+
+                hasToken = true;
+                if (c == '\'')
+                {
+                    inSingle = true;
+                }
+                else if (c == '"')
+                {
+                    inDouble = true;
+                }
+                else if (c == '\\' && i + 1 < arguments.Length)
+                {
+                    current.Append(arguments[++i]);
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+
+            if (inSingle || inDouble)
+                return false;
+
+            if (hasToken)
+                tokens.Add(current.ToString());
+            return true;
         }
     }
 }

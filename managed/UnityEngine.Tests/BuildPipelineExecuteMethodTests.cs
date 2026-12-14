@@ -592,5 +592,150 @@ namespace UnityEngine.Tests
             Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
             return ms.ToArray();
         }
+
+        [Fact]
+        public void ScanPluginTypes_PreservesGenericPreserveTypesAndAlwaysLinkAssemblies()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-scan-preserve-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string preserveDll = Path.Combine(tempDir, "SamplePreservePkg.dll");
+                string alwaysLinkDll = Path.Combine(tempDir, "SampleAlwaysLinkPkg.dll");
+
+                EmitAssemblyWithUnityRef(preserveDll, "SamplePreservePkg", """
+                    using UnityEngine;
+                    using UnityEngine.Scripting;
+
+                    namespace SamplePkg
+                    {
+                        [Preserve]
+                        public class GenericOp<T> { }
+
+                        public class InitializerHost
+                        {
+                            [RuntimeInitializeOnLoadMethod]
+                            static void OnBoot() { }
+                        }
+
+                        public class PlainHelper { }
+                    }
+                    """);
+
+                EmitAssemblyWithUnityRef(alwaysLinkDll, "SampleAlwaysLinkPkg", """
+                    using UnityEngine.Scripting;
+                    [assembly: AlwaysLinkAssembly]
+                    namespace AlwaysLinked { public class Entry { } }
+                    """);
+
+                var resp = BuildCallbacksHost.ScanPluginTypes(new ScanPluginTypesRequest
+                {
+                    DllPaths = new List<string>(),
+                    PreserveScanDllPaths = new List<string> { preserveDll, alwaysLinkDll },
+                });
+
+                var preserved = resp.Types
+                    .Where(t => t.Assembly == "SamplePreservePkg")
+                    .Select(t => t.FullName)
+                    .ToList();
+                Assert.Contains("SamplePkg.GenericOp`1", preserved);
+                Assert.Contains("SamplePkg.InitializerHost", preserved);
+                Assert.DoesNotContain("SamplePkg.PlainHelper", preserved);
+
+                Assert.Contains("SamplePreservePkg", resp.InitializerAssemblies);
+                Assert.Contains("SampleAlwaysLinkPkg", resp.RootAssemblies);
+                Assert.DoesNotContain("SamplePreservePkg", resp.RootAssemblies);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        static void EmitAssemblyWithUnityRef(string outputPath, string assemblyName, string source)
+        {
+            var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
+            var refs = new[]
+            {
+                Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(Assembly.Load("System.Runtime").Location),
+                Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(RuntimeInitializeOnLoadMethodAttribute).Assembly.Location),
+            };
+            var comp = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                assemblyName,
+                new[] { tree },
+                refs,
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+            using var fs = File.Create(outputPath);
+            var emit = comp.Emit(fs);
+            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+        }
+
+        [Fact]
+        public void BuildPlayerDurationIsExcludedFromPipelineIdleTimeout()
+        {
+            var prevNative = BuildPipeline.s_NativeBuildPlayer;
+            long baseline = BuildPipeline.s_BuildPlayerElapsedMs;
+            try
+            {
+                BuildPipeline.s_NativeBuildPlayer = opts =>
+                {
+                    Thread.Sleep(250);
+                    return BuildReport.Create(
+                        BuildSummary.Create(
+                            platform: opts.target,
+                            platformGroup: opts.targetGroup,
+                            outputPath: opts.locationPathName ?? string.Empty,
+                            options: opts.options,
+                            result: BuildResult.Succeeded,
+                            totalSize: 1024,
+                            totalTime: TimeSpan.FromMilliseconds(250),
+                            startedAt: DateTime.UtcNow),
+                        Array.Empty<BuildFile>());
+                };
+
+                EditorApplication.CallbackFunction tick = null;
+                int ticks = 0;
+                tick = () =>
+                {
+                    ticks++;
+                    if (ticks == 1)
+                    {
+                        BuildPipeline.BuildPlayer(new BuildPlayerOptions
+                        {
+                            scenes = new[] { "Assets/Main.unity" },
+                            locationPathName = "Out",
+                            target = BuildTarget.iOS,
+                        });
+                    }
+                    else
+                    {
+                        EditorApplication.update -= tick;
+                    }
+                };
+                EditorApplication.update += tick;
+
+                // Timeout is 150ms, shorter than the 250ms synchronous BuildPlayer call;
+                // because BuildPlayer duration is excluded, pumping completes without throwing.
+                var pumpMethod = typeof(BuildPipelineHost).GetMethod(
+                    "PumpEditorPipeline",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                Assert.NotNull(pumpMethod);
+                pumpMethod.Invoke(null, new object[]
+                {
+                    new HashSet<Delegate>(),
+                    new HashSet<Delegate>(),
+                    typeof(BuildPipelineCollectibleContextTests).Assembly,
+                    150,
+                });
+
+                Assert.Equal(2, ticks);
+                Assert.True(BuildPipeline.s_BuildPlayerElapsedMs - baseline >= 200);
+            }
+            finally
+            {
+                BuildPipeline.s_NativeBuildPlayer = prevNative;
+            }
+        }
     }
 }
