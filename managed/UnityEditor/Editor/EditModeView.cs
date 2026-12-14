@@ -44,6 +44,8 @@ namespace Unbound.Editor
         static bool s_HasLockTargetPos;
         static int s_ShadingMode;
         static byte s_GridPlane; // 0 = Y (XZ), 1 = X (YZ), 2 = Z (XY)
+        static Vector3 s_GridOffset = Vector3.zero;
+        static bool s_ConsoleErrorPause;
         static int s_GameViewDisplay;
         static bool s_MuteAudio;
         static float s_SavedAudioVolume = 1f;
@@ -100,6 +102,37 @@ namespace Unbound.Editor
         internal static GameObject CameraObject => s_CameraObject;
         internal static bool ShowGrid { get => s_ShowGrid; set => s_ShowGrid = value; }
         internal static byte GridPlane { get => s_GridPlane; set => s_GridPlane = (byte)(value <= 2 ? value : 0); }
+        internal static Vector3 GridOffset
+        {
+            get => s_GridOffset;
+            set => s_GridOffset = IsFinite(value) ? value : Vector3.zero;
+        }
+        internal static void PushGridToSelected()
+        {
+            var sel = Selection.activeGameObject;
+            if (sel != null && !sel.m_Destroyed && IsObjectInActiveStage(sel))
+                GridOffset = sel.transform.position;
+        }
+        internal static bool ConsoleErrorPause
+        {
+            get => s_ConsoleErrorPause;
+            set
+            {
+                if (s_ConsoleErrorPause == value) return;
+                s_ConsoleErrorPause = value;
+                if (value)
+                    Application.logMessageReceived += OnConsoleErrorPauseLog;
+                else
+                    Application.logMessageReceived -= OnConsoleErrorPauseLog;
+            }
+        }
+        static void OnConsoleErrorPauseLog(string condition, string stackTrace, LogType type)
+        {
+            if (!s_ConsoleErrorPause) return;
+            if (type is not (LogType.Error or LogType.Exception or LogType.Assert)) return;
+            if (EditorSession.IsPlaying && !EditorApplication.isPaused)
+                EditorApplication.isPaused = true;
+        }
         internal static bool ShowSelectionOutline { get => s_ShowSelectionOutline; set => s_ShowSelectionOutline = value; }
         internal static bool ShowSelectionWire { get; set; }
         internal static bool ShowColliders { get; set; }
@@ -990,11 +1023,12 @@ namespace Unbound.Editor
 
             if (s_Is2DMode || s_GridPlane == 2)
             {
-                // XY grid plane at z = 0, centered on camera XY snapped to majorStep.
-                float snapX = Mathf.Floor(camPos.x / majorStep) * majorStep;
-                float snapY = Mathf.Floor(camPos.y / majorStep) * majorStep;
+                // XY grid plane at z = s_GridOffset.z, centered on camera XY snapped to majorStep.
+                float snapX = Mathf.Floor((camPos.x - s_GridOffset.x) / majorStep) * majorStep + s_GridOffset.x;
+                float snapY = Mathf.Floor((camPos.y - s_GridOffset.y) / majorStep) * majorStep + s_GridOffset.y;
+                float gridZ = s_GridOffset.z;
                 var gridRot = Quaternion.Euler(90f, 0f, 0f);
-                var model = Matrix4x4.TRS(new Vector3(snapX, snapY, 0f), gridRot, Vector3.one * baseStep);
+                var model = Matrix4x4.TRS(new Vector3(snapX, snapY, gridZ), gridRot, Vector3.one * baseStep);
                 if (minorAlpha > 0.02f)
                 {
                     Gizmos.DrawEditorWireMesh(s_GridMinorInner, model, minorInnerCol);
@@ -1004,16 +1038,17 @@ namespace Unbound.Editor
                 Gizmos.DrawEditorWireMesh(s_GridMajorOuter, model, majorOuterCol);
 
                 float axisScale = majorStep * 40f;
-                Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, 0f, 0f), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
-                Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(0f, snapY, 0f), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
+                Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, s_GridOffset.y, gridZ), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
+                Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(s_GridOffset.x, snapY, gridZ), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
             }
             else if (s_GridPlane == 1)
             {
-                // YZ grid plane at x = 0, centered on camera YZ snapped to majorStep.
-                float snapY = Mathf.Floor(camPos.y / majorStep) * majorStep;
-                float snapZ = Mathf.Floor(camPos.z / majorStep) * majorStep;
+                // YZ grid plane at x = s_GridOffset.x, centered on camera YZ snapped to majorStep.
+                float snapY = Mathf.Floor((camPos.y - s_GridOffset.y) / majorStep) * majorStep + s_GridOffset.y;
+                float snapZ = Mathf.Floor((camPos.z - s_GridOffset.z) / majorStep) * majorStep + s_GridOffset.z;
+                float gridX = s_GridOffset.x;
                 var gridRot = Quaternion.Euler(0f, 0f, 90f);
-                var model = Matrix4x4.TRS(new Vector3(0f, snapY, snapZ), gridRot, Vector3.one * baseStep);
+                var model = Matrix4x4.TRS(new Vector3(gridX, snapY, snapZ), gridRot, Vector3.one * baseStep);
                 if (minorAlpha > 0.02f)
                 {
                     Gizmos.DrawEditorWireMesh(s_GridMinorInner, model, minorInnerCol);
@@ -1023,15 +1058,16 @@ namespace Unbound.Editor
                 Gizmos.DrawEditorWireMesh(s_GridMajorOuter, model, majorOuterCol);
 
                 float axisScale = majorStep * 40f;
-                Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(0f, snapY, 0f), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
-                Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.TRS(new Vector3(0f, 0f, snapZ), Quaternion.identity, new Vector3(1f, 1f, axisScale)), s_AxisZColor);
+                Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(gridX, snapY, s_GridOffset.z), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
+                Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.TRS(new Vector3(gridX, s_GridOffset.y, snapZ), Quaternion.identity, new Vector3(1f, 1f, axisScale)), s_AxisZColor);
             }
             else
             {
-                // 3D XZ ground grid at y = 0, centered on camera XZ snapped to majorStep.
-                float snapX = Mathf.Floor(camPos.x / majorStep) * majorStep;
-                float snapZ = Mathf.Floor(camPos.z / majorStep) * majorStep;
-                var model = Matrix4x4.TRS(new Vector3(snapX, 0f, snapZ), Quaternion.identity, Vector3.one * baseStep);
+                // 3D XZ ground grid at y = s_GridOffset.y, centered on camera XZ snapped to majorStep.
+                float snapX = Mathf.Floor((camPos.x - s_GridOffset.x) / majorStep) * majorStep + s_GridOffset.x;
+                float snapZ = Mathf.Floor((camPos.z - s_GridOffset.z) / majorStep) * majorStep + s_GridOffset.z;
+                float gridY = s_GridOffset.y;
+                var model = Matrix4x4.TRS(new Vector3(snapX, gridY, snapZ), Quaternion.identity, Vector3.one * baseStep);
                 if (minorAlpha > 0.02f)
                 {
                     Gizmos.DrawEditorWireMesh(s_GridMinorInner, model, minorInnerCol);
@@ -1041,8 +1077,8 @@ namespace Unbound.Editor
                 Gizmos.DrawEditorWireMesh(s_GridMajorOuter, model, majorOuterCol);
 
                 float axisScale = majorStep * 40f;
-                Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, 0f, 0f), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
-                Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.TRS(new Vector3(0f, 0f, snapZ), Quaternion.identity, new Vector3(1f, 1f, axisScale)), s_AxisZColor);
+                Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, gridY, s_GridOffset.z), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
+                Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.TRS(new Vector3(s_GridOffset.x, gridY, snapZ), Quaternion.identity, new Vector3(1f, 1f, axisScale)), s_AxisZColor);
             }
         }
 

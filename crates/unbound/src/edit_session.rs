@@ -16,7 +16,7 @@ use std::{
 use unbound_editor_ui::{
     CustomWindowMeta, EditorBridge, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse,
     QueuedGuiCommand, RefreshFlags,
-    app::{parse_assets, parse_dynamic_menus, parse_prefab_overrides, parse_serialized_props},
+    app::{parse_assets, parse_prefab_overrides, parse_serialized_props},
     imgui_stream::{GuiCmd, GuiStreamSnapshot},
     state::{
         AssetEntry, ComponentCatalogItem, ComponentPropMeta, ComponentSummary, GameObjectNode,
@@ -995,12 +995,31 @@ impl EditSession {
                 NativeGuiResponse::PackagesList { data }
             }
             NativeGuiRequest::MenuList { include_disabled } => {
-                let mut w = BinOpWriter::new();
-                w.write_bool(include_disabled);
-                let data = exec_op_value(&ffi, GuiOpCode::MenuList, &w.finish());
-                NativeGuiResponse::DynamicMenus {
-                    items: parse_dynamic_menus(&data),
-                }
+                let items = match ffi.read_menu_list(include_disabled) {
+                    Ok(native) => native
+                        .into_iter()
+                        .map(|m| {
+                            let shortcut_display =
+                                unbound_editor_ui::shortcuts::format_menu_shortcut_chord(
+                                    m.shortcut_modifiers,
+                                    m.shortcut_key,
+                                );
+                            unbound_editor_ui::state::DynamicMenuItem {
+                                path: m.path,
+                                display_label: m.display_label,
+                                priority: m.priority,
+                                enabled: m.enabled,
+                                checked: m.checked,
+                                is_builtin: m.is_builtin,
+                                shortcut_modifiers: m.shortcut_modifiers,
+                                shortcut_key: m.shortcut_key,
+                                shortcut_display,
+                            }
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                NativeGuiResponse::DynamicMenus { items }
             }
             NativeGuiRequest::PrefabOverrides { go_id } => {
                 let mut w = BinOpWriter::new();

@@ -1275,11 +1275,11 @@ public static unsafe partial class EditorGuiNativeBridge
 
     // ── Menus & Custom Windows ────────────────────────────────────────────────────────────────
 
-    static BinVal OpMenuList(ReadOnlySpan<byte> req, ref int pos)
+    static void ExecuteMenuList(ReadOnlySpan<byte> req, ref int pos, byte** outPtr, int* outLen)
     {
         bool includeDisabled = pos >= req.Length || ReadBool(req, ref pos);
         var items = Menu.GetMenuItems("", includeSeparators: false, localized: false);
-        var arr = new List<BinVal>(items.Length);
+        var entries = new List<(string Path, string DisplayLabel, int Priority, byte Flags, byte Modifiers, ushort Key)>(items.Length);
         foreach (var item in items)
         {
             if (string.IsNullOrEmpty(item.path)) continue;
@@ -1287,21 +1287,42 @@ public static unsafe partial class EditorGuiNativeBridge
             // only invoked when a context menu is opened on a matching target, never during
             // top menu-bar discovery; internal roots are likewise omitted from the menu bar.
             if (Menu.IsContextMenuPath(item.path) || Menu.IsInternalMenuPath(item.path)) continue;
-            bool enabled = Menu.GetEnabled(item.path);
+            bool enabled = Menu.GetEnabledForGui(item.path);
             if (!includeDisabled && !enabled) continue;
-            arr.Add(BinVal.Obj(new Dictionary<string, BinVal>
-            {
-                ["path"] = BinVal.Str(item.path),
-                ["priority"] = BinVal.I64(item.priority),
-                ["enabled"] = BinVal.Bool(enabled),
-                ["checked"] = BinVal.Bool(Menu.GetChecked(item.path)),
-            }));
+            bool isChecked = Menu.GetChecked(item.path);
+            Menu.TryGetItemMetaInternal(item.path, out string rawHotkey, out bool isBuiltin);
+            byte modifiers = 0;
+            ushort keyCode = 0;
+            if (!string.IsNullOrEmpty(rawHotkey))
+                Menu.TryParseMenuShortcut(rawHotkey, out modifiers, out keyCode);
+            string displayLabel = Menu.GetDisplayLabel(item.path);
+            byte flags = 0;
+            if (enabled) flags |= 0x01;
+            if (isChecked) flags |= 0x02;
+            if (isBuiltin) flags |= 0x04;
+            entries.Add((item.path, displayLabel, item.priority, flags, modifiers, keyCode));
         }
-        return BinVal.Obj(new Dictionary<string, BinVal>
+
+        s_Scratch.SetLength(0);
+        using (var w = new BinaryWriter(s_Scratch, System.Text.Encoding.UTF8, leaveOpen: true))
         {
-            ["count"] = BinVal.I64(arr.Count),
-            ["items"] = BinVal.Arr(arr),
-        });
+            w.Write(MagicOpResp);
+            w.Write((byte)0); // status = Ok
+            w.Write(MagicMenuList);
+            w.Write(entries.Count);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var e = entries[i];
+                WriteUtf8(w, e.Path);
+                WriteUtf8(w, e.DisplayLabel);
+                w.Write(e.Priority);
+                w.Write(e.Flags);
+                w.Write(e.Modifiers);
+                w.Write(e.Key);
+            }
+            w.Flush();
+        }
+        ExportBuffer(s_Scratch, outPtr, outLen);
     }
 
     static BinVal? OpMenuExecute(ReadOnlySpan<byte> req, ref int pos)

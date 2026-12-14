@@ -39,6 +39,7 @@ public static unsafe partial class EditorGuiNativeBridge
     const uint MagicOpReq = 0x31514255;     // "UBQ1"
     const uint MagicOpResp = 0x31524255;    // "UBR1"
     const uint MagicCameraPatch = 0x31434255; // "UBC1"
+    const uint MagicMenuList = 0x314D4255;  // "UBM1"
 
     enum GuiOp
     {
@@ -2551,6 +2552,11 @@ public static unsafe partial class EditorGuiNativeBridge
                 ExecuteImporterGet(span, ref pos, outPtr, outLen);
                 return 0;
             }
+            if (guiOp == GuiOp.MenuList)
+            {
+                ExecuteMenuList(span, ref pos, outPtr, outLen);
+                return 0;
+            }
 
             BinVal? result = DispatchGuiOp(guiOp, span, ref pos);
             WriteOpOk(result, outPtr, outLen);
@@ -2661,7 +2667,6 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.AssetThumbnailRender => OpAssetThumbnailRender(req, ref pos),
 
         // Menus & Custom Windows
-        GuiOp.MenuList => OpMenuList(req, ref pos),
         GuiOp.MenuExecute => OpMenuExecute(req, ref pos),
         GuiOp.CustomWindowClose => OpCustomWindowClose(req, ref pos),
 

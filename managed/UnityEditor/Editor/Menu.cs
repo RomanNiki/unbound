@@ -852,5 +852,135 @@ namespace UnityEditor
             int start = FindLeafHotkeyStartIndex(name);
             return start < name.Length ? name.Substring(0, start - 1) : name;
         }
+
+        // Binary FFI modifier flags shared with unbound-runtime / unbound-editor-ui.
+        internal const byte ShortcutModCommand = 0x01; // % (Ctrl on Win/Linux, Cmd on macOS)
+        internal const byte ShortcutModShift = 0x02;   // #
+        internal const byte ShortcutModAlt = 0x04;     // &
+        internal const byte ShortcutModCtrl = 0x08;    // ^
+
+        /// <summary>Evaluates menu item enabled state for Editor GUI discovery without triggering
+        /// unmeasured Play-mode built-in stubs in Edit Mode.</summary>
+        internal static bool GetEnabledForGui(string menuPath)
+        {
+            MainThreadCheck.Check("GetEnabled");
+            EnsureItems();
+            if (!TryFindItem(menuPath, out var item)) return false;
+            if (item.PlayMenuBuiltin && !EditorSession.IsPlaying)
+                return string.Equals(item.Path, "Edit/Play", StringComparison.Ordinal);
+            return Enabled(item);
+        }
+
+        /// <summary>Reads internal menu metadata without triggering unmeasured-release stubs.</summary>
+        internal static bool TryGetItemMetaInternal(string menuPath, out string hotkey, out bool isBuiltin)
+        {
+            hotkey = string.Empty;
+            isBuiltin = false;
+            if (string.IsNullOrEmpty(menuPath)) return false;
+            EnsureItems();
+            if (Compat.EditorSnapMenuMeasured)
+                FlushPendingEmbeddedHotkeys();
+            if (s_Items.TryGetValue(menuPath, out var item))
+            {
+                hotkey = item.Hotkey ?? string.Empty;
+                isBuiltin = item.Builtin;
+                return true;
+            }
+            string normalized = NormalizeItemPath(menuPath);
+            if (!string.Equals(normalized, menuPath, StringComparison.Ordinal)
+                && s_Items.TryGetValue(normalized, out item))
+            {
+                hotkey = item.Hotkey ?? string.Empty;
+                isBuiltin = item.Builtin;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>Returns the clean leaf display label for a menu path (stripped of any trailing shortcut suffix).</summary>
+        internal static string GetDisplayLabel(string menuPath)
+        {
+            if (string.IsNullOrEmpty(menuPath)) return string.Empty;
+            string normalized = NormalizeItemPath(menuPath);
+            int slash = normalized.LastIndexOf('/');
+            return slash >= 0 && slash + 1 < normalized.Length ? normalized.Substring(slash + 1) : normalized;
+        }
+
+        /// <summary>Parses a Unity <c>[MenuItem]</c> trailing shortcut token (e.g. <c>%#k</c>, <c>_g</c>,
+        /// <c>&amp;F5</c>, <c>%LEFT</c>, <c>#SPACE</c>) into stable binary modifier flags and key code.</summary>
+        internal static bool TryParseMenuShortcut(string rawHotkey, out byte modifiers, out ushort keyCode)
+        {
+            modifiers = 0;
+            keyCode = 0;
+            if (string.IsNullOrWhiteSpace(rawHotkey)) return false;
+
+            string token = rawHotkey.Trim();
+            int i = 0;
+            bool sawPrefix = false;
+            while (i < token.Length)
+            {
+                char c = token[i];
+                if (c == '%') { modifiers |= ShortcutModCommand; sawPrefix = true; i++; }
+                else if (c == '#') { modifiers |= ShortcutModShift; sawPrefix = true; i++; }
+                else if (c == '&') { modifiers |= ShortcutModAlt; sawPrefix = true; i++; }
+                else if (c == '^') { modifiers |= ShortcutModCtrl; sawPrefix = true; i++; }
+                else if (c == '_') { sawPrefix = true; i++; }
+                else break;
+            }
+            if (!sawPrefix || i >= token.Length) return false;
+
+            string keyPart = token.Substring(i);
+            if (keyPart.Length == 1)
+            {
+                char ch = keyPart[0];
+                if (ch >= 'a' && ch <= 'z') { keyCode = (ushort)(1 + (ch - 'a')); return true; }
+                if (ch >= 'A' && ch <= 'Z') { keyCode = (ushort)(1 + (ch - 'A')); return true; }
+                if (ch >= '0' && ch <= '9') { keyCode = (ushort)(30 + (ch - '0')); return true; }
+                keyCode = ch switch
+                {
+                    '-' => 80,
+                    '=' => 81,
+                    '[' => 82,
+                    ']' => 83,
+                    '\\' => 84,
+                    ';' => 85,
+                    '\'' => 86,
+                    ',' => 87,
+                    '.' => 88,
+                    '/' => 89,
+                    '`' => 90,
+                    _ => 0,
+                };
+                return keyCode != 0;
+            }
+
+            string upper = keyPart.ToUpperInvariant();
+            if (upper.Length >= 2 && upper[0] == 'F' && int.TryParse(upper.Substring(1), out int fNum) && fNum >= 1 && fNum <= 12)
+            {
+                keyCode = (ushort)(40 + fNum);
+                return true;
+            }
+
+            keyCode = upper switch
+            {
+                "LEFT" => 60,
+                "RIGHT" => 61,
+                "UP" => 62,
+                "DOWN" => 63,
+                "HOME" => 64,
+                "END" => 65,
+                "PGUP" or "PAGEUP" => 66,
+                "PGDN" or "PAGEDOWN" => 67,
+                "INS" or "INSERT" => 68,
+                "DEL" or "DELETE" => 69,
+                "TAB" => 70,
+                "SPACE" => 71,
+                "BACKSPACE" => 72,
+                "ENTER" or "RETURN" => 73,
+                "ESC" or "ESCAPE" => 74,
+                _ => 0,
+            };
+            return keyCode != 0;
+        }
     }
 }

@@ -246,6 +246,8 @@ public static unsafe partial class EditorGuiNativeBridge
             ["backgroundColor"] = ColorArr(cam.backgroundColor),
             ["showGrid"] = BinVal.Bool(EditModeView.ShowGrid),
             ["gridPlane"] = BinVal.I64(EditModeView.GridPlane),
+            ["gridOffset"] = Vec3Arr(EditModeView.GridOffset),
+            ["consoleErrorPause"] = BinVal.Bool(EditModeView.ConsoleErrorPause),
             ["showSelectionOutline"] = BinVal.Bool(EditModeView.ShowSelectionOutline),
             ["showSelectionWire"] = BinVal.Bool(EditModeView.ShowSelectionWire),
             ["showColliders"] = BinVal.Bool(EditModeView.ShowColliders),
@@ -520,6 +522,9 @@ public static unsafe partial class EditorGuiNativeBridge
             EditModeView.RenderGameViewInEditMode = vpMode == 1;
         }
         if (Has(42)) EditModeView.GridPlane = ReadU8(req, ref pos);
+        if (Has(43)) EditModeView.GridOffset = new Vector3(ReadF32(req, ref pos), ReadF32(req, ref pos), ReadF32(req, ref pos));
+        if (Has(44)) { bool push = ReadBool(req, ref pos); if (push) EditModeView.PushGridToSelected(); }
+        if (Has(45)) EditModeView.ConsoleErrorPause = ReadBool(req, ref pos);
         return null;
     }
 

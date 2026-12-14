@@ -35,6 +35,26 @@ const MAGIC_STATUS: u32 = 0x3153_4255; // "UBS1"
 const MAGIC_OP_REQ: u32 = 0x3151_4255; // "UBQ1"
 const MAGIC_OP_RESP: u32 = 0x3152_4255; // "UBR1"
 pub const MAGIC_CAMERA_PATCH: u32 = 0x3143_4255; // "UBC1"
+pub const MAGIC_MENU_LIST: u32 = 0x314D_4255; // "UBM1"
+
+/// Binary modifier flags for parsed Unity `[MenuItem]` shortcuts (shared with `Menu.cs`).
+pub const MENU_MOD_COMMAND: u8 = 0x01; // % (Ctrl on Win/Linux, Cmd on macOS)
+pub const MENU_MOD_SHIFT: u8 = 0x02; // #
+pub const MENU_MOD_ALT: u8 = 0x04; // &
+pub const MENU_MOD_CTRL: u8 = 0x08; // ^
+
+/// Typed `[MenuItem]` descriptor decoded directly from binary `"UBM1"` (zero JSON).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeMenuItem {
+    pub path: String,
+    pub display_label: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub checked: bool,
+    pub is_builtin: bool,
+    pub shortcut_modifiers: u8,
+    pub shortcut_key: u16,
+}
 
 const MAX_HIERARCHY_DEPTH: usize = 256;
 const MAX_VALUE_DEPTH: usize = 64;
@@ -219,6 +239,12 @@ pub struct EditorCameraPatch {
     pub viewport_mode: Option<u8>,
     /// `0 = Y (XZ ground)`, `1 = X (YZ)`, `2 = Z (XY)`.
     pub grid_plane: Option<u8>,
+    /// Scene View grid world offset (set by `Shift+[` Push Grid to Selected, reset by `Shift+]`).
+    pub grid_offset: Option<[f32; 3]>,
+    /// When `Some(true)`, snaps the Scene View grid offset to `Selection.activeGameObject`.
+    pub push_grid_to_selected: Option<bool>,
+    /// Syncs Console `Error Pause` into managed Play Mode log handling.
+    pub console_error_pause: Option<bool>,
 }
 
 impl EditorCameraPatch {
@@ -272,6 +298,9 @@ impl EditorCameraPatch {
         bit(40, self.pivot_mode.is_some());
         bit(41, self.viewport_mode.is_some());
         bit(42, self.grid_plane.is_some());
+        bit(43, self.grid_offset.is_some());
+        bit(44, self.push_grid_to_selected.is_some());
+        bit(45, self.console_error_pause.is_some());
         mask
     }
 }
@@ -414,6 +443,17 @@ pub fn encode_editor_camera_patch(patch: &EditorCameraPatch, buf: &mut Vec<u8>) 
     if let Some(v) = patch.grid_plane {
         buf.push(v);
     }
+    if let Some(v) = patch.grid_offset {
+        for c in v {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    if let Some(v) = patch.push_grid_to_selected {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.console_error_pause {
+        buf.push(u8::from(v));
+    }
 }
 
 /// Decodes a `"UBC1"` binary payload into an [`EditorCameraPatch`].
@@ -554,6 +594,15 @@ pub fn decode_editor_camera_patch(bytes: &[u8]) -> Result<EditorCameraPatch> {
     }
     if has(42) {
         p.grid_plane = Some(r.read_u8()?);
+    }
+    if has(43) {
+        p.grid_offset = Some([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+    }
+    if has(44) {
+        p.push_grid_to_selected = Some(r.read_u8()? != 0);
+    }
+    if has(45) {
+        p.console_error_pause = Some(r.read_u8()? != 0);
     }
     if r.pos != r.bytes.len() {
         bail!("trailing bytes in EditorCameraPatch payload");
@@ -1138,6 +1187,32 @@ impl EditorGuiFfi {
             bail!("EditorGuiNativeBridge.ExecuteGuiOp({op:?}) returned {rc}");
         }
         self.take_buffer(ptr, len, decode_op_response)
+    }
+
+    /// Reads the Editor `[MenuItem]` catalog with parsed binary shortcut chords (`UBR1\0` + `UBM1`,
+    /// zero JSON).
+    pub fn read_menu_list(&self, include_disabled: bool) -> Result<Vec<NativeMenuItem>> {
+        let mut w = BinOpWriter::new();
+        w.write_bool(include_disabled);
+        let req_bytes = w.finish();
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let rc = unsafe {
+            (self.execute_gui_op)(
+                GuiOpCode::MenuList as i32,
+                req_bytes.as_ptr(),
+                req_bytes.len().min(i32::MAX as usize) as i32,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.ExecuteGuiOp(MenuList) returned {rc}");
+        }
+        self.take_buffer(ptr, len, decode_menu_list)
     }
 
     /// Reads an asset's strongly typed importer / asset payload over binary `UBI1` (zero JSON).
@@ -2047,6 +2122,49 @@ pub fn decode_op_response(bytes: &[u8]) -> Result<NativeOpResponse> {
     }
 }
 
+/// Decodes a binary `OpMenuList` response (`UBR1\0` + `UBM1`, zero JSON).
+pub fn decode_menu_list(bytes: &[u8]) -> Result<Vec<NativeMenuItem>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut r = BinReader::new(bytes);
+    let magic = r.read_u32()?;
+    if magic != MAGIC_OP_RESP {
+        bail!("invalid menu list op response magic: 0x{magic:08x}");
+    }
+    let status = r.read_u8()?;
+    if status != 0 {
+        let code = r.read_str()?;
+        let message = r.read_str()?;
+        bail!("{code}: {message}");
+    }
+    let payload_magic = r.read_u32()?;
+    if payload_magic != MAGIC_MENU_LIST {
+        bail!("invalid menu list payload magic: 0x{payload_magic:08x}");
+    }
+    let count = r.read_i32()?.max(0) as usize;
+    let mut items = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let path = r.read_str()?;
+        let display_label = r.read_str()?;
+        let priority = r.read_i32()?;
+        let flags = r.read_u8()?;
+        let shortcut_modifiers = r.read_u8()?;
+        let shortcut_key = r.read_u16()?;
+        items.push(NativeMenuItem {
+            path,
+            display_label,
+            priority,
+            enabled: (flags & 0x01) != 0,
+            checked: (flags & 0x02) != 0,
+            is_builtin: (flags & 0x04) != 0,
+            shortcut_modifiers,
+            shortcut_key,
+        });
+    }
+    Ok(items)
+}
+
 fn write_bin_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
@@ -2515,6 +2633,9 @@ mod tests {
             pivot_mode: Some("center".into()),
             viewport_mode: Some(1),
             grid_plane: Some(2),
+            grid_offset: Some([1.5, 2.5, -3.5]),
+            push_grid_to_selected: Some(true),
+            console_error_pause: Some(true),
         };
         let mut full_buf = Vec::new();
         encode_editor_camera_patch(&full, &mut full_buf);
@@ -2523,5 +2644,51 @@ mod tests {
         // Reject bad magic and truncated payloads.
         assert!(decode_editor_camera_patch(&[0, 0, 0, 0]).is_err());
         assert!(decode_editor_camera_patch(&full_buf[..full_buf.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn decode_menu_list_binary_round_trip() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC_OP_RESP.to_le_bytes());
+        buf.push(0); // status = Ok
+        buf.extend_from_slice(&MAGIC_MENU_LIST.to_le_bytes());
+        buf.extend_from_slice(&2i32.to_le_bytes());
+
+        // Item 1: custom menu item with %#k
+        push_str(&mut buf, "Tools/Build Custom");
+        push_str(&mut buf, "Build Custom");
+        buf.extend_from_slice(&10i32.to_le_bytes());
+        buf.push(0x01); // enabled, unchecked, custom
+        buf.push(MENU_MOD_COMMAND | MENU_MOD_SHIFT);
+        buf.extend_from_slice(&11u16.to_le_bytes()); // K
+
+        // Item 2: built-in checked disabled menu item with no shortcut
+        push_str(&mut buf, "Edit/Play");
+        push_str(&mut buf, "Play");
+        buf.extend_from_slice(&1000i32.to_le_bytes());
+        buf.push(0x02 | 0x04); // disabled, checked, builtin
+        buf.push(0);
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        let items = decode_menu_list(&buf).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].path, "Tools/Build Custom");
+        assert_eq!(items[0].display_label, "Build Custom");
+        assert_eq!(items[0].priority, 10);
+        assert!(items[0].enabled && !items[0].checked && !items[0].is_builtin);
+        assert_eq!(
+            items[0].shortcut_modifiers,
+            MENU_MOD_COMMAND | MENU_MOD_SHIFT
+        );
+        assert_eq!(items[0].shortcut_key, 11);
+
+        assert_eq!(items[1].path, "Edit/Play");
+        assert_eq!(items[1].display_label, "Play");
+        assert!(!items[1].enabled && items[1].checked && items[1].is_builtin);
+        assert_eq!(items[1].shortcut_modifiers, 0);
+        assert_eq!(items[1].shortcut_key, 0);
+
+        // Reject bad magic
+        assert!(decode_menu_list(&[0, 1, 2, 3, 4]).is_err());
     }
 }
