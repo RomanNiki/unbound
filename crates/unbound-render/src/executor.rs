@@ -14,7 +14,10 @@ mod plugins;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod plugins_metal;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use plugins_metal::{provide_metal_plugin_interfaces, set_render_buffer_texture_resolver};
+pub use plugins_metal::{
+    commit_outside as commit_metal_plugin_outside, provide_metal_plugin_interfaces,
+    set_render_buffer_texture_resolver,
+};
 #[cfg(target_os = "linux")]
 mod plugins_vulkan;
 #[cfg(target_os = "linux")]

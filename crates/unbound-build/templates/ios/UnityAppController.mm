@@ -340,6 +340,7 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_render_read_texture,
     (const void*)&unbound_ios_render_read_buffer,
     (const void*)&unbound_ios_render_gpu_shader_caps,
+    (const void*)&unbound_ios_display_version,
     (const void*)&unbound_ios_render_native_texture,
     (const void*)&unbound_ios_render_external_texture,
     (const void*)&unbound_ios_font_glyph,
