@@ -748,6 +748,7 @@ pub struct EditorState {
     pub game_scale: f32,
     pub game_play_mode: GamePlayFocusMode,
     pub game_mute_audio: bool,
+    pub game_vsync: bool,
     pub game_show_stats: bool,
     pub game_show_gizmos: bool,
 
@@ -997,6 +998,7 @@ impl EditorState {
             game_scale: 1.0,
             game_play_mode: GamePlayFocusMode::PlayFocused,
             game_mute_audio: false,
+            game_vsync: false,
             game_show_stats: false,
             game_show_gizmos: false,
             viewport_texture_id: None,

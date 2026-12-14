@@ -2104,6 +2104,10 @@ impl EditorOverlay for EditorApp {
         }
     }
 
+    fn initial_vsync_override(&self) -> Option<bool> {
+        Some(self.effective_editor_vsync())
+    }
+
     fn viewport_routing(&mut self, window: &Window) -> OverlayViewportRouting {
         // Pump shared status & bridge requests BEFORE EditSession::frame() runs so Frame 1 and
         // occluded macOS Metal spaces populate Hierarchy/Project/Inspector without waiting for a
@@ -2364,6 +2368,20 @@ impl EditorApp {
             .unwrap_or_else(|| compute_viewport_routing_rect(rect, ppp).1)
     }
 
+    /// Effective swapchain VSync for the Editor window:
+    /// - During active (unpaused) Play Mode, honors the Game View `VSync` toggle (default OFF,
+    ///   matching Unity 6000.0 Editor so Game View shows uncapped profiling FPS independent of
+    ///   `QualitySettings.vSyncCount`).
+    /// - During Edit Mode or paused Play Mode, keeps VSync ON so the idle Editor GUI does not
+    ///   spin the GPU at uncapped frame rates.
+    pub(crate) fn effective_editor_vsync(&self) -> bool {
+        if self.state.status.is_playing && !self.state.status.is_paused {
+            self.state.game_vsync
+        } else {
+            true
+        }
+    }
+
     pub(crate) fn compute_viewport_routing(
         &self,
         ppp: f32,
@@ -2463,6 +2481,7 @@ impl EditorApp {
             pass_scroll_to_engine: pointer_in_vp && !modal_blocking,
             scene_view_input: scene_owns_play_input,
             quit_requested: self.state.quit_requested,
+            vsync_override: Some(self.effective_editor_vsync()),
         }
     }
 
@@ -2779,6 +2798,62 @@ impl EditorApp {
 #[cfg(test)]
 #[path = "visual_test.rs"]
 mod visual_test;
+
+#[cfg(test)]
+mod game_vsync_tests {
+    use super::*;
+    use crate::{bridge::EditorBridge, theme::ThemePreset};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    fn make_test_app() -> EditorApp {
+        let bridge = EditorBridge::new(Arc::default());
+        EditorApp::new(bridge, ThemePreset::Noir, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn game_vsync_defaults_off_and_toggles_cleanly_in_play_mode() {
+        let mut app = make_test_app();
+        // Unity 6000.0 parity: Game View VSync toggle defaults to OFF.
+        assert!(!app.state.game_vsync);
+
+        // In Edit Mode (not playing), Editor GUI stays VSync-paced to avoid spinning idle GPU.
+        assert!(!app.state.status.is_playing);
+        assert!(app.effective_editor_vsync());
+        assert_eq!(app.initial_vsync_override(), Some(true));
+        let edit_routing = app.compute_viewport_routing(1.0, (1280, 720));
+        assert_eq!(edit_routing.vsync_override, Some(true));
+
+        // Entering Play Mode honors Game View VSync (default OFF -> uncapped).
+        app.state.status.is_playing = true;
+        app.state.status.is_paused = false;
+        assert!(!app.effective_editor_vsync());
+        let play_routing = app.compute_viewport_routing(1.0, (1280, 720));
+        assert_eq!(play_routing.vsync_override, Some(false));
+
+        // Toggling Game View VSync ON switches active Play Mode to VSync ON.
+        app.state.game_vsync = true;
+        assert!(app.effective_editor_vsync());
+        let play_vsync_on = app.compute_viewport_routing(1.0, (1280, 720));
+        assert_eq!(play_vsync_on.vsync_override, Some(true));
+
+        // Toggling Game View VSync back OFF restores uncapped Play Mode.
+        app.state.game_vsync = false;
+        assert_eq!(
+            app.compute_viewport_routing(1.0, (1280, 720))
+                .vsync_override,
+            Some(false)
+        );
+
+        // Pausing Play Mode re-enables VSync pacing without altering the user's game_vsync toggle.
+        app.state.status.is_paused = true;
+        assert_eq!(
+            app.compute_viewport_routing(1.0, (1280, 720))
+                .vsync_override,
+            Some(true)
+        );
+        assert!(!app.state.game_vsync);
+    }
+}
 
 // ── JSON response parsers ────────────────────────────────────────────────────────────────────────
 

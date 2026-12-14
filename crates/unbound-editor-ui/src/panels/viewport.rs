@@ -827,6 +827,18 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     if widgets::toolbar_text_btn(
                         ui,
                         &theme,
+                        state.game_vsync,
+                        "VSync",
+                        "Synchronize Game View frame rate with display refresh rate (Game View only; does not change QualitySettings.vSyncCount)",
+                    )
+                    .clicked()
+                    {
+                        state.game_vsync = !state.game_vsync;
+                    }
+
+                    if widgets::toolbar_text_btn(
+                        ui,
+                        &theme,
                         state.game_mute_audio,
                         "Mute Audio",
                         "Mute Game view audio output",

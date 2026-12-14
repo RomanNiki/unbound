@@ -792,11 +792,15 @@ impl ApplicationHandler for App {
             requested_height
         };
         self.window_state = WindowState::new(width, height, window.scale_factor());
-        let initial_present_mode = if unbound_runtime::presentation::vsync() == Some(false) {
-            render::PresentMode::AutoNoVsync
-        } else {
-            render::PresentMode::AutoVsync
-        };
+        let overlay_initial_vsync = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.initial_vsync_override());
+        let initial_present_mode = desired_present_mode(
+            overlay_initial_vsync,
+            unbound_runtime::presentation::vsync(),
+            render::PresentMode::AutoVsync,
+        );
         self.window_state.present_mode = initial_present_mode;
         match render::Presenter::new(
             window.clone(),
@@ -1599,11 +1603,13 @@ impl App {
 
         let mut pass_pointer_for_overlay = true;
         let mut scene_view_input_for_overlay = false;
+        let mut overlay_vsync: Option<bool> = None;
         let overlay_cursor_locked =
             self.window_state.grab_mode == CursorGrabMode::Locked && !self.driver.cursor_released;
 
         if let Some(overlay) = self.overlay.as_mut() {
             let routing = overlay.viewport_routing(&window);
+            overlay_vsync = routing.vsync_override;
             scene_view_input_for_overlay = routing.scene_view_input && !overlay_cursor_locked;
             if routing.quit_requested {
                 self.driver.quit_requested = true;
@@ -1705,11 +1711,7 @@ impl App {
             warp_y: applied_warp.map_or(0.0, |p| p.y),
             pen_events: eff_pen_ptr,
             pen_event_count: eff_pen_count,
-            editor_flags: if scene_view_input_for_overlay {
-                FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT
-            } else {
-                0
-            },
+            editor_flags: editor_flags_for_frame(scene_view_input_for_overlay, overlay_vsync),
             fixed_step: 0.0,
         };
         let frame_start = Instant::now();
@@ -1719,18 +1721,17 @@ impl App {
             host_pen::schedule_appkit_drain(pointer_window);
         }
 
-        // The presentation follows the game's vertical sync setting.
-        if let Some(vsync) = unbound_runtime::presentation::vsync() {
-            let mode = if vsync {
-                render::PresentMode::AutoVsync
-            } else {
-                render::PresentMode::AutoNoVsync
-            };
-            if self.window_state.present_mode != mode {
-                self.window_state.present_mode = mode;
-                if let Some(presenter) = self.presenter.as_mut() {
-                    presenter.set_present_mode(mode);
-                }
+        // Presentation follows the Editor Game View VSync override when running with an Editor
+        // overlay, and falls back to the game's QualitySettings.vSyncCount in standalone Player runs.
+        let mode = desired_present_mode(
+            overlay_vsync,
+            unbound_runtime::presentation::vsync(),
+            self.window_state.present_mode,
+        );
+        if self.window_state.present_mode != mode {
+            self.window_state.present_mode = mode;
+            if let Some(presenter) = self.presenter.as_mut() {
+                presenter.set_present_mode(mode);
             }
         }
 
@@ -2511,6 +2512,41 @@ fn warp_cursor_with(
     WarpAction::None
 }
 
+/// Packs Editor host per-frame flags for [`FrameInput::editor_flags`].
+fn editor_flags_for_frame(scene_view_input: bool, overlay_vsync: Option<bool>) -> u32 {
+    let mut flags = 0;
+    if scene_view_input {
+        flags |= FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT;
+    }
+    if let Some(vsync) = overlay_vsync {
+        flags |= FrameInput::EDITOR_FLAG_VSYNC_OVERRIDE;
+        if vsync {
+            flags |= FrameInput::EDITOR_FLAG_VSYNC_ENABLED;
+        }
+    }
+    flags
+}
+
+/// Resolves the swapchain [`render::PresentMode`] from an optional Editor overlay override
+/// and the runtime's `QualitySettings.vSyncCount` preference.
+///
+/// - Standalone `unbound run` (`overlay_vsync == None`) honors `runtime_vsync`
+///   (`QualitySettings.vSyncCount`), preserving `current` when `runtime_vsync` is `None`.
+/// - Editor GUI (`overlay_vsync == Some(vsync)`) follows the Editor Game View VSync toggle
+///   (matching Unity 6000.0 Editor, where Game View VSync is independent of
+///   `QualitySettings.vSyncCount` and defaults to OFF during Play Mode).
+fn desired_present_mode(
+    overlay_vsync: Option<bool>,
+    runtime_vsync: Option<bool>,
+    current: render::PresentMode,
+) -> render::PresentMode {
+    match overlay_vsync.or(runtime_vsync) {
+        Some(true) => render::PresentMode::AutoVsync,
+        Some(false) => render::PresentMode::AutoNoVsync,
+        None => current,
+    }
+}
+
 /// Unity's `CursorLockMode` as a grab mode. On measured macOS (`mac_warp_measured`) and Linux X11
 /// (`linux_warp_measured`) Editor Play mode families, cursor confinement is unsupported (Unity
 /// 6000.0 `Cursor.lockState`: standalone Windows/Linux players only), so `Confined` maps to
@@ -2579,6 +2615,79 @@ mod window_size_tests {
         );
         assert_eq!(fitted_window_size(100_000, 100_000), (width, height));
         assert_eq!(fitted_window_size(100_000, 180), (width, 180.min(height)));
+    }
+}
+
+#[cfg(test)]
+mod present_mode_tests {
+    use super::{desired_present_mode, editor_flags_for_frame, render::PresentMode};
+    use unbound_runtime::FrameInput;
+
+    #[test]
+    fn editor_flags_pack_scene_view_input_and_vsync_override() {
+        assert_eq!(editor_flags_for_frame(false, None), 0);
+        assert_eq!(
+            editor_flags_for_frame(true, None),
+            FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT
+        );
+        assert_eq!(
+            editor_flags_for_frame(false, Some(false)),
+            FrameInput::EDITOR_FLAG_VSYNC_OVERRIDE
+        );
+        assert_eq!(
+            editor_flags_for_frame(false, Some(true)),
+            FrameInput::EDITOR_FLAG_VSYNC_OVERRIDE | FrameInput::EDITOR_FLAG_VSYNC_ENABLED
+        );
+        assert_eq!(
+            editor_flags_for_frame(true, Some(true)),
+            FrameInput::EDITOR_FLAG_SCENE_VIEW_INPUT
+                | FrameInput::EDITOR_FLAG_VSYNC_OVERRIDE
+                | FrameInput::EDITOR_FLAG_VSYNC_ENABLED
+        );
+    }
+
+    #[test]
+    fn standalone_player_honors_quality_settings_vsync_count() {
+        // Control: standalone `unbound run` has overlay_vsync == None and must still honor
+        // QualitySettings.vSyncCount.
+        assert_eq!(
+            desired_present_mode(None, Some(true), PresentMode::AutoNoVsync),
+            PresentMode::AutoVsync
+        );
+        assert_eq!(
+            desired_present_mode(None, Some(false), PresentMode::AutoVsync),
+            PresentMode::AutoNoVsync
+        );
+        assert_eq!(
+            desired_present_mode(None, None, PresentMode::AutoVsync),
+            PresentMode::AutoVsync
+        );
+        assert_eq!(
+            desired_present_mode(None, None, PresentMode::AutoNoVsync),
+            PresentMode::AutoNoVsync
+        );
+    }
+
+    #[test]
+    fn editor_overlay_vsync_overrides_quality_settings() {
+        // Game View VSync OFF (default in Unity 6000.0 Editor) overrides QualitySettings.vSyncCount = 1.
+        assert_eq!(
+            desired_present_mode(Some(false), Some(true), PresentMode::AutoVsync),
+            PresentMode::AutoNoVsync
+        );
+        // Toggling Game View VSync ON overrides QualitySettings.vSyncCount = 0.
+        assert_eq!(
+            desired_present_mode(Some(true), Some(false), PresentMode::AutoNoVsync),
+            PresentMode::AutoVsync
+        );
+        assert_eq!(
+            desired_present_mode(Some(false), None, PresentMode::AutoVsync),
+            PresentMode::AutoNoVsync
+        );
+        assert_eq!(
+            desired_present_mode(Some(true), None, PresentMode::AutoNoVsync),
+            PresentMode::AutoVsync
+        );
     }
 }
 

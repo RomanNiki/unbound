@@ -67,6 +67,12 @@ namespace Unbound.Runtime
         /// (including during Play Mode and Paused Play Mode), so Scene View navigation/picking/gizmos
         /// run without leaking input to the playing Game's Input / InputSystem.</summary>
         internal const uint EditorFlagSceneViewInput = 1u << 0;
+        /// <summary>Bit 1: Editor GUI host overrides VSync pacing instead of
+        /// <see cref="QualitySettings.vSyncCount"/> (matches Unity 6000.0 Editor).</summary>
+        internal const uint EditorFlagVSyncOverride = 1u << 1;
+        /// <summary>Bit 2: When <see cref="EditorFlagVSyncOverride"/> is set, 1 enables display-refresh
+        /// pacing and 0 runs uncapped (Game View VSync OFF).</summary>
+        internal const uint EditorFlagVSyncEnabled = 1u << 2;
         internal uint EditorFlags;
     }
 
@@ -896,11 +902,12 @@ namespace Unbound.Runtime
             Jobs.JobSystem.ReclaimFinishedRecords();
             Profiling.ProfilerCore.EndFrame();
             bool paced = input->Paced != 0;
+            uint editorFlags = input->EditorFlags;
             Trace.Memory();
             s_Input = null;
             FrameTimings.Present();
             if (s_QuitRequested) Quit();
-            else if (paced) Pace();
+            else if (paced) Pace(editorFlags);
         }
 
         /// <summary>A frame of paused Play mode: the Editor's updates run, the game does not.</summary>
@@ -929,10 +936,11 @@ namespace Unbound.Runtime
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
             bool paced = input->Paced != 0;
+            uint editorFlags = input->EditorFlags;
             s_Input = null;
             FrameTimings.Present();
             if (s_QuitRequested) Quit();
-            else if (paced) Pace();
+            else if (paced) Pace(editorFlags);
         }
 
         const int KeyP = 112, KeyLeftShift = 304, KeyRightShift = 303, KeyLeftControl = 306, KeyRightControl = 305;
@@ -991,15 +999,27 @@ namespace Unbound.Runtime
             return vsync == 1 ? "1" : "0";
         }
 
+        /// <summary>Effective VSync count for frame pacing: standalone players honor
+        /// <see cref="QualitySettings.vSyncCount"/>; Editor GUI Play Mode follows the Game View VSync
+        /// toggle passed through <see cref="FrameInput.EditorFlags"/> (leaving
+        /// <see cref="QualitySettings.vSyncCount"/> unchanged for scripts).</summary>
+        internal static int EffectiveVSyncCount(int qualityVSyncCount, uint editorFlags)
+        {
+            if ((editorFlags & FrameInput.EditorFlagVSyncOverride) != 0)
+                return (editorFlags & FrameInput.EditorFlagVSyncEnabled) != 0 ? 1 : 0;
+            return qualityVSyncCount;
+        }
+
         /// <summary>Unity's frame rate cap: without vertical sync (<c>vSyncCount</c> 0) a frame
         /// lasts at least <c>1 / targetFrameRate</c>; the wait is at the end of the frame.</summary>
-        static void Pace()
+        static void Pace(uint editorFlags)
         {
-            if (VSyncRequest(ref s_PresentedVSync, QualitySettings.vSyncCount) is string vsync)
+            int effectiveVSync = EffectiveVSyncCount(QualitySettings.vSyncCount, editorFlags);
+            if (VSyncRequest(ref s_PresentedVSync, effectiveVSync) is string vsync)
                 Native.Call("vsync", vsync);
             int target = Application.targetFrameRate;
             double now = s_FrameClock.Elapsed.TotalSeconds;
-            double period = FramePeriod(target, QualitySettings.vSyncCount);
+            double period = FramePeriod(target, effectiveVSync);
             if (period == 0)
             {
                 s_NextFrameAt = now;

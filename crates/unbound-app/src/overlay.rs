@@ -22,6 +22,9 @@ pub struct OverlayViewportRouting {
     pub scene_view_input: bool,
     /// Set by the overlay when the user chooses File -> Exit or closes the editor cleanly.
     pub quit_requested: bool,
+    /// Optional swapchain VSync override for the Editor window (`Some(true)` = VSync on,
+    /// `Some(false)` = VSync off / uncapped, `None` = follow `QualitySettings.vSyncCount`).
+    pub vsync_override: Option<bool>,
 }
 
 impl Default for OverlayViewportRouting {
@@ -34,6 +37,7 @@ impl Default for OverlayViewportRouting {
             pass_scroll_to_engine: false,
             scene_view_input: false,
             quit_requested: false,
+            vsync_override: None,
         }
     }
 }
@@ -127,6 +131,12 @@ pub trait EditorOverlay: 'static {
     /// Forward every winit `WindowEvent` to the overlay. Returns `true` if the overlay consumed
     /// the event exclusively (e.g. typing in an inspector field or clicking a panel widget).
     fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool;
+
+    /// Optional initial swapchain VSync override used when the host surface is first created
+    /// (before the first [`viewport_routing`] call). Defaults to `None` (follow runtime setting).
+    fn initial_vsync_override(&self) -> Option<bool> {
+        None
+    }
 
     /// Returns viewport size and input routing for the upcoming engine frame.
     fn viewport_routing(&mut self, window: &Window) -> OverlayViewportRouting;

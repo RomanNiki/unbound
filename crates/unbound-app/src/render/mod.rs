@@ -233,6 +233,12 @@ impl Presenter {
             .filter(|f| *f != format)
             .collect();
         let wgpu_present_mode = resolve_present_mode(present_mode, &caps.present_modes);
+        tracing::debug!(
+            ?present_mode,
+            ?wgpu_present_mode,
+            supported = ?caps.present_modes,
+            "configured initial window surface present mode"
+        );
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -365,6 +371,12 @@ impl Presenter {
         self.present_mode = mode;
         let caps = self.surface.get_capabilities(&self.adapter);
         self.config.present_mode = resolve_present_mode(mode, &caps.present_modes);
+        tracing::debug!(
+            present_mode = ?mode,
+            wgpu_present_mode = ?self.config.present_mode,
+            supported = ?caps.present_modes,
+            "updated window surface present mode"
+        );
         self.surface_dirty = true;
         self.last_presented_frame = None;
     }

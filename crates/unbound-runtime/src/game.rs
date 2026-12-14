@@ -353,6 +353,12 @@ impl FrameInput {
     /// (including during Play Mode and Paused Play Mode), so Scene View navigation/picking/gizmos
     /// run without leaking input to the playing Game's `Input` / `InputSystem`.
     pub const EDITOR_FLAG_SCENE_VIEW_INPUT: u32 = 1 << 0;
+    /// Set by the Editor GUI host when the Game View VSync toggle owns frame pacing instead of
+    /// `QualitySettings.vSyncCount` (matching Unity 6000.0 Editor).
+    pub const EDITOR_FLAG_VSYNC_OVERRIDE: u32 = 1 << 1;
+    /// When [`Self::EDITOR_FLAG_VSYNC_OVERRIDE`] is set: `1` enables display-refresh VSync pacing
+    /// (Edit Mode, Paused Play Mode, or Game View VSync ON); `0` runs uncapped (Game View VSync OFF).
+    pub const EDITOR_FLAG_VSYNC_ENABLED: u32 = 1 << 2;
 }
 
 /// A macOS Cocoa tablet proximity or point event; the layout matches `PenEvent` in the managed
