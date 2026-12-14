@@ -325,7 +325,7 @@ pub fn collect_shortcuts_into(
             }
 
             // Some platforms emit `OpenCurlyBracket`/`CloseCurlyBracket` for Shift+[ / Shift+]
-            // with the shift modifier already folded into the key symbol.
+            // with the shift modifier already folded into the key variant.
             if *key == Key::OpenCurlyBracket {
                 out.push(ShortcutAction::PushGridToSelected);
                 continue;
