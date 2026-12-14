@@ -177,11 +177,14 @@ fn lexical(path: &Path) -> PathBuf {
 
 /// Unbound's directory for a project root and the place asked for (`None`: the default,
 /// `<project>/Library/Unbound`): a relative place is in the project, an absolute one anywhere.
+/// Existing ancestor symlinks (such as `/tmp` -> `/private/tmp` on macOS) are resolved via
+/// [`landing`] so the returned path agrees with `Project::root` and `std::env::current_dir()`.
 pub fn unbound_dir_at(project_root: &Path, asked: Option<&Path>) -> PathBuf {
-    match asked {
+    let path = match asked {
         None => project_root.join(UNBOUND_DIR),
         Some(asked) => lexical(&project_root.join(asked)),
-    }
+    };
+    landing(&path)
 }
 
 /// Unbound's directory of a project: the one place that names it. `<project>/Library/Unbound`
@@ -222,7 +225,7 @@ pub fn unity_path(relative: &Path) -> String {
 
 /// Where a path lands: the links of its longest existing part followed (which also gives that
 /// part the case the volume has for it), the rest appended as spelled.
-fn landing(path: &Path) -> PathBuf {
+pub fn landing(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut existing = path;
     loop {
@@ -338,7 +341,11 @@ pub fn refused_project_data(project_root: &Path, dir: &Path) -> Option<String> {
 pub fn is_unbound_dir_at(dir: &Path, asked: Option<&Path>) -> bool {
     match asked {
         None => dir.ends_with(UNBOUND_DIR),
-        Some(asked) if asked.is_absolute() => dir == lexical(asked),
+        Some(asked) if asked.is_absolute() => {
+            let dir_clean = lexical(dir);
+            let asked_clean = lexical(asked);
+            dir_clean == asked_clean || landing(&dir_clean) == landing(&asked_clean)
+        }
         Some(asked) => dir.ends_with(lexical(asked)),
     }
 }
@@ -1375,7 +1382,7 @@ mod tests {
             std::env::temp_dir().join(format!("unbound-project-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        root
+        super::canonical(&root).unwrap_or(root)
     }
 
     #[test]
@@ -1804,6 +1811,55 @@ mod tests {
             absolute
         ));
         assert!(!super::is_unbound_dir_at(Path::new("/p/data"), absolute));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_data_and_root_canonicalize_consistently() {
+        let base = scratch_project("symlink-canon");
+        let real_root = base.join("real-project");
+        let real_data_parent = base.join("real-data");
+        std::fs::create_dir_all(&real_root).unwrap();
+        std::fs::create_dir_all(&real_data_parent).unwrap();
+        let link_root = base.join("link-project");
+        let link_data_parent = base.join("link-data");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        std::os::unix::fs::symlink(&real_data_parent, &link_data_parent).unwrap();
+
+        // Non-existent target under a symlinked parent (like `--project-data /tmp/foo` on macOS).
+        let asked_uncreated = link_data_parent.join("pdata-new");
+        let expected_uncreated = real_data_parent.join("pdata-new");
+        assert_eq!(
+            super::unbound_dir_at(&real_root, Some(&asked_uncreated)),
+            expected_uncreated
+        );
+        assert!(super::is_unbound_dir_at(
+            &expected_uncreated,
+            Some(&asked_uncreated)
+        ));
+        assert!(super::is_unbound_dir_at(
+            &asked_uncreated,
+            Some(&expected_uncreated)
+        ));
+
+        // Existing target under a symlinked parent.
+        std::fs::create_dir_all(&expected_uncreated).unwrap();
+        assert_eq!(
+            super::unbound_dir_at(&real_root, Some(&asked_uncreated)),
+            expected_uncreated
+        );
+        assert!(super::is_unbound_dir_at(
+            &expected_uncreated,
+            Some(&asked_uncreated)
+        ));
+
+        // Default unbound dir under a symlinked project root resolves to the physical root.
+        assert_eq!(
+            super::unbound_dir_at(&link_root, None),
+            real_root.join("Library/Unbound")
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(unix)]
