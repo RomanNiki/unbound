@@ -11303,6 +11303,7 @@ mod tests {
 
     #[test]
     fn small_prefab_variant_is_cached_and_models_prefetch_to_disk() {
+        let _pp_guard = crate::imported_prefabs::lock_postprocessing_for_tests();
         let dir =
             std::env::temp_dir().join(format!("unbound-prefab-model-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -11538,7 +11539,6 @@ mod tests {
                 PREPROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
                 0
             }
-            let _pp_guard = crate::imported_prefabs::lock_postprocessing_for_tests();
             PREPROCESS_CALLS.store(0, Ordering::SeqCst);
             crate::imported_prefabs::set_source(Some(stub_preprocess));
             crate::imported_prefabs::set_postprocessing_full(false, false, true, None);
