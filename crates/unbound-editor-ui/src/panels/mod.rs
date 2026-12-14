@@ -1,5 +1,6 @@
 //! Dockable Editor panels and standard Unity windows.
 
+pub mod asset_inspectors;
 pub mod build_packages_validator;
 pub mod build_profiles;
 pub mod builtin_inspectors;
@@ -8,6 +9,7 @@ pub mod console;
 pub mod gizmo_overlay;
 pub mod hierarchy;
 pub mod inspector;
+pub mod preview_pane;
 pub mod prewarm_modal;
 pub mod project;
 pub mod project_settings;

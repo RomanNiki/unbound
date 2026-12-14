@@ -113,7 +113,8 @@ public static unsafe partial class EditorGuiNativeBridge
         string guid = AssetDatabase.AssetPathToGUID(path) ?? "";
         var importer = AssetImporter.GetAtPath(path);
         string importerType = importer?.GetType().FullName ?? "UnityEditor.DefaultImporter";
-        var mainAsset = AssetDatabase.LoadMainAssetAtPath(path);
+        Object? mainAsset = null;
+        try { mainAsset = AssetDatabase.LoadMainAssetAtPath(path); } catch { }
         int mainId = mainAsset != null && !mainAsset.m_Destroyed ? mainAsset.GetInstanceID() : 0;
         string ext = Path.GetExtension(path);
 

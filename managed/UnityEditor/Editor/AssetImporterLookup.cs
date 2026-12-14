@@ -104,6 +104,12 @@ namespace UnityEditor
             s_WeakByPath.Remove(key);
         }
 
+        internal static void RegisterForTest(string path, AssetImporter importer)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            s_ByPath[path.Replace('\\', '/')] = importer;
+        }
+
         /// <summary>Promotes a weak-cached importer back to a strong entry when it is mutated, so
         /// unsaved edits are never collected before being written or reimported.</summary>
         internal void PromoteCached()

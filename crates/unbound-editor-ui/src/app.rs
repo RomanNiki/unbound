@@ -208,8 +208,20 @@ impl EditorApp {
         reopen_launcher_flag: Arc<AtomicBool>,
     ) -> Self {
         let ctx = egui::Context::default();
-        let state = EditorState::new(initial_theme);
+        let mut state = EditorState::new(initial_theme);
         state.theme.apply_to_egui(&ctx);
+        if let Ok(initial_asset) = std::env::var("UNBOUND_EDIT_SELECT_ASSET")
+            && !initial_asset.is_empty()
+        {
+            state.selected_asset_path = Some(initial_asset.clone());
+            state.asset_preview.select_asset(&initial_asset);
+            if let Ok(ch) = std::env::var("UNBOUND_EDIT_PREVIEW_CHANNEL")
+                && let Ok(mask) = ch.parse::<u8>()
+            {
+                state.asset_preview.channel_mask = mask.min(5);
+            }
+            state.inspector_dirty = true;
+        }
         let now = Instant::now();
         Self {
             ctx,
@@ -1017,6 +1029,7 @@ impl EditorApp {
                         self.state.reveal_in_hierarchy(&selected);
                     }
                     if self.state.active_selection_id.is_none()
+                        && self.state.selected_asset_path.is_none()
                         && let Some(first) = self.state.scenes.first().and_then(|s| s.roots.first())
                     {
                         self.state.active_selection_id = Some(first.id.clone());

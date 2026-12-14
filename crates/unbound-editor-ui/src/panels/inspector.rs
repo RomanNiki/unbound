@@ -410,49 +410,88 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         .filter_map(|id| state.find_gameobject(id).cloned())
         .collect();
 
-    egui::ScrollArea::vertical()
-        .id_salt("inspector_main_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let avail_w = ui.available_width().max(120.0);
-            ui.set_max_width(avail_w);
-            egui::Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
-                let inner_w = avail_w;
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 4.0;
-                if !inspected_gos.is_empty() {
-                    show_gameobject_inspector(ui, state, bridge, &theme, &inspected_gos);
-                } else if let Some(asset_path) = state.selected_asset_path.clone() {
-                    show_asset_inspector(ui, state, bridge, &theme, &asset_path);
-                } else {
-                    ui.add_space(36.0);
-                    ui.vertical_centered(|ui| {
-                        widgets::icon_widget(ui, 28.0, IconKind::Cube, theme.text_3);
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Nothing Selected")
-                                .size(12.5)
-                                .strong()
-                                .color(theme.text_2),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Select a GameObject in Hierarchy or an Asset in Project.",
-                                )
-                                .size(11.0)
-                                .color(theme.text_3),
-                            )
-                            .wrap(),
-                        );
-                    });
-                }
+    let preview_asset_path = if inspected_gos.is_empty() {
+        state
+            .selected_asset_path
+            .as_ref()
+            .filter(|p| super::preview_pane::asset_has_preview_pane(state, p))
+            .cloned()
+    } else {
+        None
+    };
 
-                // Inline Find References In Scene results card (if active)
-                show_find_references_card(ui, state, bridge, &theme);
-            });
+    let avail_total_h = ui.available_height().max(220.0);
+    let scroll_max_h = if preview_asset_path.is_some() {
+        let reserved = if state.asset_preview.expanded {
+            let max_pv = (avail_total_h - 140.0).clamp(
+                crate::state::AssetPreviewState::MIN_HEIGHT,
+                crate::state::AssetPreviewState::MAX_HEIGHT,
+            );
+            state
+                .asset_preview
+                .height
+                .clamp(crate::state::AssetPreviewState::MIN_HEIGHT, max_pv)
+                + 8.0
+        } else {
+            32.0
+        };
+        (avail_total_h - reserved).max(110.0)
+    } else {
+        avail_total_h
+    };
+
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("inspector_main_scroll")
+        .auto_shrink([false, false]);
+    if preview_asset_path.is_some() {
+        scroll = scroll.max_height(scroll_max_h);
+    }
+
+    scroll.show(ui, |ui| {
+        let avail_w = ui.available_width().max(120.0);
+        ui.set_max_width(avail_w);
+        egui::Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
+            let inner_w = avail_w;
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if !inspected_gos.is_empty() {
+                show_gameobject_inspector(ui, state, bridge, &theme, &inspected_gos);
+            } else if let Some(asset_path) = state.selected_asset_path.clone() {
+                show_asset_inspector(ui, state, bridge, &theme, &asset_path);
+            } else {
+                ui.add_space(36.0);
+                ui.vertical_centered(|ui| {
+                    widgets::icon_widget(ui, 28.0, IconKind::Cube, theme.text_3);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Nothing Selected")
+                            .size(12.5)
+                            .strong()
+                            .color(theme.text_2),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Select a GameObject in Hierarchy or an Asset in Project.",
+                            )
+                            .size(11.0)
+                            .color(theme.text_3),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+
+            // Inline Find References In Scene results card (if active)
+            show_find_references_card(ui, state, bridge, &theme);
         });
+    });
+
+    // Resizable Live GPU Bottom Preview Pane docked at the bottom of the Inspector.
+    if let Some(asset_path) = preview_asset_path {
+        super::preview_pane::show(ui, state, bridge, &theme, &asset_path, avail_total_h);
+    }
 
     // Process ObjectField ping clicks and drop consumption.
     let (ping_req, drop_consumed) = property_drawers::take_frame_object_field_events(ui.ctx());
@@ -3148,9 +3187,14 @@ fn show_asset_inspector(
             });
         });
 
-    // Editable Asset Serialized Properties
+    // Specialized Unity 6000.0 Asset Importer / Material / .asmdef / Script / Prefab / Scene Inspector
+    let specialized_handled = super::asset_inspectors::show_specialized_asset_inspector(
+        ui, state, bridge, theme, asset_path,
+    );
+
+    // Editable Asset Serialized Properties (fallback for ScriptableObject & generic assets)
     let available_layers = state.available_layers();
-    if !state.inspected_asset_props.is_empty() {
+    if !specialized_handled && !state.inspected_asset_props.is_empty() {
         let props_card_w = ui.available_width().max(120.0);
         egui::Frame::NONE
             .fill(theme.panel)

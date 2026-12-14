@@ -1685,6 +1685,22 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
+    internal static byte[] ReadInspectorCustomGuiBytesForTests(int instanceId)
+    {
+        byte* outPtr = null;
+        int outLen = 0;
+        int rc = EvaluateInspectorCustomGui(instanceId, s_EmptyEvents, &outPtr, &outLen);
+        if (rc != 0) throw new InvalidOperationException($"ReadInspectorCustomGui returned {rc}");
+        try
+        {
+            if (outPtr == null || outLen <= 0) return Array.Empty<byte>();
+            var copy = new byte[outLen];
+            new ReadOnlySpan<byte>(outPtr, outLen).CopyTo(copy);
+            return copy;
+        }
+        finally { FreeBufferCore(outPtr); }
+    }
+
     [UnmanagedCallersOnly]
     public static int DispatchInspectorCustomGuiEvents(int instanceId, byte* eventsPtr, int eventsLen, byte** outPtr, int* outLen)
     {

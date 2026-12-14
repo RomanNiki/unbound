@@ -146,7 +146,7 @@ namespace Unbound.Runtime
             }
             var unwritten = new List<string>();
             bool texture = sectionType == "TextureImporter";
-            var layout = texture ? ImporterLayout.ForTexture(TextureTemplate()) : ImporterLayout.Of(sectionType);
+            var layout = texture ? TextureLayout : ImporterLayout.Of(sectionType);
             var written = Rewritten(text, sectionType, importer.WrittenSettings(), importer.SavedSettings(), common, layout, unwritten,
                 out var older, out bool laidOut, importer is TextureImporter oldestRead && oldestRead.ReadAsOldestChanged);
             importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
