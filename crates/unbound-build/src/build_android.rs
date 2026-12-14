@@ -10,7 +10,6 @@
 use crate::build_android_gradle::{
     self, GradleProjectConfig, GradleSigningConfig, ManifestMergeOptions,
 };
-use crate::build_callbacks::ensure_managed_runtime;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;

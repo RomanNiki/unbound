@@ -48,6 +48,7 @@ internal sealed class BuildCallbacksSetup
     public List<string> NativePlugins { get; set; } = new();
     public List<string> PreloadedNativePlugins { get; set; } = new();
     public string FrameworkDir { get; set; } = "";
+    public bool DeferInitializeOnLoad { get; set; }
     public Dictionary<string, List<BuildCallbackScriptInfo>> Scripts { get; set; } = new();
     public Dictionary<string, BuildCallbackAssemblyMeta> AssemblyMeta { get; set; } = new();
     public List<PackageConfig> Packages { get; set; } = new();
@@ -293,21 +294,24 @@ public static class BuildCallbacksHost
         ScriptedImports.RegisterExtensions(rewriteStale: false);
 
         var loadedAssemblies = GameDomain.Assemblies();
-        List<string> initialized;
-        string prevCwd = Directory.GetCurrentDirectory();
-        string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
-            ? s_WorkingDirectory
-            : ProjectInfo.ProjectPath;
-        bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
-        if (changedCwd) Directory.SetCurrentDirectory(workDir);
-        try
+        List<string> initialized = new();
+        if (!setup.DeferInitializeOnLoad)
         {
-            initialized = BuildCallbackPipeline.RunInitializeOnLoad(loadedAssemblies);
-        }
-        finally
-        {
-            if (changedCwd && Directory.Exists(prevCwd))
-                Directory.SetCurrentDirectory(prevCwd);
+            string prevCwd = Directory.GetCurrentDirectory();
+            string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
+                ? s_WorkingDirectory
+                : ProjectInfo.ProjectPath;
+            bool changedCwd = !string.IsNullOrEmpty(workDir) && Directory.Exists(workDir);
+            if (changedCwd) Directory.SetCurrentDirectory(workDir);
+            try
+            {
+                initialized = BuildCallbackPipeline.RunInitializeOnLoad(loadedAssemblies);
+            }
+            finally
+            {
+                if (changedCwd && Directory.Exists(prevCwd))
+                    Directory.SetCurrentDirectory(prevCwd);
+            }
         }
 
         var discovered = BuildCallbackPipeline.Discover(loadedAssemblies);

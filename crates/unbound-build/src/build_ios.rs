@@ -11,7 +11,6 @@ use crate::build_android_gradle::{
     opening_tag_slice, resize_icon_to_png, resolve_icon_path_by_guid, strip_xml_comments,
     xml_escape,
 };
-use crate::build_callbacks::ensure_managed_runtime;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
