@@ -818,10 +818,21 @@ namespace UnityEngine.Tests
                 {
                     public static string DetectPlatformViaUnityEngineFacade()
                     {
-                        var asm = AppDomain.CurrentDomain.GetAssemblies()
+                        Func<Assembly[]> getAssemblies = AppDomain.CurrentDomain.GetAssemblies;
+                        var asm = getAssemblies()
                             .FirstOrDefault(a => a.GetName().Name == "UnityEngine");
                         if (asm == null) return "MISSING";
                         if (asm.GetTypes().Length != 0) return "NONEMPTY_TYPES";
+                        if (asm.GetCustomAttributes(false).Length != 0) return "CUSTOM_ATTRS";
+                        if (asm.GetCustomAttributes(typeof(AssemblyTitleAttribute), false).Length != 0) return "TYPED_ATTRS";
+                        if (asm.GetCustomAttribute<AssemblyTitleAttribute>() != null) return "EXT_ATTR";
+                        if (asm.IsDefined(typeof(AssemblyTitleAttribute), false)) return "IS_DEFINED";
+                        if (asm.GetCustomAttributesData().Count != 0) return "ATTR_DATA";
+                        if (asm.GetReferencedAssemblies().Length != 0) return "REFS";
+                        if (asm.GetManifestResourceNames().Length != 0) return "RES";
+                        if (asm.ManifestModule == null) return "NO_MANIFEST_MODULE";
+                        if (asm.GetModules().Length != 1) return "MODULES";
+                        if (asm.GetLoadedModules().Length != 1) return "LOADED_MODULES";
                         var appType = asm.GetType("UnityEngine.Application");
                         var prop = appType?.GetProperty("platform", BindingFlags.Static | BindingFlags.Public);
                         return prop?.GetValue(null)?.ToString() ?? "NULL";

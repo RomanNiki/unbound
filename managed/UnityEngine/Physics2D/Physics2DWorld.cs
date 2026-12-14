@@ -2099,19 +2099,10 @@ namespace Unbound.Runtime
             if (method == null) return null;
             if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
             {
-                bool takesArg = method.GetParameters().Length == 1;
-                return (mb, arg) =>
-                {
-                    try
-                    {
-                        return method.Invoke(mb, takesArg ? new[] { arg } : null);
-                    }
-                    catch (System.Reflection.TargetInvocationException e) when (e.InnerException != null)
-                    {
-                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException).Throw();
-                        throw;
-                    }
-                };
+                var invoker = System.Reflection.MethodInvoker.Create(method);
+                return method.GetParameters().Length == 1
+                    ? (mb, arg) => invoker.Invoke(mb, arg)
+                    : (mb, _) => invoker.Invoke(mb);
             }
             var target = Expression.Parameter(typeof(MonoBehaviour));
             var argument = Expression.Parameter(typeof(object));
