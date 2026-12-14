@@ -1010,8 +1010,9 @@ namespace UnityEngine.Tests
             }
 
             // Control in a non-collectible context with no collectible GameDomain: Run stays non-collectible
-            // while explicit RunAndCollect remains collectible.
-            Assert.Null(Unbound.Runtime.GameDomain.CurrentContext);
+            // while explicit RunAndCollect remains collectible. (Earlier tests in this collection may leave
+            // a non-collectible GameDomain active; either null or non-collectible must keep Run non-collectible.)
+            Assert.False(Unbound.Runtime.GameDomain.CurrentContext?.IsCollectible == true);
             var nonCollectible = new System.Runtime.Loader.AssemblyLoadContext(
                 "DynProbeNonCollectible_" + Guid.NewGuid().ToString("N").Substring(0, 8),
                 isCollectible: false);
@@ -1029,12 +1030,6 @@ namespace UnityEngine.Tests
             var prevProject = ProjectInfo.ProjectPath;
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = Unbound.Runtime.GameDomain.ImageFilter;
-            var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
-            var depName = "StaleDep_" + suffix;
-            var consumerName = "StaleConsumer_" + suffix;
-            var scannerName = "StaleScanner_" + suffix;
-            Assembly pinnedGen1Consumer = null;
-            Assembly pinnedGen1Dynamic = null;
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
@@ -1042,6 +1037,38 @@ namespace UnityEngine.Tests
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 Unbound.Runtime.GameDomain.ImageFilter = (image, pdb) => (FrameworkShims.Redirect(image), pdb);
 
+                var (gen1Weak, gen2Weak, ilppWeak, failure) = RunStaleCollectibleDomainScenario(tempDir);
+
+                // Drain every unloaded collectible context before returning so deferred collection
+                // never flushes CoreCLR's cast table during a later test (CollectibleContexts contract).
+                Assert.True(gen1Weak == null || CollectibleContexts.WaitForCollection(gen1Weak), "Gen 1 collectible GameLoadContext was not collected");
+                Assert.True(gen2Weak == null || CollectibleContexts.WaitForCollection(gen2Weak), "Gen 2 collectible GameLoadContext was not collected");
+                Assert.True(ilppWeak == null || CollectibleContexts.WaitForCollection(ilppWeak), "Unloading ILPP probe context was not collected");
+                failure?.Throw();
+            }
+            finally
+            {
+                Unbound.Runtime.GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (WeakReference Gen1, WeakReference Gen2, WeakReference Ilpp, System.Runtime.ExceptionServices.ExceptionDispatchInfo Failure)
+            RunStaleCollectibleDomainScenario(string tempDir)
+        {
+            var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+            var depName = "StaleDep_" + suffix;
+            var consumerName = "StaleConsumer_" + suffix;
+            var scannerName = "StaleScanner_" + suffix;
+            WeakReference gen1Weak = null;
+            WeakReference gen2Weak = null;
+            WeakReference ilppWeak = null;
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo failure = null;
+            try
+            {
                 // Compile a dependency assembly and a consumer referencing it (without touching
                 // Consumer.GetTypes() in Gen 1 so its dependency type stays unresolved across unload).
                 var depComp = WideFloatsTests.Compilation("public class DepBase { }", OptimizationLevel.Release, depName);
@@ -1121,11 +1148,11 @@ namespace UnityEngine.Tests
                 // Gen 1: load collectible domain, emit a dynamic assembly, and keep a strong reference
                 // to the Gen 1 consumer + dynamic assembly so Gen 1 stays alive after Unload().
                 Unbound.Runtime.GameDomain.Load(gameAssemblies, facadeDir: null, collectible: true);
-                pinnedGen1Consumer = Unbound.Runtime.GameDomain.Find(consumerName);
+                var pinnedGen1Consumer = Unbound.Runtime.GameDomain.Find(consumerName);
                 var gen1Scanner = Unbound.Runtime.GameDomain.Find(scannerName);
                 Assert.NotNull(pinnedGen1Consumer);
                 Assert.NotNull(gen1Scanner);
-                pinnedGen1Dynamic = (Assembly)gen1Scanner.GetType("Scanner").GetMethod("EmitDynamic").Invoke(null, null);
+                var pinnedGen1Dynamic = (Assembly)gen1Scanner.GetType("Scanner").GetMethod("EmitDynamic").Invoke(null, null);
                 Assert.True(pinnedGen1Dynamic.IsCollectible);
 
                 // While Gen 1 is active, both its consumer and its emitted dynamic assembly are visible.
@@ -1136,7 +1163,7 @@ namespace UnityEngine.Tests
                 Assert.False(Unbound.Runtime.GameDomain.IsStaleCollectible(pinnedGen1Dynamic));
 
                 // Reload into Gen 2 while Gen 1 stays referenced (simulating collected=False).
-                _ = Unbound.Runtime.GameDomain.UnloadCurrent();
+                gen1Weak = Unbound.Runtime.GameDomain.UnloadCurrent();
                 Unbound.Runtime.GameDomain.ReloadAfterUnload(collectible: true);
 
                 var gen2Consumer = Unbound.Runtime.GameDomain.Find(consumerName);
@@ -1171,37 +1198,29 @@ namespace UnityEngine.Tests
                 // AppDomain.GetAssemblies() (preventing ReflectionTypeLoadException 0x80131509),
                 // while raw AppDomain.CurrentDomain.GetAssemblies() still exposes it.
                 var ilppAlc = new UnloadingIlppProbeAlc(depBytes);
+                ilppWeak = new WeakReference(ilppAlc, trackResurrection: true);
                 var ilppConsumer = ilppAlc.LoadFromStream(new MemoryStream(consumerBytes));
                 ilppAlc.Unload();
-                try
-                {
-                    Assert.True(Unbound.Runtime.GameDomain.IsStaleCollectible(ilppConsumer));
-                    Assert.Contains(ilppConsumer, AppDomain.CurrentDomain.GetAssemblies());
-                    // Negative control: calling GetTypes() on the unloading ILPP assembly throws
-                    // ReflectionTypeLoadException with 0x80131509.
-                    var rtl = Assert.Throws<ReflectionTypeLoadException>(() => ilppConsumer.GetTypes());
-                    Assert.Contains(rtl.LoaderExceptions, e => e != null && e.HResult == unchecked((int)0x80131509));
+                Assert.True(Unbound.Runtime.GameDomain.IsStaleCollectible(ilppConsumer));
+                Assert.Contains(ilppConsumer, AppDomain.CurrentDomain.GetAssemblies());
+                // Negative control: calling GetTypes() on the unloading ILPP assembly throws
+                // ReflectionTypeLoadException with 0x80131509.
+                var rtl = Assert.Throws<ReflectionTypeLoadException>(() => ilppConsumer.GetTypes());
+                Assert.Contains(rtl.LoaderExceptions, e => e != null && e.HResult == unchecked((int)0x80131509));
 
-                    var visibleWithIlpp = (Assembly[])scannerType.GetMethod("LiveAssemblies").Invoke(null, null);
-                    Assert.DoesNotContain(ilppConsumer, visibleWithIlpp);
-                    Assert.Equal(1, (int)scannerType.GetMethod("CountTypesAcrossLiveAssemblies").Invoke(null, new object[] { consumerName }));
-                }
-                finally
-                {
-                    ilppConsumer = null;
-                    ilppAlc = null;
-                }
+                var visibleWithIlpp = (Assembly[])scannerType.GetMethod("LiveAssemblies").Invoke(null, null);
+                Assert.DoesNotContain(ilppConsumer, visibleWithIlpp);
+                Assert.Equal(1, (int)scannerType.GetMethod("CountTypesAcrossLiveAssemblies").Invoke(null, new object[] { consumerName }));
+            }
+            catch (Exception e)
+            {
+                failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e);
             }
             finally
             {
-                pinnedGen1Consumer = null;
-                pinnedGen1Dynamic = null;
-                _ = Unbound.Runtime.GameDomain.UnloadCurrent();
-                Unbound.Runtime.GameDomain.ImageFilter = prevFilter;
-                ProjectInfo.ProjectPath = prevProject;
-                ProjectInfo.UnboundDirectoryPath = prevUnbound;
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
+                gen2Weak = Unbound.Runtime.GameDomain.UnloadCurrent();
             }
+            return (gen1Weak, gen2Weak, ilppWeak, failure);
         }
 
         sealed class UnloadingIlppProbeAlc : System.Runtime.Loader.AssemblyLoadContext

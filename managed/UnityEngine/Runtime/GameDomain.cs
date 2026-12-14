@@ -1827,7 +1827,7 @@ namespace Unbound.Runtime
 
             internal void BeginUnload()
             {
-                m_Unloading = true;
+                lock (m_LoadLock) m_Unloading = true;
                 Unload();
             }
 
@@ -1856,7 +1856,11 @@ namespace Unbound.Runtime
 
             Assembly LoadGameAssembly(GameAssembly game)
             {
-                lock (m_LoadLock) return LoadGameAssemblyLocked(game);
+                lock (m_LoadLock)
+                {
+                    if (m_Unloading) return null;
+                    return LoadGameAssemblyLocked(game);
+                }
             }
 
             internal void PrewarmAdaptedAssemblies(IReadOnlyList<GameAssembly> loadable)

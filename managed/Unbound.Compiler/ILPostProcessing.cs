@@ -549,7 +549,7 @@ public sealed class ILPostProcessing
 
         public void BeginUnload()
         {
-            _unloading = true;
+            lock (_loadLock) _unloading = true;
             Unload();
         }
 
@@ -560,6 +560,7 @@ public sealed class ILPostProcessing
             if (s_System.Contains(assemblyName.Name)) return Default.LoadFromAssemblyName(assemblyName);
             lock (_loadLock)
             {
+                if (_unloading) return null;
                 if (_loaded.TryGetValue(assemblyName.Name, out var cached))
                     return cached;
                 if (_hints.TryGetValue(assemblyName.Name, out var path))
