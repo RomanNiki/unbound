@@ -636,6 +636,8 @@ namespace UnityEditor
             #pragma warning disable 618
             UnityEngine.SocialPlatforms.ActivePlatform.ClearDomainState(oldContext);
             #pragma warning restore 618
+            ParticleSystemManager.ClearDomainState();
+            TrailRenderer.ClearDomainState();
             ClearTypeDescriptorCaches(oldContext);
             ClearBinaryFormatterCaches(oldContext);
             ClearConcurrentBagTypeThreadLocals(oldContext);

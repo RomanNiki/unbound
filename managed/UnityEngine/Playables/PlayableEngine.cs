@@ -502,6 +502,7 @@ namespace Unbound.Runtime.Playables
             s_PendingDestroy.Clear();
             s_Updated.Clear();
             s_FinishAtFrameEnd.Clear();
+            s_FirstOnPort.Clear();
             foreach (var g in all)
             {
                 OutputSystems.Stopped(g);
@@ -510,14 +511,18 @@ namespace Unbound.Runtime.Playables
                 {
                     n.Destroyed = true;
                     (n.Kind as IDisposable)?.Dispose();
+                    HandleTable.Remove(n.Handle, n.Version);
                 }
                 foreach (var o in g.Outputs)
                 {
                     o.Destroyed = true;
                     (o.Engine as IDisposable)?.Dispose();
+                    HandleTable.Remove(o.Handle, o.Version);
                 }
                 HandleTable.Remove(g.Handle, g.Version);
             }
+            AnimationOutputs.ClearDomainState();
+            AudioOutputs.ClearDomainState();
         }
 
         internal static void FlushDestroyed()

@@ -278,35 +278,48 @@ namespace Unbound.Runtime
         /// <summary>After the world's step: the wheels' state.</summary>
         internal static void AfterStep()
         {
-            foreach (var rb in s_Bodies)
+            try
             {
-                if (rb == null || !s_Vehicles.TryGetValue(rb, out var v) || v.Native == 0) continue;
-                for (int i = 0; i < v.Wheels.Length; i++)
+                foreach (var rb in s_Bodies)
                 {
-                    var c = v.Wheels[i];
-                    if (c == null) continue;
-                    bool simulated = ua3_vehicle_state(v.Native, i, out var s) != 0;
-                    c.m_CorrectedOmega = s.Omega;
-                    c.m_Omega = s.RawOmega;
-                    c.m_RotationAngle = s.RotationAngle;
-                    if (!simulated) continue;
-                    c.m_Simulated = true;
-                    c.m_Jounce = s.Jounce;
-                    c.m_PoseSteer = s.Steer;
-                    c.m_InAir = s.Grounded == 0;
-                    c.m_Hit = new WheelHit
+                    if (rb == null || !s_Vehicles.TryGetValue(rb, out var v) || v.Native == 0) continue;
+                    for (int i = 0; i < v.Wheels.Length; i++)
                     {
-                        collider = s.Shape != 0 ? W.ColliderOf(s.Shape) : null,
-                        point = s.Point,
-                        normal = s.Normal,
-                        force = s.Force,
-                        forwardDir = s.ForwardDir,
-                        sidewaysDir = s.SidewaysDir,
-                        forwardSlip = s.ForwardSlip,
-                        sidewaysSlip = s.SidewaysSlip,
-                    };
+                        var c = v.Wheels[i];
+                        if (c == null) continue;
+                        bool simulated = ua3_vehicle_state(v.Native, i, out var s) != 0;
+                        c.m_CorrectedOmega = s.Omega;
+                        c.m_Omega = s.RawOmega;
+                        c.m_RotationAngle = s.RotationAngle;
+                        if (!simulated) continue;
+                        c.m_Simulated = true;
+                        c.m_Jounce = s.Jounce;
+                        c.m_PoseSteer = s.Steer;
+                        c.m_InAir = s.Grounded == 0;
+                        c.m_Hit = new WheelHit
+                        {
+                            collider = s.Shape != 0 ? W.ColliderOf(s.Shape) : null,
+                            point = s.Point,
+                            normal = s.Normal,
+                            force = s.Force,
+                            forwardDir = s.ForwardDir,
+                            sidewaysDir = s.SidewaysDir,
+                            forwardSlip = s.ForwardSlip,
+                            sidewaysSlip = s.SidewaysSlip,
+                        };
+                    }
                 }
             }
+            finally
+            {
+                s_Bodies.Clear();
+            }
+        }
+
+        internal static void ClearDomainCaches()
+        {
+            s_Bodies.Clear();
+            s_Vehicles.Clear();
         }
     }
 }

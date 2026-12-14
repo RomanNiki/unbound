@@ -2926,6 +2926,153 @@ public class SnapshotPinBehaviour : MonoBehaviour { }
             Object.DestroyImmediate(domainGo);
         }
 
+        [Fact]
+        public void ReloadInProcess_Collects_AfterLifecycleBox2DArrayPoolPlayablesParticlesAndTrails()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound_alc_roots_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "Library", "Unbound");
+                GameDomain.ImageFilter = null;
+
+                string asmName = "AlcRoots_" + Guid.NewGuid().ToString("N");
+                string dllPath = Path.Combine(tempDir, asmName + ".dll");
+                File.WriteAllBytes(dllPath, CompileCollectibleAssembly(asmName, @"
+using System;
+using UnityEngine;
+using UnityEngine.Playables;
+public sealed class AlcRootBehaviour : MonoBehaviour { }
+public sealed class AlcPooledItem { public int Value; }
+public sealed class AlcPlayableBehaviour : PlayableBehaviour { }
+public sealed class AlcQueryClosure
+{
+    public readonly AlcRootBehaviour Owner;
+    public AlcQueryClosure(AlcRootBehaviour owner) => Owner = owner;
+    public bool OnFixture(object f) => Owner != null;
+}
+"));
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/AlcRoots.cs",
+                    Editor = false,
+                    Sources = new[] { "Assets/AlcRoots.cs" },
+                };
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                var survivingWorld = new Unbound.Box2D.Dynamics.World(new System.Numerics.Vector2(0f, -9.81f));
+                SeedAllSixAlcRoots(asmName, survivingWorld);
+
+                // Control: non-collectible element type still delegates to ArrayPool<int>.Shared.
+                Assert.Same(System.Buffers.ArrayPool<int>.Shared, Unbound.MonoArrayPool.GetShared<int>());
+
+                bool collected = EditStartupDomainReload.Reload();
+                GC.KeepAlive(survivingWorld);
+                Assert.True(collected);
+            }
+            finally
+            {
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        sealed class CapturingQueryCallback : Unbound.Box2D.Dynamics.IQueryCallback
+        {
+            public readonly object Target;
+            public CapturingQueryCallback(object target) => Target = target;
+            public bool QueryCallback(Unbound.Box2D.Dynamics.Fixture fixture, int childIndex) => Target != null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void SeedAllSixAlcRoots(string asmName, Unbound.Box2D.Dynamics.World world)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var behaviourType = asm.GetType("AlcRootBehaviour", throwOnError: true);
+            var pooledType = asm.GetType("AlcPooledItem", throwOnError: true);
+            var playableType = asm.GetType("AlcPlayableBehaviour", throwOnError: true);
+            var closureType = asm.GetType("AlcQueryClosure", throwOnError: true);
+
+            // 1. Lifecycle: destroyed pure-engine MonoBehaviour (UIDocument) on a GameObject carrying a domain behaviour.
+            var uiGo = new GameObject("DestroyedUiDocGo");
+            uiGo.AddComponent<UnityEngine.UIElements.UIDocument>();
+            uiGo.AddComponent(behaviourType);
+            Object.DestroyImmediate(uiGo);
+
+            // 2. Box2D.Dynamics.World.QueryAABB: callback capturing a domain behaviour on a surviving world.
+            var boxGo = new GameObject("Box2DQueryGo");
+            var boxOwner = (MonoBehaviour)boxGo.AddComponent(behaviourType);
+            var closure = Activator.CreateInstance(closureType, new object[] { boxOwner });
+            var aabb = new Unbound.Box2D.Collision.AABB
+            {
+                LowerBound = new System.Numerics.Vector2(-1f, -1f),
+                UpperBound = new System.Numerics.Vector2(1f, 1f),
+            };
+            Unbound.Box2D.Dynamics.IQueryCallback cb = new CapturingQueryCallback(closure);
+            world.QueryAABB(in cb, in aabb);
+            Object.DestroyImmediate(boxGo);
+
+            // 3. MonoArrayPool.GetShared<T>: returns standalone pool (not ArrayPool<T>.Shared) for collectible T.
+            var getShared = typeof(Unbound.MonoArrayPool).GetMethod(nameof(Unbound.MonoArrayPool.GetShared))!.MakeGenericMethod(pooledType);
+            var pool = getShared.Invoke(null, null);
+            var bclShared = typeof(System.Buffers.ArrayPool<>).MakeGenericType(pooledType).GetProperty("Shared")!.GetValue(null);
+            Assert.NotNull(pool);
+            Assert.NotSame(bclShared, pool);
+            var rent = pool.GetType().GetMethod("Rent", new[] { typeof(int) })!;
+            var ret = pool.GetType().GetMethod("Return", new[] { pooledType.MakeArrayType(), typeof(bool) })!;
+            var arr = rent.Invoke(pool, new object[] { 16 });
+            ret.Invoke(pool, new[] { arr, false });
+
+            // 4. Playables: PlayableGraph with collectible PlayableBehaviour + AnimationPlayableOutput + AudioPlayableOutput.
+            var animGo = new GameObject("PlayableDomainGo");
+            animGo.AddComponent(behaviourType);
+            var animator = animGo.AddComponent<Animator>();
+            var audioSrc = animGo.AddComponent<AudioSource>();
+            var graph = UnityEngine.Playables.PlayableGraph.Create("AlcTestGraph");
+            var createMethod = typeof(UnityEngine.Playables.ScriptPlayable<>).MakeGenericType(playableType)
+                .GetMethod("Create", new[] { typeof(UnityEngine.Playables.PlayableGraph), typeof(int) })!;
+            createMethod.Invoke(null, new object[] { graph, 0 });
+            var animOut = UnityEngine.Animations.AnimationPlayableOutput.Create(graph, "AnimOut", animator);
+            UnityEngine.Playables.PlayableOutputExtensions.SetUserData(animOut, animGo);
+            var audioOut = UnityEngine.Audio.AudioPlayableOutput.Create(graph, "AudioOut", audioSrc);
+            UnityEngine.Playables.PlayableOutputExtensions.SetUserData(audioOut, animGo);
+            graph.Evaluate(0f);
+            Object.DestroyImmediate(animGo);
+
+            // 5. ParticleSystemManager: UpdateAll leaves s_Updated populated before domain reload.
+            var psGo = new GameObject("ParticleDomainGo");
+            psGo.AddComponent(behaviourType);
+            psGo.AddComponent<ParticleSystem>();
+            ParticleSystemManager.UpdateAll();
+            Object.DestroyImmediate(psGo);
+
+            // 6. TrailRenderer: TrailSystem.UpdateAll + ClearDomainState must not retain destroyed trails.
+            var trailGo = new GameObject("TrailDomainGo");
+            trailGo.AddComponent(behaviourType);
+            var trail = trailGo.AddComponent<TrailRenderer>();
+            trail.emitting = true;
+            var trailSys = typeof(TrailRenderer).GetNestedType("TrailSystem", BindingFlags.NonPublic);
+            trailSys?.GetMethod("UpdateAll", BindingFlags.Static | BindingFlags.NonPublic)?.Invoke(null, null);
+            Object.DestroyImmediate(trailGo);
+
+            // 7. Vehicles.ClearDomainCaches: verify s_Bodies is cleared on domain reload.
+            var rbGo = new GameObject("VehicleDomainGo");
+            rbGo.AddComponent(behaviourType);
+            var rb = rbGo.AddComponent<Rigidbody>();
+            var bodiesField = typeof(Vehicles).GetField("s_Bodies", BindingFlags.Static | BindingFlags.NonPublic);
+            ((List<Rigidbody>)bodiesField!.GetValue(null)!).Add(rb);
+            Object.DestroyImmediate(rbGo);
+        }
+
         sealed class CapturingMessageLogHandler : ILogHandler
         {
             readonly List<string> m_ExceptionMessages;

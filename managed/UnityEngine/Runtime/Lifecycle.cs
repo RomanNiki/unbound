@@ -186,7 +186,7 @@ namespace Unbound.Runtime
             internal void RemoveDomain(System.Runtime.Loader.AssemblyLoadContext oldContext)
             {
                 if (oldContext == null) return;
-                m_Members.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+                m_Members.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
                 CompactRemoved(null);
                 m_Removed = 0;
                 if (m_PendingAdds != null)
@@ -781,13 +781,13 @@ namespace Unbound.Runtime
             s_Update.RemoveDomain(oldContext);
             s_LateUpdate.RemoveDomain(oldContext);
             s_FixedUpdate.RemoveDomain(oldContext);
-            s_PendingStart.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-            s_PendingStartSet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_PendingStart.RemoveAll(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_PendingStartSet.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
             s_PendingStartRemoved = Math.Max(0, s_PendingStart.Count - s_PendingStartSet.Count);
-            s_OnGUI.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-            s_OnGUISet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-            s_OnRenderObject.RemoveAll(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-            s_OnRenderObjectSet.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
+            s_OnGUI.RemoveAll(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_OnGUISet.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_OnRenderObject.RemoveAll(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_OnRenderObjectSet.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
         }
 
         /// <summary>A message to every behaviour of the active objects, disabled ones too, in the

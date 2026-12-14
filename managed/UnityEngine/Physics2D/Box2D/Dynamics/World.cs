@@ -602,7 +602,14 @@ namespace Unbound.Box2D.Dynamics
         public void QueryAABB(in IQueryCallback callback, in AABB aabb)
         {
             _treeQueryCallback.Set(ContactManager, in callback);
-            ContactManager.BroadPhase.Query(_treeQueryCallback, aabb);
+            try
+            {
+                ContactManager.BroadPhase.Query(_treeQueryCallback, aabb);
+            }
+            finally
+            {
+                _treeQueryCallback.Reset();
+            }
         }
 
         private class InternalRayCastCallback : ITreeRayCastCallback
@@ -659,8 +666,14 @@ namespace Unbound.Box2D.Dynamics
                 P2 = point2
             };
             _rayCastCallback.Set(ContactManager, in callback);
-            ContactManager.BroadPhase.RayCast(_rayCastCallback, input);
-            _rayCastCallback.Reset();
+            try
+            {
+                ContactManager.BroadPhase.RayCast(_rayCastCallback, input);
+            }
+            finally
+            {
+                _rayCastCallback.Reset();
+            }
         }
 
         /// Shift the world origin. Useful for large worlds.

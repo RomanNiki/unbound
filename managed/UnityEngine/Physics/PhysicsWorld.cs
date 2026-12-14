@@ -496,6 +496,7 @@ namespace Unbound.Runtime
         internal static void ClearDomainCaches()
         {
             s_CollisionRequestTypes.Clear();
+            Vehicles.ClearDomainCaches();
         }
 
         internal static Collider ColliderOf(ulong shape) => s_ByShape.TryGetValue(shape, out var c) ? c : null;

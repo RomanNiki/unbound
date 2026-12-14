@@ -190,6 +190,13 @@ namespace Unbound.Runtime.Playables
             }
         }
 
+        internal static void ClearDomainState()
+        {
+            foreach (var pair in s_Voices)
+                foreach (var kind in pair.Value) kind.StopVoice(release: false);
+            s_Voices.Clear();
+        }
+
         public void Flush() { }
     }
 }
