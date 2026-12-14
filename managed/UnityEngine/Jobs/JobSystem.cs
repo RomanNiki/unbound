@@ -161,21 +161,40 @@ namespace Unbound.Runtime.Jobs
         {
             if (wrapperJobType == null) throw new ArgumentNullException("wrapperJobType");
             if (userJobType == null) throw new ArgumentNullException("userJobType");
+            Delegate function = null;
+            Invoker invoker = null;
+            if (managedJobFunction0 != null)
+            {
+                if (managedJobFunction0 is not Delegate d)
+                    throw new ArgumentException("managedJobFunction0 must be a delegate", nameof(managedJobFunction0));
+                function = d;
+                invoker = RuntimeFeature.IsDynamicCodeSupported ? InvokerFor(d.GetType()) : InvokerForNoDynamicCode(d);
+            }
+            return RegisterReflectionData(wrapperJobType, userJobType, UnsafeUtility.SizeOf(wrapperJobType), function, invoker);
+        }
+
+        /// <summary>Generic fast path for UnityEngine's built-in job producers: avoids reflection
+        /// SizeOf(Type) and DynamicMethod codegen on both CoreCLR and NativeAOT.</summary>
+        internal static IntPtr CreateReflectionData<T>(Type userJobType, Delegate managedJobFunction0, Invoker directInvoker) where T : struct
+        {
+            if (userJobType == null) throw new ArgumentNullException(nameof(userJobType));
+            int size = UnsafeUtility.SizeOf<T>();
+            UnsafeUtility.RegisterSize(typeof(T), size);
+            return RegisterReflectionData(typeof(T), userJobType, size, managedJobFunction0, directInvoker);
+        }
+
+        static IntPtr RegisterReflectionData(Type wrapperJobType, Type userJobType, int size, Delegate execute, Invoker invoke)
+        {
             var reflection = new JobReflection
             {
                 Wrapper = wrapperJobType,
                 User = userJobType,
                 Name = JobName(userJobType),
-                Size = UnsafeUtility.SizeOf(wrapperJobType),
+                Size = size,
                 Layout = JobLayout.For(wrapperJobType),
+                Execute = execute,
+                Invoke = invoke,
             };
-            if (managedJobFunction0 != null)
-            {
-                if (managedJobFunction0 is not Delegate function)
-                    throw new ArgumentException("managedJobFunction0 must be a delegate", nameof(managedJobFunction0));
-                reflection.Execute = function;
-                reflection.Invoke = InvokerFor(function.GetType());
-            }
             var handle = GCHandle.Alloc(reflection);
             lock (s_ReflectionLock) s_ReflectionHandles.Add(handle);
             return GCHandle.ToIntPtr(handle);
@@ -242,16 +261,22 @@ namespace Unbound.Runtime.Jobs
 
         static readonly ConcurrentDictionary<Type, Invoker> s_Invokers = new ConcurrentDictionary<Type, Invoker>();
 
+        static MethodInfo ValidateJobDelegateSignature(Type delegateType)
+        {
+            var invoke = delegateType.GetMethod("Invoke");
+            var parameters = invoke?.GetParameters();
+            if (parameters == null || parameters.Length != 5 || !parameters[0].ParameterType.IsByRef ||
+                parameters[1].ParameterType != typeof(IntPtr) || parameters[2].ParameterType != typeof(IntPtr) ||
+                parameters[3].ParameterType != typeof(JobRanges).MakeByRefType() || parameters[4].ParameterType != typeof(int))
+                throw new InvalidOperationException($"Unbound: the job function {delegateType} does not have the signature (ref T, IntPtr, IntPtr, ref JobRanges, int) the job system calls");
+            return invoke;
+        }
+
         /// <summary>Calls a job function delegate <c>(ref T data, IntPtr, IntPtr, ref JobRanges, int)</c>
         /// with pointers, as the native side does.</summary>
         static Invoker InvokerFor(Type delegateType) => s_Invokers.GetOrAdd(delegateType, type =>
         {
-            var invoke = type.GetMethod("Invoke");
-            var parameters = invoke.GetParameters();
-            if (parameters.Length != 5 || !parameters[0].ParameterType.IsByRef || parameters[1].ParameterType != typeof(IntPtr) ||
-                parameters[2].ParameterType != typeof(IntPtr) || parameters[3].ParameterType != typeof(JobRanges).MakeByRefType() ||
-                parameters[4].ParameterType != typeof(int))
-                throw new InvalidOperationException($"Unbound: the job function {type} does not have the signature (ref T, IntPtr, IntPtr, ref JobRanges, int) the job system calls");
+            var invoke = ValidateJobDelegateSignature(type);
             var method = new DynamicMethod("InvokeJob", typeof(void),
                 new[] { typeof(Delegate), typeof(IntPtr), typeof(IntPtr), typeof(IntPtr), typeof(IntPtr), typeof(int) }, typeof(JobSystem).Module, true);
             var il = method.GetILGenerator();
@@ -266,6 +291,21 @@ namespace Unbound.Runtime.Jobs
             il.Emit(OpCodes.Ret);
             return (Invoker)method.CreateDelegate(typeof(Invoker));
         });
+
+        /// <summary>NativeAOT-compatible job delegate invoker without DynamicMethod: invokes the static
+        /// job function's managed entry point directly with byref arguments passed as pointers.</summary>
+        internal static Invoker InvokerForNoDynamicCode(Delegate function)
+        {
+            if (function == null) throw new ArgumentNullException(nameof(function));
+            ValidateJobDelegateSignature(function.GetType());
+            if (function.Target != null)
+                throw new NotSupportedException($"Unbound: job function {function.GetType()} must be a static method under NativeAOT");
+            IntPtr fnPtr = function.Method.MethodHandle.GetFunctionPointer();
+            if (fnPtr == IntPtr.Zero || (fnPtr.ToInt64() & 0x3) != 0)
+                throw new NotSupportedException($"Unbound: job function {function.GetType()} returned unsupported function pointer 0x{fnPtr.ToInt64():x} under NativeAOT");
+            var rawPtr = (delegate*<IntPtr, IntPtr, IntPtr, IntPtr, int, void>)fnPtr;
+            return (_, data, additional, patch, ranges, jobIndex) => rawPtr(data, additional, patch, ranges, jobIndex);
+        }
 
         // ------------------------------------------------------------------ handles
 

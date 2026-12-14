@@ -533,5 +533,79 @@ namespace UnityEngine.Tests
                 if (live.IsCreated) live.Dispose();
             }
         }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 1)]
+        struct AotPackedStruct { public byte A; public long B; public byte C; }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Size = 32)]
+        struct AotSizedStruct { public int A; }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 24)]
+        struct AotExplicitStruct { [System.Runtime.InteropServices.FieldOffset(4)] public int A; [System.Runtime.InteropServices.FieldOffset(12)] public byte B; }
+
+        struct AotEmptyStruct { }
+        struct AotSmall3Struct { public byte A, B, C; }
+        struct AotNestedStruct { public byte X; public AotSmall3Struct S; public NativeArray<int> Arr; public long Y; }
+
+        [System.Runtime.CompilerServices.InlineArray(5)]
+        struct AotInlineArray5 { private int _elem; }
+
+        sealed class AotLayoutClass { public byte A; public long B; public string C; }
+
+        struct AotJobData { public int Seed; public int Result; }
+        delegate void AotExecuteDelegate(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex);
+        static void AotStaticJobExecute(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex)
+        {
+            data.Result = data.Seed + (int)additional + (int)patch + ranges.TotalIterationCount + jobIndex;
+            ranges.TotalIterationCount += 10;
+        }
+        sealed class AotInstanceTarget
+        {
+            public void InstanceExecute(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex) { }
+        }
+
+        [Fact]
+        public void NativeAotUnsafeUtilitySizeOfAndFieldOffsetsMatchCoreClr()
+        {
+            Assert.Equal(UnsafeUtility.SizeOf<bool>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(bool)));
+            Assert.Equal(UnsafeUtility.SizeOf<int>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(int)));
+            Assert.Equal(UnsafeUtility.SizeOf<decimal>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(decimal)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotEmptyStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotEmptyStruct)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotSmall3Struct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotSmall3Struct)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotPackedStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotPackedStruct)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotSizedStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotSizedStruct)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotExplicitStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotExplicitStruct)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotInlineArray5>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotInlineArray5)));
+            Assert.Equal(UnsafeUtility.SizeOf<NativeArray<int>>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(NativeArray<int>)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotNestedStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotNestedStruct)));
+            Assert.Equal(IntPtr.Size, UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotLayoutClass)));
+
+            const System.Reflection.BindingFlags Flags =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            foreach (var type in new[] { typeof(NativeArray<int>), typeof(AotNestedStruct), typeof(AotPackedStruct), typeof(AotExplicitStruct) })
+            {
+                foreach (var field in type.GetFields(Flags))
+                    Assert.Equal(UnsafeUtility.GetFieldOffset(field), UnsafeUtility.ComputeFieldOffsetNoDynamicCode(field));
+            }
+            foreach (var field in typeof(AotLayoutClass).GetFields(Flags))
+                Assert.Equal(UnsafeUtility.GetFieldOffset(field), IntPtr.Size + UnsafeUtility.ComputeFieldOffsetNoDynamicCode(field));
+        }
+
+        [Fact]
+        public unsafe void NativeAotJobInvokerCallsStaticDelegateAndRejectsInstanceDelegate()
+        {
+            var invoker = Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new AotExecuteDelegate(AotStaticJobExecute));
+            var data = new AotJobData { Seed = 100 };
+            var ranges = new JobRanges { TotalIterationCount = 7 };
+            invoker(null, (IntPtr)(&data), (IntPtr)20, (IntPtr)3, (IntPtr)(&ranges), 5);
+            Assert.Equal(135, data.Result);
+            Assert.Equal(17, ranges.TotalIterationCount);
+
+            var target = new AotInstanceTarget();
+            Assert.Throws<NotSupportedException>(() =>
+                Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new AotExecuteDelegate(target.InstanceExecute)));
+            Assert.Throws<InvalidOperationException>(() =>
+                Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new Action(() => { })));
+        }
     }
 }

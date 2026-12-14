@@ -98,11 +98,98 @@ namespace Unity.Collections.LowLevel.Unsafe
         public static int SizeOf(Type type)
         {
             if (type == null) throw new ArgumentNullException(nameof(type));
-            return s_Sizes.GetOrAdd(type, t =>
+            return s_Sizes.GetOrAdd(type, ComputeSizeOf);
+        }
+
+        internal static void RegisterSize(Type type, int size)
+        {
+            if (type != null && size > 0) s_Sizes.TryAdd(type, size);
+        }
+
+        static int ComputeSizeOf(Type type)
+        {
+            if (!type.IsValueType || type.IsPointer || type.IsFunctionPointer) return IntPtr.Size;
+            if (TryGetKnownPrimitiveSize(type, out int known)) return known;
+            if (RuntimeFeature.IsDynamicCodeSupported)
+                return (int)typeof(SysUnsafe).GetMethod(nameof(SysUnsafe.SizeOf))!.MakeGenericMethod(type).Invoke(null, null)!;
+            return ComputeSizeOfNoDynamicCode(type);
+        }
+
+        static bool TryGetKnownPrimitiveSize(Type type, out int size)
+        {
+            if (type.IsEnum) type = Enum.GetUnderlyingType(type);
+            if (type == typeof(bool) || type == typeof(byte) || type == typeof(sbyte)) { size = 1; return true; }
+            if (type == typeof(short) || type == typeof(ushort) || type == typeof(char)) { size = 2; return true; }
+            if (type == typeof(int) || type == typeof(uint) || type == typeof(float)) { size = 4; return true; }
+            if (type == typeof(long) || type == typeof(ulong) || type == typeof(double)) { size = 8; return true; }
+            if (type == typeof(IntPtr) || type == typeof(UIntPtr)) { size = IntPtr.Size; return true; }
+            if (type == typeof(decimal)) { size = 16; return true; }
+            size = 0;
+            return false;
+        }
+
+        internal static int ComputeSizeOfNoDynamicCode(Type type)
+        {
+            if (!type.IsValueType || type.IsPointer || type.IsFunctionPointer) return IntPtr.Size;
+            if (TryGetKnownPrimitiveSize(type, out int known)) return known;
+
+            int pack = 0;
+            int explicitSize = 0;
+            var layout = type.StructLayoutAttribute;
+            if (layout != null)
             {
-                if (!t.IsValueType) return IntPtr.Size;
-                return (int)typeof(SysUnsafe).GetMethod(nameof(SysUnsafe.SizeOf))!.MakeGenericMethod(t).Invoke(null, null)!;
-            });
+                pack = layout.Pack;
+                explicitSize = layout.Size;
+            }
+
+            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            var inlineArray = type.GetCustomAttribute<InlineArrayAttribute>();
+            if (inlineArray != null && fields.Length == 1)
+            {
+                int elemSize = ComputeSizeOfNoDynamicCode(fields[0].FieldType);
+                int total = checked(elemSize * inlineArray.Length);
+                return total > 0 ? total : 1;
+            }
+
+            int maxEnd = 0;
+            int maxAlign = 1;
+            foreach (var field in fields)
+            {
+                int fieldOffset = ComputeFieldOffsetNoDynamicCode(field);
+                int fieldSize = ComputeSizeOfNoDynamicCode(field.FieldType);
+                int fieldAlign = ComputeAlignmentNoDynamicCode(field.FieldType);
+                if (pack > 0 && fieldAlign > pack) fieldAlign = pack;
+                if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+                int end = fieldOffset + fieldSize;
+                if (end > maxEnd) maxEnd = end;
+            }
+
+            if (explicitSize > maxEnd) maxEnd = explicitSize;
+            if (maxEnd == 0) return 1;
+            int rem = maxEnd % maxAlign;
+            return rem == 0 ? maxEnd : maxEnd + (maxAlign - rem);
+        }
+
+        static int ComputeAlignmentNoDynamicCode(Type type)
+        {
+            if (!type.IsValueType || type.IsPointer || type.IsFunctionPointer) return IntPtr.Size;
+            if (type.IsEnum) type = Enum.GetUnderlyingType(type);
+            if (type == typeof(bool) || type == typeof(byte) || type == typeof(sbyte)) return 1;
+            if (type == typeof(short) || type == typeof(ushort) || type == typeof(char)) return 2;
+            if (type == typeof(int) || type == typeof(uint) || type == typeof(float)) return 4;
+            if (type == typeof(long) || type == typeof(ulong) || type == typeof(double)) return 8;
+            if (type == typeof(IntPtr) || type == typeof(UIntPtr)) return IntPtr.Size;
+            if (type == typeof(decimal)) return 8;
+
+            int pack = type.StructLayoutAttribute?.Pack ?? 0;
+            int maxAlign = 1;
+            foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                int fieldAlign = ComputeAlignmentNoDynamicCode(field.FieldType);
+                if (pack > 0 && fieldAlign > pack) fieldAlign = pack;
+                if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+            }
+            return maxAlign;
         }
 
         public static int SizeOf<T>() where T : struct => SysUnsafe.SizeOf<T>();
@@ -222,6 +309,8 @@ namespace Unity.Collections.LowLevel.Unsafe
         static int ComputeFieldOffset(FieldInfo field)
         {
             if (field.IsStatic) throw new ArgumentException("field must not be static");
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+                return ComputeFieldOffsetNoDynamicCode(field);
             var declaring = field.DeclaringType;
             var method = new DynamicMethod("FieldOffset", typeof(int), new[] { typeof(object) }, typeof(UnsafeUtility).Module, true);
             var il = method.GetILGenerator();
@@ -256,6 +345,23 @@ namespace Unity.Collections.LowLevel.Unsafe
                 il.Emit(OpCodes.Ret);
                 var instance = RuntimeHelpers.GetUninitializedObject(declaring);
                 return ((Func<object, int>)method.CreateDelegate(typeof(Func<object, int>)))(instance);
+            }
+        }
+
+        /// <summary>NativeAOT-compatible managed field offset via TypedReference.MakeTypedReference
+        /// without DynamicMethod / Reflection.Emit.</summary>
+        internal static int ComputeFieldOffsetNoDynamicCode(FieldInfo field)
+        {
+            if (field.IsStatic) throw new ArgumentException("field must not be static");
+            var declaring = field.DeclaringType;
+            var instance = RuntimeHelpers.GetUninitializedObject(declaring);
+            var tr = TypedReference.MakeTypedReference(instance, new[] { field });
+            fixed (byte* basePtr = &ObjectDataReference(instance))
+            {
+#pragma warning disable CS8500
+                byte* fieldPtr = *(byte**)&tr;
+#pragma warning restore CS8500
+                return (int)(fieldPtr - basePtr);
             }
         }
 

@@ -23,10 +23,13 @@ namespace UnityEngine.Animations
 
         public delegate void ExecuteJobFunction(ref T data, IntPtr animationStreamPtr, IntPtr unusedPtr, ref JobRanges ranges, int jobIndex);
 
+        static unsafe void InvokeDirect(Delegate _, IntPtr data, IntPtr additional, IntPtr patch, IntPtr ranges, int jobIndex) =>
+            Execute(ref UnsafeUtility.AsRef<T>((void*)data), additional, patch, ref UnsafeUtility.AsRef<JobRanges>((void*)ranges), jobIndex);
+
         public static IntPtr GetJobReflectionData()
         {
             if (jobReflectionData == IntPtr.Zero)
-                jobReflectionData = JobsUtility.CreateJobReflectionData(typeof(T), new ExecuteJobFunction(Execute), null, null);
+                jobReflectionData = Unbound.Runtime.Jobs.JobSystem.CreateReflectionData<T>(typeof(T), new ExecuteJobFunction(Execute), InvokeDirect);
             return jobReflectionData;
         }
 

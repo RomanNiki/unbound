@@ -120,11 +120,14 @@ namespace Unity.Jobs
 
             internal static readonly BurstLike.SharedStatic<IntPtr> jobReflectionData = BurstLike.SharedStatic<IntPtr>.GetOrCreate<JobStruct<T>>();
 
+            static unsafe void InvokeDirect(Delegate _, IntPtr data, IntPtr additional, IntPtr patch, IntPtr ranges, int jobIndex) =>
+                Execute(ref UnsafeUtility.AsRef<T>((void*)data), additional, patch, ref UnsafeUtility.AsRef<JobRanges>((void*)ranges), jobIndex);
+
             [BurstDiscard]
             internal static void Initialize()
             {
                 if (jobReflectionData.Data == IntPtr.Zero)
-                    jobReflectionData.Data = JobsUtility.CreateJobReflectionData(typeof(T), new ExecuteJobFunction(Execute));
+                    jobReflectionData.Data = JobSystem.CreateReflectionData<T>(typeof(T), new ExecuteJobFunction(Execute), InvokeDirect);
             }
 
             public static void Execute(ref T data, IntPtr additionalPtr, IntPtr bufferRangePatchData, ref JobRanges ranges, int jobIndex) => data.Execute();
@@ -174,11 +177,14 @@ namespace Unity.Jobs
 
             internal static readonly BurstLike.SharedStatic<IntPtr> jobReflectionData = BurstLike.SharedStatic<IntPtr>.GetOrCreate<ForJobStruct<T>>();
 
+            static unsafe void InvokeDirect(Delegate _, IntPtr data, IntPtr additional, IntPtr patch, IntPtr ranges, int jobIndex) =>
+                Execute(ref UnsafeUtility.AsRef<T>((void*)data), additional, patch, ref UnsafeUtility.AsRef<JobRanges>((void*)ranges), jobIndex);
+
             [BurstDiscard]
             internal static void Initialize()
             {
                 if (jobReflectionData.Data == IntPtr.Zero)
-                    jobReflectionData.Data = JobsUtility.CreateJobReflectionData(typeof(T), new ExecuteJobFunction(Execute));
+                    jobReflectionData.Data = JobSystem.CreateReflectionData<T>(typeof(T), new ExecuteJobFunction(Execute), InvokeDirect);
             }
 
             public static unsafe void Execute(ref T jobData, IntPtr additionalPtr, IntPtr bufferRangePatchData, ref JobRanges ranges, int jobIndex)
@@ -247,11 +253,14 @@ namespace Unity.Jobs
 
             internal static readonly BurstLike.SharedStatic<IntPtr> jobReflectionData = BurstLike.SharedStatic<IntPtr>.GetOrCreate<ParallelForJobStruct<T>>();
 
+            static unsafe void InvokeDirect(Delegate _, IntPtr data, IntPtr additional, IntPtr patch, IntPtr ranges, int jobIndex) =>
+                Execute(ref UnsafeUtility.AsRef<T>((void*)data), additional, patch, ref UnsafeUtility.AsRef<JobRanges>((void*)ranges), jobIndex);
+
             [BurstDiscard]
             internal static void Initialize()
             {
                 if (jobReflectionData.Data == IntPtr.Zero)
-                    jobReflectionData.Data = JobsUtility.CreateJobReflectionData(typeof(T), new ExecuteJobFunction(Execute));
+                    jobReflectionData.Data = JobSystem.CreateReflectionData<T>(typeof(T), new ExecuteJobFunction(Execute), InvokeDirect);
             }
 
             public static unsafe void Execute(ref T jobData, IntPtr additionalPtr, IntPtr bufferRangePatchData, ref JobRanges ranges, int jobIndex)
@@ -473,7 +482,7 @@ namespace Unity.Jobs.LowLevel.Unsafe
 
         public static IntPtr Initialize()
         {
-            if (jobReflectionData == IntPtr.Zero) jobReflectionData = JobsUtility.CreateJobReflectionData(typeof(T), null);
+            if (jobReflectionData == IntPtr.Zero) jobReflectionData = JobSystem.CreateReflectionData<T>(typeof(T), null, null);
             return jobReflectionData;
         }
     }
