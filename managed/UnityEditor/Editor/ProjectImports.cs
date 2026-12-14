@@ -34,7 +34,7 @@ namespace UnityEditor
     internal static class ProjectImports
     {
         /// <summary>The record's format; a record of another format is not used (a first open).</summary>
-        internal const int FormatVersion = 2;
+        internal const int FormatVersion = 3;
         const int LegacyJsonFormatVersion = 1;
         internal const string RecordFile = "ImportRecord.bin";
         internal const string LegacyRecordFile = "ImportRecord.json";
@@ -55,6 +55,7 @@ namespace UnityEditor
             Unreadable = 2,
             Sha256 = 3,
             Other = 4,
+            Blake3 = 5,
         }
 
         /// <summary>Compact content hash value avoiding per-asset 64-char hex string allocations.</summary>
@@ -78,9 +79,9 @@ namespace UnityEditor
                 m_Other = null;
             }
 
-            ContentHash(ulong h0, ulong h1, ulong h2, ulong h3)
+            ContentHash(ContentHashKind kind, ulong h0, ulong h1, ulong h2, ulong h3)
             {
-                Kind = ContentHashKind.Sha256;
+                Kind = kind;
                 m_H0 = h0;
                 m_H1 = h1;
                 m_H2 = h2;
@@ -108,6 +109,14 @@ namespace UnityEditor
             internal string OtherText => m_Other ?? "";
 
             internal static ContentHash FromSha256(ReadOnlySpan<byte> digest) => new ContentHash(
+                ContentHashKind.Sha256,
+                BinaryPrimitives.ReadUInt64LittleEndian(digest),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(8)),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(16)),
+                BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(24)));
+
+            internal static ContentHash FromBlake3(ReadOnlySpan<byte> digest) => new ContentHash(
+                ContentHashKind.Blake3,
                 BinaryPrimitives.ReadUInt64LittleEndian(digest),
                 BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(8)),
                 BinaryPrimitives.ReadUInt64LittleEndian(digest.Slice(16)),
@@ -139,7 +148,7 @@ namespace UnityEditor
                 if (Kind != other.Kind) return false;
                 return Kind switch
                 {
-                    ContentHashKind.Sha256 => m_H0 == other.m_H0 && m_H1 == other.m_H1 && m_H2 == other.m_H2 && m_H3 == other.m_H3,
+                    ContentHashKind.Sha256 or ContentHashKind.Blake3 => m_H0 == other.m_H0 && m_H1 == other.m_H1 && m_H2 == other.m_H2 && m_H3 == other.m_H3,
                     ContentHashKind.Other => string.Equals(m_Other, other.m_Other, StringComparison.Ordinal),
                     _ => true,
                 };
@@ -149,7 +158,7 @@ namespace UnityEditor
 
             public override int GetHashCode() => Kind switch
             {
-                ContentHashKind.Sha256 => HashCode.Combine((int)Kind, m_H0, m_H1, m_H2, m_H3),
+                ContentHashKind.Sha256 or ContentHashKind.Blake3 => HashCode.Combine((int)Kind, m_H0, m_H1, m_H2, m_H3),
                 ContentHashKind.Other => HashCode.Combine((int)Kind, m_Other),
                 _ => (int)Kind,
             };
@@ -305,17 +314,36 @@ namespace UnityEditor
         /// wrote is taken into the session view as it is now, so that only a later change of a
         /// file is imported again by a Refresh. What a folder write holds is taken in at the next
         /// Refresh (a change between the two is not found: unmeasured).</summary>
+        static string PhysicalRoot() =>
+            !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath) ? ProjectInfo.ProjectRootPath : ProjectInfo.ProjectPath;
+
         internal static void SeeWrites()
         {
             if (s_Session == null || s_Unseen.Count == 0) return;
-            var root = ProjectInfo.ProjectPath;
+            var root = PhysicalRoot();
+            var packages = Packages();
+            var toObserve = new List<Asset>();
+            var knowns = new List<Entry>();
             foreach (var path in s_Unseen)
             {
                 if (s_UnseenTrees.Contains(path)) continue;
-                var file = Physical(root, Packages(), path);
+                var file = Physical(root, packages, path);
                 s_Session.TryGetValue(path, out var known);
-                if (file != null && (File.Exists(file) || Directory.Exists(file))) s_Session[path] = Observe(new Asset(path, known?.Guid, file), known);
-                else s_Session.Remove(path);
+                if (file != null && (File.Exists(file) || Directory.Exists(file)))
+                {
+                    toObserve.Add(new Asset(path, known?.Guid, file));
+                    knowns.Add(known);
+                }
+                else
+                {
+                    s_Session.Remove(path);
+                }
+            }
+            if (toObserve.Count > 0)
+            {
+                var observed = ObserveBatch(toObserve, knowns);
+                for (int i = 0; i < observed.Length; i++)
+                    s_Session[observed[i].Path] = observed[i];
             }
             s_Unseen.Clear();
         }
@@ -329,16 +357,27 @@ namespace UnityEditor
             var changed = new List<string>();
             if (s_Session == null) return changed;
             SeeWrites();
-            var root = ProjectInfo.ProjectPath;
+            var root = PhysicalRoot();
             var packages = Packages();
-            foreach (var path in AssetDatabase.GetAllAssetPaths())
+            var paths = AssetDatabase.GetAllAssetPaths();
+            var toObserve = new List<Asset>(paths.Length);
+            var knowns = new List<Entry>(paths.Length);
+            foreach (var path in paths)
             {
                 var file = Physical(root, packages, path);
                 if (file == null) continue;
                 s_Session.TryGetValue(path, out var known);
-                var now = Observe(new Asset(path, AssetDatabase.AssetPathToGUID(path), file), known);
-                if (known != null && !InUnseenTree(path) && !SameContent(now, known)) changed.Add(path);
-                s_Session[path] = now;
+                toObserve.Add(new Asset(path, AssetDatabase.AssetPathToGUID(path), file));
+                knowns.Add(known);
+            }
+            var observed = ObserveBatch(toObserve, knowns);
+            for (int i = 0; i < observed.Length; i++)
+            {
+                var now = observed[i];
+                var known = knowns[i];
+                if (known != null && !InUnseenTree(now.Path) && !SameContent(now, known))
+                    changed.Add(now.Path);
+                s_Session[now.Path] = now;
             }
             s_UnseenTrees.Clear();
             return changed;
@@ -350,9 +389,9 @@ namespace UnityEditor
         {
             if (s_Session == null || string.IsNullOrEmpty(path)) return false;
             SeeWrites();
-            var file = Physical(ProjectInfo.ProjectPath, Packages(), path);
+            var file = Physical(PhysicalRoot(), Packages(), path);
             if (file == null || !s_Session.TryGetValue(path, out var known)) return false;
-            var now = Observe(new Asset(path, known.Guid, file), known);
+            var now = ObserveSingle(new Asset(path, known.Guid, file), known);
             s_Session[path] = now;
             return !InUnseenTree(path) && !SameContent(now, known);
         }
@@ -432,14 +471,27 @@ namespace UnityEditor
             if (s_Base == null) return;
             var known = new Dictionary<string, Entry>(s_Base.Count, StringComparer.Ordinal);
             foreach (var e in s_Base) known[e.Path] = e;
+            var writtenAssets = new List<Asset>();
+            var writtenBefore = new List<Entry>();
+            var writtenIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var a in assets)
+            {
+                if (IsWritten(a.Path))
+                {
+                    known.TryGetValue(a.Path, out var before);
+                    writtenIndex[a.Path] = writtenAssets.Count;
+                    writtenAssets.Add(a);
+                    writtenBefore.Add(before);
+                }
+            }
+            var observedWritten = writtenAssets.Count > 0 ? ObserveBatch(writtenAssets, writtenBefore) : Array.Empty<Entry>();
             var now = new List<Entry>(assets.Count);
             var seen = new HashSet<string>(assets.Count, StringComparer.Ordinal);
             foreach (var a in assets)
             {
                 seen.Add(a.Path);
-                known.TryGetValue(a.Path, out var before);
-                if (IsWritten(a.Path)) now.Add(Observe(a, before));
-                else if (before != null) now.Add(before);
+                if (writtenIndex.TryGetValue(a.Path, out int wi)) now.Add(observedWritten[wi]);
+                else if (known.TryGetValue(a.Path, out var before)) now.Add(before);
             }
             // Gone from the project: kept unless the session removed it (the next start lists it deleted).
             foreach (var e in s_Base)
@@ -460,7 +512,7 @@ namespace UnityEditor
         /// <summary>The assets the import covers, in the database's order, then the settings files.</summary>
         static List<Asset> ProjectAssets()
         {
-            var root = ProjectInfo.ProjectPath;
+            var root = PhysicalRoot();
             var packages = Packages();
             var paths = AssetDatabase.GetAllAssetPaths();
             var settings = SettingsAssets.ProjectFiles();
@@ -509,30 +561,19 @@ namespace UnityEditor
             var movedFrom = new List<string>();
             var gone = new HashSet<string>(StringComparer.Ordinal);
             int count = assets.Count;
-            var entries = new Entry[count];
             var froms = old != null ? new Entry[count] : null;
-            if (count >= 64 && Environment.ProcessorCount > 1)
+            var knownForAsset = new Entry[count];
+            for (int i = 0; i < count; i++)
             {
-                int workers = Math.Min(Environment.ProcessorCount, 16);
-                int rangeSize = Math.Clamp(count / (workers * 16), 16, 256);
-                Parallel.ForEach(
-                    Partitioner.Create(0, count, rangeSize),
-                    new ParallelOptions { MaxDegreeOfParallelism = workers },
-                    () => new HashScratch(),
-                    (range, _, scratch) =>
-                    {
-                        for (int i = range.Item1; i < range.Item2; i++)
-                            ObserveIndexed(assets, i, byPath, byGuid, current, entries, froms, scratch);
-                        return scratch;
-                    },
-                    scratch => scratch.Dispose());
+                var a = assets[i];
+                byPath.TryGetValue(a.Path, out var before);
+                Entry from = null;
+                if (before == null && a.Guid.Length > 0 && byGuid.TryGetValue(a.Guid, out var other) && !current.Contains(other.Path))
+                    from = other;
+                if (froms != null) froms[i] = from;
+                knownForAsset[i] = before ?? from;
             }
-            else
-            {
-                using var scratch = new HashScratch();
-                for (int i = 0; i < count; i++)
-                    ObserveIndexed(assets, i, byPath, byGuid, current, entries, froms, scratch);
-            }
+            var entries = ObserveBatch(assets, knownForAsset);
             now = new List<Entry>(count);
             bool exact = old != null && old.Count == count;
             for (int i = 0; i < count; i++)
@@ -567,23 +608,142 @@ namespace UnityEditor
             return changes;
         }
 
-        static void ObserveIndexed(
-            IReadOnlyList<Asset> assets,
-            int index,
-            Dictionary<string, Entry> byPath,
-            Dictionary<string, Entry> byGuid,
-            HashSet<string> current,
-            Entry[] entries,
-            Entry[] froms,
-            HashScratch scratch)
+        static Entry ObserveSingle(Asset a, Entry known)
         {
-            var a = assets[index];
-            byPath.TryGetValue(a.Path, out var before);
-            Entry from = null;
-            if (before == null && a.Guid.Length > 0 && byGuid.TryGetValue(a.Guid, out var other) && !current.Contains(other.Path))
-                from = other;
-            if (froms != null) froms[index] = from;
-            entries[index] = Observe(a, before ?? from, scratch);
+            if (Native.HasCallBinary)
+                return ObserveBatch(new[] { a }, new[] { known })[0];
+            return Observe(a, known);
+        }
+
+        static Entry[] ObserveBatch(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns)
+        {
+            int count = assets.Count;
+            if (count == 0) return Array.Empty<Entry>();
+            if (Native.HasCallBinary && TryObserveBatchNative(assets, knowns, out var nativeEntries))
+                return nativeEntries;
+            var entries = new Entry[count];
+            if (count >= 64 && Environment.ProcessorCount > 1)
+            {
+                int workers = Math.Min(Environment.ProcessorCount, 16);
+                int rangeSize = Math.Clamp(count / (workers * 16), 16, 256);
+                Parallel.ForEach(
+                    Partitioner.Create(0, count, rangeSize),
+                    new ParallelOptions { MaxDegreeOfParallelism = workers },
+                    () => new HashScratch(),
+                    (range, _, scratch) =>
+                    {
+                        for (int i = range.Item1; i < range.Item2; i++)
+                            entries[i] = Observe(assets[i], knowns[i], scratch);
+                        return scratch;
+                    },
+                    scratch => scratch.Dispose());
+            }
+            else
+            {
+                using var scratch = new HashScratch();
+                for (int i = 0; i < count; i++)
+                    entries[i] = Observe(assets[i], knowns[i], scratch);
+            }
+            return entries;
+        }
+
+        static bool TryObserveBatchNative(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns, out Entry[] entries)
+        {
+            const int respEntryBytes = 1 + 8 + 8 + 32;
+            int count = assets.Count;
+            int itemCount = count * 2;
+            byte[] resp;
+            try
+            {
+                int totalBytes = 4;
+                var utf8Paths = new byte[itemCount][];
+                for (int i = 0; i < count; i++)
+                {
+                    var file = assets[i].File;
+                    byte[] fBytes = string.IsNullOrEmpty(file) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(file);
+                    byte[] mBytes = string.IsNullOrEmpty(file) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(file + ".meta");
+                    utf8Paths[i * 2] = fBytes;
+                    utf8Paths[i * 2 + 1] = mBytes;
+                    totalBytes += (4 + fBytes.Length + 1 + 8 + 8) + (4 + mBytes.Length + 1 + 8 + 8);
+                }
+                var req = new byte[totalBytes];
+                BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(0, 4), (uint)itemCount);
+                int pos = 4;
+                for (int i = 0; i < count; i++)
+                {
+                    var k = knowns[i];
+                    WriteNativeStatRequest(req, ref pos, utf8Paths[i * 2],
+                        k != null && k.Hash.Kind == ContentHashKind.Blake3, k?.Size ?? -1, k?.Time ?? 0);
+                    WriteNativeStatRequest(req, ref pos, utf8Paths[i * 2 + 1],
+                        k != null && k.MetaHash.Kind == ContentHashKind.Blake3, k?.MetaSize ?? -1, k?.MetaTime ?? 0);
+                }
+                Native.CallBinary("project-imports-stat", "{}", req, out resp);
+            }
+            catch (Exception)
+            {
+                entries = null;
+                return false;
+            }
+            if (resp == null || resp.Length != itemCount * respEntryBytes)
+            {
+                entries = null;
+                return false;
+            }
+            entries = new Entry[count];
+            var span = resp.AsSpan();
+            for (int i = 0; i < count; i++)
+            {
+                var a = assets[i];
+                var k = knowns[i];
+                ReadNativeStatResponse(span.Slice((i * 2) * respEntryBytes, respEntryBytes),
+                    k?.Hash ?? ContentHash.Empty, out var size, out var time, out var hash);
+                ReadNativeStatResponse(span.Slice((i * 2 + 1) * respEntryBytes, respEntryBytes),
+                    k?.MetaHash ?? ContentHash.Empty, out var metaSize, out var metaTime, out var metaHash);
+                entries[i] = new Entry
+                {
+                    Path = a.Path,
+                    Guid = a.Guid,
+                    Size = size,
+                    Time = time,
+                    Hash = hash,
+                    MetaSize = metaSize,
+                    MetaTime = metaTime,
+                    MetaHash = metaHash,
+                };
+            }
+            return true;
+        }
+
+        static void WriteNativeStatRequest(byte[] req, ref int pos, byte[] pathUtf8, bool hasKnownBlake3, long knownSize, long knownTime)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(pos, 4), (uint)pathUtf8.Length);
+            pos += 4;
+            if (pathUtf8.Length > 0)
+            {
+                pathUtf8.CopyTo(req, pos);
+                pos += pathUtf8.Length;
+            }
+            req[pos++] = hasKnownBlake3 ? (byte)1 : (byte)0;
+            BinaryPrimitives.WriteInt64LittleEndian(req.AsSpan(pos, 8), knownSize);
+            pos += 8;
+            BinaryPrimitives.WriteInt64LittleEndian(req.AsSpan(pos, 8), knownTime);
+            pos += 8;
+        }
+
+        static void ReadNativeStatResponse(ReadOnlySpan<byte> rec, ContentHash knownHash, out long size, out long time, out ContentHash hash)
+        {
+            byte status = rec[0];
+            size = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(1, 8));
+            time = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(9, 8));
+            hash = status switch
+            {
+                0 => ContentHash.Empty,
+                1 => ContentHash.Folder,
+                2 => knownHash,
+                3 => ContentHash.FromBlake3(rec.Slice(17, 32)),
+                4 => ContentHash.Unreadable,
+                _ => ContentHash.Empty,
+            };
         }
 
         sealed class HashScratch : IDisposable
@@ -1029,6 +1189,11 @@ namespace UnityEditor
                     hash = ContentHash.FromSha256(data.Slice(pos, 32));
                     pos += 32;
                     return true;
+                case ContentHashKind.Blake3:
+                    if (data.Length - pos < 32) return false;
+                    hash = ContentHash.FromBlake3(data.Slice(pos, 32));
+                    pos += 32;
+                    return true;
                 case ContentHashKind.Other:
                     if (!TryReadUtf8String(data, ref pos, out var text)) return false;
                     hash = new ContentHash(text);
@@ -1276,7 +1441,7 @@ namespace UnityEditor
             internal void WriteContentHash(ContentHash hash, Span<byte> scratch32)
             {
                 WriteByte((byte)hash.Kind);
-                if (hash.Kind == ContentHashKind.Sha256)
+                if (hash.Kind == ContentHashKind.Sha256 || hash.Kind == ContentHashKind.Blake3)
                 {
                     Ensure(32);
                     hash.WriteSha256(m_Buffer.AsSpan(m_Pos, 32));

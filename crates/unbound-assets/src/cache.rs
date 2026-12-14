@@ -61,9 +61,21 @@ struct Index {
     files: HashMap<String, FileStamp>,
 }
 
+/// Number of hash-index shards to avoid cross-thread `RwLock` contention during parallel prewarm.
+const INDEX_SHARDS: usize = 64;
+
+fn shard_index(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (INDEX_SHARDS - 1)
+}
+
 pub struct AssetCache {
     dir: PathBuf,
-    index: RwLock<Index>,
+    shards: Box<[RwLock<HashMap<String, FileStamp>>]>,
     dirty: AtomicBool,
     dirty_updates: AtomicUsize,
     /// Settings an asset imports with in this session in place of its `.meta`'s (what the
@@ -75,17 +87,26 @@ impl AssetCache {
     /// A cache rooted at `dir` (created on first write). Loads the file index if there is one.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        let index = fs::read(dir.join("index.bin"))
+        let loaded = fs::read(dir.join("index.bin"))
             .ok()
             .and_then(|bytes| postcard::from_bytes::<Index>(&bytes).ok())
             .filter(|index| index.version == INDEX_VERSION)
-            .unwrap_or_else(|| Index {
-                version: INDEX_VERSION,
-                files: HashMap::new(),
-            });
+            .map(|index| index.files)
+            .unwrap_or_default();
+        let mut buckets: Vec<HashMap<String, FileStamp>> =
+            (0..INDEX_SHARDS).map(|_| HashMap::new()).collect();
+        for (path, stamp) in loaded {
+            let s = shard_index(&path);
+            buckets[s].insert(path, stamp);
+        }
+        let shards = buckets
+            .into_iter()
+            .map(RwLock::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             dir,
-            index: RwLock::new(index),
+            shards,
             dirty: AtomicBool::new(false),
             dirty_updates: AtomicUsize::new(0),
             settings: Mutex::new(HashMap::new()),
@@ -471,25 +492,18 @@ impl AssetCache {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let size = stat.len();
-        if mtime_ns != 0 {
-            let index = self.index.read().unwrap();
-            let hit = match path.to_str() {
-                Some(s) => index.files.get(s),
-                None => index.files.get(path.to_string_lossy().as_ref()),
-            };
-            if let Some(stamp) = hit
-                && stamp.mtime_ns == mtime_ns
-                && stamp.size == size
-            {
-                return Ok((stamp.hash, None));
-            }
+        if mtime_ns != 0
+            && let Some(hash) = self.cached_hash(path, mtime_ns, size)
+        {
+            return Ok((hash, None));
         }
         let bytes = fs::read(path)?;
         let hash = *blake3::hash(&bytes).as_bytes();
         // A file rewritten between the stat and the read gets a fresh stat next time.
         if bytes.len() as u64 == size {
             let name = path.to_string_lossy().into_owned();
-            self.index.write().unwrap().files.insert(
+            let shard = shard_index(&name);
+            self.shards[shard].write().unwrap().insert(
                 name,
                 FileStamp {
                     mtime_ns,
@@ -501,6 +515,58 @@ impl AssetCache {
             self.dirty_updates.fetch_add(1, Ordering::Relaxed);
         }
         Ok((hash, Some(bytes)))
+    }
+
+    /// Returns a cached BLAKE3 hash for `path` if the index holds a matching `(mtime_ns, size)`.
+    pub fn cached_hash(&self, path: &Path, mtime_ns: u128, size: u64) -> Option<[u8; 32]> {
+        if mtime_ns == 0 {
+            return None;
+        }
+        let key: std::borrow::Cow<'_, str> = match path.to_str() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => path.to_string_lossy(),
+        };
+        let shard = shard_index(key.as_ref());
+        let map = self.shards[shard].read().unwrap();
+        let stamp = map.get(key.as_ref())?;
+        (stamp.mtime_ns == mtime_ns && stamp.size == size).then_some(stamp.hash)
+    }
+
+    /// Batch-inserts freshly computed `(path, mtime_ns, size, blake3_hash)` entries into the index.
+    pub fn record_hashes(&self, stamps: impl IntoIterator<Item = (String, u128, u64, [u8; 32])>) {
+        let mut grouped: Vec<Vec<(String, FileStamp)>> =
+            (0..INDEX_SHARDS).map(|_| Vec::new()).collect();
+        let mut added = 0usize;
+        for (path, mtime_ns, size, hash) in stamps {
+            if mtime_ns == 0 {
+                continue;
+            }
+            let s = shard_index(&path);
+            grouped[s].push((
+                path,
+                FileStamp {
+                    mtime_ns,
+                    size,
+                    hash,
+                },
+            ));
+            added += 1;
+        }
+        if added == 0 {
+            return;
+        }
+        for (s, batch) in grouped.into_iter().enumerate() {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut map = self.shards[s].write().unwrap();
+            map.reserve(batch.len());
+            for (path, stamp) in batch {
+                map.insert(path, stamp);
+            }
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+        self.dirty_updates.fetch_add(added, Ordering::Relaxed);
     }
 
     /// Returns the blake3 content hash of `path`, reusing the `(mtime, size)` fast path in the
@@ -635,10 +701,10 @@ impl AssetCache {
                 version: INDEX_VERSION,
                 files: HashMap::new(),
             });
-        {
-            let index = self.index.read().unwrap();
-            merged.files.reserve(index.files.len());
-            for (path, stamp) in &index.files {
+        for shard in self.shards.iter() {
+            let map = shard.read().unwrap();
+            merged.files.reserve(map.len());
+            for (path, stamp) in map.iter() {
                 match merged.files.get(path) {
                     Some(existing) if existing.mtime_ns > stamp.mtime_ns => {}
                     _ => {
@@ -824,7 +890,7 @@ mod tests {
 
         // A new process: the index and the entry are reused.
         let cache = AssetCache::new(&cache_dir);
-        assert_eq!(cache.index.read().unwrap().files.len(), 2);
+        assert_eq!(cache.index_snapshot().len(), 2);
         let (_, outcome) = cache
             .get_or_import_traced(&importer, &source, &meta)
             .unwrap();
@@ -1359,11 +1425,11 @@ mod tests {
         // Both a and b stamps must survive in index.bin (runtime.save must not clobber prewarm).
         let reloaded = AssetCache::new(&cache_dir);
         {
-            let index = reloaded.index.read().unwrap();
-            assert!(index.files.contains_key(a_src.to_string_lossy().as_ref()));
-            assert!(index.files.contains_key(a_meta.to_string_lossy().as_ref()));
-            assert!(index.files.contains_key(b_src.to_string_lossy().as_ref()));
-            assert!(index.files.contains_key(b_meta.to_string_lossy().as_ref()));
+            let files = reloaded.index_snapshot();
+            assert!(files.contains_key(a_src.to_string_lossy().as_ref()));
+            assert!(files.contains_key(a_meta.to_string_lossy().as_ref()));
+            assert!(files.contains_key(b_src.to_string_lossy().as_ref()));
+            assert!(files.contains_key(b_meta.to_string_lossy().as_ref()));
         }
 
         // Monotonic stamp preservation: saving an older stamp for a_src must not overwrite a newer
@@ -1373,20 +1439,19 @@ mod tests {
             size: 99,
             hash: [7u8; 32],
         };
-        reloaded
-            .index
-            .write()
-            .unwrap()
-            .files
-            .insert(a_src.to_string_lossy().into_owned(), newer_stamp);
-        reloaded.dirty.store(true, Ordering::Relaxed);
+        reloaded.record_hashes([(
+            a_src.to_string_lossy().into_owned(),
+            newer_stamp.mtime_ns,
+            newer_stamp.size,
+            newer_stamp.hash,
+        )]);
         reloaded.save().unwrap();
 
         prewarm.dirty.store(true, Ordering::Relaxed);
         prewarm.save().unwrap();
 
         let check = AssetCache::new(&cache_dir);
-        let kept = check.index.read().unwrap().files[a_src.to_string_lossy().as_ref()];
+        let kept = check.index_snapshot()[a_src.to_string_lossy().as_ref()];
         assert_eq!(kept.mtime_ns, newer_stamp.mtime_ns);
         assert_eq!(kept.hash, newer_stamp.hash);
 
@@ -1424,20 +1489,32 @@ mod tests {
         });
 
         let reloaded = AssetCache::new(&cache_dir);
-        let index = reloaded.index.read().unwrap();
+        let index = reloaded.index_snapshot();
         for (src, meta) in &files {
             assert!(
-                index.files.contains_key(src.to_string_lossy().as_ref()),
+                index.contains_key(src.to_string_lossy().as_ref()),
                 "missing source stamp for {}",
                 src.display()
             );
             assert!(
-                index.files.contains_key(meta.to_string_lossy().as_ref()),
+                index.contains_key(meta.to_string_lossy().as_ref()),
                 "missing meta stamp for {}",
                 meta.display()
             );
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    impl AssetCache {
+        fn index_snapshot(&self) -> HashMap<String, FileStamp> {
+            let mut out = HashMap::new();
+            for shard in self.shards.iter() {
+                for (k, v) in shard.read().unwrap().iter() {
+                    out.insert(k.clone(), *v);
+                }
+            }
+            out
+        }
     }
 }

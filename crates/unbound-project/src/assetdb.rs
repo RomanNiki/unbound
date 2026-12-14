@@ -904,14 +904,14 @@ pub fn changes(
             metas.push((path, entry.into_path(), file));
         }
     }
-    let changed = metas
+    let results: Vec<(Option<String>, Option<PathBuf>)> = metas
         .into_par_iter()
-        .filter_map(|(path, meta, file)| {
+        .map(|(path, meta, file)| {
             if !file.exists() {
-                return None;
+                return (None, None);
             }
             if db.meta_stamp_unchanged(&path, &meta) {
-                return None;
+                return (None, Some(file));
             }
             let header = read_meta_header(&meta);
             let same = db.by_path(&path).is_some_and(|known| {
@@ -923,14 +923,29 @@ pub fn changes(
                     && known.info == header.info
                     && known.path == path
             });
-            (!same).then_some(path)
+            ((!same).then_some(path), Some(file))
         })
         .collect();
-    let gone = db
+    let mut changed = Vec::new();
+    let mut seen_existing = std::collections::HashSet::with_capacity(results.len());
+    for (chg, existing) in results {
+        if let Some(p) = chg {
+            changed.push(p);
+        }
+        if let Some(f) = existing {
+            seen_existing.insert(f);
+        }
+    }
+    let candidates: Vec<&Asset> = db
         .iter()
         .filter(|asset| {
-            roots.iter().any(|root| asset.file.starts_with(root.dir)) && !asset.file.exists()
+            roots.iter().any(|root| asset.file.starts_with(root.dir))
+                && !seen_existing.contains(&asset.file)
         })
+        .collect();
+    let gone = candidates
+        .into_par_iter()
+        .filter(|asset| !asset.file.exists())
         .cloned()
         .collect();
     (changed, gone)

@@ -583,7 +583,20 @@ namespace UnityEngine.Tests
                     MetaTime = long.MinValue,
                     MetaHash = ProjectImports.ContentHash.Unreadable,
                 },
+                new ProjectImports.Entry
+                {
+                    Path = "Packages/com.example.pkg/blake3-hashed.asset",
+                    Guid = "33333333333333333333333333333333",
+                    Size = 4096,
+                    Time = 638600000123456789L,
+                    Hash = ProjectImports.ContentHash.FromBlake3(shaA),
+                    MetaSize = 128,
+                    MetaTime = 638600000999999999L,
+                    MetaHash = ProjectImports.ContentHash.FromBlake3(shaB),
+                },
             };
+
+            Assert.NotEqual(ProjectImports.ContentHash.FromSha256(shaA), ProjectImports.ContentHash.FromBlake3(shaA));
 
             ProjectImports.Save(Record, expected);
             var loaded = ProjectImports.Load(Record);

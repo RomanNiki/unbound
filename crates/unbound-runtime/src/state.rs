@@ -1801,6 +1801,10 @@ pub(crate) fn dispatch_binary(
             Ok(("{}".to_string(), curves))
         }
         "bundle-open" => open_bundle_binary(request, blob).map(|json| (json, Vec::new())),
+        "project-imports-stat" => {
+            let out = project_imports_stat_binary(blob)?;
+            Ok(("{}".to_string(), out))
+        }
         other => anyhow::bail!("unknown binary method `{other}`"),
     }
 }
@@ -8118,6 +8122,181 @@ fn decode_bundle_base64(text: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// Binary `project-imports-stat` (`Native.CallBinary`): parallel file `stat` + SIMD BLAKE3
+/// content hashing for `UnityEditor.ProjectImports`, avoiding managed `FileInfo`/`SHA256` overhead
+/// and warming [`unbound_assets::AssetCache`] with the freshly computed BLAKE3 stamps.
+///
+/// Request blob layout (little-endian):
+/// - `count: u32`
+/// - Repeated `count` times: `path_len: u32`, `path_utf8: [u8; path_len]`,
+///   `has_known_blake3: u8`, `known_size: i64`, `known_ticks: i64`
+///
+/// Response blob layout (little-endian, fixed 49 bytes per entry):
+/// - `status: u8` (`0`=Missing, `1`=Folder, `2`=Unchanged, `3`=Blake3, `4`=Unreadable)
+/// - `size: i64`, `ticks: i64`, `hash: [u8; 32]`
+fn project_imports_stat_binary(blob: &[u8]) -> Result<Vec<u8>> {
+    let cache = STATE.get().map(|s| &s.imports);
+    project_imports_stat_binary_with_cache(blob, cache)
+}
+
+fn system_time_to_dotnet_ticks(time: std::time::SystemTime) -> (i64, u128) {
+    const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+    const TICKS_PER_SEC: i64 = 10_000_000;
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => {
+            let ticks = UNIX_EPOCH_TICKS
+                .saturating_add((d.as_secs() as i64).saturating_mul(TICKS_PER_SEC))
+                .saturating_add((d.subsec_nanos() / 100) as i64);
+            (ticks, d.as_nanos())
+        }
+        Err(err) => {
+            let d = err.duration();
+            let sub_ticks = (d.subsec_nanos() as i64 + 99) / 100;
+            let ticks = UNIX_EPOCH_TICKS
+                .saturating_sub((d.as_secs() as i64).saturating_mul(TICKS_PER_SEC))
+                .saturating_sub(sub_ticks);
+            (ticks, 0)
+        }
+    }
+}
+
+fn hash_file_blake3(path: &std::path::Path, size: u64) -> std::io::Result<[u8; 32]> {
+    const SMALL_READ_LIMIT: u64 = 256 * 1024;
+    if size <= SMALL_READ_LIMIT {
+        let bytes = std::fs::read(path)?;
+        return Ok(*blake3::hash(&bytes).as_bytes());
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn project_imports_stat_binary_with_cache(
+    blob: &[u8],
+    cache: Option<&unbound_assets::AssetCache>,
+) -> Result<Vec<u8>> {
+    use rayon::prelude::*;
+
+    const RESP_ENTRY_BYTES: usize = 1 + 8 + 8 + 32;
+    const STATUS_MISSING: u8 = 0;
+    const STATUS_FOLDER: u8 = 1;
+    const STATUS_UNCHANGED: u8 = 2;
+    const STATUS_BLAKE3: u8 = 3;
+    const STATUS_UNREADABLE: u8 = 4;
+
+    if blob.len() < 4 {
+        anyhow::bail!("project-imports-stat blob truncated (missing count)");
+    }
+    let count = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    struct Item<'a> {
+        path: &'a str,
+        has_known: bool,
+        known_size: i64,
+        known_ticks: i64,
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        if blob.len().saturating_sub(pos) < 4 {
+            anyhow::bail!("project-imports-stat blob truncated (path_len)");
+        }
+        let path_len = u32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if blob.len().saturating_sub(pos) < path_len + 1 + 8 + 8 {
+            anyhow::bail!("project-imports-stat blob truncated (entry body)");
+        }
+        let path = std::str::from_utf8(&blob[pos..pos + path_len])
+            .context("project-imports-stat path is not UTF-8")?;
+        pos += path_len;
+        let has_known = blob[pos] != 0;
+        pos += 1;
+        let known_size = i64::from_le_bytes(blob[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let known_ticks = i64::from_le_bytes(blob[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        items.push(Item {
+            path,
+            has_known,
+            known_size,
+            known_ticks,
+        });
+    }
+
+    let stat_one = |item: &Item<'_>| -> (
+        u8,
+        i64,
+        i64,
+        [u8; 32],
+        Option<(String, u128, u64, [u8; 32])>,
+    ) {
+        if item.path.is_empty() {
+            return (STATUS_MISSING, -1, 0, [0u8; 32], None);
+        }
+        let path = std::path::Path::new(item.path);
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => return (STATUS_MISSING, -1, 0, [0u8; 32], None),
+        };
+        if meta.is_dir() {
+            return (STATUS_FOLDER, 0, 0, [0u8; 32], None);
+        }
+        let size_u64 = meta.len();
+        let size = size_u64 as i64;
+        let (ticks, mtime_ns) = meta
+            .modified()
+            .map(system_time_to_dotnet_ticks)
+            .unwrap_or((0, 0));
+        if item.has_known && item.known_size == size && item.known_ticks == ticks {
+            return (STATUS_UNCHANGED, size, ticks, [0u8; 32], None);
+        }
+        if let Some(c) = cache
+            && let Some(hash) = c.cached_hash(path, mtime_ns, size_u64)
+        {
+            return (STATUS_BLAKE3, size, ticks, hash, None);
+        }
+        match hash_file_blake3(path, size_u64) {
+            Ok(hash) => {
+                let record = (cache.is_some() && mtime_ns != 0)
+                    .then(|| (item.path.to_string(), mtime_ns, size_u64, hash));
+                (STATUS_BLAKE3, size, ticks, hash, record)
+            }
+            Err(_) => (STATUS_UNREADABLE, size, ticks, [0u8; 32], None),
+        }
+    };
+
+    let results: Vec<_> = if items.len() >= 32 {
+        items.par_iter().map(stat_one).collect()
+    } else {
+        items.iter().map(stat_one).collect()
+    };
+
+    let mut out = Vec::with_capacity(results.len() * RESP_ENTRY_BYTES);
+    let mut to_record = Vec::new();
+    for (status, size, ticks, hash, record) in results {
+        out.push(status);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&ticks.to_le_bytes());
+        out.extend_from_slice(&hash);
+        if let Some(r) = record {
+            to_record.push(r);
+        }
+    }
+    if let Some(c) = cache
+        && !to_record.is_empty()
+    {
+        c.record_hashes(to_record);
+    }
+    Ok(out)
+}
+
 /// Binary `bundle-open` (`Native.CallBinary`): raw archive bytes arrive directly in `blob`,
 /// avoiding Base64 encoding/decoding and giant JSON payloads on `LoadFromMemory`/`LoadFromStream`.
 fn open_bundle_binary(request: &str, blob: &[u8]) -> Result<String> {
@@ -11310,5 +11489,100 @@ mod tests {
         let (guid_path, guid_val) = super::resolve_document_key(&db, &guid.to_string()).unwrap();
         assert_eq!(guid_path, PathBuf::from("/proj/Assets/Scenes/Main.unity"));
         assert_eq!(guid_val, Some(guid));
+    }
+
+    #[test]
+    fn project_imports_stat_binary_hashes_caches_and_shortcuts_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-o086-stat-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = dir.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let small = dir.join("small.txt");
+        let large = dir.join("large.bin");
+        let missing = dir.join("missing.txt");
+        std::fs::write(&small, b"hello blake3").unwrap();
+        let large_bytes = vec![0x5Au8; 300 * 1024];
+        std::fs::write(&large, &large_bytes).unwrap();
+        let cache = unbound_assets::AssetCache::new(dir.join("Cache"));
+
+        let encode = |entries: &[(&str, bool, i64, i64)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for &(p, has, sz, ticks) in entries {
+                buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                buf.extend_from_slice(p.as_bytes());
+                buf.push(u8::from(has));
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&ticks.to_le_bytes());
+            }
+            buf
+        };
+
+        let small_s = small.to_string_lossy().into_owned();
+        let large_s = large.to_string_lossy().into_owned();
+        let sub_s = sub.to_string_lossy().into_owned();
+        let missing_s = missing.to_string_lossy().into_owned();
+        let req = encode(&[
+            (&small_s, false, -1, 0),
+            (&large_s, false, -1, 0),
+            (&sub_s, false, -1, 0),
+            (&missing_s, false, -1, 0),
+            ("", false, -1, 0),
+        ]);
+        let resp = super::project_imports_stat_binary_with_cache(&req, Some(&cache)).unwrap();
+        assert_eq!(resp.len(), 5 * 49);
+
+        let parse = |idx: usize| -> (u8, i64, i64, [u8; 32]) {
+            let s = &resp[idx * 49..(idx + 1) * 49];
+            (
+                s[0],
+                i64::from_le_bytes(s[1..9].try_into().unwrap()),
+                i64::from_le_bytes(s[9..17].try_into().unwrap()),
+                s[17..49].try_into().unwrap(),
+            )
+        };
+        let (st0, sz0, t0, h0) = parse(0);
+        assert_eq!(st0, 3);
+        assert_eq!(sz0, 12);
+        assert_eq!(h0, *blake3::hash(b"hello blake3").as_bytes());
+        let (st1, sz1, _t1, h1) = parse(1);
+        assert_eq!(st1, 3);
+        assert_eq!(sz1, large_bytes.len() as i64);
+        assert_eq!(h1, *blake3::hash(&large_bytes).as_bytes());
+        assert_eq!(parse(2).0, 1); // Folder
+        assert_eq!(parse(3).0, 0); // Missing
+        assert_eq!(parse(4).0, 0); // Empty path
+
+        // Cache was warmed with the BLAKE3 hash of `small`.
+        let small_meta = std::fs::metadata(&small).unwrap();
+        let mtime_ns = small_meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        assert_eq!(cache.cached_hash(&small, mtime_ns, 12), Some(h0));
+
+        // Second call with matching (size, ticks) returns Unchanged (2).
+        let req2 = encode(&[(&small_s, true, sz0, t0)]);
+        let resp2 = super::project_imports_stat_binary_with_cache(&req2, Some(&cache)).unwrap();
+        assert_eq!(resp2[0], 2);
+
+        // Modified content produces a new BLAKE3 hash even if known flag is set.
+        std::fs::write(&small, b"changed content!").unwrap();
+        let req3 = encode(&[(&small_s, true, sz0, t0)]);
+        let resp3 = super::project_imports_stat_binary_with_cache(&req3, Some(&cache)).unwrap();
+        assert_eq!(resp3[0], 3);
+        assert_eq!(
+            &resp3[17..49],
+            blake3::hash(b"changed content!").as_bytes().as_slice()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
