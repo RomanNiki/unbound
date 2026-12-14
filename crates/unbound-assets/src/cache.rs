@@ -355,22 +355,54 @@ impl AssetCache {
         };
         let mut inputs = blake3::Hasher::new();
         inputs.update(&source_hash);
-        for dependency in importer.dependencies(source)? {
-            let name = dependency.to_string_lossy();
-            inputs.update(&(name.len() as u64).to_le_bytes());
-            inputs.update(name.as_bytes());
-            match self.content_hash(&dependency) {
-                Ok((hash, _)) => {
-                    inputs.update(&[1]);
-                    inputs.update(&hash);
+        let deps = importer.dependencies(source)?;
+        if deps.len() >= 16 {
+            use rayon::prelude::*;
+            let hashed: Vec<Result<Option<[u8; 32]>>> = deps
+                .par_iter()
+                .map(|dependency| match self.content_hash(dependency) {
+                    Ok((hash, _)) => Ok(Some(hash)),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(e.context(format!("reading {}", dependency.display()))),
+                })
+                .collect();
+            for (dependency, result) in deps.iter().zip(hashed) {
+                let name = dependency.to_string_lossy();
+                inputs.update(&(name.len() as u64).to_le_bytes());
+                inputs.update(name.as_bytes());
+                match result? {
+                    Some(hash) => {
+                        inputs.update(&[1]);
+                        inputs.update(&hash);
+                    }
+                    None => {
+                        inputs.update(&[0]);
+                    }
                 }
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    inputs.update(&[0]);
+            }
+        } else {
+            for dependency in deps {
+                let name = dependency.to_string_lossy();
+                inputs.update(&(name.len() as u64).to_le_bytes());
+                inputs.update(name.as_bytes());
+                match self.content_hash(&dependency) {
+                    Ok((hash, _)) => {
+                        inputs.update(&[1]);
+                        inputs.update(&hash);
+                    }
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        inputs.update(&[0]);
+                    }
+                    Err(e) => return Err(e.context(format!("reading {}", dependency.display()))),
                 }
-                Err(e) => return Err(e.context(format!("reading {}", dependency.display()))),
             }
         }
         let tool = importer.source_key(source)?;
@@ -622,6 +654,9 @@ impl AssetCache {
             unbound_source_identity::ASSET_IMPORTERS,
         );
         let path = self.entry_path(kind, &key);
+        if path.is_file() {
+            return Ok(key);
+        }
         let bytes = encode_payload(&[], &payload)?;
         drop(payload);
         self.write_atomic(&path, &bytes)?;

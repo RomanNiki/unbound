@@ -157,6 +157,69 @@ impl Layout {
             if texels.len() < tw * th * 4 {
                 continue;
             }
+            // Fast path: unrotated sprite whose mask lies completely within both page and source
+            // texture copies contiguous 1-bit runs via slice `copy_from_slice` and `fill(true)`.
+            if p.rotation == rotation::NONE
+                && p.x >= 0
+                && p.y >= 0
+                && (p.x + mask.w) as usize <= w
+                && (p.y + mask.h) as usize <= h
+                && p.origin[0] >= 0
+                && p.origin[1] >= 0
+                && (p.origin[0] + mask.w) as usize <= tw
+                && (p.origin[1] + mask.h) as usize <= th
+            {
+                let px0 = p.x as usize;
+                let py0 = p.y as usize;
+                let ox0 = p.origin[0] as usize;
+                let oy0 = p.origin[1] as usize;
+                let mw = mask.w as usize;
+                for row in 0..mask.h {
+                    let row_words = mask.row(row);
+                    let dy_base = (py0 + row as usize) * w + px0;
+                    let sy_base = (oy0 + row as usize) * tw + ox0;
+                    let mut col = 0usize;
+                    while col < mw {
+                        let w_idx = col / 64;
+                        let bit = col % 64;
+                        let mut word = row_words[w_idx] >> bit;
+                        if word == 0 {
+                            col = (w_idx + 1) * 64;
+                            continue;
+                        }
+                        let skip = word.trailing_zeros() as usize;
+                        col += skip;
+                        if col >= mw {
+                            break;
+                        }
+                        let run_start = col;
+                        word >>= skip;
+                        let mut run_len = word.trailing_ones() as usize;
+                        col += run_len;
+                        // Extend contiguous 1-bit run across full 64-bit words.
+                        while col < mw && col % 64 == 0 {
+                            let next_word = row_words[col / 64];
+                            if next_word == u64::MAX {
+                                col += 64;
+                                run_len += 64;
+                            } else {
+                                let more = next_word.trailing_ones() as usize;
+                                run_len += more;
+                                break;
+                            }
+                        }
+                        let run_end = (run_start + run_len).min(mw);
+                        let count = run_end - run_start;
+                        let d0 = dy_base + run_start;
+                        let s0 = sy_base + run_start;
+                        solid[d0..d0 + count].fill(true);
+                        out[d0 * 4..(d0 + count) * 4]
+                            .copy_from_slice(&texels[s0 * 4..(s0 + count) * 4]);
+                        col = run_end;
+                    }
+                }
+                continue;
+            }
             for row in 0..mask.h {
                 for col in 0..mask.w {
                     if !mask.get(col, row) {
@@ -622,25 +685,54 @@ impl Bits {
         &self.data[y as usize * self.words..(y as usize + 1) * self.words]
     }
 
-    /// Bits `start..start + 64` of row `y` (zero beyond the grid).
-    fn window(&self, y: i32, start: i32) -> u64 {
+    fn row_mut(&mut self, y: i32) -> &mut [u64] {
+        let start = y as usize * self.words;
+        &mut self.data[start..start + self.words]
+    }
+
+    /// Sets every bit in `x0..=x1` on row `y` at word granularity.
+    fn set_span(&mut self, y: i32, x0: i32, x1: i32) {
+        if x0 > x1 {
+            return;
+        }
+        let (x0, x1) = (x0 as usize, x1 as usize);
+        let w0 = x0 / 64;
+        let w1 = x1 / 64;
+        let b0 = x0 % 64;
+        let b1 = x1 % 64;
+        let row = self.row_mut(y);
+        if w0 == w1 {
+            let count = b1 - b0 + 1;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << b0
+            };
+            row[w0] |= mask;
+        } else {
+            row[w0] |= u64::MAX << b0;
+            for slot in &mut row[w0 + 1..w1] {
+                *slot = u64::MAX;
+            }
+            let end_mask = if b1 == 63 {
+                u64::MAX
+            } else {
+                (1u64 << (b1 + 1)) - 1
+            };
+            row[w1] |= end_mask;
+        }
+    }
+
+    /// Bits `start..start + 64` of row `y` when `start = word * 64 + bit` (`bit < 64`).
+    /// Assumes no bits at or beyond `self.w` are set in `self.data`.
+    #[inline(always)]
+    fn window_word(&self, y: i32, word: usize, bit: u32) -> u64 {
         let row = self.row(y);
-        let (word, bit) = (start as usize / 64, start as u32 % 64);
         let low = row.get(word).copied().unwrap_or(0) >> bit;
-        let high = if bit == 0 {
-            0
+        if bit == 0 {
+            low
         } else {
-            row.get(word + 1).copied().unwrap_or(0) << (64 - bit)
-        };
-        let bits = low | high;
-        // Bits past the row's end are not part of the grid.
-        let remaining = self.w - start;
-        if remaining >= 64 {
-            bits
-        } else if remaining <= 0 {
-            0
-        } else {
-            bits & ((1u64 << remaining) - 1)
+            low | (row.get(word + 1).copied().unwrap_or(0) << (64 - bit))
         }
     }
 
@@ -662,20 +754,45 @@ impl Bits {
             .map(|(i, w)| i as i32 * 64 + w.trailing_zeros() as i32)
     }
 
-    /// This grid mirrored as [`rotation`] says.
+    /// This grid mirrored as [`rotation`] says, using word-level bit reversal and row copies.
     fn rotated(&self, rotation: u8) -> Bits {
         if rotation == rotation::NONE {
             return self.clone();
         }
         let mut out = Bits::new(self.w, self.h);
+        if self.w == 0 || self.h == 0 {
+            return out;
+        }
         let flip_x = matches!(rotation, rotation::FLIP_HORIZONTAL | rotation::ROTATE_180);
         let flip_y = matches!(rotation, rotation::FLIP_VERTICAL | rotation::ROTATE_180);
+        if !flip_x {
+            // Pure vertical flip: copy rows in reverse order.
+            for y in 0..self.h {
+                let ty = self.h - 1 - y;
+                out.row_mut(ty).copy_from_slice(self.row(y));
+            }
+            return out;
+        }
+        let words = self.words;
+        let pad_bits = (words * 64 - self.w as usize) as u32;
         for y in 0..self.h {
-            for x in 0..self.w {
-                if self.get(x, y) {
-                    let tx = if flip_x { self.w - 1 - x } else { x };
-                    let ty = if flip_y { self.h - 1 - y } else { y };
-                    out.set(tx, ty);
+            let ty = if flip_y { self.h - 1 - y } else { y };
+            let src = self.row(y);
+            let dst = out.row_mut(ty);
+            if pad_bits == 0 {
+                for i in 0..words {
+                    dst[i] = src[words - 1 - i].reverse_bits();
+                }
+            } else {
+                let inv = 64 - pad_bits;
+                for i in 0..words {
+                    let lo = src[words - 1 - i].reverse_bits() >> pad_bits;
+                    let hi = if i + 1 < words {
+                        src[words - 2 - i].reverse_bits() << inv
+                    } else {
+                        0
+                    };
+                    dst[i] = lo | hi;
                 }
             }
         }
@@ -683,43 +800,109 @@ impl Bits {
     }
 
     /// This grid `pad` larger, each set bit spread `pad` times to its right, upper-right and
-    /// upper neighbours.
+    /// upper neighbours, computed separably at word granularity in `O(log(pad) * h * words)`.
     fn padded(&self, pad: i32) -> Bits {
+        let pad = pad.max(0);
         let mut out = Bits::new(self.w + pad, self.h + pad);
-        for y in 0..self.h {
-            for x in 0..self.w {
-                if self.get(x, y) {
-                    out.set(x, y);
-                }
-            }
+        if self.w == 0 || self.h == 0 {
+            return out;
         }
-        for pass in 0..pad {
-            let previous = out.clone();
-            for y in 0..self.h + pass {
-                for x in 0..self.w + pass {
-                    if previous.get(x, y) {
-                        out.set(x, y + 1);
-                        out.set(x + 1, y + 1);
-                        out.set(x + 1, y);
+        for y in 0..self.h {
+            let src = self.row(y);
+            out.row_mut(y)[..self.words].copy_from_slice(src);
+        }
+        if pad == 0 {
+            return out;
+        }
+        // Horizontal dilation by `pad` via binary doubling shifts on rows `0..self.h`.
+        let out_words = out.words;
+        let mut cur = 1i32;
+        while cur <= pad {
+            let shift = cur.min(pad + 1 - cur) as usize;
+            let word_shift = shift / 64;
+            let bit_shift = (shift % 64) as u32;
+            for y in 0..self.h {
+                let row = out.row_mut(y);
+                for dst in (word_shift..out_words).rev() {
+                    let src_idx = dst - word_shift;
+                    let mut val = row[src_idx] << bit_shift;
+                    if bit_shift != 0 && src_idx > 0 {
+                        val |= row[src_idx - 1] >> (64 - bit_shift);
                     }
+                    row[dst] |= val;
                 }
             }
+            cur += shift as i32;
+        }
+        // Vertical dilation by `pad` via binary doubling row-ORs.
+        let mut cur_y = 1i32;
+        while cur_y <= pad {
+            let step = cur_y.min(pad + 1 - cur_y);
+            for y in (step..out.h).rev() {
+                let src_start = (y - step) as usize * out_words;
+                let dst_start = y as usize * out_words;
+                for w in 0..out_words {
+                    out.data[dst_start + w] |= out.data[src_start + w];
+                }
+            }
+            cur_y += step;
         }
         out
     }
 }
 
+/// A padded sprite mask with precomputed per-row set-bit bounds for fast overlap checks and burns.
+#[derive(Clone)]
+struct PaddedMask {
+    bits: Bits,
+    row_first: Vec<i32>,
+    row_last: Vec<i32>,
+    min_y: i32,
+    max_y: i32,
+    max_last: i32,
+}
+
+impl PaddedMask {
+    fn from_bits(bits: Bits) -> Self {
+        let h = bits.h as usize;
+        let mut row_first = vec![-1i32; h];
+        let mut row_last = vec![-1i32; h];
+        let mut min_y = bits.h;
+        let mut max_y = -1i32;
+        let mut max_last = -1i32;
+        for y in 0..bits.h {
+            if let (Some(first), Some(last)) = (bits.first_set(y), bits.last_set(y)) {
+                row_first[y as usize] = first;
+                row_last[y as usize] = last;
+                if min_y == bits.h {
+                    min_y = y;
+                }
+                max_y = y;
+                max_last = max_last.max(last);
+            }
+        }
+        Self {
+            bits,
+            row_first,
+            row_last,
+            min_y,
+            max_y,
+            max_last,
+        }
+    }
+}
+
 /// A sprite being placed: its padded mask and the flips tried so far.
 struct Candidate {
-    padded: [Option<Bits>; 4],
+    padded: [Option<PaddedMask>; 4],
     rotation: u8,
 }
 
 impl Candidate {
-    fn variant(&mut self, rotation: u8) -> &Bits {
+    fn variant(&mut self, rotation: u8) -> &PaddedMask {
         if self.padded[rotation as usize].is_none() {
-            let rotated = self.padded[0].as_ref().unwrap().rotated(rotation);
-            self.padded[rotation as usize] = Some(rotated);
+            let rotated = self.padded[0].as_ref().unwrap().bits.rotated(rotation);
+            self.padded[rotation as usize] = Some(PaddedMask::from_bits(rotated));
         }
         self.padded[rotation as usize].as_ref().unwrap()
     }
@@ -734,15 +917,55 @@ struct Page {
 
 /// Whether `mask` at (`x`, `y`) overlaps the page: an occupied bit, or a bit off the page beyond
 /// the padding's overhang.
-fn overlaps(mask: &Bits, page: &Bits, pad: i32, x: i32, y: i32) -> bool {
+fn overlaps(mask: &PaddedMask, page: &Bits, pad: i32, x: i32, y: i32) -> bool {
     if x < 0 || y < 0 {
         return true;
     }
-    for row in 0..mask.h {
-        let py = y + row;
-        let (Some(first), Some(last)) = (mask.first_set(row), mask.last_set(row)) else {
+    if mask.min_y > mask.max_y {
+        return false;
+    }
+    let x_word = x as usize / 64;
+    let x_bit = (x as u32) % 64;
+    // Fast path: every non-empty row lies below `page.h`.
+    if y + mask.max_y < page.h {
+        if x + mask.max_last >= page.w + pad {
+            return true;
+        }
+        let max_col_on_page = page.w - 1 - x;
+        if max_col_on_page < 0 {
+            return false;
+        }
+        for row in mask.min_y..=mask.max_y {
+            let last = mask.row_last[row as usize];
+            if last < 0 {
+                continue;
+            }
+            let first = mask.row_first[row as usize];
+            if first > max_col_on_page {
+                continue;
+            }
+            let py = y + row;
+            let m_row = mask.bits.row(row);
+            let w_start = first as usize / 64;
+            let w_end = last.min(max_col_on_page) as usize / 64;
+            for w_idx in w_start..=w_end {
+                let m_word = m_row[w_idx];
+                if m_word != 0 && (m_word & page.window_word(py, x_word + w_idx, x_bit)) != 0 {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Boundary path: some non-empty rows reach or exceed `page.h`.
+    let max_col_on_page = page.w - 1 - x;
+    for row in mask.min_y..=mask.max_y {
+        let last = mask.row_last[row as usize];
+        if last < 0 {
             continue;
-        };
+        }
+        let first = mask.row_first[row as usize];
+        let py = y + row;
         if py >= page.h {
             // Rows above the page: only bits within the padding band above it are allowed,
             // except those also within the band to its right.
@@ -757,30 +980,91 @@ fn overlaps(mask: &Bits, page: &Bits, pad: i32, x: i32, y: i32) -> bool {
         if x + last >= page.w + pad {
             return true;
         }
-        let mut col = 0;
-        while col < mask.w && x + col < page.w {
-            let bits = mask.window(row, col) & page.window(py, x + col);
-            if bits != 0 {
+        if first > max_col_on_page {
+            continue;
+        }
+        let m_row = mask.bits.row(row);
+        let w_start = first as usize / 64;
+        let w_end = last.min(max_col_on_page) as usize / 64;
+        for w_idx in w_start..=w_end {
+            let m_word = m_row[w_idx];
+            if m_word != 0 && (m_word & page.window_word(py, x_word + w_idx, x_bit)) != 0 {
                 return true;
             }
-            col += 64;
         }
     }
     false
 }
 
-fn burn(page: &mut Page, mask: &Bits, pad: i32, x: i32, y: i32) {
+fn burn(page: &mut Page, mask: &PaddedMask, pad: i32, x: i32, y: i32) {
+    if mask.min_y > mask.max_y {
+        page.used[0] = page.used[0].max(-pad);
+        page.used[1] = page.used[1].max(-pad);
+        return;
+    }
     let (mut max_x, mut max_y) = (0, 0);
-    for row in 0..mask.h {
-        for col in 0..mask.w {
-            if mask.get(col, row) {
-                let (px, py) = (x + col, y + row);
-                if px < page.bits.w && py < page.bits.h {
-                    page.bits.set(px, py);
-                    max_x = max_x.max(px);
-                    max_y = max_y.max(py);
+    let page_w = page.bits.w;
+    let page_h = page.bits.h;
+    let page_words = page.bits.words;
+    let last_page_word = (page_w as usize).saturating_sub(1) / 64;
+    let tail_bits = (page_w as usize) % 64;
+    let last_word_mask = if tail_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << tail_bits) - 1
+    };
+    let x_word = x as usize / 64;
+    let x_bit = (x as u32) % 64;
+    let row_end = mask.max_y.min(page_h - 1 - y);
+    for row in mask.min_y..=row_end {
+        let last = mask.row_last[row as usize];
+        if last < 0 {
+            continue;
+        }
+        let first = mask.row_first[row as usize];
+        if x + first >= page_w {
+            continue;
+        }
+        let py = y + row;
+        let m_row = mask.bits.row(row);
+        let p_row = page.bits.row_mut(py);
+        let w_start = first as usize / 64;
+        let w_end = last.min(page_w - 1 - x) as usize / 64;
+        let mut row_max_x = -1i32;
+        for w_idx in w_start..=w_end {
+            let m_word = m_row[w_idx];
+            if m_word == 0 {
+                continue;
+            }
+            let dst0 = x_word + w_idx;
+            if dst0 < page_words {
+                let mut lo = m_word << x_bit;
+                if dst0 == last_page_word {
+                    lo &= last_word_mask;
+                }
+                if lo != 0 {
+                    p_row[dst0] |= lo;
+                    row_max_x = row_max_x.max(dst0 as i32 * 64 + 63 - lo.leading_zeros() as i32);
                 }
             }
+            if x_bit != 0 {
+                let dst1 = dst0 + 1;
+                if dst1 < page_words {
+                    let mut hi = m_word >> (64 - x_bit);
+                    if dst1 == last_page_word {
+                        hi &= last_word_mask;
+                    }
+                    if hi != 0 {
+                        p_row[dst1] |= hi;
+                        row_max_x =
+                            row_max_x.max(dst1 as i32 * 64 + 63 - hi.leading_zeros() as i32);
+                    }
+                }
+            }
+        }
+        if row_max_x >= 0 {
+            max_x = max_x.max(row_max_x);
+            max_y = max_y.max(py);
         }
     }
     page.used[0] = page.used[0].max(max_x - pad);
@@ -871,14 +1155,14 @@ fn fit(
         }
     };
     // Slide towards the origin (without flipping again).
-    let mask = candidate.variant(candidate.rotation).clone();
+    let mask = candidate.variant(candidate.rotation);
     let (mut x, mut y) = (x, y);
     loop {
-        if x - step >= 0 && y - step >= 0 && !overlaps(&mask, &page.bits, pad, x - step, y - step) {
+        if x - step >= 0 && y - step >= 0 && !overlaps(mask, &page.bits, pad, x - step, y - step) {
             (x, y) = (x - step, y - step);
-        } else if x - step >= 0 && !overlaps(&mask, &page.bits, pad, x - step, y) {
+        } else if x - step >= 0 && !overlaps(mask, &page.bits, pad, x - step, y) {
             x -= step;
-        } else if y - step >= 0 && !overlaps(&mask, &page.bits, pad, x, y - step) {
+        } else if y - step >= 0 && !overlaps(mask, &page.bits, pad, x, y - step) {
             y -= step;
         } else {
             break;
@@ -939,9 +1223,7 @@ fn sprite_mask(sprite: &PackSprite, tight: bool) -> (Bits, [i32; 2], [i32; 4]) {
     }
     if !tight && bbox[0] <= bbox[2] {
         for row in bbox[1]..=bbox[3] {
-            for col in bbox[0]..=bbox[2] {
-                bits.set(col, row);
-            }
+            bits.set_span(row, bbox[0], bbox[2]);
         }
     }
     (bits, [x0, y0], bbox)
@@ -1039,7 +1321,12 @@ pub fn layout(sprites: &[PackSprite], settings: &PackSettings) -> Result<Layout,
         let (mask, origin, bbox) = sprite_mask(sprite, settings.tight);
         let size = [mask.w, mask.h];
         let mut candidate = Candidate {
-            padded: [Some(mask.padded(pad)), None, None, None],
+            padded: [
+                Some(PaddedMask::from_bits(mask.padded(pad))),
+                None,
+                None,
+                None,
+            ],
             rotation: rotation::NONE,
         };
         let mut placed = None;
@@ -1063,8 +1350,8 @@ pub fn layout(sprites: &[PackSprite], settings: &PackSettings) -> Result<Layout,
                 (p, at)
             }
         };
-        let padded = candidate.variant(candidate.rotation).clone();
-        burn(&mut pages[p], &padded, pad, x, y);
+        let padded = candidate.variant(candidate.rotation);
+        burn(&mut pages[p], padded, pad, x, y);
         placements[i] = Placement {
             page: p as u32,
             x,
@@ -1480,13 +1767,14 @@ mod tests {
         let flipped = bits.rotated(rotation::FLIP_HORIZONTAL);
         assert!(flipped.get(1, 0) && !flipped.get(0, 0));
         // A mask may hang off the page by less than the padding.
+        let padded_mask = PaddedMask::from_bits(padded);
         let mut page = Bits::new(4, 4);
-        assert!(!overlaps(&padded, &page, 1, 2, 2));
-        assert!(overlaps(&padded, &page, 1, 3, 3));
-        assert!(!overlaps(&padded, &page, 2, 3, 3));
+        assert!(!overlaps(&padded_mask, &page, 1, 2, 2));
+        assert!(overlaps(&padded_mask, &page, 1, 3, 3));
+        assert!(!overlaps(&padded_mask, &page, 2, 3, 3));
         page.set(2, 2);
-        assert!(overlaps(&padded, &page, 2, 0, 0));
-        assert!(overlaps(&padded, &page, 2, -1, 0));
+        assert!(overlaps(&padded_mask, &page, 2, 0, 0));
+        assert!(overlaps(&padded_mask, &page, 2, -1, 0));
     }
 
     #[test]
@@ -1632,5 +1920,207 @@ mod tests {
         let mut by_guid: Vec<usize> = (0..sprites.len()).collect();
         by_guid.sort_by_key(|&i| guid_words(sprites[i].texture_guid));
         assert_eq!(texture_order(&sprites), by_guid);
+    }
+
+    #[test]
+    fn word_level_bits_ops_match_scalar_reference() {
+        // Verify set_span, rotated, padded, overlaps, burn across single-word and multi-word
+        // widths (including exact multiples of 64 and off-by-one widths).
+        for &(w, h) in &[
+            (1, 1),
+            (17, 9),
+            (63, 7),
+            (64, 5),
+            (65, 6),
+            (130, 11),
+            (192, 4),
+        ] {
+            let mut bits = Bits::new(w, h);
+            let mut ref_grid = vec![false; (w * h) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let set = ((x * 37 + y * 13 + w * 7) % 11) < 4;
+                    if set {
+                        bits.set(x, y);
+                        ref_grid[(y * w + x) as usize] = true;
+                    }
+                }
+            }
+            // Test set_span on a dedicated grid against scalar sets.
+            let mut span_bits = Bits::new(w, h);
+            let mut span_ref = Bits::new(w, h);
+            for y in 0..h {
+                let x0 = (y * 19) % w;
+                let x1 = (x0 + (y * 29 + 17) % (w - x0)).min(w - 1);
+                span_bits.set_span(y, x0, x1);
+                for x in x0..=x1 {
+                    span_ref.set(x, y);
+                }
+            }
+            assert_eq!(
+                span_bits.data, span_ref.data,
+                "set_span mismatch for {w}x{h}"
+            );
+
+            // Test rotated for all 4 orientations.
+            for rot in [
+                rotation::NONE,
+                rotation::FLIP_HORIZONTAL,
+                rotation::FLIP_VERTICAL,
+                rotation::ROTATE_180,
+            ] {
+                let fast = bits.rotated(rot);
+                let flip_x = matches!(rot, rotation::FLIP_HORIZONTAL | rotation::ROTATE_180);
+                let flip_y = matches!(rot, rotation::FLIP_VERTICAL | rotation::ROTATE_180);
+                let mut slow = Bits::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        if ref_grid[(y * w + x) as usize] {
+                            let tx = if flip_x { w - 1 - x } else { x };
+                            let ty = if flip_y { h - 1 - y } else { y };
+                            slow.set(tx, ty);
+                        }
+                    }
+                }
+                assert_eq!(fast.data, slow.data, "rotated({rot}) mismatch for {w}x{h}");
+            }
+
+            // Test padded for zero, small, and multi-word padding values.
+            for &pad in &[0, 1, 2, 4, 7, 16] {
+                let fast = bits.padded(pad);
+                let mut slow = Bits::new(w + pad, h + pad);
+                for y in 0..h {
+                    for x in 0..w {
+                        if ref_grid[(y * w + x) as usize] {
+                            for dy in 0..=pad {
+                                for dx in 0..=pad {
+                                    slow.set(x + dx, y + dy);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(fast.data, slow.data, "padded({pad}) mismatch for {w}x{h}");
+            }
+        }
+
+        // Verify overlaps & burn on non-multiple-of-64 page width across interior and boundary coords.
+        let mut raw_mask = Bits::new(71, 9);
+        for y in 0..9 {
+            raw_mask.set_span(y, (y * 3) % 20, 60 + (y % 11));
+        }
+        let pm = PaddedMask::from_bits(raw_mask.clone());
+        let mut page = Page {
+            bits: Bits::new(130, 20),
+            used: [0, 0],
+        };
+        page.bits.set_span(5, 10, 40);
+        page.bits.set_span(12, 80, 129);
+        let pad = 4;
+        for &y in &[-1, 0, 1, 5, 11, 14, 15, 16, 20] {
+            for &x in &[-1, 0, 1, 30, 59, 60, 63, 64, 65, 129] {
+                let got = overlaps(&pm, &page.bits, pad, x, y);
+                let mut expected = x < 0 || y < 0;
+                if !expected {
+                    'outer: for r in 0..raw_mask.h {
+                        let (Some(first), Some(last)) =
+                            (raw_mask.first_set(r), raw_mask.last_set(r))
+                        else {
+                            continue;
+                        };
+                        let py = y + r;
+                        if py >= page.bits.h {
+                            if py - page.bits.h < pad {
+                                continue;
+                            }
+                            if x + first < page.bits.w || x + last >= page.bits.w + pad {
+                                expected = true;
+                                break 'outer;
+                            }
+                            continue;
+                        }
+                        if x + last >= page.bits.w + pad {
+                            expected = true;
+                            break 'outer;
+                        }
+                        for c in 0..raw_mask.w {
+                            if raw_mask.get(c, r) && x + c < page.bits.w && page.bits.get(x + c, py)
+                            {
+                                expected = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got, expected, "overlaps mismatch at ({x}, {y})");
+            }
+        }
+        // Burn into a fresh page at an unaligned x that crosses page_w boundary (within pad).
+        let mut p_fast = Page {
+            bits: Bits::new(130, 20),
+            used: [0, 0],
+        };
+        let mut p_slow = Page {
+            bits: Bits::new(130, 20),
+            used: [0, 0],
+        };
+        let (bx, by) = (61, 13);
+        burn(&mut p_fast, &pm, pad, bx, by);
+        let (mut mx, mut my) = (0, 0);
+        for r in 0..raw_mask.h {
+            for c in 0..raw_mask.w {
+                if raw_mask.get(c, r) {
+                    let (px, py) = (bx + c, by + r);
+                    if px < p_slow.bits.w && py < p_slow.bits.h {
+                        p_slow.bits.set(px, py);
+                        mx = mx.max(px);
+                        my = my.max(py);
+                    }
+                }
+            }
+        }
+        p_slow.used[0] = p_slow.used[0].max(mx - pad);
+        p_slow.used[1] = p_slow.used[1].max(my - pad);
+        assert_eq!(p_fast.bits.data, p_slow.bits.data);
+        assert_eq!(p_fast.used, p_slow.used);
+
+        // Test page_pixels fast path (unrotated multi-word sprite with holes and full 64-bit runs).
+        let (sw, sh) = (140u32, 12u32);
+        let vertices: &[[f32; 2]] = &[
+            [-(sw as f32) / 2.0, sh as f32 / 2.0],
+            [sw as f32 / 2.0, sh as f32 / 2.0],
+            [-(sw as f32) / 2.0, -(sh as f32) / 2.0],
+            [sw as f32 / 2.0, -(sh as f32) / 2.0],
+        ];
+        let sprite = PackSprite {
+            name: "WideRun",
+            texture_guid: 42,
+            texture: 0,
+            secondary_hash: 0,
+            texture_size: [sw, sh],
+            rect: [0.0, 0.0, sw as f32, sh as f32],
+            uv_transform: [1.0, sw as f32 / 2.0, 1.0, sh as f32 / 2.0],
+            vertices,
+            indices: &[0, 1, 2, 2, 1, 3],
+        };
+        let s = settings(256, 2, false, false);
+        let packed = layout(&[sprite], &s).unwrap();
+        let mut texels = vec![0u8; (sw * sh * 4) as usize];
+        for i in 0..(sw * sh) as usize {
+            texels[i * 4] = (i % 251) as u8;
+            texels[i * 4 + 1] = ((i * 3) % 251) as u8;
+            texels[i * 4 + 2] = ((i * 7) % 251) as u8;
+            texels[i * 4 + 3] = 255;
+        }
+        let pixels = packed.page_pixels(0, &s, |_| &texels);
+        let [pw, _ph] = packed.pages[0];
+        let p = &packed.placements[0];
+        for y in 0..sh as usize {
+            for x in 0..sw as usize {
+                let d = ((p.y as usize + y) * pw as usize + (p.x as usize + x)) * 4;
+                let src = (y * sw as usize + x) * 4;
+                assert_eq!(&pixels[d..d + 4], &texels[src..src + 4]);
+            }
+        }
     }
 }
