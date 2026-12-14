@@ -11,8 +11,8 @@ use crate::{
     plugin_api,
     realtime_gi::{GiFrame, GiLight},
     render_protocol::{
-        ExternalTextureInfo, ImportedTextureInfo, MaterialPacket, MeshPacket, SubMeshPacket,
-        TexturePacket, TextureReadOptions, Vector3, Vector4, commands, handle, owned,
+        ExternalTextureInfo, ImportedTextureInfo, MaterialPacket, MeshPacket, TexturePacket,
+        TextureReadOptions, commands, handle, owned,
     },
     state,
 };
@@ -2022,244 +2022,22 @@ extern "C" fn read_texture(
 
 extern "C" fn upload_mesh(handle: u64, mesh: *const MeshPacket) {
     ffi_guard!("upload_mesh", (), {
-        if mesh.is_null() {
-            return;
-        }
-        let packet = unsafe { &*mesh };
-        if packet.submesh_count == unbound_runtime_deformed_sentinel() {
-            let n = packet.vertex_count.max(0) as usize;
-            let positions = if packet.positions.is_null() || n == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(packet.positions, n) }.to_vec()
-            };
-            let normals = if packet.normals.is_null() || n == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(packet.normals, n) }.to_vec()
-            };
-            let tangents = if packet.tangents.is_null() || n == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
-            };
-            state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
-            return;
-        }
-        if packet.submesh_count == crate::render_protocol::MESH_PACKET_DEFORMED_NATIVE {
-            let output_id =
-                (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
-            upload_mesh_deformed_native_inner(handle, output_id);
-            return;
-        }
-        if packet.submesh_count == crate::render_protocol::MESH_PACKET_PARTICLE_NATIVE {
-            let buffer_id =
-                (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
-            upload_particle_mesh_native_inner(handle, buffer_id);
-            return;
-        }
-        let mesh = unsafe { owned::Mesh::from_packet(packet) };
-        state::backend().upload_mesh(handle, mesh);
+        unsafe {
+            crate::render_protocol::upload_mesh_packet(state::backend().as_ref(), handle, mesh)
+        };
     })
-}
-
-fn snapshot_to_owned_mesh(
-    snap: &unbound_world::particle_mesh::NativeParticleMeshSnapshot<'_>,
-) -> owned::Mesh {
-    const INV_255: f32 = 1.0 / 255.0;
-    let positions: Vec<Vector3> = snap
-        .positions
-        .iter()
-        .map(|p| Vector3 {
-            x: p[0],
-            y: p[1],
-            z: p[2],
-        })
-        .collect();
-    let normals: Vec<Vector3> = snap
-        .normals
-        .iter()
-        .map(|n| Vector3 {
-            x: n[0],
-            y: n[1],
-            z: n[2],
-        })
-        .collect();
-    let tangents: Vec<Vector4> = snap
-        .tangents
-        .iter()
-        .map(|t| Vector4 {
-            x: t[0],
-            y: t[1],
-            z: t[2],
-            w: t[3],
-        })
-        .collect();
-    let colors: Vec<Vector4> = snap
-        .colors
-        .iter()
-        .map(|c| Vector4 {
-            x: c[0] as f32 * INV_255,
-            y: c[1] as f32 * INV_255,
-            z: c[2] as f32 * INV_255,
-            w: c[3] as f32 * INV_255,
-        })
-        .collect();
-    let uv: [Vec<Vector4>; 8] = std::array::from_fn(|ch| {
-        snap.uvs[ch]
-            .iter()
-            .map(|u| Vector4 {
-                x: u[0],
-                y: u[1],
-                z: u[2],
-                w: u[3],
-            })
-            .collect()
-    });
-    let indices: Vec<u32> = snap.indices.iter().map(|&i| i as u32).collect();
-    let submeshes = vec![SubMeshPacket {
-        index_start: 0,
-        index_count: snap.index_count as i32,
-        topology: 0,
-        base_vertex: 0,
-    }];
-    owned::Mesh {
-        positions,
-        normals,
-        tangents,
-        colors,
-        uv,
-        indices,
-        submeshes,
-    }
-}
-
-fn upload_particle_mesh_native_inner(handle: u64, buffer_id: u64) {
-    if handle == 0 || buffer_id == 0 {
-        return;
-    }
-    let backend = state::backend();
-    if backend.is_null() {
-        return;
-    }
-    if backend.supports_prepacked_mesh() {
-        let prepacked = unbound_world::particle_mesh::with_native_mesh(buffer_id, |snap| {
-            owned::pack_particle_mesh_soa(
-                snap.positions,
-                snap.normals,
-                snap.tangents,
-                snap.colors,
-                snap.uvs,
-                snap.indices,
-                snap.index_count,
-            )
-        });
-        if let Some(prepacked) = prepacked {
-            backend.upload_mesh_prepacked(handle, prepacked);
-        }
-        return;
-    }
-    let mesh = unbound_world::particle_mesh::with_native_mesh(buffer_id, snapshot_to_owned_mesh);
-    if let Some(mesh) = mesh {
-        backend.upload_mesh(handle, mesh);
-    }
 }
 
 extern "C" fn build_and_upload_particle_meshes_batch(request: *const c_void) -> u32 {
     ffi_guard!("build_and_upload_particle_meshes_batch", 0, {
-        if request.is_null() {
-            return 0;
+        unsafe {
+            crate::render_protocol::build_and_upload_particle_meshes_batch(
+                state::backend().as_ref(),
+                request,
+            )
         }
-        let req = unsafe {
-            &*(request as *const unbound_world::particle_mesh::NativeParticleMeshBatchRequest)
-        };
-        let backend = state::backend();
-        if backend.is_null() {
-            let ok = unsafe {
-                unbound_world::particle_mesh::build_batch_parallel(req, |_, _, _| None::<()>)
-            };
-            return u32::from(ok.is_some());
-        }
-        if backend.supports_prepacked_mesh() {
-            let uploads = unsafe {
-                unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
-                    Some(owned::pack_particle_mesh_soa(
-                        snap.positions,
-                        snap.normals,
-                        snap.tangents,
-                        snap.colors,
-                        snap.uvs,
-                        snap.indices,
-                        snap.index_count,
-                    ))
-                })
-            };
-            let Some(uploads) = uploads else {
-                return 0;
-            };
-            if !uploads.is_empty() {
-                backend.upload_meshes_prepacked_batch(uploads);
-            }
-            return 1;
-        }
-        let uploads = unsafe {
-            unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
-                Some(snapshot_to_owned_mesh(snap))
-            })
-        };
-        let Some(uploads) = uploads else {
-            return 0;
-        };
-        for (handle, mesh) in uploads {
-            backend.upload_mesh(handle, mesh);
-        }
-        1
     })
 }
-
-fn upload_mesh_deformed_native_inner(handle: u64, skin_output_id: u64) {
-    if handle == 0 || skin_output_id == 0 {
-        return;
-    }
-    let payload =
-        unbound_world::skinning::with_deformed_output(skin_output_id, |pos, norm, tan| {
-            let positions: Vec<Vector3> = pos
-                .iter()
-                .map(|p| Vector3 {
-                    x: p[0],
-                    y: p[1],
-                    z: p[2],
-                })
-                .collect();
-            let normals: Vec<Vector3> = norm
-                .iter()
-                .map(|n| Vector3 {
-                    x: n[0],
-                    y: n[1],
-                    z: n[2],
-                })
-                .collect();
-            let tangents: Vec<Vector4> = tan
-                .iter()
-                .map(|t| Vector4 {
-                    x: t[0],
-                    y: t[1],
-                    z: t[2],
-                    w: t[3],
-                })
-                .collect();
-            (positions, normals, tangents)
-        });
-    if let Some((positions, normals, tangents)) = payload {
-        state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
-    }
-}
-
-#[inline]
-const fn unbound_runtime_deformed_sentinel() -> i32 {
-    crate::render_protocol::MESH_PACKET_DEFORMED_ONLY
-}
-
 extern "C" fn release_mesh(handle: u64) {
     ffi_guard!("release_mesh", (), {
         state::backend().release_mesh(handle);
@@ -2900,24 +2678,7 @@ fn submit_direct_world_stream_to(
     backend: &dyn crate::render_protocol::RenderBackend,
     slice: &[u8],
 ) -> u32 {
-    if slice.is_empty() {
-        return 1;
-    }
-    if backend.submit_raw_commands(slice, 0) {
-        return 1;
-    }
-    match crate::render_commands::parse_session(slice, false) {
-        Ok(batch) => {
-            if !batch.is_empty() {
-                backend.submit_commands(batch);
-            }
-            1
-        }
-        Err(e) => {
-            tracing::error!("cannot parse direct world render commands: {e:#}");
-            0
-        }
-    }
+    crate::render_protocol::submit_direct_world_stream(backend, slice)
 }
 
 extern "C" fn submit_direct_world_stream(bytes: *const u8, len: usize) -> u32 {

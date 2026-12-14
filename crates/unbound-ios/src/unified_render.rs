@@ -467,6 +467,17 @@ pub fn import_packed_texture(
 // C ABI exports wired directly into Unbound.IosHost's NativeApi table
 // =========================================================================
 
+/// Direct Rust-to-Rust draw-table command sink registered with `unbound_world::draw_table`.
+#[cfg(target_os = "ios")]
+pub(crate) extern "C" fn submit_direct_world_stream(bytes: *const u8, len: usize) -> u32 {
+    if bytes.is_null() || len == 0 {
+        return 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let backend = backend_arc();
+    render_ffi::submit_direct_world_stream(backend.as_ref(), slice)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_ios_render_submit_commands(bytes: *const u8, length: i64) {
     #[cfg(target_os = "ios")]

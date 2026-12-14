@@ -30,6 +30,7 @@ unbound-compat.workspace = true
 unbound-graphics.workspace = true
 unbound-plugin-api.workspace = true
 unbound-shaders = { path = "../unbound-shaders", default-features = false }
+unbound-world.workspace = true
 
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }

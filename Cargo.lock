@@ -5781,6 +5781,7 @@ dependencies = [
  "unbound-plugin-api",
  "unbound-project",
  "unbound-shaders",
+ "unbound-world",
  "wgpu",
 ]
 
