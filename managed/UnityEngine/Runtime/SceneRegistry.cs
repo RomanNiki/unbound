@@ -73,6 +73,11 @@ namespace Unbound.Runtime
         /// its render settings name no skybox material (tests/projects/projectwindowutil
         /// create.scene).</summary>
         internal bool IsNewSceneAsset;
+        /// <summary>On-disk scene file signature when prefab baselines were captured (so external
+        /// file edits invalidate the unchanged-instance fast path).</summary>
+        internal string BaselineFilePath;
+        internal long BaselineFileLength;
+        internal long BaselineFileWriteTicks;
     }
 
     /// <summary>The loaded scenes and their root GameObjects, in hierarchy order.</summary>

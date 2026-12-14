@@ -805,7 +805,7 @@ namespace Unbound.Runtime
             {
                 int kind;
                 if (IsBuiltinGuid(guid)) kind = 0;
-                else kind = AssetDatabaseRuntime.TryInfo(guid, out var info) ? (info?.Kind is "yaml" or "prefab" ? 2 : 3) : 2;
+                else kind = AssetDatabaseRuntime.TryInfo(guid, out var info) ? (info?.Kind == "yaml" ? 2 : 3) : 2;
                 return $"{{fileID: {fileId}, guid: {guid}, type: {kind}}}";
             }
 

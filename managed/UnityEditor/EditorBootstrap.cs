@@ -146,6 +146,7 @@ namespace UnityEditor
         public bool IsEnteringPlayMode => Unbound.Editor.EditorSession.IsEnteringPlayMode;
         public void NoteSingleSceneOpened() => Unbound.Editor.EditorSession.NoteSingleSceneOpened();
         public object CaptureEditModeSnapshot(SceneData scene) => Unbound.Editor.EditorSession.CaptureEditModeSnapshot(scene);
+        public void CaptureScenePrefabBaselines(SceneData scene) => SceneFiles.CapturePrefabBaselines(scene);
         public void BeginEditModeFrame() => Unbound.Editor.EditorSession.BeginEditModeFrame();
         public void RunQueuedEditModeUpdate() => Unbound.Editor.EditorSession.RunQueuedEditModeUpdate();
         public void ApplySessionRequest() => Unbound.Editor.EditorSession.ApplyRequest();

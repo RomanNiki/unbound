@@ -86,6 +86,8 @@ namespace Unbound.Runtime
             {
                 File.WriteAllText(temporary, text);
                 File.Move(temporary, file, overwrite: true);
+                if (!file.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                    AssetDatabaseRuntime.BumpPrefabAssetRevision();
                 UnityEditor.ProjectImports.Wrote(file);
                 // The Editor imports what it saves (and flushes deferred Transform dirtying when bytes changed).
                 UnityEditor.SessionImports.ImportedFile(file, bytesChanged);
@@ -201,6 +203,8 @@ namespace Unbound.Runtime
             }
             // A save takes the instances' Transform changes (scenesave modification-timing save.after).
             PrefabRecordTiming.SceneSaved();
+            if (string.Equals(ProjectRelative(scene.Path), path, StringComparison.Ordinal))
+                CapturePrefabBaselines(scene);
             return true;
         }
 
@@ -271,8 +275,404 @@ namespace Unbound.Runtime
         /// <summary>A flow map as the writer gives it (references, vectors).</summary>
         internal static YText FlowValue(string raw)
         {
+            if (TryParseSimpleFlowMap(raw, out var fast)) return fast;
             var doc = UnityYamlText.Parse("--- !u!1 &1\nX:\n  v: " + raw + "\n");
             return doc[0].Body.Get("v");
+        }
+
+        static bool TryParseSimpleFlowMap(string raw, out YText result)
+        {
+            result = null;
+            if (string.IsNullOrEmpty(raw) || raw.Length < 2 || raw[0] != '{' || raw[raw.Length - 1] != '}') return false;
+            var map = YText.Map(flow: true);
+            map.Raw = raw;
+            int i = 1;
+            int end = raw.Length - 1;
+            while (i < end)
+            {
+                while (i < end && raw[i] == ' ') i++;
+                if (i >= end) break;
+                int keyStart = i;
+                while (i < end)
+                {
+                    char c = raw[i];
+                    if (c == ':') break;
+                    if (c == '\'' || c == '"' || c == '{' || c == '}' || c == '[' || c == ']' || c == '\n' || c == '\r' || c == ',')
+                        return false;
+                    i++;
+                }
+                if (i >= end || raw[i] != ':') return false;
+                int keyEnd = i;
+                while (keyEnd > keyStart && raw[keyEnd - 1] == ' ') keyEnd--;
+                if (keyEnd == keyStart) return false;
+                string key = raw.Substring(keyStart, keyEnd - keyStart);
+                i++; // skip ':'
+                while (i < end && raw[i] == ' ') i++;
+                int valStart = i;
+                while (i < end)
+                {
+                    char c = raw[i];
+                    if (c == ',') break;
+                    if (c == '\'' || c == '"' || c == '{' || c == '}' || c == '[' || c == ']' || c == '\n' || c == '\r' || c == ':')
+                        return false;
+                    i++;
+                }
+                int valEnd = i;
+                while (valEnd > valStart && raw[valEnd - 1] == ' ') valEnd--;
+                map.Add(key, YText.Scalar(raw.Substring(valStart, valEnd - valStart)));
+                if (i < end && raw[i] == ',') i++;
+            }
+            result = map;
+            return true;
+        }
+
+        // ------------------------------------------------------------ prefab baseline fingerprints
+
+        struct Fingerprint128
+        {
+            const ulong Offset1 = 14695981039346656037UL;
+            const ulong Prime1 = 1099511628211UL;
+            const ulong Offset2 = 0x9e3779b97f4a7c15UL;
+            const ulong Prime2 = 0xbf58476d1ce4e5b9UL;
+
+            internal ulong H1;
+            internal ulong H2;
+
+            internal static Fingerprint128 Create() => new Fingerprint128 { H1 = Offset1, H2 = Offset2 };
+
+            internal void AddU64(ulong v)
+            {
+                H1 = (H1 ^ v) * Prime1;
+                H2 = ((H2 ^ (v + 0x9e3779b97f4a7c15UL)) * Prime2);
+                H2 ^= H2 >> 29;
+            }
+
+            internal void AddInt(int v) => AddU64((ulong)(uint)v);
+            internal void AddLong(long v) => AddU64((ulong)v);
+            internal void AddBool(bool v) => AddU64(v ? 1UL : 0UL);
+            internal void AddFloat(float v) => AddU64((ulong)(uint)BitConverter.SingleToInt32Bits(v));
+
+            internal void AddVector3(Vector3 v)
+            {
+                AddFloat(v.x);
+                AddFloat(v.y);
+                AddFloat(v.z);
+            }
+
+            internal void AddQuaternion(Quaternion q)
+            {
+                AddFloat(q.x);
+                AddFloat(q.y);
+                AddFloat(q.z);
+                AddFloat(q.w);
+            }
+
+            internal void AddString(string s)
+            {
+                if (s == null) { AddU64(0x7fffffffffffffffUL); return; }
+                AddInt(s.Length);
+                for (int i = 0; i < s.Length; i++) AddU64(s[i]);
+            }
+
+            internal void AddStringOrdinalIgnoreCase(string s)
+            {
+                if (s == null) { AddU64(0x7fffffffffffffffUL); return; }
+                AddInt(s.Length);
+                for (int i = 0; i < s.Length; i++) AddU64(char.ToLowerInvariant(s[i]));
+            }
+
+            internal void AddRef(Object o)
+            {
+                // Lifetime-aware Unity null check so destroying a referenced asset/object invalidates the fingerprint.
+                AddInt(o != null ? o.m_InstanceID : 0);
+            }
+
+            internal void AddObjectRef(ObjectRef r)
+            {
+                AddLong(r.FileId);
+                AddStringOrdinalIgnoreCase(r.Guid);
+                AddInt(r.Type);
+            }
+        }
+
+        static bool TryReadFileSignature(string relativePath, out string fullPath, out long length, out long writeTicks)
+        {
+            fullPath = null;
+            length = 0;
+            writeTicks = 0;
+            if (string.IsNullOrEmpty(relativePath) || string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return false;
+            try
+            {
+                var path = Path.Combine(ProjectInfo.ProjectPath, relativePath);
+                if (!File.Exists(path)) return false;
+                var info = new FileInfo(path);
+                if (info.ResolveLinkTarget(true) is FileInfo target) info = target;
+                fullPath = info.FullName;
+                length = info.Length;
+                writeTicks = info.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        internal static void CapturePrefabBaselines(SceneData scene)
+        {
+            if (scene == null || string.IsNullOrEmpty(scene.Path)) return;
+            if (!TryReadFileSignature(scene.Path, out var fullPath, out var length, out var writeTicks))
+            {
+                scene.BaselineFilePath = null;
+                return;
+            }
+            scene.BaselineFilePath = fullPath;
+            scene.BaselineFileLength = length;
+            scene.BaselineFileWriteTicks = writeTicks;
+            long assetRev = AssetDatabaseRuntime.PrefabAssetRevision;
+            var seen = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+            StringBuilder scratch = null;
+            Dictionary<Object, long> emptyIds = null;
+            void WalkRoots(Transform t)
+            {
+                var go = t.gameObject;
+                if (!Saved(go)) return;
+                var link = PrefabLinks.Of(go);
+                if (link?.Instance is PrefabInstanceData data && data.FileId != 0 && !data.Edited && seen.Add(data))
+                {
+                    if (TryComputeInstanceFingerprint(data, go, flatten: null, requireAllSourcesUnloaded: false, ref scratch, ref emptyIds, out var h1, out var h2))
+                    {
+                        data.HasBaselineFingerprint = true;
+                        data.BaselineHash1 = h1;
+                        data.BaselineHash2 = h2;
+                        data.BaselineAssetRevision = assetRev;
+                    }
+                    else
+                    {
+                        data.HasBaselineFingerprint = false;
+                    }
+                }
+                for (int i = 0; i < t.childCount; i++) WalkRoots(t.GetChild(i));
+            }
+            foreach (var root in scene.Roots)
+                if (root != null) WalkRoots(root.transform);
+        }
+
+        static string FingerprintRefId(Object target) =>
+            target != null ? target.m_InstanceID.ToString(System.Globalization.CultureInfo.InvariantCulture) : "0";
+
+        static bool TryComputeInstanceFingerprint(
+            PrefabInstanceData data,
+            GameObject root,
+            HashSet<PrefabInstanceData> flatten,
+            bool requireAllSourcesUnloaded,
+            ref StringBuilder scratch,
+            ref Dictionary<Object, long> emptyIds,
+            out ulong h1,
+            out ulong h2)
+        {
+            h1 = 0;
+            h2 = 0;
+            if (data == null || root == null) return false;
+            HashSet<string> checkedGuids = null;
+            bool CheckUnloaded(string guid)
+            {
+                if (!requireAllSourcesUnloaded || string.IsNullOrEmpty(guid)) return true;
+                checkedGuids ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!checkedGuids.Add(guid)) return true;
+                return !AssetDatabaseRuntime.IsLoaded(guid);
+            }
+            if (!CheckUnloaded(data.SourceGuid)) return false;
+
+            var fp = Fingerprint128.Create();
+            fp.AddStringOrdinalIgnoreCase(data.SourceGuid);
+            fp.AddInt(data.RemovedGameObjectRefs.Count);
+            for (int i = 0; i < data.RemovedGameObjectRefs.Count; i++)
+                fp.AddObjectRef(data.RemovedGameObjectRefs[i]);
+            fp.AddInt(data.ConflictDroppedSources?.Count ?? 0);
+
+            PrefabLink ActiveLink(Object o) =>
+                PrefabLinks.Of(o) is PrefabLink l && l.Instance != null
+                && (flatten == null || !flatten.Contains(l.Instance))
+                    ? l : null;
+
+            var localScratch = scratch;
+            var localEmptyIds = emptyIds;
+
+            bool Walk(Transform t)
+            {
+                var go = t.gameObject;
+                var goLink = ActiveLink(go);
+                if (goLink == null || !ReferenceEquals(goLink.Instance, data)) return true;
+                if (!CheckUnloaded(goLink.SourceGuid)) return false;
+
+                fp.AddU64(0x11111111UL);
+                fp.AddLong(goLink.SourceFileId);
+                fp.AddStringOrdinalIgnoreCase(goLink.SourceGuid);
+                // Exact non-structural fields of WriteGameObject:
+                fp.AddInt(go.m_Layer);
+                fp.AddString(go.m_Name);
+                fp.AddString(go.m_Tag);
+                fp.AddU64(go.m_NavMeshLayer);
+                fp.AddU64(go.m_StaticEditorFlags);
+                fp.AddBool(go.m_IsActive);
+
+                var comps = go.m_Components;
+                int savedIdx = 0;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var c = comps[i];
+                    if (c == null || c.m_Destroyed || !Saved(c)) continue;
+                    var cLink = ActiveLink(c);
+                    if (cLink != null && ReferenceEquals(cLink.Instance, data))
+                    {
+                        if (!CheckUnloaded(cLink.SourceGuid)) return false;
+                        fp.AddU64(0x22222222UL);
+                        fp.AddInt(savedIdx);
+                        fp.AddLong(cLink.SourceFileId);
+                        fp.AddStringOrdinalIgnoreCase(cLink.SourceGuid);
+                        if (!HashComponentFields(ref fp, c, ref localScratch, ref localEmptyIds)) return false;
+                    }
+                    else
+                    {
+                        // Added unlinked component: hash identity and slot position so add/remove/reorder invalidates baseline.
+                        fp.AddU64(0x33333333UL);
+                        fp.AddInt(savedIdx);
+                        fp.AddInt(c.m_InstanceID);
+                    }
+                    savedIdx++;
+                }
+                fp.AddInt(savedIdx);
+
+                int childSavedIdx = 0;
+                for (int i = 0; i < t.childCount; i++)
+                {
+                    var child = t.GetChild(i);
+                    var childGo = child.gameObject;
+                    if (!Saved(childGo)) continue;
+                    var childLink = ActiveLink(childGo);
+                    if (childLink != null && ReferenceEquals(childLink.Instance, data))
+                    {
+                        fp.AddU64(0x44444444UL);
+                        fp.AddInt(childSavedIdx);
+                        if (!Walk(child)) return false;
+                    }
+                    else
+                    {
+                        // Added child GameObject or nested other PrefabInstance.
+                        fp.AddU64(0x55555555UL);
+                        fp.AddInt(childSavedIdx);
+                        fp.AddInt(child.m_InstanceID);
+                        fp.AddLong(childLink?.Instance?.FileId ?? 0);
+                    }
+                    childSavedIdx++;
+                }
+                fp.AddInt(childSavedIdx);
+                return true;
+            }
+
+            bool ok = Walk(root.transform);
+            scratch = localScratch;
+            emptyIds = localEmptyIds;
+            if (!ok) return false;
+            h1 = fp.H1;
+            h2 = fp.H2;
+            return true;
+        }
+
+        static bool HashComponentFields(ref Fingerprint128 fp, Component c, ref StringBuilder scratch, ref Dictionary<Object, long> emptyIds)
+        {
+            if (c is MonoBehaviour mb)
+            {
+                bool considered = !mb.IsPersistentAsset ? PrefabInstances.Considered(mb) : true;
+                fp.AddBool(considered);
+                if (!considered) return true;
+                // Considered MonoBehaviour: fall back to full diff path when saving so script changes are always exact.
+                return false;
+            }
+            var type = c.GetType();
+            fp.AddInt(type.MetadataToken);
+            if (type == typeof(Transform))
+            {
+                var tr = (Transform)c;
+                fp.AddQuaternion(tr.m_LocalRotation);
+                fp.AddVector3(tr.m_LocalPosition);
+                fp.AddVector3(tr.m_LocalScale);
+                fp.AddBool(tr.m_ConstrainProportionsScale);
+                fp.AddVector3(tr.m_LocalEulerAnglesHint);
+                return true;
+            }
+            if (type == typeof(MeshFilter))
+            {
+                fp.AddRef(((MeshFilter)c).m_Mesh);
+                return true;
+            }
+            if (type == typeof(MeshRenderer))
+            {
+                var mr = (MeshRenderer)c;
+                fp.AddBool(mr.m_Enabled);
+                fp.AddInt((int)mr.m_CastShadows);
+                fp.AddBool(mr.m_ReceiveShadows);
+                fp.AddInt((int)mr.motionVectorGenerationMode);
+                fp.AddInt((int)mr.lightProbeUsage);
+                fp.AddInt((int)mr.reflectionProbeUsage);
+                fp.AddInt((int)mr.rayTracingMode);
+                fp.AddBool(mr.rayTracingAccelerationStructureBuildFlagsOverride);
+                fp.AddInt((int)mr.rayTracingAccelerationStructureBuildFlags);
+                fp.AddU64(mr.renderingLayerMask);
+                var mats = mr.m_Materials;
+                fp.AddInt(mats.Length);
+                for (int i = 0; i < mats.Length; i++) fp.AddRef(mats[i]);
+                fp.AddRef(mr.probeAnchor);
+                fp.AddInt(mr.m_SortingLayerID);
+                fp.AddInt(mr.m_SortingOrder);
+                fp.AddFloat(mr.scaleInLightmap);
+                fp.AddInt((int)mr.receiveGI);
+                fp.AddBool(mr.m_PreserveUVs);
+                fp.AddInt(mr.m_MinimumChartSize);
+                fp.AddFloat(mr.m_AutoUVMaxDistance);
+                fp.AddFloat(mr.m_AutoUVMaxAngle);
+                fp.AddBool(mr.m_IgnoreNormalsForChartDetection);
+                fp.AddBool(mr.stitchLightmapSeams);
+                fp.AddObjectRef(mr.m_LightmapParameters);
+                return true;
+            }
+            if (type == typeof(LODGroup))
+            {
+                var lod = (LODGroup)c;
+                fp.AddVector3(lod.m_LocalReferencePoint);
+                fp.AddFloat(lod.m_Size);
+                fp.AddInt((int)lod.m_FadeMode);
+                fp.AddBool(lod.m_AnimateCrossFading);
+                fp.AddBool(lod.m_LastLODIsBillboard);
+                var lods = lod.m_LODs;
+                fp.AddInt(lods.Length);
+                for (int i = 0; i < lods.Length; i++)
+                {
+                    fp.AddFloat(lods[i].screenRelativeTransitionHeight);
+                    fp.AddFloat(lods[i].fadeTransitionWidth);
+                    var rs = lods[i].renderers;
+                    int rLen = rs?.Length ?? 0;
+                    fp.AddInt(rLen);
+                    for (int j = 0; j < rLen; j++) fp.AddRef(rs[j]);
+                }
+                fp.AddBool(lod.m_Enabled);
+                return true;
+            }
+            if (!Writable(type))
+            {
+                var en = Enabled(c);
+                fp.AddInt(en == null ? 0 : en.Value ? 1 : 2);
+                return true;
+            }
+            // All other writable component types (ParticleSystem, Light, Camera, Collider, RectTransform,
+            // SkinnedMeshRenderer, AudioSource, Animator, Canvas, etc.): hash WriteSerialized output directly
+            // into a single reused StringBuilder using instance-ID references (no AssetDatabaseRuntime.Load).
+            scratch ??= new StringBuilder(512);
+            emptyIds ??= new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
+            scratch.Clear();
+            c.WriteSerialized(new UnityYamlWriter.Writer(scratch, emptyIds, null, FingerprintRefId, null));
+            fp.AddInt(scratch.Length);
+            for (int i = 0; i < scratch.Length; i++) fp.AddU64(scratch[i]);
+            return true;
         }
 
         /// <summary>The body a writer gives, as a YAML tree.</summary>
@@ -410,9 +810,15 @@ namespace Unbound.Runtime
             readonly Dictionary<long, string> m_KeptEmbeddedClasses = new Dictionary<long, string>();
             readonly HashSet<long> m_LiveGameObjects = new HashSet<long>();
             readonly Dictionary<PrefabInstanceData, InstanceState> m_Instances = new Dictionary<PrefabInstanceData, InstanceState>();
+            readonly HashSet<PrefabInstanceData> m_FileInstances = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+            readonly ValueReferences m_ValueRefs = new ValueReferences();
+            readonly Dictionary<Object, Dictionary<string, YText>> m_SourceFlattened = new Dictionary<Object, Dictionary<string, YText>>(ReferenceEqualityComparer.Instance);
             readonly SortedSet<string> m_KeptAsRead = new SortedSet<string>(StringComparer.Ordinal);
             readonly SortedSet<string> m_Unwritten = new SortedSet<string>(StringComparer.Ordinal);
             readonly AssetDatabaseRuntime.Locations m_Locations = new AssetDatabaseRuntime.Locations();
+            bool m_BaselineFileValid;
+            StringBuilder m_FingerprintScratch;
+            Dictionary<Object, long> m_FingerprintEmptyIds;
             int m_UnlocatedCount;
             /// <summary>Ids for the first pass of objects whose ids come after it.</summary>
             long m_Provisional;
@@ -425,6 +831,11 @@ namespace Unbound.Runtime
                 internal GameObject Root;
                 /// <summary>Its modification list is written from the stored modifications.</summary>
                 internal bool Rebuild;
+                /// <summary>True when the instance matched its load/save baseline fingerprint with
+                /// all source prefabs unloaded, so its source PrefabInstance document is kept verbatim.</summary>
+                internal bool Unchanged;
+                internal Func<Object, Object> ToSource;
+                internal Dictionary<long, HashSet<string>> StoredByTarget;
                 internal readonly List<(long Target, string Path, YText Value, YText Reference)> Changes = new List<(long, string, YText, YText)>();
                 /// <summary>Components added to the instance's GameObjects: the source GameObject, the
                 /// component's id and whether it comes after every component of the prefab's.</summary>
@@ -433,6 +844,22 @@ namespace Unbound.Runtime
                 /// their parent, their Transform's id and whether they come after every child of the
                 /// prefab's.</summary>
                 internal readonly List<(long SourceTransform, long Added, bool Last)> AddedGameObjects = new List<(long, long, bool)>();
+
+                internal HashSet<string> StoredPathsFor(long targetFileId)
+                {
+                    if (StoredByTarget == null)
+                    {
+                        StoredByTarget = new Dictionary<long, HashSet<string>>();
+                        foreach (var m in Data.Stored)
+                        {
+                            if (m.Target.IsNull) continue;
+                            if (!StoredByTarget.TryGetValue(m.Target.FileId, out var set))
+                                StoredByTarget[m.Target.FileId] = set = new HashSet<string>(StringComparer.Ordinal);
+                            set.Add(m.Path);
+                        }
+                    }
+                    return StoredByTarget.TryGetValue(targetFileId, out var paths) ? paths : null;
+                }
             }
 
             internal SceneWriter(WriteTarget target)
@@ -443,6 +870,12 @@ namespace Unbound.Runtime
             internal string Write()
             {
                 ReadSource();
+                m_BaselineFileValid = !m_Target.Prefab && !m_Target.ReplaceAll && m_Target.Scene != null
+                    && !string.IsNullOrEmpty(m_Target.Scene.BaselineFilePath)
+                    && TryReadFileSignature(m_Target.Path, out var curPath, out var curLen, out var curTicks)
+                    && string.Equals(curPath, m_Target.Scene.BaselineFilePath, StringComparison.Ordinal)
+                    && curLen == m_Target.Scene.BaselineFileLength
+                    && curTicks == m_Target.Scene.BaselineFileWriteTicks;
                 foreach (var pair in m_Target.FileIds)
                 {
                     if (pair.Key is null) continue;
@@ -468,10 +901,10 @@ namespace Unbound.Runtime
                     if (root != null && Saved(root)) roots.Add(root);
                 // File ids first: references between objects need them all. The objects of prefab
                 // instances that the written documents reference are known once they are written:
-                // a first pass finds them, their stand-ins get ids, the second pass writes.
+                // a lightweight recording pass finds them, their stand-ins get ids, then the write pass emits.
                 foreach (var root in roots) AssignIds(root.transform);
                 m_Recording = true;
-                Pass(roots);
+                RecordPass(roots);
                 m_Recording = false;
                 foreach (var root in roots) InstanceIds(root.transform);
                 Pass(roots);
@@ -568,6 +1001,76 @@ namespace Unbound.Runtime
                 return ordered;
             }
 
+            /// <summary>First pass: discovers every prefab-instance object referenced by written
+            /// documents so <see cref="InstanceIds"/> assigns their stripped stand-in IDs before
+            /// <see cref="Pass"/> emits the final documents. Skips prefab-instance diffing and
+            /// pruning work that never feeds <see cref="m_Referenced"/>.</summary>
+            void RecordPass(List<GameObject> roots)
+            {
+                var seenInstances = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+                void WalkRecord(Transform t)
+                {
+                    var go = t.gameObject;
+                    var link = Link(go);
+                    var components = LiveComponents(go);
+                    if (link == null)
+                    {
+                        foreach (var c in components) RecordComponent(c);
+                    }
+                    else
+                    {
+                        var data = link.Instance;
+                        if (seenInstances.Add(data) && data.ReferenceObjects.Count > 0)
+                        {
+                            long id = InstanceFileId(data);
+                            bool rebuild = data.Edited || id == 0 || !m_Source.TryGetValue(id, out var doc) || doc.ClassId != EngineTypes.PrefabInstanceId;
+                            if (rebuild)
+                            {
+                                foreach (var referenced in data.ReferenceObjects.Values)
+                                    if (referenced != null) Record(referenced);
+                            }
+                        }
+                        foreach (var c in components)
+                            if (Link(c) == null) RecordComponent(c);
+                    }
+                    for (int i = 0; i < t.childCount; i++)
+                    {
+                        var child = t.GetChild(i);
+                        if (Saved(child.gameObject)) WalkRecord(child);
+                    }
+                }
+                foreach (var root in roots) WalkRecord(root.transform);
+                if (!m_Target.Prefab && RenderSettings.InEffectFor(m_Target.Scene))
+                    RecordWriter(RenderSettings.WriteSerialized);
+                // Embedded objects in m_Source that NativeDocuments writes may also reference instance objects.
+                foreach (var d in m_Source.Values)
+                {
+                    if (d.Stripped()) continue;
+                    if (!m_KnownObjects.TryGetValue(d.FileId, out var known)) continue;
+                    if (known == null || known is GameObject || known is Component || !Saved(known)) continue;
+                    int unlocated = 0;
+                    NativeDocuments.Write(Clone(d), known, m_Ids, m_Locations, ref unlocated, Record);
+                }
+            }
+
+            void RecordComponent(Component c)
+            {
+                if (c is MonoBehaviour)
+                {
+                    RecordWriter(w => w.ScriptBody(c));
+                    return;
+                }
+                var type = c.GetType();
+                if (Writable(type)) RecordWriter(c.WriteSerialized);
+            }
+
+            void RecordWriter(Action<UnityYamlWriter.Writer> write)
+            {
+                m_FingerprintScratch ??= new StringBuilder(512);
+                m_FingerprintScratch.Clear();
+                write(new UnityYamlWriter.Writer(m_FingerprintScratch, m_Ids, null, Record, m_Locations));
+            }
+
             /// <summary>Writes every document once (the state of a pass starts empty).</summary>
             void Pass(List<GameObject> roots)
             {
@@ -595,6 +1098,20 @@ namespace Unbound.Runtime
             /// stays.</summary>
             void PruneUnreferenced()
             {
+                bool hasPrunable = m_Embedded.Count > 0;
+                if (!hasPrunable)
+                {
+                    foreach (var d in m_Out.Values)
+                    {
+                        if (d.Stripped()) { hasPrunable = true; break; }
+                    }
+                }
+                if (!hasPrunable)
+                {
+                    foreach (var pair in m_KeptEmbeddedClasses)
+                        if (m_Out.ContainsKey(pair.Key)) m_KeptAsRead.Add(pair.Value);
+                    return;
+                }
                 while (true)
                 {
                     var referenced = new HashSet<long>();
@@ -779,6 +1296,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
+                    m_FileInstances.Add(link.Instance);
                     // A new instance gets its PrefabInstance's file id now (its stand-ins' ids follow it).
                     if (InstanceFileId(link.Instance) == 0) m_NewInstances[link.Instance] = NewIds(0);
                     // A component added to an instance's GameObject is the scene's own object; a new
@@ -913,19 +1431,32 @@ namespace Unbound.Runtime
                     var state = Instance(link.Instance, go);
                     if (state != null)
                     {
-                        Modifications(state, go, link);
-                        for (int i = 0; i < components.Count; i++)
+                        if (state.Unchanged)
                         {
-                            var c = components[i];
-                            var componentLink = Link(c);
-                            if (componentLink == null)
+                            // Untouched PrefabInstance: its own PrefabInstance document is kept verbatim
+                            // from m_Source, while any unlinked added components still write their own documents.
+                            for (int i = 0; i < components.Count; i++)
                             {
-                                bool last = true;
-                                for (int j = i + 1; j < components.Count; j++)
-                                    if (Link(components[j]) != null) last = false;
-                                AddedComponent(state, c, go, link, last);
+                                var c = components[i];
+                                if (Link(c) == null) WriteComponent(c, go);
                             }
-                            else Modifications(state, c, componentLink);
+                        }
+                        else
+                        {
+                            Modifications(state, go, link);
+                            for (int i = 0; i < components.Count; i++)
+                            {
+                                var c = components[i];
+                                var componentLink = Link(c);
+                                if (componentLink == null)
+                                {
+                                    bool last = true;
+                                    for (int j = i + 1; j < components.Count; j++)
+                                        if (Link(components[j]) != null) last = false;
+                                    AddedComponent(state, c, go, link, last);
+                                }
+                                else Modifications(state, c, componentLink);
+                            }
                         }
                     }
                 }
@@ -939,7 +1470,7 @@ namespace Unbound.Runtime
                     // tests/projects/prefabstructuralsaves).
                     var childLink = Link(child.gameObject);
                     bool nestedOther = Compat.PrefabStructuralSavesMeasured && childLink != null && childLink.Instance != link?.Instance;
-                    if (link != null && (childLink == null || nestedOther) && Link(t) is PrefabLink transformLink && Instance(link.Instance, go) is InstanceState owner)
+                    if (link != null && (childLink == null || nestedOther) && Link(t) is PrefabLink transformLink && Instance(link.Instance, go) is InstanceState owner && !owner.Unchanged)
                     {
                         bool last = true;
                         for (int j = i + 1; j < t.childCount; j++)
@@ -1027,7 +1558,14 @@ namespace Unbound.Runtime
                 if (m_Instances.TryGetValue(data, out var state)) return state;
                 long id = InstanceFileId(data);
                 if (id != 0 && m_Source.TryGetValue(id, out var doc) && doc.ClassId == EngineTypes.PrefabInstanceId)
-                    state = new InstanceState { Document = Clone(doc), Rebuild = data.Edited };
+                {
+                    bool unchanged = m_BaselineFileValid && !data.Edited && data.HasBaselineFingerprint
+                        && data.BaselineAssetRevision == AssetDatabaseRuntime.PrefabAssetRevision
+                        && TryComputeInstanceFingerprint(data, root, m_Target.FlattenInstances, requireAllSourcesUnloaded: true,
+                            ref m_FingerprintScratch, ref m_FingerprintEmptyIds, out var h1, out var h2)
+                        && h1 == data.BaselineHash1 && h2 == data.BaselineHash2;
+                    state = new InstanceState { Document = Clone(doc), Rebuild = data.Edited, Unchanged = unchanged };
+                }
                 else
                     state = new InstanceState { Document = NewInstanceDocument(data, id, root), Rebuild = true };
                 state.Data = data;
@@ -1112,32 +1650,34 @@ namespace Unbound.Runtime
                 if (o is Component c && !script && !Writable(c.GetType()) && Enabled(c) == null) return;
                 var source = PrefabLinks.Source(o);
                 if (source == null) return;
+                // A stored modification takes the value the object has now, also one back at its
+                // source's (measured: tests/projects/scenesave prefab-writes sceneSave, the root's
+                // position after RevertPrefabInstance).
+                var stored = state.StoredPathsFor(link.SourceFileId);
+                if (stored == null && SameFieldsFast(state, o, source)) return;
                 // Compare instance fields (remapping only internal references of this PrefabInstance
                 // to their counterparts in the immediate source prefab) against the source object's
                 // unremapped fields. Do not remap the source object through nested prefab links, or
                 // unchanged internal references inside nested prefabs (such as SkinnedMeshRenderer
                 // bone transforms) compare unequal and emit spurious overrides.
-                var refs = new ValueReferences();
-                var toSource = PrefabInstances.ToSource(state.Data);
-                var original = PrefabValues.Fields(source, null, refs);
-                var current = PrefabValues.Fields(o, toSource, refs);
-                var before = new Dictionary<string, YText>(StringComparer.Ordinal);
-                foreach (var (path, value) in PrefabValues.Flatten(original)) before[path] = value;
-                // A stored modification takes the value the object has now, also one back at its
-                // source's (measured: tests/projects/scenesave prefab-writes sceneSave, the root's
-                // position after RevertPrefabInstance).
-                var stored = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var m in state.Data.Stored)
-                    if (!m.Target.IsNull && m.Target.FileId == link.SourceFileId) stored.Add(m.Path);
+                if (!m_SourceFlattened.TryGetValue(source, out var before))
+                {
+                    var original = PrefabValues.Fields(source, null, m_ValueRefs);
+                    before = new Dictionary<string, YText>(StringComparer.Ordinal);
+                    foreach (var (path, value) in PrefabValues.Flatten(original)) before[path] = value;
+                    m_SourceFlattened[source] = before;
+                }
+                var toSource = state.ToSource ??= PrefabInstances.ToSource(state.Data);
+                var current = PrefabValues.Fields(o, toSource, m_ValueRefs);
                 Dictionary<string, YText> liveByPath = null;
                 foreach (var (path, value) in PrefabValues.Flatten(current))
                 {
-                    if (!stored.Contains(path) && before.TryGetValue(path, out var was) && PrefabValues.Same(was, value)) continue;
+                    if ((stored == null || !stored.Contains(path)) && before.TryGetValue(path, out var was) && PrefabValues.Same(was, value)) continue;
                     if (value.Kind == YKind.Map)
                     {
-                        liveByPath ??= PrefabValues.ByPath(PrefabValues.Flatten(PrefabValues.Fields(o, null, refs)));
+                        liveByPath ??= PrefabValues.ByPath(PrefabValues.Flatten(PrefabValues.Fields(o, null, m_ValueRefs)));
                         var liveRef = liveByPath.TryGetValue(path, out var lr) ? lr : value;
-                        state.Changes.Add((link.SourceFileId, path, null, FormatModificationReference(liveRef, refs)));
+                        state.Changes.Add((link.SourceFileId, path, null, FormatModificationReference(liveRef, m_ValueRefs)));
                     }
                     else
                     {
@@ -1146,9 +1686,127 @@ namespace Unbound.Runtime
                 }
             }
 
+            static bool SameFloat(float a, float b) => BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
+
+            static bool SameVec3(Vector3 a, Vector3 b) => SameFloat(a.x, b.x) && SameFloat(a.y, b.y) && SameFloat(a.z, b.z);
+
+            static bool SameQuat(Quaternion a, Quaternion b) => SameFloat(a.x, b.x) && SameFloat(a.y, b.y) && SameFloat(a.z, b.z) && SameFloat(a.w, b.w);
+
+            bool SameRef(InstanceState state, Object a, Object b)
+            {
+                bool aNull = a == null;
+                bool bNull = b == null;
+                if (aNull || bNull) return aNull == bNull;
+                if (ReferenceEquals(a, b)) return true;
+                var la = Link(a);
+                if (la == null || !ReferenceEquals(la.Instance, state.Data)) return false;
+                var aSource = PrefabLinks.Source(a);
+                return aSource != null && ReferenceEquals(aSource, b);
+            }
+
+            /// <summary>Zero-allocation exact equality check for the most frequent scene object types
+            /// when there are no stored modifications for the target; returns false on any difference
+            /// or uncovered type so the full YAML diff handles it.</summary>
+            bool SameFieldsFast(InstanceState state, Object o, Object source)
+            {
+                if (o.GetType() != source.GetType()) return false;
+                if (o is GameObject go)
+                {
+                    var s = (GameObject)source;
+                    return go.m_Layer == s.m_Layer
+                        && go.m_Name == s.m_Name
+                        && go.m_Tag == s.m_Tag
+                        && go.m_NavMeshLayer == s.m_NavMeshLayer
+                        && go.m_StaticEditorFlags == s.m_StaticEditorFlags
+                        && go.m_IsActive == s.m_IsActive;
+                }
+                if (o is Component c)
+                {
+                    var type = c.GetType();
+                    if (type == typeof(Transform))
+                    {
+                        var t = (Transform)c;
+                        var s = (Transform)source;
+                        return SameQuat(t.m_LocalRotation, s.m_LocalRotation)
+                            && SameVec3(t.m_LocalPosition, s.m_LocalPosition)
+                            && SameVec3(t.m_LocalScale, s.m_LocalScale)
+                            && t.m_ConstrainProportionsScale == s.m_ConstrainProportionsScale
+                            && SameVec3(t.m_LocalEulerAnglesHint, s.m_LocalEulerAnglesHint);
+                    }
+                    if (type == typeof(MeshFilter))
+                    {
+                        return SameRef(state, ((MeshFilter)c).m_Mesh, ((MeshFilter)source).m_Mesh);
+                    }
+                    if (type == typeof(MeshRenderer))
+                    {
+                        var mr = (MeshRenderer)c;
+                        var s = (MeshRenderer)source;
+                        if (mr.m_Enabled != s.m_Enabled
+                            || mr.m_CastShadows != s.m_CastShadows
+                            || mr.m_ReceiveShadows != s.m_ReceiveShadows
+                            || mr.motionVectorGenerationMode != s.motionVectorGenerationMode
+                            || mr.lightProbeUsage != s.lightProbeUsage
+                            || mr.reflectionProbeUsage != s.reflectionProbeUsage
+                            || mr.rayTracingMode != s.rayTracingMode
+                            || mr.rayTracingAccelerationStructureBuildFlagsOverride != s.rayTracingAccelerationStructureBuildFlagsOverride
+                            || mr.rayTracingAccelerationStructureBuildFlags != s.rayTracingAccelerationStructureBuildFlags
+                            || mr.renderingLayerMask != s.renderingLayerMask
+                            || mr.m_SortingLayerID != s.m_SortingLayerID
+                            || mr.m_SortingOrder != s.m_SortingOrder
+                            || !SameFloat(mr.scaleInLightmap, s.scaleInLightmap)
+                            || mr.receiveGI != s.receiveGI
+                            || mr.m_PreserveUVs != s.m_PreserveUVs
+                            || mr.m_MinimumChartSize != s.m_MinimumChartSize
+                            || !SameFloat(mr.m_AutoUVMaxDistance, s.m_AutoUVMaxDistance)
+                            || !SameFloat(mr.m_AutoUVMaxAngle, s.m_AutoUVMaxAngle)
+                            || mr.m_IgnoreNormalsForChartDetection != s.m_IgnoreNormalsForChartDetection
+                            || mr.stitchLightmapSeams != s.stitchLightmapSeams
+                            || mr.m_LightmapParameters.FileId != s.m_LightmapParameters.FileId
+                            || mr.m_LightmapParameters.Type != s.m_LightmapParameters.Type
+                            || !string.Equals(mr.m_LightmapParameters.Guid, s.m_LightmapParameters.Guid, StringComparison.OrdinalIgnoreCase)
+                            || !SameRef(state, mr.probeAnchor, s.probeAnchor)
+                            || mr.m_Materials.Length != s.m_Materials.Length)
+                            return false;
+                        for (int i = 0; i < mr.m_Materials.Length; i++)
+                            if (!SameRef(state, mr.m_Materials[i], s.m_Materials[i])) return false;
+                        return true;
+                    }
+                    if (type == typeof(LODGroup))
+                    {
+                        var lod = (LODGroup)c;
+                        var s = (LODGroup)source;
+                        if (!SameVec3(lod.m_LocalReferencePoint, s.m_LocalReferencePoint)
+                            || !SameFloat(lod.m_Size, s.m_Size)
+                            || lod.m_FadeMode != s.m_FadeMode
+                            || lod.m_AnimateCrossFading != s.m_AnimateCrossFading
+                            || lod.m_LastLODIsBillboard != s.m_LastLODIsBillboard
+                            || lod.m_Enabled != s.m_Enabled
+                            || lod.m_LODs.Length != s.m_LODs.Length)
+                            return false;
+                        for (int i = 0; i < lod.m_LODs.Length; i++)
+                        {
+                            if (!SameFloat(lod.m_LODs[i].screenRelativeTransitionHeight, s.m_LODs[i].screenRelativeTransitionHeight)
+                                || !SameFloat(lod.m_LODs[i].fadeTransitionWidth, s.m_LODs[i].fadeTransitionWidth))
+                                return false;
+                            var r1 = lod.m_LODs[i].renderers ?? Array.Empty<Renderer>();
+                            var r2 = s.m_LODs[i].renderers ?? Array.Empty<Renderer>();
+                            if (r1.Length != r2.Length) return false;
+                            for (int j = 0; j < r1.Length; j++)
+                                if (!SameRef(state, r1[j], r2[j])) return false;
+                        }
+                        return true;
+                    }
+                    if (c is not MonoBehaviour && !Writable(type))
+                    {
+                        return Enabled(c) == Enabled((Component)source);
+                    }
+                }
+                return false;
+            }
+
             /// <summary>Formats an overridden object reference for a PrefabInstance modification:
             /// objects in this file (including stripped stand-ins of prefab instances) use local
-            /// fileIDs and are recorded during pass 1 so stand-ins are created; persistent assets
+            /// fileIDs and receive stand-ins on demand if not yet recorded; persistent assets
             /// use external GUID references.</summary>
             YText FormatModificationReference(YText liveRef, ValueReferences refs)
             {
@@ -1156,6 +1814,13 @@ namespace Unbound.Runtime
                 if (liveRef.Get("guid") != null) return liveRef;
                 var target = refs.ObjectOf(liveRef);
                 if (target == null) return FlowValue("{fileID: 0}");
+                if (Link(target) is PrefabLink targetLink && m_FileInstances.Contains(targetLink.Instance))
+                {
+                    if (target is MonoBehaviour mb && Link(mb.gameObject) is PrefabLink goLink && !m_Stands.Contains(mb.gameObject))
+                        Stand(mb.gameObject, goLink);
+                    if (!m_Stands.Contains(target))
+                        Stand(target, targetLink);
+                }
                 var written = FlowValue(new UnityYamlWriter.Writer(new StringBuilder(), m_Ids, null, Record, m_Locations).ReferenceText(target));
                 if (IsUnlocated(written))
                 {
@@ -1210,11 +1875,16 @@ namespace Unbound.Runtime
                 foreach (var state in m_Instances.Values)
                 {
                     if (state == null) continue;
+                    if (state.Unchanged)
+                    {
+                        m_Out[state.Document.FileId] = state.Document;
+                        continue;
+                    }
                     var modification = state.Document.Body.Get("m_Modification");
                     var list = modification?.Get("m_Modifications");
                     if (list == null) continue;
                     if (state.Rebuild) RebuildModifications(state, list);
-                    foreach (var change in state.Changes) SetModification(list, change, state.Data.SourceGuid);
+                    ApplyModifications(list, state.Changes, state.Data.SourceGuid);
                     modification.Set("m_AddedComponents", AddedList(state, modification.Get("m_AddedComponents"), state.AddedComponents, "components", false));
                     modification.Set("m_AddedGameObjects", AddedList(state, modification.Get("m_AddedGameObjects"), state.AddedGameObjects, "GameObjects", true));
                     RemovedComponents(state, modification);
@@ -1239,27 +1909,54 @@ namespace Unbound.Runtime
             {
                 var data = state.Data;
                 var removed = new List<(long FileId, string Guid)>();
+                HashSet<(long FileId, string Guid)> presentOnGo = null;
                 foreach (var o in PrefabInstances.ObjectsOf(data, state.Root))
                 {
                     if (o is not GameObject go || PrefabLinks.Source(go) is not GameObject sourceGo) continue;
+                    if (presentOnGo == null) presentOnGo = new HashSet<(long, string)>();
+                    else presentOnGo.Clear();
+                    foreach (var c in go.m_Components)
+                    {
+                        if (c == null || c.m_Destroyed) continue;
+                        var cl = PrefabLinks.Of(c);
+                        if (cl != null && ReferenceEquals(cl.Instance, data))
+                            presentOnGo.Add((cl.SourceFileId, (cl.SourceGuid ?? data.SourceGuid ?? "").ToLowerInvariant()));
+                    }
                     foreach (var sc in sourceGo.m_Components)
-                        if (sc != null && !sc.m_Destroyed && PrefabInstances.Counterpart(go, sc, data) == null
-                            && m_Locations.TryGet(sc, out var guid, out var fileId, out _)
-                            && (m_Target.Prefab || data.ConflictDroppedSources == null
-                                || !data.ConflictDroppedSources.Contains((go, fileId))
-                                || !HasConflictingAddedComponent(go, sc)))
+                    {
+                        if (sc == null || sc.m_Destroyed) continue;
+                        if (!m_Locations.TryGet(sc, out var guid, out var fileId, out _)) continue;
+                        if (presentOnGo.Contains((fileId, (guid ?? "").ToLowerInvariant()))) continue;
+                        // Fallback check in case of nested variant/link indirection
+                        if (PrefabInstances.Counterpart(go, sc, data) != null) continue;
+                        if (m_Target.Prefab || data.ConflictDroppedSources == null
+                            || !data.ConflictDroppedSources.Contains((go, fileId))
+                            || !HasConflictingAddedComponent(go, sc))
                             removed.Add((fileId, guid));
+                    }
                 }
+                var existingItems = modification.Get("m_RemovedComponents")?.Items;
+                if (removed.Count == 0 && (existingItems == null || existingItems.Count == 0))
+                {
+                    var empty = YText.Seq(flow: true);
+                    modification.Set("m_RemovedComponents", empty);
+                    return;
+                }
+                var removedIds = new HashSet<long>();
+                foreach (var r in removed) removedIds.Add(r.FileId);
                 var list = YText.Seq();
                 var listed = new HashSet<long>();
-                foreach (var item in modification.Get("m_RemovedComponents")?.Items ?? new List<YText>())
+                if (existingItems != null)
                 {
-                    long id = ParseFileId(item);
-                    // An entry of a component Unbound does not load stays; a loaded one while it is removed.
-                    bool loaded = AssetDatabaseRuntime.Load(item.Get("guid")?.Text ?? data.SourceGuid, id, typeof(Component)) != null;
-                    if (loaded && !removed.Exists(r => r.FileId == id)) continue;
-                    list.Items.Add(item.Clone());
-                    listed.Add(id);
+                    foreach (var item in existingItems)
+                    {
+                        long id = ParseFileId(item);
+                        // An entry of a component Unbound does not load stays; a loaded one while it is removed.
+                        bool loaded = AssetDatabaseRuntime.Load(item.Get("guid")?.Text ?? data.SourceGuid, id, typeof(Component)) != null;
+                        if (loaded && !removedIds.Contains(id)) continue;
+                        list.Items.Add(item.Clone());
+                        listed.Add(id);
+                    }
                 }
                 foreach (var (fileId, guid) in removed)
                     if (listed.Add(fileId)) list.Items.Add(FlowValue($"{{fileID: {fileId}, guid: {guid}, type: 3}}"));
@@ -1274,18 +1971,27 @@ namespace Unbound.Runtime
             {
                 if (!Compat.PrefabStructuralSavesMeasured) return;
                 var data = state.Data;
+                var existingItems = modification.Get("m_RemovedGameObjects")?.Items;
+                if ((existingItems == null || existingItems.Count == 0) && data.RemovedGameObjectRefs.Count == 0)
+                {
+                    modification.Set("m_RemovedGameObjects", YText.Seq(flow: true));
+                    return;
+                }
                 var presentSources = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
                 foreach (var o in PrefabInstances.ObjectsOf(data, state.Root))
                     if (o is GameObject go && PrefabLinks.Source(go) is GameObject sgo) presentSources.Add(sgo);
                 var list = YText.Seq();
                 var listed = new HashSet<(string Guid, long FileId)>();
-                foreach (var item in modification.Get("m_RemovedGameObjects")?.Items ?? new List<YText>())
+                if (existingItems != null)
                 {
-                    long id = ParseFileId(item);
-                    var guid = (item.Get("guid")?.Text ?? data.SourceGuid ?? "").ToLowerInvariant();
-                    var loaded = AssetDatabaseRuntime.Load(guid, id, typeof(GameObject)) as GameObject;
-                    if (loaded != null && presentSources.Contains(loaded)) continue;
-                    if (listed.Add((guid, id))) list.Items.Add(item.Clone());
+                    foreach (var item in existingItems)
+                    {
+                        long id = ParseFileId(item);
+                        var guid = (item.Get("guid")?.Text ?? data.SourceGuid ?? "").ToLowerInvariant();
+                        var loaded = AssetDatabaseRuntime.Load(guid, id, typeof(GameObject)) as GameObject;
+                        if (loaded != null && presentSources.Contains(loaded)) continue;
+                        if (listed.Add((guid, id))) list.Items.Add(item.Clone());
+                    }
                 }
                 foreach (var rRef in data.RemovedGameObjectRefs)
                 {
@@ -1425,31 +2131,94 @@ namespace Unbound.Runtime
 
             static string SourceGuid(InstanceState state) => state.Document.Body.Get("m_SourcePrefab")?.Get("guid")?.Text ?? "";
 
-            /// <summary>Sets a modification's value, else inserts it after the last one of the same or
-            /// a smaller target file id (the Editor keeps them ordered by target).</summary>
-            void SetModification(YText list, (long Target, string Path, YText Value, YText Reference) change, string sourceGuid)
+            /// <summary>Applies all changes to an instance's <c>m_Modifications</c> list in O(M + C log C):
+            /// existing entries are updated in-place in O(1), and new entries are inserted right before
+            /// the first existing entry with a larger target file id (preserving exact order among
+            /// same-target additions).</summary>
+            void ApplyModifications(YText list, List<(long Target, string Path, YText Value, YText Reference)> changes, string sourceGuid)
             {
-                int insertAt = list.Items.Count;
-                for (int i = 0; i < list.Items.Count; i++)
+                if (changes.Count == 0) return;
+                int existingCount = list.Items.Count;
+                var index = new Dictionary<(long, string), YText>(existingCount + changes.Count);
+                var existingTargets = new long[existingCount];
+                for (int i = 0; i < existingCount; i++)
                 {
                     var m = list.Items[i];
                     long target = ParseFileId(m.Get("target"));
-                    if (target == change.Target && m.Get("propertyPath")?.Text == change.Path)
-                    {
-                        Fill(m, change);
-                        return;
-                    }
-                    if (target > change.Target && insertAt == list.Items.Count) insertAt = i;
+                    existingTargets[i] = target;
+                    index.TryAdd((target, m.Get("propertyPath")?.Text ?? ""), m);
                 }
-                var guid = list.Items.Count > 0 ? list.Items[0].Get("target")?.Get("guid")?.Text : sourceGuid;
-                var entry = YText.Map();
-                entry.Add("target", FlowValue($"{{fileID: {change.Target}, guid: {guid}, type: 3}}"));
-                entry.Add("propertyPath", Raw(UnityYamlWriter.Scalar(change.Path)));
-                entry.Add("value", Raw(""));
-                entry.Add("objectReference", FlowValue("{fileID: 0}"));
-                Fill(entry, change);
-                list.Items.Insert(insertAt, entry);
+
+                var guid = existingCount > 0 ? list.Items[0].Get("target")?.Get("guid")?.Text : sourceGuid;
+                List<(long Target, int Order, YText Entry)> added = null;
+                for (int c = 0; c < changes.Count; c++)
+                {
+                    var change = changes[c];
+                    var key = (change.Target, change.Path);
+                    if (index.TryGetValue(key, out var existing))
+                    {
+                        Fill(existing, change);
+                        continue;
+                    }
+                    var entry = YText.Map();
+                    entry.Add("target", FlowValue($"{{fileID: {change.Target}, guid: {guid}, type: 3}}"));
+                    entry.Add("propertyPath", Raw(UnityYamlWriter.Scalar(change.Path)));
+                    entry.Add("value", Raw(""));
+                    entry.Add("objectReference", FlowValue("{fileID: 0}"));
+                    Fill(entry, change);
+                    index[key] = entry;
+                    (added ??= new List<(long, int, YText)>()).Add((change.Target, c, entry));
+                }
+
+                if (added == null) return;
                 list.Flow = false;
+
+                if (existingCount == 0)
+                {
+                    added.Sort((a, b) => a.Target != b.Target ? a.Target.CompareTo(b.Target) : a.Order.CompareTo(b.Order));
+                    for (int i = 0; i < added.Count; i++) list.Items.Add(added[i].Entry);
+                    return;
+                }
+
+                // Prefix max over existingTargets gives the first index i with existingTargets[i] > target
+                // via binary search, matching repeated linear-scan insertion even if existingTargets is unsorted.
+                var prefixMax = new long[existingCount];
+                long runningMax = long.MinValue;
+                for (int i = 0; i < existingCount; i++)
+                {
+                    if (existingTargets[i] > runningMax) runningMax = existingTargets[i];
+                    prefixMax[i] = runningMax;
+                }
+
+                var buckets = new Dictionary<int, List<(long Target, int Order, YText Entry)>>();
+                for (int i = 0; i < added.Count; i++)
+                {
+                    long target = added[i].Target;
+                    int lo = 0, hi = existingCount;
+                    while (lo < hi)
+                    {
+                        int mid = lo + ((hi - lo) >> 1);
+                        if (prefixMax[mid] > target) hi = mid;
+                        else lo = mid + 1;
+                    }
+                    if (!buckets.TryGetValue(lo, out var bucket))
+                        buckets[lo] = bucket = new List<(long, int, YText)>();
+                    bucket.Add(added[i]);
+                }
+
+                var merged = new List<YText>(existingCount + added.Count);
+                for (int i = 0; i <= existingCount; i++)
+                {
+                    if (buckets.TryGetValue(i, out var bucket))
+                    {
+                        if (bucket.Count > 1)
+                            bucket.Sort((a, b) => a.Target != b.Target ? a.Target.CompareTo(b.Target) : a.Order.CompareTo(b.Order));
+                        for (int j = 0; j < bucket.Count; j++) merged.Add(bucket[j].Entry);
+                    }
+                    if (i < existingCount) merged.Add(list.Items[i]);
+                }
+                list.Items.Clear();
+                list.Items.AddRange(merged);
             }
 
             static void Fill(YText m, (long Target, string Path, YText Value, YText Reference) change)

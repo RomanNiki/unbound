@@ -82,6 +82,13 @@ namespace Unbound.Runtime
         /// <summary>The stored modifications were changed since the file was read (applied, reverted
         /// or set): a save writes them, not the file's list.</summary>
         internal bool Edited;
+        /// <summary>Exact 128-bit baseline state fingerprint captured at Edit-mode scene load or
+        /// last save, used by <c>SceneFiles</c> to skip re-loading source prefabs and re-diffing
+        /// untouched instances.</summary>
+        internal bool HasBaselineFingerprint;
+        internal ulong BaselineHash1;
+        internal ulong BaselineHash2;
+        internal long BaselineAssetRevision;
         /// <summary>Base prefab component source file IDs dropped on load due to conflicting
         /// <c>m_AddedComponents</c> (keyed by owning instance GameObject): reported by
         /// <c>PrefabUtility.GetRemovedComponents</c> but not synthesized into

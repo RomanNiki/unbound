@@ -34,12 +34,12 @@ namespace UnityEngine
     [ClassId(205)]
     public partial class LODGroup : Component
     {
-        Vector3 m_LocalReferencePoint;
-        float m_Size = 1f;
-        LODFadeMode m_FadeMode;
-        bool m_AnimateCrossFading;
-        bool m_LastLODIsBillboard;
-        bool m_Enabled = true;
+        internal Vector3 m_LocalReferencePoint;
+        internal float m_Size = 1f;
+        internal LODFadeMode m_FadeMode;
+        internal bool m_AnimateCrossFading;
+        internal bool m_LastLODIsBillboard;
+        internal bool m_Enabled = true;
         internal LOD[] m_LODs = Array.Empty<LOD>();
         internal int m_Forced = -1;
         internal int m_NativeLodSlot = -1;

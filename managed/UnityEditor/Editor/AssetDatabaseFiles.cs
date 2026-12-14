@@ -97,6 +97,15 @@ namespace UnityEditor
             newMetas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var list = requests.ToList();
             if (list.Count == 0) return Array.Empty<string>();
+            for (int i = 0; i < list.Count; i++)
+            {
+                var p = list[i].Path;
+                if (p == null || !p.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                {
+                    AssetDatabaseRuntime.BumpPrefabAssetRevision();
+                    break;
+                }
+            }
             // The project's scripts hear of each .meta file about to be written for a new asset
             // (tests/projects/projectwindowutil create.*). The .meta files a refresh writes are not
             // reported yet: the engine writes them without listing the new paths first.

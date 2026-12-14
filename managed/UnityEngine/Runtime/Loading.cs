@@ -1172,6 +1172,8 @@ namespace Unbound.Runtime
             SceneRegistry.BumpHierarchyRevision();
             foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
+            if (!Application.IsPlayingRuntime)
+                EditorHooks.Current.CaptureScenePrefabBaselines(scene);
             return file;
         }
 
@@ -1488,7 +1490,12 @@ namespace Unbound.Runtime
             s_Objects.Clear();
             s_LocationsById.Clear();
             s_LocationIdCollisions.Clear();
+            s_PrefabAssetRevision++;
         }
+
+        static long s_PrefabAssetRevision = 1;
+        internal static long PrefabAssetRevision => s_PrefabAssetRevision;
+        internal static void BumpPrefabAssetRevision() => s_PrefabAssetRevision++;
 
         internal static void OnObjectIdReassigned(Object obj, int oldId, int newId)
         {
@@ -1988,28 +1995,32 @@ namespace Unbound.Runtime
         internal static bool IsBuiltin(Object o) => o is not null && s_Builtins.TryGetValue(o, out _);
 
         /// <summary>Where each loaded asset object is, for writing many references at once (a
-        /// save): built in once instead of searched per reference.</summary>
+        /// save): backed directly by <c>s_LocationsById</c> so construction is O(1) and assets
+        /// loaded mid-save are immediately visible, with per-GUID reference types cached.</summary>
         internal sealed class Locations
         {
-            readonly Dictionary<Object, (string Guid, long FileId)> m_Map = new Dictionary<Object, (string, long)>(ReferenceEqualityComparer.Instance);
             readonly Dictionary<string, int> m_Types = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-            internal Locations()
-            {
-                foreach (var pair in s_Objects)
-                    if (pair.Value is not null) m_Map.TryAdd(pair.Value, pair.Key);
-            }
+            internal Locations() { }
 
             /// <summary>The object's reference: its file id, GUID and reference type (0 a built-in
-            /// resource, 2 a YAML asset or prefab, 3 an imported asset).</summary>
+            /// resource, 2 a YAML native asset, 3 a prefab or imported asset).</summary>
             internal bool TryGet(Object o, out string guid, out long fileId, out int type)
             {
+                if ((object)o == null)
+                {
+                    (guid, fileId, type) = (null, 0, 0);
+                    return false;
+                }
                 if (s_Builtins.TryGetValue(o, out var builtin))
                 {
                     (guid, fileId, type) = (builtin.Item1, builtin.Item2, 0);
                     return true;
                 }
-                if (!m_Map.TryGetValue(o, out var at))
+                if (!s_LocationsById.TryGetValue(o.m_InstanceID, out var at)
+                    || !s_Objects.TryGetValue(at, out var registered)
+                    || (object)registered == null
+                    || (o.m_InstanceID == 0 && !ReferenceEquals(registered, o)))
                 {
                     (guid, fileId, type) = (null, 0, 0);
                     return false;
@@ -2017,7 +2028,7 @@ namespace Unbound.Runtime
                 (guid, fileId) = at;
                 if (!m_Types.TryGetValue(guid, out type))
                 {
-                    type = TryInfo(guid, out var info) ? (info?.Kind is "yaml" or "prefab" ? 2 : 3) : 2;
+                    type = TryInfo(guid, out var info) ? (info?.Kind == "yaml" ? 2 : 3) : 2;
                     m_Types[guid] = type;
                 }
                 return true;

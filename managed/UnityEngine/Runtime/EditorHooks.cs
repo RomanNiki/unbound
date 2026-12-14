@@ -86,6 +86,7 @@ namespace Unbound.Runtime
         bool IsEnteringPlayMode { get; }
         void NoteSingleSceneOpened();
         object CaptureEditModeSnapshot(SceneData scene);
+        void CaptureScenePrefabBaselines(SceneData scene);
         void BeginEditModeFrame();
         void RunQueuedEditModeUpdate();
         void ApplySessionRequest();
@@ -366,6 +367,7 @@ namespace Unbound.Runtime
         public bool IsEnteringPlayMode => false;
         public void NoteSingleSceneOpened() { }
         public object CaptureEditModeSnapshot(SceneData scene) => null;
+        public void CaptureScenePrefabBaselines(SceneData scene) { }
         public void BeginEditModeFrame() { }
         public void RunQueuedEditModeUpdate() { }
         public void ApplySessionRequest() { }
