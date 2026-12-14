@@ -74,15 +74,23 @@ namespace UnityEngine
             int count = m_Mesh.m_Vertices.Length;
             var source = m_Mesh.m_Colors;
             var colors = m_PreparedMesh.m_Colors;
+            bool colorsChanged = geometryChanged || colors == null || colors.Length != count;
             if (colors == null || colors.Length != count) colors = new Color32[count];
             for (int i = 0; i < count; i++)
             {
                 Color color = source != null && i < source.Length ? (Color)source[i] : Color.white;
                 if (convertToLinear) color = color.linear;
-                colors[i] = QuantizeCanvasColor(color * tint);
+                Color32 quantized = QuantizeCanvasColor(color * tint);
+                if (!colorsChanged)
+                {
+                    Color32 prev = colors[i];
+                    if (prev.r != quantized.r || prev.g != quantized.g || prev.b != quantized.b || prev.a != quantized.a)
+                        colorsChanged = true;
+                }
+                colors[i] = quantized;
             }
             m_PreparedMesh.m_Colors = colors;
-            m_PreparedMesh.m_Dirty = true;
+            if (colorsChanged) m_PreparedMesh.m_Dirty = true;
             return m_PreparedMesh;
         }
 
