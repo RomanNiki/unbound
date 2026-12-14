@@ -337,6 +337,7 @@ fn capture(
         &view,
         (width, height),
         output,
+        None,
     );
     let stride = width * 4;
     assert!(stride.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));

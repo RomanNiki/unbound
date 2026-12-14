@@ -39,6 +39,67 @@ struct ViewportGpuTarget {
     format: wgpu::TextureFormat,
 }
 
+/// Maximum age of a cached idle Play Mode egui tessellation before rebuilding toolbar telemetry
+/// (20 Hz idle refresh while Game View blits every frame at full uncapped FPS).
+const PLAY_UI_CACHE_MAX_AGE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlayUiCacheKey {
+    pub(crate) target_size: (u32, u32),
+    pub(crate) ppp_bits: u32,
+    pub(crate) scene_tex_id: Option<egui::TextureId>,
+    pub(crate) scene_tex_size: (u32, u32),
+    pub(crate) game_tex_id: Option<egui::TextureId>,
+    pub(crate) game_tex_size: (u32, u32),
+    pub(crate) is_paused: bool,
+    pub(crate) cursor_locked: bool,
+    pub(crate) active_viewport_kind: ActiveViewportKind,
+    pub(crate) mutation_rev: u64,
+    pub(crate) inspector_rev: u64,
+    pub(crate) asset_rev: u64,
+    pub(crate) hierarchy_rev: u64,
+    pub(crate) session_generation: u64,
+    pub(crate) hierarchy_cache_version: u64,
+    pub(crate) assets_cache_version: u64,
+    pub(crate) console_last_seq: u64,
+    pub(crate) console_counts: (usize, usize, usize, usize),
+    pub(crate) has_toast: bool,
+    pub(crate) show_stats: bool,
+}
+
+struct PlayUiRenderCache {
+    key: PlayUiCacheKey,
+    tris: Vec<egui::ClippedPrimitive>,
+    screen_desc: egui_wgpu::ScreenDescriptor,
+    built_at: Instant,
+    egui_requested_repaint: bool,
+}
+
+/// Pure eligibility check for reusing the cached Play Mode `egui` tessellation on an idle frame
+/// while still blitting the live Game View GPU frame every frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_reuse_play_ui_cache(
+    is_playing: bool,
+    raw_input_has_events: bool,
+    dirty: bool,
+    egui_requested_repaint: bool,
+    has_active_modal_or_overlay: bool,
+    has_active_drag: bool,
+    profiler_visible: bool,
+    key_matches: bool,
+    age: Duration,
+) -> bool {
+    is_playing
+        && !raw_input_has_events
+        && !dirty
+        && !egui_requested_repaint
+        && !has_active_modal_or_overlay
+        && !has_active_drag
+        && !profiler_visible
+        && key_matches
+        && age < PLAY_UI_CACHE_MAX_AGE
+}
+
 /// Native GPU Editor GUI hosted on top of `unbound-app` and wired to `EditSession` via [`EditorBridge`].
 pub struct EditorApp {
     ctx: egui::Context,
@@ -76,6 +137,8 @@ pub struct EditorApp {
     frame_counter: u64,
     reopen_launcher_flag: Arc<AtomicBool>,
     prewarm_modal: panels::prewarm_modal::PrewarmModalState,
+    play_ui_cache: Option<PlayUiRenderCache>,
+    play_ui_cache_dirty: bool,
 }
 
 /// Adaptive Play Mode hierarchy refresh cooldown after the previous snapshot completes:
@@ -161,6 +224,8 @@ impl EditorApp {
             frame_counter: 0,
             reopen_launcher_flag,
             prewarm_modal: panels::prewarm_modal::PrewarmModalState::default(),
+            play_ui_cache: None,
+            play_ui_cache_dirty: true,
         }
     }
 
@@ -496,6 +561,9 @@ impl EditorApp {
         let mut native_responses = std::mem::take(&mut self.native_response_scratch);
         native_responses.clear();
         self.bridge.drain_native_responses(&mut native_responses);
+        if !native_responses.is_empty() {
+            self.play_ui_cache_dirty = true;
+        }
         for resp in native_responses.drain(..) {
             self.apply_native_response(resp);
         }
@@ -1830,6 +1898,9 @@ impl EditorOverlay for EditorApp {
     }
 
     fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.play_ui_cache_dirty = true;
+        }
         if let WindowEvent::MouseInput {
             state,
             button: winit::event::MouseButton::Right,
@@ -1873,6 +1944,7 @@ impl EditorOverlay for EditorApp {
         if self.state.theme_dirty {
             self.state.theme.apply_to_egui(&self.ctx);
             self.state.theme_dirty = false;
+            self.play_ui_cache_dirty = true;
         }
 
         // 1. Blit separate Scene View and Game View GPU frames into dedicated persistent egui
@@ -1945,32 +2017,87 @@ impl EditorOverlay for EditorApp {
             }
         }
 
-        // 2. Run immediate-mode egui pass.
+        // 2. Run immediate-mode egui pass, or reuse the cached Play Mode tessellation when idle
+        //    so uncapped Play Mode avoids ~0.8 ms/frame of redundant egui layout + buffer uploads
+        //    while still blitting and presenting the live Game View texture every frame.
         let Some(ws) = self.winit_state.as_mut() else {
             return;
         };
         let raw_input = ws.take_egui_input(ctx.window);
-
-        let mut full_output = self.ui_frame(raw_input);
-        if let Some(ws) = self.winit_state.as_mut() {
-            ws.handle_platform_output(ctx.window, std::mem::take(&mut full_output.platform_output));
+        let cache_key = self.build_play_ui_cache_key(ctx.target_size, ppp);
+        let has_active_modal_or_overlay = self.prewarm_modal.should_display()
+            || !self.state.custom_windows.is_empty()
+            || self.state.build_job.is_some()
+            || !self.state.pending_open_tabs.is_empty()
+            || self.state.pending_layout_preset.is_some()
+            || self.state.pending_save_layout
+            || self.state.pending_reset_layout
+            || self.state.quick_search_open
+            || self.state.add_component_open
+            || self.state.object_picker.is_some()
+            || self.state.pending_children_confirm.is_some()
+            || self.state.pending_prefab_stage_exit.is_some()
+            || self.state.project_create_modal.is_some();
+        let has_active_drag = self.state.viewport_pointer_dragging
+            || self.state.active_live_drag.is_some()
+            || self.rmb_held;
+        let profiler_visible = self.layout.is_tab_visible(&EditorTab::Profiler);
+        let reuse_cached = self.play_ui_cache.as_ref().is_some_and(|cache| {
+            can_reuse_play_ui_cache(
+                self.state.status.is_playing,
+                !raw_input.events.is_empty(),
+                self.play_ui_cache_dirty,
+                cache.egui_requested_repaint,
+                has_active_modal_or_overlay,
+                has_active_drag,
+                profiler_visible,
+                cache.key == cache_key,
+                ui_start.saturating_duration_since(cache.built_at),
+            )
+        });
+        if reuse_cached {
+            self.paint_cached_frame(ctx.queue, encoder, ctx.target_view);
+        } else {
+            let mut full_output = self.ui_frame(raw_input);
+            if let Some(ws) = self.winit_state.as_mut() {
+                ws.handle_platform_output(
+                    ctx.window,
+                    std::mem::take(&mut full_output.platform_output),
+                );
+            }
+            let egui_requested_repaint = full_output
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay < PLAY_UI_CACHE_MAX_AGE);
+            let cache_out = if self.state.status.is_playing {
+                let post_key = self.build_play_ui_cache_key(ctx.target_size, ppp);
+                Some((post_key, ui_start, egui_requested_repaint))
+            } else {
+                self.play_ui_cache = None;
+                None
+            };
+            self.paint_frame(
+                ctx.device,
+                ctx.queue,
+                encoder,
+                ctx.target_view,
+                ctx.target_size,
+                full_output,
+                cache_out,
+            );
+            self.play_ui_cache_dirty = false;
         }
-        self.paint_frame(
-            ctx.device,
-            ctx.queue,
-            encoder,
-            ctx.target_view,
-            ctx.target_size,
-            full_output,
-        );
 
         let ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
         self.state.ui_ms_smoothed = self.state.ui_ms_smoothed * 0.9 + ui_ms * 0.1;
     }
 
-    fn on_resize(&mut self, _width: u32, _height: u32) {}
+    fn on_resize(&mut self, _width: u32, _height: u32) {
+        self.play_ui_cache_dirty = true;
+    }
 
     fn shutdown(&mut self) {
+        self.play_ui_cache = None;
         self.prewarm_modal.cancel_if_active();
         if self.state.reopen_launcher_requested {
             self.reopen_launcher_flag.store(true, Ordering::SeqCst);
@@ -2256,6 +2383,75 @@ impl EditorApp {
         full_output
     }
 
+    fn build_play_ui_cache_key(&self, target_size: (u32, u32), ppp: f32) -> PlayUiCacheKey {
+        PlayUiCacheKey {
+            target_size,
+            ppp_bits: ppp.to_bits(),
+            scene_tex_id: self.state.scene_viewport_texture_id,
+            scene_tex_size: self.state.scene_viewport_texture_size,
+            game_tex_id: self.state.game_viewport_texture_id,
+            game_tex_size: self.state.game_viewport_texture_size,
+            is_paused: self.state.status.is_paused,
+            cursor_locked: self.state.cursor_locked,
+            active_viewport_kind: self.state.active_viewport_kind,
+            mutation_rev: self.state.last_seen_mutation_rev,
+            inspector_rev: self.state.last_seen_inspector_rev,
+            asset_rev: self.state.last_seen_asset_rev,
+            hierarchy_rev: self.state.last_seen_hierarchy_rev,
+            session_generation: self.state.last_seen_generation,
+            hierarchy_cache_version: self.state.hierarchy_cache_version,
+            assets_cache_version: self.state.assets_cache_version,
+            console_last_seq: self.state.console_last_seq,
+            console_counts: (
+                self.state.console_counts.logs,
+                self.state.console_counts.warnings,
+                self.state.console_counts.errors,
+                self.state.console_counts.exceptions,
+            ),
+            has_toast: self.state.status_toast.is_some(),
+            show_stats: self.state.game_show_stats,
+        }
+    }
+
+    fn paint_cached_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+    ) {
+        let (Some(renderer), Some(cache)) = (self.renderer.as_mut(), self.play_ui_cache.as_ref())
+        else {
+            return;
+        };
+        {
+            let clear = self.state.theme.bg;
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound editor egui pass (cached)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(clear.r()) / 255.0,
+                            g: f64::from(clear.g()) / 255.0,
+                            b: f64::from(clear.b()) / 255.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render(&mut pass.forget_lifetime(), &cache.tris, &cache.screen_desc);
+        }
+        queue.submit([encoder.finish()]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn paint_frame(
         &mut self,
         device: &wgpu::Device,
@@ -2264,6 +2460,7 @@ impl EditorApp {
         target_view: &wgpu::TextureView,
         target_size: (u32, u32),
         mut full_output: egui::FullOutput,
+        cache_out: Option<(PlayUiCacheKey, Instant, bool)>,
     ) {
         let pixels_per_point = full_output.pixels_per_point;
         let tris = self.ctx.tessellate(full_output.shapes, pixels_per_point);
@@ -2317,6 +2514,16 @@ impl EditorApp {
             renderer.free_texture(id);
         }
         full_output.textures_delta.clear();
+
+        if let Some((key, built_at, egui_requested_repaint)) = cache_out {
+            self.play_ui_cache = Some(PlayUiRenderCache {
+                key,
+                tris,
+                screen_desc,
+                built_at,
+                egui_requested_repaint,
+            });
+        }
     }
 }
 
@@ -2884,5 +3091,56 @@ fn show_prefab_unsaved_exit_modal(
 
     if close_modal {
         state.pending_prefab_stage_exit = None;
+    }
+}
+
+#[cfg(test)]
+mod play_ui_cache_tests {
+    use super::*;
+
+    #[test]
+    fn play_ui_cache_eligibility_and_invalidation() {
+        let fresh = Duration::from_millis(10);
+        assert!(can_reuse_play_ui_cache(
+            true, false, false, false, false, false, false, true, fresh
+        ));
+        // Edit mode never reuses the Play Mode idle cache.
+        assert!(!can_reuse_play_ui_cache(
+            false, false, false, false, false, false, false, true, fresh
+        ));
+        // Any input event, dirty flag, egui repaint request, modal/overlay, drag, profiler, or key mismatch invalidates.
+        assert!(!can_reuse_play_ui_cache(
+            true, true, false, false, false, false, false, true, fresh
+        ));
+        assert!(!can_reuse_play_ui_cache(
+            true, false, true, false, false, false, false, true, fresh
+        ));
+        assert!(!can_reuse_play_ui_cache(
+            true, false, false, true, false, false, false, true, fresh
+        ));
+        assert!(!can_reuse_play_ui_cache(
+            true, false, false, false, true, false, false, true, fresh
+        ));
+        assert!(!can_reuse_play_ui_cache(
+            true, false, false, false, false, true, false, true, fresh
+        ));
+        assert!(!can_reuse_play_ui_cache(
+            true, false, false, false, false, false, true, true, fresh
+        ));
+        assert!(!can_reuse_play_ui_cache(
+            true, false, false, false, false, false, false, false, fresh
+        ));
+        // Stale cache (>= PLAY_UI_CACHE_MAX_AGE) triggers a periodic telemetry rebuild.
+        assert!(!can_reuse_play_ui_cache(
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            PLAY_UI_CACHE_MAX_AGE
+        ));
     }
 }
