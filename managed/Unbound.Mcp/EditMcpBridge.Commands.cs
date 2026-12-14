@@ -465,7 +465,11 @@ namespace Unbound.Mcp
             foreach (var item in items)
             {
                 if (string.IsNullOrEmpty(item.path)) continue;
-                bool enabled = Menu.GetEnabled(item.path);
+                // CONTEXT/... validators expect a target component in MenuCommand.context and
+                // must not be invoked eagerly with a null context during global menu listing.
+                bool enabled = Menu.IsContextMenuPath(item.path) || Menu.IsInternalMenuPath(item.path)
+                    ? false
+                    : Menu.GetEnabled(item.path);
                 if (!includeDisabled && !enabled) continue;
                 arr.Add(new JsonObject
                 {

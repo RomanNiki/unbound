@@ -112,6 +112,27 @@ namespace UnityEditor
             return false;
         }
 
+        /// <summary>Whether <paramref name="menuPath"/> is a component/object context menu
+        /// (<c>CONTEXT/...</c>), whose command and validation methods expect a target
+        /// <see cref="MenuCommand.context"/> when opened on an object rather than eager
+        /// menu-bar validation.</summary>
+        internal static bool IsContextMenuPath(string menuPath)
+        {
+            if (string.IsNullOrEmpty(menuPath)) return false;
+            var trimmed = menuPath.AsSpan().TrimStart('/');
+            return trimmed.StartsWith("CONTEXT/".AsSpan(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Whether <paramref name="menuPath"/> belongs to an internal menu root
+        /// (<c>internal:...</c> or <c>internal/...</c>) not shown in the top menu bar.</summary>
+        internal static bool IsInternalMenuPath(string menuPath)
+        {
+            if (string.IsNullOrEmpty(menuPath)) return false;
+            var trimmed = menuPath.AsSpan().TrimStart('/');
+            return trimmed.StartsWith("internal:".AsSpan(), StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("internal/".AsSpan(), StringComparison.OrdinalIgnoreCase);
+        }
+
         public static void SetChecked(string menuPath, bool isChecked)
         {
             MainThreadCheck.Check("SetChecked");

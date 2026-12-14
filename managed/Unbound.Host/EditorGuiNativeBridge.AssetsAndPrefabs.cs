@@ -1130,6 +1130,10 @@ public static unsafe partial class EditorGuiNativeBridge
         foreach (var item in items)
         {
             if (string.IsNullOrEmpty(item.path)) continue;
+            // CONTEXT/... validators expect a target component in MenuCommand.context and are
+            // only invoked when a context menu is opened on a matching target, never during
+            // top menu-bar discovery; internal roots are likewise omitted from the menu bar.
+            if (Menu.IsContextMenuPath(item.path) || Menu.IsInternalMenuPath(item.path)) continue;
             bool enabled = Menu.GetEnabled(item.path);
             if (!includeDisabled && !enabled) continue;
             arr.Add(BinVal.Obj(new Dictionary<string, BinVal>
