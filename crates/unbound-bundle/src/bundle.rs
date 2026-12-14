@@ -1633,7 +1633,12 @@ fn inline_sprite(body: &mut Value) {
         }
     }
     if let Some(Value::Map(rd)) = get_mut(map, "m_RD") {
-        set_if_missing(rd, "serializedVersion", Value::Scalar("3".into()));
+        let rd_ver = if rd.get("m_SourceSkin").is_some() {
+            "2"
+        } else {
+            "3"
+        };
+        set_if_missing(rd, "serializedVersion", Value::Scalar(rd_ver.into()));
         if let Some(Value::Map(trect)) = get_mut(rd, "textureRect") {
             set_if_missing(trect, "serializedVersion", Value::Scalar("2".into()));
         }
@@ -2589,9 +2594,21 @@ mod crc_tests {
         true_body
             .0
             .push(("m_IsPolygon".into(), Value::Scalar("true".into())));
+        let mut v2_rd = Map::default();
+        v2_rd
+            .0
+            .push(("m_SourceSkin".into(), Value::Seq(Vec::new())));
+        true_body.0.push(("m_RD".into(), Value::Map(v2_rd)));
         let mut true_val = Value::Map(true_body);
         inline_sprite(&mut true_val);
         let Value::Map(tm) = &true_val else { panic!() };
         assert_eq!(tm.get("m_IsPolygon"), Some(&Value::Scalar("1".into())));
+        let Value::Map(trd) = tm.get("m_RD").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            trd.get("serializedVersion"),
+            Some(&Value::Scalar("2".into()))
+        );
     }
 }

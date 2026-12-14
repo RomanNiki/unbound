@@ -1107,7 +1107,8 @@ fn collect_package_resources_shader_files(package_roots: &[PathBuf]) -> Vec<Path
 }
 
 /// Extracts shader names listed in `ProjectSettings/GraphicsSettings.asset` under
-/// `m_AlwaysIncludedShaders:` by mapping their GUIDs through `guid_to_shader_name`.
+/// `m_AlwaysIncludedShaders:` using `unbound_yaml` and `resolve_material_shader_name`
+/// (covering both GUID-referenced project/package shaders and built-in `fileID` shaders).
 fn collect_always_included_shaders(
     project_root: &Path,
     guid_to_shader_name: &HashMap<String, String>,
@@ -1118,47 +1119,25 @@ fn collect_always_included_shaders(
     let Ok(text) = fs::read_to_string(gs) else {
         return Vec::new();
     };
+    let Ok(docs) = unbound_yaml::parse_documents(&text) else {
+        return Vec::new();
+    };
     let mut out = BTreeSet::new();
-    let mut in_section = false;
-    let mut section_indent = 0usize;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    for doc in docs {
+        let Some(entries) = doc
+            .body
+            .get("m_AlwaysIncludedShaders")
+            .and_then(|v| v.as_seq())
+        else {
             continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if let Some(rest) = trimmed.strip_prefix("m_AlwaysIncludedShaders:") {
-            in_section = rest.trim() != "[]";
-            section_indent = indent;
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        if indent <= section_indent && !trimmed.starts_with('-') {
-            in_section = false;
-            continue;
-        }
-        if let Some(guid) = extract_inline_guid(trimmed) {
-            if let Some(name) = guid_to_shader_name.get(&guid) {
-                out.insert(name.clone());
+        };
+        for entry in entries {
+            if let Some(name) = resolve_material_shader_name(entry, guid_to_shader_name) {
+                out.insert(name);
             }
         }
     }
     out.into_iter().collect()
-}
-
-fn extract_inline_guid(line: &str) -> Option<String> {
-    let idx = line.find("guid:")?;
-    let rest = line[idx + 5..].trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_hexdigit())
-        .unwrap_or(rest.len());
-    if end == 32 {
-        Some(rest[..end].to_ascii_lowercase())
-    } else {
-        None
-    }
 }
 
 fn harvest_material_keywords(

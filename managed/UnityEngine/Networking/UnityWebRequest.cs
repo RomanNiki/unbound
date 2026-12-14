@@ -143,7 +143,8 @@ namespace UnityEngine.Networking
             {
                 if (value == null) throw new ArgumentNullException(nameof(value));
                 CheckModifiable("URL");
-                if (!OperatingSystem.IsWindows() && value.IsAbsoluteUri && value.IsFile && value.IsUnc)
+                if (!OperatingSystem.IsWindows() && value.IsAbsoluteUri && value.IsFile && value.IsUnc
+                    && value.OriginalString.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
                     m_Url = NormalizeUrl(value.OriginalString);
                 else
                     m_Url = value.IsAbsoluteUri ? value.AbsoluteUri : value.OriginalString;
@@ -164,6 +165,8 @@ namespace UnityEngine.Networking
             return "http://" + url;
         }
 
+        static readonly char[] s_QueryOrFragment = { '?', '#' };
+
         /// <summary>Resolves a file:// URI to a local path. On POSIX platforms, two-slash file URLs
         /// (e.g. <c>file://Users/...</c> produced when a Uri is constructed from a path missing its
         /// third slash) parse as Windows UNC paths (<c>\\users\...</c>) in .NET; normalize those
@@ -176,7 +179,7 @@ namespace UnityEngine.Networking
                 var rest = rawUrl.Substring("file://".Length);
                 if (rest.StartsWith("localhost/", StringComparison.OrdinalIgnoreCase))
                     rest = rest.Substring("localhost".Length);
-                var queryOrFrag = rest.IndexOfAny(new[] { '?', '#' });
+                var queryOrFrag = rest.IndexOfAny(s_QueryOrFragment);
                 if (queryOrFrag >= 0)
                     rest = rest.Substring(0, queryOrFrag);
                 var unescaped = Uri.UnescapeDataString(rest);
