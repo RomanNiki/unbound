@@ -1141,6 +1141,9 @@ namespace Unbound.Runtime
             ulong prevOverrideMask = editCamera.overrideSceneCullingMask;
             ulong prevLightSceneMask = LightingGlobals.ActiveSceneCullingMask;
             bool prevIsoLight = LightingGlobals.UsePrefabIsolationEnvironment;
+            bool prevHeadlight = LightingGlobals.UseSceneHeadlight;
+            Vector3 prevHeadlightDir = LightingGlobals.SceneHeadlightDirection;
+            bool prevSuppressFog = LightingGlobals.SuppressFog;
             bool prevSuppressOverlay = s_SuppressEditOverlay;
             RenderTexture srpTarget = null;
             try
@@ -1158,8 +1161,17 @@ namespace Unbound.Runtime
                 LightingGlobals.ActiveSceneCullingMask = greyedInContext ? contextMask : editCamera.EffectiveSceneCullingMask;
                 LightingGlobals.UsePrefabIsolationEnvironment = !greyedInContext
                     && EditorHooks.IsEditorLoaded && EditorHooks.Current.UsePrefabStageIsolationLighting;
+                LightingGlobals.UseSceneHeadlight = !EditModeView.SceneLighting;
+                LightingGlobals.SceneHeadlightDirection = -editCamera.transform.forward;
+                LightingGlobals.SuppressFog = !EditModeView.ShowFog;
                 EmitLightingGlobals();
                 EmitFrameGlobals();
+                if (!EditModeView.ShowAnimatedMaterials)
+                {
+                    GfxStream.GlobalVector("_Time", Vector4.zero);
+                    GfxStream.GlobalVector("_SinTime", Vector4.zero);
+                    GfxStream.GlobalVector("_CosTime", Vector4.one);
+                }
                 ReflectionProbe.UpdateRealtime();
 
                 if (EditModeView.ShadingMode == 1)
@@ -1253,6 +1265,9 @@ namespace Unbound.Runtime
                 s_SuppressEditOverlay = prevSuppressOverlay;
                 LightingGlobals.ActiveSceneCullingMask = prevLightSceneMask;
                 LightingGlobals.UsePrefabIsolationEnvironment = prevIsoLight;
+                LightingGlobals.UseSceneHeadlight = prevHeadlight;
+                LightingGlobals.SceneHeadlightDirection = prevHeadlightDir;
+                LightingGlobals.SuppressFog = prevSuppressFog;
                 editCamera.targetTexture = prevTarget;
                 editCamera.clearFlags = prevClearFlags;
                 editCamera.overrideSceneCullingMask = prevOverrideMask;
@@ -1407,6 +1422,10 @@ namespace Unbound.Runtime
             var prevStream = GfxStream.Current;
             ulong prevLightSceneMask = LightingGlobals.ActiveSceneCullingMask;
             bool prevIsoLight = LightingGlobals.UsePrefabIsolationEnvironment;
+            bool prevHeadlight = LightingGlobals.UseSceneHeadlight;
+            Vector3 prevHeadlightDir = LightingGlobals.SceneHeadlightDirection;
+            bool prevSuppressFog = LightingGlobals.SuppressFog;
+            bool prevWireframe = GL.wireframe;
             bool prevSuppressOverlay = s_SuppressEditOverlay;
             InDrawingFrame = true;
             try
@@ -1427,9 +1446,20 @@ namespace Unbound.Runtime
                     LightingGlobals.ActiveSceneCullingMask = greyedInContext ? contextMask : cameras[0].EffectiveSceneCullingMask;
                     LightingGlobals.UsePrefabIsolationEnvironment = !greyedInContext
                         && EditorHooks.IsEditorLoaded && EditorHooks.Current.UsePrefabStageIsolationLighting;
+                    LightingGlobals.UseSceneHeadlight = !EditModeView.SceneLighting;
+                    LightingGlobals.SceneHeadlightDirection = -cameras[0].transform.forward;
+                    LightingGlobals.SuppressFog = !EditModeView.ShowFog;
+                    if (EditModeView.ShadingMode == 1)
+                        GL.wireframe = true;
                 }
                 EmitLightingGlobals();
                 EmitFrameGlobals();
+                if (isSingleEditorCam && !EditModeView.ShowAnimatedMaterials)
+                {
+                    GfxStream.GlobalVector("_Time", Vector4.zero);
+                    GfxStream.GlobalVector("_SinTime", Vector4.zero);
+                    GfxStream.GlobalVector("_CosTime", Vector4.one);
+                }
 
                 var savedTargets = new RenderTexture[cameras.Count];
                 for (int i = 0; i < cameras.Count; i++)
@@ -1507,6 +1537,10 @@ namespace Unbound.Runtime
                     s_SuppressEditOverlay = prevSuppressOverlay;
                     LightingGlobals.ActiveSceneCullingMask = prevLightSceneMask;
                     LightingGlobals.UsePrefabIsolationEnvironment = prevIsoLight;
+                    LightingGlobals.UseSceneHeadlight = prevHeadlight;
+                    LightingGlobals.SceneHeadlightDirection = prevHeadlightDir;
+                    LightingGlobals.SuppressFog = prevSuppressFog;
+                    GL.wireframe = prevWireframe;
                     for (int i = 0; i < cameras.Count; i++)
                         cameras[i].targetTexture = savedTargets[i];
                     if (resizedScreen)
@@ -7010,6 +7044,7 @@ namespace Unbound.Runtime
             int mask = context.CullingMask;
             s_Visible.Clear();
             context.BuiltinVisibleCount = -1;
+            bool skipParticles = EditModeView.IsRenderingEditorCamera(context.Camera) && !EditModeView.ShowParticles;
             if (RenderRegistry.Renderers.EnsureNativeSynced())
             {
                 RenderWorldNative.SyncDynamicRenderers((uint)mask, useCullingBounds: true, prepare: true);
@@ -7022,11 +7057,17 @@ namespace Unbound.Runtime
                     visBuf.AsSpan(0, visCount).CopyTo(context.BuiltinVisibleSlots);
                 context.BuiltinVisibleCount = visCount;
                 context.BuiltinVisibleLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
+                bool skippedAnyParticle = false;
                 for (int i = 0; i < visCount; i++)
                 {
                     uint entry = visBuf[i];
                     var renderer = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
                     if (!renderer) continue;
+                    if (skipParticles && renderer is ParticleSystemRenderer)
+                    {
+                        skippedAnyParticle = true;
+                        continue;
+                    }
                     bool inView = (entry & RenderWorldNative.BuiltinInViewBit) != 0;
                     try
                     {
@@ -7039,6 +7080,8 @@ namespace Unbound.Runtime
                         Debug.LogException(e, renderer);
                     }
                 }
+                if (skippedAnyParticle)
+                    context.BuiltinVisibleCount = -1;
                 return;
             }
             var culling = Culler.ForContext(context);
@@ -7046,6 +7089,7 @@ namespace Unbound.Runtime
             foreach (var renderer in RenderRegistry.Renderers)
             {
                 if (!renderer || renderer.forceRenderingOff) continue;
+                if (skipParticles && renderer is ParticleSystemRenderer) continue;
                 var go = renderer.m_GameObject;
                 if ((go.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
                 if ((mask & (1 << go.m_Layer)) == 0) continue;
@@ -7170,8 +7214,10 @@ namespace Unbound.Runtime
 
                 // Image effects render the scene into a temporary, then each effect into the next;
                 // [ImageEffectOpaque] ones run on it after the opaque objects.
-                var effects = ImageEffects(camera, false);
-                var opaqueEffects = ImageEffects(camera, true);
+                bool allowImageEffects = !EditModeView.IsRenderingEditorCamera(camera)
+                    || (EditModeView.ShowPostProcessing && EditModeView.ShadingMode != 1);
+                var effects = allowImageEffects ? ImageEffects(camera, false) : s_EmptyImageEffects;
+                var opaqueEffects = allowImageEffects ? ImageEffects(camera, true) : s_EmptyImageEffects;
                 // Target buffers set from script stand for the target texture (several colors:
                 // bound after the camera's setup).
                 var buffers = camera.targetTexture == null ? camera.TargetBufferHandles() : null;
@@ -7462,6 +7508,7 @@ namespace Unbound.Runtime
                     Unbound.Runtime.NativePlugins.QueryStereoOverride(1);
                 }
                 RunEvent(camera, CameraEvent.BeforeHaloAndLensFlares, sceneTarget);
+                if (!EditModeView.IsRenderingEditorCamera(camera) || EditModeView.ShowFlares)
                 {
                     ulong haloTarget = sceneTarget != null ? TextureHandles.Of(sceneTarget) : 0;
                     if (GfxStream.Current.Color != haloTarget)
@@ -7601,6 +7648,9 @@ namespace Unbound.Runtime
                 }
             }
         }
+
+        static readonly List<(MonoBehaviour Script, ScriptMessages Messages)> s_EmptyImageEffects =
+            new List<(MonoBehaviour Script, ScriptMessages Messages)>(0);
 
         /// <summary>The camera's OnRenderImage scripts, in component order: those marked
         /// [ImageEffectOpaque] (<paramref name="opaque"/>) or the others.</summary>

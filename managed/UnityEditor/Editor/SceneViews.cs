@@ -278,6 +278,36 @@ namespace UnityEditor
             m_SceneViewState.showImageEffects = showImageEffects;
         }
 
+        internal void SetEditModeEffectsEnabled(bool fxEnabled)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.fxEnabled = fxEnabled;
+        }
+
+        internal void SetEditModeShowFog(bool showFog)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.showFog = showFog;
+        }
+
+        internal void SetEditModeShowFlares(bool showFlares)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.showFlares = showFlares;
+        }
+
+        internal void SetEditModeShowParticles(bool showParticles)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.showParticleSystems = showParticles;
+        }
+
+        internal void SetEditModeAlwaysRefresh(bool alwaysRefresh)
+        {
+            m_SceneViewState ??= new SceneViewState();
+            m_SceneViewState.alwaysRefresh = alwaysRefresh;
+        }
+
         internal void SetEditModeSceneLighting(bool sceneLighting)
         {
             m_SceneIsLit = sceneLighting;

@@ -3,7 +3,7 @@
 //! and clean Unity-style bottom Status Bar.
 
 use crate::{
-    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
+    bridge::{EditorBridge, EditorCameraPatch, NativeGuiCommand, RefreshFlags},
     layout::{EditorDockLayout, EditorTab, LayoutPreset},
     shortcuts,
     state::{AssetEntry, DynamicMenuItem, EditorState, EditorTool},
@@ -11,7 +11,6 @@ use crate::{
     widgets::{self, IconKind},
 };
 use egui::{Color32, CornerRadius, Id, Margin, RichText, Sense, Stroke, Ui, vec2};
-use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 use unbound_mcp::{ConsoleLevel, SessionPhase};
 
@@ -902,7 +901,10 @@ pub fn show_toolbar(
                         state.pivot_mode = state.pivot_mode.toggle();
                         bridge.send_command(
                             NativeGuiCommand::EditorCameraSet {
-                                patch: json!({ "pivotMode": state.pivot_mode.as_mcp_str() }),
+                                patch: Box::new(EditorCameraPatch {
+                                    pivot_mode: Some(state.pivot_mode.as_mcp_str().into()),
+                                    ..Default::default()
+                                }),
                             },
                             "Toggle Pivot Mode",
                             RefreshFlags::NONE,

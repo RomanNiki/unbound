@@ -2368,6 +2368,8 @@ namespace Unbound.Runtime
         static void CollectVisibleLights(ref ScriptableCullingParameters parameters, ulong activeLightSceneMask, List<Light> lights)
         {
             lights.Clear();
+            if (Unbound.Runtime.LightingGlobals.UseSceneHeadlight)
+                return;
             var local = s_LocalLights;
             local.Clear();
             var origin = parameters.origin;

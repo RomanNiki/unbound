@@ -26,6 +26,7 @@ pub enum ShortcutAction {
     MaximizeHoveredTab,
     OpenQuickSearch,
     OpenPrefabInContext,
+    ToggleSceneOverlays,
 }
 
 /// Evaluates Unity 6000.0 editor shortcuts for the current frame.
@@ -151,6 +152,7 @@ pub fn collect_shortcuts(
                 Key::X => actions.push(ShortcutAction::TogglePivotSpace),
                 Key::F => actions.push(ShortcutAction::FrameSelected),
                 Key::P => actions.push(ShortcutAction::OpenPrefabInContext),
+                Key::Backtick => actions.push(ShortcutAction::ToggleSceneOverlays),
                 _ => {}
             }
         }

@@ -218,6 +218,77 @@ impl GameAspect {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverlayDockEdge {
+    #[default]
+    Left,
+    Top,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneOverlaysState {
+    pub visible: bool,
+    pub tools_open: bool,
+    pub tools_collapsed: bool,
+    pub tools_dock: OverlayDockEdge,
+    pub grid_open: bool,
+    pub grid_collapsed: bool,
+    pub orientation_open: bool,
+}
+
+impl Default for SceneOverlaysState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            tools_open: true,
+            tools_collapsed: false,
+            tools_dock: OverlayDockEdge::Left,
+            grid_open: true,
+            grid_collapsed: true,
+            orientation_open: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomGameAspectPreset {
+    pub label: String,
+    pub is_fixed_resolution: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CustomGameAspectPreset {
+    pub fn display_name(&self) -> String {
+        if self.label.trim().is_empty() {
+            if self.is_fixed_resolution {
+                format!("{}x{}", self.width, self.height)
+            } else {
+                format!("{}:{}", self.width, self.height)
+            }
+        } else {
+            self.label.clone()
+        }
+    }
+
+    pub fn ratio(&self) -> Option<f32> {
+        if self.width == 0 || self.height == 0 {
+            None
+        } else {
+            Some(self.width as f32 / self.height as f32)
+        }
+    }
+
+    pub fn fixed_resolution(&self) -> Option<(u32, u32)> {
+        if self.is_fixed_resolution && self.width >= 64 && self.height >= 64 {
+            Some((self.width.min(7680), self.height.min(4320)))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GamePlayFocusMode {
     #[default]
     PlayFocused,
@@ -725,11 +796,18 @@ pub struct EditorState {
     pub scene_effect_flares: bool,
     pub scene_effect_particles: bool,
     pub scene_effect_animated_materials: bool,
+    pub scene_effect_post_processing: bool,
     pub scene_show_grid: bool,
+    pub scene_grid_plane: u8,
     pub scene_show_gizmos: bool,
     pub scene_show_markers: bool,
     pub scene_show_colliders: bool,
+    pub scene_show_selection_outline: bool,
     pub scene_show_selection_wire: bool,
+    pub scene_marquee_rect: Option<[f32; 4]>,
+    pub scene_drag_preview_active: bool,
+    pub scene_drag_last_uv: Option<(String, [f32; 2])>,
+    pub scene_overlays: SceneOverlaysState,
     pub scene_fov: f32,
     pub scene_ortho_size: f32,
     pub scene_fly_speed: f32,
@@ -745,6 +823,13 @@ pub struct EditorState {
     pub scene_saved_3d_cam: Option<([f32; 3], [f32; 3], [f32; 3], bool)>,
     pub game_display: u8,
     pub game_aspect: GameAspect,
+    pub game_custom_presets: Vec<CustomGameAspectPreset>,
+    pub game_selected_custom_preset: Option<usize>,
+    pub game_add_preset_open: bool,
+    pub game_add_preset_label: String,
+    pub game_add_preset_fixed: bool,
+    pub game_add_preset_w: u32,
+    pub game_add_preset_h: u32,
     pub game_scale: f32,
     pub game_play_mode: GamePlayFocusMode,
     pub game_mute_audio: bool,
@@ -975,11 +1060,18 @@ impl EditorState {
             scene_effect_flares: true,
             scene_effect_particles: true,
             scene_effect_animated_materials: true,
+            scene_effect_post_processing: true,
             scene_show_grid: true,
+            scene_grid_plane: 0,
             scene_show_gizmos: true,
             scene_show_markers: false,
             scene_show_colliders: false,
+            scene_show_selection_outline: true,
             scene_show_selection_wire: false,
+            scene_marquee_rect: None,
+            scene_drag_preview_active: false,
+            scene_drag_last_uv: None,
+            scene_overlays: SceneOverlaysState::default(),
             scene_fov: 60.0,
             scene_ortho_size: 5.0,
             scene_fly_speed: 6.0,
@@ -995,6 +1087,13 @@ impl EditorState {
             scene_saved_3d_cam: None,
             game_display: 0,
             game_aspect: GameAspect::Free,
+            game_custom_presets: Vec::new(),
+            game_selected_custom_preset: None,
+            game_add_preset_open: false,
+            game_add_preset_label: String::new(),
+            game_add_preset_fixed: true,
+            game_add_preset_w: 1920,
+            game_add_preset_h: 1080,
             game_scale: 1.0,
             game_play_mode: GamePlayFocusMode::PlayFocused,
             game_mute_audio: false,
@@ -1436,5 +1535,53 @@ impl EditorState {
             .find(|(idx, _)| *idx == layer)
             .map(|(_, name)| name)
             .unwrap_or_else(|| format!("Layer {layer}"))
+    }
+
+    pub fn active_game_aspect_label(&self) -> String {
+        if let Some(idx) = self.game_selected_custom_preset
+            && let Some(p) = self.game_custom_presets.get(idx)
+        {
+            return p.display_name();
+        }
+        self.game_aspect.display_name().to_string()
+    }
+
+    pub fn active_game_aspect_ratio(&self) -> Option<f32> {
+        if let Some(idx) = self.game_selected_custom_preset
+            && let Some(p) = self.game_custom_presets.get(idx)
+        {
+            return p.ratio();
+        }
+        self.game_aspect.ratio()
+    }
+
+    pub fn active_game_fixed_resolution(&self) -> Option<(u32, u32)> {
+        if let Some(idx) = self.game_selected_custom_preset
+            && let Some(p) = self.game_custom_presets.get(idx)
+        {
+            return p.fixed_resolution();
+        }
+        self.game_aspect.fixed_resolution()
+    }
+
+    pub fn add_custom_game_preset(
+        &mut self,
+        label: String,
+        is_fixed_resolution: bool,
+        width: u32,
+        height: u32,
+    ) -> usize {
+        let min_dim = if is_fixed_resolution { 64 } else { 1 };
+        let w = width.clamp(min_dim, 7680);
+        let h = height.clamp(min_dim, 4320);
+        self.game_custom_presets.push(CustomGameAspectPreset {
+            label: label.trim().to_string(),
+            is_fixed_resolution,
+            width: w,
+            height: h,
+        });
+        let idx = self.game_custom_presets.len() - 1;
+        self.game_selected_custom_preset = Some(idx);
+        idx
     }
 }

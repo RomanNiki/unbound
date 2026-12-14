@@ -117,7 +117,14 @@ namespace Unbound.Editor
         static bool s_DragModified;
 
         static readonly List<DragTargetState> s_DragTargets = new List<DragTargetState>(8);
+        static readonly HashSet<int> s_DragIgnoreIds = new HashSet<int>(16);
         static readonly Vector3[] s_RectCornersScratch = new Vector3[4];
+        static bool s_VertexSnapHasSource;
+        static Vector3 s_VertexSnapSourceWorld;
+        static Vector3 s_VertexSnapStartSourceWorld;
+        static bool s_VertexSnapHasTarget;
+        static Vector3 s_VertexSnapTargetWorld;
+        static string s_ActiveDragUndoName;
         static Vector3 s_DragRectU;
         static Vector3 s_DragRectV;
         static float s_DragRectHalfW;
@@ -273,6 +280,34 @@ namespace Unbound.Editor
         {
             if (EditingCollider != null)
                 DrawColliderEditHandles(camera, EditingCollider);
+
+            if (s_VertexSnapHasSource)
+            {
+                EnsureTransformGizmoMeshes();
+                GfxStream.Clear((byte)(GfxStream.ClearDepth | GfxStream.ClearStencil), Color.black);
+                float vSize = ComputeGizmoWorldSize(camera, s_VertexSnapSourceWorld);
+                if (vSize > 0f)
+                {
+                    var markerScale = new Vector3(vSize * 0.72f, vSize * 0.72f, vSize * 0.72f);
+                    Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh,
+                        Matrix4x4.TRS(s_VertexSnapSourceWorld, camera.transform.rotation, markerScale),
+                        s_GizmoYellow, lit: false);
+                }
+                if (s_VertexSnapHasTarget)
+                {
+                    float tSize = ComputeGizmoWorldSize(camera, s_VertexSnapTargetWorld);
+                    if (tSize > 0f)
+                    {
+                        var tScale = new Vector3(tSize * 0.72f, tSize * 0.72f, tSize * 0.72f);
+                        Gizmos.DrawEditorSolidMesh(s_CenterCubeMesh,
+                            Matrix4x4.TRS(s_VertexSnapTargetWorld, camera.transform.rotation, tScale),
+                            s_GizmoRect, lit: false);
+                    }
+                    Gizmos.DrawEditorLine(s_VertexSnapSourceWorld, s_VertexSnapTargetWorld, s_GizmoYellow);
+                }
+                if (s_ActiveHandle == GizmoHandle.Center && s_ActiveDragUndoName == "Vertex Snap")
+                    return;
+            }
 
             if (!TryGetGizmoFrame(out var active, out var tool, out var origin, out var basis))
                 return;
@@ -871,12 +906,31 @@ namespace Unbound.Editor
             var ray = cam.ScreenPointToRay(new Vector3(mousePos.x, mousePos.y, 0f));
             bool ctrlHeld = Input.KeyHeld(KeyCode.LeftControl) || Input.KeyHeld(KeyCode.RightControl)
                 || Input.KeyHeld(KeyCode.LeftCommand) || Input.KeyHeld(KeyCode.RightCommand);
-            bool snap = s_SnapEnabled || ctrlHeld;
+            bool shiftHeld = Input.KeyHeld(KeyCode.LeftShift) || Input.KeyHeld(KeyCode.RightShift);
+            bool snap = s_SnapEnabled || (ctrlHeld && !shiftHeld);
 
             if (s_DragTool == Tool.Move || s_DragTool == Tool.Transform)
             {
                 Vector3 delta = Vector3.zero;
-                if (s_ActiveHandle is GizmoHandle.AxisX or GizmoHandle.AxisY or GizmoHandle.AxisZ)
+                if (s_ActiveHandle == GizmoHandle.Center && ctrlHeld && shiftHeld)
+                {
+                    // Ctrl+Shift Surface Snap: raycast active-stage surfaces ignoring dragged subtrees.
+                    PopulateDragIgnoreSubtrees();
+                    if (TryComputeSurfaceSnapPoint(cam, mousePos, s_DragIgnoreIds, out var surfaceHit, out _, out _))
+                    {
+                        delta = surfaceHit - s_DragOrigin;
+                        s_ActiveDragUndoName = "Surface Snap";
+                    }
+                    else if (IntersectRayPlane(ray, s_DragOrigin, s_DragPlaneNormal, out var fallbackHit))
+                    {
+                        delta = fallbackHit - s_DragStartPlaneHit;
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
+                else if (s_ActiveHandle is GizmoHandle.AxisX or GizmoHandle.AxisY or GizmoHandle.AxisZ)
                 {
                     if (!ComputeAxisRayParam(ray, s_DragOrigin, s_DragAxis, out float curParam)) return;
                     float dist = curParam - s_DragStartParam;
@@ -1068,14 +1122,16 @@ namespace Unbound.Editor
 
             if (s_DragModified && s_DragTargets.Count > 0)
             {
-                string undoName = s_DragTool switch
-                {
-                    Tool.Move => "Move",
-                    Tool.Rotate => "Rotate",
-                    Tool.Scale => "Scale",
-                    Tool.Rect => "Rect Tool",
-                    _ => "Transform",
-                };
+                string undoName = !string.IsNullOrEmpty(s_ActiveDragUndoName)
+                    ? s_ActiveDragUndoName
+                    : s_DragTool switch
+                    {
+                        Tool.Move => "Move",
+                        Tool.Rotate => "Rotate",
+                        Tool.Scale => "Scale",
+                        Tool.Rect => "Rect Tool",
+                        _ => "Transform",
+                    };
 
                 bool multiTarget = s_DragTargets.Count > 1;
                 // Temporarily restore start local state so a single grouped Undo record captures the
@@ -1178,6 +1234,7 @@ namespace Unbound.Editor
             s_ActiveHandle = GizmoHandle.None;
             s_DragTool = Tool.None;
             s_DragModified = false;
+            s_ActiveDragUndoName = null;
             s_DragTargets.Clear();
         }
 
@@ -1187,7 +1244,271 @@ namespace Unbound.Editor
             s_HoverHandle = GizmoHandle.None;
             s_DragTool = Tool.None;
             s_DragModified = false;
+            s_ActiveDragUndoName = null;
             s_DragTargets.Clear();
+        }
+
+        static void PopulateDragIgnoreSubtrees()
+        {
+            s_DragIgnoreIds.Clear();
+            for (int i = 0; i < s_DragTargets.Count; i++)
+            {
+                var t = s_DragTargets[i].Transform;
+                if (t != null && !t.m_Destroyed)
+                    AddSubtreeIds(t, s_DragIgnoreIds);
+            }
+        }
+
+        static void AddSubtreeIds(Transform t, HashSet<int> set)
+        {
+            if (t == null || t.m_Destroyed) return;
+            var go = t.m_GameObject;
+            if (go != null && !go.m_Destroyed) set.Add(go.GetInstanceID());
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                AddSubtreeIds(children[i], set);
+        }
+
+        // ── V Vertex Snap & Ctrl+Shift Surface Snap ──────────────────────────────────────────
+
+        internal static void ClearVertexSnapState()
+        {
+            s_VertexSnapHasSource = false;
+            s_VertexSnapHasTarget = false;
+        }
+
+        internal static bool TryFindClosestMeshVertex(
+            Camera cam,
+            GameObject go,
+            Vector2 screenPos,
+            ref float bestDistSq,
+            ref Vector3 bestWorldVertex)
+        {
+            if (cam == null || cam.m_Destroyed || go == null || go.m_Destroyed || !go.ActiveInHierarchyNoThrow)
+                return false;
+            Mesh mesh = null;
+            var mf = go.GetComponent<MeshFilter>();
+            if (mf != null && !mf.m_Destroyed && mf.sharedMesh != null)
+            {
+                var mr = go.GetComponent<MeshRenderer>();
+                if (mr == null || (mr.enabled && !mr.forceRenderingOff))
+                    mesh = mf.sharedMesh;
+            }
+            if (mesh == null)
+            {
+                var smr = go.GetComponent<SkinnedMeshRenderer>();
+                if (smr != null && !smr.m_Destroyed && smr.enabled && !smr.forceRenderingOff)
+                    mesh = smr.sharedMesh;
+            }
+            if (mesh == null || mesh.m_Destroyed) return false;
+            var verts = mesh.m_Vertices;
+            if (verts == null || verts.Length == 0) return false;
+
+            var l2w = go.transform.localToWorldMatrix;
+            var view = cam.worldToCameraMatrix;
+            var vp = cam.projectionMatrix * view;
+            var rect = cam.pixelRect;
+            if (rect.width <= 0f || rect.height <= 0f)
+                rect = new Rect(0f, 0f, Mathf.Max(1f, Screen.width), Mathf.Max(1f, Screen.height));
+
+            bool found = false;
+            // Cap vertex scan stride on huge meshes (>32k verts) so hover stays interactive.
+            int step = verts.Length > 32768 ? (verts.Length / 16384) : 1;
+            for (int i = 0; i < verts.Length; i += step)
+            {
+                Vector3 wp = l2w.MultiplyPoint3x4(verts[i]);
+                if (!TryProjectToScreen(view, vp, rect, wp, out var sp)) continue;
+                float dSq = (sp - screenPos).sqrMagnitude;
+                if (dSq < bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    bestWorldVertex = wp;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        static bool TryFindClosestVertexInSubtree(
+            Transform t,
+            Camera cam,
+            Vector2 screenPos,
+            HashSet<int> ignoreIds,
+            ref float bestDistSq,
+            ref Vector3 bestWorldVertex)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return false;
+            if ((go.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave) return false;
+            bool found = false;
+            if (ignoreIds == null || !ignoreIds.Contains(go.GetInstanceID()))
+            {
+                var vis = SceneVisibilityManager.instance;
+                if (!vis.IsHidden(go))
+                    found |= TryFindClosestMeshVertex(cam, go, screenPos, ref bestDistSq, ref bestWorldVertex);
+            }
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                found |= TryFindClosestVertexInSubtree(children[i], cam, screenPos, ignoreIds, ref bestDistSq, ref bestWorldVertex);
+            return found;
+        }
+
+        internal static bool TryFindClosestSelectedVertex(Camera cam, Vector2 screenPos, out Vector3 worldVertex)
+        {
+            worldVertex = Vector3.zero;
+            float bestDistSq = float.PositiveInfinity;
+            bool found = false;
+            var ids = Selection.CurrentIdsSpan;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (ObjectRegistry.FindById(ids[i]) is GameObject go && !go.m_Destroyed && IsObjectInActiveStage(go))
+                    found |= TryFindClosestVertexInSubtree(go.m_Transform, cam, screenPos, ignoreIds: null, ref bestDistSq, ref worldVertex);
+            }
+            if (!found && Selection.activeGameObject is GameObject active && !active.m_Destroyed && IsObjectInActiveStage(active))
+                found = TryFindClosestVertexInSubtree(active.m_Transform, cam, screenPos, ignoreIds: null, ref bestDistSq, ref worldVertex);
+            return found;
+        }
+
+        internal static bool TryFindClosestTargetVertex(Camera cam, Vector2 screenPos, HashSet<int> ignoreIds, out Vector3 worldVertex)
+        {
+            worldVertex = Vector3.zero;
+            float bestDistSq = float.PositiveInfinity;
+            bool found = false;
+            var stage = UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage;
+            if (stage is UnityEditor.SceneManagement.PreviewSceneStage pss)
+            {
+                if (pss.isValid && pss.scene.Data is SceneData previewScene && previewScene.IsLoaded)
+                {
+                    var roots = previewScene.Roots;
+                    for (int i = 0; i < roots.Count; i++)
+                    {
+                        var r = roots[i];
+                        if (r != null && !r.m_Destroyed)
+                            found |= TryFindClosestVertexInSubtree(r.m_Transform, cam, screenPos, ignoreIds, ref bestDistSq, ref worldVertex);
+                    }
+                }
+            }
+            else
+            {
+                var scenes = SceneRegistry.Loaded;
+                for (int si = 0; si < scenes.Count; si++)
+                {
+                    var scene = scenes[si];
+                    if (scene == null || !scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                    var roots = scene.Roots;
+                    for (int ri = 0; ri < roots.Count; ri++)
+                    {
+                        var r = roots[ri];
+                        if (r != null && !r.m_Destroyed)
+                            found |= TryFindClosestVertexInSubtree(r.m_Transform, cam, screenPos, ignoreIds, ref bestDistSq, ref worldVertex);
+                    }
+                }
+            }
+            return found;
+        }
+
+        internal static void UpdateVertexSnapHover(Camera cam, Vector2 mousePos)
+        {
+            s_VertexSnapHasTarget = false;
+            s_VertexSnapHasSource = TryFindClosestSelectedVertex(cam, mousePos, out s_VertexSnapSourceWorld);
+        }
+
+        internal static bool BeginVertexSnapDrag(Camera cam, Vector2 mousePos)
+        {
+            if (cam == null || cam.m_Destroyed) return false;
+            var active = Selection.activeGameObject;
+            if (active == null || active.m_Destroyed || !IsObjectInActiveStage(active)) return false;
+            if (!TryFindClosestSelectedVertex(cam, mousePos, out var srcVert)) return false;
+            CollectDragTargets(active);
+            if (s_DragTargets.Count == 0) return false;
+            PopulateDragIgnoreSubtrees();
+            s_ActiveHandle = GizmoHandle.Center;
+            s_DragTool = Tool.Move;
+            s_ActiveDragUndoName = "Vertex Snap";
+            s_DragModified = false;
+            s_VertexSnapHasSource = true;
+            s_VertexSnapSourceWorld = srcVert;
+            s_VertexSnapStartSourceWorld = srcVert;
+            s_VertexSnapHasTarget = false;
+            return true;
+        }
+
+        internal static void UpdateVertexSnapDrag(Camera cam, Vector2 mousePos)
+        {
+            if (s_DragTargets.Count == 0 || cam == null || cam.m_Destroyed) return;
+            if (!TryFindClosestTargetVertex(cam, mousePos, s_DragIgnoreIds, out var targetVert))
+            {
+                s_VertexSnapHasTarget = false;
+                return;
+            }
+            Vector3 delta = targetVert - s_VertexSnapStartSourceWorld;
+            if (!IsFinite(delta)) return;
+            s_VertexSnapHasTarget = true;
+            s_VertexSnapTargetWorld = targetVert;
+            s_VertexSnapSourceWorld = targetVert;
+            if (delta.sqrMagnitude > 1e-10f) s_DragModified = true;
+            for (int i = 0; i < s_DragTargets.Count; i++)
+            {
+                var st = s_DragTargets[i];
+                if (st.Transform == null || st.Transform.m_Destroyed) continue;
+                st.FinalPos = st.StartPos + delta;
+                st.Transform.position = st.FinalPos;
+                s_DragTargets[i] = st;
+            }
+        }
+
+        /// <summary>Atomic helper (used by tools and tests) that snaps the nearest selected mesh vertex
+        /// at <paramref name="sourceScreenPos"/> onto the nearest target mesh vertex at
+        /// <paramref name="targetScreenPos"/> in a single grouped Undo step.</summary>
+        internal static bool TrySnapSelectionVertexToTarget(
+            Camera cam,
+            Vector2 sourceScreenPos,
+            Vector2 targetScreenPos,
+            out Vector3 snappedDelta)
+        {
+            snappedDelta = Vector3.zero;
+            if (!BeginVertexSnapDrag(cam, sourceScreenPos)) return false;
+            Vector3 startSrc = s_VertexSnapStartSourceWorld;
+            UpdateVertexSnapDrag(cam, targetScreenPos);
+            bool ok = s_VertexSnapHasTarget;
+            if (ok) snappedDelta = s_VertexSnapTargetWorld - startSrc;
+            EndGizmoDrag();
+            ClearVertexSnapState();
+            return ok;
+        }
+
+        /// <summary>Atomic helper (used by tools and tests) that snaps the active selection onto the
+        /// scene surface hit at <paramref name="screenPos"/> in a single grouped Undo step.</summary>
+        internal static bool TrySurfaceSnapSelection(Camera cam, Vector2 screenPos, out Vector3 hitPoint)
+        {
+            hitPoint = Vector3.zero;
+            var active = Selection.activeGameObject;
+            if (cam == null || cam.m_Destroyed || active == null || active.m_Destroyed || !IsObjectInActiveStage(active))
+                return false;
+            CollectDragTargets(active);
+            if (s_DragTargets.Count == 0) return false;
+            PopulateDragIgnoreSubtrees();
+            if (!TryComputeSurfaceSnapPoint(cam, screenPos, s_DragIgnoreIds, out hitPoint, out _, out _))
+            {
+                s_DragTargets.Clear();
+                return false;
+            }
+            Vector3 origin = active.transform.position;
+            Vector3 delta = hitPoint - origin;
+            s_ActiveHandle = GizmoHandle.Center;
+            s_DragTool = Tool.Move;
+            s_ActiveDragUndoName = "Surface Snap";
+            s_DragModified = delta.sqrMagnitude > 1e-10f;
+            for (int i = 0; i < s_DragTargets.Count; i++)
+            {
+                var st = s_DragTargets[i];
+                if (st.Transform == null || st.Transform.m_Destroyed) continue;
+                st.FinalPos = st.StartPos + delta;
+                st.Transform.position = st.FinalPos;
+                s_DragTargets[i] = st;
+            }
+            EndGizmoDrag();
+            return true;
         }
 
         // ── Procedural Cached Gizmo Meshes (built once, zero per-frame allocations) ─────────

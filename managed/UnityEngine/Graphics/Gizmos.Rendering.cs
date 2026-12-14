@@ -93,7 +93,7 @@ namespace UnityEngine
             catch (Exception e) { Debug.LogException(e, script); }
         }
 
-        static void Draw(Mesh mesh, Matrix4x4 model, bool wire = false, int submesh = -1)
+        static void Draw(Mesh mesh, Matrix4x4 model, bool wire = false, int submesh = -1, int pass = GfxStream.AllPasses)
         {
             if (!s_Drawing) OutsideCallback();
             if (mesh == null) return;
@@ -122,19 +122,19 @@ namespace UnityEngine
                 {
                     Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
                     Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, sub);
-                    GfxStream.Draw(geometry, sub, shader, GfxStream.AllPasses, s_Matrix * model, (Color)s_Color);
+                    GfxStream.Draw(geometry, sub, shader, pass, s_Matrix * model, (Color)s_Color);
                 }
             }
             finally { GfxStream.RestoreCamera(previous); }
         }
 
-        internal static void DrawEditorWireMesh(Mesh mesh, Matrix4x4 model, Color color) =>
-            DrawEditorMesh(mesh, model, color, wire: true);
+        internal static void DrawEditorWireMesh(Mesh mesh, Matrix4x4 model, Color color, int pass = GfxStream.AllPasses) =>
+            DrawEditorMesh(mesh, model, color, wire: true, pass: pass);
 
-        internal static void DrawEditorSolidMesh(Mesh mesh, Matrix4x4 model, Color color, bool lit = true) =>
-            DrawEditorMesh(mesh, model, color, wire: !lit);
+        internal static void DrawEditorSolidMesh(Mesh mesh, Matrix4x4 model, Color color, bool lit = true, int pass = GfxStream.AllPasses) =>
+            DrawEditorMesh(mesh, model, color, wire: !lit, pass: pass);
 
-        static void DrawEditorMesh(Mesh mesh, Matrix4x4 model, Color color, bool wire)
+        static void DrawEditorMesh(Mesh mesh, Matrix4x4 model, Color color, bool wire, int pass = GfxStream.AllPasses)
         {
             bool wasDrawing = s_Drawing;
             var prevMatrix = s_Matrix;
@@ -143,7 +143,7 @@ namespace UnityEngine
             s_Matrix = Matrix4x4.identity;
             color = new Color(Mathf.Clamp01(color.r), Mathf.Clamp01(color.g), Mathf.Clamp01(color.b), Mathf.Clamp01(color.a));
             s_Color = new Color32(Channel(color.r), Channel(color.g), Channel(color.b), Channel(color.a));
-            try { Draw(mesh, model, wire: wire); }
+            try { Draw(mesh, model, wire: wire, pass: pass); }
             finally
             {
                 s_Drawing = wasDrawing;

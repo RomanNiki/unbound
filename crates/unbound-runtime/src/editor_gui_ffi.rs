@@ -32,6 +32,7 @@ const MAGIC_EVENTS: u32 = 0x5645_4255; // "UBEV"
 const MAGIC_STATUS: u32 = 0x3153_4255; // "UBS1"
 const MAGIC_OP_REQ: u32 = 0x3151_4255; // "UBQ1"
 const MAGIC_OP_RESP: u32 = 0x3152_4255; // "UBR1"
+pub const MAGIC_CAMERA_PATCH: u32 = 0x3143_4255; // "UBC1"
 
 const MAX_HIERARCHY_DEPTH: usize = 256;
 const MAX_VALUE_DEPTH: usize = 64;
@@ -67,6 +68,9 @@ pub enum GuiOpCode {
     EditorToolSet = 31,
     EditorCameraSet = 32,
     EditorCameraFocus = 33,
+    SceneDragPreview = 34,
+    SceneDragCommit = 35,
+    SceneMarqueeSelect = 36,
 
     // Scenes (40..49)
     SceneNew = 40,
@@ -157,6 +161,397 @@ pub enum GuiOpCode {
     AnimationClipSetCurve = 131,
     AnimatorControllerInspect = 132,
     AnimatorControllerEdit = 133,
+}
+
+/// Strictly typed binary patch for `GuiOpCode::EditorCameraSet` (`"UBC1"`, zero JSON).
+/// Only `Some(...)` fields are serialized and applied on the managed side.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditorCameraPatch {
+    pub position: Option<[f32; 3]>,
+    pub euler_angles: Option<[f32; 3]>,
+    pub fov: Option<f32>,
+    pub orthographic: Option<bool>,
+    pub orthographic_size: Option<f32>,
+    pub show_grid: Option<bool>,
+    pub show_selection_outline: Option<bool>,
+    pub show_selection_wire: Option<bool>,
+    pub show_colliders: Option<bool>,
+    pub show_markers: Option<bool>,
+    pub show_gizmos: Option<bool>,
+    pub show_skybox: Option<bool>,
+    pub show_fog: Option<bool>,
+    pub show_flares: Option<bool>,
+    pub show_particles: Option<bool>,
+    pub show_animated_materials: Option<bool>,
+    pub show_post_processing: Option<bool>,
+    pub effects_enabled: Option<bool>,
+    pub scene_lighting: Option<bool>,
+    pub scene_audio: Option<bool>,
+    pub is_2d: Option<bool>,
+    pub shading_mode: Option<i32>,
+    pub snap_enabled: Option<bool>,
+    pub move_snap: Option<f32>,
+    pub rotate_snap: Option<f32>,
+    pub scale_snap: Option<f32>,
+    pub fly_speed: Option<f32>,
+    pub lock_to_selected: Option<bool>,
+    pub render_both_viewports: Option<bool>,
+    pub render_scene_in_play_mode: Option<bool>,
+    pub native_overlay_owns_shortcuts: Option<bool>,
+    pub mute_audio: Option<bool>,
+    pub game_view_gizmos: Option<bool>,
+    pub game_view_display: Option<i32>,
+    pub game_viewport_width: Option<i32>,
+    pub game_viewport_height: Option<i32>,
+    pub scene_viewport_width: Option<i32>,
+    pub scene_viewport_height: Option<i32>,
+    pub tool: Option<String>,
+    pub pivot_space: Option<String>,
+    pub pivot_mode: Option<String>,
+    /// `0 = scene`, `1 = game`.
+    pub viewport_mode: Option<u8>,
+    /// `0 = Y (XZ ground)`, `1 = X (YZ)`, `2 = Z (XY)`.
+    pub grid_plane: Option<u8>,
+}
+
+impl EditorCameraPatch {
+    pub fn presence_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        let mut bit = |idx: u32, present: bool| {
+            if present {
+                mask |= 1u64 << idx;
+            }
+        };
+        bit(0, self.position.is_some());
+        bit(1, self.euler_angles.is_some());
+        bit(2, self.fov.is_some());
+        bit(3, self.orthographic.is_some());
+        bit(4, self.orthographic_size.is_some());
+        bit(5, self.show_grid.is_some());
+        bit(6, self.show_selection_outline.is_some());
+        bit(7, self.show_selection_wire.is_some());
+        bit(8, self.show_colliders.is_some());
+        bit(9, self.show_markers.is_some());
+        bit(10, self.show_gizmos.is_some());
+        bit(11, self.show_skybox.is_some());
+        bit(12, self.show_fog.is_some());
+        bit(13, self.show_flares.is_some());
+        bit(14, self.show_particles.is_some());
+        bit(15, self.show_animated_materials.is_some());
+        bit(16, self.show_post_processing.is_some());
+        bit(17, self.effects_enabled.is_some());
+        bit(18, self.scene_lighting.is_some());
+        bit(19, self.scene_audio.is_some());
+        bit(20, self.is_2d.is_some());
+        bit(21, self.shading_mode.is_some());
+        bit(22, self.snap_enabled.is_some());
+        bit(23, self.move_snap.is_some());
+        bit(24, self.rotate_snap.is_some());
+        bit(25, self.scale_snap.is_some());
+        bit(26, self.fly_speed.is_some());
+        bit(27, self.lock_to_selected.is_some());
+        bit(28, self.render_both_viewports.is_some());
+        bit(29, self.render_scene_in_play_mode.is_some());
+        bit(30, self.native_overlay_owns_shortcuts.is_some());
+        bit(31, self.mute_audio.is_some());
+        bit(32, self.game_view_gizmos.is_some());
+        bit(33, self.game_view_display.is_some());
+        bit(34, self.game_viewport_width.is_some());
+        bit(35, self.game_viewport_height.is_some());
+        bit(36, self.scene_viewport_width.is_some());
+        bit(37, self.scene_viewport_height.is_some());
+        bit(38, self.tool.is_some());
+        bit(39, self.pivot_space.is_some());
+        bit(40, self.pivot_mode.is_some());
+        bit(41, self.viewport_mode.is_some());
+        bit(42, self.grid_plane.is_some());
+        mask
+    }
+}
+
+/// Encodes an [`EditorCameraPatch`] into `"UBC1"` binary payload bytes.
+pub fn encode_editor_camera_patch(patch: &EditorCameraPatch, buf: &mut Vec<u8>) {
+    buf.extend_from_slice(&MAGIC_CAMERA_PATCH.to_le_bytes());
+    let mask = patch.presence_mask();
+    buf.extend_from_slice(&mask.to_le_bytes());
+    if let Some(v) = patch.position {
+        for c in v {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    if let Some(v) = patch.euler_angles {
+        for c in v {
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    if let Some(v) = patch.fov {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.orthographic {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.orthographic_size {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.show_grid {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_selection_outline {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_selection_wire {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_colliders {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_markers {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_gizmos {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_skybox {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_fog {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_flares {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_particles {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_animated_materials {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.show_post_processing {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.effects_enabled {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.scene_lighting {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.scene_audio {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.is_2d {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.shading_mode {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.snap_enabled {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.move_snap {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.rotate_snap {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.scale_snap {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.fly_speed {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.lock_to_selected {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.render_both_viewports {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.render_scene_in_play_mode {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.native_overlay_owns_shortcuts {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.mute_audio {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.game_view_gizmos {
+        buf.push(u8::from(v));
+    }
+    if let Some(v) = patch.game_view_display {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.game_viewport_width {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.game_viewport_height {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.scene_viewport_width {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(v) = patch.scene_viewport_height {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(ref s) = patch.tool {
+        write_bin_str(buf, s);
+    }
+    if let Some(ref s) = patch.pivot_space {
+        write_bin_str(buf, s);
+    }
+    if let Some(ref s) = patch.pivot_mode {
+        write_bin_str(buf, s);
+    }
+    if let Some(v) = patch.viewport_mode {
+        buf.push(v);
+    }
+    if let Some(v) = patch.grid_plane {
+        buf.push(v);
+    }
+}
+
+/// Decodes a `"UBC1"` binary payload into an [`EditorCameraPatch`].
+pub fn decode_editor_camera_patch(bytes: &[u8]) -> Result<EditorCameraPatch> {
+    let mut r = BinReader::new(bytes);
+    let magic = r.read_u32()?;
+    if magic != MAGIC_CAMERA_PATCH {
+        bail!("invalid camera patch magic: 0x{magic:08x}");
+    }
+    let mask = r.read_u64()?;
+    let has = |idx: u32| (mask & (1u64 << idx)) != 0;
+    let mut p = EditorCameraPatch::default();
+    if has(0) {
+        p.position = Some([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+    }
+    if has(1) {
+        p.euler_angles = Some([r.read_f32()?, r.read_f32()?, r.read_f32()?]);
+    }
+    if has(2) {
+        p.fov = Some(r.read_f32()?);
+    }
+    if has(3) {
+        p.orthographic = Some(r.read_u8()? != 0);
+    }
+    if has(4) {
+        p.orthographic_size = Some(r.read_f32()?);
+    }
+    if has(5) {
+        p.show_grid = Some(r.read_u8()? != 0);
+    }
+    if has(6) {
+        p.show_selection_outline = Some(r.read_u8()? != 0);
+    }
+    if has(7) {
+        p.show_selection_wire = Some(r.read_u8()? != 0);
+    }
+    if has(8) {
+        p.show_colliders = Some(r.read_u8()? != 0);
+    }
+    if has(9) {
+        p.show_markers = Some(r.read_u8()? != 0);
+    }
+    if has(10) {
+        p.show_gizmos = Some(r.read_u8()? != 0);
+    }
+    if has(11) {
+        p.show_skybox = Some(r.read_u8()? != 0);
+    }
+    if has(12) {
+        p.show_fog = Some(r.read_u8()? != 0);
+    }
+    if has(13) {
+        p.show_flares = Some(r.read_u8()? != 0);
+    }
+    if has(14) {
+        p.show_particles = Some(r.read_u8()? != 0);
+    }
+    if has(15) {
+        p.show_animated_materials = Some(r.read_u8()? != 0);
+    }
+    if has(16) {
+        p.show_post_processing = Some(r.read_u8()? != 0);
+    }
+    if has(17) {
+        p.effects_enabled = Some(r.read_u8()? != 0);
+    }
+    if has(18) {
+        p.scene_lighting = Some(r.read_u8()? != 0);
+    }
+    if has(19) {
+        p.scene_audio = Some(r.read_u8()? != 0);
+    }
+    if has(20) {
+        p.is_2d = Some(r.read_u8()? != 0);
+    }
+    if has(21) {
+        p.shading_mode = Some(r.read_i32()?);
+    }
+    if has(22) {
+        p.snap_enabled = Some(r.read_u8()? != 0);
+    }
+    if has(23) {
+        p.move_snap = Some(r.read_f32()?);
+    }
+    if has(24) {
+        p.rotate_snap = Some(r.read_f32()?);
+    }
+    if has(25) {
+        p.scale_snap = Some(r.read_f32()?);
+    }
+    if has(26) {
+        p.fly_speed = Some(r.read_f32()?);
+    }
+    if has(27) {
+        p.lock_to_selected = Some(r.read_u8()? != 0);
+    }
+    if has(28) {
+        p.render_both_viewports = Some(r.read_u8()? != 0);
+    }
+    if has(29) {
+        p.render_scene_in_play_mode = Some(r.read_u8()? != 0);
+    }
+    if has(30) {
+        p.native_overlay_owns_shortcuts = Some(r.read_u8()? != 0);
+    }
+    if has(31) {
+        p.mute_audio = Some(r.read_u8()? != 0);
+    }
+    if has(32) {
+        p.game_view_gizmos = Some(r.read_u8()? != 0);
+    }
+    if has(33) {
+        p.game_view_display = Some(r.read_i32()?);
+    }
+    if has(34) {
+        p.game_viewport_width = Some(r.read_i32()?);
+    }
+    if has(35) {
+        p.game_viewport_height = Some(r.read_i32()?);
+    }
+    if has(36) {
+        p.scene_viewport_width = Some(r.read_i32()?);
+    }
+    if has(37) {
+        p.scene_viewport_height = Some(r.read_i32()?);
+    }
+    if has(38) {
+        p.tool = Some(r.read_str()?);
+    }
+    if has(39) {
+        p.pivot_space = Some(r.read_str()?);
+    }
+    if has(40) {
+        p.pivot_mode = Some(r.read_str()?);
+    }
+    if has(41) {
+        p.viewport_mode = Some(r.read_u8()?);
+    }
+    if has(42) {
+        p.grid_plane = Some(r.read_u8()?);
+    }
+    if r.pos != r.bytes.len() {
+        bail!("trailing bytes in EditorCameraPatch payload");
+    }
+    Ok(p)
 }
 
 /// Decoded result of `EditorGuiNativeBridge.ExecuteGuiOp` (`"UBR1"`).
@@ -1363,6 +1758,11 @@ impl BinOpWriter {
         self
     }
 
+    pub fn write_editor_camera_patch(&mut self, patch: &EditorCameraPatch) -> &mut Self {
+        encode_editor_camera_patch(patch, &mut self.buf);
+        self
+    }
+
     pub fn write_str(&mut self, s: &str) -> &mut Self {
         write_bin_str(&mut self.buf, s);
         self
@@ -1955,5 +2355,67 @@ mod tests {
         assert!(decode_status(&[0, 1, 2, 3]).is_err());
         assert!(decode_op_response(&[0, 1, 2, 3]).is_err());
         assert!(decode_op_response(&MAGIC_OP_RESP.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn editor_camera_patch_binary_round_trip() {
+        let empty = EditorCameraPatch::default();
+        let mut empty_buf = Vec::new();
+        encode_editor_camera_patch(&empty, &mut empty_buf);
+        assert_eq!(empty_buf.len(), 12); // magic (4) + mask (8)
+        assert_eq!(decode_editor_camera_patch(&empty_buf).unwrap(), empty);
+
+        let full = EditorCameraPatch {
+            position: Some([1.25, 2.5, -3.75]),
+            euler_angles: Some([15.0, 90.0, 0.0]),
+            fov: Some(68.5),
+            orthographic: Some(true),
+            orthographic_size: Some(12.0),
+            show_grid: Some(true),
+            show_selection_outline: Some(true),
+            show_selection_wire: Some(false),
+            show_colliders: Some(true),
+            show_markers: Some(false),
+            show_gizmos: Some(true),
+            show_skybox: Some(false),
+            show_fog: Some(false),
+            show_flares: Some(true),
+            show_particles: Some(false),
+            show_animated_materials: Some(false),
+            show_post_processing: Some(true),
+            effects_enabled: Some(true),
+            scene_lighting: Some(false),
+            scene_audio: Some(true),
+            is_2d: Some(false),
+            shading_mode: Some(2),
+            snap_enabled: Some(true),
+            move_snap: Some(0.5),
+            rotate_snap: Some(30.0),
+            scale_snap: Some(0.25),
+            fly_speed: Some(18.0),
+            lock_to_selected: Some(true),
+            render_both_viewports: Some(true),
+            render_scene_in_play_mode: Some(false),
+            native_overlay_owns_shortcuts: Some(true),
+            mute_audio: Some(true),
+            game_view_gizmos: Some(true),
+            game_view_display: Some(3),
+            game_viewport_width: Some(1920),
+            game_viewport_height: Some(1080),
+            scene_viewport_width: Some(1280),
+            scene_viewport_height: Some(720),
+            tool: Some("move".into()),
+            pivot_space: Some("global".into()),
+            pivot_mode: Some("center".into()),
+            viewport_mode: Some(1),
+            grid_plane: Some(2),
+        };
+        let mut full_buf = Vec::new();
+        encode_editor_camera_patch(&full, &mut full_buf);
+        assert_eq!(decode_editor_camera_patch(&full_buf).unwrap(), full);
+
+        // Reject bad magic and truncated payloads.
+        assert!(decode_editor_camera_patch(&[0, 0, 0, 0]).is_err());
+        assert!(decode_editor_camera_patch(&full_buf[..full_buf.len() - 1]).is_err());
     }
 }

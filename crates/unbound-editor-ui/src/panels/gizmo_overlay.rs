@@ -1,15 +1,18 @@
-//! Scene viewport 3D Orientation Gizmo and HUD overlays.
+//! Scene viewport 3D Orientation Gizmo, Marquee Selection box, and dockable/collapsible
+//! Scene View Overlays (`Tools`, `Grid & Snap`, `Orientation`).
 
 use crate::{
-    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
-    state::EditorState,
+    bridge::{EditorBridge, EditorCameraPatch, NativeGuiCommand, RefreshFlags},
+    state::{EditorState, EditorTool, OverlayDockEdge},
+    widgets::{self, IconKind},
 };
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use serde_json::json;
 
 /// Renders the interactive Scene viewport overlays:
+/// - Translucent Box Marquee selection rectangle (live 60 FPS)
 /// - Play Mode border and top-center status pill
-/// - Top-right 3D Orientation Gizmo with clickable axis snap handles and Persp/Iso toggle
+/// - Dockable/collapsible `Tools` and `Grid & Snap` overlays
+/// - Top-right 3D `Orientation` Gizmo with axis snap handles, right-click presets, and Persp/Iso toggle
 pub fn paint_scene_overlays(
     ui: &mut Ui,
     vp_rect: Rect,
@@ -23,7 +26,25 @@ pub fn paint_scene_overlays(
     let theme = state.theme.clone();
     let painter = ui.painter().with_clip_rect(vp_rect);
 
-    // 1. Subtle Play Mode viewport frame + top-center banner
+    // 1. Live Box Marquee selection rectangle (Unity blue translucent fill + crisp border)
+    if let Some([u0, v0, u1, v1]) = state.scene_marquee_rect {
+        let min_x = vp_rect.left() + u0.clamp(0.0, 1.0) * vp_rect.width();
+        let max_x = vp_rect.left() + u1.clamp(0.0, 1.0) * vp_rect.width();
+        let min_y = vp_rect.bottom() - v1.clamp(0.0, 1.0) * vp_rect.height();
+        let max_y = vp_rect.bottom() - v0.clamp(0.0, 1.0) * vp_rect.height();
+        let marquee_rect = Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y));
+        if marquee_rect.width() >= 2.0 || marquee_rect.height() >= 2.0 {
+            painter.rect(
+                marquee_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(70, 145, 245, 42),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 174, 255, 225)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    // 2. Subtle Play Mode viewport frame + top-center banner
     if state.status.is_playing {
         let play_border = Color32::from_rgba_unmultiplied(
             theme.sem_play.r(),
@@ -73,28 +94,409 @@ pub fn paint_scene_overlays(
         );
     }
 
-    // 2. Top-right interactive 3D Orientation Gizmo (only if viewport has room and not in 2D mode)
+    if !state.scene_overlays.visible {
+        return;
+    }
+
     let pill_bg = if theme.dark_mode {
-        Color32::from_rgba_unmultiplied(12, 12, 15, 196)
+        Color32::from_rgba_unmultiplied(22, 24, 30, 218)
     } else {
-        Color32::from_rgba_unmultiplied(245, 245, 248, 220)
+        Color32::from_rgba_unmultiplied(245, 245, 248, 228)
     };
     let pill_border = Color32::from_rgba_unmultiplied(
         theme.border_strong.r(),
         theme.border_strong.g(),
         theme.border_strong.b(),
-        180,
+        185,
     );
 
-    if orientation_bounds(vp_rect, state.scene_2d_mode).is_some() {
+    // 3. Dockable / Collapsible Tools Overlay
+    if let Some(tools_rect) = tools_overlay_bounds(vp_rect, state) {
+        paint_tools_overlay(
+            ui,
+            &painter,
+            tools_rect,
+            state,
+            bridge,
+            pill_bg,
+            pill_border,
+        );
+    }
+
+    // 4. Collapsible Grid & Snap Overlay
+    if let Some(grid_rect) = grid_overlay_bounds(vp_rect, state) {
+        paint_grid_overlay(ui, &painter, grid_rect, state, bridge, pill_bg, pill_border);
+    }
+
+    // 5. Top-right interactive 3D Orientation Gizmo
+    if orientation_bounds(vp_rect, state).is_some() {
         paint_orientation_gizmo(ui, &painter, vp_rect, state, bridge, pill_bg, pill_border);
     }
 }
 
-pub(super) fn orientation_bounds(rect: Rect, is_2d: bool) -> Option<Rect> {
-    (!is_2d && rect.width() >= 140. && rect.height() >= 130.).then(|| {
-        Rect::from_center_size(pos2(rect.right() - 48., rect.top() + 55.), vec2(86., 106.))
-    })
+/// Returns hit regions of all currently visible Scene View overlays so viewport pointer routing
+/// does not treat clicks/drags on overlay cards as Scene picking or orbit drags.
+pub(super) fn overlay_hit_rects(vp_rect: Rect, state: &EditorState) -> [Option<Rect>; 3] {
+    if !state.scene_overlays.visible {
+        return [None, None, None];
+    }
+    [
+        orientation_bounds(vp_rect, state),
+        tools_overlay_bounds(vp_rect, state),
+        grid_overlay_bounds(vp_rect, state),
+    ]
+}
+
+pub(super) fn orientation_bounds(rect: Rect, state: &EditorState) -> Option<Rect> {
+    (state.scene_overlays.visible
+        && state.scene_overlays.orientation_open
+        && !state.scene_2d_mode
+        && rect.width() >= 140.
+        && rect.height() >= 130.)
+        .then(|| {
+            Rect::from_center_size(pos2(rect.right() - 48., rect.top() + 55.), vec2(86., 106.))
+        })
+}
+
+pub(super) fn tools_overlay_bounds(rect: Rect, state: &EditorState) -> Option<Rect> {
+    if !state.scene_overlays.visible
+        || !state.scene_overlays.tools_open
+        || rect.width() < 240.0
+        || rect.height() < 180.0
+    {
+        return None;
+    }
+    let collapsed = state.scene_overlays.tools_collapsed;
+    match state.scene_overlays.tools_dock {
+        OverlayDockEdge::Left => {
+            let size = if collapsed {
+                vec2(32.0, 26.0)
+            } else {
+                vec2(34.0, 198.0)
+            };
+            Some(Rect::from_min_size(
+                pos2(rect.left() + 10.0, rect.top() + 10.0),
+                size,
+            ))
+        }
+        OverlayDockEdge::Top => {
+            let size = if collapsed {
+                vec2(66.0, 26.0)
+            } else {
+                vec2(214.0, 30.0)
+            };
+            Some(Rect::from_min_size(
+                pos2(rect.left() + 10.0, rect.top() + 10.0),
+                size,
+            ))
+        }
+        OverlayDockEdge::Right => {
+            let top_offset = if orientation_bounds(rect, state).is_some() {
+                118.0
+            } else {
+                10.0
+            };
+            if rect.height() < top_offset + 210.0 && !collapsed {
+                return None;
+            }
+            let size = if collapsed {
+                vec2(32.0, 26.0)
+            } else {
+                vec2(34.0, 198.0)
+            };
+            Some(Rect::from_min_size(
+                pos2(rect.right() - size.x - 10.0, rect.top() + top_offset),
+                size,
+            ))
+        }
+    }
+}
+
+pub(super) fn grid_overlay_bounds(rect: Rect, state: &EditorState) -> Option<Rect> {
+    if !state.scene_overlays.visible
+        || !state.scene_overlays.grid_open
+        || rect.width() < 260.0
+        || rect.height() < 180.0
+    {
+        return None;
+    }
+    let size = if state.scene_overlays.grid_collapsed {
+        vec2(84.0, 24.0)
+    } else {
+        vec2(174.0, 118.0)
+    };
+    Some(Rect::from_min_size(
+        pos2(rect.left() + 10.0, rect.bottom() - size.y - 10.0),
+        size,
+    ))
+}
+
+fn paint_tools_overlay(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    pill_bg: Color32,
+    pill_border: Color32,
+) {
+    let theme = state.theme.clone();
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        pill_bg,
+        Stroke::new(1.0, pill_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let horizontal = state.scene_overlays.tools_dock == OverlayDockEdge::Top;
+    let tools = [
+        (EditorTool::View, IconKind::ViewTool, "View Tool (Q)"),
+        (EditorTool::Move, IconKind::MoveTool, "Move Tool (W)"),
+        (EditorTool::Rotate, IconKind::RotateTool, "Rotate Tool (E)"),
+        (EditorTool::Scale, IconKind::ScaleTool, "Scale Tool (R)"),
+        (EditorTool::Rect, IconKind::RectTool, "Rect Tool (T)"),
+        (
+            EditorTool::Transform,
+            IconKind::TransformTool,
+            "Transform Tool (Y)",
+        ),
+    ];
+
+    let inner = rect.shrink(3.0);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.spacing_mut().item_spacing = vec2(2.0, 2.0);
+
+    let show_controls = |ui: &mut Ui, state: &mut EditorState| {
+        let grip_tip = "Click to collapse/expand Tools overlay · Right-click to move dock edge";
+        let grip_label = if state.scene_overlays.tools_collapsed {
+            "Tools"
+        } else {
+            "···"
+        };
+        let grip = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(grip_label)
+                        .size(10.0)
+                        .color(theme.text_2),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
+                .min_size(if horizontal {
+                    vec2(26.0, 22.0)
+                } else {
+                    vec2(26.0, 18.0)
+                }),
+            )
+            .on_hover_text(grip_tip);
+        if grip.clicked() {
+            state.scene_overlays.tools_collapsed = !state.scene_overlays.tools_collapsed;
+        }
+        grip.context_menu(|ui| {
+            ui.label(egui::RichText::new("Tools Overlay").strong().size(11.0));
+            ui.separator();
+            ui.selectable_value(
+                &mut state.scene_overlays.tools_dock,
+                OverlayDockEdge::Left,
+                "Dock Left",
+            );
+            ui.selectable_value(
+                &mut state.scene_overlays.tools_dock,
+                OverlayDockEdge::Top,
+                "Dock Top",
+            );
+            ui.selectable_value(
+                &mut state.scene_overlays.tools_dock,
+                OverlayDockEdge::Right,
+                "Dock Right",
+            );
+            ui.separator();
+            if ui.button("Hide Tools Overlay").clicked() {
+                state.scene_overlays.tools_open = false;
+                ui.close();
+            }
+        });
+
+        if state.scene_overlays.tools_collapsed {
+            return;
+        }
+
+        for (tool, icon, tip) in tools {
+            let active = state.active_tool == tool;
+            if widgets::toolbar_icon_btn(ui, &theme, active, false, icon, tip).clicked() {
+                state.active_tool = tool;
+                bridge.send_command(
+                    NativeGuiCommand::EditorToolSet {
+                        tool: Some(tool.as_mcp_str().into()),
+                        pivot_space: None,
+                    },
+                    format!("Set {}", tool.display_name()),
+                    RefreshFlags::NONE,
+                );
+            }
+        }
+    };
+
+    if horizontal {
+        child.horizontal(|ui| show_controls(ui, state));
+    } else {
+        child.vertical_centered(|ui| show_controls(ui, state));
+    }
+}
+
+fn paint_grid_overlay(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    pill_bg: Color32,
+    pill_border: Color32,
+) {
+    let theme = state.theme.clone();
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        pill_bg,
+        Stroke::new(1.0, pill_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(vec2(6.0, 3.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.spacing_mut().item_spacing = vec2(4.0, 3.0);
+
+    child.horizontal(|ui| {
+        let chevron = if state.scene_overlays.grid_collapsed {
+            "▸"
+        } else {
+            "▾"
+        };
+        let header = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(format!("{chevron} Grid"))
+                        .size(10.5)
+                        .strong()
+                        .color(theme.text),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE),
+            )
+            .on_hover_text("Toggle Grid & Snap overlay");
+        if header.clicked() {
+            state.scene_overlays.grid_collapsed = !state.scene_overlays.grid_collapsed;
+        }
+        header.context_menu(|ui| {
+            if ui.button("Hide Grid & Snap Overlay").clicked() {
+                state.scene_overlays.grid_open = false;
+                ui.close();
+            }
+        });
+    });
+
+    if state.scene_overlays.grid_collapsed {
+        return;
+    }
+
+    child.horizontal(|ui| {
+        if ui
+            .checkbox(
+                &mut state.scene_show_grid,
+                egui::RichText::new("Show").size(10.5).color(theme.text_2),
+            )
+            .changed()
+        {
+            bridge.send_command(
+                NativeGuiCommand::EditorCameraSet {
+                    patch: Box::new(EditorCameraPatch {
+                        show_grid: Some(state.scene_show_grid),
+                        ..Default::default()
+                    }),
+                },
+                "Toggle Grid",
+                RefreshFlags::NONE,
+            );
+        }
+
+        ui.label(egui::RichText::new("Plane").size(10.0).color(theme.text_3));
+        for (plane, label) in [(0u8, "Y"), (1u8, "X"), (2u8, "Z")] {
+            let active = state.scene_grid_plane == plane;
+            if widgets::toolbar_text_btn(ui, &theme, active, label, "Grid axis plane").clicked()
+                && !active
+            {
+                state.scene_grid_plane = plane;
+                bridge.send_command(
+                    NativeGuiCommand::EditorCameraSet {
+                        patch: Box::new(EditorCameraPatch {
+                            grid_plane: Some(plane),
+                            ..Default::default()
+                        }),
+                    },
+                    "Set Grid Plane",
+                    RefreshFlags::NONE,
+                );
+            }
+        }
+    });
+
+    let mut snap_changed = false;
+    child.horizontal(|ui| {
+        snap_changed |= ui
+            .checkbox(
+                &mut state.scene_snap_enabled,
+                egui::RichText::new("Snap").size(10.5).color(theme.text_2),
+            )
+            .changed();
+        ui.label(egui::RichText::new("Step").size(10.0).color(theme.text_3));
+        snap_changed |= ui
+            .add(
+                egui::DragValue::new(&mut state.scene_snap_step)
+                    .range(0.05..=25.0)
+                    .speed(0.05)
+                    .max_decimals(2),
+            )
+            .changed();
+    });
+    child.horizontal(|ui| {
+        ui.label(egui::RichText::new("Rot").size(10.0).color(theme.text_3));
+        snap_changed |= ui
+            .add(
+                egui::DragValue::new(&mut state.scene_rotate_snap_step)
+                    .range(1.0..=90.0)
+                    .speed(1.0)
+                    .suffix("°")
+                    .max_decimals(0),
+            )
+            .changed();
+        ui.label(egui::RichText::new("Scl").size(10.0).color(theme.text_3));
+        snap_changed |= ui
+            .add(
+                egui::DragValue::new(&mut state.scene_scale_snap_step)
+                    .range(0.05..=5.0)
+                    .speed(0.05)
+                    .max_decimals(2),
+            )
+            .changed();
+    });
+
+    if snap_changed {
+        bridge.coalesce_command(
+            "grid_snap",
+            NativeGuiCommand::EditorCameraSet {
+                patch: Box::new(EditorCameraPatch {
+                    snap_enabled: Some(state.scene_snap_enabled),
+                    move_snap: Some(state.scene_snap_step),
+                    rotate_snap: Some(state.scene_rotate_snap_step),
+                    scale_snap: Some(state.scene_scale_snap_step),
+                    ..Default::default()
+                }),
+            },
+            "Update Grid Snap",
+            RefreshFlags::NONE,
+        );
+    }
 }
 
 struct AxisHandle {
@@ -103,6 +505,38 @@ struct AxisHandle {
     positive: bool,
     color: Color32,
     snap_euler: [f32; 3],
+}
+
+fn snap_camera_to_axis(
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+    dir: [f32; 3],
+    snap_euler: [f32; 3],
+    label: &str,
+) {
+    let pivot = state.scene_cam_pivot;
+    let dx = state.scene_cam_pos[0] - pivot[0];
+    let dy = state.scene_cam_pos[1] - pivot[1];
+    let dz = state.scene_cam_pos[2] - pivot[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(2.5);
+    let new_pos = [
+        pivot[0] + dir[0] * dist,
+        pivot[1] + dir[1] * dist,
+        pivot[2] + dir[2] * dist,
+    ];
+    state.scene_cam_pos = new_pos;
+    state.scene_cam_euler = snap_euler;
+    bridge.send_command(
+        NativeGuiCommand::EditorCameraSet {
+            patch: Box::new(EditorCameraPatch {
+                position: Some(new_pos),
+                euler_angles: Some(snap_euler),
+                ..Default::default()
+            }),
+        },
+        format!("Snap Camera {label}"),
+        RefreshFlags::NONE,
+    );
 }
 
 fn paint_orientation_gizmo(
@@ -114,7 +548,7 @@ fn paint_orientation_gizmo(
     pill_bg: Color32,
     pill_border: Color32,
 ) {
-    let theme = &state.theme;
+    let theme = state.theme.clone();
     let center = pos2(vp_rect.right() - 48.0, vp_rect.top() + 46.0);
     let arm_len = 29.0;
     let (cam_right, cam_up, cam_forward) = camera_basis_from_euler(state.scene_cam_euler);
@@ -256,7 +690,7 @@ fn paint_orientation_gizmo(
         }
     }
 
-    // Handle click on any axis handle
+    // Handle click on any axis handle + right-click preset menu
     let gizmo_hit_rect = Rect::from_center_size(center, vec2(86.0, 82.0));
     let gizmo_resp = ui.interact(
         gizmo_hit_rect,
@@ -270,29 +704,50 @@ fn paint_orientation_gizmo(
         && let Some(axis_idx) = hovered_axis
     {
         let h = &handles[axis_idx];
-        let pivot = state.scene_cam_pivot;
-        let dx = state.scene_cam_pos[0] - pivot[0];
-        let dy = state.scene_cam_pos[1] - pivot[1];
-        let dz = state.scene_cam_pos[2] - pivot[2];
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(2.5);
-        let new_pos = [
-            pivot[0] + h.dir[0] * dist,
-            pivot[1] + h.dir[1] * dist,
-            pivot[2] + h.dir[2] * dist,
-        ];
-        state.scene_cam_pos = new_pos;
-        state.scene_cam_euler = h.snap_euler;
-        bridge.send_command(
-            NativeGuiCommand::EditorCameraSet {
-                patch: json!({
-                    "position": new_pos,
-                    "eulerAngles": h.snap_euler,
-                }),
-            },
-            format!("Snap Camera {}", h.label),
-            RefreshFlags::NONE,
-        );
+        snap_camera_to_axis(state, bridge, h.dir, h.snap_euler, h.label);
     }
+    gizmo_resp.context_menu(|ui| {
+        ui.label(egui::RichText::new("View Orientation").strong().size(11.0));
+        ui.separator();
+        for (name, dir, euler) in [
+            ("Top (Y)", [0.0, 1.0, 0.0], [90.0, 0.0, 0.0]),
+            ("Bottom (-Y)", [0.0, -1.0, 0.0], [-90.0, 0.0, 0.0]),
+            ("Right (X)", [1.0, 0.0, 0.0], [0.0, -90.0, 0.0]),
+            ("Left (-X)", [-1.0, 0.0, 0.0], [0.0, 90.0, 0.0]),
+            ("Front (Z)", [0.0, 0.0, 1.0], [0.0, 180.0, 0.0]),
+            ("Back (-Z)", [0.0, 0.0, -1.0], [0.0, 0.0, 0.0]),
+        ] {
+            if ui.button(name).clicked() {
+                snap_camera_to_axis(state, bridge, dir, euler, name);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui
+            .checkbox(&mut state.scene_orthographic, "Orthographic / Iso")
+            .changed()
+        {
+            if !state.scene_orthographic {
+                state.scene_2d_mode = false;
+            }
+            bridge.send_command(
+                NativeGuiCommand::EditorCameraSet {
+                    patch: Box::new(EditorCameraPatch {
+                        orthographic: Some(state.scene_orthographic),
+                        is_2d: Some(state.scene_2d_mode),
+                        ..Default::default()
+                    }),
+                },
+                "Toggle Projection",
+                RefreshFlags::NONE,
+            );
+            ui.close();
+        }
+        if ui.button("Hide Orientation Overlay").clicked() {
+            state.scene_overlays.orientation_open = false;
+            ui.close();
+        }
+    });
 
     // Clickable Persp / Iso toggle label directly below the orientation gizmo
     let proj_rect = Rect::from_center_size(pos2(center.x, center.y + 50.0), vec2(52.0, 18.0));
@@ -339,7 +794,11 @@ fn paint_orientation_gizmo(
         }
         bridge.send_command(
             NativeGuiCommand::EditorCameraSet {
-                patch: json!({ "orthographic": state.scene_orthographic }),
+                patch: Box::new(EditorCameraPatch {
+                    orthographic: Some(state.scene_orthographic),
+                    is_2d: Some(state.scene_2d_mode),
+                    ..Default::default()
+                }),
             },
             "Toggle Projection",
             RefreshFlags::NONE,

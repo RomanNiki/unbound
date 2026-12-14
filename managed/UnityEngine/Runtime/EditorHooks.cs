@@ -105,6 +105,12 @@ namespace Unbound.Runtime
 
         // --- EditModeView ---
         int EditModeViewShadingMode { get; }
+        bool EditModeViewSceneLighting { get; }
+        bool EditModeViewShowFog { get; }
+        bool EditModeViewShowFlares { get; }
+        bool EditModeViewShowParticles { get; }
+        bool EditModeViewShowAnimatedMaterials { get; }
+        bool EditModeViewShowPostProcessing { get; }
         int EditModeViewGameViewDisplay { get; }
         int EditModeViewGameViewportWidth { get; }
         int EditModeViewGameViewportHeight { get; }
@@ -390,6 +396,12 @@ namespace Unbound.Runtime
         public void SaveSettingsAssetsOnQuit() { }
 
         public int EditModeViewShadingMode => 0;
+        public bool EditModeViewSceneLighting => true;
+        public bool EditModeViewShowFog => true;
+        public bool EditModeViewShowFlares => true;
+        public bool EditModeViewShowParticles => true;
+        public bool EditModeViewShowAnimatedMaterials => true;
+        public bool EditModeViewShowPostProcessing => true;
         public int EditModeViewGameViewDisplay => 0;
         public int EditModeViewGameViewportWidth => 0;
         public int EditModeViewGameViewportHeight => 0;
@@ -624,6 +636,12 @@ namespace Unbound.Runtime
     internal static class EditModeView
     {
         internal static int ShadingMode => EditorHooks.Current.EditModeViewShadingMode;
+        internal static bool SceneLighting => EditorHooks.Current.EditModeViewSceneLighting;
+        internal static bool ShowFog => EditorHooks.Current.EditModeViewShowFog;
+        internal static bool ShowFlares => EditorHooks.Current.EditModeViewShowFlares;
+        internal static bool ShowParticles => EditorHooks.Current.EditModeViewShowParticles;
+        internal static bool ShowAnimatedMaterials => EditorHooks.Current.EditModeViewShowAnimatedMaterials;
+        internal static bool ShowPostProcessing => EditorHooks.Current.EditModeViewShowPostProcessing;
         internal static int GameViewDisplay => EditorHooks.Current.EditModeViewGameViewDisplay;
         internal static int GameViewportWidth => EditorHooks.Current.EditModeViewGameViewportWidth;
         internal static int GameViewportHeight => EditorHooks.Current.EditModeViewGameViewportHeight;

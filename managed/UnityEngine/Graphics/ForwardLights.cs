@@ -203,6 +203,11 @@ namespace Unbound.Runtime
         internal static void BeginCamera(Camera camera)
         {
             s_Lights.Clear();
+            if (LightingGlobals.UseSceneHeadlight)
+            {
+                s_Main = null;
+                return;
+            }
             s_Main = LightingGlobals.MainLightOf();
             int mask = camera != null ? camera.cullingMask : -1;
             ulong sceneMask = camera != null ? camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;

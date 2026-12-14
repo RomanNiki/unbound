@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 use unbound_mcp::SharedState;
+pub use unbound_runtime::editor_gui_ffi::EditorCameraPatch;
 use unbound_runtime::editor_gui_ubi1::{
     ImporterApplyAction, NativeAssetPreviewInfo, NativeAudioPlaybackState, NativeAudioWaveform,
     NativeImporterData, NativeShaderInfo,
@@ -254,10 +255,29 @@ pub enum NativeGuiCommand {
         pivot_space: Option<String>,
     },
     EditorCameraSet {
-        patch: Value,
+        patch: Box<EditorCameraPatch>,
     },
     EditorCameraFocus {
         target_id: Option<String>,
+    },
+    SceneDragPreview {
+        asset_path: String,
+        viewport_u: f32,
+        viewport_v: f32,
+        cancel: bool,
+    },
+    SceneDragCommit {
+        asset_path: String,
+        viewport_u: f32,
+        viewport_v: f32,
+    },
+    SceneMarqueeSelect {
+        u_min: f32,
+        v_min: f32,
+        u_max: f32,
+        v_max: f32,
+        /// `0 = replace`, `1 = add (Shift)`, `2 = toggle (Ctrl/Cmd)`.
+        mode: u8,
     },
 
     // Scenes
@@ -554,6 +574,9 @@ impl NativeGuiCommand {
             Self::EditorToolSet { .. } => "editor_tool_set",
             Self::EditorCameraSet { .. } => "editor_camera_set",
             Self::EditorCameraFocus { .. } => "editor_camera_focus",
+            Self::SceneDragPreview { .. } => "scene_drag_preview",
+            Self::SceneDragCommit { .. } => "scene_drag_commit",
+            Self::SceneMarqueeSelect { .. } => "scene_marquee_select",
             Self::SceneNew { .. } => "scene_new",
             Self::SceneOpen { .. } => "scene_open",
             Self::SceneClose { .. } => "scene_close",

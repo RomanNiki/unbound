@@ -22,19 +22,35 @@ namespace Unbound.Editor
         static SceneView s_SceneView;
         static bool s_ShowGrid = true;
         static bool s_ShowGizmos = true;
+        static bool s_ShowSelectionOutline = true;
+        static bool s_EffectsEnabled = true;
         static bool s_ShowSkybox = true;
+        static bool s_ShowFog = true;
+        static bool s_ShowFlares = true;
+        static bool s_ShowParticles = true;
+        static bool s_ShowAnimatedMaterials = true;
         static bool s_ShowPostProcessing = true;
         static bool s_SceneLighting = true;
+        static bool s_SceneAudio;
         static bool s_Is2DMode;
         static bool s_SnapEnabled;
         static float s_MoveSnapStep = 0.25f;
         static float s_RotateSnapStep = 15f;
         static float s_ScaleSnapStep = 0.1f;
+        static float s_FlySpeed = 6f;
+        static bool s_LockToSelected;
+        static int s_LockTargetId;
+        static Vector3 s_LastLockTargetPos;
+        static bool s_HasLockTargetPos;
         static int s_ShadingMode;
+        static byte s_GridPlane; // 0 = Y (XZ), 1 = X (YZ), 2 = Z (XY)
         static int s_GameViewDisplay;
         static bool s_MuteAudio;
         static float s_SavedAudioVolume = 1f;
         static bool s_RenderingEditCamera;
+        static RenderTexture s_OutlineMaskRt;
+        static readonly HashSet<int> s_OutlinePrimaryIds = new HashSet<int>(16);
+        static readonly List<GameObject> s_OutlineRootsScratch = new List<GameObject>(16);
 
         static bool s_HasSaved3DCam;
         static Vector3 s_Saved3DPos;
@@ -70,6 +86,9 @@ namespace Unbound.Editor
         static readonly Color s_AxisZColor = new Color(0.28f, 0.52f, 0.96f, 0.90f);
         static readonly Color s_SelectionColor = new Color(1.0f, 0.58f, 0.12f, 0.95f);
         static readonly Color s_SelectionWireColor = new Color(1.0f, 0.60f, 0.14f, 0.19f);
+        static readonly Color s_SelectionOutlinePrimaryColor = new Color(1.0f, 0.42f, 0.0f, 0.96f);
+        static readonly Color s_SelectionOutlineChildColor = new Color(0.37f, 0.61f, 1.0f, 0.85f);
+        static readonly Color s_ShadedWireframeColor = new Color(0.18f, 0.21f, 0.26f, 0.62f);
         static readonly Color s_ColliderGizmoColor = new Color(0.57f, 0.96f, 0.54f, 0.58f);
         static readonly Color s_CameraGizmoColor = new Color(0.85f, 0.90f, 1.0f, 0.85f);
         static readonly Color s_LightGizmoColor = new Color(1.0f, 0.92f, 0.40f, 0.90f);
@@ -80,10 +99,23 @@ namespace Unbound.Editor
 
         internal static GameObject CameraObject => s_CameraObject;
         internal static bool ShowGrid { get => s_ShowGrid; set => s_ShowGrid = value; }
+        internal static byte GridPlane { get => s_GridPlane; set => s_GridPlane = (byte)(value <= 2 ? value : 0); }
+        internal static bool ShowSelectionOutline { get => s_ShowSelectionOutline; set => s_ShowSelectionOutline = value; }
         internal static bool ShowSelectionWire { get; set; }
         internal static bool ShowColliders { get; set; }
         internal static bool ShowMarkers { get; set; }
         internal static bool ShowGizmos { get => s_ShowGizmos; set => s_ShowGizmos = value; }
+        internal static bool EffectsEnabled
+        {
+            get => s_EffectsEnabled;
+            set
+            {
+                s_EffectsEnabled = value;
+                ApplyCameraClearFlags();
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeEffectsEnabled(value);
+            }
+        }
         internal static bool ShowSkybox
         {
             get => s_ShowSkybox;
@@ -93,6 +125,46 @@ namespace Unbound.Editor
                 ApplyCameraClearFlags();
                 if (s_SceneView != null && !s_SceneView.m_Destroyed)
                     s_SceneView.SetEditModeShowSkybox(value);
+            }
+        }
+        internal static bool ShowFog
+        {
+            get => s_ShowFog;
+            set
+            {
+                s_ShowFog = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeShowFog(value);
+            }
+        }
+        internal static bool ShowFlares
+        {
+            get => s_ShowFlares;
+            set
+            {
+                s_ShowFlares = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeShowFlares(value);
+            }
+        }
+        internal static bool ShowParticles
+        {
+            get => s_ShowParticles;
+            set
+            {
+                s_ShowParticles = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeShowParticles(value);
+            }
+        }
+        internal static bool ShowAnimatedMaterials
+        {
+            get => s_ShowAnimatedMaterials;
+            set
+            {
+                s_ShowAnimatedMaterials = value;
+                if (s_SceneView != null && !s_SceneView.m_Destroyed)
+                    s_SceneView.SetEditModeAlwaysRefresh(value);
             }
         }
         internal static bool ShowPostProcessing
@@ -105,6 +177,12 @@ namespace Unbound.Editor
                     s_SceneView.SetEditModeShowImageEffects(value);
             }
         }
+        internal static bool EffectiveShowSkybox => s_EffectsEnabled && s_ShowSkybox;
+        internal static bool EffectiveShowFog => s_EffectsEnabled && s_ShowFog;
+        internal static bool EffectiveShowFlares => s_EffectsEnabled && s_ShowFlares;
+        internal static bool EffectiveShowParticles => s_EffectsEnabled && s_ShowParticles;
+        internal static bool EffectiveShowAnimatedMaterials => s_EffectsEnabled && s_ShowAnimatedMaterials;
+        internal static bool EffectiveShowPostProcessing => s_EffectsEnabled && s_ShowPostProcessing;
         internal static bool SceneLighting
         {
             get => s_SceneLighting;
@@ -114,6 +192,64 @@ namespace Unbound.Editor
                 if (s_SceneView != null && !s_SceneView.m_Destroyed)
                     s_SceneView.SetEditModeSceneLighting(value);
             }
+        }
+        internal static bool SceneAudio
+        {
+            get => s_SceneAudio;
+            set => s_SceneAudio = value;
+        }
+        internal static float FlySpeed
+        {
+            get => s_FlySpeed;
+            set => s_FlySpeed = float.IsFinite(value) ? Mathf.Clamp(value, 0.25f, 100f) : 6f;
+        }
+        internal static bool LockToSelected
+        {
+            get => s_LockToSelected;
+            set
+            {
+                if (s_LockToSelected == value) return;
+                s_LockToSelected = value;
+                s_HasLockTargetPos = false;
+                s_LockTargetId = 0;
+                if (value)
+                {
+                    var sel = Selection.activeGameObject;
+                    if (sel != null && !sel.m_Destroyed && IsObjectInActiveStage(sel))
+                    {
+                        Focus(sel, null, null, null);
+                        s_LockTargetId = sel.GetInstanceID();
+                        s_LastLockTargetPos = TryComputeBounds(sel, out var b) ? b.center : sel.transform.position;
+                        s_HasLockTargetPos = true;
+                    }
+                }
+            }
+        }
+        internal static void UpdateLockToSelected()
+        {
+            if (!s_LockToSelected) return;
+            var sel = Selection.activeGameObject;
+            if (sel == null || sel.m_Destroyed || !IsObjectInActiveStage(sel))
+            {
+                s_HasLockTargetPos = false;
+                s_LockTargetId = 0;
+                return;
+            }
+            Vector3 curPos = TryComputeBounds(sel, out var b) ? b.center : sel.transform.position;
+            int id = sel.GetInstanceID();
+            if (s_HasLockTargetPos && id == s_LockTargetId)
+            {
+                Vector3 delta = curPos - s_LastLockTargetPos;
+                if (delta.sqrMagnitude > 1e-10f && IsFinite(delta))
+                {
+                    var cam = EnsureCamera();
+                    cam.transform.position += delta;
+                    s_Pivot += delta;
+                }
+            }
+            s_LockTargetId = id;
+            s_LastLockTargetPos = curPos;
+            s_HasLockTargetPos = true;
         }
         internal static bool Is2DMode { get => s_Is2DMode; set => Set2DMode(value); }
         internal static bool SnapEnabled { get => s_SnapEnabled; set => s_SnapEnabled = value; }
@@ -183,7 +319,7 @@ namespace Unbound.Editor
         static void ApplyCameraClearFlags()
         {
             if (s_Camera == null || s_Camera.m_Destroyed) return;
-            s_Camera.clearFlags = (s_Is2DMode || !s_ShowSkybox)
+            s_Camera.clearFlags = (s_Is2DMode || !EffectiveShowSkybox)
                 ? CameraClearFlags.SolidColor
                 : CameraClearFlags.Skybox;
         }
@@ -281,6 +417,12 @@ namespace Unbound.Editor
             if (s_SceneView != null && !s_SceneView.m_Destroyed)
                 Object.DestroyImmediate(s_SceneView, true);
             s_SceneView = null;
+            if (s_OutlineMaskRt != null)
+            {
+                s_OutlineMaskRt.Release();
+                Object.DestroyImmediate(s_OutlineMaskRt);
+                s_OutlineMaskRt = null;
+            }
         }
 
         internal static string CurrentPivotModeName() =>
@@ -527,6 +669,7 @@ namespace Unbound.Editor
         {
             if (!Native.IsReady) return;
             var cam = EnsureCamera();
+            UpdateLockToSelected();
             ConfigureCameraForCurrentStage(cam);
             UpdateDynamicClipPlanes(cam);
             var backingSv = SyncBackingSceneView(cam);
@@ -548,11 +691,208 @@ namespace Unbound.Editor
 
         internal static void DrawOverlay(Camera camera)
         {
+            if (s_ShadingMode == 2)
+                DrawShadedWireframeOverlay(camera);
             if (s_ShowGrid) DrawGrid(camera);
             if (s_ShowGizmos)
             {
+                if (s_ShowSelectionOutline)
+                    DrawSelectionOutlineOverlay(camera);
                 DrawGizmos(camera);
                 DrawTransformGizmoOverlay(camera);
+            }
+        }
+
+        static readonly UnityEngine.Rendering.RenderStateBlock s_ShadedWireframeState =
+            new UnityEngine.Rendering.RenderStateBlock(
+                UnityEngine.Rendering.RenderStateMask.Depth | UnityEngine.Rendering.RenderStateMask.Raster)
+            {
+                depthState = new UnityEngine.Rendering.DepthState(writeEnabled: false, compareFunction: UnityEngine.Rendering.CompareFunction.LessEqual),
+                rasterState = new UnityEngine.Rendering.RasterState(cullingMode: UnityEngine.Rendering.CullMode.Back, offsetUnits: -2, offsetFactor: -2f),
+            };
+
+        static readonly UnityEngine.Rendering.RenderStateBlock s_OutlineMaskState =
+            new UnityEngine.Rendering.RenderStateBlock(
+                UnityEngine.Rendering.RenderStateMask.Blend | UnityEngine.Rendering.RenderStateMask.Depth | UnityEngine.Rendering.RenderStateMask.Raster)
+            {
+                blendState = UnityEngine.Rendering.BlendState.defaultValue,
+                depthState = new UnityEngine.Rendering.DepthState(writeEnabled: false, compareFunction: UnityEngine.Rendering.CompareFunction.Always),
+                rasterState = new UnityEngine.Rendering.RasterState(cullingMode: UnityEngine.Rendering.CullMode.Off),
+            };
+
+        static void DrawShadedWireframeOverlay(Camera camera)
+        {
+            if (camera == null || camera.m_Destroyed) return;
+            ulong camSceneMask = camera.EffectiveSceneCullingMask;
+            int layerMask = camera.cullingMask;
+            bool prevWire = GL.wireframe;
+            var prevOverride = GfxStream.CurrentOverride;
+            GL.wireframe = true;
+            GfxStream.DepthBias(-2.0f, -2.0f);
+            GfxStream.StateOverride(s_ShadedWireframeState);
+            try
+            {
+                foreach (var renderer in RenderRegistry.Renderers)
+                {
+                    if (renderer == null || renderer.m_Destroyed || !renderer.enabled || renderer.forceRenderingOff)
+                        continue;
+                    var go = renderer.m_GameObject;
+                    if (go == null || go.m_Destroyed || !go.ActiveInHierarchyNoThrow)
+                        continue;
+                    if ((go.EffectiveSceneCullingMask & camSceneMask) == 0UL)
+                        continue;
+                    if ((layerMask & (1 << go.m_Layer)) == 0)
+                        continue;
+
+                    Mesh mesh = null;
+                    if (renderer is MeshRenderer)
+                    {
+                        var mf = go.GetComponent<MeshFilter>();
+                        if (mf != null && !mf.m_Destroyed) mesh = mf.sharedMesh;
+                    }
+                    else if (renderer is SkinnedMeshRenderer smr)
+                    {
+                        mesh = smr.sharedMesh;
+                    }
+                    if (mesh == null || mesh.m_Destroyed || mesh.vertexCount <= 0)
+                        continue;
+
+                    Gizmos.DrawEditorWireMesh(mesh, go.transform.localToWorldMatrix, s_ShadedWireframeColor, pass: 0);
+                }
+            }
+            finally
+            {
+                GfxStream.StateOverride(prevOverride);
+                GfxStream.DepthBias(0f, 0f);
+                GL.wireframe = prevWire;
+            }
+        }
+
+        static void DrawSelectionOutlineOverlay(Camera camera)
+        {
+            if (camera == null || camera.m_Destroyed) return;
+            s_OutlinePrimaryIds.Clear();
+            s_OutlineRootsScratch.Clear();
+
+            var ids = Selection.CurrentIdsSpan;
+            for (int i = 0; i < ids.Length; i++)
+            {
+                if (ObjectRegistry.FindById(ids[i]) is GameObject sel && !sel.m_Destroyed && IsObjectInActiveStage(sel))
+                {
+                    if (s_OutlinePrimaryIds.Add(sel.GetInstanceID()))
+                        s_OutlineRootsScratch.Add(sel);
+                }
+            }
+            if (s_OutlineRootsScratch.Count == 0)
+            {
+                var active = Selection.activeGameObject;
+                if (active != null && !active.m_Destroyed && IsObjectInActiveStage(active))
+                {
+                    if (s_OutlinePrimaryIds.Add(active.GetInstanceID()))
+                        s_OutlineRootsScratch.Add(active);
+                }
+            }
+            if (s_OutlineRootsScratch.Count == 0) return;
+
+            var saved = GfxStream.Current;
+            int w = Mathf.Clamp(Mathf.RoundToInt(saved.Viewport.width > 1f ? saved.Viewport.width : Screen.width), 16, 4096);
+            int h = Mathf.Clamp(Mathf.RoundToInt(saved.Viewport.height > 1f ? saved.Viewport.height : Screen.height), 16, 4096);
+            if (s_OutlineMaskRt == null || s_OutlineMaskRt.m_Destroyed || s_OutlineMaskRt.width != w || s_OutlineMaskRt.height != h)
+            {
+                if (s_OutlineMaskRt != null && !s_OutlineMaskRt.m_Destroyed)
+                {
+                    s_OutlineMaskRt.Release();
+                    Object.DestroyImmediate(s_OutlineMaskRt);
+                }
+                s_OutlineMaskRt = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+                {
+                    name = "__UnboundSelectionOutlineMask",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    antiAliasing = 1,
+                    filterMode = FilterMode.Point,
+                };
+                s_OutlineMaskRt.Create();
+            }
+
+            ulong maskHandle = TextureHandles.Of(s_OutlineMaskRt);
+            if (maskHandle == 0) return;
+
+            bool drewAnyMesh = false;
+            bool prevWire = GL.wireframe;
+            var prevOverride = GfxStream.CurrentOverride;
+            GL.wireframe = false;
+            try
+            {
+                GfxStream.SetTarget(maskHandle);
+                GfxStream.Viewport(new Rect(0f, 0f, w, h));
+                GfxStream.Scissor(null);
+                GfxStream.Clear(GfxStream.ClearColor, Color.clear);
+                GfxStream.Camera(saved.View, saved.Projection, Camera.CubeFaceInvertFlag(camera, saved.View));
+                GfxStream.StateOverride(s_OutlineMaskState);
+
+                // Pass 1: Child descendants of selected roots in green channel.
+                for (int i = 0; i < s_OutlineRootsScratch.Count; i++)
+                {
+                    var t = s_OutlineRootsScratch[i].m_Transform;
+                    for (int c = 0; c < t.m_Children.Count; c++)
+                        DrawOutlineMaskSubtree(t.m_Children[c], drawPrimary: false, ref drewAnyMesh);
+                }
+                // Pass 2: Primary selected GameObjects themselves in red channel (wins over child green).
+                for (int i = 0; i < s_OutlineRootsScratch.Count; i++)
+                    DrawOutlineMaskSingle(s_OutlineRootsScratch[i], new Color(1f, 0f, 0f, 1f), ref drewAnyMesh);
+            }
+            finally
+            {
+                GfxStream.StateOverride(prevOverride);
+                GL.wireframe = prevWire;
+                GfxStream.Restore(saved);
+            }
+
+            if (drewAnyMesh)
+            {
+                GfxStream.SelectionOutline(
+                    saved.Color,
+                    maskHandle,
+                    s_SelectionOutlinePrimaryColor,
+                    s_SelectionOutlineChildColor,
+                    2.0f);
+                GfxStream.Restore(saved);
+            }
+        }
+
+        static void DrawOutlineMaskSubtree(Transform t, bool drawPrimary, ref bool drewAnyMesh)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+            bool isPrimary = s_OutlinePrimaryIds.Contains(go.GetInstanceID());
+            if (isPrimary == drawPrimary)
+                DrawOutlineMaskSingle(go, isPrimary ? new Color(1f, 0f, 0f, 1f) : new Color(0f, 1f, 0f, 1f), ref drewAnyMesh);
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                DrawOutlineMaskSubtree(children[i], drawPrimary, ref drewAnyMesh);
+        }
+
+        static void DrawOutlineMaskSingle(GameObject go, Color maskColor, ref bool drewAnyMesh)
+        {
+            if (go == null || go.m_Destroyed || !go.ActiveInHierarchyNoThrow) return;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || c.m_Destroyed) continue;
+                Mesh mesh = null;
+                if (c is MeshRenderer mr && mr.enabled && !mr.forceRenderingOff)
+                {
+                    var mf = go.GetComponent<MeshFilter>();
+                    if (mf != null && !mf.m_Destroyed) mesh = mf.sharedMesh;
+                }
+                else if (c is SkinnedMeshRenderer smr && smr.enabled && !smr.forceRenderingOff)
+                {
+                    mesh = smr.sharedMesh;
+                }
+                if (mesh == null || mesh.m_Destroyed || mesh.vertexCount <= 0) continue;
+                Gizmos.DrawEditorSolidMesh(mesh, go.transform.localToWorldMatrix, maskColor, lit: false, pass: 0);
+                drewAnyMesh = true;
             }
         }
 
@@ -579,9 +919,9 @@ namespace Unbound.Editor
             Color majorInnerCol = s_GridMajorColor;
             Color majorOuterCol = new Color(s_GridMajorColor.r, s_GridMajorColor.g, s_GridMajorColor.b, s_GridMajorColor.a * 0.15f);
 
-            if (s_Is2DMode)
+            if (s_Is2DMode || s_GridPlane == 2)
             {
-                // 2D XY grid plane at z = 0, centered on camera XY snapped to majorStep.
+                // XY grid plane at z = 0, centered on camera XY snapped to majorStep.
                 float snapX = Mathf.Floor(camPos.x / majorStep) * majorStep;
                 float snapY = Mathf.Floor(camPos.y / majorStep) * majorStep;
                 var gridRot = Quaternion.Euler(90f, 0f, 0f);
@@ -597,6 +937,25 @@ namespace Unbound.Editor
                 float axisScale = majorStep * 40f;
                 Gizmos.DrawEditorWireMesh(s_AxisX, Matrix4x4.TRS(new Vector3(snapX, 0f, 0f), Quaternion.identity, new Vector3(axisScale, 1f, 1f)), s_AxisXColor);
                 Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(0f, snapY, 0f), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
+            }
+            else if (s_GridPlane == 1)
+            {
+                // YZ grid plane at x = 0, centered on camera YZ snapped to majorStep.
+                float snapY = Mathf.Floor(camPos.y / majorStep) * majorStep;
+                float snapZ = Mathf.Floor(camPos.z / majorStep) * majorStep;
+                var gridRot = Quaternion.Euler(0f, 0f, 90f);
+                var model = Matrix4x4.TRS(new Vector3(0f, snapY, snapZ), gridRot, Vector3.one * baseStep);
+                if (minorAlpha > 0.02f)
+                {
+                    Gizmos.DrawEditorWireMesh(s_GridMinorInner, model, minorInnerCol);
+                    Gizmos.DrawEditorWireMesh(s_GridMinorOuter, model, minorOuterCol);
+                }
+                Gizmos.DrawEditorWireMesh(s_GridMajorInner, model, majorInnerCol);
+                Gizmos.DrawEditorWireMesh(s_GridMajorOuter, model, majorOuterCol);
+
+                float axisScale = majorStep * 40f;
+                Gizmos.DrawEditorWireMesh(s_AxisY, Matrix4x4.TRS(new Vector3(0f, snapY, 0f), Quaternion.identity, new Vector3(1f, axisScale, 1f)), s_AxisYColor);
+                Gizmos.DrawEditorWireMesh(s_AxisZ, Matrix4x4.TRS(new Vector3(0f, 0f, snapZ), Quaternion.identity, new Vector3(1f, 1f, axisScale)), s_AxisZColor);
             }
             else
             {

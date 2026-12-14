@@ -788,5 +788,229 @@ namespace Unbound.Editor
             // Selection.objects uses index 0 as the active object while keeping all entries selected.
             Selection.objects = s_MultiSelectScratch.ToArray();
         }
+
+        static readonly List<GameObject> s_MarqueeMatches = new List<GameObject>(32);
+        static readonly HashSet<int> s_MarqueeIdSet = new HashSet<int>(32);
+        static readonly List<PickHit> s_SurfaceSnapHits = new List<PickHit>(16);
+
+        /// <summary>Selects all visible, pickable active-stage GameObjects whose screen-space
+        /// bounds intersect the given normalized viewport rectangle (<c>[uMin..uMax] x [vMin..vMax]</c>,
+        /// bottom-left origin). <paramref name="mode"/>: 0 = Replace, 1 = Add (Shift), 2 = Toggle (Ctrl/Cmd).</summary>
+        internal static int SelectObjectsInMarqueeViewportUV(float uMin, float vMin, float uMax, float vMax, int mode)
+        {
+            var cam = EnsureCamera();
+            if (cam == null || cam.m_Destroyed) return 0;
+            float x0 = Mathf.Clamp01(Mathf.Min(uMin, uMax));
+            float x1 = Mathf.Clamp01(Mathf.Max(uMin, uMax));
+            float y0 = Mathf.Clamp01(Mathf.Min(vMin, vMax));
+            float y1 = Mathf.Clamp01(Mathf.Max(vMin, vMax));
+            return SelectObjectsInMarqueeCore(cam, x0, y0, x1, y1, mode);
+        }
+
+        internal static int SelectObjectsInMarqueeScreen(Camera cam, Vector2 startScreen, Vector2 endScreen, int mode)
+        {
+            if (cam == null || cam.m_Destroyed) return 0;
+            float w = Mathf.Max(1f, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
+            float h = Mathf.Max(1f, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
+            float u0 = Mathf.Clamp01(Mathf.Min(startScreen.x, endScreen.x) / w);
+            float u1 = Mathf.Clamp01(Mathf.Max(startScreen.x, endScreen.x) / w);
+            float v0 = Mathf.Clamp01(Mathf.Min(startScreen.y, endScreen.y) / h);
+            float v1 = Mathf.Clamp01(Mathf.Max(startScreen.y, endScreen.y) / h);
+            return SelectObjectsInMarqueeCore(cam, u0, v0, u1, v1, mode);
+        }
+
+        static int SelectObjectsInMarqueeCore(Camera cam, float uMin, float vMin, float uMax, float vMax, int mode)
+        {
+            s_MarqueeMatches.Clear();
+            var stage = UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage;
+            if (stage is UnityEditor.SceneManagement.PreviewSceneStage pss)
+            {
+                if (pss.isValid)
+                {
+                    var previewScene = pss.scene.Data;
+                    if (previewScene != null && previewScene.IsLoaded)
+                    {
+                        var roots = previewScene.Roots;
+                        for (int i = 0; i < roots.Count; i++)
+                        {
+                            var root = roots[i];
+                            if (root != null && !root.m_Destroyed)
+                                CollectMarqueeHits(root.m_Transform, cam, uMin, vMin, uMax, vMax, s_MarqueeMatches);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var scenes = SceneRegistry.Loaded;
+                for (int si = 0; si < scenes.Count; si++)
+                {
+                    var scene = scenes[si];
+                    if (scene == null || !scene.IsLoaded || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
+                    var roots = scene.Roots;
+                    for (int ri = 0; ri < roots.Count; ri++)
+                    {
+                        var root = roots[ri];
+                        if (root != null && !root.m_Destroyed)
+                            CollectMarqueeHits(root.m_Transform, cam, uMin, vMin, uMax, vMax, s_MarqueeMatches);
+                    }
+                }
+            }
+
+            s_MultiSelectScratch.Clear();
+            s_MarqueeIdSet.Clear();
+            if (mode == 0)
+            {
+                for (int i = 0; i < s_MarqueeMatches.Count; i++)
+                    s_MultiSelectScratch.Add(s_MarqueeMatches[i]);
+            }
+            else if (mode == 1)
+            {
+                var existing = Selection.CurrentIdsSpan;
+                for (int i = 0; i < existing.Length; i++)
+                {
+                    if (ObjectRegistry.FindById(existing[i]) is Object obj && !obj.m_Destroyed && s_MarqueeIdSet.Add(existing[i]))
+                        s_MultiSelectScratch.Add(obj);
+                }
+                for (int i = 0; i < s_MarqueeMatches.Count; i++)
+                {
+                    var go = s_MarqueeMatches[i];
+                    if (s_MarqueeIdSet.Add(go.GetInstanceID()))
+                        s_MultiSelectScratch.Add(go);
+                }
+            }
+            else
+            {
+                // Mode 2 (Ctrl/Cmd toggle): XOR matched set against existing selection.
+                for (int i = 0; i < s_MarqueeMatches.Count; i++)
+                    s_MarqueeIdSet.Add(s_MarqueeMatches[i].GetInstanceID());
+                var existing = Selection.CurrentIdsSpan;
+                for (int i = 0; i < existing.Length; i++)
+                {
+                    int id = existing[i];
+                    if (s_MarqueeIdSet.Remove(id))
+                        continue; // Was selected and inside marquee -> toggle off.
+                    if (ObjectRegistry.FindById(id) is Object obj && !obj.m_Destroyed)
+                        s_MultiSelectScratch.Add(obj);
+                }
+                for (int i = 0; i < s_MarqueeMatches.Count; i++)
+                {
+                    var go = s_MarqueeMatches[i];
+                    if (s_MarqueeIdSet.Contains(go.GetInstanceID()))
+                        s_MultiSelectScratch.Add(go);
+                }
+            }
+
+            Selection.objects = s_MultiSelectScratch.Count > 0 ? s_MultiSelectScratch.ToArray() : Array.Empty<Object>();
+            UpdatePivotFromSelection();
+            return s_MarqueeMatches.Count;
+        }
+
+        static void CollectMarqueeHits(
+            Transform t,
+            Camera cam,
+            float uMin,
+            float vMin,
+            float uMax,
+            float vMax,
+            List<GameObject> results)
+        {
+            var go = t.m_GameObject;
+            if (go == null || go.m_Destroyed || !go.m_IsActive) return;
+            if ((go.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave) return;
+
+            var vis = SceneVisibilityManager.instance;
+            bool selectable = !vis.IsHidden(go) && !vis.IsPickingDisabled(go);
+            if (selectable && HasMarqueePickableComponent(go))
+            {
+                if (ObjectIntersectsViewportRect(cam, go, uMin, vMin, uMax, vMax))
+                    results.Add(go);
+            }
+
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                CollectMarqueeHits(children[i], cam, uMin, vMin, uMax, vMax, results);
+        }
+
+        static bool HasMarqueePickableComponent(GameObject go)
+        {
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c == null || c.m_Destroyed) continue;
+                if (c is Renderer r && r.enabled && !r.forceRenderingOff) return true;
+                if (c is Collider col && col.enabled) return true;
+                if (c is Collider2D col2d && col2d.enabled) return true;
+            }
+            return false;
+        }
+
+        static bool ObjectIntersectsViewportRect(Camera cam, GameObject go, float uMin, float vMin, float uMax, float vMax)
+        {
+            float near = Mathf.Max(0.001f, cam.nearClipPlane);
+            float objUMin = float.PositiveInfinity, objVMin = float.PositiveInfinity;
+            float objUMax = float.NegativeInfinity, objVMax = float.NegativeInfinity;
+            bool anyInFront = false;
+
+            void ProjectPoint(Vector3 wp)
+            {
+                Vector3 vp = cam.WorldToViewportPoint(wp);
+                if (!IsFinite(vp) || vp.z < near) return;
+                anyInFront = true;
+                if (vp.x < objUMin) objUMin = vp.x;
+                if (vp.x > objUMax) objUMax = vp.x;
+                if (vp.y < objVMin) objVMin = vp.y;
+                if (vp.y > objVMax) objVMax = vp.y;
+            }
+
+            if (TryComputeBounds(go, includeChildren: false, includeRenderers: true, includeColliders: true, includeInactive: false, out var bounds, out _))
+            {
+                Vector3 mn = bounds.min;
+                Vector3 mx = bounds.max;
+                ProjectPoint(new Vector3(mn.x, mn.y, mn.z));
+                ProjectPoint(new Vector3(mx.x, mn.y, mn.z));
+                ProjectPoint(new Vector3(mn.x, mx.y, mn.z));
+                ProjectPoint(new Vector3(mx.x, mx.y, mn.z));
+                ProjectPoint(new Vector3(mn.x, mn.y, mx.z));
+                ProjectPoint(new Vector3(mx.x, mn.y, mx.z));
+                ProjectPoint(new Vector3(mn.x, mx.y, mx.z));
+                ProjectPoint(new Vector3(mx.x, mx.y, mx.z));
+                ProjectPoint(bounds.center);
+            }
+            else
+            {
+                ProjectPoint(go.transform.position);
+            }
+
+            if (!anyInFront) return false;
+            return objUMax >= uMin && objUMin <= uMax && objVMax >= vMin && objVMin <= vMax;
+        }
+
+        /// <summary>Raycasts active-stage surfaces (meshes and colliders) ignoring <paramref name="ignoreIds"/>
+        /// for <c>Ctrl+Shift</c> Surface Snap and Scene View asset drag-drop placement.</summary>
+        internal static bool TryComputeSurfaceSnapPoint(
+            Camera cam,
+            Vector2 screenPos,
+            HashSet<int> ignoreIds,
+            out Vector3 hitPoint,
+            out Vector3 hitNormal,
+            out GameObject hitObject)
+        {
+            hitPoint = Vector3.zero;
+            hitNormal = Vector3.up;
+            hitObject = null;
+            if (cam == null || cam.m_Destroyed || !IsFinite(screenPos)) return false;
+            var ray = cam.ScreenPointToRay(new Vector3(screenPos.x, screenPos.y, 0f));
+            int count = RaycastAll(ray, float.PositiveInfinity, ~0,
+                includeRenderers: true, includeColliders: true, includeInactive: false,
+                colliderFallbackOnly: false, ignoreIds: ignoreIds, results: s_SurfaceSnapHits);
+            if (count <= 0) return false;
+            var hit = s_SurfaceSnapHits[0];
+            hitPoint = hit.WorldPoint;
+            hitNormal = hit.WorldNormal;
+            hitObject = hit.GameObject;
+            return true;
+        }
     }
 }

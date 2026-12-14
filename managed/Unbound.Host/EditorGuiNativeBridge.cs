@@ -38,6 +38,7 @@ public static unsafe partial class EditorGuiNativeBridge
     const uint MagicStatus = 0x31534255;    // "UBS1"
     const uint MagicOpReq = 0x31514255;     // "UBQ1"
     const uint MagicOpResp = 0x31524255;    // "UBR1"
+    const uint MagicCameraPatch = 0x31434255; // "UBC1"
 
     enum GuiOp
     {
@@ -56,6 +57,9 @@ public static unsafe partial class EditorGuiNativeBridge
         EditorToolSet = 31,
         EditorCameraSet = 32,
         EditorCameraFocus = 33,
+        SceneDragPreview = 34,
+        SceneDragCommit = 35,
+        SceneMarqueeSelect = 36,
 
         SceneNew = 40,
         SceneOpen = 41,
@@ -2529,6 +2533,9 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.EditorToolSet => OpEditorToolSet(req, ref pos),
         GuiOp.EditorCameraSet => OpEditorCameraSet(req, ref pos),
         GuiOp.EditorCameraFocus => OpEditorCameraFocus(req, ref pos),
+        GuiOp.SceneDragPreview => OpSceneDragPreview(req, ref pos),
+        GuiOp.SceneDragCommit => OpSceneDragCommit(req, ref pos),
+        GuiOp.SceneMarqueeSelect => OpSceneMarqueeSelect(req, ref pos),
 
         // Scenes
         GuiOp.SceneNew => OpSceneNew(req, ref pos),
@@ -2863,6 +2870,14 @@ public static unsafe partial class EditorGuiNativeBridge
         if (pos + 4 > s.Length) throw new EndOfStreamException();
         int v = BitConverter.ToInt32(s.Slice(pos, 4));
         pos += 4;
+        return v;
+    }
+
+    static ulong ReadU64(ReadOnlySpan<byte> s, ref int pos)
+    {
+        if (pos + 8 > s.Length) throw new EndOfStreamException();
+        ulong v = BitConverter.ToUInt64(s.Slice(pos, 8));
+        pos += 8;
         return v;
     }
 

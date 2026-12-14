@@ -480,6 +480,7 @@ impl EditSession {
             NativeGuiCommand::EditorCameraSet { .. }
                 | NativeGuiCommand::EditorCameraFocus { .. }
                 | NativeGuiCommand::EditorToolSet { .. }
+                | NativeGuiCommand::SceneDragPreview { .. }
                 | NativeGuiCommand::UndoBeginGroup { .. }
                 | NativeGuiCommand::UndoEndGroup { .. }
         );
@@ -3484,13 +3485,52 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
         }
         NativeGuiCommand::EditorCameraSet { patch } => {
             let mut w = BinOpWriter::new();
-            w.write_value(patch);
+            w.write_editor_camera_patch(patch);
             (GuiOpCode::EditorCameraSet, w.finish())
         }
         NativeGuiCommand::EditorCameraFocus { target_id } => {
             let mut w = BinOpWriter::new();
             w.write_opt_str(target_id.as_deref());
             (GuiOpCode::EditorCameraFocus, w.finish())
+        }
+        NativeGuiCommand::SceneDragPreview {
+            asset_path,
+            viewport_u,
+            viewport_v,
+            cancel,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(asset_path)
+                .write_f32(*viewport_u)
+                .write_f32(*viewport_v)
+                .write_bool(*cancel);
+            (GuiOpCode::SceneDragPreview, w.finish())
+        }
+        NativeGuiCommand::SceneDragCommit {
+            asset_path,
+            viewport_u,
+            viewport_v,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(asset_path)
+                .write_f32(*viewport_u)
+                .write_f32(*viewport_v);
+            (GuiOpCode::SceneDragCommit, w.finish())
+        }
+        NativeGuiCommand::SceneMarqueeSelect {
+            u_min,
+            v_min,
+            u_max,
+            v_max,
+            mode,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_f32(*u_min)
+                .write_f32(*v_min)
+                .write_f32(*u_max)
+                .write_f32(*v_max)
+                .write_u8(*mode);
+            (GuiOpCode::SceneMarqueeSelect, w.finish())
         }
         NativeGuiCommand::SceneNew { setup, mode } => {
             let mut w = BinOpWriter::new();

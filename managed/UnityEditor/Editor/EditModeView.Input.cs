@@ -18,6 +18,9 @@ namespace Unbound.Editor
             Pan = 3,
             Gizmo = 4,
             PendingClick = 5,
+            Marquee = 6,
+            VertexSnap = 7,
+            AltZoom = 8,
         }
 
         const float LookSensitivityDegPerPx = 0.25f;
@@ -33,16 +36,24 @@ namespace Unbound.Editor
         static bool s_HasLastMousePos;
         static Vector2 s_ClickDownPos;
         static bool s_ClickToggleMulti;
+        static Vector2 s_MarqueeCurrentPos;
+        static bool s_MarqueeActive;
+        static Vector4 s_MarqueeViewportRect;
+
+        internal static bool MarqueeActive => s_MarqueeActive;
+        internal static Vector4 MarqueeViewportRect => s_MarqueeViewportRect;
 
         internal static void CancelInteraction()
         {
-            if (s_DragMode == ViewportDragMode.Gizmo)
+            if (s_DragMode == ViewportDragMode.Gizmo || s_DragMode == ViewportDragMode.VertexSnap)
                 EndGizmoDrag();
             else
                 CancelGizmoDrag();
+            ClearVertexSnapState();
             s_DragMode = ViewportDragMode.None;
             s_PanMouseButton = -1;
             s_HasLastMousePos = false;
+            s_MarqueeActive = false;
             s_HoverHandle = GizmoHandle.None;
             ResetPlayModeTrackingOnly();
         }
@@ -64,7 +75,8 @@ namespace Unbound.Editor
             out Vector3 newPos,
             out float newYaw,
             out float newPitch,
-            out Quaternion newRot)
+            out Quaternion newRot,
+            float baseFlySpeed = BaseFlySpeed)
         {
             if (!IsFinite(mouseDelta)) mouseDelta = Vector2.zero;
             if (!IsFinite(moveAxes)) moveAxes = Vector3.zero;
@@ -72,6 +84,7 @@ namespace Unbound.Editor
             if (!float.IsFinite(pivotDistance) || pivotDistance < 0f) pivotDistance = DefaultPivotDistance;
             if (!float.IsFinite(yaw)) yaw = 0f;
             if (!float.IsFinite(pitch)) pitch = 0f;
+            if (!float.IsFinite(baseFlySpeed) || baseFlySpeed <= 0f) baseFlySpeed = BaseFlySpeed;
 
             newYaw = yaw + mouseDelta.x * LookSensitivityDegPerPx;
             newPitch = Mathf.Clamp(pitch - mouseDelta.y * LookSensitivityDegPerPx, -89f, 89f);
@@ -83,7 +96,9 @@ namespace Unbound.Editor
                 Vector3 right = newRot * Vector3.right;
                 Vector3 move = right * moveAxes.x + Vector3.up * moveAxes.y + fwd * moveAxes.z;
                 if (move.sqrMagnitude > 1f) move.Normalize();
-                float speed = Mathf.Clamp(Mathf.Max(BaseFlySpeed, pivotDistance * 0.5f), BaseFlySpeed, 30f);
+                float speed = Mathf.Clamp(baseFlySpeed, 0.25f, 100f);
+                if (Mathf.Abs(baseFlySpeed - BaseFlySpeed) < 1e-4f)
+                    speed = Mathf.Clamp(Mathf.Max(BaseFlySpeed, pivotDistance * 0.5f), BaseFlySpeed, 30f);
                 if (boost) speed *= BoostFlyMultiplier;
                 newPos = position + move * (speed * dt);
             }
@@ -91,6 +106,13 @@ namespace Unbound.Editor
             {
                 newPos = position;
             }
+        }
+
+        internal static float ScaleFlySpeedByScroll(float currentSpeed, float scrollY)
+        {
+            if (!float.IsFinite(currentSpeed) || currentSpeed <= 0f) currentSpeed = BaseFlySpeed;
+            if (!float.IsFinite(scrollY) || Mathf.Abs(scrollY) < 1e-6f) return Mathf.Clamp(currentSpeed, 0.25f, 100f);
+            return Mathf.Clamp(currentSpeed * Mathf.Pow(1.15f, scrollY), 0.25f, 100f);
         }
 
         internal static void ComputeOrbitStep(
@@ -166,6 +188,7 @@ namespace Unbound.Editor
                 return;
 
             var cam = EnsureCamera();
+            UpdateLockToSelected();
             var camT = cam.transform;
             float dt = (float)(input->FixedStep > 0.0 ? input->FixedStep : input->RealDeltaTime);
             if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
@@ -193,20 +216,52 @@ namespace Unbound.Editor
             bool cmdOrCtrl = Input.KeyHeld(KeyCode.LeftControl) || Input.KeyHeld(KeyCode.RightControl)
                 || Input.KeyHeld(KeyCode.LeftCommand) || Input.KeyHeld(KeyCode.RightCommand);
 
-            // 1. RMB Fly-look (3D) or Pan (2D) takes priority over tool hotkeys and scene picking.
+            // 1. RMB Fly-look (3D), Alt+RMB smooth zoom (3D), or Pan (2D) takes priority over tool hotkeys and scene picking.
             if (rmbDown)
             {
-                if (s_DragMode == ViewportDragMode.Gizmo) EndGizmoDrag();
+                if (s_DragMode == ViewportDragMode.Gizmo || s_DragMode == ViewportDragMode.VertexSnap)
+                    EndGizmoDrag();
+                ClearVertexSnapState();
+                s_MarqueeActive = false;
                 s_HoverHandle = GizmoHandle.None;
                 if (s_Is2DMode)
                 {
                     s_DragMode = ViewportDragMode.Pan;
                     s_PanMouseButton = 1;
                 }
+                else if (alt)
+                {
+                    s_DragMode = ViewportDragMode.AltZoom;
+                    s_PivotDistance = Mathf.Clamp(Vector3.Distance(camT.position, s_Pivot), 0.25f, 50000f);
+                }
                 else
                 {
                     s_DragMode = ViewportDragMode.FlyLook;
                     ExtractYawPitch(camT.rotation, out s_Yaw, out s_Pitch);
+                }
+            }
+
+            if (s_DragMode == ViewportDragMode.AltZoom)
+            {
+                if (!rmb || rmbUp)
+                {
+                    s_DragMode = ViewportDragMode.None;
+                }
+                else if (!rmbDown && mouseDelta.sqrMagnitude > 0f)
+                {
+                    float zoomSteps = (mouseDelta.x - mouseDelta.y) * 0.025f;
+                    ComputeDollyZoom(cam, s_Pivot, s_PivotDistance, zoomSteps, out var zoomPos, out var zoomDist, out var zoomOrtho);
+                    if (cam.orthographic) cam.orthographicSize = zoomOrtho;
+                    else
+                    {
+                        s_PivotDistance = zoomDist;
+                        camT.position = zoomPos;
+                    }
+                    return;
+                }
+                else
+                {
+                    return;
                 }
             }
 
@@ -218,6 +273,11 @@ namespace Unbound.Editor
                 }
                 else
                 {
+                    // RMB + Scroll adjusts fly speed smoothly (matches Unity 6000.0).
+                    float flyScrollY = Input.MouseScrollDeltaRaw.y;
+                    if (float.IsFinite(flyScrollY) && Mathf.Abs(flyScrollY) > 1e-6f)
+                        s_FlySpeed = ScaleFlySpeedByScroll(s_FlySpeed, flyScrollY);
+
                     float mx = (Input.KeyHeld(KeyCode.D) ? 1f : 0f) - (Input.KeyHeld(KeyCode.A) ? 1f : 0f);
                     float my = (Input.KeyHeld(KeyCode.E) ? 1f : 0f) - (Input.KeyHeld(KeyCode.Q) ? 1f : 0f);
                     float mz = (Input.KeyHeld(KeyCode.W) ? 1f : 0f) - (Input.KeyHeld(KeyCode.S) ? 1f : 0f);
@@ -233,7 +293,8 @@ namespace Unbound.Editor
                         out var newPos,
                         out s_Yaw,
                         out s_Pitch,
-                        out var newRot);
+                        out var newRot,
+                        s_FlySpeed);
                     camT.rotation = newRot;
                     camT.position = newPos;
                     s_Pivot = newPos + (newRot * Vector3.forward) * s_PivotDistance;
@@ -311,11 +372,15 @@ namespace Unbound.Editor
                 s_HoverHandle = GizmoHandle.None;
             }
 
-            // 5. LMB start: Alt+LMB Orbit, Hand-tool Pan, Gizmo Drag, or Pending Scene Pick.
+            bool vertexSnapHeld = Input.KeyHeld(KeyCode.V) && !alt && !cmdOrCtrl
+                && (Tools.current == Tool.Move || Tools.current == Tool.Transform);
+
+            // 5. LMB start: Alt+LMB Orbit, Hand-tool Pan, V Vertex Snap, Gizmo Drag, or Pending Scene Pick / Marquee.
             if (lmbDown && s_DragMode == ViewportDragMode.None)
             {
                 if (alt)
                 {
+                    ClearVertexSnapState();
                     s_HoverHandle = GizmoHandle.None;
                     if (s_Is2DMode)
                     {
@@ -331,9 +396,15 @@ namespace Unbound.Editor
                 }
                 else if (Tools.current == Tool.View)
                 {
+                    ClearVertexSnapState();
                     s_DragMode = ViewportDragMode.Pan;
                     s_PanMouseButton = 0;
                     s_HoverHandle = GizmoHandle.None;
+                }
+                else if (vertexSnapHeld && BeginVertexSnapDrag(cam, mousePos))
+                {
+                    s_DragMode = ViewportDragMode.VertexSnap;
+                    s_HoverHandle = GizmoHandle.Center;
                 }
                 else
                 {
@@ -404,6 +475,19 @@ namespace Unbound.Editor
                     }
                     break;
 
+                case ViewportDragMode.VertexSnap:
+                    if (lmb && !lmbUp)
+                    {
+                        UpdateVertexSnapDrag(cam, mousePos);
+                    }
+                    else
+                    {
+                        EndGizmoDrag();
+                        ClearVertexSnapState();
+                        s_DragMode = ViewportDragMode.None;
+                    }
+                    break;
+
                 case ViewportDragMode.PendingClick:
                     if (!lmb || lmbUp)
                     {
@@ -411,13 +495,56 @@ namespace Unbound.Editor
                             PickAndSelect(cam, mousePos, s_ClickToggleMulti);
                         s_DragMode = ViewportDragMode.None;
                     }
+                    else if ((mousePos - s_ClickDownPos).sqrMagnitude > ClickTolerancePxSq)
+                    {
+                        s_DragMode = ViewportDragMode.Marquee;
+                        s_MarqueeCurrentPos = mousePos;
+                        s_MarqueeActive = true;
+                        UpdateMarqueeViewportRect(cam, s_ClickDownPos, s_MarqueeCurrentPos);
+                    }
+                    break;
+
+                case ViewportDragMode.Marquee:
+                    s_MarqueeCurrentPos = mousePos;
+                    UpdateMarqueeViewportRect(cam, s_ClickDownPos, s_MarqueeCurrentPos);
+                    if (!lmb || lmbUp)
+                    {
+                        int mode = shift ? 1 : (cmdOrCtrl ? 2 : 0);
+                        SelectObjectsInMarqueeScreen(cam, s_ClickDownPos, s_MarqueeCurrentPos, mode);
+                        s_MarqueeActive = false;
+                        s_DragMode = ViewportDragMode.None;
+                    }
                     break;
 
                 case ViewportDragMode.None:
-                    // Live hover highlight for transform gizmo handles.
-                    s_HoverHandle = HitTestGizmo(cam, mousePos, shift);
+                    if (vertexSnapHeld)
+                    {
+                        UpdateVertexSnapHover(cam, mousePos);
+                        s_HoverHandle = GizmoHandle.None;
+                    }
+                    else
+                    {
+                        ClearVertexSnapState();
+                        // Live hover highlight for transform gizmo handles.
+                        s_HoverHandle = HitTestGizmo(cam, mousePos, shift);
+                    }
                     break;
             }
+        }
+
+        static void UpdateMarqueeViewportRect(Camera cam, Vector2 p0, Vector2 p1)
+        {
+            float w = Mathf.Max(1f, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
+            float h = Mathf.Max(1f, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
+            float u0 = Mathf.Clamp01(p0.x / w);
+            float v0 = Mathf.Clamp01(p0.y / h);
+            float u1 = Mathf.Clamp01(p1.x / w);
+            float v1 = Mathf.Clamp01(p1.y / h);
+            s_MarqueeViewportRect = new Vector4(
+                Mathf.Min(u0, u1),
+                Mathf.Min(v0, v1),
+                Mathf.Max(u0, u1),
+                Mathf.Max(v0, v1));
         }
 
         // ── Edit-Mode Productivity Shortcuts (Cmd/Ctrl+S, Cmd/Ctrl+D, Delete/Backspace, Cmd/Ctrl+P) ─

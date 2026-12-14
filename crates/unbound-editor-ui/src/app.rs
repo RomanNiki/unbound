@@ -2,8 +2,8 @@
 
 use crate::{
     bridge::{
-        EditorBridge, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse, RefreshFlags,
-        parse_instance_id_from_handle,
+        EditorBridge, EditorCameraPatch, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse,
+        RefreshFlags, parse_instance_id_from_handle,
     },
     imgui_stream::{self, GuiStreamSnapshot},
     layout::{DockAction, EditorDockLayout, EditorTab},
@@ -12,12 +12,13 @@ use crate::{
     state::{
         ActiveViewportKind, AssetEntry, CustomWindowEntry, DynamicMenuItem, EditorState,
         EditorTool, GamePlayFocusMode, PivotMode, PivotSpace, PrefabOverrideEntry,
-        PrefabOverridesData, PrefabStageExitAction, ProfilerSample, SerializedProp,
+        PrefabOverridesData, PrefabStageExitAction, ProfilerSample, SceneShadingMode,
+        SerializedProp,
     },
     theme::ThemePreset,
 };
 use egui_dock::{DockArea, TabViewer};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashSet,
     sync::{
@@ -484,6 +485,12 @@ impl EditorApp {
             if let Some(grid) = cam.get("showGrid").and_then(|v| v.as_bool()) {
                 self.state.scene_show_grid = grid;
             }
+            if let Some(gp) = cam.get("gridPlane").and_then(|v| v.as_i64()) {
+                self.state.scene_grid_plane = (gp.clamp(0, 2)) as u8;
+            }
+            if let Some(on) = cam.get("showSelectionOutline").and_then(|v| v.as_bool()) {
+                self.state.scene_show_selection_outline = on;
+            }
             if let Some(on) = cam.get("showSelectionWire").and_then(|v| v.as_bool()) {
                 self.state.scene_show_selection_wire = on;
             }
@@ -496,6 +503,65 @@ impl EditorApp {
             if let Some(gizmos) = cam.get("showGizmos").and_then(|v| v.as_bool()) {
                 self.state.scene_show_gizmos = gizmos;
             }
+            if let Some(on) = cam.get("effectsEnabled").and_then(|v| v.as_bool()) {
+                self.state.scene_effects_enabled = on;
+            }
+            if let Some(on) = cam.get("showSkybox").and_then(|v| v.as_bool()) {
+                self.state.scene_effect_skybox = on;
+            }
+            if let Some(on) = cam.get("showFog").and_then(|v| v.as_bool()) {
+                self.state.scene_effect_fog = on;
+            }
+            if let Some(on) = cam.get("showFlares").and_then(|v| v.as_bool()) {
+                self.state.scene_effect_flares = on;
+            }
+            if let Some(on) = cam.get("showParticles").and_then(|v| v.as_bool()) {
+                self.state.scene_effect_particles = on;
+            }
+            if let Some(on) = cam.get("showAnimatedMaterials").and_then(|v| v.as_bool()) {
+                self.state.scene_effect_animated_materials = on;
+            }
+            if let Some(on) = cam.get("showPostProcessing").and_then(|v| v.as_bool()) {
+                self.state.scene_effect_post_processing = on;
+            }
+            if let Some(on) = cam.get("sceneLighting").and_then(|v| v.as_bool()) {
+                self.state.scene_lighting = on;
+            }
+            if let Some(on) = cam.get("sceneAudio").and_then(|v| v.as_bool()) {
+                self.state.scene_audio = on;
+            }
+            if let Some(sh) = cam.get("shadingMode").and_then(|v| v.as_i64()) {
+                self.state.scene_shading = match sh {
+                    1 => SceneShadingMode::Wireframe,
+                    2 => SceneShadingMode::ShadedWireframe,
+                    _ => SceneShadingMode::Shaded,
+                };
+            }
+            if let Some(speed) = cam.get("flySpeed").and_then(|v| v.as_f64()) {
+                self.state.scene_fly_speed = speed as f32;
+            }
+            if let Some(locked) = cam.get("lockToSelected").and_then(|v| v.as_bool()) {
+                self.state.scene_lock_to_selected = locked;
+            }
+            let marquee_active = cam
+                .get("marqueeActive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            self.state.scene_marquee_rect = if marquee_active {
+                cam.get("marqueeRect")
+                    .and_then(|v| v.as_array())
+                    .filter(|arr| arr.len() >= 4)
+                    .map(|arr| {
+                        [
+                            arr[0].as_f64().unwrap_or(0.0) as f32,
+                            arr[1].as_f64().unwrap_or(0.0) as f32,
+                            arr[2].as_f64().unwrap_or(0.0) as f32,
+                            arr[3].as_f64().unwrap_or(0.0) as f32,
+                        ]
+                    })
+            } else {
+                None
+            };
             if let Some(pm) = cam.get("pivotMode").and_then(|v| v.as_str()) {
                 self.state.pivot_mode = PivotMode::from_mcp_str(pm);
             }
@@ -808,20 +874,21 @@ impl EditorApp {
             self.last_synced_game_viewport_size = game_vp_px;
             self.last_synced_scene_viewport_size = scene_vp_px;
             let mode = match self.state.active_viewport_kind {
-                ActiveViewportKind::Scene => "scene",
-                ActiveViewportKind::Game => "game",
+                ActiveViewportKind::Scene => 0u8,
+                ActiveViewportKind::Game => 1u8,
             };
             self.bridge.send_command(
                 NativeGuiCommand::EditorCameraSet {
-                    patch: json!({
-                        "nativeOverlayOwnsShortcuts": true,
-                        "viewportMode": mode,
-                        "renderBothViewports": both_visible,
-                        "renderSceneInPlayMode": want_scene_in_play,
-                        "gameViewportWidth": game_vp_px.0,
-                        "gameViewportHeight": game_vp_px.1,
-                        "sceneViewportWidth": scene_vp_px.0,
-                        "sceneViewportHeight": scene_vp_px.1,
+                    patch: Box::new(EditorCameraPatch {
+                        native_overlay_owns_shortcuts: Some(true),
+                        viewport_mode: Some(mode),
+                        render_both_viewports: Some(both_visible),
+                        render_scene_in_play_mode: Some(want_scene_in_play),
+                        game_viewport_width: Some(game_vp_px.0 as i32),
+                        game_viewport_height: Some(game_vp_px.1 as i32),
+                        scene_viewport_width: Some(scene_vp_px.0 as i32),
+                        scene_viewport_height: Some(scene_vp_px.1 as i32),
+                        ..Default::default()
                     }),
                 },
                 "Sync Viewport",
@@ -1274,7 +1341,9 @@ impl EditorApp {
                                         let value = if p["propertyType"] == "Float"
                                             && let Some(v) = p["value"].as_f64()
                                         {
-                                            json!(v)
+                                            serde_json::Number::from_f64(v)
+                                                .map(Value::Number)
+                                                .unwrap_or(Value::Null)
                                         } else {
                                             p["value"].clone()
                                         };
@@ -1438,7 +1507,10 @@ impl EditorApp {
                     self.state.pivot_mode = self.state.pivot_mode.toggle();
                     self.bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({ "pivotMode": self.state.pivot_mode.as_mcp_str() }),
+                            patch: Box::new(EditorCameraPatch {
+                                pivot_mode: Some(self.state.pivot_mode.as_mcp_str().into()),
+                                ..Default::default()
+                            }),
                         },
                         "Toggle Pivot Mode",
                         RefreshFlags::NONE,
@@ -1468,17 +1540,20 @@ impl EditorApp {
                 }
                 ShortcutAction::ToggleLockToSelected => {
                     self.state.scene_lock_to_selected = !self.state.scene_lock_to_selected;
-                    if self.state.scene_lock_to_selected
-                        && let Some(id) = self.state.active_selection_id.clone()
-                    {
-                        self.bridge.send_command(
-                            NativeGuiCommand::EditorCameraFocus {
-                                target_id: Some(id),
-                            },
-                            "Lock to Selected",
-                            RefreshFlags::NONE,
-                        );
-                    }
+                    self.bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                lock_to_selected: Some(self.state.scene_lock_to_selected),
+                                ..Default::default()
+                            }),
+                        },
+                        if self.state.scene_lock_to_selected {
+                            "Lock to Selected"
+                        } else {
+                            "Unlock from Selected"
+                        },
+                        RefreshFlags::NONE,
+                    );
                 }
                 ShortcutAction::Undo => {
                     self.bridge.send_command(
@@ -1600,6 +1675,9 @@ impl EditorApp {
                     self.state.quick_search_open = !self.state.quick_search_open;
                     self.state.quick_search_selected_idx = 0;
                 }
+                ShortcutAction::ToggleSceneOverlays => {
+                    self.state.scene_overlays.visible = !self.state.scene_overlays.visible;
+                }
             }
         }
     }
@@ -1678,7 +1756,10 @@ impl EditorTabViewer<'_> {
                 {
                     self.bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({"showGrid": self.state.scene_show_grid}),
+                            patch: Box::new(EditorCameraPatch {
+                                show_grid: Some(self.state.scene_show_grid),
+                                ..Default::default()
+                            }),
                         },
                         "Toggle grid",
                         RefreshFlags::NONE,
@@ -1690,7 +1771,10 @@ impl EditorTabViewer<'_> {
                 {
                     self.bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({"showGizmos": self.state.scene_show_gizmos}),
+                            patch: Box::new(EditorCameraPatch {
+                                show_gizmos: Some(self.state.scene_show_gizmos),
+                                ..Default::default()
+                            }),
                         },
                         "Toggle gizmos",
                         RefreshFlags::NONE,
@@ -2363,8 +2447,7 @@ impl EditorOverlay for EditorApp {
 impl EditorApp {
     fn game_viewport_size_px(&self, rect: egui::Rect, ppp: f32) -> (u32, u32) {
         self.state
-            .game_aspect
-            .fixed_resolution()
+            .active_game_fixed_resolution()
             .unwrap_or_else(|| compute_viewport_routing_rect(rect, ppp).1)
     }
 

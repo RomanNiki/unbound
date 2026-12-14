@@ -1601,6 +1601,17 @@ namespace Unbound.Runtime
         /// supplies clean neutral studio lighting if the Prefab Stage has no directional light).</summary>
         internal static bool UsePrefabIsolationEnvironment;
 
+        /// <summary>True when Scene View Lighting is toggled OFF: replaces scene lights with a
+        /// camera-attached directional headlight and neutral ambient.</summary>
+        internal static bool UseSceneHeadlight;
+
+        /// <summary>Normalized world-space direction toward the camera-attached headlight
+        /// (<c>-editCamera.transform.forward</c>).</summary>
+        internal static Vector3 SceneHeadlightDirection = new Vector3(0f, 0.35f, -0.9367f).normalized;
+
+        /// <summary>True when Scene View Fog FX toggle is OFF (suppresses FOG_* keywords in Scene View).</summary>
+        internal static bool SuppressFog;
+
         static bool PassesSceneMask(Light l)
         {
             var go = l.m_GameObject;
@@ -1609,12 +1620,38 @@ namespace Unbound.Runtime
 
         static readonly Vector3 s_PrefabIsolationStudioLightDir = new Vector3(0.40f, 0.78f, -0.48f).normalized;
         static readonly UnityEngine.Rendering.SphericalHarmonicsL2 s_PrefabIsolationAmbientProbe = BuildPrefabIsolationAmbientProbe();
+        static readonly UnityEngine.Rendering.SphericalHarmonicsL2 s_SceneHeadlightAmbientProbe = BuildSceneHeadlightAmbientProbe();
 
         static UnityEngine.Rendering.SphericalHarmonicsL2 BuildPrefabIsolationAmbientProbe()
         {
             var probe = new UnityEngine.Rendering.SphericalHarmonicsL2();
             probe.AddAmbientLight(new Color(0.32f, 0.34f, 0.38f, 1f));
             return probe;
+        }
+
+        static UnityEngine.Rendering.SphericalHarmonicsL2 BuildSceneHeadlightAmbientProbe()
+        {
+            var probe = new UnityEngine.Rendering.SphericalHarmonicsL2();
+            probe.AddAmbientLight(new Color(0.24f, 0.24f, 0.24f, 1f));
+            return probe;
+        }
+
+        internal static Vector4 SceneHeadlightLightPos
+        {
+            get
+            {
+                var d = SceneHeadlightDirection;
+                float sq = d.sqrMagnitude;
+                if (!float.IsFinite(sq) || sq <= 1e-8f) d = new Vector3(0f, 0.35f, -0.9367f).normalized;
+                else d /= Mathf.Sqrt(sq);
+                return new Vector4(d.x, d.y, d.z, 0f);
+            }
+        }
+
+        internal static Color SceneHeadlightColor(bool linear)
+        {
+            var c = new Color(0.78f, 0.78f, 0.78f, 1f);
+            return linear ? c.linear : c;
         }
 
         /// <summary>Normalized studio key-light direction used when an isolated Prefab Stage has no directional light.</summary>
@@ -1637,21 +1674,31 @@ namespace Unbound.Runtime
             Color Space(Color c) => linear ? c.linear : c;
 
             // The main light.
-            var main = MainLight();
-            bool synthStudio = UsePrefabIsolationEnvironment && main == null;
-            if (synthStudio)
+            if (UseSceneHeadlight)
             {
-                // Clean neutral studio key light matching Unity's isolated Prefab Mode environment.
-                var studioColor = PrefabIsolationStudioLightColor(linear);
-                into.Add(("_WorldSpaceLightPos0", PrefabIsolationStudioLightPos));
-                into.Add(("_LightColor0", (Vector4)studioColor));
+                // Unlit Scene View headlight: unshadowed camera-attached directional light.
+                into.Add(("_WorldSpaceLightPos0", SceneHeadlightLightPos));
+                into.Add(("_LightColor0", (Vector4)SceneHeadlightColor(linear)));
                 into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(null)));
             }
             else
             {
-                into.Add(("_WorldSpaceLightPos0", MainLightPosition(main)));
-                into.Add(("_LightColor0", main != null ? (Vector4)main.FinalColor(linear) : Vector4.zero));
-                into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(main)));
+                var main = MainLight();
+                bool synthStudio = UsePrefabIsolationEnvironment && main == null;
+                if (synthStudio)
+                {
+                    // Clean neutral studio key light matching Unity's isolated Prefab Mode environment.
+                    var studioColor = PrefabIsolationStudioLightColor(linear);
+                    into.Add(("_WorldSpaceLightPos0", PrefabIsolationStudioLightPos));
+                    into.Add(("_LightColor0", (Vector4)studioColor));
+                    into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(null)));
+                }
+                else
+                {
+                    into.Add(("_WorldSpaceLightPos0", MainLightPosition(main)));
+                    into.Add(("_LightColor0", main != null ? (Vector4)main.FinalColor(linear) : Vector4.zero));
+                    into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(main)));
+                }
             }
 
             // Ambient: ShadeSH9's constants from the ambient probe (linear; gamma projects convert
@@ -1660,7 +1707,14 @@ namespace Unbound.Runtime
             // Trilight ambient at intensity 0.5, both color spaces).
             Color sky, equator, ground;
             Vector4 shAr, shAg, shAb, shBr, shBg, shBb, shC;
-            if (UsePrefabIsolationEnvironment)
+            if (UseSceneHeadlight)
+            {
+                sky = Space(new Color(0.35f, 0.35f, 0.35f, 1f));
+                equator = Space(new Color(0.30f, 0.30f, 0.30f, 1f));
+                ground = Space(new Color(0.22f, 0.22f, 0.22f, 1f));
+                s_SceneHeadlightAmbientProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+            }
+            else if (UsePrefabIsolationEnvironment)
             {
                 sky = Space(new Color(0.38f, 0.42f, 0.48f, 1f));
                 equator = Space(new Color(0.28f, 0.30f, 0.34f, 1f));
@@ -1709,7 +1763,7 @@ namespace Unbound.Runtime
             float start = UnityEngine.RenderSettings.fogStartDistance, end = UnityEngine.RenderSettings.fogEndDistance;
             float range = Mathf.Max(end - start, 1e-4f);
             into.Add(("unity_FogParams", new Vector4(density / Mathf.Sqrt(Mathf.Log(2f)), density / Mathf.Log(2f), -1f / range, end / range)));
-            if (!UsePrefabIsolationEnvironment && UnityEngine.RenderSettings.fog)
+            if (!UsePrefabIsolationEnvironment && !SuppressFog && UnityEngine.RenderSettings.fog)
             {
                 keywords.Add(UnityEngine.RenderSettings.fogMode switch
                 {
@@ -1725,6 +1779,8 @@ namespace Unbound.Runtime
         /// sees another value).</summary>
         internal static Vector4 MainLightPosition(Light main)
         {
+            if (UseSceneHeadlight)
+                return SceneHeadlightLightPos;
             if (main == null)
                 return UsePrefabIsolationEnvironment ? PrefabIsolationStudioLightPos : Vector4.zero;
             var forward = main.transform.forward;

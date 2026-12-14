@@ -5,6 +5,7 @@ use super::*;
 use crate::layout::LayoutPreset;
 use crate::state::{ComponentSummary, GameObjectNode, SceneTree, TransformData};
 use egui::{ColorImage, RawInput, Rect, TextureOptions, pos2, vec2};
+use serde_json::json;
 
 fn node(name: &str, children: Vec<GameObjectNode>) -> GameObjectNode {
     GameObjectNode {
@@ -1228,8 +1229,8 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     while let Some(cmd) = bridge.pop_native_command() {
         if let NativeGuiCommand::EditorCameraSet { patch } = cmd.command {
             assert_eq!(
-                patch["renderSceneInPlayMode"],
-                json!(false),
+                patch.render_scene_in_play_mode,
+                Some(false),
                 "Hidden Scene tab must NEVER enable renderSceneInPlayMode"
             );
         }
@@ -1242,7 +1243,7 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     let mut saw_scene_on = false;
     while let Some(cmd) = bridge.pop_native_command() {
         if let NativeGuiCommand::EditorCameraSet { patch } = cmd.command
-            && patch["renderSceneInPlayMode"] == json!(true)
+            && patch.render_scene_in_play_mode == Some(true)
         {
             saw_scene_on = true;
         }
@@ -1256,7 +1257,7 @@ fn play_mode_never_enables_render_scene_in_play_when_scene_tab_hidden() {
     let mut saw_scene_off = false;
     while let Some(cmd) = bridge.pop_native_command() {
         if let NativeGuiCommand::EditorCameraSet { patch } = cmd.command
-            && patch["renderSceneInPlayMode"] == json!(false)
+            && patch.render_scene_in_play_mode == Some(false)
         {
             saw_scene_off = true;
         }
@@ -2849,4 +2850,85 @@ fn prefab_stage_dirty_ancestor_prompts_on_breadcrumb_jump_even_when_top_stage_cl
         "Modal Save must emit atomic StageNavigateTo(0, save_before_exit: true), got {cmds:?}"
     );
     assert!(app.state.pending_prefab_stage_exit.is_none());
+}
+
+#[test]
+fn zero_json_static_guard_for_scene_view_and_chrome() {
+    let sources = [
+        ("panels/viewport.rs", include_str!("panels/viewport.rs")),
+        (
+            "panels/gizmo_overlay.rs",
+            include_str!("panels/gizmo_overlay.rs"),
+        ),
+        ("panels/chrome.rs", include_str!("panels/chrome.rs")),
+        ("app.rs", include_str!("app.rs")),
+    ];
+    for (name, src) in sources {
+        assert!(
+            !src.contains("serde_json::json!") && !src.contains("json!("),
+            "{name} must NOT contain serde_json::json! or json!( (Zero-JSON Editor GUI boundary)"
+        );
+    }
+}
+
+#[test]
+fn scene_overlays_marquee_and_custom_game_presets() {
+    let shared = Arc::new(unbound_mcp::SharedState::new());
+    let bridge = EditorBridge::new(shared.clone());
+    let mut app = EditorApp::new(
+        bridge.clone(),
+        ThemePreset::Noir,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Custom Game View presets (fixed resolution and aspect ratio) + Maximize on Play.
+    let idx_res = app
+        .state
+        .add_custom_game_preset("4K UHD".into(), true, 3840, 2160);
+    assert_eq!(app.state.game_selected_custom_preset, Some(idx_res));
+    assert_eq!(app.state.active_game_aspect_label(), "4K UHD");
+    assert_eq!(app.state.active_game_fixed_resolution(), Some((3840, 2160)));
+    assert!((app.state.active_game_aspect_ratio().unwrap() - (16.0 / 9.0)).abs() < 1e-4);
+
+    let idx_ratio = app
+        .state
+        .add_custom_game_preset(String::new(), false, 21, 9);
+    assert_eq!(app.state.game_selected_custom_preset, Some(idx_ratio));
+    assert_eq!(app.state.active_game_aspect_label(), "21:9");
+    assert_eq!(app.state.active_game_fixed_resolution(), None);
+    assert!((app.state.active_game_aspect_ratio().unwrap() - (21.0 / 9.0)).abs() < 1e-4);
+
+    // Scene View Overlays (dock edges, collapse, visibility toggle) + live marquee rect render cleanly.
+    app.state.scene_marquee_rect = Some([0.2, 0.2, 0.7, 0.75]);
+    app.state.scene_overlays.visible = true;
+    app.state.scene_overlays.tools_open = true;
+    app.state.scene_overlays.tools_collapsed = false;
+    app.state.scene_overlays.grid_open = true;
+    app.state.scene_overlays.grid_collapsed = false;
+    app.state.scene_overlays.orientation_open = true;
+
+    for dock in [
+        crate::state::OverlayDockEdge::Left,
+        crate::state::OverlayDockEdge::Top,
+        crate::state::OverlayDockEdge::Right,
+    ] {
+        app.state.scene_overlays.tools_dock = dock;
+        let _ = stable_frame(&mut app);
+    }
+
+    // Maximize on Play maximizes Game View on Play entry and restores on Stop.
+    app.state.game_play_mode = crate::state::GamePlayFocusMode::PlayMaximized;
+    shared.update_snapshot(|snap| {
+        snap.is_playing = true;
+        snap.is_paused = false;
+    });
+    app.sync_from_shared_and_bridge(false);
+    assert!(app.maximized_for_play);
+
+    shared.update_snapshot(|snap| {
+        snap.is_playing = false;
+        snap.is_paused = false;
+    });
+    app.sync_from_shared_and_bridge(false);
+    assert!(!app.maximized_for_play);
 }

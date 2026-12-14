@@ -245,18 +245,37 @@ public static unsafe partial class EditorGuiNativeBridge
             ["farClip"] = BinVal.F64(SafeFinite(cam.farClipPlane)),
             ["backgroundColor"] = ColorArr(cam.backgroundColor),
             ["showGrid"] = BinVal.Bool(EditModeView.ShowGrid),
+            ["gridPlane"] = BinVal.I64(EditModeView.GridPlane),
+            ["showSelectionOutline"] = BinVal.Bool(EditModeView.ShowSelectionOutline),
             ["showSelectionWire"] = BinVal.Bool(EditModeView.ShowSelectionWire),
             ["showColliders"] = BinVal.Bool(EditModeView.ShowColliders),
             ["showMarkers"] = BinVal.Bool(EditModeView.ShowMarkers),
             ["showGizmos"] = BinVal.Bool(EditModeView.ShowGizmos),
+            ["effectsEnabled"] = BinVal.Bool(EditModeView.EffectsEnabled),
             ["showSkybox"] = BinVal.Bool(EditModeView.ShowSkybox),
+            ["showFog"] = BinVal.Bool(EditModeView.ShowFog),
+            ["showFlares"] = BinVal.Bool(EditModeView.ShowFlares),
+            ["showParticles"] = BinVal.Bool(EditModeView.ShowParticles),
+            ["showAnimatedMaterials"] = BinVal.Bool(EditModeView.ShowAnimatedMaterials),
+            ["showPostProcessing"] = BinVal.Bool(EditModeView.ShowPostProcessing),
             ["sceneLighting"] = BinVal.Bool(EditModeView.SceneLighting),
+            ["sceneAudio"] = BinVal.Bool(EditModeView.SceneAudio),
             ["is2D"] = BinVal.Bool(EditModeView.Is2DMode),
             ["shadingMode"] = BinVal.I64(EditModeView.ShadingMode),
             ["snapEnabled"] = BinVal.Bool(EditModeView.SnapEnabled),
             ["moveSnap"] = BinVal.F64(SafeFinite(EditModeView.MoveSnapStep)),
             ["rotateSnap"] = BinVal.F64(SafeFinite(EditModeView.RotateSnapStep)),
             ["scaleSnap"] = BinVal.F64(SafeFinite(EditModeView.ScaleSnapStep)),
+            ["flySpeed"] = BinVal.F64(SafeFinite(EditModeView.FlySpeed)),
+            ["lockToSelected"] = BinVal.Bool(EditModeView.LockToSelected),
+            ["marqueeActive"] = BinVal.Bool(EditModeView.MarqueeActive),
+            ["marqueeRect"] = BinVal.Arr(new List<BinVal>
+            {
+                BinVal.F64(SafeFinite(EditModeView.MarqueeViewportRect.x)),
+                BinVal.F64(SafeFinite(EditModeView.MarqueeViewportRect.y)),
+                BinVal.F64(SafeFinite(EditModeView.MarqueeViewportRect.z)),
+                BinVal.F64(SafeFinite(EditModeView.MarqueeViewportRect.w)),
+            }),
             ["tool"] = BinVal.Str(EditModeView.CurrentToolName()),
             ["pivotSpace"] = BinVal.Str(EditModeView.CurrentPivotSpaceName()),
             ["pivotMode"] = BinVal.Str(EditModeView.CurrentPivotModeName()),
@@ -277,6 +296,7 @@ public static unsafe partial class EditorGuiNativeBridge
             SaveDirtyPrefabStagesAboveOrThrow(0);
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
+        ClearSceneDragPreviewState();
         DisposeAudioPreviewResources();
         CloseGuiPrefabStage();
         try
@@ -443,54 +463,402 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static BinVal? OpEditorCameraSet(ReadOnlySpan<byte> req, ref int pos)
     {
-        var patch = ReadBinVal(req, ref pos);
-        if (patch.Tag != ValObject) return null;
+        uint magic = ReadU32(req, ref pos);
+        if (magic != MagicCameraPatch)
+            throw new GuiOpError("invalid_request", $"Invalid EditorCameraPatch magic 0x{magic:x8}.");
+        ulong mask = ReadU64(req, ref pos);
+        bool Has(int bit) => (mask & (1UL << bit)) != 0UL;
+
         var cam = EditModeView.EnsureCamera();
         var t = cam.transform;
         bool moved = false;
-        if (patch.TryGet("position", out var posVal) && !posVal.IsNull) { t.position = ParseBinVec3(posVal, "position"); moved = true; }
-        if (patch.TryGet("eulerAngles", out var eulerVal) && !eulerVal.IsNull) { t.eulerAngles = ParseBinVec3(eulerVal, "eulerAngles"); moved = true; }
+        if (Has(0)) { t.position = new Vector3(ReadF32(req, ref pos), ReadF32(req, ref pos), ReadF32(req, ref pos)); moved = true; }
+        if (Has(1)) { t.eulerAngles = new Vector3(ReadF32(req, ref pos), ReadF32(req, ref pos), ReadF32(req, ref pos)); moved = true; }
         if (moved) EditModeView.SyncFromCameraTransform();
-        if (patch.GetFloat("fov") is float fov) cam.fieldOfView = Mathf.Clamp(fov, 1f, 179f);
-        if (patch.GetBool("orthographic") is bool ortho) cam.orthographic = ortho;
-        if (patch.GetFloat("orthographicSize") is float orthoSize && orthoSize > 0f) cam.orthographicSize = orthoSize;
-        if (patch.GetBool("showGrid") is bool grid) EditModeView.ShowGrid = grid;
-        if (patch.GetBool("showSelectionWire") is bool sw) EditModeView.ShowSelectionWire = sw;
-        if (patch.GetBool("showColliders") is bool sc) EditModeView.ShowColliders = sc;
-        if (patch.GetBool("showMarkers") is bool sm) EditModeView.ShowMarkers = sm;
-        if (patch.GetBool("showGizmos") is bool sg) EditModeView.ShowGizmos = sg;
-        if (patch.GetBool("showSkybox") is bool sky) EditModeView.ShowSkybox = sky;
-        if (patch.GetBool("sceneLighting") is bool sl) EditModeView.SceneLighting = sl;
-        if (patch.GetBool("is2D") is bool is2D) EditModeView.Is2DMode = is2D;
-        if (patch.GetInt("shadingMode") is int sh) EditModeView.ShadingMode = sh;
-        if (patch.GetBool("snapEnabled") is bool se) EditModeView.SnapEnabled = se;
-        if (patch.GetFloat("moveSnap") is float ms && ms > 0f) EditModeView.MoveSnapStep = ms;
-        if (patch.GetFloat("rotateSnap") is float rs && rs > 0f) EditModeView.RotateSnapStep = rs;
-        if (patch.GetFloat("scaleSnap") is float ss && ss > 0f) EditModeView.ScaleSnapStep = ss;
-        if (patch.GetBool("renderBothViewports") is bool rbv) EditModeView.RenderBothViewports = rbv;
-        if (patch.GetBool("renderSceneInPlayMode") is bool rsip) EditModeView.RenderSceneInPlayMode = rsip;
-        if (patch.GetBool("nativeOverlayOwnsShortcuts") is bool owns) EditModeView.NativeOverlayOwnsShortcuts = owns;
-        if (patch.GetBool("muteAudio") is bool mute) EditModeView.MuteAudio = mute;
-        if (patch.GetBool("gameViewGizmos") is bool gvg) Gizmos.GameViewEnabled = gvg;
-        if (patch.GetInt("gameViewDisplay") is int gvd) EditModeView.GameViewDisplay = gvd;
-        if (patch.GetInt("gameViewportWidth") is int gvw && gvw >= 0) EditModeView.GameViewportWidth = gvw;
-        if (patch.GetInt("gameViewportHeight") is int gvh && gvh >= 0) EditModeView.GameViewportHeight = gvh;
-        if (patch.GetInt("sceneViewportWidth") is int svw && svw >= 0) EditModeView.SceneViewportWidth = svw;
-        if (patch.GetInt("sceneViewportHeight") is int svh && svh >= 0) EditModeView.SceneViewportHeight = svh;
-        if (patch.GetStr("tool") is string toolName && !string.IsNullOrEmpty(toolName))
-            EditModeView.SetToolByName(toolName);
-        if (patch.GetStr("pivotSpace") is string spaceName && !string.IsNullOrEmpty(spaceName))
-            EditModeView.SetPivotSpaceByName(spaceName);
-        if (patch.GetStr("pivotMode") is string modeName && !string.IsNullOrEmpty(modeName))
-            EditModeView.SetPivotModeByName(modeName);
-        if (patch.GetStr("viewportMode") is string vpMode && !string.IsNullOrEmpty(vpMode))
+        if (Has(2)) cam.fieldOfView = Mathf.Clamp(ReadF32(req, ref pos), 1f, 179f);
+        if (Has(3)) cam.orthographic = ReadBool(req, ref pos);
+        if (Has(4)) { float orthoSize = ReadF32(req, ref pos); if (orthoSize > 0f) cam.orthographicSize = orthoSize; }
+        if (Has(5)) EditModeView.ShowGrid = ReadBool(req, ref pos);
+        if (Has(6)) EditModeView.ShowSelectionOutline = ReadBool(req, ref pos);
+        if (Has(7)) EditModeView.ShowSelectionWire = ReadBool(req, ref pos);
+        if (Has(8)) EditModeView.ShowColliders = ReadBool(req, ref pos);
+        if (Has(9)) EditModeView.ShowMarkers = ReadBool(req, ref pos);
+        if (Has(10)) EditModeView.ShowGizmos = ReadBool(req, ref pos);
+        if (Has(11)) EditModeView.ShowSkybox = ReadBool(req, ref pos);
+        if (Has(12)) EditModeView.ShowFog = ReadBool(req, ref pos);
+        if (Has(13)) EditModeView.ShowFlares = ReadBool(req, ref pos);
+        if (Has(14)) EditModeView.ShowParticles = ReadBool(req, ref pos);
+        if (Has(15)) EditModeView.ShowAnimatedMaterials = ReadBool(req, ref pos);
+        if (Has(16)) EditModeView.ShowPostProcessing = ReadBool(req, ref pos);
+        if (Has(17)) EditModeView.EffectsEnabled = ReadBool(req, ref pos);
+        if (Has(18)) EditModeView.SceneLighting = ReadBool(req, ref pos);
+        if (Has(19)) EditModeView.SceneAudio = ReadBool(req, ref pos);
+        if (Has(20)) EditModeView.Is2DMode = ReadBool(req, ref pos);
+        if (Has(21)) EditModeView.ShadingMode = ReadI32(req, ref pos);
+        if (Has(22)) EditModeView.SnapEnabled = ReadBool(req, ref pos);
+        if (Has(23)) { float ms = ReadF32(req, ref pos); if (ms > 0f) EditModeView.MoveSnapStep = ms; }
+        if (Has(24)) { float rs = ReadF32(req, ref pos); if (rs > 0f) EditModeView.RotateSnapStep = rs; }
+        if (Has(25)) { float ss = ReadF32(req, ref pos); if (ss > 0f) EditModeView.ScaleSnapStep = ss; }
+        if (Has(26)) EditModeView.FlySpeed = ReadF32(req, ref pos);
+        if (Has(27)) EditModeView.LockToSelected = ReadBool(req, ref pos);
+        if (Has(28)) EditModeView.RenderBothViewports = ReadBool(req, ref pos);
+        if (Has(29)) EditModeView.RenderSceneInPlayMode = ReadBool(req, ref pos);
+        if (Has(30)) EditModeView.NativeOverlayOwnsShortcuts = ReadBool(req, ref pos);
+        if (Has(31)) EditModeView.MuteAudio = ReadBool(req, ref pos);
+        if (Has(32)) Gizmos.GameViewEnabled = ReadBool(req, ref pos);
+        if (Has(33)) EditModeView.GameViewDisplay = ReadI32(req, ref pos);
+        if (Has(34)) { int gvw = ReadI32(req, ref pos); if (gvw >= 0) EditModeView.GameViewportWidth = gvw; }
+        if (Has(35)) { int gvh = ReadI32(req, ref pos); if (gvh >= 0) EditModeView.GameViewportHeight = gvh; }
+        if (Has(36)) { int svw = ReadI32(req, ref pos); if (svw >= 0) EditModeView.SceneViewportWidth = svw; }
+        if (Has(37)) { int svh = ReadI32(req, ref pos); if (svh >= 0) EditModeView.SceneViewportHeight = svh; }
+        if (Has(38)) { string toolName = ReadUtf8(req, ref pos); if (!string.IsNullOrEmpty(toolName)) EditModeView.SetToolByName(toolName); }
+        if (Has(39)) { string spaceName = ReadUtf8(req, ref pos); if (!string.IsNullOrEmpty(spaceName)) EditModeView.SetPivotSpaceByName(spaceName); }
+        if (Has(40)) { string modeName = ReadUtf8(req, ref pos); if (!string.IsNullOrEmpty(modeName)) EditModeView.SetPivotModeByName(modeName); }
+        if (Has(41))
         {
-            if (string.Equals(vpMode, "game", StringComparison.OrdinalIgnoreCase))
-                EditModeView.RenderGameViewInEditMode = true;
-            else if (string.Equals(vpMode, "scene", StringComparison.OrdinalIgnoreCase))
-                EditModeView.RenderGameViewInEditMode = false;
+            byte vpMode = ReadU8(req, ref pos);
+            EditModeView.RenderGameViewInEditMode = vpMode == 1;
         }
+        if (Has(42)) EditModeView.GridPlane = ReadU8(req, ref pos);
         return null;
+    }
+
+    // ── Scene View Drag-and-Drop Preview / Commit (Prefabs, Models, Materials) & Marquee ─────
+
+    static string? s_SceneDragAssetPath;
+    static GameObject? s_SceneDragGhost;
+    static Vector3 s_SceneDragLastWorldPos;
+    static bool s_SceneDragHasLastWorldPos;
+    static Renderer? s_SceneDragMatRenderer;
+    static Material[]? s_SceneDragOriginalMaterials;
+    static readonly HashSet<int> s_SceneDragIgnoreIds = new HashSet<int>(16);
+
+    static bool IsSceneDragPrefabOrModel(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        string lower = path.ToLowerInvariant();
+        return lower.EndsWith(".prefab", StringComparison.Ordinal)
+            || lower.EndsWith(".fbx", StringComparison.Ordinal)
+            || lower.EndsWith(".obj", StringComparison.Ordinal)
+            || lower.EndsWith(".glb", StringComparison.Ordinal)
+            || lower.EndsWith(".gltf", StringComparison.Ordinal);
+    }
+
+    static bool IsSceneDragMaterial(string path) =>
+        !string.IsNullOrEmpty(path) && path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase);
+
+    static void MarkSubtreeHideAndDontSave(Transform t)
+    {
+        if (t == null || t.m_Destroyed) return;
+        var go = t.m_GameObject;
+        if (go != null && !go.m_Destroyed)
+        {
+            go.hideFlags |= HideFlags.HideAndDontSave;
+            for (int i = 0; i < go.m_Components.Count; i++)
+            {
+                var c = go.m_Components[i];
+                if (c != null && !c.m_Destroyed) c.hideFlags |= HideFlags.HideAndDontSave;
+            }
+        }
+        for (int i = 0; i < t.m_Children.Count; i++)
+            MarkSubtreeHideAndDontSave(t.m_Children[i]);
+    }
+
+    static void CollectSubtreeIdsInto(Transform t, HashSet<int> set)
+    {
+        if (t == null || t.m_Destroyed) return;
+        var go = t.m_GameObject;
+        if (go != null && !go.m_Destroyed) set.Add(go.GetInstanceID());
+        for (int i = 0; i < t.m_Children.Count; i++)
+            CollectSubtreeIdsInto(t.m_Children[i], set);
+    }
+
+    internal static void ClearSceneDragPreviewState()
+    {
+        if (s_SceneDragGhost != null)
+        {
+            if (!s_SceneDragGhost.m_Destroyed)
+                Object.DestroyImmediate(s_SceneDragGhost);
+            s_SceneDragGhost = null;
+        }
+        RestoreSceneDragMaterialPreview();
+        s_SceneDragAssetPath = null;
+        s_SceneDragHasLastWorldPos = false;
+    }
+
+    static void RestoreSceneDragMaterialPreview()
+    {
+        if (s_SceneDragMatRenderer != null)
+        {
+            if (!s_SceneDragMatRenderer.m_Destroyed && s_SceneDragOriginalMaterials != null)
+                s_SceneDragMatRenderer.sharedMaterials = s_SceneDragOriginalMaterials;
+            s_SceneDragMatRenderer = null;
+            s_SceneDragOriginalMaterials = null;
+        }
+    }
+
+    static Vector2 ViewportUvToScreenPos(Camera cam, float u, float v)
+    {
+        float w = Mathf.Max(1f, cam.pixelWidth > 0 ? cam.pixelWidth : Screen.width);
+        float h = Mathf.Max(1f, cam.pixelHeight > 0 ? cam.pixelHeight : Screen.height);
+        return new Vector2(Mathf.Clamp01(u) * w, Mathf.Clamp01(v) * h);
+    }
+
+    static Vector3 ComputeSceneDragPlacementPoint(Camera cam, float viewportU, float viewportV, HashSet<int>? ignoreIds)
+    {
+        var screenPos = ViewportUvToScreenPos(cam, viewportU, viewportV);
+        if (EditModeView.TryComputeSurfaceSnapPoint(cam, screenPos, ignoreIds, out var hitPoint, out _, out _))
+        {
+            return ApplyMoveSnapIfEnabled(hitPoint);
+        }
+        var ray = cam.ScreenPointToRay(new Vector3(screenPos.x, screenPos.y, 0f));
+        Vector3 planeNormal = EditModeView.Is2DMode || EditModeView.GridPlane == 2
+            ? Vector3.forward
+            : EditModeView.GridPlane == 1 ? Vector3.right : Vector3.up;
+        if (EditModeView.IntersectRayPlane(ray, Vector3.zero, planeNormal, out var planeHit))
+            return ApplyMoveSnapIfEnabled(planeHit);
+        return ApplyMoveSnapIfEnabled(ray.GetPoint(Mathf.Clamp(EditModeView.PivotDistance, 1f, 50f)));
+    }
+
+    static Vector3 ApplyMoveSnapIfEnabled(Vector3 p)
+    {
+        if (!EditModeView.SnapEnabled || EditModeView.MoveSnapStep <= 1e-4f) return p;
+        float s = EditModeView.MoveSnapStep;
+        return new Vector3(
+            Mathf.Round(p.x / s) * s,
+            Mathf.Round(p.y / s) * s,
+            Mathf.Round(p.z / s) * s);
+    }
+
+    static void PlaceInActiveStageScene(GameObject go)
+    {
+        var snm = StageNavigationManager.instance;
+        if (snm.currentStage is PreviewSceneStage pss && pss.isValid && pss.scene.Data is SceneData previewData)
+        {
+            SceneRegistry.MoveToScene(go, previewData);
+            if (pss is PrefabStage ps && ps.prefabContentsRoot != null && !ps.prefabContentsRoot.m_Destroyed)
+                go.transform.SetParent(ps.prefabContentsRoot.transform, worldPositionStays: true);
+        }
+    }
+
+    static Renderer? FindHoveredSceneDragRenderer(Camera cam, float viewportU, float viewportV)
+    {
+        var screenPos = ViewportUvToScreenPos(cam, viewportU, viewportV);
+        if (!EditModeView.TryComputeSurfaceSnapPoint(cam, screenPos, ignoreIds: null, out _, out _, out var hitGo)
+            || hitGo == null || hitGo.m_Destroyed)
+            return null;
+        var mr = hitGo.GetComponent<MeshRenderer>();
+        if (mr != null && !mr.m_Destroyed && mr.enabled) return mr;
+        var smr = hitGo.GetComponent<SkinnedMeshRenderer>();
+        if (smr != null && !smr.m_Destroyed && smr.enabled) return smr;
+        return hitGo.GetComponent<Renderer>();
+    }
+
+    static BinVal? OpSceneDragPreview(ReadOnlySpan<byte> req, ref int pos)
+    {
+        string rawPath = ReadUtf8(req, ref pos);
+        float viewportU = ReadF32(req, ref pos);
+        float viewportV = ReadF32(req, ref pos);
+        bool cancel = ReadBool(req, ref pos);
+
+        if (cancel || EditorSession.IsPlaying || string.IsNullOrWhiteSpace(rawPath))
+        {
+            ClearSceneDragPreviewState();
+            return null;
+        }
+
+        string assetPath = ValidateGuiReadPath(rawPath);
+        var cam = EditModeView.EnsureCamera();
+
+        if (IsSceneDragPrefabOrModel(assetPath))
+        {
+            RestoreSceneDragMaterialPreview();
+            if (!string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal)
+                || s_SceneDragGhost == null || s_SceneDragGhost.m_Destroyed)
+            {
+                ClearSceneDragPreviewState();
+                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath);
+                if (prefab == null) return null;
+                var ghost = Object.Instantiate(prefab);
+                if (ghost == null) return null;
+                ghost.name = $"__UnboundDragPreview_{prefab.name}";
+                PlaceInActiveStageScene(ghost);
+                MarkSubtreeHideAndDontSave(ghost.transform);
+                s_SceneDragGhost = ghost;
+                s_SceneDragAssetPath = assetPath;
+            }
+            s_SceneDragIgnoreIds.Clear();
+            CollectSubtreeIdsInto(s_SceneDragGhost.transform, s_SceneDragIgnoreIds);
+            Vector3 targetPos = ComputeSceneDragPlacementPoint(cam, viewportU, viewportV, s_SceneDragIgnoreIds);
+            s_SceneDragGhost.transform.position = targetPos;
+            s_SceneDragLastWorldPos = targetPos;
+            s_SceneDragHasLastWorldPos = true;
+            return BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["kind"] = BinVal.Str("prefab"),
+                ["position"] = Vec3Arr(targetPos),
+            });
+        }
+
+        if (IsSceneDragMaterial(assetPath))
+        {
+            if (s_SceneDragGhost != null)
+            {
+                if (!s_SceneDragGhost.m_Destroyed) Object.DestroyImmediate(s_SceneDragGhost);
+                s_SceneDragGhost = null;
+            }
+            var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath);
+            if (mat == null)
+            {
+                RestoreSceneDragMaterialPreview();
+                return null;
+            }
+            var hovered = FindHoveredSceneDragRenderer(cam, viewportU, viewportV);
+            if (!ReferenceEquals(hovered, s_SceneDragMatRenderer))
+            {
+                RestoreSceneDragMaterialPreview();
+                if (hovered != null)
+                {
+                    s_SceneDragMatRenderer = hovered;
+                    var orig = hovered.sharedMaterials;
+                    s_SceneDragOriginalMaterials = orig != null ? (Material[])orig.Clone() : Array.Empty<Material>();
+                    var previewMats = new Material[Math.Max(1, s_SceneDragOriginalMaterials.Length)];
+                    for (int i = 0; i < previewMats.Length; i++) previewMats[i] = mat;
+                    hovered.sharedMaterials = previewMats;
+                }
+            }
+            else if (hovered != null && !string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal))
+            {
+                int count = Math.Max(1, s_SceneDragOriginalMaterials?.Length ?? 1);
+                var previewMats = new Material[count];
+                for (int i = 0; i < count; i++) previewMats[i] = mat;
+                hovered.sharedMaterials = previewMats;
+            }
+            s_SceneDragAssetPath = assetPath;
+            return BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["kind"] = BinVal.Str("material"),
+                ["targetId"] = hovered != null && hovered.m_GameObject != null
+                    ? BinVal.Str(MakeObjectHandle(hovered.m_GameObject))
+                    : BinVal.Null,
+            });
+        }
+
+        ClearSceneDragPreviewState();
+        return null;
+    }
+
+    static BinVal? OpSceneDragCommit(ReadOnlySpan<byte> req, ref int pos)
+    {
+        RequireEditModeOp("scene_drag_commit");
+        string assetPath = ValidateGuiReadPath(ReadUtf8(req, ref pos));
+        float viewportU = ReadF32(req, ref pos);
+        float viewportV = ReadF32(req, ref pos);
+
+        var cam = EditModeView.EnsureCamera();
+
+        if (IsSceneDragPrefabOrModel(assetPath))
+        {
+            Vector3 dropPos;
+            bool hadPos = s_SceneDragHasLastWorldPos && string.Equals(s_SceneDragAssetPath, assetPath, StringComparison.Ordinal);
+            Vector3 cachedPos = s_SceneDragLastWorldPos;
+            ClearSceneDragPreviewState();
+            dropPos = hadPos ? cachedPos : ComputeSceneDragPlacementPoint(cam, viewportU, viewportV, ignoreIds: null);
+
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(assetPath)
+                ?? throw new GuiOpError("not_found", $"Prefab or model asset '{assetPath}' could not be loaded.");
+
+            Undo.IncrementCurrentGroup();
+            int group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName($"Instantiate {prefab.name}");
+
+            GameObject? inst = PrefabUtility.InstantiatePrefab(prefab) as GameObject;
+            if (inst == null)
+            {
+                inst = Object.Instantiate(prefab);
+                inst.name = prefab.name;
+            }
+            PlaceInActiveStageScene(inst);
+            inst.transform.position = dropPos;
+            Undo.RegisterCreatedObjectUndo(inst, $"Instantiate {prefab.name}");
+            Undo.CollapseUndoOperations(group);
+
+            MarkObjectStageOrSceneDirty(inst);
+            Selection.activeGameObject = inst;
+            EditModeView.UpdatePivotFromSelection();
+            return BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["kind"] = BinVal.Str("prefab"),
+                ["id"] = BinVal.Str(MakeObjectHandle(inst)),
+                ["position"] = Vec3Arr(dropPos),
+            });
+        }
+
+        if (IsSceneDragMaterial(assetPath))
+        {
+            RestoreSceneDragMaterialPreview();
+            s_SceneDragAssetPath = null;
+            var mat = AssetDatabase.LoadAssetAtPath<Material>(assetPath)
+                ?? throw new GuiOpError("not_found", $"Material asset '{assetPath}' could not be loaded.");
+            var targetRenderer = FindHoveredSceneDragRenderer(cam, viewportU, viewportV);
+            if (targetRenderer == null || targetRenderer.m_Destroyed)
+                return null;
+
+            Undo.IncrementCurrentGroup();
+            int group = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName($"Assign Material {mat.name}");
+            Undo.RecordObject(targetRenderer, $"Assign Material {mat.name}");
+            targetRenderer.sharedMaterial = mat;
+            PrefabUtility.RecordPrefabInstancePropertyModifications(targetRenderer);
+            EditorUtility.SetDirty(targetRenderer);
+            Undo.CollapseUndoOperations(group);
+
+            if (targetRenderer.m_GameObject != null)
+                MarkObjectStageOrSceneDirty(targetRenderer.m_GameObject);
+
+            return BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["kind"] = BinVal.Str("material"),
+                ["targetId"] = targetRenderer.m_GameObject != null
+                    ? BinVal.Str(MakeObjectHandle(targetRenderer.m_GameObject))
+                    : BinVal.Null,
+                ["material"] = BinVal.Str(assetPath),
+            });
+        }
+
+        ClearSceneDragPreviewState();
+        return null;
+    }
+
+    static void MarkObjectStageOrSceneDirty(GameObject go)
+    {
+        if (go == null || go.m_Destroyed || EditorSession.IsPlaying) return;
+        var sd = SceneRegistry.Get(go.m_Scene);
+        if (sd != null && !sd.IsPreview)
+        {
+            EditorSceneManager.MarkSceneDirty(go.scene);
+        }
+        else if (sd != null && sd.IsPreview
+            && StageNavigationManager.instance.currentStage is PrefabStage ps
+            && ps.isValid && ps.scene.m_Handle == go.m_Scene.Value)
+        {
+            ps.MarkStageDirty(triggerAutoSave: true);
+        }
+    }
+
+    static BinVal? OpSceneMarqueeSelect(ReadOnlySpan<byte> req, ref int pos)
+    {
+        float uMin = ReadF32(req, ref pos);
+        float vMin = ReadF32(req, ref pos);
+        float uMax = ReadF32(req, ref pos);
+        float vMax = ReadF32(req, ref pos);
+        byte mode = ReadU8(req, ref pos);
+        int matched = EditModeView.SelectObjectsInMarqueeViewportUV(uMin, vMin, uMax, vMax, mode);
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["matchedCount"] = BinVal.I64(matched),
+            ["selectedCount"] = BinVal.I64(Selection.CurrentIdsSpan.Length),
+        });
     }
 
     static BinVal? OpEditorCameraFocus(ReadOnlySpan<byte> req, ref int pos)
@@ -516,6 +884,7 @@ public static unsafe partial class EditorGuiNativeBridge
             : NewSceneMode.Single;
         if (mode == NewSceneMode.Single)
         {
+            ClearSceneDragPreviewState();
             CloseGuiPrefabStage();
             EditModeView.CancelInteraction();
             EditorSession.ClearPlayModeRamCache();
@@ -538,6 +907,7 @@ public static unsafe partial class EditorGuiNativeBridge
         };
         if (mode == OpenSceneMode.Single)
         {
+            ClearSceneDragPreviewState();
             CloseGuiPrefabStage();
             EditModeView.CancelInteraction();
             EditorSession.ClearPlayModeRamCache();
@@ -555,6 +925,7 @@ public static unsafe partial class EditorGuiNativeBridge
         string? sceneArg = ReadOptStr(req, ref pos);
         bool remove = ReadBool(req, ref pos);
         var data = ResolveSceneHandle(sceneArg, requireLoaded: false);
+        ClearSceneDragPreviewState();
         EditModeView.CancelInteraction();
         if (!EditorSceneManager.CloseScene(new Scene(data.Handle), remove))
             throw new GuiOpError("invalid_operation", $"Could not close scene '{data.Name}'.");

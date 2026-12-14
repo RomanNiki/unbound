@@ -3,7 +3,7 @@
 
 use crate::{
     app::request_prefab_stage_exit,
-    bridge::{EditorBridge, NativeGuiCommand, RefreshFlags},
+    bridge::{EditorBridge, EditorCameraPatch, NativeGuiCommand, RefreshFlags},
     panels::gizmo_overlay,
     state::{EditorState, GameAspect, GamePlayFocusMode, PrefabStageExitAction, SceneShadingMode},
     widgets::{self, IconKind},
@@ -11,7 +11,6 @@ use crate::{
 use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
-use serde_json::json;
 
 /// Renders the Scene viewport tab with its compact subbar, live GPU image, prefab drop zone,
 /// and 3D orientation gizmo overlay.
@@ -53,7 +52,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 if state.scene_shading != prev_shading {
                     bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({ "shadingMode": state.scene_shading.as_int() }),
+                            patch: Box::new(EditorCameraPatch {
+                                shading_mode: Some(state.scene_shading.as_int()),
+                                ..Default::default()
+                            }),
                         },
                         "Set Shading Mode",
                         RefreshFlags::NONE,
@@ -76,7 +78,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     state.scene_orthographic = state.scene_2d_mode;
                     bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({ "is2D": state.scene_2d_mode }),
+                            patch: Box::new(EditorCameraPatch {
+                                is_2d: Some(state.scene_2d_mode),
+                                ..Default::default()
+                            }),
                         },
                         if state.scene_2d_mode {
                             "Enable 2D View"
@@ -94,14 +99,17 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     state.scene_lighting,
                     false,
                     IconKind::Light,
-                    "Toggle Scene View lighting",
+                    "Toggle Scene View lighting (OFF uses camera headlight)",
                 )
                 .clicked()
                 {
                     state.scene_lighting = !state.scene_lighting;
                     bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({ "sceneLighting": state.scene_lighting }),
+                            patch: Box::new(EditorCameraPatch {
+                                scene_lighting: Some(state.scene_lighting),
+                                ..Default::default()
+                            }),
                         },
                         "Toggle Scene Lighting",
                         RefreshFlags::NONE,
@@ -120,35 +128,68 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 .clicked()
                 {
                     state.scene_audio = !state.scene_audio;
+                    bridge.send_command(
+                        NativeGuiCommand::EditorCameraSet {
+                            patch: Box::new(EditorCameraPatch {
+                                scene_audio: Some(state.scene_audio),
+                                ..Default::default()
+                            }),
+                        },
+                        "Toggle Scene Audio",
+                        RefreshFlags::NONE,
+                    );
                 }
 
                 // Effects (FX) dropdown
                 widgets::icon_menu(ui, &theme, IconKind::Effects, "Effects", true, |ui| {
-                    ui.set_min_width(170.0);
-                    ui.checkbox(&mut state.scene_effects_enabled, "Effects Enabled");
+                    ui.set_min_width(182.0);
+                    let mut fx_changed = false;
+                    fx_changed |= ui
+                        .checkbox(&mut state.scene_effects_enabled, "Effects Enabled")
+                        .changed();
                     ui.separator();
-                    if ui
+                    fx_changed |= ui
                         .checkbox(&mut state.scene_effect_skybox, "Skybox")
-                        .changed()
-                    {
+                        .changed();
+                    fx_changed |= ui.checkbox(&mut state.scene_effect_fog, "Fog").changed();
+                    fx_changed |= ui
+                        .checkbox(&mut state.scene_effect_flares, "Flares")
+                        .changed();
+                    fx_changed |= ui
+                        .checkbox(&mut state.scene_effect_particles, "Particle Systems")
+                        .changed();
+                    fx_changed |= ui
+                        .checkbox(
+                            &mut state.scene_effect_animated_materials,
+                            "Animated Materials",
+                        )
+                        .changed();
+                    fx_changed |= ui
+                        .checkbox(&mut state.scene_effect_post_processing, "Post-Processing")
+                        .changed();
+                    if fx_changed {
                         bridge.send_command(
                             NativeGuiCommand::EditorCameraSet {
-                                patch: json!({ "showSkybox": state.scene_effect_skybox }),
+                                patch: Box::new(EditorCameraPatch {
+                                    effects_enabled: Some(state.scene_effects_enabled),
+                                    show_skybox: Some(state.scene_effect_skybox),
+                                    show_fog: Some(state.scene_effect_fog),
+                                    show_flares: Some(state.scene_effect_flares),
+                                    show_particles: Some(state.scene_effect_particles),
+                                    show_animated_materials: Some(
+                                        state.scene_effect_animated_materials,
+                                    ),
+                                    show_post_processing: Some(state.scene_effect_post_processing),
+                                    ..Default::default()
+                                }),
                             },
-                            "Toggle Skybox",
+                            "Update Scene Effects",
                             RefreshFlags::NONE,
                         );
                     }
-                    ui.checkbox(&mut state.scene_effect_fog, "Fog");
-                    ui.checkbox(&mut state.scene_effect_flares, "Flares");
-                    ui.checkbox(&mut state.scene_effect_particles, "Particle Systems");
-                    ui.checkbox(
-                        &mut state.scene_effect_animated_materials,
-                        "Animated Materials",
-                    );
                 })
                 .response
-                .on_hover_text("Toggle Skybox, Fog, Flares, and Always Refresh");
+                .on_hover_text("Toggle Skybox, Fog, Flares, Particles, Animated Materials, and Post-Processing");
 
                 ui.add(egui::Separator::default().spacing(14.));
 
@@ -166,7 +207,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     state.scene_show_grid = !state.scene_show_grid;
                     bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({ "showGrid": state.scene_show_grid }),
+                            patch: Box::new(EditorCameraPatch {
+                                show_grid: Some(state.scene_show_grid),
+                                ..Default::default()
+                            }),
                         },
                         "Toggle Grid",
                         RefreshFlags::NONE,
@@ -180,13 +224,26 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     "Grid and snap settings",
                     true,
                     |ui| {
-                        ui.set_min_width(195.0);
+                        ui.set_min_width(205.0);
                         let mut changed = false;
                         let snap_label =
                             format!("Grid Snapping ({})", crate::shortcuts::cmd_label());
                         changed |= ui
                             .checkbox(&mut state.scene_snap_enabled, snap_label)
                             .changed();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Grid Plane").size(11.0).color(theme.text_2));
+                            for (plane, name) in [(0u8, "Y"), (1u8, "X"), (2u8, "Z")] {
+                                if ui
+                                    .selectable_label(state.scene_grid_plane == plane, name)
+                                    .clicked()
+                                    && state.scene_grid_plane != plane
+                                {
+                                    state.scene_grid_plane = plane;
+                                    changed = true;
+                                }
+                            }
+                        });
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Move").size(11.0).color(theme.text_2));
@@ -222,15 +279,23 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 )
                                 .changed();
                         });
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Hold V: Vertex Snap · Ctrl+Shift: Surface Snap")
+                                .size(10.0)
+                                .color(theme.text_3),
+                        );
                         if changed {
                             bridge.coalesce_command(
                                 "grid_snap",
                                 NativeGuiCommand::EditorCameraSet {
-                                    patch: json!({
-                                        "snapEnabled": state.scene_snap_enabled,
-                                        "moveSnap": state.scene_snap_step,
-                                        "rotateSnap": state.scene_rotate_snap_step,
-                                        "scaleSnap": state.scene_scale_snap_step,
+                                    patch: Box::new(EditorCameraPatch {
+                                        snap_enabled: Some(state.scene_snap_enabled),
+                                        move_snap: Some(state.scene_snap_step),
+                                        rotate_snap: Some(state.scene_rotate_snap_step),
+                                        scale_snap: Some(state.scene_scale_snap_step),
+                                        grid_plane: Some(state.scene_grid_plane),
+                                        ..Default::default()
                                     }),
                                 },
                                 "Update Grid Snap",
@@ -240,7 +305,19 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     },
                 )
                 .response
-                .on_hover_text("Incremental Grid & Snap Settings");
+                .on_hover_text("Incremental Grid, Plane, Vertex (V) & Surface (Ctrl+Shift) Snap");
+
+                // Overlays menu (Unity 6000.0 Backquote ` overlay toggle)
+                widgets::toolbar_menu(ui, &theme, None, "Overlays", false, |ui| {
+                    ui.set_min_width(170.0);
+                    ui.checkbox(&mut state.scene_overlays.visible, "Show Overlays (`)");
+                    ui.separator();
+                    ui.add_enabled_ui(state.scene_overlays.visible, |ui| {
+                        ui.checkbox(&mut state.scene_overlays.tools_open, "Tools");
+                        ui.checkbox(&mut state.scene_overlays.grid_open, "Grid and Snap");
+                        ui.checkbox(&mut state.scene_overlays.orientation_open, "Orientation");
+                    });
+                });
 
                 let wide = ui.available_width() > 174.;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -252,14 +329,20 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         "Gizmo visibility",
                         false,
                         |ui| {
-                            ui.set_min_width(195.);
+                            ui.set_min_width(205.);
                             ui.label("Scene guides");
                             ui.separator();
                             let mut changed = false;
                             changed |= ui
                                 .checkbox(
+                                    &mut state.scene_show_selection_outline,
+                                    "Selection Outline",
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(
                                     &mut state.scene_show_selection_wire,
-                                    "Selection bounds and mesh",
+                                    "Selection Wire & Bounds",
                                 )
                                 .changed();
                             changed |= ui
@@ -272,11 +355,17 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 state.scene_show_gizmos = true;
                                 bridge.send_command(
                                     NativeGuiCommand::EditorCameraSet {
-                                        patch: json!({
-                                            "showGizmos": true,
-                                            "showSelectionWire": state.scene_show_selection_wire,
-                                            "showColliders": state.scene_show_colliders,
-                                            "showMarkers": state.scene_show_markers,
+                                        patch: Box::new(EditorCameraPatch {
+                                            show_gizmos: Some(true),
+                                            show_selection_outline: Some(
+                                                state.scene_show_selection_outline,
+                                            ),
+                                            show_selection_wire: Some(
+                                                state.scene_show_selection_wire,
+                                            ),
+                                            show_colliders: Some(state.scene_show_colliders),
+                                            show_markers: Some(state.scene_show_markers),
+                                            ..Default::default()
                                         }),
                                     },
                                     "Scene guides",
@@ -299,7 +388,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         state.scene_show_gizmos = !state.scene_show_gizmos;
                         bridge.send_command(
                             NativeGuiCommand::EditorCameraSet {
-                                patch: json!({ "showGizmos": state.scene_show_gizmos }),
+                                patch: Box::new(EditorCameraPatch {
+                                    show_gizmos: Some(state.scene_show_gizmos),
+                                    ..Default::default()
+                                }),
                             },
                             "Toggle Gizmos",
                             RefreshFlags::NONE,
@@ -308,7 +400,7 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                     // Scene Camera settings popover
                     widgets::icon_menu(ui, &theme, IconKind::Camera, "Scene Camera", true, |ui| {
-                        ui.set_min_width(210.0);
+                        ui.set_min_width(220.0);
                         ui.label(
                             RichText::new("Scene Camera")
                                 .size(11.5)
@@ -334,7 +426,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 bridge.coalesce_command(
                                     "scene_fov",
                                     NativeGuiCommand::EditorCameraSet {
-                                        patch: json!({ "fov": state.scene_fov }),
+                                        patch: Box::new(EditorCameraPatch {
+                                            fov: Some(state.scene_fov),
+                                            ..Default::default()
+                                        }),
                                     },
                                     "Set Camera FOV",
                                     RefreshFlags::NONE,
@@ -344,10 +439,27 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Fly Speed").size(11.0).color(theme.text_2));
-                            ui.add(
-                                egui::Slider::new(&mut state.scene_fly_speed, 0.5..=40.0)
-                                    .max_decimals(1),
-                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut state.scene_fly_speed, 0.25..=100.0)
+                                        .logarithmic(true)
+                                        .max_decimals(1),
+                                )
+                                .on_hover_text("Adjust live with RMB + Scroll Wheel")
+                                .changed()
+                            {
+                                bridge.coalesce_command(
+                                    "scene_fly_speed",
+                                    NativeGuiCommand::EditorCameraSet {
+                                        patch: Box::new(EditorCameraPatch {
+                                            fly_speed: Some(state.scene_fly_speed),
+                                            ..Default::default()
+                                        }),
+                                    },
+                                    "Set Fly Speed",
+                                    RefreshFlags::NONE,
+                                );
+                            }
                         });
 
                         if ui
@@ -359,9 +471,10 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             }
                             bridge.send_command(
                                 NativeGuiCommand::EditorCameraSet {
-                                    patch: json!({
-                                        "orthographic": state.scene_orthographic,
-                                        "is2D": state.scene_2d_mode,
+                                    patch: Box::new(EditorCameraPatch {
+                                        orthographic: Some(state.scene_orthographic),
+                                        is_2d: Some(state.scene_2d_mode),
+                                        ..Default::default()
                                     }),
                                 },
                                 "Toggle Orthographic",
@@ -369,26 +482,45 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                             );
                         }
 
-                        ui.checkbox(
-                            &mut state.scene_lock_to_selected,
-                            "Lock to Selected (Shift+F)",
-                        );
+                        if ui
+                            .checkbox(
+                                &mut state.scene_lock_to_selected,
+                                "Lock to Selected (Shift+F)",
+                            )
+                            .changed()
+                        {
+                            bridge.send_command(
+                                NativeGuiCommand::EditorCameraSet {
+                                    patch: Box::new(EditorCameraPatch {
+                                        lock_to_selected: Some(state.scene_lock_to_selected),
+                                        ..Default::default()
+                                    }),
+                                },
+                                "Toggle Lock to Selected",
+                                RefreshFlags::NONE,
+                            );
+                        }
 
                         ui.separator();
                         if ui.button("Reset Camera").clicked() {
                             state.scene_cam_pos = [0.0, 5.0, -10.0];
                             state.scene_cam_euler = [20.0, 0.0, 0.0];
                             state.scene_fov = 60.0;
+                            state.scene_fly_speed = 6.0;
                             state.scene_orthographic = false;
                             state.scene_2d_mode = false;
+                            state.scene_lock_to_selected = false;
                             bridge.send_command(
                                 NativeGuiCommand::EditorCameraSet {
-                                    patch: json!({
-                                        "is2D": false,
-                                        "position": state.scene_cam_pos,
-                                        "eulerAngles": state.scene_cam_euler,
-                                        "fov": state.scene_fov,
-                                        "orthographic": false,
+                                    patch: Box::new(EditorCameraPatch {
+                                        is_2d: Some(false),
+                                        position: Some(state.scene_cam_pos),
+                                        euler_angles: Some(state.scene_cam_euler),
+                                        fov: Some(state.scene_fov),
+                                        fly_speed: Some(state.scene_fly_speed),
+                                        orthographic: Some(false),
+                                        lock_to_selected: Some(false),
+                                        ..Default::default()
                                     }),
                                 },
                                 "Reset Camera",
@@ -438,14 +570,14 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         );
     }
 
-    // Record viewport geometry & input routing state
-    let compass = gizmo_overlay::orientation_bounds(vp_rect, state.scene_2d_mode);
-    let on_compass = |p| compass.is_some_and(|r| r.contains(p));
+    // Record viewport geometry & input routing state (excluding all active Scene Overlays)
+    let overlay_rects = gizmo_overlay::overlay_hit_rects(vp_rect, state);
+    let on_overlay = |p| overlay_rects.iter().flatten().any(|r| r.contains(p));
     // Pointer capture belongs to the control where the press started.
-    let compass_drag = ui.input(|i| i.pointer.press_origin().is_some_and(on_compass));
+    let overlay_drag = ui.input(|i| i.pointer.press_origin().is_some_and(on_overlay));
     let pointer_in_vp = ui.rect_contains_pointer(vp_rect)
-        && !compass_drag
-        && !ui.input(|i| i.pointer.hover_pos().is_some_and(on_compass));
+        && !overlay_drag
+        && !ui.input(|i| i.pointer.hover_pos().is_some_and(on_overlay));
     let any_mouse_down = ui.input(|i| i.pointer.any_down());
     state.scene_viewport_rect = Some(vp_rect);
     state.scene_viewport_hovered = pointer_in_vp;
@@ -455,70 +587,124 @@ pub fn show_scene(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         state.scene_viewport_focused = true;
         state.game_viewport_focused = false;
     }
-    if !compass_drag && (resp.dragged() || (pointer_in_vp && any_mouse_down)) {
+    if !overlay_drag && (resp.dragged() || (pointer_in_vp && any_mouse_down)) {
         state.viewport_pointer_dragging = true;
     } else if !any_mouse_down {
         state.viewport_pointer_dragging = false;
     }
 
-    // 3. Prefab drag-and-drop from Project Browser directly into the Scene
-    let dragging_prefab = state
+    // 3. Raycasted Scene View Drag-and-Drop (Prefabs, Models & Materials) with live preview
+    let dragging_scene_asset = state
         .project_drag_asset
         .as_deref()
-        .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
+        .filter(|p| is_scene_drop_asset(p))
         .map(str::to_string);
-    if let Some(prefab_path) = dragging_prefab
+    if let Some(asset_path) = dragging_scene_asset
         && pointer_in_vp
     {
-        let drop_fill = Color32::from_rgba_unmultiplied(
-            theme.sem_prefab.r(),
-            theme.sem_prefab.g(),
-            theme.sem_prefab.b(),
-            28,
-        );
-        ui.painter().rect(
+        let is_mat = asset_path.to_ascii_lowercase().ends_with(".mat");
+        let accent = if is_mat {
+            theme.selected_strong
+        } else {
+            theme.sem_prefab
+        };
+        let pointer_pos = ui
+            .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+            .unwrap_or_else(|| vp_rect.center());
+        let uv_u = ((pointer_pos.x - vp_rect.left()) / vp_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let uv_v =
+            (1.0 - (pointer_pos.y - vp_rect.top()) / vp_rect.height().max(1.0)).clamp(0.0, 1.0);
+
+        let uv_moved = state.scene_drag_last_uv.as_ref().is_none_or(|(p, uv)| {
+            p != &asset_path || (uv[0] - uv_u).abs() > 0.002 || (uv[1] - uv_v).abs() > 0.002
+        });
+        if uv_moved || !state.scene_drag_preview_active {
+            state.scene_drag_preview_active = true;
+            state.scene_drag_last_uv = Some((asset_path.clone(), [uv_u, uv_v]));
+            bridge.coalesce_command(
+                "scene_drag_preview",
+                NativeGuiCommand::SceneDragPreview {
+                    asset_path: asset_path.clone(),
+                    viewport_u: uv_u,
+                    viewport_v: uv_v,
+                    cancel: false,
+                },
+                "Preview Scene Drop",
+                RefreshFlags::NONE,
+            );
+        }
+
+        ui.painter().rect_stroke(
             vp_rect.shrink(2.0),
             CornerRadius::same(4),
-            drop_fill,
-            Stroke::new(2.0, theme.sem_prefab),
+            Stroke::new(2.0, accent),
             egui::StrokeKind::Inside,
         );
 
-        let name = prefab_path.rsplit('/').next().unwrap_or(&prefab_path);
-        let label = format!("Drop to instantiate {name}");
+        let name = asset_path.rsplit('/').next().unwrap_or(&asset_path);
+        let label = if is_mat {
+            format!("Drop to assign {name}")
+        } else {
+            format!("Drop to place {name}")
+        };
         let galley =
             ui.painter()
-                .layout_no_wrap(label.clone(), FontId::proportional(12.0), Color32::WHITE);
-        let badge = Rect::from_center_size(vp_rect.center(), galley.size() + vec2(24.0, 12.0));
+                .layout_no_wrap(label.clone(), FontId::proportional(11.5), Color32::WHITE);
+        let badge = Rect::from_center_size(
+            pos2(vp_rect.center().x, vp_rect.bottom() - 24.0),
+            galley.size() + vec2(22.0, 10.0),
+        );
         ui.painter().rect(
             badge,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(12, 14, 20, 220),
-            Stroke::new(1.0, theme.sem_prefab),
+            Color32::from_rgba_unmultiplied(12, 14, 20, 224),
+            Stroke::new(1.0, accent),
             egui::StrokeKind::Inside,
         );
         ui.painter().text(
             badge.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.0),
+            FontId::proportional(11.5),
             Color32::WHITE,
         );
 
         if ui.input(|i| i.pointer.any_released()) {
             state.project_drag_asset = None;
+            state.scene_drag_preview_active = false;
+            state.scene_drag_last_uv = None;
             bridge.send_command(
-                NativeGuiCommand::PrefabInstantiate {
-                    asset_path: prefab_path.clone(),
-                    parent_id: None,
-                    scene: None,
-                    position: Some(state.scene_cam_pivot),
+                NativeGuiCommand::SceneDragCommit {
+                    asset_path: asset_path.clone(),
+                    viewport_u: uv_u,
+                    viewport_v: uv_v,
                 },
-                format!("Instantiate {name}"),
+                if is_mat {
+                    format!("Assign {name}")
+                } else {
+                    format!("Place {name}")
+                },
                 RefreshFlags::new(true, true, false),
             );
-            state.toast(format!("Instantiated {name}"));
+            state.toast(if is_mat {
+                format!("Assigned {name}")
+            } else {
+                format!("Placed {name}")
+            });
         }
+    } else if state.scene_drag_preview_active {
+        state.scene_drag_preview_active = false;
+        state.scene_drag_last_uv = None;
+        bridge.send_command(
+            NativeGuiCommand::SceneDragPreview {
+                asset_path: String::new(),
+                viewport_u: 0.0,
+                viewport_v: 0.0,
+                cancel: true,
+            },
+            "Cancel Scene Drop Preview",
+            RefreshFlags::NONE,
+        );
     }
 
     // 4. Orientation Gizmo & HUD Overlays (also clears scene_viewport_hovered if pointer is on gizmo)
@@ -755,43 +941,87 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 if state.game_display != prev_display {
                     bridge.send_command(
                         NativeGuiCommand::EditorCameraSet {
-                            patch: json!({ "gameViewDisplay": state.game_display }),
+                            patch: Box::new(EditorCameraPatch {
+                                game_view_display: Some(i32::from(state.game_display)),
+                                ..Default::default()
+                            }),
                         },
                         "Set Game Display",
                         RefreshFlags::NONE,
                     );
                 }
 
-                // Aspect / Resolution dropdown
+                // Aspect / Resolution dropdown with built-in + custom presets (+ Add)
+                let aspect_label = state.active_game_aspect_label();
                 egui::ComboBox::from_id_salt("game_aspect_combo")
                     .icon(widgets::combo_arrow)
-                    .selected_text(
-                        RichText::new(state.game_aspect.display_name())
-                            .size(11.0)
-                            .color(theme.text),
-                    )
-                    .width(92.0)
+                    .selected_text(RichText::new(aspect_label).size(11.0).color(theme.text))
+                    .width(104.0)
                     .show_ui(ui, |ui| {
                         for aspect in GameAspect::ALL {
-                            ui.selectable_value(
-                                &mut state.game_aspect,
-                                aspect,
-                                aspect.display_name(),
-                            );
+                            let is_sel = state.game_selected_custom_preset.is_none()
+                                && state.game_aspect == aspect;
+                            if ui.selectable_label(is_sel, aspect.display_name()).clicked() {
+                                state.game_aspect = aspect;
+                                state.game_selected_custom_preset = None;
+                            }
+                        }
+                        if !state.game_custom_presets.is_empty() {
+                            ui.separator();
+                            let mut remove_idx = None;
+                            for idx in 0..state.game_custom_presets.len() {
+                                let label = state.game_custom_presets[idx].display_name();
+                                let is_sel = state.game_selected_custom_preset == Some(idx);
+                                ui.horizontal(|ui| {
+                                    if ui.selectable_label(is_sel, &label).clicked() {
+                                        state.game_selected_custom_preset = Some(idx);
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Delete custom preset")
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(rm) = remove_idx {
+                                state.game_custom_presets.remove(rm);
+                                if state.game_selected_custom_preset == Some(rm) {
+                                    state.game_selected_custom_preset = None;
+                                } else if let Some(sel) = state.game_selected_custom_preset
+                                    && sel > rm
+                                {
+                                    state.game_selected_custom_preset = Some(sel - 1);
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("+ Add Custom...").clicked() {
+                            state.game_add_preset_open = true;
+                            ui.close();
                         }
                     });
 
                 ui.separator();
 
-                // Scale slider
+                // Scale slider (0.25x..4.0x with quick 1x reset)
                 ui.label(RichText::new("Scale").size(11.0).color(theme.text_2));
                 ui.add(
-                    egui::Slider::new(&mut state.game_scale, 0.5..=2.0)
+                    egui::Slider::new(&mut state.game_scale, 0.25..=4.0)
                         .suffix("x")
                         .max_decimals(2),
                 );
+                if (state.game_scale - 1.0).abs() > 0.01
+                    && ui
+                        .small_button("1x")
+                        .on_hover_text("Reset Game View scale to 1x")
+                        .clicked()
+                {
+                    state.game_scale = 1.0;
+                }
 
-                // Right-aligned Play Mode, Mute Audio, Stats, Gizmos
+                // Right-aligned Maximize on Play, Play Mode, Mute Audio, Stats, Gizmos
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::toolbar_text_btn(
                         ui,
@@ -805,7 +1035,10 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         state.game_show_gizmos = !state.game_show_gizmos;
                         bridge.send_command(
                             NativeGuiCommand::EditorCameraSet {
-                                patch: json!({ "gameViewGizmos": state.game_show_gizmos }),
+                                patch: Box::new(EditorCameraPatch {
+                                    game_view_gizmos: Some(state.game_show_gizmos),
+                                    ..Default::default()
+                                }),
                             },
                             "Toggle Game Gizmos",
                             RefreshFlags::NONE,
@@ -848,11 +1081,31 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         state.game_mute_audio = !state.game_mute_audio;
                         bridge.send_command(
                             NativeGuiCommand::EditorCameraSet {
-                                patch: json!({ "muteAudio": state.game_mute_audio }),
+                                patch: Box::new(EditorCameraPatch {
+                                    mute_audio: Some(state.game_mute_audio),
+                                    ..Default::default()
+                                }),
                             },
                             "Toggle Mute Audio",
                             RefreshFlags::NONE,
                         );
+                    }
+
+                    let max_on_play = state.game_play_mode == GamePlayFocusMode::PlayMaximized;
+                    if widgets::toolbar_text_btn(
+                        ui,
+                        &theme,
+                        max_on_play,
+                        "Maximize on Play",
+                        "Automatically maximize Game View when entering Play Mode",
+                    )
+                    .clicked()
+                    {
+                        state.game_play_mode = if max_on_play {
+                            GamePlayFocusMode::PlayFocused
+                        } else {
+                            GamePlayFocusMode::PlayMaximized
+                        };
                     }
 
                     egui::ComboBox::from_id_salt("game_play_focus_combo")
@@ -876,6 +1129,56 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
         });
 
+    // Optional inline modal for adding a custom Game View aspect / resolution preset
+    if state.game_add_preset_open {
+        let mut open = true;
+        egui::Window::new("Add Custom Game View Preset")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Label");
+                    ui.text_edit_singleline(&mut state.game_add_preset_label);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Type");
+                    ui.selectable_value(&mut state.game_add_preset_fixed, true, "Fixed Resolution");
+                    ui.selectable_value(&mut state.game_add_preset_fixed, false, "Aspect Ratio");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    let min_dim = if state.game_add_preset_fixed { 64 } else { 1 };
+                    ui.add(
+                        egui::DragValue::new(&mut state.game_add_preset_w).range(min_dim..=7680),
+                    );
+                    ui.label("Height");
+                    ui.add(
+                        egui::DragValue::new(&mut state.game_add_preset_h).range(min_dim..=4320),
+                    );
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        let label = std::mem::take(&mut state.game_add_preset_label);
+                        state.add_custom_game_preset(
+                            label,
+                            state.game_add_preset_fixed,
+                            state.game_add_preset_w,
+                            state.game_add_preset_h,
+                        );
+                        state.game_add_preset_open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.game_add_preset_open = false;
+                    }
+                });
+            });
+        if !open {
+            state.game_add_preset_open = false;
+        }
+    }
+
     ui.add_space(crate::theme::DIVIDER - ui.spacing().item_spacing.y);
     // 2. Game Canvas with clean #08080A letterboxing
     let avail_rect = ui.available_rect_before_wrap();
@@ -884,7 +1187,8 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     ui.painter()
         .rect_filled(avail_rect, CornerRadius::ZERO, Color32::from_rgb(8, 8, 10));
 
-    let target_rect = compute_game_rect(avail_rect, state.game_aspect, state.game_scale);
+    let active_ratio = state.active_game_aspect_ratio();
+    let target_rect = compute_game_rect(avail_rect, active_ratio, state.game_scale);
     let clipped_painter = ui.painter().with_clip_rect(avail_rect);
 
     if let Some(tex_id) = state.game_viewport_texture_id {
@@ -909,8 +1213,8 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         );
     }
 
-    // Subtle hairline border around letterboxed frame when fixed aspect or scaled < 1.0
-    if state.game_aspect != GameAspect::Free || (state.game_scale - 1.0).abs() > 0.01 {
+    // Subtle hairline border around letterboxed frame when fixed aspect or scaled != 1.0
+    if active_ratio.is_some() || (state.game_scale - 1.0).abs() > 0.01 {
         clipped_painter.rect_stroke(
             target_rect,
             CornerRadius::ZERO,
@@ -959,9 +1263,19 @@ pub fn show_game(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     }
 }
 
-fn compute_game_rect(avail: Rect, aspect: GameAspect, scale: f32) -> Rect {
-    let clamped_scale = scale.clamp(0.5, 2.0);
-    let base_size = if let Some(ratio) = aspect.ratio() {
+fn is_scene_drop_asset(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".prefab")
+        || lower.ends_with(".mat")
+        || lower.ends_with(".fbx")
+        || lower.ends_with(".obj")
+        || lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+}
+
+fn compute_game_rect(avail: Rect, ratio: Option<f32>, scale: f32) -> Rect {
+    let clamped_scale = scale.clamp(0.25, 4.0);
+    let base_size = if let Some(ratio) = ratio {
         let avail_w = avail.width().max(1.0);
         let avail_h = avail.height().max(1.0);
         if avail_w / avail_h > ratio {
