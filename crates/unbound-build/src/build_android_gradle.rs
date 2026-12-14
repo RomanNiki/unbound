@@ -1907,6 +1907,7 @@ pub struct GradleProjectConfig<'a> {
     pub product_name: &'a str,
     pub version_name: &'a str,
     pub version_code: i32,
+    pub unity_version: &'a str,
     pub min_sdk: u32,
     pub target_sdk: u32,
     pub screen_orientation: &'a str,
@@ -2170,6 +2171,24 @@ fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<
         main_dir.join("res/values/styles.xml"),
         default_unity_android_styles_xml(),
     )?;
+    let extra_deps = cfg
+        .plugins
+        .main_template_gradle
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|content| extract_main_template_extra_dependencies(&content))
+        .unwrap_or_default();
+    if has_firebase_crashlytics(cfg.plugins, &extra_deps) {
+        fs::write(
+            main_dir.join("res/values/crashlytics_build_id.xml"),
+            generate_crashlytics_build_id_xml(
+                cfg.package_name,
+                cfg.version_name,
+                cfg.version_code,
+                cfg.unity_version,
+            ),
+        )?;
+    }
     write_full_java_compat_layer(&main_dir.join("java"))?;
     let build_gradle = format!(
         r#"plugins {{
@@ -2469,6 +2488,7 @@ fn generate_app_build_gradle(
     cfg: &GradleProjectConfig<'_>,
     subprojects: &[String],
 ) -> Result<String> {
+    let mut main_template_extra_deps: Vec<(String, String, String, String)> = Vec::new();
     if let Some(tpl) = &cfg.plugins.main_template_gradle {
         let content = fs::read_to_string(tpl)?;
         // Unity's default `mainTemplate.gradle` targets the `com.android.library` `unityLibrary`
@@ -2480,6 +2500,7 @@ fn generate_app_build_gradle(
         if is_standalone_app {
             return Ok(substitute_unity_template_tokens(&content, cfg));
         }
+        main_template_extra_deps = extract_main_template_extra_dependencies(&content);
     }
 
     let kotlin_plugin = if cfg.plugins.has_kotlin() {
@@ -2563,6 +2584,16 @@ fn generate_app_build_gradle(
             deps.push_str("    }\n");
         }
     }
+    for (config, group, artifact, version) in &main_template_extra_deps {
+        let key = format!("{group}:{artifact}");
+        if cfg.plugins.edm.packages.contains_key(&key) {
+            continue;
+        }
+        deps.push_str(&format!(
+            "    {config}(\"{}\")\n",
+            groovy_escape(&format!("{group}:{artifact}:{version}"))
+        ));
+    }
     // Emit `:unbound_compat` last so project `.androidlib` subprojects, `.aar` plugins, and EDM4U
     // dependencies take higher AGP resource-merge precedence over our fallback styles/resources.
     deps.push_str("    implementation project(':unbound_compat')\n");
@@ -2641,6 +2672,171 @@ dependencies {{
         version_code = cfg.version_code,
         version_name = groovy_escape(cfg.version_name),
     ))
+}
+
+fn extract_main_template_extra_dependencies(
+    content: &str,
+) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut in_deps = false;
+    let mut brace_depth: usize = 0;
+    let mut in_resolver_block = false;
+
+    for raw_line in content.lines() {
+        let trimmed_raw = raw_line.trim();
+        if trimmed_raw.contains("Android Resolver Dependencies Start") {
+            in_resolver_block = true;
+            continue;
+        }
+        if trimmed_raw.contains("Android Resolver Dependencies End") {
+            in_resolver_block = false;
+            continue;
+        }
+
+        let code = raw_line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+
+        if !in_deps {
+            if let Some(rest) = code.strip_prefix("dependencies") {
+                let rest = rest.trim_start();
+                if rest.starts_with('{') {
+                    in_deps = true;
+                    brace_depth = rest
+                        .chars()
+                        .filter(|&c| c == '{')
+                        .count()
+                        .saturating_sub(rest.chars().filter(|&c| c == '}').count());
+                    if brace_depth == 0 {
+                        in_deps = false;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let opens = code.chars().filter(|&c| c == '{').count();
+        let closes = code.chars().filter(|&c| c == '}').count();
+
+        if !in_resolver_block && brace_depth == 1 {
+            for kw in ["implementation", "api", "compileOnly", "runtimeOnly"] {
+                if let Some(rest) = code.strip_prefix(kw) {
+                    let rest = rest.trim_start();
+                    if rest.starts_with(char::is_alphanumeric) {
+                        continue;
+                    }
+                    let rest = rest.trim_start_matches('(').trim_start();
+                    let quoted = if let Some(s) = rest.strip_prefix('\'') {
+                        s.split('\'').next()
+                    } else if let Some(s) = rest.strip_prefix('"') {
+                        s.split('"').next()
+                    } else {
+                        None
+                    };
+                    if let Some(spec) = quoted
+                        && !spec.contains('$')
+                        && let Some((g, a, v)) = parse_maven_spec(spec, None)
+                    {
+                        let key = format!("{g}:{a}");
+                        if seen.insert(key) {
+                            let app_config = if kw == "api" { "implementation" } else { kw };
+                            out.push((app_config.to_string(), g, a, v));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+        if brace_depth == 0 {
+            in_deps = false;
+        }
+    }
+    out
+}
+
+/// Returns `true` if Firebase Crashlytics is present in any discovered Android plugin,
+/// `.androidlib`, EDM4U package, or `mainTemplate.gradle` dependency.
+fn has_firebase_crashlytics(
+    plugins: &AndroidSdkPlugins,
+    extra_deps: &[(String, String, String, String)],
+) -> bool {
+    let contains_crashlytics = |s: &str| s.to_ascii_lowercase().contains("crashlytics");
+    if plugins.edm.packages.keys().any(|k| contains_crashlytics(k)) {
+        return true;
+    }
+    if extra_deps
+        .iter()
+        .any(|(_, g, a, _)| contains_crashlytics(g) || contains_crashlytics(a))
+    {
+        return true;
+    }
+    if plugins
+        .aars
+        .iter()
+        .chain(plugins.direct_jars.iter())
+        .chain(plugins.jars.iter())
+        .any(|p| contains_crashlytics(&p.to_string_lossy()))
+    {
+        return true;
+    }
+    plugins.androidlibs.iter().any(|lib| {
+        contains_crashlytics(&lib.module_name)
+            || lib
+                .aars
+                .iter()
+                .chain(lib.jars.iter())
+                .any(|p| contains_crashlytics(&p.to_string_lossy()))
+    })
+}
+
+/// Generates fallback Android string resources required by Firebase Crashlytics (`FirebaseInitProvider`
+/// -> `CrashlyticsCore.onPreExecute`) when the Crashlytics Gradle plugin is not applied. Emitted
+/// into `:unbound_compat` (ordered last in `:app` dependencies) so any project-provided
+/// `crashlytics_build_id.xml` takes AGP resource-merge precedence.
+fn generate_crashlytics_build_id_xml(
+    package_name: &str,
+    version_name: &str,
+    version_code: i32,
+    unity_version: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-crashlytics-build-id-v1:");
+    hasher.update(package_name.as_bytes());
+    hasher.update(b":");
+    hasher.update(version_name.as_bytes());
+    hasher.update(b":");
+    hasher.update(&version_code.to_le_bytes());
+    let hex = hasher.finalize().to_hex();
+    let h = hex.as_str();
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    );
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n");
+    xml.push_str(&format!(
+        "    <string name=\"com.crashlytics.android.build_id\" translatable=\"false\">{}</string>\n",
+        xml_escape(&uuid),
+    ));
+    xml.push_str(&format!(
+        "    <string name=\"com.google.firebase.crashlytics.mapping_file_id\" translatable=\"false\">{}</string>\n",
+        xml_escape(&uuid),
+    ));
+    if !unity_version.is_empty() {
+        xml.push_str(&format!(
+            "    <string name=\"com.google.firebase.crashlytics.unity_version\" translatable=\"false\">{}</string>\n",
+            xml_escape(unity_version),
+        ));
+    }
+    xml.push_str("</resources>\n");
+    xml
 }
 
 fn substitute_unity_template_tokens(template: &str, cfg: &GradleProjectConfig<'_>) -> String {
@@ -3852,6 +4048,7 @@ PluginImporter:
             product_name: "Demo",
             version_name: "1.0",
             version_code: 1,
+            unity_version: "6000.0.71f1",
             min_sdk: 24,
             target_sdk: 35,
             screen_orientation: "portrait",
@@ -4017,6 +4214,177 @@ PluginImporter:
         let bin_cmd = build_gradle_command(&bin_path, Some(&dir.join("jdk")));
         assert_eq!(bin_cmd.get_program(), bin_path.as_os_str());
         assert_eq!(bin_cmd.get_args().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn main_template_extra_dependencies_preserve_configs_and_skip_resolver_block() {
+        let template = r#"
+buildscript {
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.7.2'
+    }
+}
+dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
+    implementation 'androidx.work:work-runtime:2.9.0'
+    api("com.example:api-lib:1.2.3")
+    compileOnly 'com.example:compile-only:0.5.0'
+    runtimeOnly "com.example:runtime-only:3.0.1"
+    implementation "com.example:interpolated:${someVar}"
+    // Android Resolver Dependencies Start
+    implementation 'com.resolved:by-edm:4.0.0'
+    // Android Resolver Dependencies End
+    // implementation 'com.commented:out:1.0.0'
+    implementation 'androidx.work:work-runtime:2.9.1'
+}
+"#;
+        let deps = extract_main_template_extra_dependencies(template);
+        assert_eq!(
+            deps,
+            vec![
+                (
+                    "implementation".to_string(),
+                    "androidx.work".to_string(),
+                    "work-runtime".to_string(),
+                    "2.9.0".to_string(),
+                ),
+                (
+                    "implementation".to_string(),
+                    "com.example".to_string(),
+                    "api-lib".to_string(),
+                    "1.2.3".to_string(),
+                ),
+                (
+                    "compileOnly".to_string(),
+                    "com.example".to_string(),
+                    "compile-only".to_string(),
+                    "0.5.0".to_string(),
+                ),
+                (
+                    "runtimeOnly".to_string(),
+                    "com.example".to_string(),
+                    "runtime-only".to_string(),
+                    "3.0.1".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn crashlytics_fallback_build_id_xml_is_emitted_only_when_crashlytics_is_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_crashlytics_build_id_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("stage_res");
+        let stage_java = dir.join("stage_java");
+        let stage_libs = dir.join("stage_libs");
+        let stage_assets = dir.join("stage_assets");
+        fs::create_dir_all(&stage_res).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+        fs::create_dir_all(&stage_assets).unwrap();
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: PathBuf::new(),
+            ndk_llvm_bin: PathBuf::new(),
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        // Control: project without Crashlytics does not emit crashlytics_build_id.xml.
+        let out_plain = dir.join("gradle_plain");
+        let plain_plugins = AndroidSdkPlugins::default();
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_plain,
+            package_name: "com.example.plain",
+            product_name: "Plain",
+            version_name: "1.0.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plain_plugins,
+            signing: None,
+        })
+        .unwrap();
+        assert!(
+            !out_plain
+                .join("unbound_compat/src/main/res/values/crashlytics_build_id.xml")
+                .exists()
+        );
+
+        // Project with Crashlytics in EDM4U emits fallback strings in `:unbound_compat`.
+        let out_crash = dir.join("gradle_crashlytics");
+        let mut crash_plugins = AndroidSdkPlugins::default();
+        crash_plugins.edm.packages.insert(
+            "com.google.firebase:firebase-crashlytics-unity".to_string(),
+            EdmAndroidPackage {
+                group: "com.google.firebase".to_string(),
+                artifact: "firebase-crashlytics-unity".to_string(),
+                version: "12.10.1".to_string(),
+                exclusions: BTreeSet::new(),
+                repositories: BTreeSet::new(),
+            },
+        );
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_crash,
+            package_name: "com.example.crash",
+            product_name: "Crash",
+            version_name: "2.1.0",
+            version_code: 42,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &crash_plugins,
+            signing: None,
+        })
+        .unwrap();
+        let xml = fs::read_to_string(
+            out_crash.join("unbound_compat/src/main/res/values/crashlytics_build_id.xml"),
+        )
+        .unwrap();
+        assert!(xml.contains("name=\"com.crashlytics.android.build_id\""));
+        assert!(xml.contains("name=\"com.google.firebase.crashlytics.mapping_file_id\""));
+        assert!(xml.contains("name=\"com.google.firebase.crashlytics.unity_version\""));
+        assert!(xml.contains(">6000.0.71f1</string>"));
+        // Deterministic across identical inputs.
+        assert_eq!(
+            xml,
+            generate_crashlytics_build_id_xml("com.example.crash", "2.1.0", 42, "6000.0.71f1")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

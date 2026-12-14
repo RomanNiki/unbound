@@ -1061,6 +1061,7 @@ pub(crate) fn build_android_with_runtime(
             product_name: &product_name,
             version_name: &version_name,
             version_code,
+            unity_version: &manifest.unity_version,
             min_sdk,
             target_sdk: toolchain.target_sdk,
             screen_orientation,
@@ -1154,6 +1155,7 @@ pub(crate) fn build_android_with_runtime(
                     product_name: &product_name,
                     version_name: &version_name,
                     version_code,
+                    unity_version: &manifest.unity_version,
                     min_sdk,
                     target_sdk: toolchain.target_sdk,
                     screen_orientation,
@@ -2848,19 +2850,24 @@ impl AndroidTextureCompression {
     }
 }
 
-/// Reads `(uncompressed, dilate_alpha)` from `<asset>.meta` using the shared
+/// Reads `(uncompressed, dilate_alpha, non_sprite_max_size)` from `<asset>.meta` using the shared
 /// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
-fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool) {
+fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32>) {
     let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
     let Ok(text) = fs::read_to_string(&meta_path) else {
-        return (false, false);
+        return (false, false, None);
     };
     let Ok(val) = unbound_yaml::parse_meta_value(&text) else {
-        return (false, false);
+        return (false, false, None);
     };
     let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
     let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
-    (settings.uncompressed, dilate)
+    // Apply Android `maxTextureSize` downscaling for non-sprite textures (normalized UVs);
+    // sprite textures keep original dimensions to match baked pixel rects in `PackedSpriteMeta`.
+    let max_size = (settings.texture_type != unbound_assets::texture::TextureType::Sprite
+        && settings.max_size >= 16)
+        .then_some(settings.max_size);
+    (settings.uncompressed, dilate, max_size)
 }
 
 /// Host-compresses eligible packed Android textures (4×4-aligned, >= 16×16, non-StreamingAssets,
@@ -2880,7 +2887,7 @@ fn compress_android_textures(
     if mode == AndroidTextureCompression::None {
         return Ok(());
     }
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 4;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 5;
 
     struct TexJob {
         index: usize,
@@ -2888,6 +2895,7 @@ fn compress_android_textures(
         source_path: PathBuf,
         srgb: bool,
         dilate: bool,
+        max_size: Option<u32>,
     }
 
     let mut jobs = Vec::new();
@@ -2910,7 +2918,7 @@ fn compress_android_textures(
         if !source_path.is_file() {
             continue;
         }
-        let (uncompressed, dilate) = texture_meta_compression_flags(&source_path);
+        let (uncompressed, dilate, max_size) = texture_meta_compression_flags(&source_path);
         if uncompressed {
             continue;
         }
@@ -2921,6 +2929,7 @@ fn compress_android_textures(
             source_path,
             srgb,
             dilate,
+            max_size,
         });
     }
     if jobs.is_empty() {
@@ -2942,6 +2951,7 @@ fn compress_android_textures(
             hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
             hasher.update(mode.cache_tag().as_bytes());
             hasher.update(&[u8::from(job.srgb), u8::from(job.dilate)]);
+            hasher.update(&job.max_size.unwrap_or(0).to_le_bytes());
             hasher.update(&source_bytes);
             let cache_file = cache_dir.join(format!("{}.utex", hasher.finalize().to_hex()));
 
@@ -2957,8 +2967,21 @@ fn compress_android_textures(
                 total_compressed_bytes.fetch_add(parsed.blocks().len(), Ordering::Relaxed);
                 hit
             } else {
-                let mut decoded = unbound_assets::image_io::decode(&source_bytes).ok()?;
-                let (w, h) = (decoded.width, decoded.height);
+                let mut decoded =
+                    unbound_assets::image_io::decode_for_path(&job.source_path, &source_bytes)
+                        .ok()?;
+                let (mut w, mut h) = (decoded.width, decoded.height);
+                if let Some(max_size) = job.max_size
+                    && w.max(h) > max_size
+                {
+                    let (rw, rh) = unbound_assets::texture::fit_max_size(w, h, max_size);
+                    if rw >= 16 && rh >= 16 && rw % 4 == 0 && rh % 4 == 0 {
+                        decoded.rgba =
+                            unbound_assets::texture::resize_pixels(w, h, &decoded.rgba, rw, rh);
+                        w = rw;
+                        h = rh;
+                    }
+                }
                 // wgpu block-compressed textures require dimensions to be multiples of 4×4 blocks;
                 // skip tiny or non-4×4-aligned textures so UV coordinates stay pixel-exact.
                 if w < 16 || h < 16 || w % 4 != 0 || h % 4 != 0 {

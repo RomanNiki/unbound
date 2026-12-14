@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageFormat, Rgba32FImage, RgbaImage};
 use std::io::Cursor;
+use std::path::Path;
 
 /// A decoded image: size, RGBA8 rows bottom first, and whether it came from a JPEG (which Unity
 /// loads as RGB24; everything else as a 32-bit format).
@@ -13,8 +14,7 @@ pub struct Decoded {
     pub jpeg: bool,
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Decoded> {
-    let format = image::guess_format(bytes).context("not a known image format")?;
+fn decode_with_format(bytes: &[u8], format: ImageFormat) -> Result<Decoded> {
     let image = image::load_from_memory_with_format(bytes, format).context("decoding the image")?;
     let mut rgba = image.to_rgba8();
     image::imageops::flip_vertical_in_place(&mut rgba);
@@ -24,6 +24,20 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
         rgba: rgba.into_raw(),
         jpeg: format == ImageFormat::Jpeg,
     })
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Decoded> {
+    let format = image::guess_format(bytes).context("not a known image format")?;
+    decode_with_format(bytes, format)
+}
+
+/// Decodes image bytes using magic-byte detection first and falling back to the path extension
+/// for headerless formats such as TGA.
+pub fn decode_for_path(path: &Path, bytes: &[u8]) -> Result<Decoded> {
+    let format = image::guess_format(bytes)
+        .or_else(|_| ImageFormat::from_path(path))
+        .context("not a known image format")?;
+    decode_with_format(bytes, format)
 }
 
 /// What to encode to.
@@ -100,5 +114,17 @@ mod tests {
         assert!(decode(&jpg).unwrap().jpeg);
         let exr = encode_rgba_f32(2, 2, &[0.5; 16], false).unwrap();
         assert!(exr.starts_with(&[0x76, 0x2f, 0x31, 0x01]));
+    }
+
+    #[test]
+    fn decode_for_path_decodes_headerless_tga_using_extension_fallback() {
+        // 1x2: red bottom row, green top row.
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 200];
+        let tga = encode_rgba8(Encoding::Tga, 1, 2, &pixels).unwrap();
+        // Control: magic-byte-only `decode` cannot guess headerless TGA.
+        assert!(decode(&tga).is_err());
+        let decoded = decode_for_path(Path::new("Assets/Textures/albedo.TGA"), &tga).unwrap();
+        assert_eq!((decoded.width, decoded.height, decoded.jpeg), (1, 2, false));
+        assert_eq!(decoded.rgba, pixels);
     }
 }

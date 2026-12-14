@@ -71,8 +71,26 @@ pub fn has_test_segment(unity_path: &str, exclude_samples: bool) -> bool {
     })
 }
 
-/// Returns true if any path segment matches `Resources` (case-insensitive).
+/// Returns true if any path segment is a native Apple/macOS bundle directory (`.dSYM`,
+/// `.bundle`, `.framework`, `.xcframework`, `.app`) whose internal `Contents/Resources/`
+/// layout must not be confused with a Unity `Resources/` folder or packed as runtime assets.
+pub fn has_native_bundle_segment(unity_path: &str) -> bool {
+    unity_path.split(['/', '\\']).any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        lower.ends_with(".dsym")
+            || lower.ends_with(".bundle")
+            || lower.ends_with(".framework")
+            || lower.ends_with(".xcframework")
+            || lower.ends_with(".app")
+    })
+}
+
+/// Returns true if any path segment matches `Resources` (case-insensitive) outside native plugin
+/// bundles.
 pub fn has_resources_segment(unity_path: &str) -> bool {
+    if has_native_bundle_segment(unity_path) {
+        return false;
+    }
     unity_path
         .split(['/', '\\'])
         .any(|seg| seg.eq_ignore_ascii_case("Resources"))
@@ -87,6 +105,9 @@ pub fn is_streaming_assets_unity_path(unity_path: &str) -> bool {
 
 /// Returns true for compile-time/native plugin files that are not packed as runtime Unity assets.
 pub fn is_excluded_runtime_asset(path: &Path) -> bool {
+    if has_native_bundle_segment(&path.to_string_lossy()) {
+        return true;
+    }
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -679,5 +700,32 @@ mod tests {
             "control: unreferenced audio clip must not be marked reachable"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_bundle_contents_resources_are_excluded_from_runtime_assets() {
+        assert!(has_native_bundle_segment(
+            "Assets/Plugins/Mac/Audio.bundle.dSYM/Contents/Resources/DWARF/Audio"
+        ));
+        assert!(has_native_bundle_segment(
+            "Assets/Plugins/iOS/Sdk.xcframework/ios-arm64/Sdk.framework/Resources/Info.plist"
+        ));
+        assert!(!has_resources_segment(
+            "Assets/Plugins/Mac/Audio.bundle.dSYM/Contents/Resources/DWARF/Audio"
+        ));
+        assert!(!has_resources_segment(
+            "Assets/Plugins/Mac/Plugin.bundle/Contents/Resources/icon.png"
+        ));
+        assert!(is_excluded_runtime_asset(Path::new(
+            "Assets/Plugins/Mac/Audio.bundle.dSYM/Contents/Resources/DWARF/Audio"
+        )));
+        // Control: ordinary Unity Resources folder remains included.
+        assert!(!has_native_bundle_segment(
+            "Assets/Game/Resources/Hud.prefab"
+        ));
+        assert!(has_resources_segment("Assets/Game/Resources/Hud.prefab"));
+        assert!(!is_excluded_runtime_asset(Path::new(
+            "Assets/Game/Resources/Hud.prefab"
+        )));
     }
 }
