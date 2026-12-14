@@ -243,6 +243,32 @@ namespace UnityEngine.Tests
                 request.SendWebRequest();
                 Wait(request);
                 Assert.Equal("from disk", request.downloadHandler.text);
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    // Two-slash file:// URLs (e.g. file://tmp/... or Uri constructed without third slash)
+                    // must still resolve to the POSIX local path rather than a Windows UNC path.
+                    var twoSlash = "file://" + path.TrimStart('/');
+                    using var reqTwoSlash = UnityWebRequest.Get(twoSlash);
+                    reqTwoSlash.SendWebRequest();
+                    Wait(reqTwoSlash);
+                    Assert.Equal(UnityWebRequest.Result.Success, reqTwoSlash.result);
+                    Assert.Equal("from disk", reqTwoSlash.downloadHandler.text);
+
+                    var rawUri = new Uri(twoSlash);
+                    var resolved = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.AbsoluteUri);
+                    Assert.StartsWith("/", resolved);
+                    Assert.DoesNotContain("\\", resolved);
+
+                    using var reqViaUri = UnityWebRequest.Get(rawUri);
+                    reqViaUri.SendWebRequest();
+                    Wait(reqViaUri);
+                    Assert.Equal(UnityWebRequest.Result.Success, reqViaUri.result);
+                    Assert.Equal("from disk", reqViaUri.downloadHandler.text);
+
+                    var withQuery = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.AbsoluteUri + "?v=1#frag");
+                    Assert.Equal(resolved, withQuery);
+                }
             }
             finally
             {
