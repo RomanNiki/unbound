@@ -820,7 +820,7 @@ namespace UnityEngine
             if (count > 0) MaterializeAxisOfRotation();
             for (int i = 0; i < size && offset + i < count; i++) WriteParticle(offset + i, particles[i], offset + i < before);
             for (int s = 0; s < 2; s++)
-                if (m_Custom[s] != null && m_Custom[s].Length < count) Array.Resize(ref m_Custom[s], m_Particles.Length);
+                if (m_Custom[s] != null && m_Custom[s].Length < count) ResizePinned(ref m_Custom[s], m_Particles.Length, m_Custom[s].Length);
             m_Count = count;
             NoteMostParticles();
             // Native consumes the input lifetime before encoding normalized age. Nonpositive
@@ -867,12 +867,29 @@ namespace UnityEngine
             DisableModuleLights();
         }
 
+        internal static void ResizePinned<T>(ref T[] array, int newSize, int copyCount = -1) where T : unmanaged
+        {
+            if (newSize <= 0)
+            {
+                array = Array.Empty<T>();
+                return;
+            }
+            var next = GC.AllocateArray<T>(newSize, pinned: true);
+            if (array != null && array.Length > 0)
+            {
+                int n = copyCount < 0 ? Math.Min(array.Length, newSize) : Math.Min(copyCount, Math.Min(array.Length, newSize));
+                if (n > 0) Array.Copy(array, 0, next, 0, n);
+            }
+            array = next;
+        }
+
         SlotMark[] SlotMarks(int count)
         {
             if (m_SlotMarks.Length < count)
             {
-                m_SlotMarks = new SlotMark[Math.Max(count, m_SlotMarks.Length * 2)];
-                m_SlotPoints = new Vector3[m_SlotMarks.Length];
+                int len = Math.Max(count, m_SlotMarks.Length * 2);
+                m_SlotMarks = GC.AllocateArray<SlotMark>(len, pinned: true);
+                m_SlotPoints = GC.AllocateArray<Vector3>(len, pinned: true);
             }
             else Array.Clear(m_SlotMarks, 0, count);
             m_MarkedFrom = 0;
@@ -888,8 +905,9 @@ namespace UnityEngine
             // An outer pass over this buffer may still hold its marks and points below: kept.
             if (m_SlotMarks.Length < count)
             {
-                Array.Resize(ref m_SlotMarks, Math.Max(count, m_SlotMarks.Length * 2));
-                Array.Resize(ref m_SlotPoints, m_SlotMarks.Length);
+                int len = Math.Max(count, m_SlotMarks.Length * 2);
+                ResizePinned(ref m_SlotMarks, len);
+                ResizePinned(ref m_SlotPoints, len);
             }
             Array.Clear(m_SlotMarks, from, count - from);
             m_MarkedFrom = from;
@@ -1935,15 +1953,15 @@ namespace UnityEngine
         {
             if (m_Particles.Length >= count) return;
             int size = Math.Max(count, Math.Max(16, m_Particles.Length * 2));
-            Array.Resize(ref m_Particles, size);
+            ResizePinned(ref m_Particles, size, m_Count);
             for (int s = 0; s < 2; s++)
-                if (m_Custom[s] != null) Array.Resize(ref m_Custom[s], size);
+                if (m_Custom[s] != null) ResizePinned(ref m_Custom[s], size, m_Count);
         }
 
         internal Vector4[] EnsureCustom(int stream)
         {
             if (m_Custom[stream] == null || m_Custom[stream].Length < m_Particles.Length)
-                Array.Resize(ref m_Custom[stream], Math.Max(m_Particles.Length, 16));
+                ResizePinned(ref m_Custom[stream], Math.Max(m_Particles.Length, 16), m_Count);
             return m_Custom[stream];
         }
 

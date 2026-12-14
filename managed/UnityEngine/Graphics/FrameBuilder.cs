@@ -7072,6 +7072,8 @@ namespace Unbound.Runtime
                 context.BuiltinVisibleCount = visCount;
                 context.BuiltinVisibleLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
                 bool skippedAnyParticle = false;
+                if (!skipParticles)
+                    ParticleSystemRenderer.PrepareBatchNative(context, visBuf, visCount);
                 for (int i = 0; i < visCount; i++)
                 {
                     uint entry = visBuf[i];

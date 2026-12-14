@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 122;
+        internal const uint CurrentVersion = 123;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -358,5 +358,11 @@ namespace Unbound.Runtime
         internal delegate* unmanaged<int, void> AsyncShaderCompilationSet;
         /// <summary>Returns the number of shader variants / graphics pipelines currently compiling in flight.</summary>
         internal delegate* unmanaged<uint> AsyncShaderPendingCount;
+        /// <summary>
+        /// (`*const NativeParticleMeshBatchRequest`): builds and uploads all queued visible
+        /// particle/mesh/trail geometries across `unbound-jobs` workers; returns 1 on success, 0 if
+        /// invalid request/ABI mismatch.
+        /// </summary>
+        internal delegate* unmanaged<void*, uint> BuildAndUploadParticleMeshesBatch;
     }
 }

@@ -375,7 +375,7 @@ namespace UnityEngine
 
         public void BakeTrailsMesh(Mesh mesh, ParticleSystemBakeMeshOptions options) => BakeTrailsMesh(mesh, Camera.main, options);
 
-        List<ParticleSystemVertexStream> TrailStreams(ParticleSystem ps) => m_CustomTrailStreams ? m_TrailVertexStreams
+        internal List<ParticleSystemVertexStream> TrailStreams(ParticleSystem ps) => m_CustomTrailStreams ? m_TrailVertexStreams
             : ps.m_Trails.generateLightingData ? s_TrailLitStreams : s_TrailUnlitStreams;
 
         public void BakeTrailsMesh(Mesh mesh, Camera camera, ParticleSystemBakeMeshOptions options)
@@ -870,14 +870,14 @@ namespace UnityEngine
         /// <summary>The system keeps the optional per-particle sums the renderer's vertex streams
         /// request: native allocates them when geometry first requests them, and they keep
         /// accumulating if a later layout omits the stream, until restart.</summary>
-        void RequestStreams(ParticleSystem ps)
+        internal void RequestStreams(ParticleSystem ps)
         {
             foreach (var stream in m_VertexStreams)
                 if (stream >= ParticleSystemVertexStream.NoiseSumX && stream <= ParticleSystemVertexStream.NoiseSumXYZ)
                     ps.m_NoiseSumEnabled = true;
         }
 
-        readonly Geometry m_TrailGeometry = new Geometry();
+        internal readonly Geometry m_TrailGeometry = new Geometry();
         readonly Dictionary<Camera, Mesh> m_TrailMeshes = new Dictionary<Camera, Mesh>();
 
         void CollectTrails(ParticleSystem ps, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)

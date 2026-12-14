@@ -751,7 +751,7 @@ pub mod owned {
         pub all_positions_zero: bool,
     }
 
-    const PREPACKED_POOL_MAX_BUFFERS: usize = 64;
+    const PREPACKED_POOL_MAX_BUFFERS: usize = 512;
     const PREPACKED_POOL_MAX_VERTEX_BYTES: usize = 4 * 1024 * 1024;
     const PREPACKED_POOL_MAX_INDICES: usize = 512 * 1024;
 
@@ -1135,6 +1135,12 @@ pub trait RenderBackend: Send + Sync {
     }
     /// Uploads an already-SoA-packed mesh (e.g. from native particle builders) directly to the GPU.
     fn upload_mesh_prepacked(&self, _handle: u64, _mesh: owned::PrepackedMesh) {}
+    /// Uploads a batch of already-SoA-packed meshes under a single render-queue submission.
+    fn upload_meshes_prepacked_batch(&self, meshes: Vec<(u64, owned::PrepackedMesh)>) {
+        for (handle, mesh) in meshes {
+            self.upload_mesh_prepacked(handle, mesh);
+        }
+    }
     fn upload_mesh_deformed(
         &self,
         _handle: u64,

@@ -1933,7 +1933,7 @@ fn clamp_to_screen_with_factor(
     size: [f32; 3],
 ) -> ([f32; 3], f32) {
     let extent = size[0].abs().max(size[1].abs());
-    if extent <= 0.0 {
+    if extent <= 0.0 || !(cfg.min_particle_size > 0.0 || cfg.max_particle_size > 0.0) {
         return (size, 1.0_f32);
     }
     let view = &cfg.view;
@@ -2880,7 +2880,11 @@ unsafe fn emit_quad_particle(
             };
             (o0, o1, piv)
         } else if planar {
-            let (ps, pc) = (-p.rotation[2]).sin_cos();
+            let (ps, pc) = if p.rotation[2] == 0.0 {
+                (0.0_f32, 1.0_f32)
+            } else {
+                (-p.rotation[2]).sin_cos()
+            };
             let eval_planar = |lx: f32, ly: f32| -> [f32; 3] {
                 let rx = (pc * lx - ps * ly) * qsize[0];
                 let ry = (ps * lx + pc * ly) * qsize[1];
@@ -2914,7 +2918,11 @@ unsafe fn emit_quad_particle(
         } else {
             let z_only = p.rotation[0] == 0.0 && p.rotation[1] == 0.0;
             let (zs, zc) = if z_only {
-                (-p.rotation[2]).sin_cos()
+                if p.rotation[2] == 0.0 {
+                    (0.0_f32, 1.0_f32)
+                } else {
+                    (-p.rotation[2]).sin_cos()
+                }
             } else {
                 (0.0, 1.0)
             };
@@ -5171,26 +5179,14 @@ impl NativeParticleMeshBuffer {
         if self.positions.len() < needed_verts {
             self.positions.resize(needed_verts, [0.0; 3]);
         }
-        if has_normals {
-            if self.normals.len() < needed_verts {
-                self.normals.resize(needed_verts, [0.0; 3]);
-            }
-        } else {
-            self.normals.clear();
+        if has_normals && self.normals.len() < needed_verts {
+            self.normals.resize(needed_verts, [0.0; 3]);
         }
-        if has_tangents {
-            if self.tangents.len() < needed_verts {
-                self.tangents.resize(needed_verts, [0.0; 4]);
-            }
-        } else {
-            self.tangents.clear();
+        if has_tangents && self.tangents.len() < needed_verts {
+            self.tangents.resize(needed_verts, [0.0; 4]);
         }
-        if has_colors {
-            if self.colors.len() < needed_verts {
-                self.colors.resize(needed_verts, [0; 4]);
-            }
-        } else {
-            self.colors.clear();
+        if has_colors && self.colors.len() < needed_verts {
+            self.colors.resize(needed_verts, [0; 4]);
         }
         let mut uv_ptrs = [std::ptr::null_mut(); 8];
         for ch in 0..8 {
@@ -5201,8 +5197,6 @@ impl NativeParticleMeshBuffer {
                 if needed_verts > 0 {
                     uv_ptrs[ch] = self.uvs[ch].as_mut_ptr();
                 }
-            } else {
-                self.uvs[ch].clear();
             }
         }
         if self.indices.len() < needed_indices {
@@ -5586,6 +5580,395 @@ extern "C" fn ffi_reset_buffers() {
             .unwrap_or_else(|e| e.into_inner());
         store.buffers.clear();
     })
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Batched Particle Geometry Build (cross-system fan-out across cores)
+// ---------------------------------------------------------------------------
+
+pub const BATCH_JOB_QUADS: u8 = 0;
+pub const BATCH_JOB_MESHES: u8 = 1;
+pub const BATCH_JOB_TRAILS: u8 = 2;
+
+/// Descriptor for one particle/mesh/trail geometry build inside a parallel camera batch.
+/// Mirrored in `managed/UnityEngine/Particles/ParticleMeshNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeParticleMeshBatchJob {
+    pub mesh_handle: u64,
+    pub particles: *const NativeParticle,
+    pub custom1: *const [f32; 4],
+    pub custom2: *const [f32; 4],
+    pub particle_count: u32,
+    pub custom1_len: u32,
+    pub custom2_len: u32,
+    pub needed_verts: u32,
+    pub needed_indices: u32,
+    pub cfg_index: u32,
+    pub curve_offset: u32,
+    pub curve_count: u32,
+    pub gradient_offset: u32,
+    pub gradient_count: u32,
+    pub sprite_rect_offset: u32,
+    pub sprite_rect_count: u32,
+    pub stream_offset: u32,
+    pub source_mesh_offset: u32,
+    pub source_mesh_count: u32,
+    pub trail_input_offset: u32,
+    pub trail_input_count: u32,
+    pub kind: u8,
+    pub uv_channel_mask: u8,
+    pub _pad0: u8,
+    pub _pad1: u8,
+}
+
+/// Request payload for building and packing a batch of visible particle/trail meshes in parallel.
+/// Mirrored in `managed/UnityEngine/Particles/ParticleMeshNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeParticleMeshBatchRequest {
+    pub struct_size: u32,
+    pub job_size: u32,
+    pub jobs: *const NativeParticleMeshBatchJob,
+    pub job_count: u32,
+    pub quad_cfg_count: u32,
+    pub quad_cfgs: *const NativeParticleBuildConfig,
+    pub trail_cfgs: *const NativeTrailBuildConfig,
+    pub trail_cfg_count: u32,
+    pub curve_count: u32,
+    pub curves: *const NativeCurve,
+    pub keys: *const NativeKeyframe,
+    pub key_count: u32,
+    pub gradient_count: u32,
+    pub gradients: *const NativeGradient,
+    pub color_keys: *const NativeGradientColorKey,
+    pub color_key_count: u32,
+    pub alpha_key_count: u32,
+    pub alpha_keys: *const NativeGradientAlphaKey,
+    pub sprite_rects: *const [f32; 4],
+    pub sprite_rect_count: u32,
+    pub stream_count: u32,
+    pub streams: *const u8,
+    pub source_meshes: *const NativeSourceMesh,
+    pub source_mesh_count: u32,
+    pub trail_input_count: u32,
+    pub trail_inputs: *const NativeTrailInput,
+    pub trail_points: *const [f32; 3],
+    pub trail_point_count: u32,
+    pub trail_time_count: u32,
+    pub trail_times: *const f32,
+    pub ribbon_widths: *const f32,
+    pub ribbon_colors: *const [u8; 4],
+    pub ribbon_elem_count: u32,
+    pub _pad: u32,
+    pub out_results: *mut NativeParticleMeshResult,
+    pub out_status: *mut u8,
+}
+
+thread_local! {
+    static WORKER_MESH_BUF: RefCell<NativeParticleMeshBuffer> = RefCell::new(NativeParticleMeshBuffer::new());
+    static BATCH_DISPATCH_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Builds every job in `req` into thread-local native staging buffers in parallel across
+/// `unbound-jobs`, invoking `pack_job` on the worker thread while vertex slices are hot in cache.
+///
+/// # Safety
+/// All non-null pointers in `req` and its `jobs` must remain valid and immutable (outputs disjoint
+/// and writable) for the duration of this synchronous call.
+pub unsafe fn build_batch_parallel<T: Send>(
+    req: &NativeParticleMeshBatchRequest,
+    pack_job: impl Fn(usize, u64, &NativeParticleMeshSnapshot<'_>) -> Option<T> + Sync,
+) -> Option<Vec<(u64, T)>> {
+    if req.struct_size as usize != std::mem::size_of::<NativeParticleMeshBatchRequest>()
+        || req.job_size as usize != std::mem::size_of::<NativeParticleMeshBatchJob>()
+    {
+        return None;
+    }
+    let job_count = req.job_count as usize;
+    if job_count == 0 {
+        return Some(Vec::new());
+    }
+    if req.jobs.is_null() || req.out_results.is_null() || req.out_status.is_null() {
+        return None;
+    }
+
+    #[derive(Clone, Copy)]
+    struct SyncReq(*const NativeParticleMeshBatchRequest);
+    impl SyncReq {
+        #[inline(always)]
+        fn get(self) -> *const NativeParticleMeshBatchRequest {
+            self.0
+        }
+    }
+    unsafe impl Send for SyncReq {}
+    unsafe impl Sync for SyncReq {}
+
+    struct SyncSlots<U>(*mut Option<(u64, U)>);
+    impl<U> Clone for SyncSlots<U> {
+        #[inline(always)]
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<U> Copy for SyncSlots<U> {}
+    impl<U> SyncSlots<U> {
+        #[inline(always)]
+        fn get(self) -> *mut Option<(u64, U)> {
+            self.0
+        }
+    }
+    unsafe impl<U: Send> Send for SyncSlots<U> {}
+    unsafe impl<U: Send> Sync for SyncSlots<U> {}
+
+    let jobs = unsafe { std::slice::from_raw_parts(req.jobs, job_count) };
+    let mut slots: Vec<Option<(u64, T)>> = Vec::with_capacity(job_count);
+    slots.resize_with(job_count, || None);
+
+    let sync_req = SyncReq(req as *const NativeParticleMeshBatchRequest);
+    let sync_slots = SyncSlots(slots.as_mut_ptr());
+    let pack_ref = &pack_job;
+
+    let run_one = |job_idx: usize| {
+        let req = unsafe { &*sync_req.get() };
+        let job = unsafe { &*req.jobs.add(job_idx) };
+        let mut res = NativeParticleMeshResult::default();
+        let mut ok: u32 = 0;
+
+        let packed = WORKER_MESH_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let (has_normals, has_tangents, has_colors, job_stream_count) = match job.kind {
+                BATCH_JOB_QUADS | BATCH_JOB_MESHES => {
+                    if req.quad_cfgs.is_null() || job.cfg_index >= req.quad_cfg_count {
+                        return None;
+                    }
+                    let cfg = unsafe { &*req.quad_cfgs.add(job.cfg_index as usize) };
+                    (
+                        (cfg.flags & BUILD_FLAG_STREAM_NORMALS) != 0,
+                        (cfg.flags & BUILD_FLAG_STREAM_TANGENTS) != 0,
+                        (cfg.flags & BUILD_FLAG_STREAM_COLORS) != 0,
+                        cfg.stream_count as u32,
+                    )
+                }
+                BATCH_JOB_TRAILS => {
+                    if req.trail_cfgs.is_null() || job.cfg_index >= req.trail_cfg_count {
+                        return None;
+                    }
+                    let cfg = unsafe { &*req.trail_cfgs.add(job.cfg_index as usize) };
+                    (
+                        (cfg.flags & TRAIL_FLAG_STREAM_NORMALS) != 0,
+                        (cfg.flags & TRAIL_FLAG_STREAM_TANGENTS) != 0,
+                        (cfg.flags & TRAIL_FLAG_STREAM_COLORS) != 0,
+                        cfg.stream_count as u32,
+                    )
+                }
+                _ => return None,
+            };
+
+            if job_stream_count > 0
+                && (req.streams.is_null()
+                    || job.stream_offset.saturating_add(job_stream_count) > req.stream_count)
+            {
+                return None;
+            }
+
+            let outputs = buf.prepare(
+                job.needed_verts as usize,
+                job.needed_indices as usize,
+                has_normals,
+                has_tangents,
+                has_colors,
+                job.uv_channel_mask,
+            );
+
+            let streams_ptr = if job_stream_count == 0 || req.streams.is_null() {
+                std::ptr::null()
+            } else {
+                unsafe { req.streams.add(job.stream_offset as usize) }
+            };
+
+            ok = match job.kind {
+                BATCH_JOB_QUADS => {
+                    if req.curves.is_null()
+                        || req.gradients.is_null()
+                        || job.curve_offset.saturating_add(job.curve_count) > req.curve_count
+                        || job.gradient_offset.saturating_add(job.gradient_count)
+                            > req.gradient_count
+                        || job.sprite_rect_offset.saturating_add(job.sprite_rect_count)
+                            > req.sprite_rect_count
+                    {
+                        0
+                    } else {
+                        let cfg_ptr = unsafe { req.quad_cfgs.add(job.cfg_index as usize) };
+                        let curves_ptr = unsafe { req.curves.add(job.curve_offset as usize) };
+                        let grads_ptr = unsafe { req.gradients.add(job.gradient_offset as usize) };
+                        let sprites_ptr =
+                            if req.sprite_rects.is_null() || job.sprite_rect_count == 0 {
+                                std::ptr::null()
+                            } else {
+                                unsafe { req.sprite_rects.add(job.sprite_rect_offset as usize) }
+                            };
+                        ffi_build_quads(
+                            job.particles,
+                            job.particle_count,
+                            cfg_ptr,
+                            curves_ptr,
+                            job.curve_count,
+                            req.keys,
+                            req.key_count,
+                            grads_ptr,
+                            job.gradient_count,
+                            req.color_keys,
+                            req.color_key_count,
+                            req.alpha_keys,
+                            req.alpha_key_count,
+                            sprites_ptr,
+                            job.sprite_rect_count,
+                            streams_ptr,
+                            job.custom1,
+                            job.custom1_len,
+                            job.custom2,
+                            job.custom2_len,
+                            &outputs,
+                            &mut res,
+                        )
+                    }
+                }
+                BATCH_JOB_MESHES => {
+                    if req.curves.is_null()
+                        || req.gradients.is_null()
+                        || req.source_meshes.is_null()
+                        || job.curve_offset.saturating_add(job.curve_count) > req.curve_count
+                        || job.gradient_offset.saturating_add(job.gradient_count)
+                            > req.gradient_count
+                        || job.sprite_rect_offset.saturating_add(job.sprite_rect_count)
+                            > req.sprite_rect_count
+                        || job.source_mesh_offset.saturating_add(job.source_mesh_count)
+                            > req.source_mesh_count
+                    {
+                        0
+                    } else {
+                        let cfg_ptr = unsafe { req.quad_cfgs.add(job.cfg_index as usize) };
+                        let curves_ptr = unsafe { req.curves.add(job.curve_offset as usize) };
+                        let grads_ptr = unsafe { req.gradients.add(job.gradient_offset as usize) };
+                        let sprites_ptr =
+                            if req.sprite_rects.is_null() || job.sprite_rect_count == 0 {
+                                std::ptr::null()
+                            } else {
+                                unsafe { req.sprite_rects.add(job.sprite_rect_offset as usize) }
+                            };
+                        let sm_ptr =
+                            unsafe { req.source_meshes.add(job.source_mesh_offset as usize) };
+                        ffi_build_meshes(
+                            job.particles,
+                            job.particle_count,
+                            cfg_ptr,
+                            curves_ptr,
+                            job.curve_count,
+                            req.keys,
+                            req.key_count,
+                            grads_ptr,
+                            job.gradient_count,
+                            req.color_keys,
+                            req.color_key_count,
+                            req.alpha_keys,
+                            req.alpha_key_count,
+                            sprites_ptr,
+                            job.sprite_rect_count,
+                            streams_ptr,
+                            job.custom1,
+                            job.custom1_len,
+                            job.custom2,
+                            job.custom2_len,
+                            sm_ptr,
+                            job.source_mesh_count,
+                            &outputs,
+                            &mut res,
+                        )
+                    }
+                }
+                BATCH_JOB_TRAILS => {
+                    if req.trail_inputs.is_null()
+                        || job.trail_input_offset.saturating_add(job.trail_input_count)
+                            > req.trail_input_count
+                    {
+                        0
+                    } else {
+                        let cfg_ptr = unsafe { req.trail_cfgs.add(job.cfg_index as usize) };
+                        let ti_ptr =
+                            unsafe { req.trail_inputs.add(job.trail_input_offset as usize) };
+                        ffi_build_trails(
+                            ti_ptr,
+                            job.trail_input_count,
+                            req.trail_points,
+                            req.trail_point_count,
+                            req.trail_times,
+                            req.trail_time_count,
+                            req.ribbon_widths,
+                            req.ribbon_colors,
+                            req.ribbon_elem_count,
+                            cfg_ptr,
+                            req.keys,
+                            req.key_count,
+                            req.color_keys,
+                            req.color_key_count,
+                            req.alpha_keys,
+                            req.alpha_key_count,
+                            streams_ptr,
+                            &outputs,
+                            &mut res,
+                        )
+                    }
+                }
+                _ => 0,
+            };
+
+            if ok == 0 {
+                return None;
+            }
+            buf.vertex_count = res.vertex_count as usize;
+            buf.index_count = res.index_count as usize;
+            if res.vertex_count > 0 && job.mesh_handle != 0 {
+                let snap = buf.snapshot();
+                pack_ref(job_idx, job.mesh_handle, &snap).map(|v| (job.mesh_handle, v))
+            } else {
+                None
+            }
+        });
+
+        unsafe {
+            *req.out_results.add(job_idx) = res;
+            *req.out_status.add(job_idx) = if ok != 0 { 1 } else { 0 };
+            if packed.is_some() {
+                *sync_slots.get().add(job_idx) = packed;
+            }
+        }
+    };
+
+    if job_count == 1 {
+        run_one(0);
+    } else {
+        // Schedule heaviest jobs (by needed vertex count) first so long mesh/trail jobs overlap
+        // cleanly with smaller quad jobs across worker cores.
+        BATCH_DISPATCH_ORDER.with(|cell| {
+            let mut order = cell.borrow_mut();
+            order.clear();
+            order.extend(0..job_count);
+            order.sort_unstable_by(|&a, &b| jobs[b].needed_verts.cmp(&jobs[a].needed_verts));
+            let order_slice = order.as_slice();
+            unbound_jobs::parallel_for(job_count, |dispatch_idx| {
+                run_one(order_slice[dispatch_idx]);
+            });
+        });
+    }
+
+    let mut uploads = Vec::with_capacity(job_count);
+    for slot in slots {
+        if let Some(item) = slot {
+            uploads.push(item);
+        }
+    }
+    Some(uploads)
 }
 
 #[cfg(test)]
@@ -6899,5 +7282,329 @@ mod tests {
                 [corner_uvs[v][0], corner_uvs[v][1], 0.25, 0.5]
             );
         }
+    }
+
+    #[test]
+    fn parallel_batch_matches_single_system_quads_and_trails() {
+        use crate::particles::CURVE_MODE_CONSTANT;
+        use std::mem::size_of;
+        assert_eq!(size_of::<NativeParticleMeshBatchJob>(), 104);
+
+        let particles: Vec<NativeParticle> = (0..16usize)
+            .map(|i| {
+                let mut p = sample_particle(i + 100);
+                p.position = [i as f32 * 0.5, (i % 4) as f32 * 0.25, -(i as f32)];
+                p.rotation = [0.0, 0.0, if i % 2 == 0 { 0.0 } else { 0.35 * i as f32 }];
+                p
+            })
+            .collect();
+
+        let curves = vec![NativeCurve::default(); MESH_CURVE_SLOTS * 2];
+        let gradients = vec![NativeGradient::default(); MESH_GRADIENT_SLOTS * 2];
+        let streams = [
+            STREAM_POSITION,
+            STREAM_NORMAL,
+            STREAM_COLOR,
+            STREAM_UV,
+            STREAM_POSITION,
+            STREAM_COLOR,
+            STREAM_UV,
+        ];
+
+        let cfg_quad = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_COLORS
+                | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_BILLBOARD,
+            sort_mode: SORT_MODE_DISTANCE,
+            stream_count: 4,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            min_particle_size: 0.0,
+            max_particle_size: 0.5,
+            normal_direction: 1.0,
+            view: default_view(),
+            ..Default::default()
+        };
+
+        let mut cfg_trail = NativeTrailBuildConfig {
+            flags: TRAIL_FLAG_MEASURED | TRAIL_FLAG_STREAM_COLORS | TRAIL_FLAG_FAST_DEFAULT_UV,
+            texture_mode: TRAIL_TEX_STRETCH,
+            stream_count: 3,
+            uv_channel_count: 1,
+            _pad0: 0,
+            to_world: identity_mat(),
+            trail_time: 1.0,
+            uniform_scale: 1.0,
+            maximum_size: 1.0,
+            texture_scale_x: 1.0,
+            _pad1: 0,
+            view: default_view(),
+            width_over_trail: NativeCurve {
+                mode: CURVE_MODE_CONSTANT,
+                scalar: 1.0,
+                ..Default::default()
+            },
+            color_over_trail: NativeGradient {
+                mode: GRADIENT_MODE_COLOR,
+                color_max: [1.0, 1.0, 1.0, 1.0],
+                ..Default::default()
+            },
+        };
+        let trail_pts = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.5, 0.0]];
+        let trail_times = [0.2_f32, 0.5, 0.8];
+        let trail_inputs = [NativeTrailInput {
+            head: [3.0, 1.0, 0.0],
+            width: 0.5,
+            color: [255, 200, 150, 255],
+            lifetime: 1.0,
+            head_time: 1.0,
+            width_random: 0.5,
+            color_random: 0.5,
+            point_offset: 0,
+            point_count: 3,
+            ribbon_offset: 0,
+            flags: 0,
+        }];
+
+        // Reference single-system quad build
+        let mut ref_quad_buf = NativeParticleMeshBuffer::new();
+        let ref_quad_out = ref_quad_buf.prepare(64, 96, true, false, true, 1);
+        let mut ref_quad_res = NativeParticleMeshResult::default();
+        assert_eq!(
+            ffi_build_quads(
+                particles.as_ptr(),
+                particles.len() as u32,
+                &cfg_quad,
+                curves.as_ptr(),
+                MESH_CURVE_SLOTS as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                MESH_GRADIENT_SLOTS as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                streams.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &ref_quad_out,
+                &mut ref_quad_res,
+            ),
+            1
+        );
+        ref_quad_buf.vertex_count = ref_quad_res.vertex_count as usize;
+        ref_quad_buf.index_count = ref_quad_res.index_count as usize;
+
+        // Reference single-system trail build
+        let mut ref_trail_buf = NativeParticleMeshBuffer::new();
+        let ref_trail_out = ref_trail_buf.prepare(8, 18, false, false, true, 1);
+        let mut ref_trail_res = NativeParticleMeshResult::default();
+        assert_eq!(
+            ffi_build_trails(
+                trail_inputs.as_ptr(),
+                1,
+                trail_pts.as_ptr(),
+                trail_pts.len() as u32,
+                trail_times.as_ptr(),
+                trail_times.len() as u32,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &mut cfg_trail,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                unsafe { streams.as_ptr().add(4) },
+                &ref_trail_out,
+                &mut ref_trail_res,
+            ),
+            1
+        );
+        ref_trail_buf.vertex_count = ref_trail_res.vertex_count as usize;
+        ref_trail_buf.index_count = ref_trail_res.index_count as usize;
+
+        // Parallel batch: 2 quad jobs + 1 trail job
+        let quad_cfgs = [cfg_quad, cfg_quad];
+        let trail_cfgs = [cfg_trail];
+        let jobs = [
+            NativeParticleMeshBatchJob {
+                mesh_handle: 101,
+                particles: particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: particles.len() as u32,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: 64,
+                needed_indices: 96,
+                cfg_index: 0,
+                curve_offset: 0,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: 0,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 0,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 1,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            NativeParticleMeshBatchJob {
+                mesh_handle: 102,
+                particles: std::ptr::null(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: 0,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: 8,
+                needed_indices: 18,
+                cfg_index: 0,
+                curve_offset: 0,
+                curve_count: 0,
+                gradient_offset: 0,
+                gradient_count: 0,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 4,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 1,
+                kind: BATCH_JOB_TRAILS,
+                uv_channel_mask: 1,
+                _pad0: 0,
+                _pad1: 0,
+            },
+            NativeParticleMeshBatchJob {
+                mesh_handle: 103,
+                particles: particles.as_ptr(),
+                custom1: std::ptr::null(),
+                custom2: std::ptr::null(),
+                particle_count: particles.len() as u32,
+                custom1_len: 0,
+                custom2_len: 0,
+                needed_verts: 64,
+                needed_indices: 96,
+                cfg_index: 1,
+                curve_offset: MESH_CURVE_SLOTS as u32,
+                curve_count: MESH_CURVE_SLOTS as u32,
+                gradient_offset: MESH_GRADIENT_SLOTS as u32,
+                gradient_count: MESH_GRADIENT_SLOTS as u32,
+                sprite_rect_offset: 0,
+                sprite_rect_count: 0,
+                stream_offset: 0,
+                source_mesh_offset: 0,
+                source_mesh_count: 0,
+                trail_input_offset: 0,
+                trail_input_count: 0,
+                kind: BATCH_JOB_QUADS,
+                uv_channel_mask: 1,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        ];
+        let mut out_results = [NativeParticleMeshResult::default(); 3];
+        let mut out_status = [0u8; 3];
+        let req = NativeParticleMeshBatchRequest {
+            struct_size: size_of::<NativeParticleMeshBatchRequest>() as u32,
+            job_size: size_of::<NativeParticleMeshBatchJob>() as u32,
+            jobs: jobs.as_ptr(),
+            job_count: jobs.len() as u32,
+            quad_cfg_count: quad_cfgs.len() as u32,
+            quad_cfgs: quad_cfgs.as_ptr(),
+            trail_cfgs: trail_cfgs.as_ptr(),
+            trail_cfg_count: trail_cfgs.len() as u32,
+            curve_count: curves.len() as u32,
+            curves: curves.as_ptr(),
+            keys: std::ptr::null(),
+            key_count: 0,
+            gradient_count: gradients.len() as u32,
+            gradients: gradients.as_ptr(),
+            color_keys: std::ptr::null(),
+            color_key_count: 0,
+            alpha_key_count: 0,
+            alpha_keys: std::ptr::null(),
+            sprite_rects: std::ptr::null(),
+            sprite_rect_count: 0,
+            stream_count: streams.len() as u32,
+            streams: streams.as_ptr(),
+            source_meshes: std::ptr::null(),
+            source_mesh_count: 0,
+            trail_input_count: trail_inputs.len() as u32,
+            trail_inputs: trail_inputs.as_ptr(),
+            trail_points: trail_pts.as_ptr(),
+            trail_point_count: trail_pts.len() as u32,
+            trail_time_count: trail_times.len() as u32,
+            trail_times: trail_times.as_ptr(),
+            ribbon_widths: std::ptr::null(),
+            ribbon_colors: std::ptr::null(),
+            ribbon_elem_count: 0,
+            _pad: 0,
+            out_results: out_results.as_mut_ptr(),
+            out_status: out_status.as_mut_ptr(),
+        };
+
+        let packed = unsafe {
+            build_batch_parallel(&req, |_, _, snap| {
+                Some((
+                    snap.positions.to_vec(),
+                    snap.normals.to_vec(),
+                    snap.colors.to_vec(),
+                    snap.uvs[0].to_vec(),
+                    snap.indices.to_vec(),
+                ))
+            })
+        }
+        .expect("batch build succeeded");
+
+        assert_eq!(out_status, [1, 1, 1]);
+        assert_eq!(packed.len(), 3);
+        assert_eq!(out_results[0].vertex_count, ref_quad_res.vertex_count);
+        assert_eq!(out_results[0].index_count, ref_quad_res.index_count);
+        assert_eq!(out_results[1].vertex_count, ref_trail_res.vertex_count);
+        assert_eq!(out_results[1].index_count, ref_trail_res.index_count);
+        assert_eq!(out_results[2].vertex_count, ref_quad_res.vertex_count);
+
+        let ref_q = ref_quad_buf.snapshot();
+        assert_eq!(packed[0].0, 101);
+        assert_eq!(packed[0].1.0, ref_q.positions);
+        assert_eq!(packed[0].1.1, ref_q.normals);
+        assert_eq!(packed[0].1.2, ref_q.colors);
+        assert_eq!(packed[0].1.3, ref_q.uvs[0]);
+        assert_eq!(packed[0].1.4, ref_q.indices);
+        assert_eq!(packed[2].0, 103);
+        assert_eq!(packed[2].1, packed[0].1);
+
+        let ref_t = ref_trail_buf.snapshot();
+        assert_eq!(packed[1].0, 102);
+        assert_eq!(packed[1].1.0, ref_t.positions);
+        assert_eq!(packed[1].1.2, ref_t.colors);
+        assert_eq!(packed[1].1.3, ref_t.uvs[0]);
+        assert_eq!(packed[1].1.4, ref_t.indices);
+
+        // Bad ABI struct size returns None cleanly.
+        let mut bad_req = req;
+        bad_req.struct_size = 0;
+        assert!(unsafe { build_batch_parallel(&bad_req, |_, _, _| Some(())) }.is_none());
     }
 }

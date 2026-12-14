@@ -906,6 +906,9 @@ impl UnityRenderer {
             | Upload::UploadMeshDeformed { handle, .. } => {
                 self.batch.pending_mesh_handles.contains(handle)
             }
+            Upload::UploadMeshPrepackedBatch(meshes) => meshes
+                .iter()
+                .any(|(handle, _)| self.batch.pending_mesh_handles.contains(handle)),
             Upload::UploadTexture(handle, _) | Upload::ReleaseTexture(handle) => {
                 self.texture_upload_needs_flush(*handle)
             }
@@ -1120,6 +1123,69 @@ impl UnityRenderer {
         self.gpu.queue.write_buffer(buf, offset, data);
     }
 
+    fn apply_prepacked_mesh(
+        &mut self,
+        handle: u64,
+        mut mesh: crate::protocol::owned::PrepackedMesh,
+    ) {
+        let old = self.resources.meshes.remove(&handle);
+        let (old_vertex, old_extra, old_index) = match old {
+            Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
+            None => (None, None, None),
+        };
+        let extra = mesh.extra_vertices.take().map(|e| {
+            self.write_mesh_buffer(
+                old_extra,
+                bytemuck::cast_slice(&e),
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                "unbound extra vertices",
+            )
+        });
+        let vertex = self.write_mesh_buffer(
+            old_vertex,
+            &mesh.vertex_bytes,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+            "unbound vertices",
+        );
+        let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
+            && old_index
+                .as_ref()
+                .is_some_and(|buffer| buffer.size() >= (mesh.indices.len() as u64 * 4).max(16));
+        self.invalidate_mesh_buffers(handle, keep_gpu_indices);
+        let index = if keep_gpu_indices {
+            old_index.unwrap()
+        } else {
+            self.write_mesh_buffer(
+                old_index,
+                bytemuck::cast_slice(&mesh.indices),
+                wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+                "unbound indices",
+            )
+        };
+        let submeshes = vec![resources::SubMesh {
+            start: 0,
+            count: mesh.index_count,
+            quad_start: 0,
+            quad_count: 0,
+            base_vertex: 0,
+            topology: resources::Topology::Triangles,
+        }];
+        let sections = mesh.sections;
+        let all_positions_zero = mesh.all_positions_zero;
+        crate::protocol::owned::recycle_prepacked_mesh(mesh);
+        self.resources.meshes.insert(
+            handle,
+            GpuMesh {
+                vertex,
+                sections,
+                extra,
+                index,
+                submeshes,
+                all_positions_zero,
+            },
+        );
+    }
+
     pub(super) fn apply_inner(&mut self, upload: Upload) {
         let device = self.gpu.device.clone();
         match upload {
@@ -1242,63 +1308,13 @@ impl UnityRenderer {
                     },
                 );
             }
-            Upload::UploadMeshPrepacked(handle, mut mesh) => {
-                let old = self.resources.meshes.remove(&handle);
-                let (old_vertex, old_extra, old_index) = match old {
-                    Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
-                    None => (None, None, None),
-                };
-                let extra = mesh.extra_vertices.take().map(|e| {
-                    self.write_mesh_buffer(
-                        old_extra,
-                        bytemuck::cast_slice(&e),
-                        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-                        "unbound extra vertices",
-                    )
-                });
-                let vertex = self.write_mesh_buffer(
-                    old_vertex,
-                    &mesh.vertex_bytes,
-                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-                    "unbound vertices",
-                );
-                let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
-                    && old_index.as_ref().is_some_and(|buffer| {
-                        buffer.size() >= (mesh.indices.len() as u64 * 4).max(16)
-                    });
-                self.invalidate_mesh_buffers(handle, keep_gpu_indices);
-                let index = if keep_gpu_indices {
-                    old_index.unwrap()
-                } else {
-                    self.write_mesh_buffer(
-                        old_index,
-                        bytemuck::cast_slice(&mesh.indices),
-                        wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
-                        "unbound indices",
-                    )
-                };
-                let submeshes = vec![resources::SubMesh {
-                    start: 0,
-                    count: mesh.index_count,
-                    quad_start: 0,
-                    quad_count: 0,
-                    base_vertex: 0,
-                    topology: resources::Topology::Triangles,
-                }];
-                let sections = mesh.sections;
-                let all_positions_zero = mesh.all_positions_zero;
-                crate::protocol::owned::recycle_prepacked_mesh(mesh);
-                self.resources.meshes.insert(
-                    handle,
-                    GpuMesh {
-                        vertex,
-                        sections,
-                        extra,
-                        index,
-                        submeshes,
-                        all_positions_zero,
-                    },
-                );
+            Upload::UploadMeshPrepacked(handle, mesh) => {
+                self.apply_prepacked_mesh(handle, mesh);
+            }
+            Upload::UploadMeshPrepackedBatch(meshes) => {
+                for (handle, mesh) in meshes {
+                    self.apply_prepacked_mesh(handle, mesh);
+                }
             }
             Upload::ReleaseMesh(handle) => {
                 self.resources.meshes.remove(&handle);

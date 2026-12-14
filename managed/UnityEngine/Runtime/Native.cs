@@ -950,6 +950,17 @@ namespace Unbound.Runtime
 
         internal static bool HasUploadParticleMeshNative => s_Ready && s_Api.UploadMesh != null;
 
+        internal static bool HasBuildAndUploadParticleMeshesBatch =>
+            s_Ready && s_Api.BuildAndUploadParticleMeshesBatch != null;
+
+        internal static bool BuildAndUploadParticleMeshesBatch(in NativeParticleMeshBatchRequest req)
+        {
+            var fn = s_Api.BuildAndUploadParticleMeshesBatch;
+            if (!s_Ready || fn == null) return false;
+            var copy = req;
+            return fn(&copy) != 0;
+        }
+
         internal static void UploadParticleMeshNative(ulong handle, ulong particleBufferId)
         {
             var fn = s_Api.UploadMesh;

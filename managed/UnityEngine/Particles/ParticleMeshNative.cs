@@ -195,6 +195,85 @@ namespace Unbound.Runtime
         internal NativeParticleGradient ColorOverTrail;
     }
 
+    /// <summary>Per-system job descriptor mirroring <c>NativeParticleMeshBatchJob</c> in
+    /// <c>crates/unbound-world/src/particle_mesh.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeParticleMeshBatchJob
+    {
+        internal const byte KindQuads = 0;
+        internal const byte KindMeshes = 1;
+        internal const byte KindTrails = 2;
+
+        internal ulong MeshHandle;
+        internal ParticleSystem.Particle* Particles;
+        internal Vector4* Custom1;
+        internal Vector4* Custom2;
+        internal uint ParticleCount;
+        internal uint Custom1Len;
+        internal uint Custom2Len;
+        internal uint NeededVerts;
+        internal uint NeededIndices;
+        internal uint CfgIndex;
+        internal uint CurveOffset;
+        internal uint CurveCount;
+        internal uint GradientOffset;
+        internal uint GradientCount;
+        internal uint SpriteRectOffset;
+        internal uint SpriteRectCount;
+        internal uint StreamOffset;
+        internal uint SourceMeshOffset;
+        internal uint SourceMeshCount;
+        internal uint TrailInputOffset;
+        internal uint TrailInputCount;
+        internal byte Kind;
+        internal byte UvChannelMask;
+        internal byte Pad0;
+        internal byte Pad1;
+    }
+
+    /// <summary>Parallel camera batch request mirroring <c>NativeParticleMeshBatchRequest</c> in
+    /// <c>crates/unbound-world/src/particle_mesh.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeParticleMeshBatchRequest
+    {
+        internal uint StructSize;
+        internal uint JobSize;
+        internal NativeParticleMeshBatchJob* Jobs;
+        internal uint JobCount;
+        internal uint QuadCfgCount;
+        internal NativeParticleBuildConfig* QuadCfgs;
+        internal NativeTrailBuildConfig* TrailCfgs;
+        internal uint TrailCfgCount;
+        internal uint CurveCount;
+        internal NativeParticleCurve* Curves;
+        internal NativeParticleKeyframe* Keys;
+        internal uint KeyCount;
+        internal uint GradientCount;
+        internal NativeParticleGradient* Gradients;
+        internal GradientColorKey* ColorKeys;
+        internal uint ColorKeyCount;
+        internal uint AlphaKeyCount;
+        internal GradientAlphaKey* AlphaKeys;
+        internal Vector4* SpriteRects;
+        internal uint SpriteRectCount;
+        internal uint StreamCount;
+        internal byte* Streams;
+        internal NativeSourceMesh* SourceMeshes;
+        internal uint SourceMeshCount;
+        internal uint TrailInputCount;
+        internal NativeTrailInput* TrailInputs;
+        internal Vector3* TrailPoints;
+        internal uint TrailPointCount;
+        internal uint TrailTimeCount;
+        internal float* TrailTimes;
+        internal float* RibbonWidths;
+        internal Color32* RibbonColors;
+        internal uint RibbonElemCount;
+        internal uint Pad;
+        internal NativeParticleMeshResult* OutResults;
+        internal byte* OutStatus;
+    }
+
     /// <summary>Native particle mesh/sort/trail C function table (<c>crates/unbound-world/src/particle_mesh.rs</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleMeshApi
@@ -809,7 +888,7 @@ namespace Unbound.Runtime
             return total;
         }
 
-        static void FlattenTriangleIndices(Mesh mesh, int[] dst, ref int dstOffset)
+        internal static void FlattenTriangleIndices(Mesh mesh, int[] dst, ref int dstOffset)
         {
             var subs = mesh.m_SubMeshes;
             for (int i = 0; i < subs.Count; i++)

@@ -146,7 +146,9 @@ use std::ffi::c_void;
 /// transfers for block textures, baked GI, and CPU light transport.
 /// 121: lock-free asynchronous shader compilation configuration & telemetry.
 /// 122: `editor_flags` at offset 148 of `FrameInput` (Play Mode Scene View input routing).
-pub const NATIVE_API_VERSION: u32 = 122;
+/// 123: `build_and_upload_particle_meshes_batch` for parallel batched particle/mesh/trail
+/// geometry build, worker-thread SoA prepacking, and single-submission render-queue upload.
+pub const NATIVE_API_VERSION: u32 = 123;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -579,6 +581,11 @@ pub struct NativeApi {
     pub async_shader_compilation_set: extern "C" fn(i32),
     /// Returns the number of shader variants / graphics pipelines currently compiling in flight.
     pub async_shader_pending_count: extern "C" fn() -> u32,
+    // Version 123: parallel batched particle geometry build + SoA prepack + batched upload.
+    /// (`*const NativeParticleMeshBatchRequest`): builds and uploads all queued visible
+    /// particle/mesh/trail geometries across `unbound-jobs` workers; returns 1 on success, 0 if
+    /// invalid request/ABI mismatch.
+    pub build_and_upload_particle_meshes_batch: extern "C" fn(*const c_void) -> u32,
 }
 
 pub fn api() -> NativeApi {
@@ -680,6 +687,7 @@ pub fn api() -> NativeApi {
         async_shader_compilation_get,
         async_shader_compilation_set,
         async_shader_pending_count,
+        build_and_upload_particle_meshes_batch,
     }
 }
 
@@ -2055,6 +2063,77 @@ extern "C" fn upload_mesh(handle: u64, mesh: *const MeshPacket) {
     })
 }
 
+fn snapshot_to_owned_mesh(
+    snap: &unbound_world::particle_mesh::NativeParticleMeshSnapshot<'_>,
+) -> owned::Mesh {
+    const INV_255: f32 = 1.0 / 255.0;
+    let positions: Vec<Vector3> = snap
+        .positions
+        .iter()
+        .map(|p| Vector3 {
+            x: p[0],
+            y: p[1],
+            z: p[2],
+        })
+        .collect();
+    let normals: Vec<Vector3> = snap
+        .normals
+        .iter()
+        .map(|n| Vector3 {
+            x: n[0],
+            y: n[1],
+            z: n[2],
+        })
+        .collect();
+    let tangents: Vec<Vector4> = snap
+        .tangents
+        .iter()
+        .map(|t| Vector4 {
+            x: t[0],
+            y: t[1],
+            z: t[2],
+            w: t[3],
+        })
+        .collect();
+    let colors: Vec<Vector4> = snap
+        .colors
+        .iter()
+        .map(|c| Vector4 {
+            x: c[0] as f32 * INV_255,
+            y: c[1] as f32 * INV_255,
+            z: c[2] as f32 * INV_255,
+            w: c[3] as f32 * INV_255,
+        })
+        .collect();
+    let uv: [Vec<Vector4>; 8] = std::array::from_fn(|ch| {
+        snap.uvs[ch]
+            .iter()
+            .map(|u| Vector4 {
+                x: u[0],
+                y: u[1],
+                z: u[2],
+                w: u[3],
+            })
+            .collect()
+    });
+    let indices: Vec<u32> = snap.indices.iter().map(|&i| i as u32).collect();
+    let submeshes = vec![SubMeshPacket {
+        index_start: 0,
+        index_count: snap.index_count as i32,
+        topology: 0,
+        base_vertex: 0,
+    }];
+    owned::Mesh {
+        positions,
+        normals,
+        tangents,
+        colors,
+        uv,
+        indices,
+        submeshes,
+    }
+}
+
 fn upload_particle_mesh_native_inner(handle: u64, buffer_id: u64) {
     if handle == 0 || buffer_id == 0 {
         return;
@@ -2080,77 +2159,62 @@ fn upload_particle_mesh_native_inner(handle: u64, buffer_id: u64) {
         }
         return;
     }
-    let mesh = unbound_world::particle_mesh::with_native_mesh(buffer_id, |snap| {
-        const INV_255: f32 = 1.0 / 255.0;
-        let positions: Vec<Vector3> = snap
-            .positions
-            .iter()
-            .map(|p| Vector3 {
-                x: p[0],
-                y: p[1],
-                z: p[2],
-            })
-            .collect();
-        let normals: Vec<Vector3> = snap
-            .normals
-            .iter()
-            .map(|n| Vector3 {
-                x: n[0],
-                y: n[1],
-                z: n[2],
-            })
-            .collect();
-        let tangents: Vec<Vector4> = snap
-            .tangents
-            .iter()
-            .map(|t| Vector4 {
-                x: t[0],
-                y: t[1],
-                z: t[2],
-                w: t[3],
-            })
-            .collect();
-        let colors: Vec<Vector4> = snap
-            .colors
-            .iter()
-            .map(|c| Vector4 {
-                x: c[0] as f32 * INV_255,
-                y: c[1] as f32 * INV_255,
-                z: c[2] as f32 * INV_255,
-                w: c[3] as f32 * INV_255,
-            })
-            .collect();
-        let uv: [Vec<Vector4>; 8] = std::array::from_fn(|ch| {
-            snap.uvs[ch]
-                .iter()
-                .map(|u| Vector4 {
-                    x: u[0],
-                    y: u[1],
-                    z: u[2],
-                    w: u[3],
-                })
-                .collect()
-        });
-        let indices: Vec<u32> = snap.indices.iter().map(|&i| i as u32).collect();
-        let submeshes = vec![SubMeshPacket {
-            index_start: 0,
-            index_count: snap.index_count as i32,
-            topology: 0,
-            base_vertex: 0,
-        }];
-        owned::Mesh {
-            positions,
-            normals,
-            tangents,
-            colors,
-            uv,
-            indices,
-            submeshes,
-        }
-    });
+    let mesh = unbound_world::particle_mesh::with_native_mesh(buffer_id, snapshot_to_owned_mesh);
     if let Some(mesh) = mesh {
         backend.upload_mesh(handle, mesh);
     }
+}
+
+extern "C" fn build_and_upload_particle_meshes_batch(request: *const c_void) -> u32 {
+    ffi_guard!("build_and_upload_particle_meshes_batch", 0, {
+        if request.is_null() {
+            return 0;
+        }
+        let req = unsafe {
+            &*(request as *const unbound_world::particle_mesh::NativeParticleMeshBatchRequest)
+        };
+        let backend = state::backend();
+        if backend.is_null() {
+            let ok = unsafe {
+                unbound_world::particle_mesh::build_batch_parallel(req, |_, _, _| None::<()>)
+            };
+            return u32::from(ok.is_some());
+        }
+        if backend.supports_prepacked_mesh() {
+            let uploads = unsafe {
+                unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
+                    Some(owned::pack_particle_mesh_soa(
+                        snap.positions,
+                        snap.normals,
+                        snap.tangents,
+                        snap.colors,
+                        snap.uvs,
+                        snap.indices,
+                        snap.index_count,
+                    ))
+                })
+            };
+            let Some(uploads) = uploads else {
+                return 0;
+            };
+            if !uploads.is_empty() {
+                backend.upload_meshes_prepacked_batch(uploads);
+            }
+            return 1;
+        }
+        let uploads = unsafe {
+            unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
+                Some(snapshot_to_owned_mesh(snap))
+            })
+        };
+        let Some(uploads) = uploads else {
+            return 0;
+        };
+        for (handle, mesh) in uploads {
+            backend.upload_mesh(handle, mesh);
+        }
+        1
+    })
 }
 
 fn upload_mesh_deformed_native_inner(handle: u64, skin_output_id: u64) {

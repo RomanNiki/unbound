@@ -75,6 +75,17 @@ fn upload_staging_bytes(upload: &Upload) -> usize {
                 e.len()
                     .saturating_mul(size_of::<crate::protocol::ExtraVertex>())
             })),
+        Upload::UploadMeshPrepackedBatch(meshes) => meshes.iter().fold(0usize, |acc, (_, m)| {
+            acc.saturating_add(
+                m.vertex_bytes
+                    .len()
+                    .saturating_add(m.indices.len().saturating_mul(4))
+                    .saturating_add(m.extra_vertices.as_ref().map_or(0, |e| {
+                        e.len()
+                            .saturating_mul(size_of::<crate::protocol::ExtraVertex>())
+                    })),
+            )
+        }),
         Upload::UploadMeshDeformed {
             positions,
             normals,
@@ -1344,6 +1355,12 @@ impl RenderBackend for GpuBackend {
 
     fn upload_mesh_prepacked(&self, handle: u64, mesh: owned::PrepackedMesh) {
         self.0.upload(Upload::UploadMeshPrepacked(handle, mesh));
+    }
+
+    fn upload_meshes_prepacked_batch(&self, meshes: Vec<(u64, owned::PrepackedMesh)>) {
+        if !meshes.is_empty() {
+            self.0.upload(Upload::UploadMeshPrepackedBatch(meshes));
+        }
     }
 
     fn upload_mesh_deformed(
