@@ -527,7 +527,7 @@ fn outside_buffer(outside: &mut Outside) -> Option<&Retained<CommandBuffer>> {
 
 /// Commits what plugins encoded outside callbacks, if they asked for a command buffer; the
 /// Editor's encoder over the screen is there again after it.
-pub(super) fn commit_outside() {
+pub fn commit_outside() {
     let mut outside = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
     outside.current.close();
     outside.current = Current::SCREEN;

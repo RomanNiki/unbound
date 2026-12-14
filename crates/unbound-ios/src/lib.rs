@@ -10,8 +10,6 @@ pub mod bundles;
 pub mod managed;
 pub mod manifest;
 pub mod messages;
-#[cfg(target_os = "ios")]
-pub mod metal_plugin;
 pub mod plugins;
 pub mod resources;
 pub mod unified_render;
@@ -532,6 +530,13 @@ pub extern "C" fn unbound_ios_update_display_metrics_from_insets(
         orientation,
         low_power_mode,
     );
+}
+
+/// Returns the monotonically increasing iOS display-metrics version so managed `Screen` skips
+/// redundant `display-info` RPC calls on steady-state frames.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_display_version() -> u64 {
+    managed::display_version()
 }
 
 /// Updates the active iOS touch snapshot from `UnityMetalView`.

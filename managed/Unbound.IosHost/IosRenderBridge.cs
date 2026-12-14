@@ -4,7 +4,7 @@ using Unbound.Runtime;
 namespace Unbound.IosHost
 {
     /// <summary>
-    /// Populates the 12 unified <see cref="NativeApi"/> rendering function pointers backed by
+    /// Populates the 15 unified <see cref="NativeApi"/> rendering function pointers backed by
     /// <c>crates/unbound-ios/src/unified_render.rs</c> (shared <c>unbound-render</c> Metal
     /// <c>UnityRenderer</c> + <c>CommandStream</c> with host-precompiled <c>shaders.ushader</c>).
     /// </summary>

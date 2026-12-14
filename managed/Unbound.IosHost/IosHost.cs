@@ -223,6 +223,9 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern void unbound_ios_set_target_frame_rate(int fps);
 
+        [DllImport("__Internal")]
+        static extern ulong unbound_ios_display_version();
+
         static bool s_Booted;
         static string s_DataDir = "";
         static readonly Rect[] s_CutoutScratch = new Rect[4];
@@ -236,6 +239,7 @@ namespace Unbound.IosHost
         static int s_LastCutoutCount = -1;
         static int s_LastLowPowerMode = -1;
         static int s_LastTargetFrameRate = int.MinValue;
+        static ulong s_LastDisplayVersion;
 
         [UnmanagedCallersOnly]
         static void ForwardLog(int level, byte* utf8, int length) =>
@@ -403,6 +407,8 @@ namespace Unbound.IosHost
                     CacheDisplayMetrics(w, h, metrics->ScreenDpi > 0f ? metrics->ScreenDpi : 326f, safeArea, metrics->ScreenOrientation, bootCutoutCount);
                     s_LastLowPowerMode = metrics->LowPowerMode != 0 ? 1 : 0;
                 }
+                s_LastDisplayVersion = unbound_ios_display_version();
+                Screen.UpdateDisplayVersion(s_LastDisplayVersion);
 
                 // Populate SystemInfo Metal GPU identity from the attached wgpu adapter before scripts run.
                 ConfigureMetalGpuIdentity();
@@ -496,6 +502,12 @@ namespace Unbound.IosHost
                             new ReadOnlySpan<Rect>(s_CutoutScratch, 0, cutoutCount),
                             (ScreenOrientation)frame->ScreenOrientation);
                         CacheDisplayMetrics(w, h, dpi, safeArea, frame->ScreenOrientation, cutoutCount);
+                    }
+                    ulong displayVersion = unbound_ios_display_version();
+                    if (displayVersion != s_LastDisplayVersion)
+                    {
+                        s_LastDisplayVersion = displayVersion;
+                        Screen.UpdateDisplayVersion(displayVersion);
                     }
                     int lowPower = frame->LowPowerMode != 0 ? 1 : 0;
                     if (lowPower != s_LastLowPowerMode)
@@ -765,7 +777,9 @@ namespace Unbound.IosHost
                 string version = root.TryGetProperty("version", out var ver) ? ver.GetString() : "Metal";
                 int vendorId = root.TryGetProperty("vendorId", out var vid) ? (int)vid.GetUInt32() : 0;
                 int deviceId = root.TryGetProperty("deviceId", out var did) ? (int)did.GetUInt32() : 0;
-                int memoryMb = root.TryGetProperty("memoryMb", out var mem) ? (int)mem.GetUInt32() : 2048;
+                int memoryMb = root.TryGetProperty("memoryMb", out var mem)
+                    ? (int)Math.Min(mem.GetUInt64(), (ulong)int.MaxValue)
+                    : 2048;
                 MachineIdentity.SetIosGpu(name, vendor, version, vendorId, deviceId, memoryMb);
             }
             catch
