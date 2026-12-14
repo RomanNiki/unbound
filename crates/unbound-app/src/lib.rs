@@ -754,6 +754,42 @@ struct App {
     error: Option<anyhow::Error>,
 }
 
+/// Typical X11 window-manager decoration margins in logical pixels (e.g. GNOME/Mutter titlebar is
+/// ~37px, KDE Breeze ~36-44px). When a requested non-overlay player window fits inside
+/// `_NET_WORKAREA` without decorations, yet adding decorations would overflow the work area,
+/// X11/XWayland window managers clamp the resizable client area down (e.g. `540x960` -> `540x923`
+/// on a `1920x1080` GNOME desktop whose work area is `1920x960`). Dropping server-side decorations
+/// preserves the exact requested client pixel dimensions inside the visible work area.
+#[cfg(any(target_os = "linux", test))]
+const X11_DECORATION_HEIGHT_RESERVE_LOGICAL: f64 = 48.0;
+#[cfg(any(target_os = "linux", test))]
+const X11_DECORATION_WIDTH_RESERVE_LOGICAL: f64 = 16.0;
+
+#[cfg(any(target_os = "linux", test))]
+fn x11_window_needs_borderless(
+    requested_width: u32,
+    requested_height: u32,
+    work_area: [i32; 4],
+    scale_factor: f64,
+) -> bool {
+    let work_w = work_area[2].max(0) as u32;
+    let work_h = work_area[3].max(0) as u32;
+    if work_w == 0 || work_h == 0 {
+        return false;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let width_reserve = (X11_DECORATION_WIDTH_RESERVE_LOGICAL * scale).ceil() as u32;
+    let height_reserve = (X11_DECORATION_HEIGHT_RESERVE_LOGICAL * scale).ceil() as u32;
+    let fits_undecorated = requested_width <= work_w && requested_height <= work_h;
+    let overflows_decorated = requested_width.saturating_add(width_reserve) > work_w
+        || requested_height.saturating_add(height_reserve) > work_h;
+    fits_undecorated && overflows_decorated
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.exiting || self.window.is_some() {
@@ -771,12 +807,30 @@ impl ApplicationHandler for App {
             render::device::backends(unbound_runtime::graphics_device::get()) == wgpu::Backends::GL;
         // Any size the run asks for (`--size`, `Screen.SetResolution`): keep the minimum size
         // constraint at 1x1 so X11 size hints never clamp small windows up.
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(self.settings.title.as_str())
             .with_inner_size(PhysicalSize::new(requested_width, requested_height))
             .with_min_inner_size(LogicalSize::new(1.0, 1.0))
             .with_resizable(true)
             .with_transparent(transparent);
+        #[cfg(target_os = "linux")]
+        if self.overlay.is_none()
+            && host_ime::is_x11_session()
+            && let Ok(display) = host_display::snapshot(None, host_display::WindowView::default())
+        {
+            let scale = event_loop
+                .primary_monitor()
+                .map(|m| m.scale_factor())
+                .unwrap_or(1.0);
+            if x11_window_needs_borderless(
+                requested_width,
+                requested_height,
+                display.work_area,
+                scale,
+            ) {
+                attrs = attrs.with_decorations(false);
+            }
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(error) => {
@@ -3509,5 +3563,64 @@ mod warp_cursor_tests {
                 "warm headless run must reload persisted Metal PSO shards (got {loaded})"
             );
         }
+    }
+
+    #[test]
+    fn x11_borderless_avoids_workarea_decoration_clamp_without_affecting_normal_windows() {
+        let gnome_1080p_workarea = [0, 32, 1920, 960];
+        // Portrait 540x960 fits in 1920x960 undecorated, but a decorated titlebar would exceed
+        // 960px and be clamped by the WM (e.g. to 540x923).
+        assert!(x11_window_needs_borderless(
+            540,
+            960,
+            gnome_1080p_workarea,
+            1.0
+        ));
+        // Landscape 1280x720 and 960x540 fit comfortably with decorations: keep titlebar.
+        assert!(!x11_window_needs_borderless(
+            1280,
+            720,
+            gnome_1080p_workarea,
+            1.0
+        ));
+        assert!(!x11_window_needs_borderless(
+            960,
+            540,
+            gnome_1080p_workarea,
+            1.0
+        ));
+        // Exact boundary: 960 - 48 = 912 fits with decorations; 913 triggers borderless.
+        assert!(!x11_window_needs_borderless(
+            540,
+            912,
+            gnome_1080p_workarea,
+            1.0
+        ));
+        assert!(x11_window_needs_borderless(
+            540,
+            913,
+            gnome_1080p_workarea,
+            1.0
+        ));
+        // HiDPI 2x scales the decoration margin (96px vertical): 1920 - 96 = 1824.
+        let hidpi_workarea = [0, 64, 3840, 1920];
+        assert!(!x11_window_needs_borderless(540, 1824, hidpi_workarea, 2.0));
+        assert!(x11_window_needs_borderless(540, 1825, hidpi_workarea, 2.0));
+        // Control: requested size exceeding work area entirely cannot be rescued by dropping
+        // decorations alone.
+        assert!(!x11_window_needs_borderless(
+            540,
+            1080,
+            gnome_1080p_workarea,
+            1.0
+        ));
+        // Control: empty or negative work area never forces borderless.
+        assert!(!x11_window_needs_borderless(540, 960, [0, 0, 0, 0], 1.0));
+        assert!(!x11_window_needs_borderless(
+            540,
+            960,
+            [0, 0, -1, 960],
+            f64::NAN
+        ));
     }
 }
