@@ -108,7 +108,7 @@ pub unsafe fn upload_mesh(backend: &GpuBackend, handle: u64, mesh: *const MeshPa
 }
 
 pub fn release_mesh(backend: &GpuBackend, handle: u64) {
-    backend.release_mesh(handle);
+    crate::protocol::release_mesh_packet(backend, handle);
 }
 
 /// Uploads a texture packet to `backend`.

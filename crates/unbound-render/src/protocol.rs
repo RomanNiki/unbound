@@ -884,6 +884,24 @@ pub mod owned {
         }
     }
 
+    /// Allocates a [`PrepackedMesh`] backed by pooled power-of-two vertex and index buffers
+    /// sized for `vertices` and `index_count`. Callers populate `vertex_bytes` (in 4-section SoA
+    /// layout matching [`super::VertexSections::of`]) and `indices`, then set
+    /// `all_positions_zero` before passing to `RenderBackend::upload_mesh_prepacked`.
+    pub fn alloc_prepacked_mesh(vertices: u32, index_count: u32) -> PrepackedMesh {
+        let sections = super::VertexSections::of(vertices);
+        let vertex_bytes = take_prepacked_vertex_buf(sections.total_bytes as usize);
+        let indices = take_prepacked_index_buf(index_count as usize);
+        PrepackedMesh {
+            vertex_bytes,
+            sections,
+            extra_vertices: None,
+            indices,
+            index_count,
+            all_positions_zero: true,
+        }
+    }
+
     /// Packs raw native particle/trail mesh slices straight into the renderer's 4-section SoA
     /// vertex layout (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`), matching
     /// `resources::build_mesh_soa` byte-for-byte.
@@ -1393,6 +1411,7 @@ pub unsafe fn upload_mesh_packet<B: RenderBackend + ?Sized>(
         } else {
             unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
         };
+        update_sprite_cache_deformed(handle, &positions, &normals, &tangents);
         backend.upload_mesh_deformed(handle, positions, normals, tangents);
         return;
     }
@@ -1405,11 +1424,90 @@ pub unsafe fn upload_mesh_packet<B: RenderBackend + ?Sized>(
     if packet.submesh_count == MESH_PACKET_PARTICLE_NATIVE {
         let buffer_id =
             (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
+        if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+            cache.remove_mesh(handle);
+        }
         upload_particle_mesh_native(backend, handle, buffer_id);
         return;
     }
     let owned_mesh = unsafe { owned::Mesh::from_packet(packet) };
+    cache_owned_mesh_for_sprite_batch(handle, &owned_mesh);
     backend.upload_mesh(handle, owned_mesh);
+}
+
+/// Releases a GPU mesh handle from `backend` and removes its CPU sprite-batch cache entry.
+pub fn release_mesh_packet<B: RenderBackend + ?Sized>(backend: &B, handle: u64) {
+    if let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() {
+        cache.remove_mesh(handle);
+    }
+    backend.release_mesh(handle);
+}
+
+#[inline]
+fn as_vec3_slice(src: &[Vector3]) -> &[[f32; 3]] {
+    const _: () = assert!(std::mem::size_of::<Vector3>() == std::mem::size_of::<[f32; 3]>());
+    const _: () = assert!(std::mem::align_of::<Vector3>() == std::mem::align_of::<[f32; 3]>());
+    // SAFETY: `Vector3` is `#[repr(C)] { x: f32, y: f32, z: f32 }`, layout-identical to `[f32; 3]`.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<[f32; 3]>(), src.len()) }
+}
+
+#[inline]
+fn as_vec4_slice(src: &[Vector4]) -> &[[f32; 4]] {
+    const _: () = assert!(std::mem::size_of::<Vector4>() == std::mem::size_of::<[f32; 4]>());
+    const _: () = assert!(std::mem::align_of::<Vector4>() == std::mem::align_of::<[f32; 4]>());
+    // SAFETY: `Vector4` is `#[repr(C)] { x: f32, y: f32, z: f32, w: f32 }`, layout-identical to `[f32; 4]`.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<[f32; 4]>(), src.len()) }
+}
+
+fn cache_owned_mesh_for_sprite_batch(handle: u64, mesh: &owned::Mesh) {
+    let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() else {
+        return;
+    };
+    let (single_tri, indices_slice) = if mesh.submeshes.is_empty() {
+        (true, mesh.indices.as_slice())
+    } else if mesh.submeshes.len() == 1 {
+        let sm = &mesh.submeshes[0];
+        let start = sm.index_start.max(0) as usize;
+        let end = start
+            .saturating_add(sm.index_count.max(0) as usize)
+            .min(mesh.indices.len());
+        let ok = sm.topology == 0 && sm.base_vertex == 0 && start < end;
+        (ok, if ok { &mesh.indices[start..end] } else { &[] })
+    } else {
+        (false, &[][..])
+    };
+    let has_extra_uvs = mesh.uv[4..].iter().any(|u| !u.is_empty());
+    cache.cache_mesh(
+        handle,
+        as_vec3_slice(&mesh.positions),
+        as_vec3_slice(&mesh.normals),
+        as_vec4_slice(&mesh.tangents),
+        as_vec4_slice(&mesh.colors),
+        as_vec4_slice(&mesh.uv[0]),
+        as_vec4_slice(&mesh.uv[1]),
+        as_vec4_slice(&mesh.uv[2]),
+        as_vec4_slice(&mesh.uv[3]),
+        has_extra_uvs,
+        indices_slice,
+        single_tri,
+    );
+}
+
+fn update_sprite_cache_deformed(
+    handle: u64,
+    positions: &[Vector3],
+    normals: &[Vector3],
+    tangents: &[Vector4],
+) {
+    let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write() else {
+        return;
+    };
+    cache.update_mesh_deformed(
+        handle,
+        as_vec3_slice(positions),
+        as_vec3_slice(normals),
+        as_vec4_slice(tangents),
+    );
 }
 
 fn upload_mesh_deformed_native<B: RenderBackend + ?Sized>(
@@ -1450,6 +1548,7 @@ fn upload_mesh_deformed_native<B: RenderBackend + ?Sized>(
             (positions, normals, tangents)
         });
     if let Some((positions, normals, tangents)) = payload {
+        update_sprite_cache_deformed(handle, &positions, &normals, &tangents);
         backend.upload_mesh_deformed(handle, positions, normals, tangents);
     }
 }

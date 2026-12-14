@@ -320,6 +320,20 @@ namespace Unbound.Runtime
                 && !After(layer, order, distance, index, mask.FrontLayer, mask.FrontOrder, mask, root);
         }
 
+        /// <summary>Whether two draws have the exact same covering <see cref="SpriteMask"/> set
+        /// (zero-allocation batch boundary check for adjacent masked sprites).</summary>
+        internal static bool HasSameCoveringMasks(in FrameBuilder.DrawItem a, Renderer ra, in FrameBuilder.DrawItem b, Renderer rb)
+        {
+            var masks = Masks();
+            for (int i = 0; i < masks.Count; i++)
+            {
+                var m = masks[i];
+                if (!m.Mask) continue;
+                if (Covers(m, a, ra) != Covers(m, b, rb)) return false;
+            }
+            return true;
+        }
+
         /// <summary>Before a draw of a renderer with a mask interaction: brings the stencil to the
         /// masks covering it and sets the stencil test (over the current state override) to draw it
         /// with; returns the override to put back after.</summary>

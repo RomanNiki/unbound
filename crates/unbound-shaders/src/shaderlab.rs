@@ -3567,6 +3567,10 @@ impl ShaderIndex {
         &self.pipeline
     }
 
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     /// Replaces `UsePass` passes by the named passes (`"Shader/PASS"`, pass names compared
     /// case-insensitively as Unity does); one naming a pass the device does not run goes with
     /// it.

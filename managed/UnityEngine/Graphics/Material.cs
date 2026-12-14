@@ -276,6 +276,10 @@ namespace UnityEngine
             internal ulong m_FastTagVariantKey;
             internal bool m_FastTagHasPass;
             internal bool m_FastTagHasDisabled;
+            internal Material m_CanvasClipVariant;
+            internal int m_CanvasClipVariantVersion = -1;
+            internal bool m_CanvasClipVariantEnabled;
+            internal bool m_CanvasClipVariantSynced;
         }
 
         static readonly int[] s_RenderStatePropIds =
@@ -3920,8 +3924,40 @@ namespace UnityEngine
             return m_Handle;
         }
 
+        internal Material GetOrUpdateCanvasClipVariant(string clipKeyword, bool clipEnabled)
+        {
+            var s = m_State;
+            var variant = s.m_CanvasClipVariant;
+            if (variant == null || variant.m_Destroyed)
+            {
+                using (ObjectRegistry.AsAssets())
+                    variant = new Material(this, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null };
+                s.m_CanvasClipVariant = variant;
+                s.m_CanvasClipVariantVersion = -1;
+                s.m_CanvasClipVariantSynced = false;
+            }
+            if (s.m_CanvasClipVariantVersion != m_Version)
+            {
+                variant.ResetToCopyOf(this);
+                s.m_CanvasClipVariantVersion = m_Version;
+                s.m_CanvasClipVariantSynced = false;
+            }
+            if (!s.m_CanvasClipVariantSynced || s.m_CanvasClipVariantEnabled != clipEnabled)
+            {
+                if (clipEnabled) variant.EnableKeyword(clipKeyword);
+                else variant.DisableKeyword(clipKeyword);
+                s.m_CanvasClipVariantEnabled = clipEnabled;
+                s.m_CanvasClipVariantSynced = true;
+            }
+            return variant;
+        }
+
         internal override void OnEngineDestroy()
         {
+            var clipVariant = m_State.m_CanvasClipVariant;
+            m_State.m_CanvasClipVariant = null;
+            if (clipVariant != null && !clipVariant.m_Destroyed)
+                DestroyImmediate(clipVariant, true);
             m_State.m_ProfilerBlockSource = null;
             Native.ReleaseMaterial(m_Handle);
             m_Handle = 0;

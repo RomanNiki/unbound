@@ -148,7 +148,9 @@ use std::ffi::c_void;
 /// 122: `editor_flags` at offset 148 of `FrameInput` (Play Mode Scene View input routing).
 /// 123: `build_and_upload_particle_meshes_batch` for parallel batched particle/mesh/trail
 /// geometry build, worker-thread SoA prepacking, and single-submission render-queue upload.
-pub const NATIVE_API_VERSION: u32 = 123;
+/// 124: `build_and_upload_sprite_batch` and `sprite_batch_end_frame` for native Rust dynamic
+/// 2D sprite geometry batching into pooled SoA vertex/index buffers.
+pub const NATIVE_API_VERSION: u32 = 124;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -586,6 +588,14 @@ pub struct NativeApi {
     /// particle/mesh/trail geometries across `unbound-jobs` workers; returns 1 on success, 0 if
     /// invalid request/ABI mismatch.
     pub build_and_upload_particle_meshes_batch: extern "C" fn(*const c_void) -> u32,
+    // Version 124: native Rust dynamic 2D sprite geometry batching.
+    /// (`items`, `item_count`, `out_chunks`, `max_chunks`): merges contiguous compatible 2D
+    /// sprite meshes into pooled SoA vertex/index buffers and uploads them to recycled dynamic
+    /// GPU mesh handles; returns the number of chunk descriptors written to `out_chunks`.
+    pub build_and_upload_sprite_batch: extern "C" fn(*const c_void, u32, *mut c_void, u32) -> u32,
+    /// Resets the dynamic sprite batch handle pool at frame end and releases idle excess GPU
+    /// buffers (pass `release_all != 0` on domain reload / renderer reset).
+    pub sprite_batch_end_frame: extern "C" fn(i32),
 }
 
 pub fn api() -> NativeApi {
@@ -688,6 +698,8 @@ pub fn api() -> NativeApi {
         async_shader_compilation_set,
         async_shader_pending_count,
         build_and_upload_particle_meshes_batch,
+        build_and_upload_sprite_batch,
+        sprite_batch_end_frame,
     }
 }
 
@@ -2038,9 +2050,108 @@ extern "C" fn build_and_upload_particle_meshes_batch(request: *const c_void) -> 
         }
     })
 }
+
+extern "C" fn build_and_upload_sprite_batch(
+    items_ptr: *const c_void,
+    item_count: u32,
+    out_chunks_ptr: *mut c_void,
+    max_chunks: u32,
+) -> u32 {
+    ffi_guard!("build_and_upload_sprite_batch", 0, {
+        if items_ptr.is_null() || out_chunks_ptr.is_null() || item_count == 0 || max_chunks == 0 {
+            return 0;
+        }
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                items_ptr as *const unbound_world::sprite_batch::NativeSpriteBatchItem,
+                item_count as usize,
+            )
+        };
+        let out_chunks = unsafe {
+            std::slice::from_raw_parts_mut(
+                out_chunks_ptr as *mut unbound_world::sprite_batch::NativeSpriteBatchChunk,
+                max_chunks as usize,
+            )
+        };
+        let backend = state::backend();
+        if backend.is_null() || !backend.supports_prepacked_mesh() {
+            return 0;
+        }
+        let Ok(cache) = unbound_world::sprite_batch::global_cache().read() else {
+            return 0;
+        };
+        let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() else {
+            return 0;
+        };
+        let mut first_upload: Option<(u64, owned::PrepackedMesh)> = None;
+        let mut extra_uploads: Vec<(u64, owned::PrepackedMesh)> = Vec::new();
+        let count = unbound_world::sprite_batch::build_sprite_batch(
+            &cache,
+            &mut pool,
+            items,
+            out_chunks,
+            |handle, total_verts, total_indices, pack| {
+                let mut prepacked = owned::alloc_prepacked_mesh(total_verts, total_indices);
+                debug_assert_eq!(
+                    prepacked.sections.total_bytes,
+                    unbound_world::sprite_batch::SoaSections::of(total_verts).total_bytes
+                );
+                prepacked.all_positions_zero =
+                    pack(&mut prepacked.vertex_bytes, &mut prepacked.indices);
+                prepacked.index_count = prepacked.indices.len() as u32;
+                if let Some(first) = first_upload.take() {
+                    if extra_uploads.is_empty() {
+                        extra_uploads.reserve(4);
+                    }
+                    extra_uploads.push(first);
+                    extra_uploads.push((handle, prepacked));
+                } else if extra_uploads.is_empty() {
+                    first_upload = Some((handle, prepacked));
+                } else {
+                    extra_uploads.push((handle, prepacked));
+                }
+            },
+        );
+        drop(pool);
+        drop(cache);
+        if let Some((h, m)) = first_upload {
+            backend.upload_mesh_prepacked(h, m);
+        } else if !extra_uploads.is_empty() {
+            backend.upload_meshes_prepacked_batch(extra_uploads);
+        }
+        count as u32
+    })
+}
+
+extern "C" fn sprite_batch_end_frame(release_all: i32) {
+    ffi_guard!("sprite_batch_end_frame", (), {
+        let mut retired = Vec::new();
+        if let Ok(mut pool) = unbound_world::sprite_batch::global_pool().lock() {
+            if release_all != 0 {
+                pool.release_all(&mut retired);
+            } else {
+                pool.end_frame(&mut retired);
+            }
+        }
+        if release_all != 0
+            && let Ok(mut cache) = unbound_world::sprite_batch::global_cache().write()
+        {
+            cache.clear();
+        }
+        if !retired.is_empty() {
+            let backend = state::backend();
+            if !backend.is_null() {
+                for handle in retired {
+                    backend.release_mesh(handle);
+                }
+            }
+        }
+    })
+}
+
 extern "C" fn release_mesh(handle: u64) {
     ffi_guard!("release_mesh", (), {
-        state::backend().release_mesh(handle);
+        crate::render_protocol::release_mesh_packet(state::backend().as_ref(), handle);
     })
 }
 

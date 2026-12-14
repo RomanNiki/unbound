@@ -484,3 +484,114 @@ fn conservative_state_resolves_literal_and_property() {
     ));
     assert!(on.all[3].as_ref().unwrap().state.conservative);
 }
+
+#[test]
+fn describe_reports_grab_pass_and_included_sprite_color() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-describe-sprite-batch-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        dir.join("HasSpriteColor.cginc"),
+        "fixed4 unity_SpriteColor;\nfixed4 ReadTint() { return unity_SpriteColor; }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("NoSpriteColor.cginc"), "fixed4 _CustomTint;\n").unwrap();
+
+    let grab_shader = r#"Shader "Tests/GrabSprite" {
+        SubShader {
+            GrabPass { "_GrabTex" }
+            Pass {
+                CGPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #include "UnityCG.cginc"
+                float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                fixed4 frag() : SV_Target { return 1; }
+                ENDCG
+            }
+        }
+    }"#;
+    let inc_sprite_color = r#"Shader "Tests/IncSpriteColor" {
+        SubShader {
+            Pass {
+                CGPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #include "HasSpriteColor.cginc"
+                float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                fixed4 frag() : SV_Target { return ReadTint(); }
+                ENDCG
+            }
+        }
+    }"#;
+    let inc_plain = r#"Shader "Tests/IncPlain" {
+        SubShader {
+            Pass {
+                CGPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #include "UnitySprites.cginc"
+                #include "NoSpriteColor.cginc"
+                float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                fixed4 frag() : SV_Target { return _CustomTint; }
+                ENDCG
+            }
+        }
+    }"#;
+    let inc_unresolved = r#"Shader "Tests/IncUnresolved" {
+        SubShader {
+            Pass {
+                CGPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #include "MissingCustomLib.hlsl"
+                float4 vert(float4 v : POSITION) : SV_POSITION { return v; }
+                fixed4 frag() : SV_Target { return 1; }
+                ENDCG
+            }
+        }
+    }"#;
+
+    std::fs::write(dir.join("GrabSprite.shader"), grab_shader).unwrap();
+    std::fs::write(dir.join("IncSpriteColor.shader"), inc_sprite_color).unwrap();
+    std::fs::write(dir.join("IncPlain.shader"), inc_plain).unwrap();
+    std::fs::write(dir.join("IncUnresolved.shader"), inc_unresolved).unwrap();
+
+    let mut r = Resolver::new(ShaderIndex::scan(&[dir.clone()]));
+
+    let grab_json: serde_json::Value =
+        serde_json::from_str(&r.describe("Tests/GrabSprite")).unwrap();
+    assert_eq!(grab_json["has_grab_pass"].as_bool(), Some(true));
+    assert_eq!(grab_json["uses_sprite_color"].as_bool(), Some(false));
+
+    let (inc_sc_str, inc_sc_deps) = r.describe_with_deps("Tests/IncSpriteColor");
+    let inc_sc_json: serde_json::Value = serde_json::from_str(&inc_sc_str).unwrap();
+    assert_eq!(inc_sc_json["has_grab_pass"].as_bool(), Some(false));
+    assert_eq!(inc_sc_json["uses_sprite_color"].as_bool(), Some(true));
+    assert!(
+        inc_sc_deps
+            .iter()
+            .any(|p| p.ends_with("HasSpriteColor.cginc"))
+    );
+
+    let (inc_plain_str, inc_plain_deps) = r.describe_with_deps("Tests/IncPlain");
+    let inc_plain_json: serde_json::Value = serde_json::from_str(&inc_plain_str).unwrap();
+    assert_eq!(inc_plain_json["has_grab_pass"].as_bool(), Some(false));
+    assert_eq!(inc_plain_json["uses_sprite_color"].as_bool(), Some(false));
+    assert!(
+        inc_plain_deps
+            .iter()
+            .any(|p| p.ends_with("NoSpriteColor.cginc"))
+    );
+
+    // Conservative fallback: unresolved custom include reports uses_sprite_color=true.
+    let inc_unres_json: serde_json::Value =
+        serde_json::from_str(&r.describe("Tests/IncUnresolved")).unwrap();
+    assert_eq!(inc_unres_json["uses_sprite_color"].as_bool(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

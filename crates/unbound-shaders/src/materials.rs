@@ -4,7 +4,11 @@
 //! pipeline runs and no fallback that has one, draws with Unity's error shader.
 pub use crate::material_props::{Material, PropName, PropertyIndex, PropertyValue};
 use crate::shaderlab::{PassInfo, PropertyDefault, ShaderIndex, ShaderLab, Value};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Unity's error shader, used when the built-in sources (which hold the real one) are missing.
 const ERROR_SHADER: &str = r#"Shader "Hidden/InternalErrorShader" {
@@ -353,8 +357,15 @@ impl Resolver {
 
     /// The SubShader a shader draws with under the active pipeline (after its fallbacks; the
     /// error shader's when none), as JSON: `{ shader, found, known, tags, passes: [{ name, tags,
-    /// lighting }] }`. `known`: the renderer has the shader's source, whatever it draws now.
+    /// lighting }], has_grab_pass, uses_sprite_color }`. `known`: the renderer has the shader's
+    /// source, whatever it draws now.
     pub fn describe(&mut self, name: &str) -> String {
+        self.describe_with_deps(name).0
+    }
+
+    /// Like [`Self::describe`], also returning any `#include`d files inspected on disk so callers
+    /// caching the JSON response can track them as cache dependencies.
+    pub fn describe_with_deps(&mut self, name: &str) -> (String, Vec<PathBuf>) {
         let known = self.index.get(name).is_some();
         let measured = self.index.measured_selection();
         let (found, lab) = match self.shader(name) {
@@ -378,7 +389,23 @@ impl Resolver {
                 })
             })
             .collect();
-        serde_json::json!({
+        let has_grab_pass = lab.passes.iter().any(|p| p.grab.is_some());
+        let mut extra_deps = Vec::new();
+        let roots = self.index.roots();
+        let mut seen_includes = HashSet::new();
+        let uses_sprite_color = lab.passes.iter().any(|p| {
+            p.program.as_ref().is_some_and(|pr| {
+                program_uses_sprite_color(
+                    &pr.code,
+                    &pr.file,
+                    roots,
+                    &mut seen_includes,
+                    &mut extra_deps,
+                    0,
+                )
+            })
+        });
+        let json = serde_json::json!({
             "shader": lab.name,
             "found": found,
             "known": known,
@@ -388,8 +415,11 @@ impl Resolver {
             "gamma": lab.gamma,
             "colors": lab.colors,
             "fallback": lab.fallback,
+            "has_grab_pass": has_grab_pass,
+            "uses_sprite_color": uses_sprite_color,
         })
-        .to_string()
+        .to_string();
+        (json, extra_deps)
     }
 
     /// Unity's error shader: the built-in one, else the restatement above.
@@ -849,6 +879,134 @@ fn render_state(props: &Props, pass: &PassInfo) -> (RenderState, u32) {
             .unwrap_or(0);
     }
     (state, stencil_ref)
+}
+
+/// Built-in RP Unity `CGIncludes` files known never to declare `unity_SpriteColor`.
+fn is_builtin_rp_cginclude_without_sprite_color(inc: &str) -> bool {
+    let name = inc.rsplit(['/', '\\']).next().unwrap_or(inc);
+    matches!(
+        name,
+        "UnityCG.cginc"
+            | "UnityCG.glslinc"
+            | "UnitySprites.cginc"
+            | "UnityUI.cginc"
+            | "HLSLSupport.cginc"
+            | "UnityShaderVariables.cginc"
+            | "UnityShaderUtilities.cginc"
+            | "UnityInstancing.cginc"
+            | "Lighting.cginc"
+            | "AutoLight.cginc"
+            | "UnityLightingCommon.cginc"
+            | "UnityGlobalIllumination.cginc"
+            | "UnityShadowLibrary.cginc"
+            | "UnityPBSLighting.cginc"
+            | "UnityImageBasedLighting.cginc"
+            | "UnityStandardCore.cginc"
+            | "UnityStandardCoreForward.cginc"
+            | "UnityStandardCoreForwardSimple.cginc"
+            | "UnityStandardInput.cginc"
+            | "UnityStandardUtils.cginc"
+            | "UnityStandardBRDF.cginc"
+            | "UnityStandardConfig.cginc"
+            | "UnityStandardShadow.cginc"
+            | "UnityGBuffer.cginc"
+            | "UnityMetaPass.cginc"
+            | "UnityDeprecated.cginc"
+            | "TerrainEngine.cginc"
+            | "TerrainSplatmapCommon.cginc"
+            | "UnityBuiltin2xTreeLibrary.cginc"
+            | "UnityBuiltin3xTreeLibrary.cginc"
+    )
+}
+
+fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let rel = inc.replace('\\', "/");
+    if let Some(dir) = cur_file.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        let candidate = dir.join(&rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for root in roots {
+        let candidate = root.join(&rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if let Some(root_name) = root.file_name().and_then(|s| s.to_str())
+            && let Some(stripped) = rel
+                .strip_prefix(root_name)
+                .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let candidate = root.join(stripped);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(parent) = root.parent() {
+            let candidate = parent.join(&rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn extract_include_path(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let after_kw = rest
+        .strip_prefix("include_with_pragmas")
+        .or_else(|| rest.strip_prefix("include"))?;
+    if !after_kw.starts_with(|c: char| c.is_whitespace() || c == '"') {
+        return None;
+    }
+    let trimmed = after_kw.trim_start();
+    let inner = trimmed.strip_prefix('"')?;
+    let end = inner.find('"')?;
+    Some(&inner[..end])
+}
+
+/// Checks whether a pass program or any transitively `#include`d file mentions `unity_SpriteColor`.
+/// Unknown/unresolvable non-builtin includes return `true` conservatively so dynamic sprite
+/// batching never wrongly bakes vertex color and overwrites `unity_SpriteColor` with white.
+fn program_uses_sprite_color(
+    code: &str,
+    cur_file: &Path,
+    roots: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+    deps: &mut Vec<PathBuf>,
+    depth: u32,
+) -> bool {
+    if code.contains("unity_SpriteColor") {
+        return true;
+    }
+    if depth >= 8 {
+        return true;
+    }
+    for line in code.lines() {
+        let Some(inc) = extract_include_path(line) else {
+            continue;
+        };
+        if inc.is_empty() || is_builtin_rp_cginclude_without_sprite_color(inc) {
+            continue;
+        }
+        let Some(path) = resolve_include_for_scan(inc, cur_file, roots) else {
+            return true;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        deps.push(path.clone());
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return true;
+        };
+        if program_uses_sprite_color(&text, &path, roots, seen, deps, depth + 1) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
