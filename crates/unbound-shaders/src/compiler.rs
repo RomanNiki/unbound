@@ -2169,6 +2169,7 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
         must_rewrite = true;
     }
     apply_cow!(matrix_swizzles::matrix_swizzles_cow, true);
+    apply_cow!(matrix_lerp::matrix_lerp_cow, true);
     apply_cow!(half_literals_cow, false);
     apply_cow!(drop_duplicate_overloads_cow, true);
     apply_cow!(drop_empty_declarations_cow, false);

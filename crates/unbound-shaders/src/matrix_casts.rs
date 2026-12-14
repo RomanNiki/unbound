@@ -16,7 +16,7 @@
 use crate::scopes::{Kind, edit, text, tokens};
 
 /// Whether `word` names a matrix of floats: `float4x4`, `half3x3`, `real2x2`, ...
-fn float_matrix(word: &str) -> bool {
+pub(crate) fn float_matrix(word: &str) -> bool {
     let Some(dims) = [
         "float",
         "half",
