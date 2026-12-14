@@ -23,6 +23,10 @@ use std::{
     time::Duration,
 };
 use unbound_mcp::SharedState;
+use unbound_runtime::editor_gui_ubi1::{
+    ImporterApplyAction, NativeAssetPreviewInfo, NativeAudioPlaybackState, NativeAudioWaveform,
+    NativeImporterData, NativeShaderInfo,
+};
 
 /// Parses the Unity `instanceID` suffix out of a session object/window handle
 /// (`"go:{gen}:{id}"`, `"comp:{gen}:{id}"`, `"obj:{gen}:{id}"`, or `"win:{gen}:{id}"`).
@@ -160,6 +164,40 @@ pub enum NativeGuiRequest {
     },
     AssetProperties {
         path: String,
+    },
+    ImporterGet {
+        path: String,
+    },
+    AssetCustomGui {
+        path: String,
+        instance_id: i32,
+    },
+    AssetCustomGuiEvents {
+        path: String,
+        instance_id: i32,
+        events: Vec<GuiEvent>,
+    },
+    ShaderListGet,
+    AssetPreviewUpdate {
+        path: String,
+        width: u32,
+        height: u32,
+        yaw: f32,
+        pitch: f32,
+        zoom: f32,
+        primitive_shape: i32,
+        light_enabled: bool,
+        wireframe: bool,
+    },
+    AudioPreviewWaveform {
+        path: String,
+        bins: u32,
+    },
+    AudioPreviewPlayStop {
+        /// `0 = Query`, `1 = Play`, `2 = Stop`, `3 = SetLoop`, `4 = PauseResume`.
+        action: u8,
+        path: Option<String>,
+        looping: bool,
     },
     AssetFind {
         query_id: u64,
@@ -489,6 +527,14 @@ pub enum NativeGuiCommand {
         path: String,
         patch: Value,
     },
+    ImporterApply {
+        data: NativeImporterData,
+        action: ImporterApplyAction,
+    },
+    MaterialSetShader {
+        path: String,
+        shader_name: String,
+    },
 }
 
 impl NativeGuiCommand {
@@ -563,6 +609,8 @@ impl NativeGuiCommand {
             Self::SetAsyncShaderCompilation { .. } => "set_async_shader_compilation",
             Self::AnimationClipSetCurve { .. } => "animation_clip_set_curve",
             Self::AnimatorControllerEdit { .. } => "animator_controller_edit",
+            Self::ImporterApply { .. } => "importer_apply",
+            Self::MaterialSetShader { .. } => "material_set_shader",
         }
     }
 }
@@ -669,6 +717,27 @@ pub enum NativeGuiResponse {
     AssetProperties {
         path: String,
         props: Vec<SerializedProp>,
+    },
+    ImporterData {
+        path: String,
+        result: Result<NativeImporterData, String>,
+    },
+    AssetCustomGui {
+        path: String,
+        stream: GuiStreamSnapshot,
+    },
+    ShaderList {
+        shaders: Vec<NativeShaderInfo>,
+    },
+    AssetPreviewUpdated {
+        path: String,
+        info: NativeAssetPreviewInfo,
+    },
+    AudioWaveform {
+        waveform: NativeAudioWaveform,
+    },
+    AudioPlayback {
+        playback: NativeAudioPlaybackState,
     },
     AssetFind {
         query_id: u64,

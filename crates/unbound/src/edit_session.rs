@@ -30,7 +30,10 @@ use unbound_mcp::{
 };
 use unbound_runtime::{
     FrameInput, Game,
-    editor_gui_ffi::{BinOpWriter, GuiOpCode, NativeOpResponse},
+    editor_gui_ffi::{
+        BinOpWriter, GuiOpCode, NativeAssetPreviewInfo, NativeAudioPlaybackState,
+        NativeAudioWaveform, NativeOpResponse, NativeShaderInfo, encode_ubi1,
+    },
 };
 
 enum PendingOp {
@@ -431,6 +434,8 @@ impl EditSession {
                     | NativeGuiCommand::AssetDelete { .. }
                     | NativeGuiCommand::AssetRefresh
                     | NativeGuiCommand::AssetReimport { .. }
+                    | NativeGuiCommand::ImporterApply { .. }
+                    | NativeGuiCommand::MaterialSetShader { .. }
                     | NativeGuiCommand::PrefabCreate { .. }
                     | NativeGuiCommand::PrefabEditSave
             );
@@ -442,6 +447,31 @@ impl EditSession {
                 | NativeGuiCommand::UndoBeginGroup { .. }
                 | NativeGuiCommand::UndoEndGroup { .. }
         );
+
+        if let NativeGuiCommand::ImporterApply { data, action } = &command {
+            let path = data.asset_path.clone();
+            let apply_res = self
+                .game
+                .editor_gui_ffi()
+                .and_then(|ffi| ffi.apply_importer(data, *action));
+            self.sync_status_from_managed();
+            if let Some(bridge) = self.gui_bridge.as_ref() {
+                bridge.bump_inspector_revision();
+                bridge.bump_asset_revision();
+                let resp = match apply_res {
+                    Ok(refreshed) => NativeGuiResponse::ImporterData {
+                        path,
+                        result: Ok(refreshed),
+                    },
+                    Err(err) => NativeGuiResponse::ImporterData {
+                        path,
+                        result: Err(format!("{err:#}")),
+                    },
+                };
+                bridge.push_native_response(resp);
+            }
+            return;
+        }
 
         let (op, payload) = encode_native_gui_command(&command);
         let exec_result = self
@@ -955,6 +985,202 @@ impl EditSession {
                     path,
                     props: parse_serialized_props(&data),
                 }
+            }
+            NativeGuiRequest::ImporterGet { path } => {
+                let result = ffi.read_importer(&path).map_err(|e| format!("{e:#}"));
+                NativeGuiResponse::ImporterData { path, result }
+            }
+            NativeGuiRequest::AssetCustomGui { path, instance_id } => {
+                let stream = match ffi.read_inspector_custom_gui(instance_id) {
+                    Ok(raw) => convert_native_gui_stream(raw),
+                    Err(err) => {
+                        tracing::warn!("native asset custom inspector read failed: {err:#}");
+                        GuiStreamSnapshot::default()
+                    }
+                };
+                NativeGuiResponse::AssetCustomGui { path, stream }
+            }
+            NativeGuiRequest::AssetCustomGuiEvents {
+                path,
+                instance_id,
+                events,
+            } => {
+                let native_events = convert_gui_events_to_native(events);
+                let stream =
+                    match ffi.dispatch_inspector_custom_gui_events(instance_id, &native_events) {
+                        Ok(raw) => convert_native_gui_stream(raw),
+                        Err(err) => {
+                            tracing::warn!("native asset custom inspector events failed: {err:#}");
+                            GuiStreamSnapshot::default()
+                        }
+                    };
+                NativeGuiResponse::AssetCustomGui { path, stream }
+            }
+            NativeGuiRequest::ShaderListGet => {
+                let data = exec_op_value(&ffi, GuiOpCode::ShaderListGet, &[]);
+                let shaders = data
+                    .get("shaders")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                Some(NativeShaderInfo {
+                                    name: item.get("name")?.as_str()?.to_string(),
+                                    supported: item
+                                        .get("supported")
+                                        .and_then(|b| b.as_bool())
+                                        .unwrap_or(true),
+                                    hidden: item
+                                        .get("hidden")
+                                        .and_then(|b| b.as_bool())
+                                        .unwrap_or(false),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                NativeGuiResponse::ShaderList { shaders }
+            }
+            NativeGuiRequest::AssetPreviewUpdate {
+                path,
+                width,
+                height,
+                yaw,
+                pitch,
+                zoom,
+                primitive_shape,
+                light_enabled,
+                wireframe,
+            } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path)
+                    .write_i32(width.clamp(64, 1024) as i32)
+                    .write_i32(height.clamp(64, 1024) as i32)
+                    .write_f32(yaw)
+                    .write_f32(pitch)
+                    .write_f32(zoom)
+                    .write_i32(primitive_shape)
+                    .write_bool(light_enabled)
+                    .write_bool(wireframe);
+                let data = exec_op_value(&ffi, GuiOpCode::AssetPreviewUpdate, &w.finish());
+                let info = NativeAssetPreviewInfo {
+                    kind: data
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("none")
+                        .to_string(),
+                    texture_handle: data
+                        .get("textureHandle")
+                        .and_then(|v| v.as_i64())
+                        .map(|h| h as u64)
+                        .unwrap_or(0),
+                    width: data.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    height: data.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    mip_count: data.get("mipCount").and_then(|v| v.as_u64()).unwrap_or(1) as u32,
+                    format_name: data
+                        .get("formatName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    memory_bytes: data
+                        .get("memoryBytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    vertex_count: data
+                        .get("vertexCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32,
+                    triangle_count: data
+                        .get("triangleCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32,
+                    submesh_count: data
+                        .get("submeshCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32,
+                    bounds_size: [
+                        data.get("boundsX").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        data.get("boundsY").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        data.get("boundsZ").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    ],
+                };
+                NativeGuiResponse::AssetPreviewUpdated { path, info }
+            }
+            NativeGuiRequest::AudioPreviewWaveform { path, bins } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path).write_i32(bins.clamp(32, 512) as i32);
+                let data = exec_op_value(&ffi, GuiOpCode::AudioPreviewWaveform, &w.finish());
+                let mins = data
+                    .get("mins")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let maxs = data
+                    .get("maxs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let waveform = NativeAudioWaveform {
+                    path: data
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&path)
+                        .to_string(),
+                    duration: data.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    channels: data.get("channels").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    frequency: data.get("frequency").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    samples: data.get("samples").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    load_type: data
+                        .get("loadType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    file_size_bytes: data
+                        .get("fileSizeBytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    mins,
+                    maxs,
+                };
+                NativeGuiResponse::AudioWaveform { waveform }
+            }
+            NativeGuiRequest::AudioPreviewPlayStop {
+                action,
+                path,
+                looping,
+            } => {
+                let mut w = BinOpWriter::new();
+                w.write_u8(action)
+                    .write_opt_str(path.as_deref())
+                    .write_bool(looping);
+                let data = exec_op_value(&ffi, GuiOpCode::AudioPreviewPlayStop, &w.finish());
+                let playback = NativeAudioPlaybackState {
+                    path: data
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    is_playing: data
+                        .get("isPlaying")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    is_paused: data
+                        .get("isPaused")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    looping: data.get("loop").and_then(|v| v.as_bool()).unwrap_or(false),
+                    time: data.get("time").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    duration: data.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                };
+                NativeGuiResponse::AudioPlayback { playback }
             }
             NativeGuiRequest::AssetFind {
                 query_id,
@@ -3093,6 +3319,35 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
             path,
             props: Vec::new(),
         },
+        NativeGuiRequest::ImporterGet { path } => NativeGuiResponse::ImporterData {
+            path,
+            result: Err("Editor bridge unavailable".into()),
+        },
+        NativeGuiRequest::AssetCustomGui { path, .. }
+        | NativeGuiRequest::AssetCustomGuiEvents { path, .. } => {
+            NativeGuiResponse::AssetCustomGui {
+                path,
+                stream: GuiStreamSnapshot::default(),
+            }
+        }
+        NativeGuiRequest::ShaderListGet => NativeGuiResponse::ShaderList {
+            shaders: Vec::new(),
+        },
+        NativeGuiRequest::AssetPreviewUpdate { path, .. } => {
+            NativeGuiResponse::AssetPreviewUpdated {
+                path,
+                info: NativeAssetPreviewInfo::default(),
+            }
+        }
+        NativeGuiRequest::AudioPreviewWaveform { path, .. } => NativeGuiResponse::AudioWaveform {
+            waveform: NativeAudioWaveform {
+                path,
+                ..Default::default()
+            },
+        },
+        NativeGuiRequest::AudioPreviewPlayStop { .. } => NativeGuiResponse::AudioPlayback {
+            playback: NativeAudioPlaybackState::default(),
+        },
         NativeGuiRequest::AssetFind { query_id, .. } => NativeGuiResponse::AssetFind {
             query_id,
             results: Vec::new(),
@@ -3636,6 +3891,14 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
             let mut w = BinOpWriter::new();
             w.write_str(path);
             (GuiOpCode::AssetReimport, w.finish())
+        }
+        NativeGuiCommand::ImporterApply { data, action } => {
+            (GuiOpCode::ImporterApply, encode_ubi1(data, *action))
+        }
+        NativeGuiCommand::MaterialSetShader { path, shader_name } => {
+            let mut w = BinOpWriter::new();
+            w.write_str(path).write_str(shader_name);
+            (GuiOpCode::MaterialSetShader, w.finish())
         }
         NativeGuiCommand::MenuExecute { path } => {
             let mut w = BinOpWriter::new();

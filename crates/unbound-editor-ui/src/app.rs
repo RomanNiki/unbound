@@ -129,6 +129,7 @@ pub struct EditorApp {
     renderer: Option<egui_wgpu::Renderer>,
     scene_viewport_target: Option<ViewportGpuTarget>,
     game_viewport_target: Option<ViewportGpuTarget>,
+    asset_preview_target: Option<ViewportGpuTarget>,
     state: EditorState,
     layout: EditorDockLayout,
     lock_tabs: bool,
@@ -216,6 +217,7 @@ impl EditorApp {
             renderer: None,
             scene_viewport_target: None,
             game_viewport_target: None,
+            asset_preview_target: None,
             state,
             layout: EditorDockLayout::new(),
             lock_tabs: false,
@@ -814,6 +816,42 @@ impl EditorApp {
                 RefreshFlags::NONE,
             );
         }
+
+        // Pump on-demand GPU Asset Preview & live Audio Preview playhead.
+        if self.layout.is_tab_visible(&EditorTab::Inspector)
+            && self.state.asset_preview.expanded
+            && !self.state.asset_preview.asset_path.is_empty()
+        {
+            if self.state.asset_preview.dirty {
+                self.state.asset_preview.dirty = false;
+                let pv = &self.state.asset_preview;
+                let (w, h) = pv.last_requested_size;
+                self.bridge
+                    .request_native(NativeGuiRequest::AssetPreviewUpdate {
+                        path: pv.asset_path.clone(),
+                        width: w.clamp(128, 768),
+                        height: h.clamp(128, 768),
+                        yaw: pv.orbit_yaw,
+                        pitch: pv.orbit_pitch,
+                        zoom: pv.zoom,
+                        primitive_shape: pv.primitive_shape,
+                        light_enabled: pv.light_enabled,
+                        wireframe: pv.wireframe,
+                    });
+            }
+            if self.state.asset_preview.audio_playback.is_playing
+                && Instant::now().duration_since(self.state.asset_preview.last_audio_poll)
+                    >= Duration::from_millis(50)
+            {
+                self.state.asset_preview.last_audio_poll = Instant::now();
+                self.bridge
+                    .request_native(NativeGuiRequest::AudioPreviewPlayStop {
+                        action: 0,
+                        path: None,
+                        looping: self.state.asset_preview.audio_playback.looping,
+                    });
+            }
+        }
     }
 
     fn refresh_changed_editors(&mut self) {
@@ -919,16 +957,47 @@ impl EditorApp {
                     });
             }
         } else if let Some(asset_path) = self.state.selected_asset_path.clone() {
-            if self.state.inspected_asset_path.as_deref() != Some(asset_path.as_str()) {
+            let switched = self.state.inspected_asset_path.as_deref() != Some(asset_path.as_str());
+            if switched {
                 self.state.inspected_asset_path = Some(asset_path.clone());
                 self.state.inspected_asset_info = None;
                 self.state.inspected_asset_props.clear();
+                self.state.inspected_importer_clean = None;
+                self.state.inspected_importer_draft = None;
+                self.state.inspected_importer_error = None;
+                self.state.inspected_asset_custom_gui = None;
+                self.state.shader_picker_open = false;
+                self.state.asset_preview.select_asset(&asset_path);
+            } else {
+                self.state.asset_preview.dirty = true;
             }
             self.bridge.request_native(NativeGuiRequest::AssetInfo {
                 path: asset_path.clone(),
             });
+            self.bridge.request_native(NativeGuiRequest::ImporterGet {
+                path: asset_path.clone(),
+            });
             self.bridge
-                .request_native(NativeGuiRequest::AssetProperties { path: asset_path });
+                .request_native(NativeGuiRequest::AssetProperties {
+                    path: asset_path.clone(),
+                });
+            let lower = asset_path.to_ascii_lowercase();
+            if lower.ends_with(".mat") && self.state.shader_catalog.is_empty() {
+                self.bridge.request_native(NativeGuiRequest::ShaderListGet);
+            }
+            if lower.ends_with(".wav")
+                || lower.ends_with(".ogg")
+                || lower.ends_with(".mp3")
+                || lower.ends_with(".aif")
+                || lower.ends_with(".aiff")
+                || lower.ends_with(".flac")
+            {
+                self.bridge
+                    .request_native(NativeGuiRequest::AudioPreviewWaveform {
+                        path: asset_path,
+                        bins: 256,
+                    });
+            }
         }
     }
 
@@ -1214,6 +1283,64 @@ impl EditorApp {
                 if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
                     self.state.inspected_asset_props = props;
                 }
+            }
+            NativeGuiResponse::ImporterData { path, result } => {
+                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
+                    match result {
+                        Ok(data) => {
+                            let inst_id = data.main_asset_instance_id;
+                            let request_custom_gui = inst_id != 0
+                                && matches!(
+                                    data.payload,
+                                    unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(_)
+                                        | unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Generic
+                                );
+                            self.state.inspected_importer_error = None;
+                            self.state.inspected_importer_clean = Some(data.clone());
+                            self.state.inspected_importer_draft = Some(data);
+                            self.state.asset_preview.dirty = true;
+                            if request_custom_gui {
+                                self.bridge
+                                    .request_native(NativeGuiRequest::AssetCustomGui {
+                                        path,
+                                        instance_id: inst_id,
+                                    });
+                            }
+                        }
+                        Err(err) => {
+                            self.state.inspected_importer_error = Some(err);
+                        }
+                    }
+                }
+            }
+            NativeGuiResponse::AssetCustomGui { path, stream } => {
+                if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
+                    if stream.has_custom_editor {
+                        self.state.inspected_asset_custom_gui = Some((path, stream));
+                    } else {
+                        self.state.inspected_asset_custom_gui = None;
+                    }
+                }
+            }
+            NativeGuiResponse::ShaderList { shaders } => {
+                self.state.shader_catalog = shaders;
+            }
+            NativeGuiResponse::AssetPreviewUpdated { path, info } => {
+                if self.state.asset_preview.asset_path == path {
+                    let max_mip = info.mip_count.saturating_sub(1);
+                    if self.state.asset_preview.mip_level > max_mip {
+                        self.state.asset_preview.mip_level = max_mip;
+                    }
+                    self.state.asset_preview.info = info;
+                }
+            }
+            NativeGuiResponse::AudioWaveform { waveform } => {
+                if self.state.asset_preview.asset_path == waveform.path {
+                    self.state.asset_preview.audio_waveform = Some(waveform);
+                }
+            }
+            NativeGuiResponse::AudioPlayback { playback } => {
+                self.state.asset_preview.audio_playback = playback;
             }
             NativeGuiResponse::AssetFind { query_id, results } => {
                 if let Some(picker) = self.state.object_picker.as_mut()
@@ -2037,6 +2164,47 @@ impl EditorOverlay for EditorApp {
                 self.state.game_viewport_texture_id = Some(egui_id);
                 self.state.game_viewport_texture_size = vp_size;
             }
+
+            // Blit live native GPU Asset Preview directly into persistent egui_wgpu texture
+            // (zero CPU readback, zero JSON).
+            let inspector_visible = self.layout.is_tab_visible(&EditorTab::Inspector);
+            let pv_handle = self.state.asset_preview.info.texture_handle;
+            if inspector_visible && self.state.asset_preview.expanded && pv_handle != 0 {
+                let pv_desired = (
+                    self.state
+                        .asset_preview
+                        .last_requested_size
+                        .0
+                        .clamp(64, 768),
+                    self.state
+                        .asset_preview
+                        .last_requested_size
+                        .1
+                        .clamp(64, 768),
+                );
+                if let Some((pv_view, pv_size, pv_fmt, egui_id)) =
+                    Self::ensure_named_viewport_target(
+                        renderer,
+                        &mut self.asset_preview_target,
+                        "unbound editor asset preview target",
+                        ctx.device,
+                        pv_desired,
+                    )
+                    && blitter
+                        .blit_preview_texture(
+                            &mut encoder,
+                            pv_view,
+                            pv_size,
+                            pv_fmt,
+                            pv_handle,
+                            self.state.asset_preview.channel_mask,
+                            self.state.asset_preview.mip_level,
+                        )
+                        .is_some()
+                {
+                    self.state.asset_preview.egui_texture_id = Some(egui_id);
+                }
+            }
         }
 
         // 2. Run immediate-mode egui pass, or reuse the cached Play Mode tessellation when idle
@@ -2137,6 +2305,7 @@ impl EditorOverlay for EditorApp {
         let _ = self.layout.save_to_disk();
         self.scene_viewport_target = None;
         self.game_viewport_target = None;
+        self.asset_preview_target = None;
         self.renderer = None;
         self.winit_state = None;
     }

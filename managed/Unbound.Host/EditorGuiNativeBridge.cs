@@ -105,6 +105,13 @@ public static unsafe partial class EditorGuiNativeBridge
         AssetRefresh = 88,
         AssetReimport = 89,
         PrefabStageSetOptions = 90,
+        ImporterGet = 91,
+        ImporterApply = 92,
+        ShaderListGet = 93,
+        MaterialSetShader = 94,
+        AssetPreviewUpdate = 95,
+        AudioPreviewWaveform = 96,
+        AudioPreviewPlayStop = 97,
 
         MenuList = 100,
         MenuExecute = 101,
@@ -1563,11 +1570,15 @@ public static unsafe partial class EditorGuiNativeBridge
         if (target == null || target.m_Destroyed)
             return 0;
 
-        Type? customEditorType = CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
-        bool isBuiltinRp = IsBuiltInRenderPipelineEditor(customEditorType);
-        bool isUserCustomEditor = customEditorType != null
-            && customEditorType.Assembly != typeof(UnityEditor.Editor).Assembly
-            && !isBuiltinRp;
+        bool isMaterial = target is Material matTarget && matTarget.shader != null;
+        Type? customEditorType = isMaterial
+            ? typeof(MaterialEditor)
+            : CustomEditorAttributes.FindCustomEditorTypeByType(target.GetType(), multiEdit: false);
+        bool isBuiltinRp = !isMaterial && IsBuiltInRenderPipelineEditor(customEditorType);
+        bool isUserCustomEditor = isMaterial
+            || (customEditorType != null
+                && customEditorType.Assembly != typeof(UnityEditor.Editor).Assembly
+                && !isBuiltinRp);
         bool hasCustomDrawer = !isUserCustomEditor && HasCustomPropertyDrawer(target);
 
         // Fast path: 0 bytes allocated for components without custom editors/drawers.
@@ -1578,7 +1589,9 @@ public static unsafe partial class EditorGuiNativeBridge
         if (entry == null || entry.Editor == null)
             return 0;
 
-        string editorTypeName = entry.EditorType?.FullName ?? entry.Editor.GetType().FullName ?? "";
+        string editorTypeName = entry.Editor is MaterialEditor matEd && matEd.customShaderGUI != null
+            ? (matEd.customShaderGUI.GetType().FullName ?? entry.EditorType?.FullName ?? "")
+            : (entry.EditorType?.FullName ?? entry.Editor.GetType().FullName ?? "");
         List<GuiStreamCommand> cmds;
         string? errorMsg = null;
         try
@@ -1606,6 +1619,14 @@ public static unsafe partial class EditorGuiNativeBridge
                     events,
                     out changed);
             }
+            else if (entry.Editor is MaterialEditor materialEditor)
+            {
+                cmds = EditorGuiStream.Record(
+                    materialEditor.GetInstanceID(),
+                    events,
+                    () => materialEditor.PropertiesGUI(),
+                    out changed);
+            }
             else
             {
                 cmds = EditorGuiStream.Record(
@@ -1615,7 +1636,22 @@ public static unsafe partial class EditorGuiNativeBridge
                     out changed);
             }
             if (changed)
-                MarkObjectSceneDirty(target);
+            {
+                if (target is Material changedMat)
+                {
+                    EditorUtility.SetDirty(changedMat);
+                    AssetDatabase.SaveAssetIfDirty(changedMat);
+                }
+                else if (target is ScriptableObject changedSo && AssetDatabase.Contains(changedSo))
+                {
+                    EditorUtility.SetDirty(changedSo);
+                    AssetDatabase.SaveAssetIfDirty(changedSo);
+                }
+                else
+                {
+                    MarkObjectSceneDirty(target);
+                }
+            }
         }
         catch (TargetInvocationException tie) when (tie.InnerException != null)
         {
@@ -2395,6 +2431,13 @@ public static unsafe partial class EditorGuiNativeBridge
         try
         {
             var span = (reqPtr != null && reqLen > 0) ? new ReadOnlySpan<byte>(reqPtr, reqLen) : ReadOnlySpan<byte>.Empty;
+            var guiOp = (GuiOp)opCode;
+            if (guiOp == GuiOp.ImporterApply)
+            {
+                ExecuteImporterApply(span, outPtr, outLen);
+                return 0;
+            }
+
             int pos = 0;
             if (span.Length > 0)
             {
@@ -2403,7 +2446,13 @@ public static unsafe partial class EditorGuiNativeBridge
                     throw new GuiOpError("invalid_request", $"Invalid binary op request magic 0x{magic:x8}.");
             }
 
-            BinVal? result = DispatchGuiOp((GuiOp)opCode, span, ref pos);
+            if (guiOp == GuiOp.ImporterGet)
+            {
+                ExecuteImporterGet(span, ref pos, outPtr, outLen);
+                return 0;
+            }
+
+            BinVal? result = DispatchGuiOp(guiOp, span, ref pos);
             WriteOpOk(result, outPtr, outLen);
             return 0;
         }
@@ -2497,6 +2546,11 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.AssetDelete => OpAssetDelete(req, ref pos),
         GuiOp.AssetRefresh => OpAssetRefresh(),
         GuiOp.AssetReimport => OpAssetReimport(req, ref pos),
+        GuiOp.ShaderListGet => OpShaderListGet(),
+        GuiOp.MaterialSetShader => OpMaterialSetShader(req, ref pos),
+        GuiOp.AssetPreviewUpdate => OpAssetPreviewUpdate(req, ref pos),
+        GuiOp.AudioPreviewWaveform => OpAudioPreviewWaveform(req, ref pos),
+        GuiOp.AudioPreviewPlayStop => OpAudioPreviewPlayStop(req, ref pos),
 
         // Menus & Custom Windows
         GuiOp.MenuList => OpMenuList(req, ref pos),

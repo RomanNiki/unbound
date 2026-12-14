@@ -2403,6 +2403,12 @@ namespace UnityEditor
             set { CheckImporterState("set_forceToMono"); SetB("forceToMono", value); }
         }
 
+        internal bool NormalizeSetting
+        {
+            get { CheckImporterState("get_normalize"); return MetaSettings.Bool(m_Settings, "normalize", true); }
+            set { CheckImporterState("set_normalize"); SetB("normalize", value); }
+        }
+
         public bool loadInBackground
         {
             get { CheckImporterState("get_loadInBackground"); return B("loadInBackground"); }

@@ -8,6 +8,7 @@ pub mod config;
 pub mod cursor;
 pub mod display;
 pub mod editor_gui_ffi;
+pub mod editor_gui_ubi1;
 pub mod editor_resources;
 pub mod fonts;
 pub mod game;

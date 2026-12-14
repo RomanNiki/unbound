@@ -13,6 +13,10 @@ use std::{
     time::Instant,
 };
 use unbound_mcp::{ConsoleCounts, ConsoleEntry, StatusSnapshot};
+use unbound_runtime::editor_gui_ubi1::{
+    NativeAssetPreviewInfo, NativeAudioPlaybackState, NativeAudioWaveform, NativeImporterData,
+    NativeShaderInfo,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EditorTool {
@@ -608,6 +612,88 @@ pub struct LiveDragUndoState {
     pub refresh: crate::bridge::RefreshFlags,
 }
 
+/// Live GPU Bottom Preview Pane state for the Inspector (Textures, Materials, Models/Prefabs, Audio).
+#[derive(Clone, Debug)]
+pub struct AssetPreviewState {
+    pub expanded: bool,
+    pub height: f32,
+    pub asset_path: String,
+    pub info: NativeAssetPreviewInfo,
+    pub egui_texture_id: Option<egui::TextureId>,
+    /// `0 = RGBA (checkerboard)`, `1 = RGB`, `2 = R`, `3 = G`, `4 = B`, `5 = A`.
+    pub channel_mask: u8,
+    pub mip_level: u32,
+    pub orbit_yaw: f32,
+    pub orbit_pitch: f32,
+    pub zoom: f32,
+    /// `0 = Sphere`, `1 = Cube`, `2 = Cylinder`, `3 = Torus`.
+    pub primitive_shape: i32,
+    pub light_enabled: bool,
+    pub wireframe: bool,
+    pub dirty: bool,
+    pub last_requested_size: (u32, u32),
+    pub audio_waveform: Option<NativeAudioWaveform>,
+    pub audio_playback: NativeAudioPlaybackState,
+    pub last_audio_poll: Instant,
+}
+
+impl Default for AssetPreviewState {
+    fn default() -> Self {
+        Self {
+            expanded: true,
+            height: 220.0,
+            asset_path: String::new(),
+            info: NativeAssetPreviewInfo::default(),
+            egui_texture_id: None,
+            channel_mask: 0,
+            mip_level: 0,
+            orbit_yaw: -35.0,
+            orbit_pitch: 20.0,
+            zoom: 1.0,
+            primitive_shape: 0,
+            light_enabled: true,
+            wireframe: false,
+            dirty: false,
+            last_requested_size: (256, 256),
+            audio_waveform: None,
+            audio_playback: NativeAudioPlaybackState::default(),
+            last_audio_poll: Instant::now(),
+        }
+    }
+}
+
+impl AssetPreviewState {
+    pub const MIN_HEIGHT: f32 = 96.0;
+    pub const MAX_HEIGHT: f32 = 520.0;
+
+    pub fn set_height_clamped(&mut self, height: f32) {
+        self.height = height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT);
+    }
+
+    pub fn reset_view(&mut self) {
+        self.orbit_yaw = -35.0;
+        self.orbit_pitch = 20.0;
+        self.zoom = 1.0;
+        self.dirty = true;
+    }
+
+    pub fn select_asset(&mut self, path: &str) {
+        if self.asset_path != path {
+            self.asset_path = path.to_string();
+            self.mip_level = 0;
+            self.channel_mask = 0;
+            self.orbit_yaw = -35.0;
+            self.orbit_pitch = 20.0;
+            self.zoom = 1.0;
+            self.wireframe = false;
+            self.info = NativeAssetPreviewInfo::default();
+            self.egui_texture_id = None;
+            self.audio_waveform = None;
+            self.dirty = !path.is_empty();
+        }
+    }
+}
+
 /// Complete persistent state of the native Unbound Editor GUI.
 pub struct EditorState {
     // Theme & Visuals
@@ -709,6 +795,17 @@ pub struct EditorState {
     pub inspected_asset_path: Option<String>,
     pub inspected_asset_info: Option<Value>,
     pub inspected_asset_props: Vec<SerializedProp>,
+    pub inspected_importer_clean: Option<NativeImporterData>,
+    pub inspected_importer_draft: Option<NativeImporterData>,
+    pub inspected_importer_error: Option<String>,
+    pub inspected_importer_platform_tab: usize,
+    pub inspected_model_tab: usize,
+    pub inspected_asset_custom_gui: Option<(String, GuiStreamSnapshot)>,
+    pub inspected_material_use_shader_gui: bool,
+    pub shader_catalog: Vec<NativeShaderInfo>,
+    pub shader_picker_open: bool,
+    pub shader_picker_search: String,
+    pub asset_preview: AssetPreviewState,
     pub inspector_material_props: HashMap<String, Vec<SerializedProp>>,
     pub inspector_expanded_materials: HashSet<String>,
     pub inspector_collapsed_comps: HashSet<String>,
@@ -941,6 +1038,17 @@ impl EditorState {
             inspected_asset_path: None,
             inspected_asset_info: None,
             inspected_asset_props: Vec::new(),
+            inspected_importer_clean: None,
+            inspected_importer_draft: None,
+            inspected_importer_error: None,
+            inspected_importer_platform_tab: 0,
+            inspected_model_tab: 0,
+            inspected_asset_custom_gui: None,
+            inspected_material_use_shader_gui: false,
+            shader_catalog: Vec::new(),
+            shader_picker_open: false,
+            shader_picker_search: String::new(),
+            asset_preview: AssetPreviewState::default(),
             inspector_material_props: HashMap::new(),
             inspector_expanded_materials: HashSet::new(),
             inspector_collapsed_comps: HashSet::new(),

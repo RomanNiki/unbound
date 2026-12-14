@@ -9,6 +9,17 @@ use anyhow::{Result, bail};
 use serde_json::{Map, Number, Value};
 use unbound_host::ManagedRuntime;
 
+pub use crate::editor_gui_ubi1::{
+    AsmdefData, AudioImporterData, AudioPlatformOverride, IMPORTER_KIND_ASMDEF,
+    IMPORTER_KIND_AUDIO, IMPORTER_KIND_GENERIC, IMPORTER_KIND_MATERIAL, IMPORTER_KIND_MODEL,
+    IMPORTER_KIND_PREFAB_ASSET, IMPORTER_KIND_SCENE_ASSET, IMPORTER_KIND_SCRIPT_TEXT,
+    IMPORTER_KIND_TEXTURE, ImporterApplyAction, MAGIC_IMPORTER, MaterialAssetData,
+    MaterialShaderProp, MaterialShaderPropValue, ModelClipSummary, ModelImporterData,
+    NativeAssetPreviewInfo, NativeAudioPlaybackState, NativeAudioWaveform, NativeImporterData,
+    NativeImporterPayload, NativeShaderInfo, PrefabAssetData, SceneAssetData, ScriptTextData,
+    TextureImporterData, TexturePlatformOverride, decode_ubi1, encode_ubi1,
+};
+
 const BRIDGE_TYPE: &str = "Unbound.Host.EditorGuiNativeBridge, Unbound.Host";
 
 const MAGIC_HIERARCHY: u32 = 0x3148_4255; // "UBH1"
@@ -109,6 +120,13 @@ pub enum GuiOpCode {
     AssetRefresh = 88,
     AssetReimport = 89,
     PrefabStageSetOptions = 90,
+    ImporterGet = 91,
+    ImporterApply = 92,
+    ShaderListGet = 93,
+    MaterialSetShader = 94,
+    AssetPreviewUpdate = 95,
+    AudioPreviewWaveform = 96,
+    AudioPreviewPlayStop = 97,
 
     // Menus & Custom Windows (100..109)
     MenuList = 100,
@@ -686,6 +704,61 @@ impl EditorGuiFfi {
             bail!("EditorGuiNativeBridge.ExecuteGuiOp({op:?}) returned {rc}");
         }
         self.take_buffer(ptr, len, decode_op_response)
+    }
+
+    /// Reads an asset's strongly typed importer / asset payload over binary `UBI1` (zero JSON).
+    pub fn read_importer(&self, asset_path: &str) -> Result<NativeImporterData> {
+        let mut w = BinOpWriter::new();
+        w.write_str(asset_path);
+        let req_bytes = w.finish();
+        self.execute_ubi1_op(GuiOpCode::ImporterGet, &req_bytes)
+    }
+
+    /// Applies typed importer edits (or Extract Materials / Textures) over binary `UBI1` and
+    /// returns the refreshed `NativeImporterData` after `SaveAndReimport` (zero JSON).
+    pub fn apply_importer(
+        &self,
+        data: &NativeImporterData,
+        action: ImporterApplyAction,
+    ) -> Result<NativeImporterData> {
+        let req_bytes = encode_ubi1(data, action);
+        self.execute_ubi1_op(GuiOpCode::ImporterApply, &req_bytes)
+    }
+
+    fn execute_ubi1_op(&self, op: GuiOpCode, req_bytes: &[u8]) -> Result<NativeImporterData> {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let rc = unsafe {
+            (self.execute_gui_op)(
+                op as i32,
+                req_bytes.as_ptr(),
+                req_bytes.len().min(i32::MAX as usize) as i32,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            if !ptr.is_null() {
+                unsafe { (self.free_buffer)(ptr) };
+            }
+            bail!("EditorGuiNativeBridge.ExecuteGuiOp({op:?}) returned {rc}");
+        }
+        self.take_buffer(ptr, len, |slice| {
+            if slice.len() >= 4 {
+                let magic = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                if magic == MAGIC_OP_RESP {
+                    match decode_op_response(slice)? {
+                        NativeOpResponse::Err { code, message } => {
+                            bail!("{code}: {message}");
+                        }
+                        NativeOpResponse::Ok(_) => {
+                            bail!("unexpected UBR1 Ok payload for {op:?}");
+                        }
+                    }
+                }
+            }
+            decode_ubi1(slice)
+        })
     }
 }
 
