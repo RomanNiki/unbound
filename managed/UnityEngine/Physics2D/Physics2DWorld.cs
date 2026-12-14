@@ -523,7 +523,7 @@ namespace Unbound.Runtime
                 c.m_StaticBody = null;
             }
             s_Listener.DispatchRemovals();
-            c.m_AttachedBody = null;
+            SetAttachedBody(c, null);
             ForgetIgnores(c);
         }
 
@@ -703,7 +703,7 @@ namespace Unbound.Runtime
             c.m_Layer = c.m_GameObject.m_Layer;
             var rb = FindRigidbody(c);
             if (!ReferenceEquals(rb, c.m_AttachedBody)) c.CaptureSkin();
-            c.m_AttachedBody = rb;
+            SetAttachedBody(c, rb);
             Body body;
             Vector2 framePosition;
             float frameAngle;
@@ -921,12 +921,13 @@ namespace Unbound.Runtime
                 using (Enter(s_Locals[i])) SyncCurrent();
         }
 
-        static bool HasAttachedCollider(Rigidbody2D rb, Body body)
+        static void SetAttachedBody(Collider2D c, Rigidbody2D rb)
         {
-            if (body.Fixtures.Count > 0) return true;
-            for (int j = 0; j < s_Colliders.Count; j++)
-                if (ReferenceEquals(s_Colliders[j].m_AttachedBody, rb)) return true;
-            return false;
+            var prev = c.m_AttachedBody;
+            if (ReferenceEquals(prev, rb)) return;
+            if (prev != null) prev.m_AttachedColliderCount--;
+            c.m_AttachedBody = rb;
+            if (rb != null) rb.m_AttachedColliderCount++;
         }
 
         static void SyncCurrent()
@@ -944,10 +945,11 @@ namespace Unbound.Runtime
                 PoseOf(t, out var position, out var angle);
                 if (position.Equals(rb.m_SyncPosition) && angle == rb.m_SyncAngle) continue;
                 body.SetTransform(ToB2(position), angle);
-                // Syncing a transform wakes a non-static body only when it has an attached collider
-                // (matches the Unity 6000.0.71f1 Editor: a sleeping collider-less body moved via
-                // Transform stays asleep).
-                if (body.BodyType != BodyType.StaticBody && !body.IsAwake && HasAttachedCollider(rb, body))
+                // Syncing a transform wakes a non-static body (and resets its sleep timer) only when
+                // it has an attached collider (matches the Unity 6000.0.71f1 Editor: a sleeping
+                // collider-less body moved via Transform stays asleep).
+                if (body.BodyType != BodyType.StaticBody
+                    && (body.Fixtures.Count > 0 || rb.m_AttachedColliderCount > 0))
                     body.IsAwake = true;
                 rb.m_SyncPosition = position;
                 rb.m_SyncAngle = angle;

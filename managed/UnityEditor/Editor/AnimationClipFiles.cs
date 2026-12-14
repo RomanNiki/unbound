@@ -102,7 +102,7 @@ namespace Unbound.Runtime
                 if (type != typeof(Transform) && typeof(Transform).IsAssignableFrom(type) && VectorHead(c.Binding.Attribute))
                     return $"its curve {c.Binding} is a {type.Name}'s Transform vector curve, whose form in a clip file is not measured";
             }
-            if (clip.m_HumanAvatar != null || clip.m_HumanTransformPaths != null) return "it is a humanoid clip";
+            if (clip.HasHumanAvatar || clip.m_HumanTransformPaths != null) return "it is a humanoid clip";
             foreach (var o in clip.m_ObjectCurves)
                 if (Unnamed(o.Binding.ResolveType()) is string unnamed) return $"its object reference curve {o.Binding} {unnamed}";
             if (clip.m_BindingsBuilt && clip.m_Legacy) return "it is a legacy clip an AnimationUtility edit has built, whose file is not measured";

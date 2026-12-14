@@ -149,7 +149,7 @@ namespace UnityEngine
             internal int m_StatsVersion = -1;
             internal (int Version, float Start, float Stop)? m_KeptSettingsRange;
             internal Avatar m_HumanAvatar;
-            internal Avatar m_FallbackHumanAvatar;
+            internal ClipAvatarSpec m_ClipAvatar;
             internal float m_TakeStart;
             internal bool m_HumanConverted;
             internal Unbound.Runtime.Humanoid.HumanClipMotion m_HumanClipMotion;
@@ -682,7 +682,7 @@ namespace UnityEngine
             get
             {
                 // A Humanoid model clip's length is known once its muscle curves are.
-                if (m_HumanAvatar != null && !m_HumanConverted) ConvertHumanCurves();
+                if (HasHumanAvatar && !m_HumanConverted) ConvertHumanCurves();
                 if (m_HasRange) return Math.Max(0f, m_StopTime - m_StartTime);
                 if (m_HeldLengthVersion == m_Version) return m_HeldLength;
                 bool measured = Compat.DefaultConstructorStateMeasured;
@@ -1185,7 +1185,7 @@ namespace UnityEngine
         {
             get
             {
-                if (m_HumanAvatar != null && !m_HumanConverted) ConvertHumanCurves();
+                if (HasHumanAvatar && !m_HumanConverted) ConvertHumanCurves();
                 return m_KeptSettingsRange is { } k && k.Version == m_Version ? k.Stop : m_HasRange ? m_StopTime : length;
             }
         }
@@ -2494,19 +2494,9 @@ namespace Unbound.Runtime
             }
 
             var humanAvatar = body.Ref("m_UnboundHumanAvatar");
-            var sourceAvatar = humanAvatar.IsNull ? null : resolver.Resolve(humanAvatar, typeof(Avatar)) as Avatar;
+            if (!humanAvatar.IsNull) clip.m_HumanAvatar = resolver.Resolve(humanAvatar, typeof(Avatar)) as Avatar;
             if (body.Get("m_UnboundClipAvatar") is YNode clipAvatarNode)
-            {
-                var clipAvatar = Avatar.Create();
-                clipAvatar.name = clipAvatarNode.Str("m_Name");
-                clipAvatar.ReadSerialized(clipAvatarNode, resolver);
-                clip.m_HumanAvatar = clipAvatar;
-                clip.m_FallbackHumanAvatar = sourceAvatar;
-            }
-            else if (sourceAvatar != null)
-            {
-                clip.m_HumanAvatar = sourceAvatar;
-            }
+                clip.m_ClipAvatar = AnimationClip.ClipAvatarSpec.Read(clipAvatarNode, resolver);
 
             var muscle = body.Get("m_MuscleClip");
             if (muscle != null && body.Int("m_MuscleClipSize") > 0) PlayerClip.Read(clip, body, muscle, resolver);

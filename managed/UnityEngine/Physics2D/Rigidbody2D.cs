@@ -39,6 +39,7 @@ namespace UnityEngine
         internal Unbound.Runtime.Physics2DWorld.Space m_Space;
         internal bool m_BodyDirty;
         internal bool m_MassDirty;
+        internal int m_AttachedColliderCount;
         internal Vector2 m_PendingVelocity;
         internal float m_PendingAngularVelocity;
         internal float m_PendingInertia;

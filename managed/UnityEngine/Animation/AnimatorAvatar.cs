@@ -41,37 +41,38 @@ namespace UnityEngine
         }
 
         /// <summary>The avatar's skeleton and human, built on first use; null when invalid.</summary>
-        internal AvatarConstant Constant => BuildConstant(logError: true);
-
-        internal AvatarConstant BuildConstant(bool logError)
+        internal AvatarConstant Constant
         {
-            if (m_Built) return m_Constant;
-            m_Built = true;
-            if (m_Human && m_Root != null)
+            get
             {
-                var desc = m_Description;
-                bool autoMapped = m_ModelAvatar && m_AutoGenerateMapping
-                    && (desc.human == null || desc.human.Length == 0
-                        || desc.skeleton == null || desc.skeleton.Length == 0);
-                if (autoMapped)
-                    AvatarAutoMapping.Populate(m_Root, ref desc);
-                // In the model file's order, as the generic skeleton: what a deoptimized
-                // hierarchy is rebuilt in (6000.0.71f1, tests/projects/animoptimize h.deopt).
-                m_Constant = AvatarBuild.Build(m_Root, desc, true, false, out string error, m_SkeletonOrder);
-                if (m_Constant != null)
+                if (m_Built) return m_Constant;
+                m_Built = true;
+                if (m_Human && m_Root != null)
                 {
-                    if (autoMapped) m_Description = desc;
+                    var desc = m_Description;
+                    bool autoMapped = m_ModelAvatar && m_AutoGenerateMapping
+                        && (desc.human == null || desc.human.Length == 0
+                            || desc.skeleton == null || desc.skeleton.Length == 0);
+                    if (autoMapped)
+                        AvatarAutoMapping.Populate(m_Root, ref desc);
+                    // In the model file's order, as the generic skeleton: what a deoptimized
+                    // hierarchy is rebuilt in (6000.0.71f1, tests/projects/animoptimize h.deopt).
+                    m_Constant = AvatarBuild.Build(m_Root, desc, true, false, out string error, m_SkeletonOrder);
+                    if (m_Constant != null)
+                    {
+                        if (autoMapped) m_Description = desc;
+                    }
+                    else
+                    {
+                        Debug.LogError($"Avatar '{name}' is invalid: {error}");
+                        // Imported humanoid model avatars whose rig configuration failed still
+                        // deserialize with a non-null empty avatar asset (`isValid == true`,
+                        // `isHuman == false`; tests/projects/humanmotionavatar automap_disabled).
+                        if (m_ModelAvatar) m_Constant = AvatarConstant.Empty;
+                    }
                 }
-                else
-                {
-                    if (logError) Debug.LogError($"Avatar '{name}' is invalid: {error}");
-                    // Imported humanoid model avatars whose rig configuration failed still
-                    // deserialize with a non-null empty avatar asset (`isValid == true`,
-                    // `isHuman == false`; tests/projects/humanmotionavatar automap_disabled).
-                    if (m_ModelAvatar) m_Constant = AvatarConstant.Empty;
-                }
+                return m_Constant;
             }
-            return m_Constant;
         }
 
         public bool isValid => m_ModelGeneric || Constant != null;

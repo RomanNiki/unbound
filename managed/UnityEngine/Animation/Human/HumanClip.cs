@@ -12,9 +12,45 @@ namespace UnityEngine
         /// <summary>The avatar a Humanoid model's clip is converted with (its model's, or the one it
         /// copies).</summary>
         internal Avatar m_HumanAvatar { get => m_State.m_HumanAvatar; set => m_State.m_HumanAvatar = value; }
-        /// <summary>Fallback source avatar when a CopyFromOther clip carries an ephemeral clip avatar
-        /// built from its own humanDescription.</summary>
-        internal Avatar m_FallbackHumanAvatar { get => m_State.m_FallbackHumanAvatar; set => m_State.m_FallbackHumanAvatar = value; }
+        /// <summary>Ephemeral descriptor for converting a CopyFromOther humanoid clip against its own
+        /// model hierarchy and normalized HumanDescription without registering a UnityEngine.Avatar
+        /// object in ObjectRegistry.</summary>
+        internal ClipAvatarSpec m_ClipAvatar { get => m_State.m_ClipAvatar; set => m_State.m_ClipAvatar = value; }
+        internal bool HasHumanAvatar => m_State.m_HumanAvatar != null || m_State.m_ClipAvatar != null;
+
+        internal sealed class ClipAvatarSpec
+        {
+            public string Name;
+            public GameObject Root;
+            public Transform[] SkeletonOrder;
+            public HumanDescription Description;
+
+            public static ClipAvatarSpec Read(YNode body, IReferenceResolver resolver)
+            {
+                var human = body.Get("m_UnboundHumanDescription");
+                if (human == null) return null;
+                var rootRef = body.Ref("m_UnboundRoot");
+                var root = rootRef.IsNull ? null : resolver.Resolve(rootRef, typeof(GameObject)) as GameObject;
+                Transform[] order = null;
+                if (body.Get("m_UnboundSkeletonOrder") is YNode orderNode)
+                {
+                    var transforms = new List<Transform>();
+                    foreach (var item in orderNode.Seq())
+                        transforms.Add(resolver.Resolve(item.AsRef(), typeof(Transform)) as Transform);
+                    order = transforms.ToArray();
+                }
+                return new ClipAvatarSpec
+                {
+                    Name = body.Str("m_Name"),
+                    Root = root,
+                    SkeletonOrder = order,
+                    Description = HumanDescription.Read(human),
+                };
+            }
+
+            public AvatarConstant Build() =>
+                Root != null ? AvatarBuild.Build(Root, Description, true, false, out _, SkeletonOrder) : null;
+        }
         /// <summary>A model clip's start on its take (seconds; 0 for other clips): its curves' key
         /// times are the take's less this.</summary>
         internal float m_TakeStart { get => m_State.m_TakeStart; set => m_State.m_TakeStart = value; }
@@ -325,7 +361,7 @@ namespace UnityEngine
         internal void EnsureHumanCurves()
         {
             ConvertHumanCurves();
-            if (m_HumanMirrored == m_Mirror || (m_HumanAvatar != null && !m_HumanConverted)) return;
+            if (m_HumanMirrored == m_Mirror || (HasHumanAvatar && !m_HumanConverted)) return;
             m_HumanMirrored = m_Mirror;
             MirrorHumanCurves();
             if (m_Mirror && !Compat.HumanClipMirroredGoalDefaults) NoteMirroredWithoutFootGoals();
@@ -509,7 +545,7 @@ namespace UnityEngine
         /// <summary>Converts a Humanoid model's transform curves into muscle curves (once).</summary>
         internal void ConvertHumanCurves()
         {
-            if (m_HumanConverted || m_HumanAvatar == null) return;
+            if (m_HumanConverted || !HasHumanAvatar) return;
             m_HumanConverted = true;
             ConvertHumanCurvesOnce();
         }
@@ -518,16 +554,21 @@ namespace UnityEngine
         // would otherwise be allocated on every call.
         void ConvertHumanCurvesOnce()
         {
-            var avatar = m_HumanAvatar;
-            var constant = avatar.BuildConstant(logError: m_FallbackHumanAvatar == null);
-            if ((constant == null || !constant.IsHuman) && m_FallbackHumanAvatar != null)
+            AvatarConstant constant = null;
+            string avatarName = null;
+            if (m_ClipAvatar != null)
             {
-                avatar = m_FallbackHumanAvatar;
-                constant = avatar.Constant;
+                avatarName = m_ClipAvatar.Name;
+                constant = m_ClipAvatar.Build();
+            }
+            if ((constant == null || !constant.IsHuman) && m_HumanAvatar != null)
+            {
+                avatarName = m_HumanAvatar.name;
+                constant = m_HumanAvatar.Constant;
             }
             if (constant == null || !constant.IsHuman)
             {
-                Debug.LogWarning($"AnimationClip '{name}': its avatar '{avatar.name}' is not a valid human; the clip keeps its transform curves");
+                Debug.LogWarning($"AnimationClip '{name}': its avatar '{avatarName}' is not a valid human; the clip keeps its transform curves");
                 return;
             }
             var skel = constant.AvatarSkeleton;

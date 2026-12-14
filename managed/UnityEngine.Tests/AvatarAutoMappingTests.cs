@@ -496,32 +496,43 @@ namespace UnityEngine.Tests
                     resolver.Add(9000000, targetAvatar);
                     resolver.Add(200, clipRoot);
 
-                    // 1) With inline clip avatar: RootT.y is normalized against ClipRig's 1x HumanScale (~1.0),
-                    // NOT collapsed by TargetRig's 6x HumanScale (~0.21).
                     var clipWithInline = new AnimationClip();
-                    clipWithInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(true, false)).Single().Body, resolver);
-                    var values = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
-                    clipWithInline.SampleHuman(0f, values);
-                    float inlineRootY = values[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
-                    Assert.True(Mathf.Abs(inlineRootY - 1f) < 0.05f,
-                        $"Expected normalized RootT.y near 1.0 using clip avatar, got {inlineRootY}");
-
-                    // 2) Control without inline clip avatar: falls back to 6x TargetRig source avatar,
-                    // collapsing RootT.y to ~0.21 (proving inline clip avatar changes the result).
                     var clipWithoutInline = new AnimationClip();
-                    clipWithoutInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(false, false)).Single().Body, resolver);
-                    var valuesNoInline = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
-                    clipWithoutInline.SampleHuman(0f, valuesNoInline);
-                    float fallbackRootY = valuesNoInline[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
-                    Assert.True(fallbackRootY < 0.35f && inlineRootY / fallbackRootY > 3.5f,
-                        $"Expected collapsed RootT.y on 6x source avatar ({fallbackRootY}) vs 1x clip avatar ({inlineRootY})");
-
-                    // 3) Invalid inline clip avatar falls back cleanly to source avatar without breaking conversion.
                     var clipInvalidInline = new AnimationClip();
-                    clipInvalidInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(true, true)).Single().Body, resolver);
-                    var valuesInvalid = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
-                    clipInvalidInline.SampleHuman(0f, valuesInvalid);
-                    Near.Equal(fallbackRootY, valuesInvalid[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1], 1e-4f);
+                    try
+                    {
+                        // 1) With inline clip avatar: RootT.y is normalized against ClipRig's 1x HumanScale (~1.0),
+                        // NOT collapsed by TargetRig's 6x HumanScale (~0.21), and no phantom Avatar is registered.
+                        clipWithInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(true, false)).Single().Body, resolver);
+                        Assert.DoesNotContain(Resources.FindObjectsOfTypeAll<Avatar>(), a => a.name == "ClipRigAvatar");
+                        var values = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                        clipWithInline.SampleHuman(0f, values);
+                        float inlineRootY = values[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+                        Assert.True(Mathf.Abs(inlineRootY - 1f) < 0.05f,
+                            $"Expected normalized RootT.y near 1.0 using clip avatar, got {inlineRootY}");
+
+                        // 2) Control without inline clip avatar: falls back to 6x TargetRig source avatar,
+                        // collapsing RootT.y to ~0.21 (proving inline clip avatar changes the result).
+                        clipWithoutInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(false, false)).Single().Body, resolver);
+                        var valuesNoInline = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                        clipWithoutInline.SampleHuman(0f, valuesNoInline);
+                        float fallbackRootY = valuesNoInline[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+                        Assert.True(fallbackRootY < 0.35f && inlineRootY / fallbackRootY > 3.5f,
+                            $"Expected collapsed RootT.y on 6x source avatar ({fallbackRootY}) vs 1x clip avatar ({inlineRootY})");
+
+                        // 3) Invalid inline clip avatar falls back cleanly to source avatar without breaking conversion.
+                        clipInvalidInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(true, true)).Single().Body, resolver);
+                        var valuesInvalid = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                        clipInvalidInline.SampleHuman(0f, valuesInvalid);
+                        Near.Equal(fallbackRootY, valuesInvalid[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1], 1e-4f);
+                        Assert.DoesNotContain(Resources.FindObjectsOfTypeAll<Avatar>(), a => a.name == "ClipRigAvatar");
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(clipWithInline);
+                        Object.DestroyImmediate(clipWithoutInline);
+                        Object.DestroyImmediate(clipInvalidInline);
+                    }
                 }
                 finally
                 {
