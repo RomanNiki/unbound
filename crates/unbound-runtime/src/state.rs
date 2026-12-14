@@ -513,9 +513,13 @@ impl AudioMetaCache {
 
     pub(crate) fn save(&mut self) -> Result<()> {
         static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        static AUDIO_META_SAVE_LOCK: Mutex<()> = Mutex::new(());
         if !self.dirty {
             return Ok(());
         }
+        let _save_guard = AUDIO_META_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }

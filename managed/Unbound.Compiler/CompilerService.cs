@@ -172,6 +172,7 @@ public sealed partial class CompilerService
                 return sourcesDir;
             }, LazyThreadSafetyMode.ExecutionAndPublication);
 
+            IsWarmCache = hashCache.HasPersistedEntries;
             PrewarmFileIdentities(request, hashCache);
 
             BclIdentitiesBlock = JoinIdentities(request.BclReferences, hashCache);
@@ -190,7 +191,6 @@ public sealed partial class CompilerService
             RequestAnalyzersBlock = analyzerSb.ToString();
 
             RequestAnalyzersDefineIndependent = DefineSensitivityCache.AreRequestAnalyzersEligible(request.Analyzers);
-            IsWarmCache = hashCache.HasPersistedEntries;
             var existingAnalyzers = new List<string>(request.Analyzers.Count);
             HashSet<string>? seenAnalyzers = request.Analyzers.Count > 1 ? new HashSet<string>(StringComparer.Ordinal) : null;
             foreach (var analyzer in request.Analyzers)

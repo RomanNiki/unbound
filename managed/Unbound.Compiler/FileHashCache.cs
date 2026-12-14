@@ -30,7 +30,7 @@ internal sealed class FileHashCache
     readonly ConcurrentDictionary<string, string> _identities = new(StringComparer.Ordinal);
     volatile bool _dirty;
 
-    internal bool HasPersistedEntries => !_hashes.IsEmpty;
+    internal bool HasPersistedEntries { get; private set; }
 
     FileHashCache(string? path)
     {
@@ -79,12 +79,14 @@ internal sealed class FileHashCache
                 return cache;
             }
             cache._recordedAtTicks = recordedAtTicks;
+            cache.HasPersistedEntries = !cache._hashes.IsEmpty;
         }
         catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is EndOfStreamException || e is FormatException)
         {
             // Corrupt or truncated cache file: start fresh cleanly and rewrite on next save.
             cache._hashes.Clear();
             cache._recordedAtTicks = 0;
+            cache.HasPersistedEntries = false;
             cache._dirty = true;
         }
         return cache;

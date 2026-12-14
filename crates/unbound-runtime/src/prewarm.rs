@@ -193,11 +193,11 @@ impl PrewarmProgress {
     /// Requests prompt cooperative cancellation of the pre-warm run, waking any paused workers.
     pub fn cancel(&self) {
         let mut paused_since = self.pause_state.lock().unwrap_or_else(|p| p.into_inner());
-        self.cancelled.store(true, Ordering::Release);
         if let Some(since) = paused_since.take() {
             let delta = since.elapsed().as_millis().min(u64::MAX as u128) as u64;
             self.paused_ms.fetch_add(delta, Ordering::AcqRel);
         }
+        self.cancelled.store(true, Ordering::Release);
         self.pause_cv.notify_all();
     }
 
@@ -213,14 +213,16 @@ impl PrewarmProgress {
             return;
         }
         let mut paused_since = self.pause_state.lock().unwrap_or_else(|p| p.into_inner());
-        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        let prev = self.paused.load(Ordering::Acquire);
         if paused && !prev {
             *paused_since = Some(Instant::now());
+            self.paused.store(true, Ordering::Release);
         } else if !paused && prev {
             if let Some(since) = paused_since.take() {
                 let delta = since.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 self.paused_ms.fetch_add(delta, Ordering::AcqRel);
             }
+            self.paused.store(false, Ordering::Release);
             self.pause_cv.notify_all();
         }
     }
@@ -603,7 +605,6 @@ impl<'a> PrewarmEngine<'a> {
     /// Executes all four pre-warm phases into `unbound_project::unbound_dir(&project.root)`.
     pub fn run(&self) -> Result<PrewarmReport> {
         let _active_guard = ActiveProgressGuard::install(self.progress.clone());
-        let overall_start = Instant::now();
         let imports_dir = unbound_project::unbound_dir(&self.project.root).join("Imports");
         let imports = AssetCache::for_project(&self.project.root);
         let sample_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -634,7 +635,6 @@ impl<'a> PrewarmEngine<'a> {
 
         if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
-                overall_start,
                 PrewarmPhaseStats::default(),
                 PrewarmPhaseStats::default(),
                 PrewarmPhaseStats::default(),
@@ -845,7 +845,6 @@ impl<'a> PrewarmEngine<'a> {
 
         if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
-                overall_start,
                 indexing_stats,
                 PrewarmPhaseStats::default(),
                 PrewarmPhaseStats::default(),
@@ -977,7 +976,6 @@ impl<'a> PrewarmEngine<'a> {
 
         if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
-                overall_start,
                 indexing_stats,
                 textures_stats,
                 PrewarmPhaseStats::default(),
@@ -1038,7 +1036,6 @@ impl<'a> PrewarmEngine<'a> {
 
         if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
-                overall_start,
                 indexing_stats,
                 textures_stats,
                 sprite_atlases_stats,
@@ -1098,7 +1095,6 @@ impl<'a> PrewarmEngine<'a> {
         if !self.progress.wait_if_paused() {
             let _ = imports.save();
             return Ok(self.finalize_cancelled(
-                overall_start,
                 indexing_stats,
                 textures_stats,
                 sprite_atlases_stats,
@@ -1184,7 +1180,6 @@ impl<'a> PrewarmEngine<'a> {
 
         if !self.progress.wait_if_paused() {
             return Ok(self.finalize_cancelled(
-                overall_start,
                 indexing_stats,
                 textures_stats,
                 sprite_atlases_stats,
@@ -1441,7 +1436,6 @@ impl<'a> PrewarmEngine<'a> {
 
         if self.progress.is_cancelled() {
             return Ok(self.finalize_cancelled(
-                overall_start,
                 indexing_stats,
                 textures_stats,
                 sprite_atlases_stats,
@@ -1452,7 +1446,6 @@ impl<'a> PrewarmEngine<'a> {
             ));
         }
 
-        let _ = overall_start;
         self.progress.set_current_asset_blocking("");
         self.progress.set_phase(PrewarmPhase::Done);
         self.notify();
@@ -1483,7 +1476,6 @@ impl<'a> PrewarmEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn finalize_cancelled(
         &self,
-        _overall_start: Instant,
         indexing: PrewarmPhaseStats,
         textures: PrewarmPhaseStats,
         sprite_atlases: PrewarmPhaseStats,

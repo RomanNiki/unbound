@@ -621,9 +621,11 @@ impl AssetCache {
     /// cache handles (such as background prewarm and runtime asset loading) never clobber each
     /// other's file-hash stamps.
     pub fn save(&self) -> Result<()> {
+        static INDEX_SAVE_LOCK: Mutex<()> = Mutex::new(());
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return Ok(());
         }
+        let _save_guard = INDEX_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let index_path = self.dir.join("index.bin");
         let mut merged = fs::read(&index_path)
             .ok()
@@ -1387,6 +1389,54 @@ mod tests {
         let kept = check.index.read().unwrap().files[a_src.to_string_lossy().as_ref()];
         assert_eq!(kept.mtime_ns, newer_stamp.mtime_ns);
         assert_eq!(kept.hash, newer_stamp.hash);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_cache_handles_save_concurrently_without_losing_entries() {
+        let dir = temp_dir("parallel-save-merge");
+        let cache_dir = dir.join("cache");
+        let thread_count = 8usize;
+        let files: Vec<(PathBuf, PathBuf)> = (0..thread_count)
+            .map(|i| {
+                let src = dir.join(format!("item_{i}.png"));
+                let meta = dir.join(format!("item_{i}.png.meta"));
+                fs::write(&src, format!("payload-{i}")).unwrap();
+                fs::write(&meta, format!("n: {i}\n")).unwrap();
+                (src, meta)
+            })
+            .collect();
+
+        let barrier = Arc::new(std::sync::Barrier::new(thread_count));
+        std::thread::scope(|scope| {
+            for (src, meta) in &files {
+                let cache_dir = &cache_dir;
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let handle = AssetCache::new(cache_dir);
+                    let importer = Counting(AtomicUsize::new(0));
+                    handle.get_or_import(&importer, src, meta).unwrap();
+                    barrier.wait();
+                    handle.save().unwrap();
+                });
+            }
+        });
+
+        let reloaded = AssetCache::new(&cache_dir);
+        let index = reloaded.index.read().unwrap();
+        for (src, meta) in &files {
+            assert!(
+                index.files.contains_key(src.to_string_lossy().as_ref()),
+                "missing source stamp for {}",
+                src.display()
+            );
+            assert!(
+                index.files.contains_key(meta.to_string_lossy().as_ref()),
+                "missing meta stamp for {}",
+                meta.display()
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

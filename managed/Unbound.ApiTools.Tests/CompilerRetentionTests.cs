@@ -360,6 +360,19 @@ public class CompilerRetentionTests
             Assert.Equal(0, afterDefineChange.Failed);
             Assert.Equal("compiled", afterDefineChange.Assemblies.Single(a => a.Name == "App").Status);
             Assert.Equal("cached", afterDefineChange.Assemblies.Single(a => a.Name == "Lib").Status);
+
+            // Cold FileHashCache.HasPersistedEntries must remain false even after GetFileIdentity
+            // populates in-memory hashes, and become true only after SaveIfDirty() + Load().
+            var freshCacheDir = Path.Combine(root, "fresh-hash-cache");
+            var coldCache = FileHashCache.Load(freshCacheDir);
+            Assert.False(coldCache.HasPersistedEntries);
+            var id = coldCache.GetFileIdentity(pluginDll);
+            Assert.StartsWith(pluginDll + "=", id, StringComparison.Ordinal);
+            Assert.False(coldCache.HasPersistedEntries);
+            coldCache.SaveIfDirty();
+
+            var warmCache = FileHashCache.Load(freshCacheDir);
+            Assert.True(warmCache.HasPersistedEntries);
         }
         finally
         {
