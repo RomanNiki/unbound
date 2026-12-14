@@ -14,7 +14,7 @@ use crate::build_android_gradle::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2391,6 +2391,16 @@ const MACHO_N_STAB: u8 = 0xe0;
 const MACHO_N_TYPE: u8 = 0x0e;
 const MACHO_N_EXT: u8 = 0x01;
 const MACHO_N_UNDF: u8 = 0x00;
+const MACHO_N_WEAK_DEF: u16 = 0x0080;
+
+fn read_u16_endian(bytes: &[u8], little_endian: bool) -> u16 {
+    let arr = [bytes[0], bytes[1]];
+    if little_endian {
+        u16::from_le_bytes(arr)
+    } else {
+        u16::from_be_bytes(arr)
+    }
+}
 
 fn read_u32_endian(bytes: &[u8], little_endian: bool) -> u32 {
     let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
@@ -2670,14 +2680,20 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
     }
 }
 
-/// Shared pure-Rust Mach-O defined external export visitor.
-/// Invokes `visitor(name, is_text_section)` for every non-STAB, defined external entry in
-/// `LC_SYMTAB` without external tools (`nm`/`otool`).
-fn visit_defined_macho_exports(
+struct MachoExtSym<'a> {
+    name: &'a str,
+    is_defined: bool,
+    is_text: bool,
+    is_weak_def: bool,
+}
+
+/// Shared pure-Rust Mach-O external symbol visitor.
+/// Invokes `visitor` for every non-STAB external entry in `LC_SYMTAB` without external tools.
+fn visit_macho_ext_symbols(
     file: &mut fs::File,
     offset: u64,
     size: u64,
-    visitor: &mut impl FnMut(&str, bool),
+    visitor: &mut impl FnMut(MachoExtSym<'_>),
 ) {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -2781,13 +2797,15 @@ fn visit_defined_macho_exports(
 
     for chunk in sym_buf.chunks_exact(entry_size) {
         let n_type = chunk[4];
-        if (n_type & MACHO_N_STAB) != 0
-            || (n_type & MACHO_N_EXT) == 0
-            || (n_type & MACHO_N_TYPE) == MACHO_N_UNDF
-        {
+        if (n_type & MACHO_N_STAB) != 0 || (n_type & MACHO_N_EXT) == 0 {
             continue;
         }
+        let is_undef_type = (n_type & MACHO_N_TYPE) == MACHO_N_UNDF;
+        let has_nonzero_value = chunk[8..entry_size].iter().any(|&b| b != 0);
+        // Tentative/common definitions encode N_UNDF with non-zero size in n_value.
+        let is_defined = !is_undef_type || has_nonzero_value;
         let n_sect = chunk[5] as usize;
+        let n_desc = read_u16_endian(&chunk[6..8], little_endian);
         let n_strx = read_u32_endian(&chunk[0..4], little_endian) as usize;
         if n_strx >= str_buf.len() {
             continue;
@@ -2799,11 +2817,33 @@ fn visit_defined_macho_exports(
         };
         let is_text =
             !(n_sect > 0 && n_sect <= section_is_text.len() && !section_is_text[n_sect - 1]);
-        visitor(sym_str, is_text);
+        visitor(MachoExtSym {
+            name: sym_str,
+            is_defined,
+            is_text,
+            is_weak_def: (n_desc & MACHO_N_WEAK_DEF) != 0,
+        });
     }
 }
 
-/// Visits defined external Mach-O exports across thin, fat/universal (preferring arm64), and `ar`
+/// Shared pure-Rust Mach-O defined external export visitor.
+/// Invokes `visitor(name, is_text_section)` for every non-STAB, defined external entry in
+/// `LC_SYMTAB` without external tools (`nm`/`otool`).
+fn visit_defined_macho_exports(
+    file: &mut fs::File,
+    offset: u64,
+    size: u64,
+    visitor: &mut impl FnMut(&str, bool),
+) {
+    visit_macho_ext_symbols(file, offset, size, &mut |sym| {
+        if sym.is_defined {
+            visitor(sym.name, sym.is_text);
+        }
+    });
+}
+
+/// Visits defined external Mach-O exports across thin, fat/universal (visiting arm64 first and
+/// then peer slices so incomplete arm64 slices still expose exports from peer slices), and `ar`
 /// static-archive binaries.
 fn visit_defined_binary_exports(path: &Path, visitor: &mut impl FnMut(&str, bool)) {
     let Ok(mut file) = fs::File::open(path) else {
@@ -2812,29 +2852,90 @@ fn visit_defined_binary_exports(path: &Path, visitor: &mut impl FnMut(&str, bool
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return;
     };
-    let (slice_off, slice_size) = if let Some(slices) = read_fat_slices(&mut file, file_len) {
-        if let Some((_, off, sz)) = slices
+    let mut ranges: Vec<(u64, u64)> = if let Some(slices) = read_fat_slices(&mut file, file_len) {
+        let mut ordered: Vec<(u64, u64)> = slices
             .iter()
             .copied()
-            .find(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
-        {
-            (off, sz)
-        } else if let Some((_, off, sz)) = slices.first().copied() {
-            (off, sz)
-        } else {
-            return;
-        }
+            .filter(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect();
+        ordered.extend(
+            slices
+                .into_iter()
+                .filter(|(cpu, _, _)| *cpu != MACHO_CPU_TYPE_ARM64)
+                .map(|(_, off, sz)| (off, sz)),
+        );
+        ordered
     } else {
-        (0, file_len)
+        vec![(0, file_len)]
     };
 
-    let is_ar = for_each_ar_member(&mut file, slice_off, slice_size, |f, m_off, m_size| {
-        visit_defined_macho_exports(f, m_off, m_size, visitor);
+    for (slice_off, slice_size) in ranges.drain(..) {
+        let is_ar = for_each_ar_member(&mut file, slice_off, slice_size, |f, m_off, m_size| {
+            visit_defined_macho_exports(f, m_off, m_size, visitor);
+            true
+        });
+        if !is_ar {
+            visit_defined_macho_exports(&mut file, slice_off, slice_size, visitor);
+        }
+    }
+}
+
+/// Checks whether an `arm64` static archive slice inside a universal binary is complete relative to
+/// peer architecture slices (e.g. `x86_64`).
+///
+/// Some universal simulator static libraries ship a truncated `arm64` slice containing only thin
+/// wrapper objects while omitting the core engine objects present in `x86_64`. When any unresolved
+/// external reference in the `arm64` slice is strongly defined in a peer slice of the same archive,
+/// the `arm64` slice cannot link cleanly and must be treated as unsupported for arm64 Simulator.
+fn arm64_ar_slice_is_complete_against_peers(
+    file: &mut fs::File,
+    arm64_offset: u64,
+    arm64_size: u64,
+    peer_slices: &[(u64, u64)],
+) -> bool {
+    if peer_slices.is_empty() {
+        return true;
+    }
+    let mut arm64_defined = HashSet::<String>::new();
+    let mut arm64_undef = HashSet::<String>::new();
+    let is_ar = for_each_ar_member(file, arm64_offset, arm64_size, |f, m_off, m_size| {
+        visit_macho_ext_symbols(f, m_off, m_size, &mut |sym| {
+            if sym.is_defined {
+                arm64_defined.insert(sym.name.to_string());
+            } else {
+                arm64_undef.insert(sym.name.to_string());
+            }
+        });
         true
     });
     if !is_ar {
-        visit_defined_macho_exports(&mut file, slice_off, slice_size, visitor);
+        return true;
     }
+    arm64_undef.retain(|name| !arm64_defined.contains(name));
+    if arm64_undef.is_empty() {
+        return true;
+    }
+
+    for &(peer_off, peer_sz) in peer_slices {
+        let mut missing_from_arm64 = false;
+        let _ = for_each_ar_member(file, peer_off, peer_sz, |f, m_off, m_size| {
+            visit_macho_ext_symbols(f, m_off, m_size, &mut |sym| {
+                if !missing_from_arm64
+                    && sym.is_defined
+                    && !sym.is_weak_def
+                    && arm64_undef.contains(sym.name)
+                {
+                    missing_from_arm64 = true;
+                }
+            });
+            !missing_from_arm64
+        });
+        if missing_from_arm64 {
+            return false;
+        }
+    }
+    true
 }
 
 fn extract_defined_sim_exports_from_binary(path: &Path, out: &mut BTreeMap<String, SimExportKind>) {
@@ -2929,16 +3030,23 @@ fn binary_supports_ios_simulator_arm64(path: &Path, kind: IosPluginKind) -> bool
     };
     if let Some(slices) = read_fat_slices(&mut file, file_len) {
         let arm64_slices: Vec<(u64, u64)> = slices
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
             .map(|(_, off, sz)| (off, sz))
             .collect();
         if arm64_slices.is_empty() {
             return false;
         }
-        return arm64_slices
+        let peer_slices: Vec<(u64, u64)> = slices
             .into_iter()
-            .any(|(off, sz)| slice_supports_ios_simulator_arm64(&mut file, off, sz));
+            .filter(|(cpu, _, _)| *cpu != MACHO_CPU_TYPE_ARM64)
+            .map(|(_, off, sz)| (off, sz))
+            .collect();
+        return arm64_slices.into_iter().any(|(off, sz)| {
+            slice_supports_ios_simulator_arm64(&mut file, off, sz)
+                && arm64_ar_slice_is_complete_against_peers(&mut file, off, sz, &peer_slices)
+        });
     }
     slice_supports_ios_simulator_arm64(&mut file, 0, file_len)
 }
@@ -10957,6 +11065,17 @@ end
         legacy_iphoneos: bool,
         entries: &[(&str, u8)],
     ) -> Vec<u8> {
+        let with_desc: Vec<(&str, u8, u16)> =
+            entries.iter().map(|&(name, ty)| (name, ty, 0u16)).collect();
+        make_synthetic_macho64_object_with_desc(cputype, platform, legacy_iphoneos, &with_desc)
+    }
+
+    fn make_synthetic_macho64_object_with_desc(
+        cputype: u32,
+        platform: Option<u32>,
+        legacy_iphoneos: bool,
+        entries: &[(&str, u8, u16)],
+    ) -> Vec<u8> {
         let mut cmds = Vec::new();
         let mut ncmds = 0u32;
         if let Some(plat) = platform {
@@ -10978,14 +11097,14 @@ end
         let mut symtab_bytes = Vec::new();
         let mut strtab_bytes = vec![0u8];
         if !entries.is_empty() {
-            for &(name, n_type) in entries {
+            for &(name, n_type, n_desc) in entries {
                 let strx = strtab_bytes.len() as u32;
                 strtab_bytes.extend_from_slice(name.as_bytes());
                 strtab_bytes.push(0);
                 symtab_bytes.extend_from_slice(&strx.to_le_bytes());
                 symtab_bytes.push(n_type);
                 symtab_bytes.push(1); // n_sect
-                symtab_bytes.extend_from_slice(&0u16.to_le_bytes());
+                symtab_bytes.extend_from_slice(&n_desc.to_le_bytes());
                 symtab_bytes.extend_from_slice(&0u64.to_le_bytes());
             }
             ncmds += 1;
@@ -11202,6 +11321,132 @@ end
         let xcfw_with_arm64_sim = "<dict><key>SupportedPlatform</key><string>ios</string><key>SupportedPlatformVariant</key><string>simulator</string><key>SupportedArchitectures</key><array><string>arm64</string><string>x86_64</string></array></dict>";
         assert!(xcframework_plist_supports_ios_simulator_arm64(
             xcfw_with_arm64_sim
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_universal_simulator_archive_is_pruned_and_exports_all_slices() {
+        const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+        const N_SECT_EXT: u8 = 0x0e | MACHO_N_EXT;
+        const N_UNDF_EXT: u8 = MACHO_N_UNDF | MACHO_N_EXT;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-sim-incomplete-fat-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Incomplete universal simulator archive: arm64 wrapper references an internal core symbol
+        //    that is omitted from arm64 but strongly defined in x86_64.
+        let arm64_wrapper = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[
+                ("_CSharp_AudioInit", N_SECT_EXT),
+                ("__ZN4Core4InitEv", N_UNDF_EXT),
+            ],
+        );
+        let x64_wrapper = make_synthetic_macho64_object(
+            CPU_TYPE_X86_64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[
+                ("_CSharp_AudioInit", N_SECT_EXT),
+                ("_x64_extra_c_export", N_SECT_EXT),
+                ("__ZN4Core4InitEv", N_UNDF_EXT),
+            ],
+        );
+        let x64_core = make_synthetic_macho64_object(
+            CPU_TYPE_X86_64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[("__ZN4Core4InitEv", N_SECT_EXT)],
+        );
+        let incomplete_fat = make_synthetic_fat_binary(&[
+            (
+                CPU_TYPE_X86_64,
+                &make_synthetic_ar_archive(&[("wrap.o", &x64_wrapper), ("core.o", &x64_core)]),
+            ),
+            (
+                MACHO_CPU_TYPE_ARM64,
+                &make_synthetic_ar_archive(&[("wrap.o", &arm64_wrapper)]),
+            ),
+        ]);
+        let incomplete_path = dir.join("libIncompleteSim.a");
+        fs::write(&incomplete_path, &incomplete_fat).unwrap();
+        assert!(!binary_supports_ios_simulator_arm64(
+            &incomplete_path,
+            IosPluginKind::StaticLib
+        ));
+
+        // Export extraction on a skipped universal archive visits both arm64 and peer slices.
+        let mut exports = BTreeSet::new();
+        extract_defined_c_exports_from_archive(&incomplete_path, &mut exports);
+        assert!(exports.contains("CSharp_AudioInit"));
+        assert!(exports.contains("x64_extra_c_export"));
+
+        // 2. Control: complete universal simulator archive where arm64 defines the core symbol.
+        let arm64_core = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[("__ZN4Core4InitEv", N_SECT_EXT)],
+        );
+        let complete_fat = make_synthetic_fat_binary(&[
+            (
+                CPU_TYPE_X86_64,
+                &make_synthetic_ar_archive(&[("wrap.o", &x64_wrapper), ("core.o", &x64_core)]),
+            ),
+            (
+                MACHO_CPU_TYPE_ARM64,
+                &make_synthetic_ar_archive(&[("wrap.o", &arm64_wrapper), ("core.o", &arm64_core)]),
+            ),
+        ]);
+        let complete_path = dir.join("libCompleteSim.a");
+        fs::write(&complete_path, &complete_fat).unwrap();
+        assert!(binary_supports_ios_simulator_arm64(
+            &complete_path,
+            IosPluginKind::StaticLib
+        ));
+
+        // 3. Control: weak/linkonce symbol in x86_64 referenced by arm64 does not reject the slice.
+        let arm64_weak_ref = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[
+                ("_CSharp_AudioInit", N_SECT_EXT),
+                ("__ZN3Std6HelperEv", N_UNDF_EXT),
+            ],
+        );
+        let x64_weak_def = make_synthetic_macho64_object_with_desc(
+            CPU_TYPE_X86_64,
+            Some(MACHO_PLATFORM_IOSSIMULATOR),
+            false,
+            &[
+                ("_CSharp_AudioInit", N_SECT_EXT, 0),
+                ("__ZN3Std6HelperEv", N_SECT_EXT, MACHO_N_WEAK_DEF),
+            ],
+        );
+        let weak_peer_fat = make_synthetic_fat_binary(&[
+            (
+                CPU_TYPE_X86_64,
+                &make_synthetic_ar_archive(&[("weak.o", &x64_weak_def)]),
+            ),
+            (
+                MACHO_CPU_TYPE_ARM64,
+                &make_synthetic_ar_archive(&[("ref.o", &arm64_weak_ref)]),
+            ),
+        ]);
+        let weak_peer_path = dir.join("libWeakPeerSim.a");
+        fs::write(&weak_peer_path, &weak_peer_fat).unwrap();
+        assert!(binary_supports_ios_simulator_arm64(
+            &weak_peer_path,
+            IosPluginKind::StaticLib
         ));
 
         let _ = fs::remove_dir_all(&dir);
