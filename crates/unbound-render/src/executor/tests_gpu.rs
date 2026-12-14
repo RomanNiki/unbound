@@ -2270,3 +2270,281 @@ SubShader {{
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn direct_draw_setup_zero_instances_on_srp_fast_path_renders_single_instance() {
+    let _gpu_lock = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound-direct-draw-setup-srp-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("SolidRed.shader"),
+        r#"Shader "Tests/DirectSetupRed" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f { float4 pos : SV_POSITION; };
+        v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+        float4 frag(v2f i) : SV_Target { return float4(1, 0, 0, 1); }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("SolidBlue.shader"),
+        r#"Shader "Tests/DirectSetupBlue" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f { float4 pos : SV_POSITION; };
+        v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+        float4 frag(v2f i) : SV_Target { return float4(0, 0, 1, 1); }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    let shader_settings = unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let mesh_h = 9601u64;
+    let mat_h = 9602u64;
+    let mat_blue_h = 9604u64;
+    let rt_h = 9603u64;
+    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        owned::Mesh {
+            positions: vec![v3(-1.0, -1.0, 0.0), v3(3.0, -1.0, 0.0), v3(-1.0, 3.0, 0.0)],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: Default::default(),
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/DirectSetupRed".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_blue_h,
+        owned::Material {
+            shader: "Tests/DirectSetupBlue".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    let draw = Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_h,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    });
+
+    let draw_blue = Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_blue_h,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    });
+
+    // Warm the SRP cache on both materials.
+    renderer.execute(
+        vec![
+            Command::SrpBatching(true),
+            Command::SetTarget {
+                color: rt_h,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 0.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::Camera {
+                view: IDENTITY,
+                projection: IDENTITY,
+                clip_planes: Some([0.1, 100.0]),
+                flags: 0,
+            },
+            draw_blue.clone(),
+            draw.clone(),
+        ]
+        .into(),
+    );
+
+    // 1. Direct `DrawSetup { instances: 0, args: 0 }` on the `!open` SRP fast path must draw
+    //    1 instance (matching `effective_direct_instances(0, 1) == 1`), not 0.
+    renderer.execute(
+        vec![
+            Command::SetTarget {
+                color: rt_h,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 0.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::DrawSetup {
+                instances: 0,
+                args: 0,
+                offset: 0,
+                indexed: false,
+            },
+            draw.clone(),
+        ]
+        .into(),
+    );
+    let px_not_open = renderer
+        .read_pixels(rt_h, [4, 4, 1, 1], false)
+        .expect("read back !open pixel");
+    assert_eq!(
+        &px_not_open[..4],
+        &[255, 0, 0, 255],
+        "direct DrawSetup(instances=0) on !open SRP fast path must draw 1 instance"
+    );
+
+    // 2. Direct `DrawSetup { instances: 0, args: 0 }` on an already-`open` pass (first draw
+    //    fills blue with `instances: 2`, second draw overwrites red with `instances: 0` in the
+    //    same open pass without an intervening Clear).
+    renderer.execute(
+        vec![
+            Command::SetTarget {
+                color: rt_h,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            },
+            Command::Clear {
+                flags: 1,
+                color: [0.0, 0.0, 0.0, 0.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::DrawSetup {
+                instances: 2,
+                args: 0,
+                offset: 0,
+                indexed: false,
+            },
+            draw_blue,
+            Command::DrawSetup {
+                instances: 0,
+                args: 0,
+                offset: 0,
+                indexed: false,
+            },
+            draw,
+        ]
+        .into(),
+    );
+    let px_open = renderer
+        .read_pixels(rt_h, [4, 4, 1, 1], false)
+        .expect("read back open pixel");
+    assert_eq!(
+        &px_open[..4],
+        &[255, 0, 0, 255],
+        "direct DrawSetup(instances=0) on open SRP fast path must draw 1 instance"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

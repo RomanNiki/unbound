@@ -100,6 +100,28 @@ pub(crate) fn can_reuse_play_ui_cache(
         && age < PLAY_UI_CACHE_MAX_AGE
 }
 
+/// Pure eligibility check for populating the Play Mode `egui` tessellation cache after a full
+/// `ui_frame` + `paint_frame` pass. Rejects transitional frames (input events, state mutations
+/// applied after `ctx.run`, active modals/drags/profiler, or frames that freed egui textures).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_populate_play_ui_cache(
+    is_playing: bool,
+    had_input_events: bool,
+    has_active_modal_or_overlay: bool,
+    has_active_drag: bool,
+    profiler_visible: bool,
+    key_unchanged: bool,
+    had_freed_textures: bool,
+) -> bool {
+    is_playing
+        && !had_input_events
+        && !has_active_modal_or_overlay
+        && !has_active_drag
+        && !profiler_visible
+        && key_unchanged
+        && !had_freed_textures
+}
+
 /// Native GPU Editor GUI hosted on top of `unbound-app` and wired to `EditSession` via [`EditorBridge`].
 pub struct EditorApp {
     ctx: egui::Context,
@@ -2058,6 +2080,7 @@ impl EditorOverlay for EditorApp {
         if reuse_cached {
             self.paint_cached_frame(ctx.queue, encoder, ctx.target_view);
         } else {
+            let had_input_events = !raw_input.events.is_empty();
             let mut full_output = self.ui_frame(raw_input);
             if let Some(ws) = self.winit_state.as_mut() {
                 ws.handle_platform_output(
@@ -2069,8 +2092,17 @@ impl EditorOverlay for EditorApp {
                 .viewport_output
                 .values()
                 .any(|v| v.repaint_delay < PLAY_UI_CACHE_MAX_AGE);
-            let cache_out = if self.state.status.is_playing {
-                let post_key = self.build_play_ui_cache_key(ctx.target_size, ppp);
+            let post_key = self.build_play_ui_cache_key(ctx.target_size, ppp);
+            let can_cache = can_populate_play_ui_cache(
+                self.state.status.is_playing,
+                had_input_events,
+                has_active_modal_or_overlay,
+                has_active_drag,
+                profiler_visible,
+                post_key == cache_key,
+                !full_output.textures_delta.free.is_empty(),
+            );
+            let cache_out = if can_cache {
                 Some((post_key, ui_start, egui_requested_repaint))
             } else {
                 self.play_ui_cache = None;
@@ -2510,12 +2542,13 @@ impl EditorApp {
         submits.push(encoder.finish());
         queue.submit(submits);
 
+        let had_freed_textures = !full_output.textures_delta.free.is_empty();
         for id in &full_output.textures_delta.free {
             renderer.free_texture(id);
         }
         full_output.textures_delta.clear();
 
-        if let Some((key, built_at, egui_requested_repaint)) = cache_out {
+        if !had_freed_textures && let Some((key, built_at, egui_requested_repaint)) = cache_out {
             self.play_ui_cache = Some(PlayUiRenderCache {
                 key,
                 tris,
@@ -2523,6 +2556,8 @@ impl EditorApp {
                 built_at,
                 egui_requested_repaint,
             });
+        } else if had_freed_textures {
+            self.play_ui_cache = None;
         }
     }
 }
@@ -3141,6 +3176,32 @@ mod play_ui_cache_tests {
             false,
             true,
             PLAY_UI_CACHE_MAX_AGE
+        ));
+
+        // Cache population rejects transitional frames (freed textures, input events, key change).
+        assert!(can_populate_play_ui_cache(
+            true, false, false, false, false, true, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            false, false, false, false, false, true, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            true, true, false, false, false, true, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            true, false, true, false, false, true, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            true, false, false, true, false, true, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            true, false, false, false, true, true, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            true, false, false, false, false, false, false
+        ));
+        assert!(!can_populate_play_ui_cache(
+            true, false, false, false, false, true, true
         ));
     }
 }

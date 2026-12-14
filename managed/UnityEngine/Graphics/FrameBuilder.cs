@@ -3982,8 +3982,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            if (!isShadows)
-                SyncNativeDrawStringIds(perObjectData, isBuiltinForward: false);
+            SyncNativeDrawStringIds(isShadows ? PerObjectData.None : perObjectData, isBuiltinForward: false);
             bool anyFallback = fbKeyCount > 0;
             uint mixRlmStrId = GfxStream.TryGetInternedPropertyId(s_RenderingLayerId);
             uint mixStreamEpoch = GfxStream.CurrentStreamEpoch;

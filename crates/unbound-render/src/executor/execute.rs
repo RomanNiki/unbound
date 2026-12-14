@@ -1156,7 +1156,8 @@ impl UnityRenderer {
                                                     Some((source, u64::from(offset), indexed));
                                                 has_indirect = true;
                                             } else {
-                                                d.instances = instances;
+                                                d.instances =
+                                                    effective_direct_instances(instances, 1);
                                             }
                                         }
                                         let window_copy = d.window.take();
@@ -1260,7 +1261,8 @@ impl UnityRenderer {
                                                 d.indirect =
                                                     Some((source, u64::from(offset), indexed));
                                             } else {
-                                                d.instances = instances;
+                                                d.instances =
+                                                    effective_direct_instances(instances, 1);
                                             }
                                         }
                                         self.sync_msaa_targets(Some(&target), &mut passes);
