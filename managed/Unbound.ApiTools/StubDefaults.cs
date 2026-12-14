@@ -41,8 +41,6 @@ public static class StubDefaults
         ["UnityEngine.Accessibility.AccessibilitySettings.fontScale"] = "1f",
         ["UnityEngine.AvatarMask.humanoidBodyPartCount"] = "13",
         // Obsolete members whose message states the answer.
-        ["UnityEngine.SystemInfo.supportsRenderTextures"] = "true",
-        ["UnityEngine.SystemInfo.supportsStencil"] = "1",
         ["UnityEngine.SystemInfo.supportsVertexPrograms"] = "true",
         ["UnityEngine.SystemInfo.graphicsPixelFillrate"] = "-1",
         ["UnityEngine.RenderTexture.enabled"] = "true",

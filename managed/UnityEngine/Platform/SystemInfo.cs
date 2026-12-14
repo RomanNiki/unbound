@@ -356,10 +356,14 @@ namespace UnityEngine
         public static bool supportsRawShadowDepthSampling => true;
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer draws camera and object motion vectors (tests/projects/builtinrp)")]
         public static bool supportsMotionVectors => true;
+        [global::System.@ObsoleteAttribute("supportsRenderTextures always returns true, no need to call it")] [Unbound.EditorFaithful("measured: tests/projects/stubdefaults; render textures are supported")]
+        public static bool supportsRenderTextures => true;
         [global::System.@ObsoleteAttribute("supportsRenderToCubemap always returns true, no need to call it")] [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supportsRenderToCubemap => true;
         [global::System.@ObsoleteAttribute("supportsImageEffects always returns true, no need to call it")] [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supportsImageEffects => true;
+        [global::System.@ObsoleteAttribute("supportsStencil always returns true, no need to call it")] [Unbound.EditorFaithful("measured: tests/projects/stubdefaults; stencil buffers are supported")]
+        public static int supportsStencil => 1;
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]
         public static bool supports3DTextures => true;
         [Unbound.EditorFaithful("the Editor's OpenGLCore device answers this, and the renderer does it")]

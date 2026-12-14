@@ -366,5 +366,45 @@ namespace Unbound.Tests
             Assert.Equal(Sorted(expected), Differences("Metal", "unity-6000.0.71f1/caps-metal.jsonl", ColorSpace.Gamma));
             Assert.Equal(Sorted(expected), Differences("Metal", "unity-6000.0.71f1/caps-metal-linear.jsonl", ColorSpace.Linear));
         }
+
+        [Fact]
+        public void ObsoleteRenderTextureAndStencilCapabilitiesAnswerWithoutStubs()
+        {
+#pragma warning disable CS0618
+            static int Hits(string member) => Unbound.Runtime.Stubs.HitReport()
+                .Where(h => h.Key == member)
+                .Select(h => h.Value)
+                .FirstOrDefault();
+
+            int beforeRt = Hits("UnityEngine.SystemInfo.supportsRenderTextures");
+            int beforeStencil = Hits("UnityEngine.SystemInfo.supportsStencil");
+
+            Assert.True(SystemInfo.supportsRenderTextures);
+            Assert.Equal(1, SystemInfo.supportsStencil);
+
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                Assert.True(SystemInfo.supportsRenderTextures);
+                Assert.Equal(1, SystemInfo.supportsStencil);
+            }
+
+            Assert.Equal(beforeRt, Hits("UnityEngine.SystemInfo.supportsRenderTextures"));
+            Assert.Equal(beforeStencil, Hits("UnityEngine.SystemInfo.supportsStencil"));
+
+            var rtProp = typeof(SystemInfo).GetProperty(nameof(SystemInfo.supportsRenderTextures));
+            var stencilProp = typeof(SystemInfo).GetProperty(nameof(SystemInfo.supportsStencil));
+            Assert.NotNull(rtProp);
+            Assert.NotNull(stencilProp);
+            Assert.Null(Attribute.GetCustomAttribute(rtProp.GetMethod!, typeof(Unbound.StubAttribute)));
+            Assert.Null(Attribute.GetCustomAttribute(stencilProp.GetMethod!, typeof(Unbound.StubAttribute)));
+
+            var rtObs = (ObsoleteAttribute)Attribute.GetCustomAttribute(rtProp, typeof(ObsoleteAttribute));
+            var stencilObs = (ObsoleteAttribute)Attribute.GetCustomAttribute(stencilProp, typeof(ObsoleteAttribute));
+            Assert.Equal("supportsRenderTextures always returns true, no need to call it", rtObs?.Message);
+            Assert.False(rtObs?.IsError ?? true);
+            Assert.Equal("supportsStencil always returns true, no need to call it", stencilObs?.Message);
+            Assert.False(stencilObs?.IsError ?? true);
+#pragma warning restore CS0618
+        }
     }
 }
