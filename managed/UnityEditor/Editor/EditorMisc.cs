@@ -38,7 +38,8 @@ namespace UnityEditor
         }
 
         /// <summary>ProjectSettings.asset as editor code edits it through SerializedObject.</summary>
-        internal static SerializedObject GetSerializedObject() => new SerializedObject(Project);
+        internal static SerializedObject GetSerializedObject() =>
+            new SerializedObject(SettingsAssets.Singleton("PlayerSettings") ?? Project);
 
         /// <summary>A top-level value of ProjectSettings.asset set through the API: in effect at
         /// once, saved as the Editor saves settings (SettingsAssets.Edit).</summary>

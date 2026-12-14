@@ -524,5 +524,63 @@ namespace UnityEngine.Tests
                 Directory.Delete(root, true);
             }
         }
+
+        [Fact]
+        public void PlayerSettingsGetSerializedObjectExposesFullTypeTreeAndEnumValueIndex()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var root = CreateProjectCopy();
+            var beforeProject = ProjectInfo.ProjectPath;
+            bool beforePlaying = EditorSession.IsPlaying;
+            try
+            {
+                // Seed iOSLaunchScreenType: 1 (ImageAndBackgroundRelative) in ProjectSettings.asset.
+                var psPath = Path.Combine(root, "ProjectSettings", "ProjectSettings.asset");
+                var text = File.ReadAllText(psPath);
+                if (!text.Contains("iOSLaunchScreenType:", StringComparison.Ordinal))
+                    text = text.TrimEnd() + "\n  iOSLaunchScreenType: 1\n";
+                else
+                    text = System.Text.RegularExpressions.Regex.Replace(text, @"iOSLaunchScreenType:\s*\d+", "iOSLaunchScreenType: 1");
+                File.WriteAllText(psPath, text);
+
+                ProjectInfo.ProjectPath = root;
+                EditorSession.IsPlaying = false;
+                SettingsAssets.Reset();
+
+                using var so = PlayerSettings.GetSerializedObject();
+                var launchType = so.FindProperty("iOSLaunchScreenType");
+                Assert.NotNull(launchType);
+                Assert.Equal(SerializedPropertyType.Enum, launchType.propertyType);
+                Assert.Equal((int)iOSLaunchScreenType.ImageAndBackgroundRelative, launchType.enumValueIndex);
+                Assert.Equal(1, launchType.enumValueFlag);
+                Assert.Empty(launchType.enumNames);
+                Assert.Empty(launchType.enumDisplayNames);
+
+                // Round-trip write through enumValueIndex persists the exact integer enum value (not Int32.MaxValue).
+                launchType.enumValueIndex = (int)iOSLaunchScreenType.ImageAndBackgroundConstant;
+                Assert.True(so.ApplyModifiedProperties());
+                Assert.Equal((int)iOSLaunchScreenType.ImageAndBackgroundConstant, launchType.enumValueIndex);
+                AssetDatabase.SaveAssets();
+                Assert.Contains("iOSLaunchScreenType: 4", File.ReadAllText(psPath));
+
+                // Object reference splash slot on the same PlayerSettings SerializedObject is also present.
+                var portrait = so.FindProperty("iOSLaunchScreenPortrait");
+                Assert.NotNull(portrait);
+                Assert.Equal(SerializedPropertyType.ObjectReference, portrait.propertyType);
+
+                // Control: without a project on disk, GetSerializedObject falls back cleanly to PlayerSettings.Project.
+                ProjectInfo.ProjectPath = null;
+                SettingsAssets.Reset();
+                using var fallbackSo = PlayerSettings.GetSerializedObject();
+                Assert.NotNull(fallbackSo.FindProperty("activeInputHandler"));
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = beforeProject;
+                EditorSession.IsPlaying = beforePlaying;
+                SettingsAssets.Reset();
+                Directory.Delete(root, true);
+            }
+        }
     }
 }

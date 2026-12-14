@@ -1582,6 +1582,7 @@ namespace UnityEditor
 
         static FieldInfo[] EnumFieldsInSerializedOrder(Type type)
         {
+            if (type == null || !type.IsEnum) return Array.Empty<FieldInfo>();
             var fields = type.GetFields(BindingFlags.Public | BindingFlags.Static);
             if (fields.Length > 1)
             {
@@ -1625,6 +1626,8 @@ namespace UnityEditor
                     return 0;
                 }
                 long current = ToLong(SerializedTree.GetValue(n));
+                if (n.ClrType == null || !n.ClrType.IsEnum)
+                    return unchecked((int)current);
                 var values = EnumValues(n.ClrType);
                 return Array.IndexOf(values, current);
             }
@@ -1634,6 +1637,11 @@ namespace UnityEditor
                 if (n.PropertyType != SerializedPropertyType.Enum)
                 {
                     Unsupported("enum");
+                    return;
+                }
+                if (n.ClrType == null || !n.ClrType.IsEnum)
+                {
+                    Write(n, FromLong(value, n.ClrType ?? typeof(int)));
                     return;
                 }
                 var values = EnumValues(n.ClrType);
@@ -1664,7 +1672,9 @@ namespace UnityEditor
             get
             {
                 var n = N;
-                return n.PropertyType == SerializedPropertyType.Enum ? EnumNames(n.ClrType) : Array.Empty<string>();
+                return n.PropertyType == SerializedPropertyType.Enum && n.ClrType != null && n.ClrType.IsEnum
+                    ? EnumNames(n.ClrType)
+                    : Array.Empty<string>();
             }
         }
 
@@ -1673,7 +1683,8 @@ namespace UnityEditor
             get
             {
                 var n = N;
-                if (n.PropertyType != SerializedPropertyType.Enum) return Array.Empty<string>();
+                if (n.PropertyType != SerializedPropertyType.Enum || n.ClrType == null || !n.ClrType.IsEnum)
+                    return Array.Empty<string>();
                 var fields = EnumFieldsInSerializedOrder(n.ClrType);
                 var names = new string[fields.Length];
                 for (int i = 0; i < fields.Length; i++)
