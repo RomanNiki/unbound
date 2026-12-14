@@ -1,5 +1,12 @@
 # Default state of implemented API types
 
+The `BuildPlayerWindow` handler slice adds 10 rows (9 for `UnityEditor.BuildPlayerWindow+BuildMethodException`
+`class`, including `Message` `""`, and 1 excluded `@factory` `static` row for
+`UnityEditor.BuildPlayerWindow+DefaultBuildMethods`) and 2 inventory entries for those newly
+hand-written nested types, appended before the completion row from two independent Linux GPU
+Editor captures (`6000.0.71f1`) that agree byte for byte; every earlier row and inventory entry
+is unchanged.
+
 The `UnityEngine.ResourcesAPI` slice adds 1 excluded `@factory` row (`no-public-parameterless-constructor`)
 and 1 inventory entry for newly hand-written `UnityEngine.ResourcesAPI`, appended before the completion
 row from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree byte for byte; every

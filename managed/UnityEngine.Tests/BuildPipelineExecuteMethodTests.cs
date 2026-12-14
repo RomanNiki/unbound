@@ -233,6 +233,8 @@ namespace UnityEngine.Tests
                 Assert.NotNull(completedReport);
                 Assert.Equal(BuildResult.Succeeded, completedReport.summary.result);
                 Assert.Equal(12345UL, completedReport.summary.totalSize);
+                Assert.Equal("", new BuildPlayerWindow.BuildMethodException().Message);
+                Assert.Equal("boom", new BuildPlayerWindow.BuildMethodException("boom").Message);
             }
             finally
             {

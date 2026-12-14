@@ -18717,4 +18717,14 @@
 {"key":"UnityEditor.iOS.Xcode.PlistElementString/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.iOS.Xcode.ProjectCapabilityManager/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEngine.ResourcesAPI/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/Data","status":"value","value":"[]"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/HResult","status":"value","value":"-2146233088"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/HelpLink","status":"value","value":"null"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/InnerException","status":"value","value":"null"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/Message","status":"value","value":"string:"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/Source","status":"value","value":"null"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/StackTrace","status":"value","value":"null"}
+{"key":"UnityEditor.BuildPlayerWindow+BuildMethodException/Property/System.Exception/TargetSite","status":"value","value":"null"}
+{"key":"UnityEditor.BuildPlayerWindow+DefaultBuildMethods/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

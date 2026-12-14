@@ -1347,6 +1347,18 @@
     {
       "category": "class",
       "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.BuildPlayerWindow+BuildMethodException"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.BuildPlayerWindow+DefaultBuildMethods"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
       "status": "abstract",
       "type": "UnityEditor.CallbackOrderAttribute"
     },

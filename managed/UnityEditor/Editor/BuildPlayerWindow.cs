@@ -103,7 +103,7 @@ namespace UnityEditor
 
         public partial class BuildMethodException : Exception
         {
-            public BuildMethodException() { }
+            public BuildMethodException() : base("") { }
             public BuildMethodException(string message) : base(message) { }
         }
 
