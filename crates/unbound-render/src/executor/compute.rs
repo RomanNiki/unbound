@@ -153,7 +153,7 @@ pub(super) struct BindingCache {
         hashbrown::HashMap<Vec<(u32, Bound)>, ReuseSlots<DispatchSlot>, rustc_hash::FxBuildHasher>,
     >,
     scratch: Vec<(u32, Bound)>,
-    formats: Vec<(usize, &'static str)>,
+    pub(super) formats: Vec<(usize, &'static str)>,
 }
 
 impl BindingCache {
@@ -309,20 +309,20 @@ impl BindingCache {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct KernelKey {
-    file: String,
-    kernel: String,
-    keywords: Vec<String>,
-    formats: Vec<(String, String)>,
+    pub(super) file: String,
+    pub(super) kernel: String,
+    pub(super) keywords: Vec<String>,
+    pub(super) formats: Vec<(String, String)>,
 }
 
-struct KernelLookup<'a> {
-    file: &'a str,
-    kernel: &'a str,
-    keywords: &'a [crate::protocol::PropName],
-    formats: &'a [(usize, &'static str)],
-    properties: &'a [(crate::protocol::PropName, PropertyValue)],
+pub(super) struct KernelLookup<'a> {
+    pub(super) file: &'a str,
+    pub(super) kernel: &'a str,
+    pub(super) keywords: &'a [crate::protocol::PropName],
+    pub(super) formats: &'a [(usize, &'static str)],
+    pub(super) properties: &'a [(crate::protocol::PropName, PropertyValue)],
 }
 
 impl std::hash::Hash for KernelLookup<'_> {
@@ -1186,210 +1186,13 @@ fn main() {
                 ));
             }
         };
-        let mut entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
-        let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty,
-            count: None,
-        };
-        for block in &compiled.blocks {
-            entries.push(entry(
-                block.binding,
-                wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-            ));
-        }
-        for r in &compiled.resources {
-            let ty = match &r.kind {
-                ResourceKind::Buffer { read_only } => wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage {
-                        read_only: *read_only,
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                ResourceKind::Texture {
-                    dim,
-                    sample,
-                    multisampled,
-                } => wgpu::BindingType::Texture {
-                    sample_type: match sample.as_str() {
-                        "sint" => wgpu::TextureSampleType::Sint,
-                        "uint" => wgpu::TextureSampleType::Uint,
-                        "depth" => wgpu::TextureSampleType::Depth,
-                        _ => wgpu::TextureSampleType::Float {
-                            filterable: !multisampled,
-                        },
-                    },
-                    view_dimension: view_dimension(*dim),
-                    multisampled: *multisampled,
-                },
-                ResourceKind::StorageTexture {
-                    dim,
-                    format,
-                    write_only,
-                } => wgpu::BindingType::StorageTexture {
-                    access: if *write_only {
-                        wgpu::StorageTextureAccess::WriteOnly
-                    } else {
-                        wgpu::StorageTextureAccess::ReadWrite
-                    },
-                    format: wgpu_storage_format(format),
-                    view_dimension: view_dimension(*dim),
-                },
-                ResourceKind::Sampler {
-                    comparison,
-                    unfiltered,
-                    ..
-                } => wgpu::BindingType::Sampler(if *comparison {
-                    wgpu::SamplerBindingType::Comparison
-                } else if *unfiltered {
-                    wgpu::SamplerBindingType::NonFiltering
-                } else {
-                    wgpu::SamplerBindingType::Filtering
-                }),
-            };
-            entries.push(entry(r.binding, ty));
-        }
-        entries.sort_by_key(|e| e.binding);
-        let layout = self
-            .gpu
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("unbound kernel"),
-                entries: &entries,
-            });
-        let pipeline_layout =
-            self.gpu
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("unbound kernel"),
-                    bind_group_layouts: &[Some(&layout)],
-                    immediate_size: 0,
-                });
-        // SAFETY: Compute kernels are compiled from trusted project HLSL sources by
-        // `unbound-shaders` using `compiled::shader_runtime_checks()`.
-        let module = unsafe {
-            self.gpu.device.create_shader_module_trusted(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some(kernel),
-                    source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
-                },
-                crate::compiled::shader_runtime_checks(),
-            )
-        };
-        let pipeline =
-            self.gpu
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(kernel),
-                    layout: Some(&pipeline_layout),
-                    module: &module,
-                    entry_point: Some(&compiled.entry),
-                    compilation_options: Default::default(),
-                    cache: self.gpu.pipeline_cache.as_deref().map(
-                        crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
-                    ),
-                });
-        tracing::info!(
-            "compute kernel `{kernel}` of {file}: compiled ({})",
-            if compiled.keywords.is_empty() {
-                "no keywords".to_string()
-            } else {
-                compiled.keywords.join(" ")
-            }
-        );
-        let sampler_defaults = compiled
-            .resources
-            .iter()
-            .map(|resource| match &resource.kind {
-                ResourceKind::Sampler { comparison, .. } => {
-                    // The state its name spells, for a sampler that is no texture's; a
-                    // wrongly spelt one is logged (what the Editor does with it in a kernel
-                    // is unmeasured) and samples as the default.
-                    let key = match unbound_shaders::InlineSampler::parse(&resource.name) {
-                        Ok(Some(state)) => super::SamplerKey::inline(state),
-                        Ok(None) => super::SamplerKey::LINEAR_CLAMP,
-                        Err(wrong) => {
-                            tracing::error!(
-                                "compute kernel `{kernel}` of {file}: {wrong}; the sampler is bilinear and clamped unless a texture's state replaces it"
-                            );
-                            super::SamplerKey::LINEAR_CLAMP
-                        }
-                    };
-                    Some(super::SamplerKey {
-                        compare: if *comparison { 4 } else { 0 },
-                        ..key
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-        let block_names: Vec<PropName> = compiled
-            .blocks
-            .iter()
-            .map(|b| PropName::intern(&b.name))
-            .collect();
-        let block_uniform_names: Vec<Vec<PropName>> = compiled
-            .blocks
-            .iter()
-            .map(|b| {
-                b.uniforms
-                    .iter()
-                    .map(|u| PropName::intern(&u.name))
-                    .collect()
-            })
-            .collect();
-        let constant_names: Vec<(PropName, PropName)> = compiled
-            .blocks
-            .iter()
-            .map(|block| {
-                (
-                    PropName::intern(&format!("{}{}", block.name, CONSTANT_OFFSET_SUFFIX)),
-                    PropName::intern(&format!("{}@size", block.name)),
-                )
-            })
-            .collect();
-        let resource_names: Vec<PropName> = compiled
-            .resources
-            .iter()
-            .map(|r| PropName::intern(&r.name))
-            .collect();
-        let counter_owner_names: Vec<Option<PropName>> = compiled
-            .resources
-            .iter()
-            .map(|r| r.name.strip_suffix(COUNTER_SUFFIX).map(PropName::intern))
-            .collect();
-        let sampler_texture_names: Vec<Option<(PropName, PropName)>> = compiled
-            .resources
-            .iter()
-            .map(|resource| match &resource.kind {
-                ResourceKind::Sampler {
-                    texture: Some(name),
-                    ..
-                } => Some((
-                    PropName::intern(name),
-                    PropName::intern(&format!("_{name}")),
-                )),
-                _ => None,
-            })
-            .collect();
-        Ok(Arc::new(KernelGpu {
-            sampler_defaults,
-            block_names,
-            block_uniform_names,
-            constant_names,
-            resource_names,
-            counter_owner_names,
-            sampler_texture_names,
-            kernel: compiled,
-            layout,
-            pipeline,
-        }))
+        Ok(build_kernel_gpu(
+            &self.gpu.device,
+            self.gpu.pipeline_cache.as_deref(),
+            file,
+            kernel,
+            compiled,
+        ))
     }
 
     /// A property of a dispatch: its own, else the global one (via O(1) `globals_index`).
@@ -1421,20 +1224,7 @@ fn main() {
         }
         // RW textures compile in the formats of the textures bound to them.
         let mut formats = std::mem::take(&mut self.shaders.compute_bindings.formats);
-        formats.clear();
-        for (index, (_, value)) in properties.iter().enumerate() {
-            if let PropertyValue::Image { handle, .. } = value
-                && let Some(t) = self.resources.textures.get(handle)
-                && let Some(f) = storage_format_name(t.texture.format())
-            {
-                formats.push((index, f));
-            }
-        }
-        if formats.len() > 1 {
-            formats.sort_unstable_by(|(a, af), (b, bf)| {
-                (properties[*a].0.as_str(), af).cmp(&(properties[*b].0.as_str(), bf))
-            });
-        }
+        collect_dispatch_formats(&self.resources.textures, properties, &mut formats);
         let gpu = self.kernel(
             d.file.as_str(),
             d.kernel.as_str(),
@@ -1922,6 +1712,232 @@ fn main() {
         self.shaders.compute_bindings.scratch = bound;
         result
     }
+}
+
+/// Collects sorted `(property_index, storage_format_name)` pairs for every RW texture bound on a
+/// compute dispatch so `KernelLookup` and `KernelKey` specialize kernels identically.
+pub(super) fn collect_dispatch_formats(
+    textures: &FxHashMap<u64, crate::resources::GpuTexture>,
+    properties: &[(PropName, PropertyValue)],
+    out: &mut Vec<(usize, &'static str)>,
+) {
+    out.clear();
+    for (index, (_, value)) in properties.iter().enumerate() {
+        if let PropertyValue::Image { handle, .. } = value
+            && let Some(t) = textures.get(handle)
+            && let Some(f) = storage_format_name(t.texture.format())
+        {
+            out.push((index, f));
+        }
+    }
+    if out.len() > 1 {
+        out.sort_unstable_by(|(a, af), (b, bf)| {
+            (properties[*a].0.as_str(), af).cmp(&(properties[*b].0.as_str(), bf))
+        });
+    }
+}
+
+/// Builds a [`KernelGpu`] (bind group layout, shader module, compute pipeline, and interned
+/// resource names) from a compiled compute kernel. Shared by synchronous dispatch execution and
+/// parallel batch pre-compilation.
+pub(super) fn build_kernel_gpu(
+    device: &wgpu::Device,
+    pipeline_cache: Option<&crate::vulkan_pipeline_cache::VulkanPipelineCache>,
+    file: &str,
+    kernel: &str,
+    compiled: Arc<CompiledKernel>,
+) -> Arc<KernelGpu> {
+    let mut entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
+    let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty,
+        count: None,
+    };
+    for block in &compiled.blocks {
+        entries.push(entry(
+            block.binding,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        ));
+    }
+    for r in &compiled.resources {
+        let ty = match &r.kind {
+            ResourceKind::Buffer { read_only } => wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage {
+                    read_only: *read_only,
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            ResourceKind::Texture {
+                dim,
+                sample,
+                multisampled,
+            } => wgpu::BindingType::Texture {
+                sample_type: match sample.as_str() {
+                    "sint" => wgpu::TextureSampleType::Sint,
+                    "uint" => wgpu::TextureSampleType::Uint,
+                    "depth" => wgpu::TextureSampleType::Depth,
+                    _ => wgpu::TextureSampleType::Float {
+                        filterable: !multisampled,
+                    },
+                },
+                view_dimension: view_dimension(*dim),
+                multisampled: *multisampled,
+            },
+            ResourceKind::StorageTexture {
+                dim,
+                format,
+                write_only,
+            } => wgpu::BindingType::StorageTexture {
+                access: if *write_only {
+                    wgpu::StorageTextureAccess::WriteOnly
+                } else {
+                    wgpu::StorageTextureAccess::ReadWrite
+                },
+                format: wgpu_storage_format(format),
+                view_dimension: view_dimension(*dim),
+            },
+            ResourceKind::Sampler {
+                comparison,
+                unfiltered,
+                ..
+            } => wgpu::BindingType::Sampler(if *comparison {
+                wgpu::SamplerBindingType::Comparison
+            } else if *unfiltered {
+                wgpu::SamplerBindingType::NonFiltering
+            } else {
+                wgpu::SamplerBindingType::Filtering
+            }),
+        };
+        entries.push(entry(r.binding, ty));
+    }
+    entries.sort_by_key(|e| e.binding);
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("unbound kernel"),
+        entries: &entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("unbound kernel"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    // SAFETY: Compute kernels are compiled from trusted project HLSL sources by
+    // `unbound-shaders` using `compiled::shader_runtime_checks()`.
+    let module = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::ShaderModuleDescriptor {
+                label: Some(kernel),
+                source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
+            },
+            crate::compiled::shader_runtime_checks(),
+        )
+    };
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(kernel),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some(&compiled.entry),
+        compilation_options: Default::default(),
+        cache: pipeline_cache
+            .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
+    });
+    tracing::info!(
+        "compute kernel `{kernel}` of {file}: compiled ({})",
+        if compiled.keywords.is_empty() {
+            "no keywords".to_string()
+        } else {
+            compiled.keywords.join(" ")
+        }
+    );
+    let sampler_defaults = compiled
+        .resources
+        .iter()
+        .map(|resource| match &resource.kind {
+            ResourceKind::Sampler { comparison, .. } => {
+                let key = match unbound_shaders::InlineSampler::parse(&resource.name) {
+                    Ok(Some(state)) => super::SamplerKey::inline(state),
+                    Ok(None) => super::SamplerKey::LINEAR_CLAMP,
+                    Err(wrong) => {
+                        tracing::error!(
+                            "compute kernel `{kernel}` of {file}: {wrong}; the sampler is bilinear and clamped unless a texture's state replaces it"
+                        );
+                        super::SamplerKey::LINEAR_CLAMP
+                    }
+                };
+                Some(super::SamplerKey {
+                    compare: if *comparison { 4 } else { 0 },
+                    ..key
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let block_names: Vec<PropName> = compiled
+        .blocks
+        .iter()
+        .map(|b| PropName::intern(&b.name))
+        .collect();
+    let block_uniform_names: Vec<Vec<PropName>> = compiled
+        .blocks
+        .iter()
+        .map(|b| {
+            b.uniforms
+                .iter()
+                .map(|u| PropName::intern(&u.name))
+                .collect()
+        })
+        .collect();
+    let constant_names: Vec<(PropName, PropName)> = compiled
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                PropName::intern(&format!("{}{}", block.name, CONSTANT_OFFSET_SUFFIX)),
+                PropName::intern(&format!("{}@size", block.name)),
+            )
+        })
+        .collect();
+    let resource_names: Vec<PropName> = compiled
+        .resources
+        .iter()
+        .map(|r| PropName::intern(&r.name))
+        .collect();
+    let counter_owner_names: Vec<Option<PropName>> = compiled
+        .resources
+        .iter()
+        .map(|r| r.name.strip_suffix(COUNTER_SUFFIX).map(PropName::intern))
+        .collect();
+    let sampler_texture_names: Vec<Option<(PropName, PropName)>> = compiled
+        .resources
+        .iter()
+        .map(|resource| match &resource.kind {
+            ResourceKind::Sampler {
+                texture: Some(name),
+                ..
+            } => Some((
+                PropName::intern(name),
+                PropName::intern(&format!("_{name}")),
+            )),
+            _ => None,
+        })
+        .collect();
+    Arc::new(KernelGpu {
+        sampler_defaults,
+        block_names,
+        block_uniform_names,
+        constant_names,
+        resource_names,
+        counter_owner_names,
+        sampler_texture_names,
+        kernel: compiled,
+        layout,
+        pipeline,
+    })
 }
 
 fn texture_dimension(texture: &super::super::resources::GpuTexture) -> TextureDim {

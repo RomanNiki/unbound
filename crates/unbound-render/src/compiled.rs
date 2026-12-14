@@ -13,8 +13,8 @@ mod uniform_push;
 use bindings::*;
 #[cfg(feature = "runtime-shader-compile")]
 pub(crate) use pipeline::build_program_gpu;
-pub(crate) use pipeline::build_render_pipeline_for_program;
 use pipeline::*;
+pub(crate) use pipeline::{PsoBuildInputs, build_render_pipeline_for_program};
 pub use uniform_eval::MaterialBlock;
 pub(crate) use uniform_eval::inverse;
 use uniform_eval::*;
@@ -481,6 +481,9 @@ pub(crate) fn shader_runtime_checks() -> wgpu::ShaderRuntimeChecks {
 pub struct CompiledPrograms {
     #[cfg(feature = "runtime-shader-compile")]
     compiler: Option<ShaderCompiler>,
+    /// Un-keyed compiler settings preserved for scoped parallel batch pre-compilation workers.
+    #[cfg(feature = "runtime-shader-compile")]
+    worker_settings: Option<Settings>,
     precompiled: Option<Arc<PrecompiledShaderIndex>>,
     programs: Vec<ProgramGpu>,
     ids: HashMap<usize, u32>,
@@ -674,6 +677,8 @@ impl CompiledPrograms {
         #[cfg(feature = "runtime-shader-compile")]
         let async_settings = settings.clone();
         #[cfg(feature = "runtime-shader-compile")]
+        let worker_settings = settings.clone();
+        #[cfg(feature = "runtime-shader-compile")]
         let compiler = settings.and_then(|s| match ShaderCompiler::new(s) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -686,6 +691,8 @@ impl CompiledPrograms {
         CompiledPrograms {
             #[cfg(feature = "runtime-shader-compile")]
             compiler,
+            #[cfg(feature = "runtime-shader-compile")]
+            worker_settings,
             precompiled: None,
             programs: Vec::new(),
             ids: HashMap::default(),
@@ -733,6 +740,43 @@ impl CompiledPrograms {
 
     pub fn set_worker_gpu_create_allowed(&mut self, allowed: bool) {
         self.worker_gpu_create_allowed = allowed;
+    }
+
+    #[inline]
+    pub(crate) fn worker_gpu_create_allowed(&self) -> bool {
+        self.worker_gpu_create_allowed
+    }
+
+    #[cfg(feature = "runtime-shader-compile")]
+    #[inline]
+    pub(crate) fn worker_settings(&self) -> Option<&Settings> {
+        self.worker_settings.as_ref()
+    }
+
+    /// Looks up whether a variant is already compiled (`Some(Ok(id))`), already known to have
+    /// failed (`Some(Err(()))`), or cold (`None`).
+    #[inline]
+    pub(crate) fn variant_lookup_cached(
+        &self,
+        key: &crate::async_shader::VariantKey,
+    ) -> Option<Result<u32, ()>> {
+        if let Some(&id) = self.variant_cache.get(key) {
+            return Some(Ok(id));
+        }
+        if self.failed.contains(key) {
+            return Some(Err(()));
+        }
+        None
+    }
+
+    /// Returns whether a graphics pipeline for `(id, key)` is already cached or already known
+    /// incompatible with the target.
+    #[inline]
+    pub(crate) fn has_pipeline(&self, id: u32, key: &PipelineKey) -> bool {
+        self.programs
+            .get(id as usize)
+            .is_some_and(|p| p.pipelines.contains_key(key))
+            || self.failed_pipelines.contains_key(&(id, *key))
     }
 
     /// Attaches a host-precompiled shader bundle (`shaders.ushader`) for zero-compiler mobile

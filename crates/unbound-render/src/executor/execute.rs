@@ -12,6 +12,7 @@ impl UnityRenderer {
         if self.shaders.compiled.has_in_flight_async() {
             self.shaders.compiled.drain_async_completions();
         }
+        self.precompile_batch(&batch);
         let resuming = self.has_pending_work();
         self.batch.last_prop_summary = None;
         if !resuming {
