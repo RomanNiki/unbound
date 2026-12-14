@@ -444,6 +444,21 @@ pub fn discover_mobile_assets_with_scenes(
             && let Ok(bytes) = fs::read(&path)
         {
             scan_guid_references(&bytes, &mut found_guids);
+            // Binary Unity SerializedFile assets (e.g. `LightingData.asset`) store external asset
+            // GUIDs in their binary externals table rather than YAML `guid:` text; walk them so
+            // baked lightmaps, reflection probe cubemaps, and external LightProbes are discovered
+            // and packed for standalone/mobile builds.
+            if unbound_bundle::serialized::looks_like_binary_header(&bytes, bytes.len() as u64)
+                && let Ok(sf) = unbound_bundle::serialized::SerializedFile::parse(&bytes)
+            {
+                for ext in &sf.externals {
+                    if let Some(guid) = Guid::parse(&ext.guid_hex())
+                        && !guid.is_zero()
+                    {
+                        found_guids.push(guid);
+                    }
+                }
+            }
         }
         for g in &found_guids {
             out.reachable_guids
@@ -752,5 +767,103 @@ mod tests {
         assert!(!is_excluded_runtime_asset(Path::new(
             "Assets/Game/Resources/Hud.prefab"
         )));
+    }
+
+    #[test]
+    fn binary_lighting_data_external_guids_are_discovered() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-build-discovery-lighting-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let packages = dir.join("Packages");
+        let settings = dir.join("ProjectSettings");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let lighting_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/baked/Assets/Scenes/Baked/LightingData.asset");
+        let lighting_bytes = fs::read(&lighting_src).unwrap();
+
+        let scene_guid = "a1000000000000000000000000000001";
+        let lighting_guid = "b1000000000000000000000000000002";
+        // External lightmap & reflection cubemap GUIDs stored in baked's binary LightingData.asset.
+        let lightmap_guid = "96a7994b4d6074e308ed29be6a522349";
+        let sky_refl_guid = "44b272d6c5192f376997a44ae02d8475";
+        let unused_tex_guid = "c1000000000000000000000000000003";
+
+        let write_asset = |rel: &str, guid: &str, body: &[u8]| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", p.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        write_asset(
+            "Baked.unity",
+            scene_guid,
+            format!("m_LightingDataAsset: {{fileID: 112000000, guid: {lighting_guid}, type: 2}}\n")
+                .as_bytes(),
+        );
+        write_asset("LightingData.asset", lighting_guid, &lighting_bytes);
+        write_asset("Lightmap-0_comp_light.exr", lightmap_guid, b"exr-stub");
+        write_asset("ReflectionProbe-0.exr", sky_refl_guid, b"refl-stub");
+        write_asset("Unreferenced.exr", unused_tex_guid, b"unused");
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Baked.unity\n    guid: a1000000000000000000000000000001\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let asset_db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &asset_db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+        );
+        let assets_canon = project.root.join("Assets");
+        assert!(
+            discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("LightingData.asset")),
+            "binary LightingData.asset must be reachable"
+        );
+        assert!(
+            discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("Lightmap-0_comp_light.exr")),
+            "lightmap referenced by binary LightingData.asset externals must be reachable"
+        );
+        assert!(
+            discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("ReflectionProbe-0.exr")),
+            "reflection cubemap referenced by binary LightingData.asset externals must be reachable"
+        );
+        assert!(
+            !discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("Unreferenced.exr")),
+            "control: unreferenced EXR must stay unreachable"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

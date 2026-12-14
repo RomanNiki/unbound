@@ -669,6 +669,30 @@ pub fn pack_ios_assets_with_scenes(
                 doc_rel = format!("docs/{guid}.udoc");
                 summary.packed_doc_count += 1;
                 packed_kind = Some("yaml");
+                // Keep raw bytes for YAML LightingDataAsset / LightProbes so iOS `lighting-data`
+                // can decode them through the shared parser too.
+                if ext == "asset"
+                    && docs.iter().any(|d| {
+                        d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
+                            || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
+                    })
+                    && let Ok(bytes) = fs::read(path)
+                {
+                    let raw_file = raw_out.join(format!("{guid}.bin"));
+                    fs::write(&raw_file, bytes)?;
+                    raw_rel = format!("raw/{guid}.bin");
+                }
+            } else if ext == "asset"
+                && let Ok(bytes) = fs::read(path)
+                && unbound_bundle::serialized::looks_like_binary_header(&bytes, bytes.len() as u64)
+                && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
+            {
+                // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary `LightProbes`)
+                // cannot parse as YAML; pack raw bytes so iOS `lighting-data` decodes them at runtime.
+                let raw_file = raw_out.join(format!("{guid}.bin"));
+                fs::write(&raw_file, bytes)?;
+                raw_rel = format!("raw/{guid}.bin");
+                packed_kind = Some("binary-asset");
             }
         } else if is_text_asset_ext(&ext) {
             if let Ok(bytes) = fs::read(path) {

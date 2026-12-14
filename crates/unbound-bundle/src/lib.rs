@@ -3,6 +3,7 @@
 
 pub mod bundle;
 pub mod fsb5;
+pub mod lighting;
 pub mod serialized;
 pub mod umesh;
 pub mod utex;
