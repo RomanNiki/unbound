@@ -710,6 +710,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static BinVal? OpPrefabEditSave()
     {
         SaveActivePrefabStageOrThrow();
+        InvalidateAssetPreviewObjectCache();
         return null;
     }
 
@@ -1117,6 +1118,7 @@ public static unsafe partial class EditorGuiNativeBridge
         if (!AssetDatabase.AssetPathExists(path))
             throw new GuiOpError("not_found", $"Asset '{path}' does not exist.");
         AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+        InvalidateAssetPreviewObjectCache(path);
         return null;
     }
 

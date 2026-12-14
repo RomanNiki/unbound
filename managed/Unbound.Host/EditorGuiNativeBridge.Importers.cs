@@ -105,7 +105,16 @@ public static unsafe partial class EditorGuiNativeBridge
                 throw new GuiOpError("invalid_argument", $"Importer kind {kind} does not support Apply.");
         }
 
+        InvalidateAssetPreviewObjectCache(path);
         WriteImporterUbi1(path, outPtr, outLen);
+    }
+
+    static uint ReadBoundedCount(ReadOnlySpan<byte> req, ref int pos, uint maxCount, string fieldName)
+    {
+        uint count = ReadU32(req, ref pos);
+        if (count > maxCount)
+            throw new GuiOpError("invalid_request", $"UBI1 '{fieldName}' count {count} exceeds limit {maxCount}.");
+        return count;
     }
 
     static void WriteImporterUbi1(string path, byte** outPtr, int* outLen)
@@ -277,8 +286,8 @@ public static unsafe partial class EditorGuiNativeBridge
         _ = ReadU32(req, ref pos); // sourceWidth
         _ = ReadU32(req, ref pos); // sourceHeight
 
-        uint platCount = ReadU32(req, ref pos);
-        var platforms = new List<TextureImporterPlatformSettings>((int)Math.Min(platCount, 16));
+        uint platCount = ReadBoundedCount(req, ref pos, 64, "platformOverrides");
+        var platforms = new List<TextureImporterPlatformSettings>((int)platCount);
         for (uint i = 0; i < platCount; i++)
         {
             string pName = ReadUtf8(req, ref pos);
@@ -457,7 +466,7 @@ public static unsafe partial class EditorGuiNativeBridge
         int maxBonesPerVertex = ReadI32(req, ref pos);
 
         int animationCompression = ReadI32(req, ref pos);
-        uint clipCount = ReadU32(req, ref pos);
+        uint clipCount = ReadBoundedCount(req, ref pos, 2048, "clips");
         for (uint i = 0; i < clipCount; i++)
         {
             _ = ReadUtf8(req, ref pos);
@@ -470,7 +479,7 @@ public static unsafe partial class EditorGuiNativeBridge
         int materialLocation = ReadI32(req, ref pos);
         int materialName = ReadI32(req, ref pos);
         int materialSearch = ReadI32(req, ref pos);
-        uint embeddedMatCount = ReadU32(req, ref pos);
+        uint embeddedMatCount = ReadBoundedCount(req, ref pos, 2048, "embeddedMaterials");
         for (uint i = 0; i < embeddedMatCount; i++)
             _ = ReadUtf8(req, ref pos);
         string extractFolder = ReadUtf8(req, ref pos);
@@ -611,7 +620,7 @@ public static unsafe partial class EditorGuiNativeBridge
         _ = ReadI32(req, ref pos); // frequency
         _ = ReadI32(req, ref pos); // samples
 
-        uint platCount = ReadU32(req, ref pos);
+        uint platCount = ReadBoundedCount(req, ref pos, 64, "audioPlatformOverrides");
         ai.forceToMono = (flags & (1 << 0)) != 0;
         ai.NormalizeSetting = (flags & (1 << 1)) != 0;
         ai.loadInBackground = (flags & (1 << 2)) != 0;
@@ -758,12 +767,12 @@ public static unsafe partial class EditorGuiNativeBridge
         byte flags = ReadU8(req, ref pos);
         int giFlags = ReadI32(req, ref pos);
 
-        uint kwCount = ReadU32(req, ref pos);
+        uint kwCount = ReadBoundedCount(req, ref pos, 1024, "shaderKeywords");
         var keywords = new string[kwCount];
         for (uint i = 0; i < kwCount; i++)
             keywords[i] = ReadUtf8(req, ref pos);
 
-        uint propCount = ReadU32(req, ref pos);
+        uint propCount = ReadBoundedCount(req, ref pos, 2048, "materialProperties");
 
         Undo.RecordObject(mat, $"Edit Material {mat.name}");
         if (!string.IsNullOrEmpty(shaderName) && (mat.shader == null || mat.shader.name != shaderName))
@@ -786,7 +795,7 @@ public static unsafe partial class EditorGuiNativeBridge
             _ = ReadU32(req, ref pos); // flags
             _ = ReadF32(req, ref pos); // rangeMin
             _ = ReadF32(req, ref pos); // rangeMax
-            uint attrCount = ReadU32(req, ref pos);
+            uint attrCount = ReadBoundedCount(req, ref pos, 64, "propertyAttributes");
             for (uint a = 0; a < attrCount; a++)
                 _ = ReadUtf8(req, ref pos);
 
@@ -824,6 +833,8 @@ public static unsafe partial class EditorGuiNativeBridge
                     mat.SetTextureOffset(propName, new Vector2(ox, oy));
                     break;
                 }
+                default:
+                    throw new GuiOpError("invalid_request", $"Unknown Material ShaderPropertyType {(int)pType} for '{propName}'.");
             }
         }
 
@@ -849,7 +860,7 @@ public static unsafe partial class EditorGuiNativeBridge
     // ── .asmdef UBI1 ──────────────────────────────────────────────────────────────────────────
 
     static string ResolveProjectAbsolutePath(string assetPath) =>
-        Path.Combine(ProjectInfo.ProjectPath, assetPath.Replace('/', Path.DirectorySeparatorChar));
+        AssetDatabase.FileOf(assetPath);
 
     static void WriteStringList(BinaryWriter w, List<string> items)
     {
@@ -860,8 +871,8 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static List<string> ReadStringList(ReadOnlySpan<byte> req, ref int pos)
     {
-        uint count = ReadU32(req, ref pos);
-        var list = new List<string>((int)Math.Min(count, 512));
+        uint count = ReadBoundedCount(req, ref pos, 1024, "stringList");
+        var list = new List<string>((int)count);
         for (uint i = 0; i < count; i++)
             list.Add(ReadUtf8(req, ref pos));
         return list;

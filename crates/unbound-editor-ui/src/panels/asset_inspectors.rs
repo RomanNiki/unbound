@@ -148,6 +148,7 @@ pub fn show_specialized_asset_inspector(
                 .filter(|(p, _)| p == asset_path)
                 .map(|(_, s)| s.clone());
             let mut dispatch_gui_events = Vec::new();
+            let prev_use_shader_gui = state.inspected_material_use_shader_gui;
             show_material_inspector(
                 ui,
                 theme,
@@ -163,15 +164,27 @@ pub fn show_specialized_asset_inspector(
                 asset_path,
                 bridge,
             );
+            let switched_back_to_properties =
+                prev_use_shader_gui && !state.inspected_material_use_shader_gui;
             if !dispatch_gui_events.is_empty() && main_inst_id != 0 {
                 bridge.request_native(NativeGuiRequest::AssetCustomGuiEvents {
                     path: asset_path.to_string(),
                     instance_id: main_inst_id,
                     events: dispatch_gui_events,
                 });
+                // Keep the structured UBI1 draft synchronized with immediate ShaderGUI edits.
+                bridge.request_native(NativeGuiRequest::ImporterGet {
+                    path: asset_path.to_string(),
+                });
                 state.asset_preview.dirty = true;
+            } else if switched_back_to_properties {
+                bridge.request_native(NativeGuiRequest::ImporterGet {
+                    path: asset_path.to_string(),
+                });
             }
-            show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
+            if !state.inspected_material_use_shader_gui {
+                show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
+            }
             true
         }
         NativeImporterPayload::Asmdef(asmdef) => {

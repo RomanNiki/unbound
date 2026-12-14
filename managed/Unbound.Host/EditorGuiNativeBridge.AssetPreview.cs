@@ -27,12 +27,14 @@ public static unsafe partial class EditorGuiNativeBridge
     static readonly Mesh?[] s_AssetPreviewMeshes = new Mesh?[4]; // 0=Sphere, 1=Cube, 2=Cylinder, 3=Torus
     static GameObject? s_AssetPreviewObjectRoot;
     static string? s_AssetPreviewObjectPath;
+    static int s_AssetPreviewObjectMainId;
     static Bounds s_AssetPreviewObjectBounds;
     static int s_AssetPreviewObjectVerts;
     static int s_AssetPreviewObjectTris;
     static int s_AssetPreviewObjectSubmeshes;
     static int s_AssetPreviewDomainGen = -1;
     static long s_AssetPreviewSessionGen = -1;
+    static readonly List<Camera> s_AssetPreviewCameraList = new(1);
 
     // ── Audio Preview State ───────────────────────────────────────────────────────────────────
 
@@ -44,6 +46,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static bool s_AudioPreviewPaused;
     static double s_AudioPreviewStartedDsp;
     static float s_AudioPreviewPauseOffset;
+    static int s_AudioPreviewDomainGen = -1;
+    static long s_AudioPreviewSessionGen = -1;
 
     static void ResetAssetPreviewIfStale()
     {
@@ -58,14 +62,59 @@ public static unsafe partial class EditorGuiNativeBridge
         s_AssetPreviewSessionGen = EditorSession.SessionGeneration;
     }
 
-    static void DisposeAssetPreviewResources()
+    static void InvalidateAssetPreviewObjectCache(string? path = null)
     {
+        if (path != null
+            && !string.Equals(s_AssetPreviewObjectPath, path, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
         if (s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed)
         {
             try { Object.DestroyImmediate(s_AssetPreviewObjectRoot); } catch { }
         }
         s_AssetPreviewObjectRoot = null;
         s_AssetPreviewObjectPath = null;
+        s_AssetPreviewObjectMainId = 0;
+    }
+
+    static void ResetAudioPreviewIfStale()
+    {
+        if (s_AudioPreviewDomainGen == GameDomain.Generation
+            && s_AudioPreviewSessionGen == EditorSession.SessionGeneration)
+        {
+            return;
+        }
+        DisposeAudioPreviewResources();
+        s_AudioPreviewDomainGen = GameDomain.Generation;
+        s_AudioPreviewSessionGen = EditorSession.SessionGeneration;
+    }
+
+    static void DisposeAudioPreviewResources()
+    {
+        if (s_AudioPreviewVoiceHandle != 0)
+        {
+            try
+            {
+                AudioBackend.Current.Command(s_AudioPreviewVoiceHandle, new AudioSourceCommand { Kind = AudioCommandKind.Stop });
+                AudioBackend.Current.ReleaseSource(s_AudioPreviewVoiceHandle);
+            }
+            catch { }
+            s_AudioPreviewVoiceHandle = 0;
+        }
+        s_AudioPreviewClipPath = null;
+        s_AudioPreviewClip = null;
+        s_AudioPreviewLoop = false;
+        s_AudioPreviewPlaying = false;
+        s_AudioPreviewPaused = false;
+        s_AudioPreviewStartedDsp = 0.0;
+        s_AudioPreviewPauseOffset = 0f;
+    }
+
+    static void DisposeAssetPreviewResources()
+    {
+        DisposeAudioPreviewResources();
+        InvalidateAssetPreviewObjectCache();
 
         if (s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed)
         {
@@ -409,7 +458,9 @@ public static unsafe partial class EditorGuiNativeBridge
 
             if (GraphicsSettings.currentRenderPipeline != null)
             {
-                RenderPipelineManager.Render(new List<Camera> { s_AssetPreviewCamera });
+                s_AssetPreviewCameraList.Clear();
+                s_AssetPreviewCameraList.Add(s_AssetPreviewCamera);
+                RenderPipelineManager.Render(s_AssetPreviewCameraList);
             }
             else
             {
@@ -560,30 +611,38 @@ public static unsafe partial class EditorGuiNativeBridge
             if (s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed)
                 s_AssetPreviewPrimitiveGo.SetActive(false);
 
+            int mainAssetId = mainAsset.GetInstanceID();
             if (!string.Equals(s_AssetPreviewObjectPath, path, StringComparison.Ordinal)
+                || s_AssetPreviewObjectMainId != mainAssetId
                 || s_AssetPreviewObjectRoot == null || s_AssetPreviewObjectRoot.m_Destroyed)
             {
-                if (s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed)
-                {
-                    try { Object.DestroyImmediate(s_AssetPreviewObjectRoot); } catch { }
-                }
-                s_AssetPreviewObjectRoot = null;
+                InvalidateAssetPreviewObjectCache();
                 s_AssetPreviewObjectPath = path;
+                s_AssetPreviewObjectMainId = mainAssetId;
 
                 if (mainAsset is GameObject assetGo)
                 {
-                    var inst = Object.Instantiate(assetGo);
-                    inst.name = "__UnboundPreviewObject";
-                    SetHideFlagsRecursive(inst, HideFlags.HideAndDontSave);
-                    SceneManager.MoveGameObjectToScene(inst, s_AssetPreviewScene);
-                    // Disable cameras/audio/behaviours in the preview instance so previewing never triggers scene side-effects.
-                    var cams = inst.GetComponentsInChildren<Camera>(true);
-                    for (int i = 0; i < cams.Length; i++) cams[i].enabled = false;
-                    var listeners = inst.GetComponentsInChildren<AudioListener>(true);
-                    for (int i = 0; i < listeners.Length; i++) listeners[i].enabled = false;
-                    var sources = inst.GetComponentsInChildren<AudioSource>(true);
-                    for (int i = 0; i < sources.Length; i++) sources[i].enabled = false;
-                    inst.SetActive(true);
+                    // Instantiate under an inactive temporary holder inside s_AssetPreviewScene
+                    // so Awake/OnEnable never fire and the user's active scene is never touched.
+                    var holder = new GameObject("__UnboundPreviewHolder");
+                    holder.SetActive(false);
+                    SceneManager.MoveGameObjectToScene(holder, s_AssetPreviewScene);
+                    GameObject inst;
+                    try
+                    {
+                        inst = Object.Instantiate(assetGo, holder.transform);
+                        inst.name = "__UnboundPreviewObject";
+                        SanitizePreviewHierarchy(inst);
+                        inst.SetActive(false);
+                        inst.transform.SetParent(null, worldPositionStays: false);
+                        SetHideFlagsRecursive(inst, HideFlags.HideAndDontSave);
+                        SceneManager.MoveGameObjectToScene(inst, s_AssetPreviewScene);
+                        inst.SetActive(true);
+                    }
+                    finally
+                    {
+                        try { Object.DestroyImmediate(holder); } catch { }
+                    }
                     s_AssetPreviewObjectRoot = inst;
                 }
                 else if (mainAsset is Mesh assetMesh)
@@ -782,8 +841,31 @@ public static unsafe partial class EditorGuiNativeBridge
         });
     }
 
+    static void SanitizePreviewHierarchy(GameObject root)
+    {
+        var behaviours = root.GetComponentsInChildren<Behaviour>(true);
+        for (int i = 0; i < behaviours.Length; i++)
+            behaviours[i].enabled = false;
+
+        var colliders = root.GetComponentsInChildren<Collider>(true);
+        for (int i = 0; i < colliders.Length; i++)
+            colliders[i].enabled = false;
+
+        var rigidbodies = root.GetComponentsInChildren<Rigidbody>(true);
+        for (int i = 0; i < rigidbodies.Length; i++)
+        {
+            rigidbodies[i].isKinematic = true;
+            rigidbodies[i].detectCollisions = false;
+        }
+
+        var particles = root.GetComponentsInChildren<ParticleSystem>(true);
+        for (int i = 0; i < particles.Length; i++)
+            particles[i].Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+    }
+
     static BinVal OpAudioPreviewPlayStop(ReadOnlySpan<byte> req, ref int pos)
     {
+        ResetAudioPreviewIfStale();
         // action: 0 = Query, 1 = Play, 2 = Stop, 3 = ToggleLoop, 4 = Pause/Resume
         byte action = ReadU8(req, ref pos);
         string? path = ReadOptStr(req, ref pos);

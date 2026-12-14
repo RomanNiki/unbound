@@ -2061,8 +2061,8 @@ impl UnityRenderer {
             if let Some((handle, is_render_target)) = preview_publish.take()
                 && let Some(slot) = self.frame.published_preview.as_ref()
             {
-                let published = if handle == 0 {
-                    None
+                if handle == 0 {
+                    *slot.lock().unwrap() = None;
                 } else if let Some(gpu) = self.resources.textures.get(&handle)
                     && gpu.texture.dimension() == wgpu::TextureDimension::D2
                     && !gpu.depth_only
@@ -2076,23 +2076,37 @@ impl UnityRenderer {
                         !fmt.is_srgb()
                     };
                     let top_down = is_render_target && self.gpu.conventions.top_down(false);
-                    self.frame.preview_generation =
-                        self.frame.preview_generation.wrapping_add(1).max(1);
-                    Some(PublishedPreviewTexture {
-                        handle,
-                        texture: gpu.texture.clone(),
-                        width: size.width,
-                        height: size.height,
-                        mip_count: gpu.texture.mip_level_count().max(1),
-                        top_down,
-                        gamma_source,
-                        is_render_target,
-                        generation: self.frame.preview_generation,
-                    })
+                    let mip_count = gpu.texture.mip_level_count().max(1);
+                    let mut guard = slot.lock().unwrap();
+                    let same_resource = guard.as_ref().is_some_and(|prev| {
+                        prev.handle == handle
+                            && prev.texture == gpu.texture
+                            && prev.width == size.width
+                            && prev.height == size.height
+                            && prev.mip_count == mip_count
+                            && prev.top_down == top_down
+                            && prev.gamma_source == gamma_source
+                            && prev.is_render_target == is_render_target
+                    });
+                    if !same_resource {
+                        self.frame.preview_generation =
+                            self.frame.preview_generation.wrapping_add(1).max(1);
+                        *guard = Some(PublishedPreviewTexture {
+                            handle,
+                            texture: gpu.texture.clone(),
+                            width: size.width,
+                            height: size.height,
+                            mip_count,
+                            top_down,
+                            gamma_source,
+                            is_render_target,
+                            generation: self.frame.preview_generation,
+                        });
+                    }
+                    drop(guard);
                 } else {
-                    None
+                    *slot.lock().unwrap() = None;
                 };
-                *slot.lock().unwrap() = published;
             }
             true
         };

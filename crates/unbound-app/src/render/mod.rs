@@ -570,11 +570,19 @@ impl Presenter {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        // For 2D texture previews, blit full-bleed into `target_size` so the UI canvas performs
+        // the single aspect-ratio fit without double-letterboxing; for 3D offscreen RenderTextures,
+        // preserve the rendered texture's own dimensions.
+        let present_src = if preview.is_render_target {
+            (preview.width.max(1), preview.height.max(1))
+        } else {
+            target_size
+        };
         draw_present(
             &mut pass,
             (&pipeline, &bind_group),
             target_size,
-            (preview.width.max(1), preview.height.max(1)),
+            present_src,
             false,
         );
         Some((preview.width, preview.height, preview.mip_count))

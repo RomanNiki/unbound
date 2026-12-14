@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using Unbound.Editor;
 using Unbound.Host;
@@ -11,6 +12,17 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    public sealed class E012TestShaderGUI : ShaderGUI
+    {
+        public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
+        {
+            var color = FindProperty("_Color", properties);
+            var gloss = FindProperty("_Glossiness", properties);
+            color.colorValue = EditorGUILayout.ColorField("Albedo", color.colorValue);
+            gloss.floatValue = EditorGUILayout.Slider("Smoothness", gloss.floatValue, 0f, 1f);
+        }
+    }
+
     [Collection("Frames")]
     public class EditorGuiE012Tests : IDisposable
     {
@@ -428,19 +440,50 @@ namespace UnityEngine.Tests
             Assert.Equal(AudioClipLoadType.Streaming, ai.GetOverrideSampleSettings("Android").loadType);
         }
 
-        [Fact]
-        public void MaterialEditor_StandardShaderGUI_StreamAndSetShader_WorkOverBinaryFfi()
+        static IDisposable WithTestAssemblyRegistered()
         {
+            var asmField = typeof(GameDomain).GetField("s_Assemblies", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var genField = typeof(GameDomain).GetField("s_Generation", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var assemblies = (List<Assembly>)asmField.GetValue(null)!;
+            var original = assemblies.ToArray();
+            int oldGen = (int)genField.GetValue(null)!;
+
+            if (!assemblies.Contains(typeof(E012TestShaderGUI).Assembly))
+                assemblies.Add(typeof(E012TestShaderGUI).Assembly);
+            genField.SetValue(null, oldGen + 1);
+            CustomEditorAttributes.Rebuild();
+            TypeCache.Clear();
+
+            return new RestoreScope(() =>
+            {
+                assemblies.Clear();
+                assemblies.AddRange(original);
+                genField.SetValue(null, oldGen);
+                CustomEditorAttributes.Rebuild();
+                TypeCache.Clear();
+            });
+        }
+
+        sealed class RestoreScope : IDisposable
+        {
+            readonly Action m_OnDispose;
+            public RestoreScope(Action onDispose) => m_OnDispose = onDispose;
+            public void Dispose() => m_OnDispose();
+        }
+
+        [Fact]
+        public void MaterialEditor_CustomShaderGUI_StreamAndSetShader_WorkOverBinaryFfi()
+        {
+            using var _reg = WithTestAssemblyRegistered();
             const string matPath = "Assets/TestMetal.mat";
             var stdShader = ShaderUtil.CreateShaderAsset(
                 "Shader \"Tests/E012Standard\" {\n" +
                 "  Properties {\n" +
                 "    _Color (\"Albedo\", Color) = (1,0.5,0.25,1)\n" +
                 "    _Glossiness (\"Smoothness\", Range(0,1)) = 0.5\n" +
-                "    _MainTex (\"Albedo Tex\", 2D) = \"white\" {}\n" +
                 "  }\n" +
                 "  SubShader { Pass {} }\n" +
-                "  CustomEditor \"StandardShaderGUI\"\n" +
+                "  CustomEditor \"UnityEngine.Tests.E012TestShaderGUI\"\n" +
                 "}",
                 false);
             var unlitShader = ShaderUtil.CreateShaderAsset(
@@ -457,7 +500,7 @@ namespace UnityEngine.Tests
             AssetDatabase.SaveAssets();
             m_CreatedObjects.Add(mat);
 
-            // 1. Verify MaterialEditor / StandardShaderGUI emits non-empty UBG1 stream
+            // 1. Verify MaterialEditor / custom ShaderGUI emits non-empty UBG1 stream with zero errors
             var guiBytes = EditorGuiNativeBridge.ReadInspectorCustomGuiBytesForTests(mat.GetInstanceID());
             Assert.True(guiBytes.Length > 8, "MaterialEditor should emit a UBG1 stream");
             using (var r = new BinaryReader(new MemoryStream(guiBytes), Encoding.UTF8))
@@ -465,11 +508,12 @@ namespace UnityEngine.Tests
                 Assert.Equal(MagicGuiStream, r.ReadUInt32());
                 Assert.Equal((byte)1, r.ReadByte()); // hasCustomEditor
                 string editorType = ReadUtf8(r);
-                Assert.Contains("StandardShaderGUI", editorType);
+                Assert.Contains("E012TestShaderGUI", editorType);
                 _ = ReadUtf8(r); // title
-                _ = ReadUtf8(r); // error
+                string err = ReadUtf8(r);
+                Assert.Equal("", err);
                 uint cmdCount = r.ReadUInt32();
-                Assert.True(cmdCount > 0, "MaterialEditor/StandardShaderGUI must emit inspector commands");
+                Assert.True(cmdCount >= 2, $"Custom ShaderGUI must emit Color + Slider commands (got {cmdCount})");
             }
 
             // 2. Verify ShaderListGet returns available shaders
@@ -581,9 +625,66 @@ namespace UnityEngine.Tests
             Assert.Equal((byte)0, stopBytes[4]);
         }
 
-        [Fact]
-        public void AssetPreviewUpdate_TextureAndMaterial_ReturnMetadataOverBinaryFfi()
+        static Dictionary<string, object?> DecodeUbr1Object(byte[] bytes)
         {
+            using var r = new BinaryReader(new MemoryStream(bytes), Encoding.UTF8);
+            Assert.Equal(MagicOpResp, r.ReadUInt32());
+            byte status = r.ReadByte();
+            if (status != 0)
+            {
+                string code = ReadUtf8(r);
+                string msg = ReadUtf8(r);
+                Assert.Fail($"Expected UBR1 Ok, got error [{code}]: {msg}");
+            }
+            Assert.Equal((byte)1, r.ReadByte()); // hasValue
+            return Assert.IsType<Dictionary<string, object?>>(ReadBinVal(r));
+        }
+
+        static object? ReadBinVal(BinaryReader r)
+        {
+            byte tag = r.ReadByte();
+            switch (tag)
+            {
+                case 0: return null;
+                case 1: return r.ReadByte() != 0;
+                case 2: return r.ReadInt64();
+                case 3: return r.ReadDouble();
+                case 4: return ReadUtf8(r);
+                case 5:
+                {
+                    uint count = r.ReadUInt32();
+                    var arr = new List<object?>((int)count);
+                    for (uint i = 0; i < count; i++) arr.Add(ReadBinVal(r));
+                    return arr;
+                }
+                case 6:
+                {
+                    uint count = r.ReadUInt32();
+                    var obj = new Dictionary<string, object?>((int)count, StringComparer.Ordinal);
+                    for (uint i = 0; i < count; i++)
+                    {
+                        string k = ReadUtf8(r);
+                        obj[k] = ReadBinVal(r);
+                    }
+                    return obj;
+                }
+                default:
+                    throw new InvalidDataException($"Unknown BinVal tag {tag}");
+            }
+        }
+
+        sealed class PreviewSideEffectProbe : MonoBehaviour
+        {
+            public static int AwakeCount;
+            public static int OnEnableCount;
+            void Awake() => AwakeCount++;
+            void OnEnable() => OnEnableCount++;
+        }
+
+        [Fact]
+        public void AssetPreviewUpdate_TextureMaterialAndPrefab_ReturnMetadataWithoutSideEffects()
+        {
+            // 1. Texture2D preview metadata over exact wire format
             const string texPath = "Assets/PreviewTex.png";
             string texGuid = Guid.NewGuid().ToString("N");
             File.WriteAllBytes(Path.Combine(m_Project, texPath), new byte[64]);
@@ -595,26 +696,76 @@ namespace UnityEngine.Tests
             texLoaded.Objects[2800000] = tex;
             AssetDatabaseRuntime.AddLoaded(texLoaded);
             m_LoadedFiles.Add(texLoaded);
+
+            // 2. Material preview metadata over exact wire format
+            const string matPath = "Assets/PreviewMat.mat";
+            var matShader = ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/E012PreviewMat\" { Properties { _Color (\"Color\", Color) = (1,0,0,1) } SubShader { Pass {} } }",
+                false);
+            m_CreatedObjects.Add(matShader);
+            var mat = new Material(matShader) { name = "PreviewMat" };
+            AssetDatabase.CreateAsset(mat, matPath);
+            AssetDatabase.SaveAssets();
+            m_CreatedObjects.Add(mat);
+
+            // 3. Prefab preview with MonoBehaviour & Collider must NOT fire Awake/OnEnable
+            const string prefabPath = "Assets/PreviewActor.prefab";
+            string prefabGuid = Guid.NewGuid().ToString("N");
+            File.WriteAllText(Path.Combine(m_Project, prefabPath), "%YAML 1.1\n");
+            File.WriteAllText(Path.Combine(m_Project, prefabPath + ".meta"), $"fileFormatVersion: 2\nguid: {prefabGuid}\nPrefabImporter:\n");
+            PreviewSideEffectProbe.AwakeCount = 0;
+            PreviewSideEffectProbe.OnEnableCount = 0;
+            GameObject prefabGo;
+            using (ObjectRegistry.AsAssets())
+            {
+                prefabGo = new GameObject("PreviewActor") { IsPersistentAsset = true };
+                prefabGo.AddComponent<PreviewSideEffectProbe>();
+                prefabGo.AddComponent<BoxCollider>();
+                m_CreatedObjects.Add(prefabGo);
+            }
+            var prefabLoaded = new LoadedFile { Path = prefabPath, Guid = prefabGuid, MainObject = prefabGo };
+            prefabLoaded.Objects[100000] = prefabGo;
+            AssetDatabaseRuntime.AddLoaded(prefabLoaded);
+            m_LoadedFiles.Add(prefabLoaded);
             AssetDatabase.Refresh();
 
-            var prevBytes = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
-                OpAssetPreviewUpdate,
-                BuildReq(w =>
-                {
-                    WriteUtf8(w, texPath);
-                    w.Write(256); // width
-                    w.Write(256); // height
-                    w.Write(0f);  // yaw
-                    w.Write(0f);  // pitch
-                    w.Write(1f);  // zoom
-                    w.Write((byte)0); // primitive
-                    w.Write((byte)0); // wireframe
-                    w.Write((byte)0); // lighting
-                    w.Write(0f);  // lightYaw
-                    w.Write(0f);  // lightPitch
-                }));
-            Assert.Equal(MagicOpResp, BitConverter.ToUInt32(prevBytes, 0));
-            Assert.Equal((byte)0, prevBytes[4]); // status = Ok
+            byte[] BuildPreviewReq(string path, int prim = 0) => BuildReq(w =>
+            {
+                WriteUtf8(w, path);
+                w.Write(256);      // width
+                w.Write(256);      // height
+                w.Write(25f);      // yaw
+                w.Write(15f);      // pitch
+                w.Write(1f);       // zoom
+                w.Write(prim);     // primitiveShape (int32)
+                w.Write((byte)1);  // lightEnabled
+                w.Write((byte)0);  // wireframe
+            });
+
+            var texResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpAssetPreviewUpdate, BuildPreviewReq(texPath)));
+            Assert.Equal("texture", texResp["kind"]);
+            Assert.Equal(16L, texResp["width"]);
+            Assert.Equal(8L, texResp["height"]);
+            Assert.Equal("RGBA32", texResp["formatName"]);
+
+            var matResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpAssetPreviewUpdate, BuildPreviewReq(matPath, prim: 1)));
+            Assert.Equal("material", matResp["kind"]);
+            Assert.Equal(256L, matResp["width"]);
+            Assert.Equal(256L, matResp["height"]);
+            Assert.Equal("Tests/E012PreviewMat", matResp["formatName"]);
+            Assert.True((long)matResp["vertexCount"]! > 0);
+
+            int awakeBefore = PreviewSideEffectProbe.AwakeCount;
+            int enableBefore = PreviewSideEffectProbe.OnEnableCount;
+            var prefabResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                OpAssetPreviewUpdate, BuildPreviewReq(prefabPath)));
+            Assert.Equal("prefab", prefabResp["kind"]);
+            Assert.Equal(awakeBefore, PreviewSideEffectProbe.AwakeCount);
+            Assert.Equal(enableBefore, PreviewSideEffectProbe.OnEnableCount);
+            var activeRoots = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects();
+            Assert.DoesNotContain(activeRoots, go => go.name.StartsWith("__UnboundPreview", StringComparison.Ordinal));
         }
     }
 }

@@ -1622,10 +1622,19 @@ public static unsafe partial class EditorGuiNativeBridge
             else if (entry.Editor is MaterialEditor materialEditor)
             {
                 materialEditor.firstInspectedEditor = true;
+                bool useDefaultProps = materialEditor.customShaderGUI != null
+                    && materialEditor.customShaderGUI.GetType().GetMethod("OnGUI") is { } onGuiMethod
+                    && onGuiMethod.IsDefined(typeof(Unbound.StubAttribute), inherit: false);
                 cmds = EditorGuiStream.Record(
                     materialEditor.GetInstanceID(),
                     events,
-                    () => materialEditor.PropertiesGUI(),
+                    () =>
+                    {
+                        if (useDefaultProps)
+                            materialEditor.PropertiesDefaultGUI(MaterialEditor.GetMaterialProperties(materialEditor.targets));
+                        else
+                            materialEditor.PropertiesGUI();
+                    },
                     out changed);
             }
             else

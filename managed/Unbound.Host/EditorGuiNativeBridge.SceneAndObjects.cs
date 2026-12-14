@@ -277,6 +277,7 @@ public static unsafe partial class EditorGuiNativeBridge
             SaveDirtyPrefabStagesAboveOrThrow(0);
         s_GuiUndoGroup = null;
         s_GuiUndoGroupName = null;
+        DisposeAudioPreviewResources();
         CloseGuiPrefabStage();
         try
         {

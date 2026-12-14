@@ -829,11 +829,14 @@ impl EditorApp {
             );
         }
 
-        // Pump on-demand GPU Asset Preview & live Audio Preview playhead.
-        if self.layout.is_tab_visible(&EditorTab::Inspector)
+        // Pump on-demand GPU Asset Preview & live Audio Preview playhead only while the
+        // previewed asset is still the active selection in an open Inspector.
+        let preview_active = self.layout.is_tab_visible(&EditorTab::Inspector)
             && self.state.asset_preview.expanded
             && !self.state.asset_preview.asset_path.is_empty()
-        {
+            && self.state.selected_asset_path.as_deref()
+                == Some(self.state.asset_preview.asset_path.as_str());
+        if preview_active {
             if self.state.asset_preview.dirty {
                 self.state.asset_preview.dirty = false;
                 let pv = &self.state.asset_preview;
@@ -986,9 +989,11 @@ impl EditorApp {
             self.bridge.request_native(NativeGuiRequest::AssetInfo {
                 path: asset_path.clone(),
             });
-            self.bridge.request_native(NativeGuiRequest::ImporterGet {
-                path: asset_path.clone(),
-            });
+            if !crate::panels::asset_inspectors::is_importer_dirty(&self.state, &asset_path) {
+                self.bridge.request_native(NativeGuiRequest::ImporterGet {
+                    path: asset_path.clone(),
+                });
+            }
             self.bridge
                 .request_native(NativeGuiRequest::AssetProperties {
                     path: asset_path.clone(),
@@ -2179,21 +2184,28 @@ impl EditorOverlay for EditorApp {
             }
 
             // Blit live native GPU Asset Preview directly into persistent egui_wgpu texture
-            // (zero CPU readback, zero JSON).
+            // (zero CPU readback, zero JSON), only while that asset is actively selected.
             let inspector_visible = self.layout.is_tab_visible(&EditorTab::Inspector);
             let pv_handle = self.state.asset_preview.info.texture_handle;
-            if inspector_visible && self.state.asset_preview.expanded && pv_handle != 0 {
+            let preview_asset_selected = !self.state.asset_preview.asset_path.is_empty()
+                && self.state.selected_asset_path.as_deref()
+                    == Some(self.state.asset_preview.asset_path.as_str());
+            if inspector_visible
+                && self.state.asset_preview.expanded
+                && preview_asset_selected
+                && pv_handle != 0
+            {
                 let pv_desired = (
                     self.state
                         .asset_preview
                         .last_requested_size
                         .0
-                        .clamp(64, 768),
+                        .clamp(64, 1024),
                     self.state
                         .asset_preview
                         .last_requested_size
                         .1
-                        .clamp(64, 768),
+                        .clamp(64, 1024),
                 );
                 if let Some((pv_view, pv_size, pv_fmt, egui_id)) =
                     Self::ensure_named_viewport_target(

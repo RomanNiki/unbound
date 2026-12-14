@@ -188,12 +188,12 @@ pub fn show(
         .show(ui, |ui| {
             let canvas_w = ui.available_width().max(80.0);
             let ppp = ui.ctx().pixels_per_point().max(1.0);
-            let req_w = (canvas_w * ppp).round().clamp(128.0, 768.0) as u32;
-            let req_h = (canvas_h * ppp).round().clamp(128.0, 768.0) as u32;
-            let prev_sz = state.asset_preview.last_requested_size;
-            if prev_sz.0.abs_diff(req_w) > 32 || prev_sz.1.abs_diff(req_h) > 32 {
-                state.asset_preview.last_requested_size = (req_w, req_h);
-                if matches!(kind, PreviewKind::Material | PreviewKind::ModelOrPrefab) {
+            if matches!(kind, PreviewKind::Material | PreviewKind::ModelOrPrefab) {
+                let req_w = (canvas_w * ppp).round().clamp(128.0, 768.0) as u32;
+                let req_h = (canvas_h * ppp).round().clamp(128.0, 768.0) as u32;
+                let prev_sz = state.asset_preview.last_requested_size;
+                if prev_sz.0.abs_diff(req_w) > 32 || prev_sz.1.abs_diff(req_h) > 32 {
+                    state.asset_preview.last_requested_size = (req_w, req_h);
                     state.asset_preview.dirty = true;
                 }
             }
@@ -450,7 +450,8 @@ fn show_gpu_preview_canvas(
     }
 
     if let Some(tex_id) = pv.egui_texture_id {
-        // Fit texture aspect ratio cleanly inside `rect` without stretching.
+        // Fit 2D texture aspect ratio cleanly inside `rect` once (never double-letterboxed)
+        // and size the offscreen blit target to match `draw_rect` so checkerboard tiles stay square.
         let (src_w, src_h) = (pv.info.width.max(1) as f32, pv.info.height.max(1) as f32);
         let draw_rect = if interactive_orbit {
             rect
@@ -458,7 +459,15 @@ fn show_gpu_preview_canvas(
             let scale = (rect.width() / src_w).min(rect.height() / src_h);
             let w = (src_w * scale).max(1.0);
             let h = (src_h * scale).max(1.0);
-            Rect::from_center_size(rect.center(), Vec2::new(w, h))
+            let fitted = Rect::from_center_size(rect.center(), Vec2::new(w, h));
+            let ppp = ui.ctx().pixels_per_point().max(1.0);
+            let target_w = (fitted.width() * ppp).round().clamp(64.0, 1024.0) as u32;
+            let target_h = (fitted.height() * ppp).round().clamp(64.0, 1024.0) as u32;
+            let prev_sz = pv.last_requested_size;
+            if prev_sz.0.abs_diff(target_w) > 2 || prev_sz.1.abs_diff(target_h) > 2 {
+                pv.last_requested_size = (target_w, target_h);
+            }
+            fitted
         };
         ui.painter().image(
             tex_id,
