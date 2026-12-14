@@ -738,6 +738,10 @@ pub extern "C" fn unbound_ios_jobs_api() -> *const c_void {
 /// Returns the native `unbound-world` SIMD C function table (`WorldApi`) for `Native.Initialize`.
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_world_api() -> *const c_void {
+    #[cfg(target_os = "ios")]
+    unbound_world::draw_table::set_direct_stream_sink(Some(
+        unified_render::submit_direct_world_stream,
+    ));
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 

@@ -6,10 +6,12 @@ use crate::{
     backend::GpuBackend,
     commands,
     protocol::{
-        ExternalTextureInfo, MESH_PACKET_DEFORMED_ONLY, MaterialPacket, MeshPacket, RenderBackend,
-        TexturePacket, TextureReadOptions, handle, owned,
+        ExternalTextureInfo, MaterialPacket, MeshPacket, RenderBackend, TexturePacket,
+        TextureReadOptions, handle, owned,
     },
 };
+
+pub use crate::protocol::submit_direct_world_stream;
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -96,37 +98,13 @@ unsafe fn submit_commands_parsed(
     }
 }
 
-/// Uploads a mesh (full packet or `MESH_PACKET_DEFORMED_ONLY` fast path) to `backend`.
+/// Uploads a mesh (full packet, `MESH_PACKET_DEFORMED_ONLY`, `MESH_PACKET_DEFORMED_NATIVE`, or
+/// `MESH_PACKET_PARTICLE_NATIVE` fast path) to `backend`.
 ///
 /// # Safety
 /// `mesh`, if non-null, must point to a valid [`MeshPacket`].
 pub unsafe fn upload_mesh(backend: &GpuBackend, handle: u64, mesh: *const MeshPacket) {
-    if mesh.is_null() {
-        return;
-    }
-    let packet = unsafe { &*mesh };
-    if packet.submesh_count == MESH_PACKET_DEFORMED_ONLY {
-        let n = packet.vertex_count.max(0) as usize;
-        let positions = if packet.positions.is_null() || n == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(packet.positions, n) }.to_vec()
-        };
-        let normals = if packet.normals.is_null() || n == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(packet.normals, n) }.to_vec()
-        };
-        let tangents = if packet.tangents.is_null() || n == 0 {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
-        };
-        backend.upload_mesh_deformed(handle, positions, normals, tangents);
-        return;
-    }
-    let owned_mesh = unsafe { owned::Mesh::from_packet(packet) };
-    backend.upload_mesh(handle, owned_mesh);
+    unsafe { crate::protocol::upload_mesh_packet(backend, handle, mesh) };
 }
 
 pub fn release_mesh(backend: &GpuBackend, handle: u64) {

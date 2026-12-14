@@ -1594,6 +1594,10 @@ pub extern "C" fn unbound_android_jobs_api() -> *const c_void {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_world_api() -> *const c_void {
+    #[cfg(target_os = "android")]
+    unbound_world::draw_table::set_direct_stream_sink(Some(
+        crate::unified_render::submit_direct_world_stream,
+    ));
     std::ptr::from_ref(unbound_world::ffi::api()).cast()
 }
 

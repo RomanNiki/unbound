@@ -1356,6 +1356,287 @@ impl RenderBackend for NullBackend {
     fn submit_commands(&self, _: commands::CommandBatch) {}
 }
 
+/// Dispatches a `MeshPacket` upload to `backend`, handling all fast-path sentinel modes shared
+/// across desktop, iOS, and Android hosts:
+/// - [`MESH_PACKET_DEFORMED_ONLY`] (`-1`): inline deformed positions/normals/tangents
+/// - [`MESH_PACKET_DEFORMED_NATIVE`] (`-2`): zero-copy native skinning output from `unbound-world`
+/// - [`MESH_PACKET_PARTICLE_NATIVE`] (`-3`): zero-copy native particle/trail staging mesh from
+///   `unbound-world` (uses `owned::pack_particle_mesh_soa` + `upload_mesh_prepacked` when the
+///   backend supports prepacked SoA uploads)
+/// - Normal `MeshPacket`: full mesh upload via `owned::Mesh::from_packet`.
+///
+/// # Safety
+/// `mesh`, if non-null, must point to a valid [`MeshPacket`].
+pub unsafe fn upload_mesh_packet<B: RenderBackend + ?Sized>(
+    backend: &B,
+    handle: u64,
+    mesh: *const MeshPacket,
+) {
+    if mesh.is_null() {
+        return;
+    }
+    let packet = unsafe { &*mesh };
+    if packet.submesh_count == MESH_PACKET_DEFORMED_ONLY {
+        let n = packet.vertex_count.max(0) as usize;
+        let positions = if packet.positions.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(packet.positions, n) }.to_vec()
+        };
+        let normals = if packet.normals.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(packet.normals, n) }.to_vec()
+        };
+        let tangents = if packet.tangents.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
+        };
+        backend.upload_mesh_deformed(handle, positions, normals, tangents);
+        return;
+    }
+    if packet.submesh_count == MESH_PACKET_DEFORMED_NATIVE {
+        let output_id =
+            (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
+        upload_mesh_deformed_native(backend, handle, output_id);
+        return;
+    }
+    if packet.submesh_count == MESH_PACKET_PARTICLE_NATIVE {
+        let buffer_id =
+            (packet.vertex_count as u32 as u64) | ((packet.index_count as u32 as u64) << 32);
+        upload_particle_mesh_native(backend, handle, buffer_id);
+        return;
+    }
+    let owned_mesh = unsafe { owned::Mesh::from_packet(packet) };
+    backend.upload_mesh(handle, owned_mesh);
+}
+
+fn upload_mesh_deformed_native<B: RenderBackend + ?Sized>(
+    backend: &B,
+    handle: u64,
+    skin_output_id: u64,
+) {
+    if handle == 0 || skin_output_id == 0 || backend.is_null() {
+        return;
+    }
+    let payload =
+        unbound_world::skinning::with_deformed_output(skin_output_id, |pos, norm, tan| {
+            let positions: Vec<Vector3> = pos
+                .iter()
+                .map(|p| Vector3 {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2],
+                })
+                .collect();
+            let normals: Vec<Vector3> = norm
+                .iter()
+                .map(|n| Vector3 {
+                    x: n[0],
+                    y: n[1],
+                    z: n[2],
+                })
+                .collect();
+            let tangents: Vec<Vector4> = tan
+                .iter()
+                .map(|t| Vector4 {
+                    x: t[0],
+                    y: t[1],
+                    z: t[2],
+                    w: t[3],
+                })
+                .collect();
+            (positions, normals, tangents)
+        });
+    if let Some((positions, normals, tangents)) = payload {
+        backend.upload_mesh_deformed(handle, positions, normals, tangents);
+    }
+}
+
+fn snapshot_to_owned_mesh(
+    snap: &unbound_world::particle_mesh::NativeParticleMeshSnapshot<'_>,
+) -> owned::Mesh {
+    const INV_255: f32 = 1.0 / 255.0;
+    let positions: Vec<Vector3> = snap
+        .positions
+        .iter()
+        .map(|p| Vector3 {
+            x: p[0],
+            y: p[1],
+            z: p[2],
+        })
+        .collect();
+    let normals: Vec<Vector3> = snap
+        .normals
+        .iter()
+        .map(|n| Vector3 {
+            x: n[0],
+            y: n[1],
+            z: n[2],
+        })
+        .collect();
+    let tangents: Vec<Vector4> = snap
+        .tangents
+        .iter()
+        .map(|t| Vector4 {
+            x: t[0],
+            y: t[1],
+            z: t[2],
+            w: t[3],
+        })
+        .collect();
+    let colors: Vec<Vector4> = snap
+        .colors
+        .iter()
+        .map(|c| Vector4 {
+            x: c[0] as f32 * INV_255,
+            y: c[1] as f32 * INV_255,
+            z: c[2] as f32 * INV_255,
+            w: c[3] as f32 * INV_255,
+        })
+        .collect();
+    let uv: [Vec<Vector4>; 8] = std::array::from_fn(|ch| {
+        snap.uvs[ch]
+            .iter()
+            .map(|u| Vector4 {
+                x: u[0],
+                y: u[1],
+                z: u[2],
+                w: u[3],
+            })
+            .collect()
+    });
+    let indices: Vec<u32> = snap.indices.iter().map(|&i| i as u32).collect();
+    let submeshes = vec![SubMeshPacket {
+        index_start: 0,
+        index_count: snap.index_count as i32,
+        topology: 0,
+        base_vertex: 0,
+    }];
+    owned::Mesh {
+        positions,
+        normals,
+        tangents,
+        colors,
+        uv,
+        indices,
+        submeshes,
+    }
+}
+
+fn upload_particle_mesh_native<B: RenderBackend + ?Sized>(
+    backend: &B,
+    handle: u64,
+    buffer_id: u64,
+) {
+    if handle == 0 || buffer_id == 0 || backend.is_null() {
+        return;
+    }
+    if backend.supports_prepacked_mesh() {
+        let prepacked = unbound_world::particle_mesh::with_native_mesh(buffer_id, |snap| {
+            owned::pack_particle_mesh_soa(
+                snap.positions,
+                snap.normals,
+                snap.tangents,
+                snap.colors,
+                snap.uvs,
+                snap.indices,
+                snap.index_count,
+            )
+        });
+        if let Some(prepacked) = prepacked {
+            backend.upload_mesh_prepacked(handle, prepacked);
+        }
+        return;
+    }
+    let mesh = unbound_world::particle_mesh::with_native_mesh(buffer_id, snapshot_to_owned_mesh);
+    if let Some(mesh) = mesh {
+        backend.upload_mesh(handle, mesh);
+    }
+}
+
+/// Builds and uploads a batch of native particle meshes in parallel using `backend`'s preferred
+/// upload path (prepacked SoA batch or owned mesh).
+///
+/// # Safety
+/// `request` must be null or point to a valid [`unbound_world::particle_mesh::NativeParticleMeshBatchRequest`]
+/// whose nested pointers remain valid for the duration of the call.
+pub unsafe fn build_and_upload_particle_meshes_batch<B: RenderBackend + ?Sized>(
+    backend: &B,
+    request: *const std::ffi::c_void,
+) -> u32 {
+    if request.is_null() {
+        return 0;
+    }
+    let req = unsafe {
+        &*(request as *const unbound_world::particle_mesh::NativeParticleMeshBatchRequest)
+    };
+    if backend.is_null() {
+        let ok = unsafe {
+            unbound_world::particle_mesh::build_batch_parallel(req, |_, _, _| None::<()>)
+        };
+        return u32::from(ok.is_some());
+    }
+    if backend.supports_prepacked_mesh() {
+        let uploads = unsafe {
+            unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
+                Some(owned::pack_particle_mesh_soa(
+                    snap.positions,
+                    snap.normals,
+                    snap.tangents,
+                    snap.colors,
+                    snap.uvs,
+                    snap.indices,
+                    snap.index_count,
+                ))
+            })
+        };
+        let Some(uploads) = uploads else {
+            return 0;
+        };
+        if !uploads.is_empty() {
+            backend.upload_meshes_prepacked_batch(uploads);
+        }
+        return 1;
+    }
+    let uploads = unsafe {
+        unbound_world::particle_mesh::build_batch_parallel(req, |_, _, snap| {
+            Some(snapshot_to_owned_mesh(snap))
+        })
+    };
+    let Some(uploads) = uploads else {
+        return 0;
+    };
+    for (handle, mesh) in uploads {
+        backend.upload_mesh(handle, mesh);
+    }
+    1
+}
+
+/// Forwards a native `unbound-world` draw-table binary command stream directly to `backend`,
+/// preferring the zero-copy raw command fast path when supported.
+pub fn submit_direct_world_stream<B: RenderBackend + ?Sized>(backend: &B, slice: &[u8]) -> u32 {
+    if slice.is_empty() {
+        return 1;
+    }
+    if backend.submit_raw_commands(slice, 0) {
+        return 1;
+    }
+    match commands::parse_session(slice, false) {
+        Ok(batch) => {
+            if !batch.is_empty() {
+                backend.submit_commands(batch);
+            }
+            1
+        }
+        Err(e) => {
+            tracing::error!("cannot parse direct world render commands: {e:#}");
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1546,5 +1827,289 @@ mod external_texture_info_tests {
         assert!(info.validate().is_err());
         info.width = -1;
         assert!(info.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod upload_mesh_packet_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct RecordingBackend {
+        prepacked_supported: bool,
+        raw_supported: bool,
+        meshes: Mutex<Vec<(u64, owned::Mesh)>>,
+        prepacked: Mutex<Vec<(u64, owned::PrepackedMesh)>>,
+        deformed: Mutex<Vec<(u64, Vec<Vector3>, Vec<Vector3>, Vec<Vector4>)>>,
+        raw_streams: Mutex<Vec<Vec<u8>>>,
+        batches: Mutex<Vec<usize>>,
+    }
+
+    impl RecordingBackend {
+        fn new(prepacked_supported: bool, raw_supported: bool) -> Self {
+            Self {
+                prepacked_supported,
+                raw_supported,
+                meshes: Mutex::new(Vec::new()),
+                prepacked: Mutex::new(Vec::new()),
+                deformed: Mutex::new(Vec::new()),
+                raw_streams: Mutex::new(Vec::new()),
+                batches: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RenderBackend for RecordingBackend {
+        fn upload_mesh(&self, handle: u64, mesh: owned::Mesh) {
+            self.meshes.lock().unwrap().push((handle, mesh));
+        }
+        fn supports_prepacked_mesh(&self) -> bool {
+            self.prepacked_supported
+        }
+        fn upload_mesh_prepacked(&self, handle: u64, mesh: owned::PrepackedMesh) {
+            self.prepacked.lock().unwrap().push((handle, mesh));
+        }
+        fn upload_mesh_deformed(
+            &self,
+            handle: u64,
+            positions: Vec<Vector3>,
+            normals: Vec<Vector3>,
+            tangents: Vec<Vector4>,
+        ) {
+            self.deformed
+                .lock()
+                .unwrap()
+                .push((handle, positions, normals, tangents));
+        }
+        fn release_mesh(&self, _: u64) {}
+        fn upload_texture(&self, _: u64, _: owned::Texture) {}
+        fn release_texture(&self, _: u64) {}
+        fn update_material(&self, _: u64, _: owned::Material) {}
+        fn release_material(&self, _: u64) {}
+        fn submit_commands(&self, commands: commands::CommandBatch) {
+            self.batches.lock().unwrap().push(commands.len());
+        }
+        fn submit_raw_commands(&self, bytes: &[u8], _end_frames: usize) -> bool {
+            if !self.raw_supported {
+                return false;
+            }
+            self.raw_streams.lock().unwrap().push(bytes.to_vec());
+            true
+        }
+    }
+
+    #[test]
+    fn upload_mesh_packet_handles_native_particle_and_deformed_sentinels() {
+        // 1. Build a real 1-particle quad in unbound-world's native particle staging store.
+        let pm = unbound_world::particle_mesh::api();
+        let buffer_id = (pm.buffer_create)();
+        assert_ne!(buffer_id, 0);
+
+        let mut particle: unbound_world::particles::NativeParticle = unsafe { std::mem::zeroed() };
+        particle.position = [1.0, 2.0, 3.0];
+        particle.lifetime = 1.0;
+        particle.start_lifetime = 1.0;
+        particle.inv_start_lifetime = 1.0;
+        particle.start_size = [1.0, 1.0, 1.0];
+        particle.start_color = [255, 128, 64, 255];
+
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut cfg: unbound_world::particle_mesh::NativeParticleBuildConfig =
+            unsafe { std::mem::zeroed() };
+        cfg.render_mode = 0; // Billboard
+        cfg.flags = unbound_world::particle_mesh::BUILD_FLAG_STREAM_COLORS
+            | unbound_world::particle_mesh::BUILD_FLAG_FAST_DEFAULT_UV;
+        cfg.uv_channel_count = 1;
+        cfg.to_world = identity;
+        cfg.local_frame = identity;
+        cfg.emitter_scale = [1.0, 1.0, 1.0];
+        cfg.system_rotation = [0.0, 0.0, 0.0, 1.0];
+        cfg.output_rotation = [0.0, 0.0, 0.0, 1.0];
+        cfg.min_particle_size = 0.0;
+        cfg.max_particle_size = 0.5;
+        cfg.normal_direction = 1.0;
+        cfg.view.right = [1.0, 0.0, 0.0];
+        cfg.view.up = [0.0, 1.0, 0.0];
+        cfg.view.forward = [0.0, 0.0, 1.0];
+        cfg.view.tan_half_fov = 0.577;
+        cfg.view.aspect = 1.0;
+
+        let curves = [unbound_world::particles::NativeCurve::default();
+            unbound_world::particle_mesh::MESH_CURVE_SLOTS];
+        let gradients = [unbound_world::particle_mesh::NativeGradient::default();
+            unbound_world::particle_mesh::MESH_GRADIENT_SLOTS];
+        let mut out_res: unbound_world::particle_mesh::NativeParticleMeshResult =
+            unsafe { std::mem::zeroed() };
+        let built = (pm.build_quads_native)(
+            buffer_id,
+            4,
+            6,
+            1,
+            &particle,
+            1,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut out_res,
+        );
+        assert_eq!(built, 1);
+        assert_eq!(out_res.vertex_count, 4);
+        assert_eq!(out_res.index_count, 6);
+
+        let mut packet: MeshPacket = unsafe { std::mem::zeroed() };
+        packet.submesh_count = MESH_PACKET_PARTICLE_NATIVE;
+        packet.vertex_count = buffer_id as u32 as i32;
+        packet.index_count = (buffer_id >> 32) as u32 as i32;
+
+        // Prepacked backend (GpuBackend on desktop, iOS, Android) receives SoA prepacked vertices.
+        let prepacked_backend = RecordingBackend::new(true, true);
+        unsafe { upload_mesh_packet(&prepacked_backend, 77, &packet) };
+        {
+            let uploaded = prepacked_backend.prepacked.lock().unwrap();
+            assert_eq!(uploaded.len(), 1);
+            assert_eq!(uploaded[0].0, 77);
+            assert_eq!(uploaded[0].1.sections.vertices, 4);
+            assert_eq!(uploaded[0].1.indices.len(), 6);
+            assert!(!uploaded[0].1.all_positions_zero);
+            assert!(prepacked_backend.meshes.lock().unwrap().is_empty());
+        }
+
+        // Non-prepacked backend receives owned::Mesh with 4 vertices and 6 indices.
+        let plain_backend = RecordingBackend::new(false, false);
+        unsafe { upload_mesh_packet(&plain_backend, 88, &packet) };
+        {
+            let uploaded = plain_backend.meshes.lock().unwrap();
+            assert_eq!(uploaded.len(), 1);
+            assert_eq!(uploaded[0].0, 88);
+            assert_eq!(uploaded[0].1.positions.len(), 4);
+            assert_eq!(uploaded[0].1.indices.len(), 6);
+            assert_eq!(uploaded[0].1.submeshes[0].index_count, 6);
+        }
+
+        // Zero handle or null packet is a safe no-op.
+        unsafe { upload_mesh_packet(&prepacked_backend, 0, &packet) };
+        unsafe { upload_mesh_packet(&prepacked_backend, 77, std::ptr::null()) };
+        assert_eq!(prepacked_backend.prepacked.lock().unwrap().len(), 1);
+
+        (pm.buffer_destroy)(buffer_id);
+
+        // 2. Native skinning output (MESH_PACKET_DEFORMED_NATIVE) forwards to upload_mesh_deformed.
+        let sk = unbound_world::skinning::api();
+        let out_id = (sk.output_create)();
+        assert_ne!(out_id, 0);
+        let src_pos = [[1.0_f32, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let src_norm = [[0.0_f32, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let src_tan = [[1.0_f32, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]];
+        let weights = [
+            unbound_world::skinning::NativeBoneWeight {
+                weight0: 1.0,
+                weight1: 0.0,
+                weight2: 0.0,
+                weight3: 0.0,
+                bone_index0: 0,
+                bone_index1: 0,
+                bone_index2: 0,
+                bone_index3: 0,
+            },
+            unbound_world::skinning::NativeBoneWeight {
+                weight0: 1.0,
+                weight1: 0.0,
+                weight2: 0.0,
+                weight3: 0.0,
+                bone_index0: 0,
+                bone_index1: 0,
+                bone_index2: 0,
+                bone_index3: 0,
+            },
+        ];
+        let src_desc = unbound_world::skinning::NativeSkinSourceDesc {
+            vertex_count: 2,
+            flags: 0,
+            positions: src_pos.as_ptr(),
+            normals: src_norm.as_ptr(),
+            tangents: src_tan.as_ptr(),
+            fixed_weights: weights.as_ptr(),
+            fixed_weights_len: 2,
+            var_counts_len: 0,
+            var_counts: std::ptr::null(),
+            var_offsets: std::ptr::null(),
+            var_offsets_len: 0,
+            var_influences_len: 0,
+            var_influences: std::ptr::null(),
+            blend_shape_frame_counts: std::ptr::null(),
+            blend_shape_count: 0,
+            blend_frame_total: 0,
+            blend_frames: std::ptr::null(),
+        };
+        let src_id = (sk.source_upsert)(0, &src_desc);
+        assert_ne!(src_id, 0);
+        let bone_mat: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0,
+        ];
+        let mut bounds: unbound_world::skinning::NativeSkinBounds = unsafe { std::mem::zeroed() };
+        let job = unbound_world::skinning::NativeRetainedSkinJob {
+            source_id: src_id,
+            output_id: out_id,
+            flags: unbound_world::skinning::SKIN_FLAG_IS_SKINNED
+                | unbound_world::skinning::SKIN_FLAG_SAME_NORMAL_MAT,
+            max_bones: 4,
+            bone_count: 1,
+            blend_weight_count: 0,
+            matrices: &bone_mat,
+            normal_matrices: &bone_mat,
+            blend_weights: std::ptr::null(),
+            fallback: identity,
+            normal_fallback: identity,
+            out_bounds: &mut bounds,
+        };
+        assert_eq!((sk.skin_mesh_retained)(&job), 1);
+
+        let mut skin_pkt: MeshPacket = unsafe { std::mem::zeroed() };
+        skin_pkt.submesh_count = MESH_PACKET_DEFORMED_NATIVE;
+        skin_pkt.vertex_count = out_id as u32 as i32;
+        skin_pkt.index_count = (out_id >> 32) as u32 as i32;
+        unsafe { upload_mesh_packet(&prepacked_backend, 99, &skin_pkt) };
+        {
+            let defs = prepacked_backend.deformed.lock().unwrap();
+            assert_eq!(defs.len(), 1);
+            assert_eq!(defs[0].0, 99);
+            assert_eq!(defs[0].1.len(), 2);
+            assert!((defs[0].1[0].x - 6.0).abs() < 1e-4);
+            assert!((defs[0].1[1].y - 2.0).abs() < 1e-4);
+        }
+        (sk.output_destroy)(out_id);
+        (sk.source_destroy)(src_id);
+
+        // 3. Direct world stream forwarding uses raw fast path when supported and parses otherwise.
+        let mut draw_bytes = vec![0u8; 134];
+        draw_bytes[0] = 9; // op::DRAW
+        draw_bytes[1..9].copy_from_slice(&42u64.to_le_bytes());
+        draw_bytes[13..21].copy_from_slice(&99u64.to_le_bytes());
+        draw_bytes[21..25].copy_from_slice(&(-3i32).to_le_bytes());
+        assert_eq!(submit_direct_world_stream(&prepacked_backend, &[]), 1);
+        assert_eq!(
+            submit_direct_world_stream(&prepacked_backend, &draw_bytes),
+            1
+        );
+        assert_eq!(prepacked_backend.raw_streams.lock().unwrap().len(), 1);
+        assert_eq!(submit_direct_world_stream(&plain_backend, &draw_bytes), 1);
+        assert_eq!(plain_backend.batches.lock().unwrap().as_slice(), &[1]);
     }
 }

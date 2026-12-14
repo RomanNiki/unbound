@@ -512,6 +512,17 @@ fn expose_vulkan_handles(device: &wgpu::Device, queue: &wgpu::Queue) {
 // C ABI exports wired directly into Unbound.AndroidHost's NativeApi table
 // =========================================================================
 
+/// Direct Rust-to-Rust draw-table command sink registered with `unbound_world::draw_table`.
+#[cfg(target_os = "android")]
+pub(crate) extern "C" fn submit_direct_world_stream(bytes: *const u8, len: usize) -> u32 {
+    if bytes.is_null() || len == 0 {
+        return 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+    let backend = backend_arc();
+    render_ffi::submit_direct_world_stream(backend.as_ref(), slice)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_submit_commands(bytes: *const u8, length: i64) {
     #[cfg(target_os = "android")]
