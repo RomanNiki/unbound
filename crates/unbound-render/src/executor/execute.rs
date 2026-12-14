@@ -39,6 +39,7 @@ impl UnityRenderer {
         let mut open = std::mem::take(&mut self.batch.deferred_open);
         let mut end_frame = false;
         let mut end_frames_seen = 0usize;
+        let mut preview_publish: Option<(u64, bool)> = None;
         let mut closed_in_encode = false;
         let mut draws = 0usize;
         // The instances an instance multiplier adds to a mesh-instancing call, drawn after its
@@ -2013,6 +2014,16 @@ impl UnityRenderer {
                             passes.push(Op::Desaturate(op));
                         }
                     }
+                    &Command::PublishEditorPreview {
+                        handle,
+                        is_render_target,
+                    } => {
+                        if handle != 0 {
+                            self.mark_pending_texture(handle);
+                        }
+                        open = false;
+                        preview_publish = Some((handle, is_render_target));
+                    }
                 }
             }
             if end_frame && trace_render() {
@@ -2030,7 +2041,7 @@ impl UnityRenderer {
             // Batch mid-frame command submissions into a single `CommandEncoder` / `queue.submit`
             // until `Command::EndFrame` or a synchronization/hazard boundary (bounded by the
             // pending budget so offscreen workloads without `EndFrame` stay memory-bounded).
-            if !end_frame && !self.exceeds_pending_budget(&passes) {
+            if !end_frame && preview_publish.is_none() && !self.exceeds_pending_budget(&passes) {
                 if passes.is_empty() {
                     self.recycle_passes_scratch(std::mem::take(&mut passes));
                 } else {
@@ -2039,9 +2050,50 @@ impl UnityRenderer {
                 self.batch.deferred_open = open;
                 return true;
             }
-            self.process_packed(&mut passes);
-            closed_in_encode = self.encode_frame(std::mem::take(&mut passes), end_frames_seen > 0);
-            self.reset_pending_batch();
+            if !passes.is_empty() || end_frames_seen > 0 {
+                self.process_packed(&mut passes);
+                closed_in_encode =
+                    self.encode_frame(std::mem::take(&mut passes), end_frames_seen > 0);
+                self.reset_pending_batch();
+            } else {
+                self.recycle_passes_scratch(std::mem::take(&mut passes));
+            }
+            if let Some((handle, is_render_target)) = preview_publish.take()
+                && let Some(slot) = self.frame.published_preview.as_ref()
+            {
+                let published = if handle == 0 {
+                    None
+                } else if let Some(gpu) = self.resources.textures.get(&handle)
+                    && gpu.texture.dimension() == wgpu::TextureDimension::D2
+                    && !gpu.depth_only
+                    && gpu.samples == 1
+                {
+                    let size = gpu.texture.size();
+                    let fmt = gpu.texture.format();
+                    let gamma_source = if is_render_target {
+                        self.targets.color_space == 0 && !fmt.is_srgb()
+                    } else {
+                        !fmt.is_srgb()
+                    };
+                    let top_down = is_render_target && self.gpu.conventions.top_down(false);
+                    self.frame.preview_generation =
+                        self.frame.preview_generation.wrapping_add(1).max(1);
+                    Some(PublishedPreviewTexture {
+                        handle,
+                        texture: gpu.texture.clone(),
+                        width: size.width,
+                        height: size.height,
+                        mip_count: gpu.texture.mip_level_count().max(1),
+                        top_down,
+                        gamma_source,
+                        is_render_target,
+                        generation: self.frame.preview_generation,
+                    })
+                } else {
+                    None
+                };
+                *slot.lock().unwrap() = published;
+            }
             true
         };
         if pin_gles {

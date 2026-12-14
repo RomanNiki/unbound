@@ -506,6 +506,8 @@ impl UnityRenderer {
                 presented,
                 presented_scene: None,
                 presented_game: None,
+                published_preview: None,
+                preview_generation: 0,
                 fixed_game_view: false,
                 frame_is_scene_view: false,
                 frame_stats: crate::RenderStats::default(),
@@ -556,6 +558,15 @@ impl UnityRenderer {
     ) -> Self {
         self.frame.presented_scene = Some(presented_scene);
         self.frame.presented_game = Some(presented_game);
+        self
+    }
+
+    /// Attaches the shared native GPU preview texture slot for the Editor Asset Preview Pane.
+    pub fn with_preview_slot(
+        mut self,
+        published_preview: Arc<Mutex<Option<PublishedPreviewTexture>>>,
+    ) -> Self {
+        self.frame.published_preview = Some(published_preview);
         self
     }
 

@@ -133,6 +133,24 @@ pub struct Presented {
     pub slot: usize,
 }
 
+/// GPU texture published directly from `UnityRenderer` into the Editor's Inspector Bottom Preview
+/// Pane with zero CPU pixel readback.
+#[derive(Clone)]
+pub struct PublishedPreviewTexture {
+    pub handle: u64,
+    pub texture: wgpu::Texture,
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    /// True when row 0 is at the top of the texture (bottom-up Unity textures set `false`).
+    pub top_down: bool,
+    /// True when sampling `texture` directly returns already-gamma-encoded values (no `linear_to_gamma`
+    /// needed for an `Rgba8Unorm` egui preview target).
+    pub gamma_source: bool,
+    pub is_render_target: bool,
+    pub generation: u64,
+}
+
 /// Where draws go.
 #[derive(Clone)]
 struct Target {
@@ -843,6 +861,8 @@ struct FramePresentationAndTelemetry {
     presented: Arc<Mutex<Option<Presented>>>,
     presented_scene: Option<Arc<Mutex<Option<Presented>>>>,
     presented_game: Option<Arc<Mutex<Option<Presented>>>>,
+    published_preview: Option<Arc<Mutex<Option<PublishedPreviewTexture>>>>,
+    preview_generation: u64,
     fixed_game_view: bool,
     frame_is_scene_view: bool,
     frame_stats: crate::RenderStats,

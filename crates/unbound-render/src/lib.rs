@@ -190,6 +190,39 @@ pub fn install_unity_renderer(
     )>,
     metal_packed_measured: bool,
 ) -> GpuCapabilities {
+    install_unity_renderer_with_preview(
+        resources,
+        backend,
+        shader_roots,
+        shader_compiler,
+        precompiled,
+        latest,
+        viewport_slots,
+        None,
+        metal_packed_measured,
+    )
+}
+
+/// Like [`install_unity_renderer`], also attaching an optional native GPU preview texture slot for
+/// the Editor Asset Preview Pane.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+pub fn install_unity_renderer_with_preview(
+    resources: &device::RenderResources,
+    backend: &std::sync::Arc<backend::GpuBackend>,
+    shader_roots: &[std::path::PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    precompiled: Option<std::sync::Arc<unbound_shaders::bundle::PrecompiledShaderIndex>>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+    viewport_slots: Option<(
+        std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+        std::sync::Arc<std::sync::Mutex<Option<executor::Presented>>>,
+    )>,
+    preview_slot: Option<
+        std::sync::Arc<std::sync::Mutex<Option<executor::PublishedPreviewTexture>>>,
+    >,
+    metal_packed_measured: bool,
+) -> GpuCapabilities {
     let resolver = backend.take_resolver(shader_roots);
     let caps = GpuCapabilities::from_device(&resources.device);
     resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(
@@ -223,6 +256,9 @@ pub fn install_unity_renderer(
     );
     if let Some((scene_slot, game_slot)) = viewport_slots {
         renderer = renderer.with_viewport_slots(scene_slot, game_slot);
+    }
+    if let Some(preview_slot) = preview_slot {
+        renderer = renderer.with_preview_slot(preview_slot);
     }
     backend.install(renderer);
     caps

@@ -5,7 +5,9 @@
 struct Params {
     // x: 1 when the intermediate holds gamma values (gamma projects),
     // y: 1 when the output is an sRGB format (the hardware encodes on write),
-    // z: 1 when the intermediate's rows are stored top-down.
+    // z: 1 when the intermediate's rows are stored top-down,
+    // w: 0 normal present blit, 1 preview RGBA (over checker), 2 preview RGB,
+    //    3 preview R, 4 preview G, 5 preview B, 6 preview A.
     mode: vec4<f32>,
 }
 
@@ -51,6 +53,23 @@ fn fs_blit(in: Out) -> @location(0) vec4<f32> {
         rgb = gamma_to_linear(rgb);
     } else if !gamma_source && !srgb_output {
         rgb = linear_to_gamma(rgb);
+    }
+    let ch = i32(round(params.mode.w));
+    if ch == 1 {
+        let cell = vec2<i32>(floor(in.clip.xy / 8.0));
+        let checker_hi = ((cell.x + cell.y) & 1) == 0;
+        let bg = select(vec3<f32>(0.18), vec3<f32>(0.26), checker_hi);
+        let a = clamp(c.a, 0.0, 1.0);
+        return vec4<f32>(mix(bg, rgb, a), 1.0);
+    } else if ch == 3 {
+        return vec4<f32>(vec3<f32>(rgb.r), 1.0);
+    } else if ch == 4 {
+        return vec4<f32>(vec3<f32>(rgb.g), 1.0);
+    } else if ch == 5 {
+        return vec4<f32>(vec3<f32>(rgb.b), 1.0);
+    } else if ch == 6 {
+        let a = clamp(c.a, 0.0, 1.0);
+        return vec4<f32>(vec3<f32>(a), 1.0);
     }
     return vec4<f32>(rgb, 1.0);
 }

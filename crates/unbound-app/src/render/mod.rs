@@ -11,7 +11,7 @@ pub use unbound_render::{
 
 use crate::backend::GpuBackend;
 use anyhow::Context;
-use executor::Presented;
+use executor::{Presented, PublishedPreviewTexture};
 use pipelines::Pipelines;
 use std::{
     path::PathBuf,
@@ -58,6 +58,8 @@ pub struct WindowCaptures {
     latest_scene: Arc<Mutex<Option<Presented>>>,
     /// Latest complete Game View frame (when running with an editor overlay).
     latest_game: Arc<Mutex<Option<Presented>>>,
+    /// Latest published native GPU asset preview texture (zero CPU readback).
+    latest_preview: Arc<Mutex<Option<PublishedPreviewTexture>>>,
 }
 
 impl WindowCaptures {
@@ -68,6 +70,7 @@ impl WindowCaptures {
             latest: Arc::new(Mutex::new(None)),
             latest_scene: Arc::new(Mutex::new(None)),
             latest_game: Arc::new(Mutex::new(None)),
+            latest_preview: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -113,7 +116,7 @@ pub fn install_renderer(
     executor::set_render_buffer_texture_resolver(|handle, which| {
         unbound_runtime::state::backend().render_buffer_texture(handle, which)
     });
-    let caps = unbound_render::install_unity_renderer(
+    let caps = unbound_render::install_unity_renderer_with_preview(
         resources,
         backend,
         shader_roots,
@@ -121,6 +124,7 @@ pub fn install_renderer(
         None,
         captures.latest.clone(),
         Some((captures.latest_scene.clone(), captures.latest_game.clone())),
+        Some(captures.latest_preview.clone()),
         metal_packed_measured,
     );
     unbound_runtime::state::set_gpu_bc7(caps.bc7);
@@ -192,6 +196,10 @@ pub struct Presenter {
     params_bits: [Option<[u32; 4]>; 2],
     /// Cached present bind groups indexed by screen ring slot so steady-state frames skip allocation.
     present_groups: [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; 3],
+    /// Reusable uniform buffer & cached bind group for Editor Asset Preview GPU blits.
+    preview_params: Option<wgpu::Buffer>,
+    preview_params_bits: Option<[u32; 4]>,
+    preview_bind_group: Option<(u64, u64, u32, wgpu::BindGroup)>,
 }
 
 impl Drop for Presenter {
@@ -267,6 +275,9 @@ impl Presenter {
             params: [None, None],
             params_bits: [None, None],
             present_groups: [None, None, None],
+            preview_params: None,
+            preview_params_bits: None,
+            preview_bind_group: None,
         })
     }
 
@@ -461,6 +472,114 @@ impl Presenter {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn blit_preview_texture_into(
+        &mut self,
+        preview: &PublishedPreviewTexture,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        channel_mask: u8,
+        mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let fmt = preview.texture.format();
+        if !matches!(
+            fmt.sample_type(None, Some(self.device.features())),
+            Some(wgpu::TextureSampleType::Float { filterable: true })
+        ) {
+            return None;
+        }
+        let mip = mip_level.min(preview.mip_count.saturating_sub(1));
+        let pipeline = self.pipelines.blit(&self.device, target_format);
+        let params = self
+            .preview_params
+            .get_or_insert_with(|| present_params(&self.device))
+            .clone();
+        // channel_mask: 0=RGBA(checker), 1=RGB, 2=R, 3=G, 4=B, 5=A -> shader mode.w 1..=6.
+        let shader_ch = f32::from(channel_mask.min(5) + 1);
+        let mode = [
+            if preview.gamma_source { 1.0 } else { 0.0 },
+            if target_format.is_srgb() { 1.0 } else { 0.0 },
+            if preview.top_down { 1.0 } else { 0.0 },
+            shader_ch,
+        ];
+        let bits = mode.map(f32::to_bits);
+        if self.preview_params_bits != Some(bits) {
+            self.queue
+                .write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+            self.preview_params_bits = Some(bits);
+        }
+        let bind_group = match &self.preview_bind_group {
+            Some((h, g, m, bg))
+                if *h == preview.handle && *g == preview.generation && *m == mip =>
+            {
+                bg.clone()
+            }
+            _ => {
+                let view = preview.texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("unbound editor preview view"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: mip,
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("unbound editor preview blit"),
+                    layout: &self.pipelines.blit_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: params.as_entire_binding(),
+                        },
+                    ],
+                });
+                self.preview_bind_group =
+                    Some((preview.handle, preview.generation, mip, bg.clone()));
+                bg
+            }
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("unbound editor asset preview blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.14,
+                        g: 0.14,
+                        b: 0.15,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        draw_present(
+            &mut pass,
+            (&pipeline, &bind_group),
+            target_size,
+            (preview.width.max(1), preview.height.max(1)),
+            false,
+        );
+        Some((preview.width, preview.height, preview.mip_count))
+    }
+
     /// Presents a composed Editor GUI + live engine viewport frame through `overlay`, and
     /// optionally captures a lossless PNG of the composed Editor window to `capture_png`.
     pub fn present_with_overlay(
@@ -483,6 +602,7 @@ impl Presenter {
         let frame = self.captures.latest.lock().unwrap().clone();
         let scene_frame = self.captures.latest_scene.lock().unwrap().clone();
         let game_frame = self.captures.latest_game.lock().unwrap().clone();
+        let preview_tex = self.captures.latest_preview.lock().unwrap().clone();
         let mut render_stats = frame.as_ref().map_or_default(|f| f.stats);
         render_stats.main_thread_ms = main_thread_ms;
         let mut game_render_stats = game_frame.as_ref().map_or(render_stats, |f| f.stats);
@@ -522,6 +642,7 @@ impl Presenter {
                     frame: frame.as_ref(),
                     scene_frame: scene_frame.as_ref(),
                     game_frame: game_frame.as_ref(),
+                    preview_tex: preview_tex.as_ref(),
                 };
                 overlay.render(&ctx, &mut blitter);
             }
@@ -643,6 +764,7 @@ impl Presenter {
                             frame: frame.as_ref(),
                             scene_frame: scene_frame.as_ref(),
                             game_frame: game_frame.as_ref(),
+                            preview_tex: preview_tex.as_ref(),
                         };
                         overlay.render(&ctx, &mut blitter);
                     }
@@ -842,6 +964,7 @@ struct PresenterViewportBlitter<'a> {
     frame: Option<&'a Presented>,
     scene_frame: Option<&'a Presented>,
     game_frame: Option<&'a Presented>,
+    preview_tex: Option<&'a PublishedPreviewTexture>,
 }
 
 impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
@@ -888,6 +1011,31 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
         self.presenter
             .blit_presented_into(frame, encoder, target_view, target_size, target_format);
         true
+    }
+
+    fn blit_preview_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        expected_handle: u64,
+        channel_mask: u8,
+        mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let preview = self.preview_tex?;
+        if expected_handle != 0 && preview.handle != expected_handle {
+            return None;
+        }
+        self.presenter.blit_preview_texture_into(
+            preview,
+            encoder,
+            target_view,
+            target_size,
+            target_format,
+            channel_mask,
+            mip_level,
+        )
     }
 }
 

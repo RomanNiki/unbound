@@ -61,7 +61,9 @@ namespace Unbound.Runtime
             // Tags the current frame as Scene View (1) or Game View (0) for multi-viewport editors.
             ViewportTagOp = 48,
             // Desaturates and dims the color attachment of a render target without touching depth.
-            DesaturateTargetOp = 49;
+            DesaturateTargetOp = 49,
+            // Publishes a Texture2D or RenderTexture handle into the Editor preview GPU slot.
+            PublishEditorPreviewOp = 50;
 
         internal const byte InstancedBatchHasLightmapST = 1;
         internal const byte InstancedBatchHasLodFade = 2;
@@ -2312,6 +2314,16 @@ namespace Unbound.Runtime
             F32(tint.g);
             F32(tint.b);
             F32(tint.a);
+        }
+
+        /// <summary>Publishes <paramref name="textureHandle"/> (0 to clear) into the native Editor
+        /// Asset Preview GPU slot with zero CPU pixel readback.</summary>
+        internal static void PublishEditorPreview(ulong textureHandle, bool isRenderTarget)
+        {
+            if (textureHandle != 0) TrackTexture(textureHandle);
+            U8(PublishEditorPreviewOp);
+            U64(textureHandle);
+            U8(isRenderTarget ? (byte)1 : (byte)0);
         }
     }
 }

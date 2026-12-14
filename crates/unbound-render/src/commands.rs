@@ -557,6 +557,12 @@ pub enum Command {
         brightness: f32,
         tint: [f32; 4],
     },
+    /// Publishes an existing GPU texture (`Texture2D` or offscreen `RenderTexture`, `0` to clear)
+    /// into the native Editor Asset Preview slot with zero CPU readback.
+    PublishEditorPreview {
+        handle: u64,
+        is_render_target: bool,
+    },
     /// A native plugin's rendering callback (NativeApi 41): it runs when the work before it is
     /// done, with the current target bound for the plugin, before the work after it.
     Plugin(PluginCall),
@@ -987,6 +993,7 @@ mod op {
     pub const VIEWPORT_TAG: u8 = 48;
     /// Desaturates and dims the color attachment of a render target without modifying depth.
     pub const DESATURATE_TARGET: u8 = 49;
+    pub const PUBLISH_EDITOR_PREVIEW: u8 = 50;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1879,6 +1886,10 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 brightness: r.f32()?,
                 tint: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
             },
+            op::PUBLISH_EDITOR_PREVIEW => Command::PublishEditorPreview {
+                handle: r.u64()?,
+                is_render_target: r.u8()? != 0,
+            },
             other => return Err(format!("unknown command {other} at byte {}", r.at - 1)),
         };
         out.commands.push(command);
@@ -2474,6 +2485,14 @@ impl Writer {
                 self.u64(*target);
                 self.floats(&[*saturation, *brightness]);
                 self.floats(tint);
+            }
+            Command::PublishEditorPreview {
+                handle,
+                is_render_target,
+            } => {
+                self.bytes.push(op::PUBLISH_EDITOR_PREVIEW);
+                self.u64(*handle);
+                self.bytes.push(u8::from(*is_render_target));
             }
             Command::Draw(d) => {
                 let props = batch.properties(d.properties);
@@ -3455,6 +3474,23 @@ mod tests {
         assert_eq!(w.bytes[0], op::DESATURATE_TARGET);
         assert_eq!(w.bytes.len(), 1 + 8 + 4 + 4 + 16);
         let decoded = parse(&w.bytes).expect("desaturate target decode");
+        assert_eq!(decoded, CommandBatch::from(vec![cmd]));
+        for end in 1..w.bytes.len() {
+            assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
+        }
+    }
+
+    #[test]
+    fn publish_editor_preview_round_trip_and_truncation_rejection() {
+        let cmd = Command::PublishEditorPreview {
+            handle: 0x1234_5678_9abc_def0,
+            is_render_target: true,
+        };
+        let mut w = Writer::default();
+        w.write(&cmd);
+        assert_eq!(w.bytes[0], op::PUBLISH_EDITOR_PREVIEW);
+        assert_eq!(w.bytes.len(), 1 + 8 + 1);
+        let decoded = parse(&w.bytes).expect("publish editor preview decode");
         assert_eq!(decoded, CommandBatch::from(vec![cmd]));
         for end in 1..w.bytes.len() {
             assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");

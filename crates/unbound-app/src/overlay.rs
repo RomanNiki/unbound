@@ -94,6 +94,24 @@ pub trait ViewportBlitter {
     ) -> bool {
         self.blit_latest_frame(encoder, target_view, target_size, target_format)
     }
+
+    /// Blits the latest published native GPU asset preview texture (`Texture2D` or offscreen
+    /// `RenderTexture`) directly into `target_view` with zero CPU pixel readback.
+    /// `channel_mask`: `0 = RGBA (checkerboard)`, `1 = RGB`, `2 = R`, `3 = G`, `4 = B`, `5 = A`.
+    /// Returns `Some((tex_width, tex_height, mip_count))` on success.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_preview_texture(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _target_view: &wgpu::TextureView,
+        _target_size: (u32, u32),
+        _target_format: wgpu::TextureFormat,
+        _expected_handle: u64,
+        _channel_mask: u8,
+        _mip_level: u32,
+    ) -> Option<(u32, u32, u32)> {
+        None
+    }
 }
 
 /// Native GPU overlay rendered over (and embedding) the engine's live viewport.
