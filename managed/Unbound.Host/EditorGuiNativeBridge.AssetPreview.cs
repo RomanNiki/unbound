@@ -112,6 +112,8 @@ public static unsafe partial class EditorGuiNativeBridge
         s_AudioPreviewPauseOffset = 0f;
     }
 
+    internal static void DisposeAssetPreviewResourcesForTests() => DisposeAssetPreviewResources();
+
     static void DisposeAssetPreviewResources()
     {
         DisposeAudioPreviewResources();

@@ -48,6 +48,7 @@ namespace UnityEngine.Tests
         readonly bool m_PrevPlaying = EditorSession.IsPlaying;
         readonly List<LoadedFile> m_LoadedFiles = new();
         readonly List<Object> m_CreatedObjects = new();
+        readonly List<string> m_CreatedAssetPaths = new();
         readonly List<string> m_EvictImporterPaths = new();
 
         public EditorGuiE012Tests()
@@ -60,12 +61,34 @@ namespace UnityEngine.Tests
 
         public void Dispose()
         {
+            EditorGuiNativeBridge.DisposeAssetPreviewResourcesForTests();
+            for (int i = 0; i < m_CreatedAssetPaths.Count; i++)
+            {
+                string p = m_CreatedAssetPaths[i];
+                string g = AssetDatabase.AssetPathToGUID(p);
+                var existing = AssetDatabase.LoadMainAssetAtPath(p);
+                if (existing != null && !existing.m_Destroyed)
+                {
+                    EditorUtility.ClearDirty(existing);
+                    Object.DestroyImmediate(existing, allowDestroyingAssets: true);
+                }
+                try { AssetDatabase.DeleteAsset(p); } catch { }
+                if (!string.IsNullOrEmpty(g))
+                {
+                    AssetDatabase.RemoveCreatedForDomainReload(g);
+                    AssetDatabaseRuntime.Invalidate(g);
+                }
+            }
             for (int i = 0; i < m_EvictImporterPaths.Count; i++)
                 AssetImporter.Evict(m_EvictImporterPaths[i]);
             for (int i = m_CreatedObjects.Count - 1; i >= 0; i--)
             {
-                if (m_CreatedObjects[i] != null && !m_CreatedObjects[i].m_Destroyed)
-                    Object.DestroyImmediate(m_CreatedObjects[i]);
+                var obj = m_CreatedObjects[i];
+                if (obj != null && !obj.m_Destroyed)
+                {
+                    EditorUtility.ClearDirty(obj);
+                    Object.DestroyImmediate(obj, allowDestroyingAssets: true);
+                }
             }
             for (int i = 0; i < m_LoadedFiles.Count; i++)
                 AssetDatabaseRuntime.Invalidate(m_LoadedFiles[i].Guid);
@@ -511,6 +534,7 @@ namespace UnityEngine.Tests
 
             var mat = new Material(stdShader) { name = "TestMetal" };
             AssetDatabase.CreateAsset(mat, matPath);
+            m_CreatedAssetPaths.Add(matPath);
             AssetDatabase.SaveAssets();
             m_CreatedObjects.Add(mat);
 
@@ -743,6 +767,7 @@ namespace UnityEngine.Tests
             m_CreatedObjects.Add(matShader);
             var mat = new Material(matShader) { name = "PreviewMat" };
             AssetDatabase.CreateAsset(mat, matPath);
+            m_CreatedAssetPaths.Add(matPath);
             AssetDatabase.SaveAssets();
             m_CreatedObjects.Add(mat);
 
@@ -851,8 +876,16 @@ namespace UnityEngine.Tests
             {
                 EditorSession.IsPlaying = false;
             }
-            var activeRoots = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects();
-            Assert.DoesNotContain(activeRoots, go => go.name.StartsWith("__UnboundPreview", StringComparison.Ordinal));
+            for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+            {
+                var sc = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+                if (sc.IsValid() && sc.isLoaded)
+                {
+                    Assert.DoesNotContain(
+                        sc.GetRootGameObjects(),
+                        go => go.name.StartsWith("__UnboundPreview", StringComparison.Ordinal));
+                }
+            }
         }
     }
 }
