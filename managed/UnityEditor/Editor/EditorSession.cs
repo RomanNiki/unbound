@@ -420,7 +420,11 @@ namespace Unbound.Editor
                             List<YDocument> docs = LoadSnapshotDocuments(entry.SnapshotFile, entry.IsProjectFile);
                             msLoadDocs += PlayPerfMs(tLoad);
                             long tBuild = PlayPerfNow();
-                            var file = SceneLoader.BuildPrepared(scene, docs, firstOverride: loadedIndex == 0);
+                            var file = SceneLoader.BuildPrepared(
+                                scene,
+                                docs,
+                                firstOverride: loadedIndex == 0,
+                                capturePrefabBaselines: !playModeEntry && entry.IsProjectFile);
                             msBuild += PlayPerfMs(tBuild);
                             builtRoots[scene] = file.Roots;
                             if (playModeEntry)
@@ -818,7 +822,7 @@ namespace Unbound.Editor
                             var (scene, documents) = toBuild[i];
                             scene.LoadingState = Scene.LoadingState.Loading;
                             bool? firstOverride = fullBatch ? (i == 0) : (bool?)null;
-                            var file = SceneLoader.BuildPrepared(scene, documents, firstOverride);
+                            var file = SceneLoader.BuildPrepared(scene, documents, firstOverride, capturePrefabBaselines: false);
                             reloadedRoots[scene] = file.Roots;
                             foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
                         }

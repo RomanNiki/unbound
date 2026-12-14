@@ -456,6 +456,18 @@ namespace Unbound.Runtime
                 if (root != null) WalkRoots(root.transform);
         }
 
+        internal static bool TryComputePrefabInstanceFingerprintForTests(
+            PrefabInstanceData data,
+            GameObject root,
+            bool requireAllSourcesUnloaded,
+            out ulong h1,
+            out ulong h2)
+        {
+            StringBuilder scratch = null;
+            Dictionary<Object, long> emptyIds = null;
+            return TryComputeInstanceFingerprint(data, root, flatten: null, requireAllSourcesUnloaded, ref scratch, ref emptyIds, out h1, out h2);
+        }
+
         static string FingerprintRefId(Object target) =>
             target != null ? target.m_InstanceID.ToString(System.Globalization.CultureInfo.InvariantCulture) : "0";
 

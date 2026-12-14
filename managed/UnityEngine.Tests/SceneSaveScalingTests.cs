@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using Unbound.Runtime;
+using Unbound.Tests;
 using UnityEditor;
 using UnityEngine.SceneManagement;
 using Xunit;
@@ -279,21 +280,48 @@ namespace UnityEngine.Tests
                 out var piData,
                 out var instRoot,
                 out var instMr,
-                out _,
+                out var instLod,
                 out var instBox,
-                out _);
+                out var instChildMr);
 
-            // Capture baseline before registering source prefab.
+            // Capture baseline with source prefab unloaded and isolate fingerprint invalidation
+            // for each mutated component type while AssetDatabaseRuntime.IsLoaded(prefabGuid) is false.
+            Assert.False(AssetDatabaseRuntime.IsLoaded(prefabGuid));
             SceneFiles.CapturePrefabBaselines(scene);
             Assert.True(piData.HasBaselineFingerprint);
+            ulong baseH1 = piData.BaselineHash1;
+            ulong baseH2 = piData.BaselineHash2;
 
-            // Register source prefab now (simulating on-demand load once baseline diverges).
-            AssetDatabaseRuntime.AddLoaded(prefabFile);
+            Assert.True(SceneFiles.TryComputePrefabInstanceFingerprintForTests(piData, instRoot, requireAllSourcesUnloaded: true, out var eqH1, out var eqH2));
+            Assert.Equal((baseH1, baseH2), (eqH1, eqH2));
 
-            // Mutate fields across Transform (fast path), MeshRenderer (fast path), and BoxCollider (generic WriteSerialized path).
+            // 1. Transform fast-path field mutation changes fingerprint while source remains unloaded.
             instRoot.transform.m_LocalPosition = new Vector3(1.5f, 2.5f, 3.5f);
+            Assert.True(SceneFiles.TryComputePrefabInstanceFingerprintForTests(piData, instRoot, requireAllSourcesUnloaded: true, out var trH1, out var trH2));
+            Assert.NotEqual((baseH1, baseH2), (trH1, trH2));
+
+            // 2. MeshRenderer fast-path field mutation changes fingerprint further while source remains unloaded.
             instMr.m_SortingOrder = 42;
+            Assert.True(SceneFiles.TryComputePrefabInstanceFingerprintForTests(piData, instRoot, requireAllSourcesUnloaded: true, out var mrH1, out var mrH2));
+            Assert.NotEqual((trH1, trH2), (mrH1, mrH2));
+
+            // 3. LODGroup fast-path field mutation changes fingerprint further while source remains unloaded.
+            instLod.SetLODs(new[]
+            {
+                new LOD(0.4f, new Renderer[] { instMr, instChildMr }),
+                new LOD(0.1f, new Renderer[] { instChildMr }),
+            });
+            Assert.True(SceneFiles.TryComputePrefabInstanceFingerprintForTests(piData, instRoot, requireAllSourcesUnloaded: true, out var lodH1, out var lodH2));
+            Assert.NotEqual((mrH1, mrH2), (lodH1, lodH2));
+
+            // 4. Generic WriteSerialized component (BoxCollider) mutation changes fingerprint while source remains unloaded.
             instBox.isTrigger = true;
+            Assert.True(SceneFiles.TryComputePrefabInstanceFingerprintForTests(piData, instRoot, requireAllSourcesUnloaded: true, out var boxH1, out var boxH2));
+            Assert.NotEqual((lodH1, lodH2), (boxH1, boxH2));
+            Assert.False(AssetDatabaseRuntime.IsLoaded(prefabGuid));
+
+            // Register source prefab now (simulating on-demand load once baseline diverges) and verify persistence.
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
 
             string saved = SceneFiles.Write(scene);
             Assert.NotNull(saved);
@@ -306,7 +334,146 @@ namespace UnityEngine.Tests
             Assert.Contains("m_LocalPosition.y", paths);
             Assert.Contains("m_LocalPosition.z", paths);
             Assert.Contains("m_SortingOrder", paths);
+            Assert.Contains("m_LODs.Array.data[0].screenRelativeHeight", paths);
             Assert.Contains("m_IsTrigger", paths);
+        }
+
+        [Fact]
+        public void DirtySnapshotRestoreSkipsBaselineCaptureSoSavePersistsEdits()
+        {
+            bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
+            Unbound.Runtime.EditorSession.IsPlaying = false;
+            try
+            {
+                string prefabGuid = Guid.NewGuid().ToString("N");
+                MakePrefabAssetHierarchy(prefabGuid, out var prefabFile, out _, out _);
+                AssetDatabaseRuntime.AddLoaded(prefabFile);
+
+                const string sceneRelPath = "Assets/DirtySnapshot.unity";
+                // On-disk scene file still has the pre-edit PrefabInstance (empty m_Modifications).
+                var preEditYaml =
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n" +
+                    "--- !u!1001 &9000\n" +
+                    "PrefabInstance:\n" +
+                    "  m_ObjectHideFlags: 0\n" +
+                    "  serializedVersion: 2\n" +
+                    "  m_Modification:\n" +
+                    "    serializedVersion: 3\n" +
+                    "    m_TransformParent: {fileID: 0}\n" +
+                    "    m_Modifications: []\n" +
+                    "    m_RemovedComponents: []\n" +
+                    "    m_RemovedGameObjects: []\n" +
+                    "    m_AddedGameObjects: []\n" +
+                    "    m_AddedComponents: []\n" +
+                    $"  m_SourcePrefab: {{fileID: 100100000, guid: {prefabGuid}, type: 3}}\n" +
+                    "--- !u!1660057539 &9223372036854775807\n" +
+                    "SceneRoots:\n" +
+                    "  m_ObjectHideFlags: 0\n" +
+                    "  m_Roots:\n" +
+                    "  - {fileID: 9000}\n";
+                File.WriteAllText(Path.Combine(m_Project, sceneRelPath), preEditYaml);
+
+                // Dirty Play-Mode exit snapshot carries expanded GameObject/Transform documents with an unsaved position edit.
+                var dirtySnapshotYaml =
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n" +
+                    "--- !u!1001 &9000\n" +
+                    "PrefabInstance:\n" +
+                    "  m_ObjectHideFlags: 0\n" +
+                    "  serializedVersion: 2\n" +
+                    "  m_Modification:\n" +
+                    "    serializedVersion: 3\n" +
+                    "    m_TransformParent: {fileID: 0}\n" +
+                    "    m_Modifications:\n" +
+                    $"    - target: {{fileID: 101, guid: {prefabGuid}, type: 3}}\n" +
+                    "      propertyPath: m_LocalPosition.x\n" +
+                    "      value: 7.5\n" +
+                    "      objectReference: {fileID: 0}\n" +
+                    "    m_RemovedComponents: []\n" +
+                    "    m_RemovedGameObjects: []\n" +
+                    "    m_AddedGameObjects: []\n" +
+                    "    m_AddedComponents: []\n" +
+                    $"  m_SourcePrefab: {{fileID: 100100000, guid: {prefabGuid}, type: 3}}\n" +
+                    "--- !u!1 &9001\n" +
+                    "GameObject:\n" +
+                    $"  m_CorrespondingSourceObject: {{fileID: 100, guid: {prefabGuid}, type: 3}}\n" +
+                    "  m_PrefabInstance: {fileID: 9000}\n" +
+                    "  m_Component:\n" +
+                    "  - component: {fileID: 9002}\n" +
+                    "  m_Name: Root\n" +
+                    "  m_IsActive: 1\n" +
+                    "--- !u!4 &9002\n" +
+                    "Transform:\n" +
+                    $"  m_CorrespondingSourceObject: {{fileID: 101, guid: {prefabGuid}, type: 3}}\n" +
+                    "  m_PrefabInstance: {fileID: 9000}\n" +
+                    "  m_GameObject: {fileID: 9001}\n" +
+                    "  m_LocalPosition: {x: 7.5, y: 0, z: 0}\n" +
+                    "  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n" +
+                    "  m_LocalScale: {x: 1, y: 1, z: 1}\n" +
+                    "  m_Children: []\n" +
+                    "  m_Father: {fileID: 0}\n";
+
+                var scene = new SceneData { Name = "DirtySnapshot", Path = sceneRelPath, IsLoaded = true };
+                m_Scenes.Add(scene);
+                var built = SceneLoader.BuildPrepared(scene, UnityYaml.Parse(dirtySnapshotYaml), firstOverride: true, capturePrefabBaselines: false);
+                foreach (var obj in built.Objects.Values) Track(obj);
+
+                var rootGo = Assert.Single(scene.Roots);
+                var piLink = PrefabLinks.Of(rootGo);
+                Assert.NotNull(piLink?.Instance);
+                // Must NOT bind a baseline against the stale on-disk file when restored from a dirty snapshot.
+                Assert.False(piLink.Instance.HasBaselineFingerprint);
+
+                string saved = SceneFiles.Write(scene);
+                Assert.NotNull(saved);
+                var piDoc = UnityYamlText.Parse(saved).Find(d => d.FileId == 9000);
+                var mods = piDoc.Body.Get("m_Modification").Get("m_Modifications").Items;
+                Assert.Contains(mods, m => m.Get("propertyPath").Text == "m_LocalPosition.x" && m.Get("value").Text == "7.5");
+
+                // Control: clean load from disk (capturePrefabBaselines: true) DOES capture baseline.
+                var cleanScene = new SceneData { Name = "CleanLoad", Path = sceneRelPath, IsLoaded = true };
+                m_Scenes.Add(cleanScene);
+                var cleanBuilt = SceneLoader.BuildPrepared(cleanScene, UnityYaml.Parse(dirtySnapshotYaml), firstOverride: true, capturePrefabBaselines: true);
+                foreach (var obj in cleanBuilt.Objects.Values) Track(obj);
+                var cleanPi = PrefabLinks.Of(Assert.Single(cleanScene.Roots))?.Instance;
+                Assert.NotNull(cleanPi);
+                Assert.True(cleanPi.HasBaselineFingerprint);
+            }
+            finally
+            {
+                Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
+            }
+        }
+
+        [Fact]
+        public void InvalidateBumpsPrefabAssetRevisionAndLocationsHandlesZeroInstanceIdCollisions()
+        {
+            long revBefore = AssetDatabaseRuntime.PrefabAssetRevision;
+            string guidA = Guid.NewGuid().ToString("N");
+            string guidB = Guid.NewGuid().ToString("N");
+            AssetDatabaseRuntime.Invalidate(guidA);
+            Assert.True(AssetDatabaseRuntime.PrefabAssetRevision > revBefore);
+
+            // Two bare objects with m_InstanceID == 0 trigger s_LocationIdCollisions[0].
+            var bareA = Track(new Material { m_InstanceID = 0 });
+            var bareB = Track(new Material { m_InstanceID = 0 });
+            AssetDatabaseRuntime.SetCachedObjectForTests(guidA, 111, bareA);
+            AssetDatabaseRuntime.SetCachedObjectForTests(guidB, 222, bareB);
+            try
+            {
+                var locs = new AssetDatabaseRuntime.Locations();
+                Assert.True(locs.TryGet(bareA, out var gA, out var idA, out _));
+                Assert.Equal(guidA, gA);
+                Assert.Equal(111, idA);
+
+                Assert.True(locs.TryGet(bareB, out var gB, out var idB, out _));
+                Assert.Equal(guidB, gB);
+                Assert.Equal(222, idB);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.SetCachedObjectForTests(guidA, 111, null);
+                AssetDatabaseRuntime.SetCachedObjectForTests(guidB, 222, null);
+            }
         }
 
         [Fact]

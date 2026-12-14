@@ -1162,7 +1162,11 @@ namespace Unbound.Runtime
 
         internal static List<YDocument> ReadDocumentsForReload(SceneData scene) => ReloadDocuments(scene);
 
-        internal static LoadedFile BuildPrepared(SceneData scene, List<YDocument> documents, bool? firstOverride = null)
+        internal static LoadedFile BuildPrepared(
+            SceneData scene,
+            List<YDocument> documents,
+            bool? firstOverride = null,
+            bool capturePrefabBaselines = true)
         {
             var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
             scene.File = file;
@@ -1172,8 +1176,12 @@ namespace Unbound.Runtime
             SceneRegistry.BumpHierarchyRevision();
             foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
-            if (!Application.IsPlayingRuntime)
+            if (!Application.IsPlayingRuntime
+                && capturePrefabBaselines
+                && (scene.LoadKey == null || string.Equals(scene.LoadKey, scene.Path, StringComparison.Ordinal)))
+            {
                 EditorHooks.Current.CaptureScenePrefabBaselines(scene);
+            }
             return file;
         }
 
@@ -2017,10 +2025,29 @@ namespace Unbound.Runtime
                     (guid, fileId, type) = (builtin.Item1, builtin.Item2, 0);
                     return true;
                 }
-                if (!s_LocationsById.TryGetValue(o.m_InstanceID, out var at)
-                    || !s_Objects.TryGetValue(at, out var registered)
-                    || (object)registered == null
-                    || (o.m_InstanceID == 0 && !ReferenceEquals(registered, o)))
+                bool found = false;
+                (string Guid, long FileId) at = default;
+                if (s_LocationsById.TryGetValue(o.m_InstanceID, out var primary)
+                    && s_Objects.TryGetValue(primary, out var registered)
+                    && ReferenceEquals(registered, o))
+                {
+                    at = primary;
+                    found = true;
+                }
+                else if (s_LocationIdCollisions.TryGetValue(o.m_InstanceID, out var collisions))
+                {
+                    for (int i = 0; i < collisions.Count; i++)
+                    {
+                        var candidate = collisions[i];
+                        if (s_Objects.TryGetValue(candidate, out var cObj) && ReferenceEquals(cObj, o))
+                        {
+                            at = candidate;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found)
                 {
                     (guid, fileId, type) = (null, 0, 0);
                     return false;
@@ -3343,6 +3370,7 @@ namespace Unbound.Runtime
         /// </summary>
         internal static bool ReimportInPlace(string guid, bool changed = true)
         {
+            BumpPrefabAssetRevision();
             if (!s_Files.TryGetValue(guid, out var loaded) || loaded == null)
             {
                 Invalidate(guid);
@@ -4338,7 +4366,7 @@ namespace Unbound.Runtime
                 if (!file.Objects.Remove(id, out var obj)) continue;
                 file.SourceObjects?.Remove(obj);
                 if (!string.IsNullOrEmpty(file.Guid))
-                    s_Objects.Remove((file.Guid, id));
+                    RemoveCachedObject((file.Guid, id));
                 (file.DomainEvictedSubAssets ??= new HashSet<long>()).Add(id);
                 if (obj is null) continue;
                 EditorHooks.Current.ClearDirty(obj);
@@ -4404,6 +4432,7 @@ namespace Unbound.Runtime
         /// or compiled-VFX artifact cache entry so the next load re-executes the importer.</summary>
         internal static void Invalidate(string guid, bool invalidateArtifactCache = true)
         {
+            BumpPrefabAssetRevision();
             InvalidateInfo(guid);
             UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache);
