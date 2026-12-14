@@ -13,9 +13,9 @@ namespace UnityEngine.Tests
         const BindingFlags PrivateStatic = BindingFlags.NonPublic | BindingFlags.Static;
         static readonly Func<ScriptMessages, Action<MonoBehaviour>> PreCull = m => m.OnPreCull;
         static readonly Func<ScriptMessages, Action<MonoBehaviour>> RenderObject = m => m.OnRenderObject;
-        static readonly Action<Camera, Func<ScriptMessages, Action<MonoBehaviour>>> SendCamera =
+        static readonly Func<Camera, Func<ScriptMessages, Action<MonoBehaviour>>, bool> SendCamera =
             typeof(FrameBuilder).GetMethod("SendToCamera", PrivateStatic)
-                .CreateDelegate<Action<Camera, Func<ScriptMessages, Action<MonoBehaviour>>>>();
+                .CreateDelegate<Func<Camera, Func<ScriptMessages, Action<MonoBehaviour>>, bool>>();
         static readonly Action<Func<ScriptMessages, Action<MonoBehaviour>>> SendAll =
             typeof(FrameBuilder).GetMethod("SendToAll", PrivateStatic)
                 .CreateDelegate<Action<Func<ScriptMessages, Action<MonoBehaviour>>>>();
@@ -44,12 +44,15 @@ namespace UnityEngine.Tests
             {
                 var camera = go.AddComponent<Camera>();
                 var adding = go.AddComponent<Adding>();
-                SendCamera(camera, PreCull);
+                Assert.True(SendCamera(camera, PreCull));
                 Assert.Equal(1, adding.Added.Calls);
-                SendCamera(camera, PreCull);
+                Assert.True(SendCamera(camera, PreCull));
                 Assert.Equal(2, adding.Added.Calls);
                 adding.Added.enabled = false;
-                SendCamera(camera, PreCull);
+                Assert.True(SendCamera(camera, PreCull));
+                Assert.Equal(2, adding.Added.Calls);
+                adding.enabled = false;
+                Assert.False(SendCamera(camera, PreCull));
                 Assert.Equal(2, adding.Added.Calls);
             }
             finally { Object.DestroyImmediate(go); }
