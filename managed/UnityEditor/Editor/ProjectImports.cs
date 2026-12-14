@@ -647,6 +647,8 @@ namespace UnityEditor
             return entries;
         }
 
+        static ReadOnlySpan<byte> MetaSuffixUtf8 => ".meta"u8;
+
         static bool TryObserveBatchNative(IReadOnlyList<Asset> assets, IReadOnlyList<Entry> knowns, out Entry[] entries)
         {
             const int respEntryBytes = 1 + 8 + 8 + 32;
@@ -656,26 +658,24 @@ namespace UnityEditor
             try
             {
                 int totalBytes = 4;
-                var utf8Paths = new byte[itemCount][];
                 for (int i = 0; i < count; i++)
                 {
                     var file = assets[i].File;
-                    byte[] fBytes = string.IsNullOrEmpty(file) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(file);
-                    byte[] mBytes = string.IsNullOrEmpty(file) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(file + ".meta");
-                    utf8Paths[i * 2] = fBytes;
-                    utf8Paths[i * 2 + 1] = mBytes;
-                    totalBytes += (4 + fBytes.Length + 1 + 8 + 8) + (4 + mBytes.Length + 1 + 8 + 8);
+                    int fLen = string.IsNullOrEmpty(file) ? 0 : Encoding.UTF8.GetByteCount(file);
+                    int mLen = fLen == 0 ? 0 : fLen + MetaSuffixUtf8.Length;
+                    totalBytes += (4 + fLen + 1 + 8 + 8) + (4 + mLen + 1 + 8 + 8);
                 }
                 var req = new byte[totalBytes];
                 BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(0, 4), (uint)itemCount);
                 int pos = 4;
                 for (int i = 0; i < count; i++)
                 {
+                    var file = assets[i].File;
                     var k = knowns[i];
-                    WriteNativeStatRequest(req, ref pos, utf8Paths[i * 2],
-                        k != null && k.Hash.Kind == ContentHashKind.Blake3, k?.Size ?? -1, k?.Time ?? 0);
-                    WriteNativeStatRequest(req, ref pos, utf8Paths[i * 2 + 1],
-                        k != null && k.MetaHash.Kind == ContentHashKind.Blake3, k?.MetaSize ?? -1, k?.MetaTime ?? 0);
+                    bool hasKnownFile = k != null && (k.Hash.Kind == ContentHashKind.Blake3 || k.Hash.Kind == ContentHashKind.Sha256);
+                    bool hasKnownMeta = k != null && (k.MetaHash.Kind == ContentHashKind.Blake3 || k.MetaHash.Kind == ContentHashKind.Sha256);
+                    WriteNativeStatRequest(req, ref pos, file, appendMeta: false, hasKnownFile, k?.Size ?? -1, k?.Time ?? 0);
+                    WriteNativeStatRequest(req, ref pos, file, appendMeta: true, hasKnownMeta, k?.MetaSize ?? -1, k?.MetaTime ?? 0);
                 }
                 Native.CallBinary("project-imports-stat", "{}", req, out resp);
             }
@@ -691,46 +691,76 @@ namespace UnityEditor
             }
             entries = new Entry[count];
             var span = resp.AsSpan();
-            for (int i = 0; i < count; i++)
+            HashScratch shaScratch = null;
+            try
             {
-                var a = assets[i];
-                var k = knowns[i];
-                ReadNativeStatResponse(span.Slice((i * 2) * respEntryBytes, respEntryBytes),
-                    k?.Hash ?? ContentHash.Empty, out var size, out var time, out var hash);
-                ReadNativeStatResponse(span.Slice((i * 2 + 1) * respEntryBytes, respEntryBytes),
-                    k?.MetaHash ?? ContentHash.Empty, out var metaSize, out var metaTime, out var metaHash);
-                entries[i] = new Entry
+                for (int i = 0; i < count; i++)
                 {
-                    Path = a.Path,
-                    Guid = a.Guid,
-                    Size = size,
-                    Time = time,
-                    Hash = hash,
-                    MetaSize = metaSize,
-                    MetaTime = metaTime,
-                    MetaHash = metaHash,
-                };
+                    var a = assets[i];
+                    var k = knowns[i];
+                    ReadNativeStatResponse(span.Slice((i * 2) * respEntryBytes, respEntryBytes),
+                        a.File, appendMeta: false, k?.Hash ?? ContentHash.Empty, ref shaScratch,
+                        out var size, out var time, out var hash);
+                    ReadNativeStatResponse(span.Slice((i * 2 + 1) * respEntryBytes, respEntryBytes),
+                        a.File, appendMeta: true, k?.MetaHash ?? ContentHash.Empty, ref shaScratch,
+                        out var metaSize, out var metaTime, out var metaHash);
+                    entries[i] = new Entry
+                    {
+                        Path = a.Path,
+                        Guid = a.Guid,
+                        Size = size,
+                        Time = time,
+                        Hash = hash,
+                        MetaSize = metaSize,
+                        MetaTime = metaTime,
+                        MetaHash = metaHash,
+                    };
+                }
+            }
+            finally
+            {
+                shaScratch?.Dispose();
             }
             return true;
         }
 
-        static void WriteNativeStatRequest(byte[] req, ref int pos, byte[] pathUtf8, bool hasKnownBlake3, long knownSize, long knownTime)
+        static void WriteNativeStatRequest(byte[] req, ref int pos, string file, bool appendMeta, bool hasKnown, long knownSize, long knownTime)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(pos, 4), (uint)pathUtf8.Length);
-            pos += 4;
-            if (pathUtf8.Length > 0)
+            if (string.IsNullOrEmpty(file))
             {
-                pathUtf8.CopyTo(req, pos);
-                pos += pathUtf8.Length;
+                BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(pos, 4), 0u);
+                pos += 4;
             }
-            req[pos++] = hasKnownBlake3 ? (byte)1 : (byte)0;
+            else
+            {
+                int baseLen = Encoding.UTF8.GetByteCount(file);
+                int totalLen = appendMeta ? baseLen + MetaSuffixUtf8.Length : baseLen;
+                BinaryPrimitives.WriteUInt32LittleEndian(req.AsSpan(pos, 4), (uint)totalLen);
+                pos += 4;
+                int written = Encoding.UTF8.GetBytes(file, 0, file.Length, req, pos);
+                pos += written;
+                if (appendMeta)
+                {
+                    MetaSuffixUtf8.CopyTo(req.AsSpan(pos, MetaSuffixUtf8.Length));
+                    pos += MetaSuffixUtf8.Length;
+                }
+            }
+            req[pos++] = hasKnown ? (byte)1 : (byte)0;
             BinaryPrimitives.WriteInt64LittleEndian(req.AsSpan(pos, 8), knownSize);
             pos += 8;
             BinaryPrimitives.WriteInt64LittleEndian(req.AsSpan(pos, 8), knownTime);
             pos += 8;
         }
 
-        static void ReadNativeStatResponse(ReadOnlySpan<byte> rec, ContentHash knownHash, out long size, out long time, out ContentHash hash)
+        static void ReadNativeStatResponse(
+            ReadOnlySpan<byte> rec,
+            string file,
+            bool appendMeta,
+            ContentHash knownHash,
+            ref HashScratch shaScratch,
+            out long size,
+            out long time,
+            out ContentHash hash)
         {
             byte status = rec[0];
             size = BinaryPrimitives.ReadInt64LittleEndian(rec.Slice(1, 8));
@@ -744,6 +774,15 @@ namespace UnityEditor
                 4 => ContentHash.Unreadable,
                 _ => ContentHash.Empty,
             };
+            // Migrated legacy SHA-256 entry whose mtime/size changed: compare SHA-256 before
+            // switching to BLAKE3 so mtime-only touches on unchanged files stay unchanged.
+            if (status == 3 && knownHash.Kind == ContentHashKind.Sha256 && !string.IsNullOrEmpty(file))
+            {
+                shaScratch ??= new HashScratch();
+                string target = appendMeta ? file + ".meta" : file;
+                if (TryHashFileSha256(target, shaScratch, out var currentSha) && currentSha == knownHash)
+                    hash = knownHash;
+            }
         }
 
         sealed class HashScratch : IDisposable
@@ -805,6 +844,11 @@ namespace UnityEditor
                 hash = k.Hash;
                 return;
             }
+            hash = TryHashFileSha256(file, scratch, out var computed) ? computed : ContentHash.Unreadable;
+        }
+
+        static bool TryHashFileSha256(string file, HashScratch scratch, out ContentHash hash)
+        {
             try
             {
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, scratch != null ? 0 : BufferBytes);
@@ -848,9 +892,10 @@ namespace UnityEditor
                     SHA256.HashData(stream, digest);
                 }
                 hash = ContentHash.FromSha256(digest);
+                return true;
             }
-            catch (IOException) { hash = ContentHash.Unreadable; }
-            catch (UnauthorizedAccessException) { hash = ContentHash.Unreadable; }
+            catch (IOException) { hash = ContentHash.Unreadable; return false; }
+            catch (UnauthorizedAccessException) { hash = ContentHash.Unreadable; return false; }
         }
 
         // ---------------------------------------------------------------- binary & legacy persistence

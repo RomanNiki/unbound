@@ -138,6 +138,7 @@ namespace Unbound.Runtime
                     ClearNativeImportSettings(path);
                     AssetDatabaseRuntime.InvalidateInfo(importer.m_Guid, path);
                     TextureImporter.InvalidateSourceCache(importer.m_Guid);
+                    AssetDatabase.InvalidateMainTypeAndScriptForGuid(importer.m_Guid);
                 }
                 importer.ClearModifiedState();
                 if (textChanged && bundleChanged && Native.IsReady)
@@ -171,6 +172,7 @@ namespace Unbound.Runtime
             ClearNativeImportSettings(path);
             AssetDatabaseRuntime.InvalidateInfo(importer.m_Guid, path);
             TextureImporter.InvalidateSourceCache(importer.m_Guid);
+            AssetDatabase.InvalidateMainTypeAndScriptForGuid(importer.m_Guid);
             if (!unwritten.Contains("userData")) importer.m_LoadedUserData = common.userData ?? "";
             if (!unwritten.Contains("assetBundleName")) importer.m_LoadedAssetBundleName = common.assetBundleName ?? "";
             if (!unwritten.Contains("assetBundleVariant")) importer.m_LoadedAssetBundleVariant = common.assetBundleVariant ?? "";

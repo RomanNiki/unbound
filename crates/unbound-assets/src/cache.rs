@@ -594,7 +594,16 @@ impl AssetCache {
             let mut map = self.shards[s].write().unwrap();
             map.reserve(batch.len());
             for (path, stamp) in batch {
-                map.insert(path, stamp);
+                match map.entry(path) {
+                    std::collections::hash_map::Entry::Occupied(mut existing) => {
+                        if existing.get().mtime_ns <= stamp.mtime_ns {
+                            existing.insert(stamp);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(vacant) => {
+                        vacant.insert(stamp);
+                    }
+                }
             }
         }
         self.dirty.store(true, Ordering::Relaxed);
@@ -664,11 +673,18 @@ impl AssetCache {
     }
 
     /// Reads an auxiliary blob previously stored with [`AssetCache::put_blob`].
+    /// Removes the file if decoding fails so a subsequent re-import's `put_blob` can self-heal.
     pub fn get_blob<T: for<'de> Deserialize<'de>>(&self, kind: &str, key: &str) -> Result<T> {
         let path = self.blob_path(kind, key)?;
         let bytes =
             fs::read(&path).with_context(|| format!("reading cache blob {}", path.display()))?;
-        decode_entry(bytes).with_context(|| format!("decoding cache blob {}", path.display()))
+        match decode_entry(bytes) {
+            Ok(value) => Ok(value),
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                Err(e).with_context(|| format!("decoding cache blob {}", path.display()))
+            }
+        }
     }
 
     /// Returns whether an auxiliary blob for `kind` and `key` exists on disk.
@@ -1216,6 +1232,22 @@ mod tests {
         assert_eq!(rebuilt.heavy, b"abcdef".repeat(4));
         assert_eq!(importer.0.load(Ordering::SeqCst), 2);
 
+        // Corrupting the auxiliary blob triggers re-import, removes the corrupt file, and
+        // self-heals so the subsequent lookup hits the cache cleanly.
+        fs::write(&blob_path, b"corrupt-aux-blob").unwrap();
+        let (repaired, outcome) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Imported);
+        assert_eq!(repaired.heavy, b"abcdef".repeat(4));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 3);
+        let (after_repair, outcome) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Hit);
+        assert_eq!(after_repair.heavy, b"abcdef".repeat(4));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 3);
+
         // Overwriting the entry with a stale UAI1 prefix causes both header and payload reads to reject it.
         let entry_path = cache.entry_path(LazyImporter::KIND, &key);
         fs::write(&entry_path, b"UAI1stale-payload").unwrap();
@@ -1224,7 +1256,7 @@ mod tests {
             .get_or_import_traced(&importer, &source, &meta)
             .unwrap();
         assert_eq!(outcome, Outcome::Imported);
-        assert_eq!(importer.0.load(Ordering::SeqCst), 3);
+        assert_eq!(importer.0.load(Ordering::SeqCst), 4);
 
         // Invalid or path-traversal keys are rejected safely without panicking.
         assert_eq!(cache.read_header::<Summary>(LazyImporter::KIND, ""), None);

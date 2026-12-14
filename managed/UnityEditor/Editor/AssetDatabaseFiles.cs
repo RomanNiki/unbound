@@ -134,6 +134,8 @@ namespace UnityEditor
                 if (!string.IsNullOrEmpty(asset?.Removed)) AssetDatabaseRuntime.InvalidateInfo(asset.Removed, list[i].Path);
                 TextureImporter.InvalidateSourceCache(guids[i]);
                 if (!string.IsNullOrEmpty(asset?.Removed)) TextureImporter.InvalidateSourceCache(asset.Removed);
+                InvalidateMainTypeAndScriptForGuid(guids[i]);
+                if (!string.IsNullOrEmpty(asset?.Removed)) InvalidateMainTypeAndScriptForGuid(asset.Removed);
                 if (relist) Relist(list[i].Path, asset);
                 if (!string.IsNullOrEmpty(guids[i])) SessionImports.Imported(list[i].Path);
                 if (asset?.NewMeta == true && !list[i].Baked) newMetas.Add(list[i].Path);
@@ -217,13 +219,15 @@ namespace UnityEditor
                     _ => "other",
                 };
 
+                var (_, labels) = File.Exists(metaPath) ? ReadMetaSummary(metaPath) : (null, Array.Empty<string>());
+
                 results[i] = new Imported
                 {
                     Path = path,
                     Guid = guid,
                     Kind = kind,
                     Importer = "",
-                    Labels = Array.Empty<string>(),
+                    Labels = labels ?? Array.Empty<string>(),
                     Bundle = "",
                     Variant = "",
                     NewMeta = newMeta,
@@ -440,6 +444,7 @@ namespace UnityEditor
             AssetDatabaseRuntime.ClearInfoCache();
             AssetDatabaseRuntime.BumpPrefabAssetRevision();
             TextureImporter.InvalidateSourceCache(null);
+            ClearMainTypeAndScriptCaches();
             ApplyRefresh(Native.Call("asset-refresh", "{}"));
             ReimportChanged(ProjectImports.ChangedSinceSeen());
         }
@@ -600,6 +605,8 @@ namespace UnityEditor
                 if (!string.IsNullOrEmpty(change.Removed)) AssetDatabaseRuntime.InvalidateInfo(change.Removed, change.Path);
                 TextureImporter.InvalidateSourceCache(change.Guid);
                 if (!string.IsNullOrEmpty(change.Removed)) TextureImporter.InvalidateSourceCache(change.Removed);
+                InvalidateMainTypeAndScriptForGuid(change.Guid);
+                if (!string.IsNullOrEmpty(change.Removed)) InvalidateMainTypeAndScriptForGuid(change.Removed);
                 // What the session imports is not imported again at the next start.
                 ProjectImports.Wrote(change.Path);
                 // An asset gone from disk is remembered as deleted (tests/projects/projectwrites 07.outside).

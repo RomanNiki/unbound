@@ -63,7 +63,6 @@ namespace UnityEditor
             internal readonly Dictionary<string, Entry[]> ByKind;
             internal readonly Dictionary<string, Entry[]> ByExt;
             internal readonly bool HasVfx;
-            internal readonly bool HasSpeedTree;
 
             internal SearchIndex(long version, List<Entry> entries)
             {
@@ -74,7 +73,6 @@ namespace UnityEditor
                 var byKind = new Dictionary<string, List<Entry>>(StringComparer.Ordinal);
                 var byExt = new Dictionary<string, List<Entry>>(StringComparer.Ordinal);
                 bool hasVfx = false;
-                bool hasSpeedTree = false;
                 for (int i = 0; i < n; i++)
                 {
                     var e = entries[i];
@@ -84,7 +82,6 @@ namespace UnityEditor
                     nonRoot.Add(e);
                     if (e.ExtLower == ".asset") assetExt.Add(e);
                     if (e.Kind == "vfx") hasVfx = true;
-                    else if (e.Kind == Unbound.SpeedTree.SpeedTree8Imports.Kind) hasSpeedTree = true;
                     if (!string.IsNullOrEmpty(e.Kind))
                     {
                         if (!byKind.TryGetValue(e.Kind, out var kl)) byKind[e.Kind] = kl = new List<Entry>();
@@ -105,7 +102,6 @@ namespace UnityEditor
                 ByExt = new Dictionary<string, Entry[]>(byExt.Count, StringComparer.Ordinal);
                 foreach (var kv in byExt) ByExt[kv.Key] = kv.Value.ToArray();
                 HasVfx = hasVfx;
-                HasSpeedTree = hasSpeedTree;
             }
         }
 
@@ -133,7 +129,7 @@ namespace UnityEditor
         static bool s_ScriptBatchLoaded;
         static int s_SingleScriptMisses;
 
-        static void ClearMainTypeAndScriptCaches()
+        internal static void ClearMainTypeAndScriptCaches()
         {
             s_MainTypeCache.Clear();
             s_MainTypeBatchLoaded = false;
@@ -143,7 +139,7 @@ namespace UnityEditor
             s_SingleScriptMisses = 0;
         }
 
-        static void InvalidateMainTypeAndScriptForGuid(string guid)
+        internal static void InvalidateMainTypeAndScriptForGuid(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return;
             s_MainTypeCache.Remove(guid);
@@ -730,13 +726,20 @@ namespace UnityEditor
 
         static bool TryPeekMainTypeEntry(string guid, out MainTypePeekEntry entry)
         {
+            if (s_MainTypeCache.TryGetValue(guid, out entry))
+                return true;
             if (PeekMainTypeForTests != null)
             {
                 string json = PeekMainTypeForTests(guid);
-                return TryParseMainTypeJson(json, out entry);
+                if (TryParseMainTypeJson(json, out entry))
+                {
+                    s_MainTypeCache[guid] = entry;
+                    if (entry.Tag == 6 && entry.ClassId == EngineTypes.MonoBehaviourId)
+                        s_ScriptOfAsset[guid] = (entry.ScriptGuid, entry.ScriptFileId);
+                    return true;
+                }
+                return false;
             }
-            if (s_MainTypeCache.TryGetValue(guid, out entry))
-                return true;
             if (!Native.IsReady)
             {
                 entry = default;
@@ -2017,6 +2020,7 @@ namespace UnityEditor
 
         internal static void InvalidateDependencyHash(string guid, string path = null)
         {
+            InvalidateMainTypeAndScriptForGuid(guid);
             if (s_DependencyHashes.Count == 0) return;
             if (!string.IsNullOrEmpty(guid))
             {
@@ -2246,6 +2250,7 @@ namespace UnityEditor
             using var write = SessionImports.Write();
             string guidStr = guid.ToString();
             if (SettingsAssets.ByGuid(guidStr) == null) AssetFiles.SaveFileIfDirty(guidStr);
+            InvalidateMainTypeAndScriptForGuid(guidStr);
             if (s_DependencyHashes.Count > 0)
             {
                 string path = s_ByGuid != null && s_ByGuid.TryGetValue(guidStr, out var entry) ? entry.Path : null;

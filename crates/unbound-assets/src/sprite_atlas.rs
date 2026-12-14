@@ -1985,8 +1985,8 @@ mod tests {
                 assert_eq!(fast.data, slow.data, "rotated({rot}) mismatch for {w}x{h}");
             }
 
-            // Test padded for zero, small, and multi-word padding values.
-            for &pad in &[0, 1, 2, 4, 7, 16] {
+            // Test padded for zero, small, and multi-word padding values (including word_shift >= 1).
+            for &pad in &[0, 1, 2, 4, 7, 16, 65] {
                 let fast = bits.padded(pad);
                 let mut slow = Bits::new(w + pad, h + pad);
                 for y in 0..h {
@@ -2084,26 +2084,35 @@ mod tests {
         assert_eq!(p_fast.bits.data, p_slow.bits.data);
         assert_eq!(p_fast.used, p_slow.used);
 
-        // Test page_pixels fast path (unrotated multi-word sprite with holes and full 64-bit runs).
+        // Test page_pixels fast path on an unrotated multi-word tight sprite with an interior
+        // hole (two disjoint rectangles spanning >64px wide, leaving a central vertical gap).
         let (sw, sh) = (140u32, 12u32);
+        let hx = sw as f32 / 2.0;
+        let hy = sh as f32 / 2.0;
+        // Left bar [0..72) and right bar [80..140) in texel coordinates -> 8px interior hole,
+        // crossing the 64-bit word boundary inside the left bar and starting mid-word on the right.
         let vertices: &[[f32; 2]] = &[
-            [-(sw as f32) / 2.0, sh as f32 / 2.0],
-            [sw as f32 / 2.0, sh as f32 / 2.0],
-            [-(sw as f32) / 2.0, -(sh as f32) / 2.0],
-            [sw as f32 / 2.0, -(sh as f32) / 2.0],
+            [-hx, hy],
+            [-hx + 72.0, hy],
+            [-hx, -hy],
+            [-hx + 72.0, -hy],
+            [-hx + 80.0, hy],
+            [hx, hy],
+            [-hx + 80.0, -hy],
+            [hx, -hy],
         ];
         let sprite = PackSprite {
-            name: "WideRun",
+            name: "WideRunWithHole",
             texture_guid: 42,
             texture: 0,
             secondary_hash: 0,
             texture_size: [sw, sh],
             rect: [0.0, 0.0, sw as f32, sh as f32],
-            uv_transform: [1.0, sw as f32 / 2.0, 1.0, sh as f32 / 2.0],
+            uv_transform: [1.0, hx, 1.0, hy],
             vertices,
-            indices: &[0, 1, 2, 2, 1, 3],
+            indices: &[0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
         };
-        let s = settings(256, 2, false, false);
+        let s = settings(256, 2, false, true);
         let packed = layout(&[sprite], &s).unwrap();
         let mut texels = vec![0u8; (sw * sh * 4) as usize];
         for i in 0..(sw * sh) as usize {
@@ -2115,12 +2124,20 @@ mod tests {
         let pixels = packed.page_pixels(0, &s, |_| &texels);
         let [pw, _ph] = packed.pages[0];
         let p = &packed.placements[0];
+        let mut saw_solid = false;
+        let mut saw_hole = false;
         for y in 0..sh as usize {
             for x in 0..sw as usize {
                 let d = ((p.y as usize + y) * pw as usize + (p.x as usize + x)) * 4;
                 let src = (y * sw as usize + x) * 4;
-                assert_eq!(&pixels[d..d + 4], &texels[src..src + 4]);
+                if packed.masks[0].get(x as i32, y as i32) {
+                    saw_solid = true;
+                    assert_eq!(&pixels[d..d + 4], &texels[src..src + 4]);
+                } else {
+                    saw_hole = true;
+                }
             }
         }
+        assert!(saw_solid && saw_hole, "expected both solid and hole pixels");
     }
 }

@@ -8320,23 +8320,27 @@ fn system_time_to_dotnet_ticks(time: std::time::SystemTime) -> (i64, u128) {
     }
 }
 
-fn hash_file_blake3(path: &std::path::Path, size: u64) -> std::io::Result<[u8; 32]> {
+fn hash_file_blake3(path: &std::path::Path, size: u64) -> std::io::Result<([u8; 32], u64)> {
     const SMALL_READ_LIMIT: u64 = 256 * 1024;
     if size <= SMALL_READ_LIMIT {
         let bytes = std::fs::read(path)?;
-        return Ok(*blake3::hash(&bytes).as_bytes());
+        return Ok((*blake3::hash(&bytes).as_bytes(), bytes.len() as u64));
     }
     let mut file = std::fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total_read = 0u64;
     loop {
-        let n = std::io::Read::read(&mut file, &mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total_read += n as u64;
         hasher.update(&buf[..n]);
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok((*hasher.finalize().as_bytes(), total_read))
 }
 
 fn project_imports_stat_binary_with_cache(
@@ -8356,6 +8360,9 @@ fn project_imports_stat_binary_with_cache(
         anyhow::bail!("project-imports-stat blob truncated (missing count)");
     }
     let count = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
+    if count > (blob.len() - 4) / 21 {
+        anyhow::bail!("project-imports-stat blob truncated (count exceeds payload)");
+    }
     let mut pos = 4usize;
     struct Item<'a> {
         path: &'a str,
@@ -8370,7 +8377,7 @@ fn project_imports_stat_binary_with_cache(
         }
         let path_len = u32::from_le_bytes(blob[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
-        if blob.len().saturating_sub(pos) < path_len + 1 + 8 + 8 {
+        if blob.len().saturating_sub(pos) < path_len.saturating_add(17) {
             anyhow::bail!("project-imports-stat blob truncated (entry body)");
         }
         let path = std::str::from_utf8(&blob[pos..pos + path_len])
@@ -8423,8 +8430,8 @@ fn project_imports_stat_binary_with_cache(
             return (STATUS_BLAKE3, size, ticks, hash, None);
         }
         match hash_file_blake3(path, size_u64) {
-            Ok(hash) => {
-                let record = (cache.is_some() && mtime_ns != 0)
+            Ok((hash, read_len)) => {
+                let record = (cache.is_some() && mtime_ns != 0 && read_len == size_u64)
                     .then(|| (item.path.to_string(), mtime_ns, size_u64, hash));
                 (STATUS_BLAKE3, size, ticks, hash, record)
             }
