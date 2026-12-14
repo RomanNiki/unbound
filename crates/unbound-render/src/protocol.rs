@@ -884,6 +884,24 @@ pub mod owned {
         }
     }
 
+    /// Allocates a [`PrepackedMesh`] backed by pooled power-of-two vertex and index buffers
+    /// sized for `vertices` and `index_count`. Callers populate `vertex_bytes` (in 4-section SoA
+    /// layout matching [`super::VertexSections::of`]) and `indices`, then set
+    /// `all_positions_zero` before passing to `RenderBackend::upload_mesh_prepacked`.
+    pub fn alloc_prepacked_mesh(vertices: u32, index_count: u32) -> PrepackedMesh {
+        let sections = super::VertexSections::of(vertices);
+        let vertex_bytes = take_prepacked_vertex_buf(sections.total_bytes as usize);
+        let indices = take_prepacked_index_buf(index_count as usize);
+        PrepackedMesh {
+            vertex_bytes,
+            sections,
+            extra_vertices: None,
+            indices,
+            index_count,
+            all_positions_zero: true,
+        }
+    }
+
     /// Packs raw native particle/trail mesh slices straight into the renderer's 4-section SoA
     /// vertex layout (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`), matching
     /// `resources::build_mesh_soa` byte-for-byte.

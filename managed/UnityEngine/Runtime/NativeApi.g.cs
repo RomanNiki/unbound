@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 123;
+        internal const uint CurrentVersion = 124;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -364,5 +364,16 @@ namespace Unbound.Runtime
         /// invalid request/ABI mismatch.
         /// </summary>
         internal delegate* unmanaged<void*, uint> BuildAndUploadParticleMeshesBatch;
+        /// <summary>
+        /// (`items`, `item_count`, `out_chunks`, `max_chunks`): merges contiguous compatible 2D
+        /// sprite meshes into pooled SoA vertex/index buffers and uploads them to recycled dynamic
+        /// GPU mesh handles; returns the number of chunk descriptors written to `out_chunks`.
+        /// </summary>
+        internal delegate* unmanaged<void*, uint, void*, uint, uint> BuildAndUploadSpriteBatch;
+        /// <summary>
+        /// Resets the dynamic sprite batch handle pool at frame end and releases idle excess GPU
+        /// buffers (pass `release_all != 0` on domain reload / renderer reset).
+        /// </summary>
+        internal delegate* unmanaged<int, void> SpriteBatchEndFrame;
     }
 }

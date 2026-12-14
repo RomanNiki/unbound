@@ -11,15 +11,6 @@ namespace UnityEngine
         static readonly int s_SoftnessYProperty = Shader.PropertyToID("_UIMaskSoftnessY");
         readonly Dictionary<int, object> m_CanvasProperties = new Dictionary<int, object>();
         List<Dictionary<int, object>> m_ExtraCanvasProperties;
-        Dictionary<Material, ClipMaterial> m_ClipMaterials;
-
-        sealed class ClipMaterial
-        {
-            internal Material Material;
-            internal int Version = -1;
-            internal bool ClipEnabled;
-            internal bool ClipSynced;
-        }
 
         // Renderer data wins over material properties, including when clipping is disabled.
         // Slot 0 uses m_CanvasProperties; extra slots (multi-material or pop draws on the same
@@ -79,43 +70,17 @@ namespace UnityEngine
         Vector2 m_CanvasSoftness;
         object m_BoxedGamma, m_BoxedClip, m_BoxedSoftnessX, m_BoxedSoftnessY;
 
-        // A private draw material overrides the local keyword without changing the assigned
-        // material, its users outside Canvas, or Material.Get*/shaderKeywords readback.
+        // A shared per-source draw material overrides the local clip keyword without changing
+        // the assigned material, its users outside Canvas, or Material.Get*/shaderKeywords readback.
+        // Sharing the clip variant across CanvasRenderers referencing the same source material
+        // avoids duplicate GPU material handles and allows adjacent clipped UI items to batch.
         // When the assigned material already has the required clip-keyword state, draw it directly.
         internal Material CanvasMaterial(Material source)
         {
             source.Inherit();
             bool sourceHasClip = source.m_Keywords.Count > 0 && source.m_Keywords.Contains(ClipKeyword);
             if (sourceHasClip == m_HasRectClipping) return source;
-            m_ClipMaterials ??= new Dictionary<Material, ClipMaterial>();
-            if (!m_ClipMaterials.TryGetValue(source, out var prepared))
-            {
-                using (ObjectRegistry.AsAssets())
-                    prepared = new ClipMaterial { Material = new Material(source, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null } };
-                m_ClipMaterials.Add(source, prepared);
-            }
-            if (prepared.Version != source.m_Version)
-            {
-                prepared.Material.shader = source.shader;
-                prepared.Material.CopyPropertiesFromMaterial(source);
-                prepared.Version = source.m_Version;
-                prepared.ClipSynced = false;
-            }
-            if (!prepared.ClipSynced || prepared.ClipEnabled != m_HasRectClipping)
-            {
-                if (m_HasRectClipping) prepared.Material.EnableKeyword(ClipKeyword);
-                else prepared.Material.DisableKeyword(ClipKeyword);
-                prepared.ClipEnabled = m_HasRectClipping;
-                prepared.ClipSynced = true;
-            }
-            return prepared.Material;
-        }
-
-        void ReleaseClipMaterials()
-        {
-            if (m_ClipMaterials == null || m_ClipMaterials.Count == 0) return;
-            foreach (var prepared in m_ClipMaterials.Values) DestroyImmediate(prepared.Material, true);
-            m_ClipMaterials.Clear();
+            return source.GetOrUpdateCanvasClipVariant(ClipKeyword, m_HasRectClipping);
         }
     }
 }

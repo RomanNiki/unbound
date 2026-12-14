@@ -543,6 +543,7 @@ namespace Unbound.Runtime
             Shader.ClearGlobalArrayPool();
             ForwardLights.ClearDomainState();
             SpriteMasking.ClearDomainState();
+            Native.SpriteBatchEndFrame(releaseAll: true);
             ReflectionProbe.ClearDomainState();
             Halos.ClearDomainState();
             StaticBatchingUtility.ResetDomainState();

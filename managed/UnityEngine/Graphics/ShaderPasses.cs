@@ -63,6 +63,12 @@ namespace Unbound.Runtime
         internal bool CanDraw(int pass) => pass >= Supported.Count || Supported[pass];
         internal readonly List<Dictionary<string, string>> QueryTags = new List<Dictionary<string, string>>();
         internal readonly List<bool> Lighting = new List<bool>();
+        /// <summary>True when the active SubShader sets <c>Tags { "DisableBatching" = "True" }</c>.</summary>
+        internal bool DisablesBatching;
+        /// <summary>True when any pass is a <c>GrabPass</c>.</summary>
+        internal bool HasGrabPass;
+        /// <summary>True when any pass program source mentions <c>unity_SpriteColor</c>.</summary>
+        internal bool UsesSpriteColor;
 
         /// <summary>A pass's LightMode as the built-in pipeline reads it: its tag, else Always
         /// (empty for an untagged pass named like a shadow caster or meta pass, which no forward
@@ -142,6 +148,12 @@ namespace Unbound.Runtime
                 };
                 info.Known = root.TryGetProperty("known", out var known) ? known.GetBoolean() : info.Found;
                 foreach (var tag in root.GetProperty("tags").EnumerateObject()) info.Tags[tag.Name] = tag.Value.GetString() ?? "";
+                info.DisablesBatching = info.Tags.TryGetValue("DisableBatching", out var dbTag)
+                    && string.Equals(dbTag, "True", StringComparison.OrdinalIgnoreCase);
+                info.HasGrabPass = root.TryGetProperty("has_grab_pass", out var hgp)
+                    && hgp.ValueKind == JsonValueKind.True;
+                info.UsesSpriteColor = root.TryGetProperty("uses_sprite_color", out var usc)
+                    && usc.ValueKind == JsonValueKind.True;
                 if (root.TryGetProperty("fallback", out var fallback) && fallback.ValueKind == JsonValueKind.String)
                     info.Fallback = fallback.GetString();
                 if (root.TryGetProperty("colors", out var colors))

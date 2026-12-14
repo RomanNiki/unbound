@@ -966,6 +966,51 @@ namespace Unbound.Runtime
             return fn(&copy) != 0;
         }
 
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        internal struct NativeSpriteBatchItem
+        {
+            internal ulong MeshHandle;
+            internal Matrix4x4 Model;
+            internal Color Color;
+            internal byte BakeColor;
+            internal byte Mirrored;
+            internal byte Pad0;
+            internal byte Pad1;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        internal struct NativeSpriteBatchChunk
+        {
+            internal ulong MeshHandle;
+            internal uint FirstItem;
+            internal uint ItemCount;
+            internal uint Triangles;
+            internal uint Vertices;
+        }
+
+        internal static delegate* unmanaged<void*, uint, void*, uint, uint> s_TestSpriteBatchOverride;
+
+        internal static bool HasBuildAndUploadSpriteBatch =>
+            s_TestSpriteBatchOverride != null
+            || (s_Ready && s_Api.BuildAndUploadSpriteBatch != null);
+
+        internal static int BuildAndUploadSpriteBatch(ReadOnlySpan<NativeSpriteBatchItem> items, Span<NativeSpriteBatchChunk> outChunks)
+        {
+            var fn = s_TestSpriteBatchOverride != null
+                ? s_TestSpriteBatchOverride
+                : (s_Ready ? s_Api.BuildAndUploadSpriteBatch : null);
+            if (fn == null || items.IsEmpty || outChunks.IsEmpty) return 0;
+            fixed (NativeSpriteBatchItem* ip = items)
+            fixed (NativeSpriteBatchChunk* cp = outChunks)
+                return (int)fn(ip, (uint)items.Length, cp, (uint)outChunks.Length);
+        }
+
+        internal static void SpriteBatchEndFrame(bool releaseAll = false)
+        {
+            var fn = s_Ready ? s_Api.SpriteBatchEndFrame : null;
+            if (fn != null) fn(releaseAll ? 1 : 0);
+        }
+
         internal static void UploadParticleMeshNative(ulong handle, ulong particleBufferId)
         {
             var fn = s_Api.UploadMesh;

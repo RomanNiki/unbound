@@ -105,7 +105,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 5;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 6;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -541,7 +541,7 @@ fn shader_declaration_key(inputs: &Inputs, name: &str) -> String {
 }
 
 fn shader_passes_key(inputs: &Inputs, shader: &str, pipeline: &str) -> String {
-    let mut h = KeyHasher::new(b"shader-passes-v1");
+    let mut h = KeyHasher::new(b"shader-passes-v2");
     h.u32(DECLARATIONS_CACHE_VERSION);
     h.str(unbound_shaders::precache::BUILTIN_SHADERS_IDENTITY);
     h.str(shader);
@@ -1520,6 +1520,7 @@ impl State {
         shader: &str,
         pipeline: &str,
         answer: &str,
+        extra_deps: &[PathBuf],
     ) -> Option<(Deps, Vec<(String, Option<PathBuf>)>)> {
         let parsed: Value = serde_json::from_str(answer).ok()?;
         if parsed["known"].as_bool() != Some(true) {
@@ -1588,7 +1589,7 @@ impl State {
         }
 
         let mut recorder = DepRecorder::default();
-        for path in lookups.values().flatten() {
+        for path in lookups.values().flatten().chain(extra_deps.iter()) {
             let (hash, stamp) = self.file_hashes.hash_file_with_stamp(path)?;
             recorder.record_resolved_hash_with_stamp(path.clone(), hash, stamp);
         }
@@ -1616,12 +1617,14 @@ impl State {
             self.shader_passes_mem.insert(mem_key, cached);
             return answer;
         }
-        let answer = {
+        let (answer, extra_deps) = {
             let resolver = self.passes_resolver(inputs);
             resolver.set_pipeline(pipeline);
-            resolver.describe(shader)
+            resolver.describe_with_deps(shader)
         };
-        if let Some((deps, lookups)) = self.collect_passes_deps(inputs, shader, pipeline, &answer) {
+        if let Some((deps, lookups)) =
+            self.collect_passes_deps(inputs, shader, pipeline, &answer, &extra_deps)
+        {
             let entry = CachedShaderPasses {
                 deps,
                 lookups,

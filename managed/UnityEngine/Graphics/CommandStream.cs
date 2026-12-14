@@ -737,6 +737,7 @@ namespace Unbound.Runtime
             s_PendingEndFrames++;
             U8(EndFrameOp);
             Flush();
+            Native.SpriteBatchEndFrame();
             FrameTimings.MarkGpuFrameSubmitted();
         }
 

@@ -2403,6 +2403,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let mesh = model.meshes.get(r.index).context("no such mesh")?;
             let owned = crate::models::model_mesh_owned(mesh);
             drop(model);
+            if let Ok(mut sprite_cache) = unbound_world::sprite_batch::global_cache().write() {
+                sprite_cache.remove_mesh(r.handle);
+            }
             s.backend.read_or_recover().upload_mesh(r.handle, owned);
             let mut cache = s.models.lock_or_recover();
             cache.mark_mesh_uploaded(guid, r.index);
