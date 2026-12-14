@@ -28,6 +28,7 @@ namespace Unbound.Runtime
             internal readonly TypeTreeNode[] Tree;
             internal readonly string[] MetaKeys;
             internal readonly HashSet<string> RootKeys;
+            internal readonly Dictionary<string, int> IndexByName;
             internal readonly bool HasOutput;
 
             internal MeasuredSchema(TypeTreeNode[] tree)
@@ -35,11 +36,13 @@ namespace Unbound.Runtime
                 Tree = tree;
                 MetaKeys = new string[tree.Length];
                 RootKeys = new HashSet<string>(tree.Length, StringComparer.Ordinal);
+                IndexByName = new Dictionary<string, int>(tree.Length, StringComparer.Ordinal);
                 for (int i = 0; i < tree.Length; i++)
                 {
                     var key = MetaKey(tree[i].Name);
                     MetaKeys[i] = key;
                     RootKeys.Add(key);
+                    IndexByName.TryAdd(tree[i].Name, i);
                     if (tree[i].Name == "m_Output") HasOutput = true;
                 }
             }
@@ -159,6 +162,60 @@ namespace Unbound.Runtime
 
         // ---------------------------------------------------------------- section -> tree
 
+        internal int IndexOfTopLevel(string name) =>
+            m_Schema.IndexByName.TryGetValue(name, out int idx) ? idx : -1;
+
+        /// <summary>Converts a single top-level field from the importer's .meta section to a
+        /// <see cref="YText"/> node on demand without touching unrelated fields or calling native
+        /// <c>texture-source</c> unless <c>m_Output</c> itself is requested.</summary>
+        internal YText ReadTopLevelYText(int ti)
+        {
+            var s = m_Tree[ti];
+            if (m_Body != null) return m_Body.Get(s.Name);
+            if (s.Name == "m_UserData") return Scalar(m_Importer.userData ?? "");
+            if (s.Name == "m_AssetBundleName") return Scalar(m_Importer.assetBundleName ?? "");
+            if (s.Name == "m_AssetBundleVariant") return Scalar(m_Importer.assetBundleVariant ?? "");
+            if (s.Name == "m_Output")
+                return m_Importer is TextureImporter texture && m_Schema.HasOutput ? BuildOutputYText(texture) : null;
+            var section = m_Importer.m_Settings;
+            if (section == null || section.Kind != YKind.Map) return null;
+            var key = m_Schema.MetaKeys[ti];
+            var value = section.Get(key);
+            if (value == null)
+            {
+                var rootKeys = m_Schema.RootKeys;
+                for (int i = 0; i < section.Keys.Length && value == null; i++)
+                {
+                    var group = section.Values[i];
+                    if (rootKeys.Contains(section.Keys[i]) || group.Kind != YKind.Map) continue;
+                    value = group.Get(key);
+                }
+            }
+            return value != null ? Node(s, value) : null;
+        }
+
+        static YText BuildOutputYText(TextureImporter texture)
+        {
+            if (texture.SourceInfo() is not { } source) return null;
+            var output = YText.Map();
+            var instructions = YText.Map();
+            instructions.Add("width", Scalar(source.ImportedWidth.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            instructions.Add("height", Scalar(source.ImportedHeight.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            if (source.CompressedFormat is int format)
+            {
+                var text = format.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                instructions.Add("compressedFormat", Scalar(text));
+                instructions.Add("desiredFormat", Scalar(text));
+            }
+            output.Add("textureImportInstructions", instructions);
+            var information = YText.Map();
+            information.Add("width", Scalar(source.Width.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            information.Add("height", Scalar(source.Height.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            information.Add("doesTextureContainAlpha", Scalar(source.Alpha ? "1" : "0"));
+            output.Add("sourceTextureInformation", information);
+            return output;
+        }
+
         YText ToTree(YNode section)
         {
             var body = YText.Map();
@@ -197,26 +254,8 @@ namespace Unbound.Runtime
             // The import's output: what the source image is, the size it imported at and the
             // compressed format it chose (the uncompressed format and usage mode are not given:
             // they read their defaults).
-            if (m_Importer is TextureImporter texture && m_Schema.HasOutput && texture.SourceInfo() is { } source)
-            {
-                var output = YText.Map();
-                var instructions = YText.Map();
-                instructions.Add("width", Scalar(source.ImportedWidth.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                instructions.Add("height", Scalar(source.ImportedHeight.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                if (source.CompressedFormat is int format)
-                {
-                    var text = format.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                    instructions.Add("compressedFormat", Scalar(text));
-                    instructions.Add("desiredFormat", Scalar(text));
-                }
-                output.Add("textureImportInstructions", instructions);
-                var information = YText.Map();
-                information.Add("width", Scalar(source.Width.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                information.Add("height", Scalar(source.Height.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                information.Add("doesTextureContainAlpha", Scalar(source.Alpha ? "1" : "0"));
-                output.Add("sourceTextureInformation", information);
+            if (m_Importer is TextureImporter texture && m_Schema.HasOutput && BuildOutputYText(texture) is { } output)
                 body.Add("m_Output", output);
-            }
             return body;
         }
 
@@ -259,7 +298,7 @@ namespace Unbound.Runtime
             var result = YText.Map(flow: false);
             for (int i = 0; i < y.Keys.Length; i++)
             {
-                var child = s.Children.FirstOrDefault(c => MetaKey(c.Name) == y.Keys[i]);
+                var child = s.MetaChild(y.Keys[i]);
                 result.Add(child?.Name ?? y.Keys[i], child == null ? Verbatim(y.Values[i]) : Node(child, y.Values[i]) ?? Verbatim(y.Values[i]));
             }
             return result;

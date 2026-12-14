@@ -356,5 +356,57 @@ namespace UnityEngine.Tests
                 Assert.Equal(new[] { "gamma", "alpha", "beta" }, holder.Labels);
             }
         }
+
+        [Fact]
+        public void LazyImporterTypeTreeDefersSiblingsUntilRequestedAndMetaSettingsJsonMatchesSerializer()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var importer = Sheet();
+            var so = new SerializedObject(importer);
+            var root = so.m_UnboundRoot;
+
+            // Construction defers top-level TypeTree children so single-property lookups stay cheap.
+            Assert.True(root.PendingTypeTreeChildren);
+
+            // FindProperty materializes only the targeted top-level child, keeping siblings lazy.
+            var sprites = so.FindProperty("m_SpriteSheet.m_Sprites");
+            Assert.NotNull(sprites);
+            Assert.Equal(2, sprites.arraySize);
+            Assert.True(root.PendingTypeTreeChildren);
+
+            // Second lazy lookup + edit + apply writes back cleanly without forcing sibling materialization.
+            so.FindProperty("m_SpritePixelsToUnits").floatValue = 128f;
+            Assert.True(root.PendingTypeTreeChildren);
+            Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+            Assert.Equal(128f, importer.spritePixelsPerUnit);
+
+            // Full iteration materializes all remaining top-level fields in schema order.
+            var iter = so.GetIterator();
+            Assert.True(iter.Next(true));
+            Assert.False(root.PendingTypeTreeChildren);
+            var topNames = new System.Collections.Generic.List<string>();
+            do { topNames.Add(iter.name); } while (iter.Next(false));
+            Assert.Contains("m_SpriteSheet", topNames);
+            Assert.Contains("m_SpritePixelsToUnits", topNames);
+            Assert.Contains("m_EnableMipMap", topNames);
+
+            // MetaSettings.ToJson ASCII fast path matches System.Text.Json.JsonSerializer byte-for-byte.
+            var samples = new[]
+            {
+                "",
+                "plain_ascii-123.png",
+                "with spaces/and:colons",
+                "quotes\"and\\slash",
+                "html<tag>&'plus+sign",
+                "ctrl\n\t\r",
+                "unicode-é-日本語",
+            };
+            foreach (var sample in samples)
+            {
+                Assert.Equal(
+                    System.Text.Json.JsonSerializer.Serialize(sample),
+                    MetaSettings.ToJson(YNode.MakeScalar(sample)));
+            }
+        }
     }
 }

@@ -264,7 +264,25 @@ namespace Unbound.Runtime
             }
         }
 
-        static void String(StringBuilder sb, string s) => sb.Append(System.Text.Json.JsonSerializer.Serialize(s ?? ""));
+        static void String(StringBuilder sb, string s)
+        {
+            if (string.IsNullOrEmpty(s))
+            {
+                sb.Append("\"\"");
+                return;
+            }
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                // Match System.Text.Json's default JavaScriptEncoder escaping byte-for-byte.
+                if (c < 0x20 || c > 0x7E || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c == '\'' || c == '+')
+                {
+                    sb.Append(System.Text.Json.JsonSerializer.Serialize(s));
+                    return;
+                }
+            }
+            sb.Append('"').Append(s).Append('"');
+        }
     }
 }
 

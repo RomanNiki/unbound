@@ -223,10 +223,18 @@ namespace Unbound.Runtime
         internal SerializedNode Parent;
         List<SerializedNode> m_Children = new List<SerializedNode>();
         internal bool PendingStringChars;
+        internal bool PendingTypeTreeChildren;
+        internal SerializedNode[] LazyTypeTreeSlots;
+        internal List<SerializedNode> RawChildren => m_Children;
         internal List<SerializedNode> Children
         {
             get
             {
+                if (PendingTypeTreeChildren)
+                {
+                    PendingTypeTreeChildren = false;
+                    TypeTreeSerialized.PopulateLazyRoot(this);
+                }
                 if (PendingStringChars)
                 {
                     PendingStringChars = false;
@@ -238,6 +246,8 @@ namespace Unbound.Runtime
             {
                 m_Children = value;
                 PendingStringChars = false;
+                PendingTypeTreeChildren = false;
+                LazyTypeTreeSlots = null;
             }
         }
         internal void DeferStringChars()
@@ -1779,6 +1789,8 @@ namespace Unbound.Runtime
 
         static SerializedNode Child(SerializedNode node, string segment)
         {
+            if (node.PendingTypeTreeChildren && node.TreeTarget is ImporterTypeTree importerTree)
+                return TypeTreeSerialized.FindOrBuildLazyRootChild(node, importerTree, segment);
             if (node.Kind == SerializedNodeKind.ArrayContainer && segment.StartsWith("data[", StringComparison.Ordinal) && segment.EndsWith("]", StringComparison.Ordinal))
             {
                 if (!int.TryParse(segment.AsSpan(5, segment.Length - 6), NumberStyles.None, CultureInfo.InvariantCulture, out int index)) return null;

@@ -25,12 +25,32 @@ namespace Unbound.Runtime
         /// <summary>A new element's value (scalars).</summary>
         internal JsonElement? Default;
         internal TypeTreeNode[] Children = Array.Empty<TypeTreeNode>();
+        Dictionary<string, TypeTreeNode> m_MetaChildren;
 
         internal TypeTreeNode Child(string name)
         {
             foreach (var c in Children)
                 if (c.Name == name) return c;
             return null;
+        }
+
+        /// <summary>Looks up a direct child by its .meta key name (cached once per schema node).</summary>
+        internal TypeTreeNode MetaChild(string metaKey)
+        {
+            if (Children.Length == 0) return null;
+            var map = m_MetaChildren;
+            if (map == null)
+            {
+                map = new Dictionary<string, TypeTreeNode>(Children.Length, StringComparer.Ordinal);
+                for (int i = 0; i < Children.Length; i++)
+                {
+                    var c = Children[i];
+                    var key = ImporterTypeTree.MetaKey(c.Name);
+                    map.TryAdd(key, c);
+                }
+                m_MetaChildren = map;
+            }
+            return map.TryGetValue(metaKey, out var found) ? found : null;
         }
 
         internal static TypeTreeNode Read(JsonElement e)
@@ -779,6 +799,11 @@ namespace Unbound.Runtime
                 PropertyType = SerializedPropertyType.Generic, ClrType = target?.GetType() ?? typeof(Object), TypeTree = true,
                 TreeTarget = file,
             };
+            if (file is ImporterTypeTree)
+            {
+                root.PendingTypeTreeChildren = true;
+                return root;
+            }
             var body = file.Body ?? YText.Map();
             Dictionary<string, YText> bodyIndex = null;
             if (body.Kind == YKind.Map && body.Keys.Count > 16)
@@ -808,6 +833,46 @@ namespace Unbound.Runtime
                 Add(root, Build(root, s, value, -1));
             }
             return root;
+        }
+
+        internal static SerializedNode FindOrBuildLazyRootChild(SerializedNode root, ImporterTypeTree importerTree, string name)
+        {
+            int idx = importerTree.IndexOfTopLevel(name);
+            if (idx < 0) return null;
+            var slots = root.LazyTypeTreeSlots ??= new SerializedNode[importerTree.Tree.Length];
+            var existing = slots[idx];
+            if (existing != null) return existing;
+            var s = importerTree.Tree[idx];
+            var value = importerTree.ReadTopLevelYText(idx);
+            var child = Build(root, s, value, -1);
+            child.Parent = root;
+            child.SiblingIndex = idx;
+            slots[idx] = child;
+            return child;
+        }
+
+        internal static void PopulateLazyRoot(SerializedNode root)
+        {
+            if (root.TreeTarget is not ImporterTypeTree importerTree) return;
+            var tree = importerTree.Tree;
+            var slots = root.LazyTypeTreeSlots;
+            root.LazyTypeTreeSlots = null;
+            var list = root.RawChildren;
+            list.Clear();
+            if (list.Capacity < tree.Length) list.Capacity = tree.Length;
+            for (int i = 0; i < tree.Length; i++)
+            {
+                var child = slots != null ? slots[i] : null;
+                if (child == null)
+                {
+                    var s = tree[i];
+                    var value = importerTree.ReadTopLevelYText(i);
+                    child = Build(root, s, value, -1);
+                }
+                child.Parent = root;
+                child.SiblingIndex = i;
+                list.Add(child);
+            }
         }
 
         static void Add(SerializedNode parent, SerializedNode child)
