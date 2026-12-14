@@ -6,7 +6,7 @@ use crate::{
         RefreshFlags, parse_instance_id_from_handle,
     },
     imgui_stream::{self, GuiStreamSnapshot},
-    layout::{DockAction, EditorDockLayout, EditorTab},
+    layout::{DockAction, EditorDockLayout, EditorTab, clamp_bounds_to_monitors},
     panels,
     shortcuts::{self, ShortcutAction},
     state::{
@@ -20,7 +20,7 @@ use crate::{
 use egui_dock::{DockArea, TabViewer};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,9 +28,18 @@ use std::{
     time::{Duration, Instant},
 };
 use unbound_app::overlay::{
-    EditorOverlay, OverlayRenderContext, OverlayViewportRouting, ViewportBlitter,
+    EditorOverlay, MonitorWorkArea, OverlayRenderContext, OverlayViewportRouting,
+    SecondaryWindowCommand, SecondaryWindowGeometry, SecondaryWindowId, SecondaryWindowSpec,
+    ViewportBlitter,
 };
 use winit::{event::WindowEvent, window::Window};
+
+struct SecondaryOsWindowState {
+    winit_state: egui_winit::State,
+    title: String,
+    last_ppp: f32,
+    focused: bool,
+}
 
 struct ViewportGpuTarget {
     texture: wgpu::Texture,
@@ -164,6 +173,16 @@ pub struct EditorApp {
     prewarm_modal: panels::prewarm_modal::PrewarmModalState,
     play_ui_cache: Option<PlayUiRenderCache>,
     play_ui_cache_dirty: bool,
+    secondary_os_windows: HashMap<u64, SecondaryOsWindowState>,
+    pending_secondary_opens: HashSet<u64>,
+    monitors: Vec<MonitorWorkArea>,
+    scene_viewport_window: Option<u64>,
+    game_viewport_window: Option<u64>,
+    scene_viewport_ppp: f32,
+    game_viewport_ppp: f32,
+    window_wants_kb: HashMap<Option<u64>, bool>,
+    main_window_focused: bool,
+    last_gpu_blit_frame: u64,
 }
 
 /// Adaptive Play Mode hierarchy refresh cooldown after the previous snapshot completes:
@@ -210,6 +229,9 @@ impl EditorApp {
         reopen_launcher_flag: Arc<AtomicBool>,
     ) -> Self {
         let ctx = egui::Context::default();
+        // Multi-window Editor UI manages its own native OS secondary windows via `unbound-app`
+        // while sharing this single `egui::Context` and `egui_wgpu::Renderer` (and all GPU textures).
+        ctx.set_embed_viewports(false);
         let mut state = EditorState::new(initial_theme);
         state.theme.apply_to_egui(&ctx);
         if let Ok(initial_asset) = std::env::var("UNBOUND_EDIT_SELECT_ASSET")
@@ -236,6 +258,13 @@ impl EditorApp {
             };
             if let Some(p) = preset {
                 layout.apply_preset(p);
+            }
+        }
+        if let Ok(popout_env) = std::env::var("UNBOUND_EDIT_POPOUT_TABS") {
+            for raw_name in popout_env.split(',') {
+                if let Some(tab) = EditorTab::from_env_name(raw_name) {
+                    let _ = layout.pop_out_tab(&tab, None);
+                }
             }
         }
         let now = Instant::now();
@@ -279,6 +308,16 @@ impl EditorApp {
             prewarm_modal: panels::prewarm_modal::PrewarmModalState::default(),
             play_ui_cache: None,
             play_ui_cache_dirty: true,
+            secondary_os_windows: HashMap::new(),
+            pending_secondary_opens: HashSet::new(),
+            monitors: Vec::new(),
+            scene_viewport_window: None,
+            game_viewport_window: None,
+            scene_viewport_ppp: 1.0,
+            game_viewport_ppp: 1.0,
+            window_wants_kb: HashMap::new(),
+            main_window_focused: true,
+            last_gpu_blit_frame: u64::MAX,
         }
     }
 
@@ -454,9 +493,16 @@ impl EditorApp {
                     self.state.scene_viewport_focused = false;
                 }
                 GamePlayFocusMode::PlayMaximized => {
+                    let in_secondary = self
+                        .layout
+                        .find_tab_window(&EditorTab::Game)
+                        .flatten()
+                        .is_some();
                     self.layout.focus_or_open(EditorTab::Game);
-                    self.layout.toggle_maximize_tab(EditorTab::Game);
-                    self.maximized_for_play = true;
+                    if !in_secondary {
+                        self.layout.toggle_maximize_tab(EditorTab::Game);
+                        self.maximized_for_play = true;
+                    }
                     self.state.active_viewport_kind = ActiveViewportKind::Game;
                     self.state.game_viewport_focused = true;
                     self.state.scene_viewport_focused = false;
@@ -2292,6 +2338,11 @@ impl EditorApp {
                 .apply_preset(crate::layout::LayoutPreset::Default);
             self.state.toast("Layout reset to Default");
         }
+        if self.state.pending_dock_all_windows {
+            self.state.pending_dock_all_windows = false;
+            self.layout.dock_all_secondary_windows();
+            self.state.toast("Docked all pop-out windows");
+        }
     }
 }
 
@@ -2306,6 +2357,10 @@ struct EditorTabViewer<'a> {
     lock_tabs: &'a mut bool,
     maximized: bool,
     dock_action: &'a mut Option<DockAction>,
+    secondary_window_id: Option<u64>,
+    can_pop_out: bool,
+    secondary_tab_count: usize,
+    pending_secondary_open_tabs: &'a mut Vec<EditorTab>,
 }
 
 impl EditorTabViewer<'_> {
@@ -2380,20 +2435,47 @@ impl EditorTabViewer<'_> {
             _ => {}
         }
         ui.separator();
-        if ui
-            .button(if self.maximized {
-                "Restore"
-            } else {
-                "Maximize"
-            })
-            .clicked()
-        {
-            *self.tab_to_maximize = Some(tab.clone());
-            ui.close();
+        if self.secondary_window_id.is_none() {
+            if ui
+                .button(if self.maximized {
+                    "Restore"
+                } else {
+                    "Maximize"
+                })
+                .clicked()
+            {
+                *self.tab_to_maximize = Some(tab.clone());
+                ui.close();
+            }
         }
         ui.checkbox(self.lock_tabs, "Lock tabs")
             .on_hover_text("Prevent moving and closing tabs in this workspace");
         ui.add_enabled_ui(!*self.lock_tabs && !self.maximized, |ui| {
+            if self.secondary_window_id.is_some() {
+                if ui.button("Dock Back to Main Window").clicked() {
+                    *self.dock_action = Some(DockAction::DockBackTab(tab.clone()));
+                    ui.close();
+                }
+                if self.secondary_tab_count > 1 {
+                    if ui.button("Dock All Back to Main Window").clicked() {
+                        *self.dock_action = Some(DockAction::DockBackAll);
+                        ui.close();
+                    }
+                    if ui.button("Pop Out to OS Window").clicked() {
+                        *self.dock_action = Some(DockAction::PopOut(tab.clone()));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            } else {
+                let pop_btn = ui
+                    .add_enabled(self.can_pop_out, egui::Button::new("Pop Out to OS Window"))
+                    .on_disabled_hover_text("Keep at least one tab docked in the main window");
+                if pop_btn.clicked() {
+                    *self.dock_action = Some(DockAction::PopOut(tab.clone()));
+                    ui.close();
+                }
+            }
             ui.menu_button("Dock with", |ui| {
                 for (target, _, _) in self.dock_targets {
                     if target != tab && ui.button(target.title()).clicked() {
@@ -2418,11 +2500,12 @@ impl EditorTabViewer<'_> {
                     }
                 });
             }
-            if !self
-                .dock_targets
-                .iter()
-                .any(|(t, n, main)| t == tab && *n == 1 && !main)
-                && ui.button("Undock").clicked()
+            if self.secondary_window_id.is_none()
+                && !self
+                    .dock_targets
+                    .iter()
+                    .any(|(t, n, main)| t == tab && *n == 1 && !main)
+                && ui.button("Float Inside Window").clicked()
             {
                 let screen = ui.ctx().content_rect();
                 let rect = egui::Rect::from_center_size(screen.center(), screen.size() * 0.62);
@@ -2445,7 +2528,11 @@ impl EditorTabViewer<'_> {
                     PackageManager,
                 ] {
                     if ui.button(t.title()).clicked() {
-                        self.state.open_tab(t);
+                        if self.secondary_window_id.is_some() {
+                            self.pending_secondary_open_tabs.push(t);
+                        } else {
+                            self.state.open_tab(t);
+                        }
                         ui.close();
                     }
                 }
@@ -2570,6 +2657,9 @@ impl TabViewer for EditorTabViewer<'_> {
         if inline {
             bar.min.x -= 46.;
         }
+        if self.secondary_window_id.is_some() {
+            bar.min.x -= 24.;
+        }
         let mut controls = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(button)
@@ -2587,6 +2677,19 @@ impl TabViewer for EditorTabViewer<'_> {
             false,
             |ui| self.window_menu(ui, tab),
         );
+        if self.secondary_window_id.is_some()
+            && !*self.lock_tabs
+            && crate::widgets::small_action(
+                &mut controls,
+                &theme,
+                crate::widgets::IconKind::Layout,
+                "Dock Back to Main Window",
+                false,
+            )
+            .clicked()
+        {
+            *self.dock_action = Some(DockAction::DockBackTab(tab.clone()));
+        }
         if inline {
             panels::inspector::header_controls(&mut controls, self.state);
         }
@@ -2761,6 +2864,12 @@ impl EditorOverlay for EditorApp {
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.play_ui_cache_dirty = true;
         }
+        if let WindowEvent::Focused(focused) = event {
+            self.main_window_focused = *focused;
+            if !*focused {
+                self.rmb_held = false;
+            }
+        }
         if let WindowEvent::MouseInput {
             state,
             button: winit::event::MouseButton::Right,
@@ -2775,6 +2884,254 @@ impl EditorOverlay for EditorApp {
         } else {
             false
         }
+    }
+
+    fn on_main_close_requested(&mut self) -> bool {
+        if self.has_unsaved_changes() {
+            self.state.pending_quit_confirm = true;
+            self.play_ui_cache_dirty = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn update_monitors(&mut self, monitors: &[MonitorWorkArea]) {
+        self.monitors.clear();
+        self.monitors.extend_from_slice(monitors);
+    }
+
+    fn drain_window_commands(&mut self, out: &mut Vec<SecondaryWindowCommand>) {
+        // 1. Close OS windows that are no longer present in `layout.secondary_windows`.
+        let mut stale_ids: Vec<u64> = self
+            .secondary_os_windows
+            .keys()
+            .copied()
+            .filter(|id| self.layout.secondary_window(*id).is_none())
+            .collect();
+        for &id in &self.pending_secondary_opens {
+            if self.layout.secondary_window(id).is_none() && !stale_ids.contains(&id) {
+                stale_ids.push(id);
+            }
+        }
+        stale_ids.sort_unstable();
+        for id in stale_ids {
+            self.pending_secondary_opens.remove(&id);
+            out.push(SecondaryWindowCommand::Close(SecondaryWindowId(id)));
+        }
+
+        // 2. Open newly added secondary windows (clamping saved bounds against connected monitors)
+        //    and sync dynamic window titles when active tabs change.
+        for sec in &mut self.layout.secondary_windows {
+            let title = sec.title();
+            if let Some(os_win) = self.secondary_os_windows.get_mut(&sec.id) {
+                if os_win.title != title {
+                    os_win.title = title.clone();
+                    out.push(SecondaryWindowCommand::SetTitle {
+                        id: SecondaryWindowId(sec.id),
+                        title,
+                    });
+                }
+            } else if self.pending_secondary_opens.insert(sec.id) {
+                let clamped = clamp_bounds_to_monitors(&sec.bounds, &self.monitors);
+                sec.bounds = clamped.clone();
+                let outer_position_px = match (clamped.x, clamped.y) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                };
+                out.push(SecondaryWindowCommand::Open(SecondaryWindowSpec {
+                    id: SecondaryWindowId(sec.id),
+                    title,
+                    outer_position_px,
+                    inner_size_px: (clamped.width, clamped.height),
+                    maximized: clamped.maximized,
+                }));
+            }
+        }
+
+        // 3. Raise/focus a secondary OS window when requested (e.g. Window menu / shortcut / Play).
+        if let Some(focus_id) = self.layout.pending_focus_secondary.take()
+            && self.secondary_os_windows.contains_key(&focus_id)
+        {
+            out.push(SecondaryWindowCommand::Focus(SecondaryWindowId(focus_id)));
+        }
+    }
+
+    fn on_secondary_window_opened(
+        &mut self,
+        id: SecondaryWindowId,
+        window: &Window,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _surface_format: wgpu::TextureFormat,
+    ) {
+        self.pending_secondary_opens.remove(&id.0);
+        let viewport_id = Self::secondary_viewport_id(id.0);
+        let scale = window.scale_factor() as f32;
+        let ppp = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let winit_state =
+            egui_winit::State::new(self.ctx.clone(), viewport_id, window, Some(ppp), None, None);
+        let title = self
+            .layout
+            .secondary_window(id.0)
+            .map_or_else(|| "Unbound Editor".into(), |w| w.title());
+        self.secondary_os_windows.insert(
+            id.0,
+            SecondaryOsWindowState {
+                winit_state,
+                title,
+                last_ppp: ppp,
+                focused: false,
+            },
+        );
+        self.play_ui_cache = None;
+        self.play_ui_cache_dirty = true;
+    }
+
+    fn on_secondary_window_event(
+        &mut self,
+        id: SecondaryWindowId,
+        window: &Window,
+        event: &WindowEvent,
+    ) -> bool {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.play_ui_cache_dirty = true;
+        }
+        if let WindowEvent::Focused(focused) = event {
+            if let Some(os_win) = self.secondary_os_windows.get_mut(&id.0) {
+                os_win.focused = *focused;
+            }
+            if !*focused {
+                self.rmb_held = false;
+            }
+        }
+        if let WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Right,
+            ..
+        } = event
+        {
+            self.rmb_held = *state == winit::event::ElementState::Pressed;
+        }
+        if let Some(os_win) = self.secondary_os_windows.get_mut(&id.0) {
+            let scale = window.scale_factor() as f32;
+            if scale.is_finite() && scale > 0.0 {
+                os_win.last_ppp = scale;
+            }
+            os_win.winit_state.on_window_event(window, event).consumed
+        } else {
+            false
+        }
+    }
+
+    fn on_secondary_window_geometry(&mut self, geometry: SecondaryWindowGeometry) {
+        self.layout.update_secondary_geometry(&geometry);
+    }
+
+    fn on_secondary_window_close_requested(&mut self, id: SecondaryWindowId) -> bool {
+        let closed_custom = self.layout.handle_secondary_window_closed(id.0);
+        for wid in closed_custom {
+            if let Some(inst_id) = parse_instance_id_from_handle(&wid) {
+                self.bridge.send_command(
+                    NativeGuiCommand::CustomWindowClose {
+                        window_id: wid.clone(),
+                        instance_id: inst_id,
+                    },
+                    "Close EditorWindow",
+                    RefreshFlags::NONE,
+                );
+            }
+            self.state.custom_windows.retain(|w| w.window_id != wid);
+        }
+        if self.scene_viewport_window == Some(id.0) {
+            self.scene_viewport_window = None;
+            self.state.scene_viewport_rect = None;
+            self.state.scene_viewport_hovered = false;
+        }
+        if self.game_viewport_window == Some(id.0) {
+            self.game_viewport_window = None;
+            self.state.game_viewport_rect = None;
+            self.state.game_viewport_hovered = false;
+        }
+        self.play_ui_cache = None;
+        self.play_ui_cache_dirty = true;
+        true
+    }
+
+    fn on_secondary_window_closed(&mut self, id: SecondaryWindowId) {
+        self.secondary_os_windows.remove(&id.0);
+        self.pending_secondary_opens.remove(&id.0);
+        self.window_wants_kb.remove(&Some(id.0));
+        if self.scene_viewport_window == Some(id.0) {
+            self.scene_viewport_window = None;
+        }
+        if self.game_viewport_window == Some(id.0) {
+            self.game_viewport_window = None;
+        }
+        self.play_ui_cache = None;
+        self.play_ui_cache_dirty = true;
+    }
+
+    fn render_secondary(
+        &mut self,
+        id: SecondaryWindowId,
+        ctx: &OverlayRenderContext<'_>,
+        blitter: &mut dyn ViewportBlitter,
+    ) {
+        if self.layout.secondary_window(id.0).is_none() {
+            return;
+        }
+        self.state.native_render_stats = ctx.render_stats;
+        self.state.native_game_stats = ctx.game_render_stats;
+        self.state.cursor_locked = ctx.cursor_locked;
+        if self.state.theme_dirty {
+            self.state.theme.apply_to_egui(&self.ctx);
+            self.state.theme_dirty = false;
+            self.play_ui_cache_dirty = true;
+        }
+
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unbound editor secondary ui frame"),
+            });
+        // If the main window is minimized or skipped this frame, ensure live GPU viewport,
+        // preview, and thumbnail textures are still blitted once for this frame.
+        if self.last_gpu_blit_frame != self.frame_counter {
+            self.update_shared_gpu_targets(ctx, blitter, &mut encoder);
+            self.last_gpu_blit_frame = self.frame_counter;
+        }
+
+        let Some(raw_input) = self
+            .secondary_os_windows
+            .get_mut(&id.0)
+            .map(|os_win| os_win.winit_state.take_egui_input(ctx.window))
+        else {
+            return;
+        };
+        let Some(mut full_output) = self.secondary_ui_frame(id.0, raw_input) else {
+            return;
+        };
+        if let Some(os_win) = self.secondary_os_windows.get_mut(&id.0) {
+            os_win.last_ppp = full_output.pixels_per_point;
+            os_win.winit_state.handle_platform_output(
+                ctx.window,
+                std::mem::take(&mut full_output.platform_output),
+            );
+        }
+        self.paint_frame(
+            ctx.device,
+            ctx.queue,
+            encoder,
+            ctx.target_view,
+            ctx.target_size,
+            full_output,
+            None,
+        );
     }
 
     fn initial_vsync_override(&self) -> Option<bool> {
@@ -2811,143 +3168,32 @@ impl EditorOverlay for EditorApp {
             self.play_ui_cache_dirty = true;
         }
 
-        // 1. Blit separate Scene View and Game View GPU frames into dedicated persistent egui
-        // viewport textures so Scene View never displays Game View / Play Mode UI and vice versa.
-        // Skip hidden viewports once initialized so switching tabs never thrashes GPU allocations.
+        // 1. Blit separate Scene View, Game View, Asset Preview, and Project Browser Thumbnail
+        //    GPU textures into persistent shared egui_wgpu targets (shared across main + secondary
+        //    OS windows with zero texture duplication).
         let ppp = self.effective_pixels_per_point(ctx.window);
-        let scene_visible = self.layout.is_tab_visible(&EditorTab::Scene);
-        let game_visible = self.layout.is_tab_visible(&EditorTab::Game);
-        let scene_desired = self
-            .state
-            .scene_viewport_rect
-            .map(|r| compute_viewport_routing_rect(r, ppp).1)
-            .unwrap_or_else(|| {
-                if ctx.scene_frame_size.0 >= 64 && ctx.scene_frame_size.1 >= 64 {
-                    ctx.scene_frame_size
-                } else {
-                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
-                }
-            });
-        let game_desired = self
-            .state
-            .game_viewport_rect
-            .map(|r| self.game_viewport_size_px(r, ppp))
-            .unwrap_or_else(|| {
-                if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
-                    ctx.game_frame_size
-                } else {
-                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
-                }
-            });
-
         let mut encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound editor ui frame"),
             });
-
-        if let Some(renderer) = self.renderer.as_mut() {
-            if ctx.has_scene_frame
-                && (scene_visible || self.scene_viewport_target.is_none())
-                && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
-                    Self::ensure_named_viewport_target(
-                        renderer,
-                        &mut self.scene_viewport_target,
-                        "unbound editor scene viewport target",
-                        ctx.device,
-                        scene_desired,
-                    )
-                && blitter.blit_scene_frame(&mut encoder, vp_view, vp_size, vp_fmt)
-            {
-                self.state.scene_viewport_texture_id = Some(egui_id);
-                self.state.scene_viewport_texture_size = vp_size;
-                self.state.viewport_texture_id = Some(egui_id);
-                self.state.viewport_texture_size = vp_size;
-            }
-            if ctx.has_game_frame
-                && (game_visible || self.game_viewport_target.is_none())
-                && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
-                    Self::ensure_named_viewport_target(
-                        renderer,
-                        &mut self.game_viewport_target,
-                        "unbound editor game viewport target",
-                        ctx.device,
-                        game_desired,
-                    )
-                && blitter.blit_game_frame(&mut encoder, vp_view, vp_size, vp_fmt)
-            {
-                self.state.game_viewport_texture_id = Some(egui_id);
-                self.state.game_viewport_texture_size = vp_size;
-            }
-
-            // Blit live native GPU Asset Preview directly into persistent egui_wgpu texture
-            // (zero CPU readback, zero JSON), only while that asset is actively selected.
-            let inspector_visible = self.layout.is_tab_visible(&EditorTab::Inspector);
-            let pv_handle = self.state.asset_preview.info.texture_handle;
-            let preview_asset_selected = !self.state.asset_preview.asset_path.is_empty()
-                && self.state.selected_asset_path.as_deref()
-                    == Some(self.state.asset_preview.asset_path.as_str());
-            if inspector_visible
-                && self.state.asset_preview.expanded
-                && preview_asset_selected
-                && pv_handle != 0
-            {
-                let pv_desired = (
-                    self.state
-                        .asset_preview
-                        .last_requested_size
-                        .0
-                        .clamp(64, 1024),
-                    self.state
-                        .asset_preview
-                        .last_requested_size
-                        .1
-                        .clamp(64, 1024),
-                );
-                if let Some((pv_view, pv_size, pv_fmt, egui_id)) =
-                    Self::ensure_named_viewport_target(
-                        renderer,
-                        &mut self.asset_preview_target,
-                        "unbound editor asset preview target",
-                        ctx.device,
-                        pv_desired,
-                    )
-                    && blitter
-                        .blit_preview_texture(
-                            &mut encoder,
-                            pv_view,
-                            pv_size,
-                            pv_fmt,
-                            pv_handle,
-                            self.state.asset_preview.channel_mask,
-                            self.state.asset_preview.mip_level,
-                        )
-                        .is_some()
-                {
-                    self.state.asset_preview.egui_texture_id = Some(egui_id);
-                }
-            }
-
-            // Blit any newly rendered Project Browser GPU thumbnails into cached egui_wgpu slots.
-            self.state.project_frame_counter = self.frame_counter;
-            self.state.project_thumbnails.process_pending_blits(
-                ctx.device,
-                renderer,
-                &mut encoder,
-                blitter,
-                self.frame_counter,
-            );
-        }
+        self.update_shared_gpu_targets(ctx, blitter, &mut encoder);
+        self.last_gpu_blit_frame = self.frame_counter;
 
         // 2. Run immediate-mode egui pass, or reuse the cached Play Mode tessellation when idle
         //    so uncapped Play Mode avoids ~0.8 ms/frame of redundant egui layout + buffer uploads
         //    while still blitting and presenting the live Game View texture every frame.
+        //    When secondary OS windows are open, the shared `egui_wgpu::Renderer` vertex/index
+        //    buffers are updated per window, so skip the single-window tessellation cache.
         let Some(ws) = self.winit_state.as_mut() else {
             return;
         };
         let raw_input = ws.take_egui_input(ctx.window);
         let cache_key = self.build_play_ui_cache_key(ctx.target_size, ppp);
-        let has_active_modal_or_overlay = self.prewarm_modal.should_display()
+        let has_secondary_windows =
+            self.layout.has_secondary_windows() || !self.secondary_os_windows.is_empty();
+        let has_active_modal_or_overlay = has_secondary_windows
+            || self.prewarm_modal.should_display()
             || !self.state.custom_windows.is_empty()
             || self.state.build_job.is_some()
             || self.state.status_bg_progress.active
@@ -2959,6 +3205,8 @@ impl EditorOverlay for EditorApp {
             || self.state.pending_delete_custom_layout.is_some()
             || self.state.pending_save_layout
             || self.state.pending_reset_layout
+            || self.state.pending_dock_all_windows
+            || self.state.pending_quit_confirm
             || self.state.quick_search_open
             || self.state.add_component_open
             || self.state.object_picker.is_some()
@@ -3038,6 +3286,9 @@ impl EditorOverlay for EditorApp {
 
     fn shutdown(&mut self) {
         self.play_ui_cache = None;
+        self.secondary_os_windows.clear();
+        self.pending_secondary_opens.clear();
+        self.window_wants_kb.clear();
         self.prewarm_modal.cancel_if_active();
         if self.state.reopen_launcher_requested {
             self.reopen_launcher_flag.store(true, Ordering::SeqCst);
@@ -3053,6 +3304,173 @@ impl EditorOverlay for EditorApp {
 }
 
 impl EditorApp {
+    pub(crate) fn secondary_viewport_id(sec_id: u64) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("unbound_secondary_window", sec_id))
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.state.scenes.iter().any(|s| s.is_dirty)
+            || (self.state.status.prefab_stage_dirty && !self.state.status.prefab_stage_read_only)
+    }
+
+    fn update_shared_gpu_targets(
+        &mut self,
+        ctx: &OverlayRenderContext<'_>,
+        blitter: &mut dyn ViewportBlitter,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let fallback_ppp = self.effective_pixels_per_point(ctx.window);
+        let scene_ppp = if self.scene_viewport_ppp.is_finite() && self.scene_viewport_ppp > 0.0 {
+            self.scene_viewport_ppp
+        } else {
+            fallback_ppp
+        };
+        let game_ppp = if self.game_viewport_ppp.is_finite() && self.game_viewport_ppp > 0.0 {
+            self.game_viewport_ppp
+        } else {
+            fallback_ppp
+        };
+        let scene_visible = self.layout.is_tab_visible(&EditorTab::Scene);
+        let game_visible = self.layout.is_tab_visible(&EditorTab::Game);
+        let scene_desired = self
+            .state
+            .scene_viewport_rect
+            .map(|r| compute_viewport_routing_rect(r, scene_ppp).1)
+            .unwrap_or_else(|| {
+                if ctx.scene_frame_size.0 >= 64 && ctx.scene_frame_size.1 >= 64 {
+                    ctx.scene_frame_size
+                } else {
+                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+                }
+            });
+        let game_desired = self
+            .state
+            .game_viewport_rect
+            .map(|r| self.game_viewport_size_px(r, game_ppp))
+            .unwrap_or_else(|| {
+                if ctx.game_frame_size.0 >= 64 && ctx.game_frame_size.1 >= 64 {
+                    ctx.game_frame_size
+                } else {
+                    (ctx.target_size.0.max(64), ctx.target_size.1.max(64))
+                }
+            });
+
+        if let Some(renderer) = self.renderer.as_mut() {
+            if ctx.has_scene_frame
+                && (scene_visible || self.scene_viewport_target.is_none())
+                && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
+                    Self::ensure_named_viewport_target(
+                        renderer,
+                        &mut self.scene_viewport_target,
+                        "unbound editor scene viewport target",
+                        ctx.device,
+                        scene_desired,
+                    )
+                && blitter.blit_scene_frame(encoder, vp_view, vp_size, vp_fmt)
+            {
+                self.state.scene_viewport_texture_id = Some(egui_id);
+                self.state.scene_viewport_texture_size = vp_size;
+                self.state.viewport_texture_id = Some(egui_id);
+                self.state.viewport_texture_size = vp_size;
+            }
+            if ctx.has_game_frame
+                && (game_visible || self.game_viewport_target.is_none())
+                && let Some((vp_view, vp_size, vp_fmt, egui_id)) =
+                    Self::ensure_named_viewport_target(
+                        renderer,
+                        &mut self.game_viewport_target,
+                        "unbound editor game viewport target",
+                        ctx.device,
+                        game_desired,
+                    )
+                && blitter.blit_game_frame(encoder, vp_view, vp_size, vp_fmt)
+            {
+                self.state.game_viewport_texture_id = Some(egui_id);
+                self.state.game_viewport_texture_size = vp_size;
+            }
+
+            // Blit live native GPU Asset Preview directly into persistent egui_wgpu texture
+            // (zero CPU readback, zero JSON), only while that asset is actively selected.
+            let inspector_visible = self.layout.is_tab_visible(&EditorTab::Inspector);
+            let pv_handle = self.state.asset_preview.info.texture_handle;
+            let preview_asset_selected = !self.state.asset_preview.asset_path.is_empty()
+                && self.state.selected_asset_path.as_deref()
+                    == Some(self.state.asset_preview.asset_path.as_str());
+            if inspector_visible
+                && self.state.asset_preview.expanded
+                && preview_asset_selected
+                && pv_handle != 0
+            {
+                let pv_desired = (
+                    self.state
+                        .asset_preview
+                        .last_requested_size
+                        .0
+                        .clamp(64, 1024),
+                    self.state
+                        .asset_preview
+                        .last_requested_size
+                        .1
+                        .clamp(64, 1024),
+                );
+                if let Some((pv_view, pv_size, pv_fmt, egui_id)) =
+                    Self::ensure_named_viewport_target(
+                        renderer,
+                        &mut self.asset_preview_target,
+                        "unbound editor asset preview target",
+                        ctx.device,
+                        pv_desired,
+                    )
+                    && blitter
+                        .blit_preview_texture(
+                            encoder,
+                            pv_view,
+                            pv_size,
+                            pv_fmt,
+                            pv_handle,
+                            self.state.asset_preview.channel_mask,
+                            self.state.asset_preview.mip_level,
+                        )
+                        .is_some()
+                {
+                    self.state.asset_preview.egui_texture_id = Some(egui_id);
+                }
+            }
+
+            // Blit any newly rendered Project Browser GPU thumbnails into cached egui_wgpu slots.
+            self.state.project_frame_counter = self.frame_counter;
+            self.state.project_thumbnails.process_pending_blits(
+                ctx.device,
+                renderer,
+                encoder,
+                blitter,
+                self.frame_counter,
+            );
+        }
+    }
+
+    fn focused_window_wants_kb(&self) -> bool {
+        if let Some((&sec_id, _)) = self
+            .secondary_os_windows
+            .iter()
+            .find(|(_, win)| win.focused)
+        {
+            return self
+                .window_wants_kb
+                .get(&Some(sec_id))
+                .copied()
+                .unwrap_or(false);
+        }
+        if self.main_window_focused {
+            return self
+                .window_wants_kb
+                .get(&None)
+                .copied()
+                .unwrap_or_else(|| self.ctx.egui_wants_keyboard_input());
+        }
+        self.window_wants_kb.values().any(|&v| v) || self.ctx.egui_wants_keyboard_input()
+    }
+
     fn game_viewport_size_px(&self, rect: egui::Rect, ppp: f32) -> (u32, u32) {
         self.state
             .active_game_fixed_resolution()
@@ -3084,6 +3502,7 @@ impl EditorApp {
             || self.state.save_scene_as_modal.is_some()
             || self.state.open_scene_modal_open
             || self.state.save_layout_modal.is_some()
+            || self.state.pending_quit_confirm
             || self.prewarm_modal.should_display();
 
         let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene
@@ -3105,38 +3524,77 @@ impl EditorApp {
             && (scene_pointer_active
                 || (self.state.scene_viewport_focused && !game_pointer_active));
 
-        let pointer_rect = if self.state.status.is_playing {
+        let scene_ppp = if self.scene_viewport_window.is_some()
+            && self.scene_viewport_ppp.is_finite()
+            && self.scene_viewport_ppp > 0.0
+        {
+            self.scene_viewport_ppp
+        } else {
+            ppp
+        };
+        let game_ppp = if self.game_viewport_window.is_some()
+            && self.game_viewport_ppp.is_finite()
+            && self.game_viewport_ppp > 0.0
+        {
+            self.game_viewport_ppp
+        } else {
+            ppp
+        };
+
+        let (pointer_rect, pointer_ppp, pointer_window) = if self.state.status.is_playing {
             if scene_owns_play_input {
-                self.state.scene_viewport_rect
+                (
+                    self.state.scene_viewport_rect,
+                    scene_ppp,
+                    self.scene_viewport_window,
+                )
+            } else if self.state.game_viewport_rect.is_some() {
+                (
+                    self.state.game_viewport_rect,
+                    game_ppp,
+                    self.game_viewport_window,
+                )
             } else {
-                self.state
-                    .game_viewport_rect
-                    .or(self.state.scene_viewport_rect)
+                (
+                    self.state.scene_viewport_rect,
+                    scene_ppp,
+                    self.scene_viewport_window,
+                )
             }
         } else {
             match self.state.active_viewport_kind {
-                ActiveViewportKind::Scene => self.state.scene_viewport_rect,
-                ActiveViewportKind::Game => self.state.game_viewport_rect,
+                ActiveViewportKind::Scene => (
+                    self.state.scene_viewport_rect,
+                    scene_ppp,
+                    self.scene_viewport_window,
+                ),
+                ActiveViewportKind::Game => (
+                    self.state.game_viewport_rect,
+                    game_ppp,
+                    self.game_viewport_window,
+                ),
             }
         };
         // Keep the running Game's screen resolution anchored to the Game viewport when visible so
         // hovering a side-by-side Scene View never resizes the playing game.
-        let size_rect = if self.state.status.is_playing {
-            self.state
-                .game_viewport_rect
-                .or(self.state.scene_viewport_rect)
+        let (size_rect, size_ppp) = if self.state.status.is_playing {
+            if self.state.game_viewport_rect.is_some() {
+                (self.state.game_viewport_rect, game_ppp)
+            } else {
+                (self.state.scene_viewport_rect, scene_ppp)
+            }
         } else {
-            pointer_rect
+            (pointer_rect, pointer_ppp)
         };
 
-        let vp_rect_px = pointer_rect.map(|r| compute_viewport_routing_rect(r, ppp).0);
+        let vp_rect_px = pointer_rect.map(|r| compute_viewport_routing_rect(r, pointer_ppp).0);
         let game_size_is_primary = self.state.status.is_playing
             || self.state.active_viewport_kind == ActiveViewportKind::Game;
         let vp_size_px = if game_size_is_primary && self.state.game_viewport_rect.is_some() {
             let r = self.state.game_viewport_rect.expect("checked above");
-            self.game_viewport_size_px(r, ppp)
+            self.game_viewport_size_px(r, game_ppp)
         } else if let Some(r) = size_rect {
-            compute_viewport_routing_rect(r, ppp).1
+            compute_viewport_routing_rect(r, size_ppp).1
         } else {
             (window_size.0.max(64), window_size.1.max(64))
         };
@@ -3158,7 +3616,7 @@ impl EditorApp {
             }
         };
 
-        let wants_kb = self.ctx.egui_wants_keyboard_input();
+        let wants_kb = self.focused_window_wants_kb();
         let pass_kb = !wants_kb
             && !modal_blocking
             && (self.state.status.is_playing
@@ -3170,6 +3628,7 @@ impl EditorApp {
         OverlayViewportRouting {
             viewport_rect_px: vp_rect_px,
             viewport_size_px: vp_size_px,
+            viewport_window: pointer_window.map(SecondaryWindowId),
             pass_pointer_to_engine: pointer_in_vp && !modal_blocking,
             pass_keyboard_to_engine: pass_kb,
             pass_scroll_to_engine: pointer_in_vp && !modal_blocking,
@@ -3194,16 +3653,28 @@ impl EditorApp {
 
     fn ui_frame(&mut self, raw_input: egui::RawInput) -> egui::FullOutput {
         // Snapshot the previous frame's live viewport geometry and hover state before clearing
-        // them for this UI pass, so shortcut routing knows which viewport the pointer is over
-        // before DockArea::show_inside repopulates the rects.
+        // main-owned viewport fields for this UI pass, so shortcut routing knows which viewport
+        // the pointer is over without clobbering a Scene or Game viewport hosted in a secondary OS window.
         let prev_scene_rect_visible = self.state.scene_viewport_rect.is_some();
         let prev_scene_hovered = self.state.scene_viewport_hovered;
         let prev_game_hovered = self.state.game_viewport_hovered;
 
-        self.state.scene_viewport_rect = None;
-        self.state.game_viewport_rect = None;
-        self.state.scene_viewport_hovered = false;
-        self.state.game_viewport_hovered = false;
+        let scene_in_main = self.layout.find_tab_window(&EditorTab::Scene) == Some(None);
+        let game_in_main = self.layout.find_tab_window(&EditorTab::Game) == Some(None);
+        if self.scene_viewport_window.is_none() || !self.layout.is_tab_visible(&EditorTab::Scene) {
+            self.state.scene_viewport_rect = None;
+            self.state.scene_viewport_hovered = false;
+            if !self.layout.is_tab_visible(&EditorTab::Scene) {
+                self.scene_viewport_window = None;
+            }
+        }
+        if self.game_viewport_window.is_none() || !self.layout.is_tab_visible(&EditorTab::Game) {
+            self.state.game_viewport_rect = None;
+            self.state.game_viewport_hovered = false;
+            if !self.layout.is_tab_visible(&EditorTab::Game) {
+                self.game_viewport_window = None;
+            }
+        }
 
         let help_modal_open = self.ctx.data(|d| {
             d.get_temp::<bool>(egui::Id::NULL.with("unbound_help_shortcuts_modal"))
@@ -3218,6 +3689,7 @@ impl EditorApp {
             || self.state.object_picker.is_some()
             || self.state.pending_children_confirm.is_some()
             || self.state.pending_prefab_stage_exit.is_some()
+            || self.state.pending_quit_confirm
             || self.state.save_scene_as_modal.is_some()
             || self.state.open_scene_modal_open
             || self.state.save_layout_modal.is_some()
@@ -3233,8 +3705,16 @@ impl EditorApp {
         let mut tabs_to_close = Vec::new();
         let mut tab_to_maximize = None;
         let mut dock_action = None;
+        let mut unused_secondary_open = Vec::new();
+        let mut main_wants_kb = false;
         let full_output = self.ctx.run_ui(raw_input, |ui| {
             let egui_ctx = ui.ctx().clone();
+            // Keep all active secondary OS viewports alive in the shared `egui::Context` so their
+            // widget state, scroll offsets, and hover/focus memory persist across main passes.
+            for sec in &self.layout.secondary_windows {
+                let vp_id = Self::secondary_viewport_id(sec.id);
+                egui_ctx.show_viewport_deferred(vp_id, egui::ViewportBuilder::default(), |_, _| {});
+            }
             let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
             let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene
                 && self.state.viewport_pointer_dragging;
@@ -3268,6 +3748,8 @@ impl EditorApp {
             panels::chrome::show_status_bar(ui, &mut self.state, &mut self.layout);
 
             let dock_style = self.state.theme.dock_style(ui.style());
+            let main_can_pop_out = self.layout.maximized_tab.is_none()
+                && self.layout.dock_state.iter_all_tabs().count() > 1;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(self.state.theme.bg))
                 .show(ui, |ui| {
@@ -3294,6 +3776,10 @@ impl EditorApp {
                             closed_custom_windows: &mut closed_custom_windows,
                             tabs_to_close: &mut tabs_to_close,
                             tab_to_maximize: &mut tab_to_maximize,
+                            secondary_window_id: None,
+                            can_pop_out: main_can_pop_out,
+                            secondary_tab_count: 0,
+                            pending_secondary_open_tabs: &mut unused_secondary_open,
                         };
                         DockArea::new(&mut self.layout.dock_state)
                             .style(dock_style)
@@ -3305,6 +3791,7 @@ impl EditorApp {
                     }
                     if hovered_tab.is_some() {
                         self.layout.hovered_tab = hovered_tab;
+                        self.layout.hovered_window = None;
                     }
                 });
 
@@ -3315,6 +3802,7 @@ impl EditorApp {
             );
             panels::search::show_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_prefab_unsaved_exit_modal(&egui_ctx, &mut self.state, &self.bridge);
+            show_quit_unsaved_confirm_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_save_scene_as_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_open_scene_modal(&egui_ctx, &mut self.state, &self.bridge);
             show_save_layout_modal(&egui_ctx, &mut self.state);
@@ -3326,7 +3814,18 @@ impl EditorApp {
                 pointer_down,
                 &self.bridge,
             );
+            main_wants_kb = egui_ctx.egui_wants_keyboard_input();
         });
+
+        self.window_wants_kb.insert(None, main_wants_kb);
+        if scene_in_main && self.state.scene_viewport_rect.is_some() {
+            self.scene_viewport_window = None;
+            self.scene_viewport_ppp = full_output.pixels_per_point;
+        }
+        if game_in_main && self.state.game_viewport_rect.is_some() {
+            self.game_viewport_window = None;
+            self.game_viewport_ppp = full_output.pixels_per_point;
+        }
 
         if let Some(action) = dock_action {
             self.layout.rearrange(action);
@@ -3341,7 +3840,7 @@ impl EditorApp {
             self.layout.toggle_maximize_tab(tab);
         }
 
-        // If only one viewport tab is currently visible in the dock, route to it automatically.
+        // If only one viewport tab is currently visible across all windows, route to it automatically.
         match (
             self.state.scene_viewport_rect.is_some(),
             self.state.game_viewport_rect.is_some(),
@@ -3371,6 +3870,201 @@ impl EditorApp {
         self.apply_pending_layout_actions();
 
         full_output
+    }
+
+    /// Runs the immediate-mode `egui` pass for a popped-out secondary native OS window (`sec_id`),
+    /// sharing `self.ctx`, `self.state`, `self.bridge`, and all GPU textures with the main window.
+    pub(crate) fn secondary_ui_frame(
+        &mut self,
+        sec_id: u64,
+        raw_input: egui::RawInput,
+    ) -> Option<egui::FullOutput> {
+        let sec_exists = self.layout.secondary_window(sec_id).is_some();
+        if !sec_exists {
+            return None;
+        }
+        let prev_scene_rect_visible = self.state.scene_viewport_rect.is_some();
+        let prev_scene_hovered = self.state.scene_viewport_hovered;
+        let prev_game_hovered = self.state.game_viewport_hovered;
+
+        let scene_in_this = self.layout.find_tab_window(&EditorTab::Scene) == Some(Some(sec_id));
+        let game_in_this = self.layout.find_tab_window(&EditorTab::Game) == Some(Some(sec_id));
+        if self.scene_viewport_window == Some(sec_id) {
+            self.state.scene_viewport_rect = None;
+            self.state.scene_viewport_hovered = false;
+        }
+        if self.game_viewport_window == Some(sec_id) {
+            self.state.game_viewport_rect = None;
+            self.state.game_viewport_hovered = false;
+        }
+
+        let had_modal_or_drag_before_ui = self.prewarm_modal.should_display()
+            || self.state.quick_search_open
+            || self.state.add_component_open
+            || self.state.object_picker.is_some()
+            || self.state.pending_children_confirm.is_some()
+            || self.state.pending_prefab_stage_exit.is_some()
+            || self.state.pending_quit_confirm
+            || self.state.save_scene_as_modal.is_some()
+            || self.state.open_scene_modal_open
+            || self.state.save_layout_modal.is_some()
+            || self.state.project_create_modal.is_some()
+            || self.state.hierarchy_rename.is_some()
+            || self.state.hierarchy_drag_id.is_some()
+            || self.state.project_drag_asset.is_some();
+
+        let mut shortcut_actions = std::mem::take(&mut self.shortcut_actions_scratch);
+        shortcut_actions.clear();
+        let mut closed_custom_windows = Vec::new();
+        let mut tabs_to_close = Vec::new();
+        let mut tab_to_maximize = None;
+        let mut dock_action = None;
+        let mut pending_secondary_open_tabs = Vec::new();
+        let mut sec_wants_kb = false;
+
+        let full_output = self.ctx.run_ui(raw_input, |ui| {
+            let egui_ctx = ui.ctx().clone();
+            let hier_focused = matches!(self.layout.hovered_tab, Some(EditorTab::Hierarchy));
+            let scene_dragging = self.state.active_viewport_kind == ActiveViewportKind::Scene
+                && self.state.viewport_pointer_dragging;
+            let game_dragging = self.state.active_viewport_kind == ActiveViewportKind::Game
+                && self.state.viewport_pointer_dragging;
+            let scene_pointer_active = scene_dragging || (!game_dragging && prev_scene_hovered);
+            let game_pointer_active = game_dragging || (!scene_dragging && prev_game_hovered);
+            let scene_owns_play_shortcuts = self.state.status.is_playing
+                && !self.state.cursor_locked
+                && prev_scene_rect_visible
+                && (scene_pointer_active
+                    || (self.state.scene_viewport_focused && !game_pointer_active));
+            let game_owns_input = self.state.status.is_playing
+                && !scene_owns_play_shortcuts
+                && (self.state.game_viewport_focused
+                    || game_pointer_active
+                    || self.state.active_viewport_kind == ActiveViewportKind::Game);
+            if !self.prewarm_modal.should_display() {
+                shortcuts::collect_shortcuts_into(
+                    &egui_ctx,
+                    self.rmb_held,
+                    hier_focused,
+                    game_owns_input,
+                    &self.state.dynamic_menus,
+                    &mut shortcut_actions,
+                );
+            }
+
+            let dock_style = self.state.theme.dock_style(ui.style());
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(self.state.theme.bg))
+                .show(ui, |ui| {
+                    let mut hovered_tab = None;
+                    if let Some(sec) = self
+                        .layout
+                        .secondary_windows
+                        .iter_mut()
+                        .find(|w| w.id == sec_id)
+                    {
+                        let sec_tab_count = sec.tab_count();
+                        self.dock_targets.clear();
+                        self.dock_targets
+                            .extend(sec.dock_state.iter_leaves().filter_map(|(path, leaf)| {
+                                leaf.tabs
+                                    .get(leaf.active.0)
+                                    .map(|t| (t.clone(), leaf.tabs.len(), path.surface.is_main()))
+                            }));
+                        let draggable = !self.lock_tabs;
+                        let mut viewer = EditorTabViewer {
+                            dock_action: &mut dock_action,
+                            dock_targets: &self.dock_targets,
+                            lock_tabs: &mut self.lock_tabs,
+                            maximized: false,
+                            state: &mut self.state,
+                            bridge: &self.bridge,
+                            hovered_tab: &mut hovered_tab,
+                            closed_custom_windows: &mut closed_custom_windows,
+                            tabs_to_close: &mut tabs_to_close,
+                            tab_to_maximize: &mut tab_to_maximize,
+                            secondary_window_id: Some(sec_id),
+                            can_pop_out: sec_tab_count > 1,
+                            secondary_tab_count: sec_tab_count,
+                            pending_secondary_open_tabs: &mut pending_secondary_open_tabs,
+                        };
+                        DockArea::new(&mut sec.dock_state)
+                            .id(egui::Id::NULL.with(("unbound_secondary_dock", sec_id)))
+                            .style(dock_style)
+                            .draggable_tabs(draggable)
+                            .show_close_buttons(false)
+                            .show_leaf_close_all_buttons(false)
+                            .show_leaf_collapse_buttons(false)
+                            .show_inside(ui, &mut viewer);
+                    }
+                    if hovered_tab.is_some() {
+                        self.layout.hovered_tab = hovered_tab;
+                        self.layout.hovered_window = Some(sec_id);
+                    }
+                });
+
+            let pointer_down = egui_ctx.input(|i| i.pointer.any_down());
+            panels::property_drawers::finish_live_drag_if_pointer_up(
+                &mut self.state.active_live_drag,
+                pointer_down,
+                &self.bridge,
+            );
+            sec_wants_kb = egui_ctx.egui_wants_keyboard_input();
+        });
+
+        self.window_wants_kb.insert(Some(sec_id), sec_wants_kb);
+        if scene_in_this && self.state.scene_viewport_rect.is_some() {
+            self.scene_viewport_window = Some(sec_id);
+            self.scene_viewport_ppp = full_output.pixels_per_point;
+        }
+        if game_in_this && self.state.game_viewport_rect.is_some() {
+            self.game_viewport_window = Some(sec_id);
+            self.game_viewport_ppp = full_output.pixels_per_point;
+        }
+
+        for tab in pending_secondary_open_tabs {
+            let _ = self.layout.open_tab_in_secondary(sec_id, tab);
+        }
+        if let Some(action) = dock_action {
+            self.layout.rearrange_secondary(sec_id, action);
+        }
+        for tab in tabs_to_close {
+            if let EditorTab::CustomWindow { window_id, .. } = &tab {
+                closed_custom_windows.push(window_id.clone());
+            }
+            self.layout.close_tab(&tab);
+        }
+        let _ = tab_to_maximize;
+
+        match (
+            self.state.scene_viewport_rect.is_some(),
+            self.state.game_viewport_rect.is_some(),
+        ) {
+            (true, false) => self.state.active_viewport_kind = ActiveViewportKind::Scene,
+            (false, true) => self.state.active_viewport_kind = ActiveViewportKind::Game,
+            _ => {}
+        }
+
+        for wid in closed_custom_windows {
+            if let Some(inst_id) = parse_instance_id_from_handle(&wid) {
+                self.bridge.send_command(
+                    NativeGuiCommand::CustomWindowClose {
+                        window_id: wid.clone(),
+                        instance_id: inst_id,
+                    },
+                    "Close EditorWindow",
+                    RefreshFlags::NONE,
+                );
+            }
+            self.state.custom_windows.retain(|w| w.window_id != wid);
+        }
+
+        self.execute_shortcuts(&shortcut_actions, had_modal_or_drag_before_ui);
+        shortcut_actions.clear();
+        self.shortcut_actions_scratch = shortcut_actions;
+        self.apply_pending_layout_actions();
+
+        Some(full_output)
     }
 
     fn build_play_ui_cache_key(&self, target_size: (u32, u32), ppp: f32) -> PlayUiCacheKey {
@@ -4148,6 +4842,103 @@ fn dispatch_prefab_stage_exit(
                 RefreshFlags::new(true, true, save_before_exit),
             );
         }
+    }
+}
+
+fn show_quit_unsaved_confirm_modal(
+    ctx: &egui::Context,
+    state: &mut EditorState,
+    bridge: &EditorBridge,
+) {
+    if !state.pending_quit_confirm {
+        return;
+    }
+    let theme = state.theme.clone();
+    let mut close_modal = false;
+    egui::Window::new("Unsaved Changes")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(
+                egui::RichText::new("Save changes before closing the Editor?")
+                    .size(12.5)
+                    .strong()
+                    .color(theme.text),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Your unsaved scene or prefab edits will be lost if you quit without saving.",
+                )
+                .size(11.0)
+                .color(theme.text_2),
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Don't Save")
+                                .size(11.5)
+                                .color(theme.text),
+                        )
+                        .fill(theme.panel)
+                        .stroke(egui::Stroke::new(1.0, theme.border)),
+                    )
+                    .clicked()
+                {
+                    state.quit_requested = true;
+                    close_modal = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Cancel").size(11.5).color(theme.text),
+                        )
+                        .fill(theme.panel)
+                        .stroke(egui::Stroke::new(1.0, theme.border)),
+                    )
+                    .clicked()
+                {
+                    close_modal = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Save & Quit")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme.selected_text()),
+                            )
+                            .fill(theme.sem_prefab),
+                        )
+                        .clicked()
+                    {
+                        if state.status.prefab_stage_dirty && !state.status.prefab_stage_read_only {
+                            bridge.send_command(
+                                NativeGuiCommand::PrefabEditSave,
+                                "Save Prefab Stage",
+                                RefreshFlags::NONE,
+                            );
+                        }
+                        if state.scenes.iter().any(|s| s.is_dirty) {
+                            bridge.send_command(
+                                NativeGuiCommand::SceneSaveAll,
+                                "Save All Scenes",
+                                RefreshFlags::NONE,
+                            );
+                        }
+                        state.quit_requested = true;
+                        close_modal = true;
+                    }
+                });
+            });
+        });
+    if close_modal {
+        state.pending_quit_confirm = false;
     }
 }
 

@@ -3,6 +3,57 @@
 
 use winit::{event::WindowEvent, window::Window};
 
+/// Opaque identifier for a secondary native OS Editor window created by [`EditorOverlay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SecondaryWindowId(pub u64);
+
+/// Creation specification for a secondary native OS Editor window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryWindowSpec {
+    pub id: SecondaryWindowId,
+    pub title: String,
+    /// Optional outer window position in physical screen pixels `(x, y)`.
+    /// Ignored by windowing systems that disallow client-side positioning (e.g. Wayland).
+    pub outer_position_px: Option<(i32, i32)>,
+    /// Desired inner client area size in physical pixels `(width, height)`.
+    pub inner_size_px: (u32, u32),
+    /// Whether the window should open maximized.
+    pub maximized: bool,
+}
+
+/// Host window lifecycle command issued by an [`EditorOverlay`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecondaryWindowCommand {
+    Open(SecondaryWindowSpec),
+    Close(SecondaryWindowId),
+    Focus(SecondaryWindowId),
+    SetTitle {
+        id: SecondaryWindowId,
+        title: String,
+    },
+}
+
+/// Live OS geometry snapshot reported by the host back to [`EditorOverlay`] for layout persistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryWindowGeometry {
+    pub id: SecondaryWindowId,
+    pub outer_position_px: Option<(i32, i32)>,
+    pub inner_size_px: (u32, u32),
+    pub maximized: bool,
+    pub monitor_name: Option<String>,
+}
+
+/// Physical bounds of an attached host monitor, used for multi-monitor layout placement and
+/// disconnected-monitor clamping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorWorkArea {
+    pub name: Option<String>,
+    pub position_px: (i32, i32),
+    pub size_px: (u32, u32),
+    /// Monitor DPI scale factor scaled by 1000 (e.g. `2000` for 2.0x HiDPI).
+    pub scale_factor_millis: u32,
+}
+
 /// Input and viewport sizing instructions returned by an [`EditorOverlay`] before each
 /// engine frame runs.
 #[derive(Clone, Copy, Debug)]
@@ -11,6 +62,9 @@ pub struct OverlayViewportRouting {
     pub viewport_rect_px: Option<[f32; 4]>,
     /// Desired engine render buffer size in physical pixels `(width, height)`.
     pub viewport_size_px: (u32, u32),
+    /// Which OS window hosts the active viewport (`None` = main Editor window,
+    /// `Some(id)` = secondary OS window).
+    pub viewport_window: Option<SecondaryWindowId>,
     /// Whether pointer position and mouse buttons should reach the engine this frame.
     pub pass_pointer_to_engine: bool,
     /// Whether keyboard events should reach the engine this frame.
@@ -32,6 +86,7 @@ impl Default for OverlayViewportRouting {
         Self {
             viewport_rect_px: None,
             viewport_size_px: (1280, 720),
+            viewport_window: None,
             pass_pointer_to_engine: false,
             pass_keyboard_to_engine: false,
             pass_scroll_to_engine: false,
@@ -159,6 +214,63 @@ pub trait EditorOverlay: 'static {
     fn render(&mut self, ctx: &OverlayRenderContext<'_>, blitter: &mut dyn ViewportBlitter);
 
     fn on_resize(&mut self, width: u32, height: u32);
+
+    /// Called when the user requests closing the main Editor OS window.
+    /// Return `true` to proceed with exiting, or `false` to intercept (e.g. to show an
+    /// unsaved-changes confirmation modal).
+    fn on_main_close_requested(&mut self) -> bool {
+        true
+    }
+
+    /// Publishes the currently connected host monitors for multi-monitor window placement and
+    /// disconnected-monitor bounds clamping.
+    fn update_monitors(&mut self, _monitors: &[MonitorWorkArea]) {}
+
+    /// Appends any pending secondary OS window commands into `out`.
+    fn drain_window_commands(&mut self, _out: &mut Vec<SecondaryWindowCommand>) {}
+
+    /// Called once a requested secondary native OS window and its swapchain surface are ready.
+    fn on_secondary_window_opened(
+        &mut self,
+        _id: SecondaryWindowId,
+        _window: &Window,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _surface_format: wgpu::TextureFormat,
+    ) {
+    }
+
+    /// Forwards a `winit::event::WindowEvent` targeting a secondary OS window.
+    fn on_secondary_window_event(
+        &mut self,
+        _id: SecondaryWindowId,
+        _window: &Window,
+        _event: &WindowEvent,
+    ) -> bool {
+        false
+    }
+
+    /// Reports live outer position, inner size, maximized state, and monitor name for a secondary
+    /// OS window so multi-monitor layouts stay accurate.
+    fn on_secondary_window_geometry(&mut self, _geometry: SecondaryWindowGeometry) {}
+
+    /// Called when the user clicks the OS close button on a secondary Editor window.
+    /// Return `true` to close that secondary OS window immediately (never exits the main Editor).
+    fn on_secondary_window_close_requested(&mut self, _id: SecondaryWindowId) -> bool {
+        true
+    }
+
+    /// Called after a secondary OS window and its surface have been destroyed by the host.
+    fn on_secondary_window_closed(&mut self, _id: SecondaryWindowId) {}
+
+    /// Records and submits the GPU UI pass targeting a secondary OS window's `ctx.target_view`.
+    fn render_secondary(
+        &mut self,
+        _id: SecondaryWindowId,
+        _ctx: &OverlayRenderContext<'_>,
+        _blitter: &mut dyn ViewportBlitter,
+    ) {
+    }
 
     fn shutdown(&mut self) {}
 }

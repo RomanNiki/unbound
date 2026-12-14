@@ -1092,6 +1092,8 @@ pub struct EditorState {
     pub pending_delete_custom_layout: Option<String>,
     pub pending_save_layout: bool,
     pub pending_reset_layout: bool,
+    pub pending_dock_all_windows: bool,
+    pub pending_quit_confirm: bool,
     pub reopen_launcher_requested: bool,
     pub quit_requested: bool,
 }
@@ -1395,6 +1397,8 @@ impl EditorState {
             pending_delete_custom_layout: None,
             pending_save_layout: false,
             pending_reset_layout: false,
+            pending_dock_all_windows: false,
+            pending_quit_confirm: false,
             reopen_launcher_requested: false,
             quit_requested: false,
         }

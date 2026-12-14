@@ -1435,6 +1435,13 @@ fn render_layouts_menu_contents(
             }
         });
     }
+    if layout.has_secondary_windows() {
+        ui.separator();
+        if ui.button("Dock All Pop-Out Windows").clicked() {
+            state.pending_dock_all_windows = true;
+            ui.close();
+        }
+    }
     ui.separator();
     if ui.button("Revert Factory Settings").clicked() {
         state.pending_reset_layout = true;

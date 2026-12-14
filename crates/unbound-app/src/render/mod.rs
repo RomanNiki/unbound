@@ -169,6 +169,94 @@ const MAX_POOLED_CAPTURES: usize = 2;
 /// Metal drawable's completion callback has not fired yet (e.g. display sleep/wake transition).
 const UNPRESENTED_WATCHDOG: Duration = Duration::from_millis(100);
 
+/// Per-secondary-window swapchain surface sharing the main [`Presenter`]'s `wgpu::Device`,
+/// `wgpu::Queue`, blit pipelines, and capture buffers (never creates a second GPU device).
+pub struct SecondaryWindowSurface {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    overlay_format: wgpu::TextureFormat,
+    present_mode: PresentMode,
+    surface_dirty: bool,
+    needs_initial_present: bool,
+    last_present_attempt: Option<Instant>,
+}
+
+impl SecondaryWindowSurface {
+    pub fn overlay_format(&self) -> wgpu::TextureFormat {
+        self.overlay_format
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if self.config.width != width || self.config.height != height {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface_dirty = true;
+        }
+    }
+
+    pub fn set_present_mode(&mut self, adapter: &wgpu::Adapter, mode: PresentMode) {
+        if self.present_mode == mode {
+            return;
+        }
+        self.present_mode = mode;
+        let caps = self.surface.get_capabilities(adapter);
+        self.config.present_mode = resolve_present_mode(mode, &caps.present_modes);
+        self.surface_dirty = true;
+    }
+
+    pub fn on_occluded(&mut self, occluded: bool) {
+        if !occluded {
+            self.last_present_attempt = None;
+            self.needs_initial_present = true;
+        }
+    }
+
+    fn unpresented_drawables(&self) -> u32 {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: Read-only query of the Metal surface's atomic unpresented-drawable count.
+            unsafe { self.surface.as_hal::<wgpu::hal::api::Metal>() }
+                .map_or(0, |surface| surface.unpresented_drawables())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    fn acquire_surface_texture(&mut self, device: &wgpu::Device) -> Option<wgpu::SurfaceTexture> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(device, &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    other => {
+                        tracing::warn!(
+                            "couldn't acquire secondary swap chain texture after reconfiguring: {other:?}"
+                        );
+                        None
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => None,
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                tracing::trace!("timed out acquiring secondary swap chain texture");
+                None
+            }
+            other => {
+                tracing::error!("couldn't acquire secondary swap chain texture: {other:?}");
+                None
+            }
+        }
+    }
+}
+
 /// Shows the latest complete frame on the window's `wgpu::Surface` and fulfills offscreen window
 /// captures.
 pub struct Presenter {
@@ -428,6 +516,67 @@ impl Presenter {
     /// viewport blits present with exact 1:1 sRGB values and no double-gamma washout.
     pub fn overlay_format(&self) -> wgpu::TextureFormat {
         self.overlay_format
+    }
+
+    /// Creates a secondary window swapchain surface sharing this presenter's `wgpu::Device`,
+    /// `wgpu::Queue`, and blit resources.
+    pub fn create_secondary_surface(
+        &self,
+        instance: &wgpu::Instance,
+        window: Arc<winit::window::Window>,
+        physical_size: (u32, u32),
+    ) -> anyhow::Result<SecondaryWindowSurface> {
+        let surface = instance
+            .create_surface(window)
+            .context("creating secondary wgpu window surface")?;
+        let caps = surface.get_capabilities(&self.adapter);
+        // Prefer a surface format whose overlay view format matches the main presenter so all
+        // OS windows share the exact same `egui_wgpu::Renderer` pipeline and GPU texture table.
+        let downlevel = self.adapter.get_downlevel_capabilities().flags;
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|&f| surface_views(f, downlevel).1 == self.overlay_format)
+            .map(Ok)
+            .unwrap_or_else(|| select_surface_format(&caps.formats))?;
+        let (view_format, overlay_format) = surface_views(format, downlevel);
+        let view_formats = [view_format, overlay_format]
+            .into_iter()
+            .filter(|f| *f != format)
+            .collect();
+        let present_mode = self.present_mode;
+        let wgpu_present_mode = resolve_present_mode(present_mode, &caps.present_modes);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: physical_size.0.max(1),
+            height: physical_size.1.max(1),
+            present_mode: wgpu_present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&self.device, &config);
+        Ok(SecondaryWindowSurface {
+            surface,
+            config,
+            overlay_format,
+            present_mode,
+            surface_dirty: false,
+            needs_initial_present: true,
+            last_present_attempt: None,
+        })
+    }
+
+    /// Updates a secondary window surface's present mode against this presenter's adapter.
+    pub fn set_secondary_present_mode(
+        &self,
+        surface: &mut SecondaryWindowSurface,
+        mode: PresentMode,
+    ) {
+        surface.set_present_mode(&self.adapter, mode);
     }
 
     /// Blits a presented engine frame into an arbitrary render target view with exact color-space
@@ -704,6 +853,125 @@ impl Presenter {
         Some((thumb.width, thumb.height))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn capture_overlay_png_with(
+        &mut self,
+        window: &winit::window::Window,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        path: &std::path::Path,
+        frame: Option<&Presented>,
+        scene_frame: Option<&Presented>,
+        game_frame: Option<&Presented>,
+        preview_tex: Option<&PublishedPreviewTexture>,
+        thumbnail_texs: &[PublishedPreviewTexture],
+        render_stats: crate::overlay::RenderStats,
+        game_render_stats: crate::overlay::RenderStats,
+        cursor_locked: bool,
+        render_fn: impl FnOnce(
+            &crate::overlay::OverlayRenderContext<'_>,
+            &mut dyn crate::overlay::ViewportBlitter,
+        ),
+    ) {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        let resources = self.acquire_capture_resources(width, height, format);
+        let ctx = crate::overlay::OverlayRenderContext {
+            window,
+            device: &device,
+            queue: &queue,
+            target_view: &resources.texture_view,
+            target_size: (width, height),
+            target_format: format,
+            has_engine_frame: frame.is_some(),
+            engine_frame_size: frame.map_or((0, 0), |f| f.size),
+            engine_frame_id: frame.map_or(0, |f| f.frame),
+            engine_frame_is_scene_view: frame.is_some_and(|f| f.is_scene_view),
+            has_scene_frame: scene_frame.is_some(),
+            scene_frame_size: scene_frame.map_or((0, 0), |f| f.size),
+            scene_frame_id: scene_frame.map_or(0, |f| f.frame),
+            has_game_frame: game_frame.is_some(),
+            game_frame_size: game_frame.map_or((0, 0), |f| f.size),
+            game_frame_id: game_frame.map_or(0, |f| f.frame),
+            render_stats,
+            game_render_stats,
+            cursor_locked,
+        };
+        {
+            let mut blitter = PresenterViewportBlitter {
+                presenter: self,
+                frame,
+                scene_frame,
+                game_frame,
+                preview_tex,
+                thumbnail_texs,
+            };
+            render_fn(&ctx, &mut blitter);
+        }
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("unbound editor overlay capture"),
+        });
+        copy_enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &resources.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &resources.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(resources.row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            extent,
+        );
+        queue.submit([copy_enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        resources
+            .buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let Ok(Ok(())) = rx.recv() {
+            if let Ok(mapped) = resources.buffer.slice(..).get_mapped_range() {
+                if let Ok(rgba) = rgba_rows(&mapped, width, height, resources.row_bytes, format) {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Err(err) = image::save_buffer(
+                        path,
+                        &rgba,
+                        width,
+                        height,
+                        image::ExtendedColorType::Rgba8,
+                    ) {
+                        tracing::error!(
+                            "failed to write editor screenshot {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            resources.buffer.unmap();
+        }
+        if let Ok(mut pool) = self.capture_pool.lock()
+            && pool.len() < MAX_POOLED_CAPTURES
+        {
+            pool.push(resources);
+        }
+    }
+
     /// Presents a composed Editor GUI + live engine viewport frame through `overlay`, and
     /// optionally captures a lossless PNG of the composed Editor window to `capture_png`.
     pub fn present_with_overlay(
@@ -739,101 +1007,22 @@ impl Presenter {
             let width = self.config.width.max(1);
             let height = self.config.height.max(1);
             let format = self.overlay_format();
-            let resources = self.acquire_capture_resources(width, height, format);
-            let ctx = crate::overlay::OverlayRenderContext {
+            self.capture_overlay_png_with(
                 window,
-                device: &device,
-                queue: &queue,
-                target_view: &resources.texture_view,
-                target_size: (width, height),
-                target_format: format,
-                has_engine_frame: frame.is_some(),
-                engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
-                engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
-                engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
-                has_scene_frame: scene_frame.is_some(),
-                scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
-                scene_frame_id: scene_frame.as_ref().map_or(0, |f| f.frame),
-                has_game_frame: game_frame.is_some(),
-                game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
-                game_frame_id: game_frame.as_ref().map_or(0, |f| f.frame),
+                width,
+                height,
+                format,
+                path,
+                frame.as_ref(),
+                scene_frame.as_ref(),
+                game_frame.as_ref(),
+                preview_tex.as_ref(),
+                &thumbnail_texs,
                 render_stats,
                 game_render_stats,
                 cursor_locked,
-            };
-            {
-                let mut blitter = PresenterViewportBlitter {
-                    presenter: self,
-                    frame: frame.as_ref(),
-                    scene_frame: scene_frame.as_ref(),
-                    game_frame: game_frame.as_ref(),
-                    preview_tex: preview_tex.as_ref(),
-                    thumbnail_texs: &thumbnail_texs,
-                };
-                overlay.render(&ctx, &mut blitter);
-            }
-            let extent = wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            };
-            let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("unbound editor overlay capture"),
-            });
-            copy_enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &resources.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &resources.buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(resources.row_bytes),
-                        rows_per_image: Some(height),
-                    },
-                },
-                extent,
+                |ctx, blitter| overlay.render(ctx, blitter),
             );
-            queue.submit([copy_enc.finish()]);
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            resources
-                .buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |res| {
-                    let _ = tx.send(res);
-                });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            if let Ok(Ok(())) = rx.recv() {
-                if let Ok(mapped) = resources.buffer.slice(..).get_mapped_range() {
-                    if let Ok(rgba) = rgba_rows(&mapped, width, height, resources.row_bytes, format)
-                    {
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if let Err(err) = image::save_buffer(
-                            path,
-                            &rgba,
-                            width,
-                            height,
-                            image::ExtendedColorType::Rgba8,
-                        ) {
-                            tracing::error!(
-                                "failed to write editor screenshot {}: {err}",
-                                path.display()
-                            );
-                        }
-                    }
-                }
-                resources.buffer.unmap();
-            }
-            if let Ok(mut pool) = self.capture_pool.lock()
-                && pool.len() < MAX_POOLED_CAPTURES
-            {
-                pool.push(resources);
-            }
         }
 
         if !minimized {
@@ -900,6 +1089,127 @@ impl Presenter {
                     self.last_present_attempt = Some(Instant::now());
                     self.last_presented_frame = frame.map(|f| f.frame);
                     self.needs_initial_present = false;
+                }
+            }
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
+    /// Presents a secondary native OS Editor window sharing the same `wgpu::Device`, `Queue`, and
+    /// live engine GPU textures (`Scene`, `Game`, asset previews, thumbnails).
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_secondary_with_overlay(
+        &mut self,
+        id: crate::overlay::SecondaryWindowId,
+        window: &winit::window::Window,
+        surface: &mut SecondaryWindowSurface,
+        minimized: bool,
+        overlay: &mut dyn crate::overlay::EditorOverlay,
+        capture_png: Option<&std::path::Path>,
+        main_thread_ms: f32,
+        cursor_locked: bool,
+    ) {
+        let mut reconfigured = false;
+        if !minimized && surface.surface_dirty {
+            surface.surface.configure(&self.device, &surface.config);
+            surface.surface_dirty = false;
+            reconfigured = true;
+        }
+        let frame = self.captures.latest.lock().unwrap().clone();
+        let scene_frame = self.captures.latest_scene.lock().unwrap().clone();
+        let game_frame = self.captures.latest_game.lock().unwrap().clone();
+        let preview_tex = self.captures.latest_preview.lock().unwrap().clone();
+        let thumbnail_texs = self.captures.latest_thumbnails.lock().unwrap().clone();
+        let mut render_stats = frame.as_ref().map_or_default(|f| f.stats);
+        render_stats.main_thread_ms = main_thread_ms;
+        let mut game_render_stats = game_frame.as_ref().map_or(render_stats, |f| f.stats);
+        game_render_stats.main_thread_ms = main_thread_ms;
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+
+        if let Some(path) = capture_png {
+            let width = surface.config.width.max(1);
+            let height = surface.config.height.max(1);
+            let format = surface.overlay_format();
+            self.capture_overlay_png_with(
+                window,
+                width,
+                height,
+                format,
+                path,
+                frame.as_ref(),
+                scene_frame.as_ref(),
+                game_frame.as_ref(),
+                preview_tex.as_ref(),
+                &thumbnail_texs,
+                render_stats,
+                game_render_stats,
+                cursor_locked,
+                |ctx, blitter| overlay.render_secondary(id, ctx, blitter),
+            );
+        }
+
+        if !minimized {
+            let unpresented = if surface.present_mode == PresentMode::AutoNoVsync {
+                surface.unpresented_drawables()
+            } else {
+                0
+            };
+            let since_last_present = surface.last_present_attempt.map(|t| t.elapsed());
+            if should_present_overlay(
+                surface.present_mode,
+                surface.needs_initial_present,
+                reconfigured,
+                unpresented,
+                since_last_present,
+            ) {
+                let surface_texture = surface.acquire_surface_texture(&self.device);
+                surface.last_present_attempt = Some(Instant::now());
+                if let Some(surface_texture) = surface_texture {
+                    let overlay_format = surface.overlay_format;
+                    let view = surface_texture
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor {
+                            format: Some(overlay_format),
+                            ..Default::default()
+                        });
+                    let size = surface_texture.texture.size();
+                    let ctx = crate::overlay::OverlayRenderContext {
+                        window,
+                        device: &device,
+                        queue: &queue,
+                        target_view: &view,
+                        target_size: (size.width, size.height),
+                        target_format: overlay_format,
+                        has_engine_frame: frame.is_some(),
+                        engine_frame_size: frame.as_ref().map_or((0, 0), |f| f.size),
+                        engine_frame_id: frame.as_ref().map_or(0, |f| f.frame),
+                        engine_frame_is_scene_view: frame.as_ref().is_some_and(|f| f.is_scene_view),
+                        has_scene_frame: scene_frame.is_some(),
+                        scene_frame_size: scene_frame.as_ref().map_or((0, 0), |f| f.size),
+                        scene_frame_id: scene_frame.as_ref().map_or(0, |f| f.frame),
+                        has_game_frame: game_frame.is_some(),
+                        game_frame_size: game_frame.as_ref().map_or((0, 0), |f| f.size),
+                        game_frame_id: game_frame.as_ref().map_or(0, |f| f.frame),
+                        render_stats,
+                        game_render_stats,
+                        cursor_locked,
+                    };
+                    {
+                        let mut blitter = PresenterViewportBlitter {
+                            presenter: self,
+                            frame: frame.as_ref(),
+                            scene_frame: scene_frame.as_ref(),
+                            game_frame: game_frame.as_ref(),
+                            preview_tex: preview_tex.as_ref(),
+                            thumbnail_texs: &thumbnail_texs,
+                        };
+                        overlay.render_secondary(id, &ctx, &mut blitter);
+                    }
+                    window.pre_present_notify();
+                    self.queue.present(surface_texture);
+                    surface.last_present_attempt = Some(Instant::now());
+                    surface.needs_initial_present = false;
                 }
             }
         }

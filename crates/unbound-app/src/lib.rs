@@ -639,6 +639,16 @@ fn run_internal(
         presenter: None,
         overlay,
         overlay_screenshot_saved: false,
+        secondary_screenshot_dir: std::env::var_os("UNBOUND_EDIT_SECONDARY_SCREENSHOT_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        secondary_windows: HashMap::new(),
+        secondary_id_to_winit: HashMap::new(),
+        window_commands_scratch: Vec::new(),
+        monitors_scratch: Vec::new(),
+        secondary_winit_ids_scratch: Vec::new(),
+        active_viewport_window: None,
+        cursor_lock_window: None,
         empty_keys: input::KeySet::default(),
         mouse_only_keys: input::KeySet::default(),
         driver: Driver {
@@ -726,6 +736,15 @@ const MOUSE_BUTTONS: [MouseButton; 5] = [
     MouseButton::Forward,
 ];
 
+/// Live native OS secondary Editor window paired with its swapchain surface and input state.
+struct SecondaryWindowHost {
+    id: overlay::SecondaryWindowId,
+    window: Arc<Window>,
+    state: WindowState,
+    surface: render::SecondaryWindowSurface,
+    screenshot_saved: bool,
+}
+
 struct App {
     resources: render::device::RenderResources,
     captures: render::WindowCaptures,
@@ -734,6 +753,14 @@ struct App {
     presenter: Option<render::Presenter>,
     overlay: Option<Box<dyn overlay::EditorOverlay>>,
     overlay_screenshot_saved: bool,
+    secondary_screenshot_dir: Option<PathBuf>,
+    secondary_windows: HashMap<WindowId, SecondaryWindowHost>,
+    secondary_id_to_winit: HashMap<overlay::SecondaryWindowId, WindowId>,
+    window_commands_scratch: Vec<overlay::SecondaryWindowCommand>,
+    monitors_scratch: Vec<overlay::MonitorWorkArea>,
+    secondary_winit_ids_scratch: Vec<WindowId>,
+    active_viewport_window: Option<overlay::SecondaryWindowId>,
+    cursor_lock_window: Option<overlay::SecondaryWindowId>,
     empty_keys: input::KeySet,
     mouse_only_keys: input::KeySet,
     driver: Driver,
@@ -880,6 +907,8 @@ impl ApplicationHandler for App {
                 }
                 self.presenter = Some(presenter);
                 self.window = Some(window);
+                self.sync_overlay_monitors(event_loop);
+                self.process_overlay_window_commands(event_loop);
             }
             Err(error) => {
                 self.error = Some(error);
@@ -901,6 +930,7 @@ impl ApplicationHandler for App {
             return;
         };
         if window.id() != window_id {
+            self.handle_secondary_window_event(window_id, event);
             return;
         }
         if let Some(overlay) = self.overlay.as_mut() {
@@ -908,7 +938,13 @@ impl ApplicationHandler for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.driver.quit_requested = true;
+                let allow_close = self
+                    .overlay
+                    .as_mut()
+                    .map_or(true, |o| o.on_main_close_requested());
+                if allow_close {
+                    self.driver.quit_requested = true;
+                }
             }
             WindowEvent::Moved(_) => {
                 self.display_dirty = true;
@@ -985,8 +1021,10 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = Vec2::new(position.x as f32, position.y as f32);
                 self.window_state.cursor_position = Some(pos);
-                self.pending_events
-                    .push(PendingWindowEvent::CursorMoved(pos));
+                if self.active_viewport_window.is_none() {
+                    self.pending_events
+                        .push(PendingWindowEvent::CursorMoved(pos));
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.window_state.cursor_position = None;
@@ -996,24 +1034,28 @@ impl ApplicationHandler for App {
                     return;
                 };
                 let pressed = state == ElementState::Pressed;
-                if pressed {
-                    if bit == 0 && self.pressed_mouse_buttons & 1 == 0 {
-                        self.just_pressed_left_mouse = true;
+                if self.active_viewport_window.is_none() || !pressed {
+                    if pressed {
+                        if bit == 0 && self.pressed_mouse_buttons & 1 == 0 {
+                            self.just_pressed_left_mouse = true;
+                        }
+                        self.pressed_mouse_buttons |= 1 << bit;
+                    } else {
+                        self.pressed_mouse_buttons &= !(1 << bit);
                     }
-                    self.pressed_mouse_buttons |= 1 << bit;
-                } else {
-                    self.pressed_mouse_buttons &= !(1 << bit);
+                    self.pending_events
+                        .push(PendingWindowEvent::MouseButton { bit, pressed });
                 }
-                self.pending_events
-                    .push(PendingWindowEvent::MouseButton { bit, pressed });
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (x, y) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x, y),
-                    // Unity reports wheel notches; a notch is ~16 pixels of smooth scrolling.
-                    MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 16.0, p.y as f32 / 16.0),
-                };
-                self.pending_scroll += Vec2::new(x, y);
+                if self.active_viewport_window.is_none() {
+                    let (x, y) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x, y),
+                        // Unity reports wheel notches; a notch is ~16 pixels of smooth scrolling.
+                        MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 16.0, p.y as f32 / 16.0),
+                    };
+                    self.pending_scroll += Vec2::new(x, y);
+                }
             }
             WindowEvent::Ime(ime) => {
                 self.pending_events.push(PendingWindowEvent::Ime(ime));
@@ -1045,8 +1087,13 @@ impl ApplicationHandler for App {
         if self.exiting {
             return;
         }
-        let minimized =
+        let main_minimized =
             self.window_state.physical_width == 0 || self.window_state.physical_height == 0;
+        let all_secondary_minimized = self
+            .secondary_windows
+            .values()
+            .all(|h| h.state.physical_width == 0 || h.state.physical_height == 0);
+        let minimized = main_minimized && all_secondary_minimized;
         let waiting_for_captures = self
             .settings
             .frames
@@ -1073,6 +1120,24 @@ impl ApplicationHandler for App {
 
 impl App {
     fn release_window_resources(&mut self) {
+        // Always drop secondary wgpu surfaces before their winit windows (and before the main
+        // overlay/presenter/window) on the main thread so Vulkan/Metal/EGL teardown is clean.
+        let secondary_hosts: Vec<SecondaryWindowHost> =
+            self.secondary_windows.drain().map(|(_, h)| h).collect();
+        self.secondary_id_to_winit.clear();
+        for host in secondary_hosts {
+            let SecondaryWindowHost {
+                id,
+                window,
+                surface,
+                ..
+            } = host;
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.on_secondary_window_closed(id);
+            }
+            drop(surface);
+            drop(window);
+        }
         if let Some(mut overlay) = self.overlay.take() {
             overlay.shutdown();
         }
@@ -1091,6 +1156,369 @@ impl App {
         }
         self.caches_flushed = true;
         self.window = None;
+    }
+
+    fn sync_overlay_monitors(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        self.monitors_scratch.clear();
+        for monitor in event_loop.available_monitors() {
+            let pos = monitor.position();
+            let size = monitor.size();
+            let scale = monitor.scale_factor();
+            let scale_millis = if scale.is_finite() && scale > 0.0 {
+                (scale * 1000.0).round().clamp(500.0, 8000.0) as u32
+            } else {
+                1000
+            };
+            self.monitors_scratch.push(overlay::MonitorWorkArea {
+                name: monitor.name(),
+                position_px: (pos.x, pos.y),
+                size_px: (size.width, size.height),
+                scale_factor_millis: scale_millis,
+            });
+        }
+        overlay.update_monitors(&self.monitors_scratch);
+    }
+
+    fn secondary_geometry(
+        id: overlay::SecondaryWindowId,
+        window: &Window,
+    ) -> overlay::SecondaryWindowGeometry {
+        let inner = window.inner_size();
+        let outer = window.outer_position().ok().map(|p| (p.x, p.y));
+        let monitor_name = window.current_monitor().and_then(|m| m.name());
+        overlay::SecondaryWindowGeometry {
+            id,
+            outer_position_px: outer,
+            inner_size_px: (inner.width, inner.height),
+            maximized: window.is_maximized(),
+            monitor_name,
+        }
+    }
+
+    fn open_secondary_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        spec: overlay::SecondaryWindowSpec,
+    ) {
+        if self.secondary_id_to_winit.contains_key(&spec.id) {
+            return;
+        }
+        let Some(presenter) = self.presenter.as_ref() else {
+            return;
+        };
+        let requested_w = spec.inner_size_px.0.max(200);
+        let requested_h = spec.inner_size_px.1.max(150);
+        let transparent =
+            render::device::backends(unbound_runtime::graphics_device::get()) == wgpu::Backends::GL;
+        let mut attrs = Window::default_attributes()
+            .with_title(spec.title.as_str())
+            .with_inner_size(PhysicalSize::new(requested_w, requested_h))
+            .with_min_inner_size(LogicalSize::new(200.0, 150.0))
+            .with_resizable(true)
+            .with_transparent(transparent)
+            .with_maximized(spec.maximized);
+        if !spec.maximized
+            && let Some((x, y)) = spec.outer_position_px
+        {
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                tracing::error!(
+                    id = spec.id.0,
+                    title = %spec.title,
+                    "failed to create secondary Editor OS window: {err}"
+                );
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_secondary_window_closed(spec.id);
+                }
+                return;
+            }
+        };
+        let size = window.inner_size();
+        let width = if size.width > 0 {
+            size.width
+        } else {
+            requested_w
+        };
+        let height = if size.height > 0 {
+            size.height
+        } else {
+            requested_h
+        };
+        let surface = match presenter.create_secondary_surface(
+            &self.resources.instance,
+            window.clone(),
+            (width, height),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(
+                    id = spec.id.0,
+                    "failed to create wgpu surface for secondary Editor OS window: {err:#}"
+                );
+                drop(window);
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_secondary_window_closed(spec.id);
+                }
+                return;
+            }
+        };
+        let overlay_format = surface.overlay_format();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.on_secondary_window_opened(
+                spec.id,
+                &window,
+                presenter.device(),
+                presenter.queue(),
+                overlay_format,
+            );
+            overlay.on_secondary_window_geometry(Self::secondary_geometry(spec.id, &window));
+        }
+        let winit_id = window.id();
+        let mut state = WindowState::new(width, height, window.scale_factor());
+        state.present_mode = self.window_state.present_mode;
+        self.secondary_id_to_winit.insert(spec.id, winit_id);
+        self.secondary_windows.insert(
+            winit_id,
+            SecondaryWindowHost {
+                id: spec.id,
+                window,
+                state,
+                surface,
+                screenshot_saved: false,
+            },
+        );
+    }
+
+    fn close_secondary_window(&mut self, id: overlay::SecondaryWindowId) {
+        let Some(winit_id) = self.secondary_id_to_winit.remove(&id) else {
+            return;
+        };
+        if self.active_viewport_window == Some(id) {
+            self.active_viewport_window = None;
+        }
+        if self.cursor_lock_window == Some(id) {
+            self.cursor_lock_window = None;
+        }
+        if let Some(host) = self.secondary_windows.remove(&winit_id) {
+            let SecondaryWindowHost {
+                window,
+                mut state,
+                surface,
+                ..
+            } = host;
+            if state.grab_mode != CursorGrabMode::None {
+                set_grab_mode(&window, &mut state, CursorGrabMode::None);
+                set_cursor_visible(&window, &mut state, true);
+            }
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.on_secondary_window_closed(id);
+            }
+            drop(surface);
+            drop(window);
+        }
+        if let Some(main_win) = self.window.as_ref() {
+            main_win.focus_window();
+        }
+    }
+
+    fn process_overlay_window_commands(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        self.window_commands_scratch.clear();
+        overlay.drain_window_commands(&mut self.window_commands_scratch);
+        if self.window_commands_scratch.is_empty() {
+            return;
+        }
+        let mut commands = std::mem::take(&mut self.window_commands_scratch);
+        for cmd in commands.drain(..) {
+            match cmd {
+                overlay::SecondaryWindowCommand::Open(spec) => {
+                    self.open_secondary_window(event_loop, spec);
+                }
+                overlay::SecondaryWindowCommand::Close(id) => {
+                    self.close_secondary_window(id);
+                }
+                overlay::SecondaryWindowCommand::Focus(id) => {
+                    if let Some(&winit_id) = self.secondary_id_to_winit.get(&id)
+                        && let Some(host) = self.secondary_windows.get(&winit_id)
+                    {
+                        host.window.focus_window();
+                    }
+                }
+                overlay::SecondaryWindowCommand::SetTitle { id, title } => {
+                    if let Some(&winit_id) = self.secondary_id_to_winit.get(&id)
+                        && let Some(host) = self.secondary_windows.get(&winit_id)
+                    {
+                        host.window.set_title(&title);
+                    }
+                }
+            }
+        }
+        self.window_commands_scratch = commands;
+    }
+
+    fn handle_secondary_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
+        let Some((sec_id, sec_window)) = self
+            .secondary_windows
+            .get(&window_id)
+            .map(|h| (h.id, h.window.clone()))
+        else {
+            return;
+        };
+        if let Some(overlay) = self.overlay.as_mut() {
+            let _ = overlay.on_secondary_window_event(sec_id, &sec_window, &event);
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                let allow_close = self
+                    .overlay
+                    .as_mut()
+                    .map_or(true, |o| o.on_secondary_window_close_requested(sec_id));
+                if allow_close {
+                    self.close_secondary_window(sec_id);
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_secondary_window_geometry(Self::secondary_geometry(
+                        sec_id,
+                        &sec_window,
+                    ));
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(host) = self.secondary_windows.get_mut(&window_id) {
+                    host.state.physical_width = size.width;
+                    host.state.physical_height = size.height;
+                    host.surface.resize(size.width, size.height);
+                }
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_secondary_window_geometry(Self::secondary_geometry(
+                        sec_id,
+                        &sec_window,
+                    ));
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(host) = self.secondary_windows.get_mut(&window_id)
+                    && scale_factor.is_finite()
+                    && scale_factor > 0.0
+                {
+                    host.state.base_scale_factor = scale_factor;
+                }
+                if let Some(overlay) = self.overlay.as_mut() {
+                    overlay.on_secondary_window_geometry(Self::secondary_geometry(
+                        sec_id,
+                        &sec_window,
+                    ));
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(host) = self.secondary_windows.get_mut(&window_id) {
+                    host.state.focused = focused;
+                }
+                if !focused {
+                    self.pending_modifiers = None;
+                    for (key_code, logical_key) in self.pressed_keys.drain() {
+                        self.pending_events.push(PendingWindowEvent::KeyboardInput {
+                            key_code: Some(key_code),
+                            logical_key,
+                            pressed: false,
+                            text: None,
+                        });
+                    }
+                    self.pending_events.push(PendingWindowEvent::FocusLost);
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(host) = self.secondary_windows.get_mut(&window_id) {
+                    host.surface.on_occluded(occluded);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let pressed = event.state == ElementState::Pressed;
+                let key_code = match event.physical_key {
+                    PhysicalKey::Code(code) => Some(code),
+                    PhysicalKey::Unidentified(_) => None,
+                };
+                if let Some(code) = key_code {
+                    if pressed {
+                        if code == KeyCode::Escape && !self.pressed_keys.contains_key(&code) {
+                            self.just_pressed_escape = true;
+                        }
+                        self.pressed_keys.insert(code, event.logical_key.clone());
+                    } else {
+                        self.pressed_keys.remove(&code);
+                    }
+                }
+                self.pending_events.push(PendingWindowEvent::KeyboardInput {
+                    key_code,
+                    logical_key: event.logical_key,
+                    pressed,
+                    text: event.text.map(|t| t.to_string()),
+                });
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.pending_modifiers = Some(mods);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = Vec2::new(position.x as f32, position.y as f32);
+                if let Some(host) = self.secondary_windows.get_mut(&window_id) {
+                    host.state.cursor_position = Some(pos);
+                }
+                if self.active_viewport_window == Some(sec_id) {
+                    self.pending_events
+                        .push(PendingWindowEvent::CursorMoved(pos));
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(host) = self.secondary_windows.get_mut(&window_id) {
+                    host.state.cursor_position = None;
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(bit) = MOUSE_BUTTONS.iter().position(|b| *b == button) else {
+                    return;
+                };
+                let pressed = state == ElementState::Pressed;
+                if self.active_viewport_window == Some(sec_id) || !pressed {
+                    if pressed {
+                        if bit == 0 && self.pressed_mouse_buttons & 1 == 0 {
+                            self.just_pressed_left_mouse = true;
+                        }
+                        self.pressed_mouse_buttons |= 1 << bit;
+                    } else {
+                        self.pressed_mouse_buttons &= !(1 << bit);
+                    }
+                    self.pending_events
+                        .push(PendingWindowEvent::MouseButton { bit, pressed });
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.active_viewport_window == Some(sec_id) {
+                    let (x, y) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x, y),
+                        MouseScrollDelta::PixelDelta(p) => (p.x as f32 / 16.0, p.y as f32 / 16.0),
+                    };
+                    self.pending_scroll += Vec2::new(x, y);
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                self.pending_events.push(PendingWindowEvent::Ime(ime));
+            }
+            _ => {}
+        }
     }
 
     fn exit_app(&mut self, event_loop: &ActiveEventLoop) {
@@ -1175,7 +1603,11 @@ impl App {
 
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         self.reconcile_pending_modifiers();
+        if self.display_dirty {
+            self.sync_overlay_monitors(event_loop);
+        }
         self.publish_display(event_loop);
+        self.process_overlay_window_commands(event_loop);
         let should_exit = self.drive(event_loop);
         let minimized =
             self.window_state.physical_width == 0 || self.window_state.physical_height == 0;
@@ -1194,7 +1626,11 @@ impl App {
                 } else {
                     None
                 };
-                let cursor_locked = self.window_state.grab_mode == CursorGrabMode::Locked
+                let cursor_locked = (self.window_state.grab_mode == CursorGrabMode::Locked
+                    || self
+                        .secondary_windows
+                        .values()
+                        .any(|h| h.state.grab_mode == CursorGrabMode::Locked))
                     && !self.driver.cursor_released;
                 presenter.present_with_overlay(
                     window,
@@ -1216,6 +1652,62 @@ impl App {
             } else {
                 presenter.present(window, minimized);
             }
+        }
+        // Apply any secondary OS window open/close/title commands emitted during the main pass
+        // before presenting secondary windows so newly popped-out windows render immediately.
+        self.process_overlay_window_commands(event_loop);
+        if !self.secondary_windows.is_empty() && self.presenter.is_some() && self.overlay.is_some()
+        {
+            let cursor_locked = (self.window_state.grab_mode == CursorGrabMode::Locked
+                || self
+                    .secondary_windows
+                    .values()
+                    .any(|h| h.state.grab_mode == CursorGrabMode::Locked))
+                && !self.driver.cursor_released;
+            let main_present_mode = self.window_state.present_mode;
+            let main_thread_ms = self.settings.last_main_thread_ms;
+            self.secondary_winit_ids_scratch.clear();
+            self.secondary_winit_ids_scratch
+                .extend(self.secondary_windows.keys().copied());
+            self.secondary_winit_ids_scratch
+                .sort_by_key(|wid| self.secondary_windows.get(wid).map_or(u64::MAX, |h| h.id.0));
+            let mut ids = std::mem::take(&mut self.secondary_winit_ids_scratch);
+            for winit_id in ids.drain(..) {
+                let Some(host) = self.secondary_windows.get_mut(&winit_id) else {
+                    continue;
+                };
+                let (Some(presenter), Some(overlay)) =
+                    (self.presenter.as_mut(), self.overlay.as_mut())
+                else {
+                    break;
+                };
+                presenter.set_secondary_present_mode(&mut host.surface, main_present_mode);
+                let sec_minimized =
+                    host.state.physical_width == 0 || host.state.physical_height == 0;
+                let sec_capture_path = if frozen
+                    && !host.screenshot_saved
+                    && let Some(dir) = self.secondary_screenshot_dir.as_ref()
+                {
+                    Some(dir.join(format!("secondary-{}.png", host.id.0)))
+                } else {
+                    None
+                };
+                presenter.present_secondary_with_overlay(
+                    host.id,
+                    &host.window,
+                    &mut host.surface,
+                    sec_minimized,
+                    overlay.as_mut(),
+                    sec_capture_path.as_deref(),
+                    main_thread_ms,
+                    cursor_locked,
+                );
+                if sec_capture_path.is_some() {
+                    host.screenshot_saved = true;
+                }
+            }
+            self.secondary_winit_ids_scratch = ids;
+            self.process_overlay_window_commands(event_loop);
         }
         if should_exit || self.is_run_finished() {
             self.exit_app(event_loop);
@@ -1664,11 +2156,16 @@ impl App {
         let mut pass_pointer_for_overlay = true;
         let mut scene_view_input_for_overlay = false;
         let mut overlay_vsync: Option<bool> = None;
-        let overlay_cursor_locked =
-            self.window_state.grab_mode == CursorGrabMode::Locked && !self.driver.cursor_released;
+        let any_window_cursor_locked = self.window_state.grab_mode == CursorGrabMode::Locked
+            || self
+                .secondary_windows
+                .values()
+                .any(|h| h.state.grab_mode == CursorGrabMode::Locked);
+        let overlay_cursor_locked = any_window_cursor_locked && !self.driver.cursor_released;
 
         if let Some(overlay) = self.overlay.as_mut() {
             let routing = overlay.viewport_routing(&window);
+            self.active_viewport_window = routing.viewport_window;
             overlay_vsync = routing.vsync_override;
             scene_view_input_for_overlay = routing.scene_view_input && !overlay_cursor_locked;
             if routing.quit_requested {
@@ -1678,15 +2175,23 @@ impl App {
                 screen_width = routing.viewport_size_px.0 as i32;
                 screen_height = routing.viewport_size_px.1 as i32;
             }
+            let active_mouse = if let Some(sec_id) = routing.viewport_window
+                && let Some(&winit_id) = self.secondary_id_to_winit.get(&sec_id)
+                && let Some(host) = self.secondary_windows.get(&winit_id)
+            {
+                host.state.cursor_position.unwrap_or(self.driver.mouse)
+            } else {
+                self.driver.mouse
+            };
             pass_pointer_for_overlay = routing.pass_pointer_to_engine || overlay_cursor_locked;
             if pass_pointer_for_overlay {
                 if let Some([vx, vy, vw, vh]) = routing.viewport_rect_px {
                     let sx = screen_width.max(1) as f32 / vw.max(1.0);
                     let sy = screen_height.max(1) as f32 / vh.max(1.0);
                     eff_mouse_x =
-                        ((self.driver.mouse.x - vx) * sx).clamp(0.0, screen_width.max(1) as f32);
+                        ((active_mouse.x - vx) * sx).clamp(0.0, screen_width.max(1) as f32);
                     eff_mouse_y =
-                        ((self.driver.mouse.y - vy) * sy).clamp(0.0, screen_height.max(1) as f32);
+                        ((active_mouse.y - vy) * sy).clamp(0.0, screen_height.max(1) as f32);
                 }
             } else {
                 eff_mouse_buttons = 0;
@@ -1747,8 +2252,13 @@ impl App {
             scroll_x: eff_scroll_x,
             scroll_y: eff_scroll_y,
             mouse_buttons: eff_mouse_buttons,
-            // A game played from a browser has the focus there.
-            focused: i32::from(self.window_state.focused || watched),
+            // A game played from a browser has the focus there; in multi-window Editor mode, any
+            // focused Editor OS window keeps the session focused.
+            focused: i32::from(
+                self.window_state.focused
+                    || self.secondary_windows.values().any(|h| h.state.focused)
+                    || watched,
+            ),
             keys: eff_keys_ptr,
             text: eff_text_ptr,
             text_length: eff_text_len,
@@ -1795,18 +2305,54 @@ impl App {
             }
         }
 
-        // Apply cursor lock/visibility/image and warps.
+        // Apply cursor lock/visibility/image and warps on the window hosting the active viewport
+        // (main Editor window or popped-out Game/Scene secondary OS window).
+        let desired_cursor_target = self
+            .active_viewport_window
+            .filter(|id| self.secondary_id_to_winit.contains_key(id));
+        if self.cursor_lock_window != desired_cursor_target {
+            if let Some(prev_sec_id) = self.cursor_lock_window
+                && let Some(&prev_wid) = self.secondary_id_to_winit.get(&prev_sec_id)
+                && let Some(prev_host) = self.secondary_windows.get_mut(&prev_wid)
+                && prev_host.state.grab_mode != CursorGrabMode::None
+            {
+                set_grab_mode(
+                    &prev_host.window,
+                    &mut prev_host.state,
+                    CursorGrabMode::None,
+                );
+                set_cursor_visible(&prev_host.window, &mut prev_host.state, true);
+            } else if self.cursor_lock_window.is_none()
+                && self.window_state.grab_mode != CursorGrabMode::None
+            {
+                set_grab_mode(&window, &mut self.window_state, CursorGrabMode::None);
+                set_cursor_visible(&window, &mut self.window_state, true);
+            }
+            self.cursor_lock_window = desired_cursor_target;
+        }
+        let cursor_target_winit = desired_cursor_target
+            .and_then(|id| self.secondary_id_to_winit.get(&id).copied())
+            .filter(|wid| self.secondary_windows.contains_key(wid));
+        let (cursor_window, cursor_window_state): (Arc<Window>, &mut WindowState) =
+            if let Some(wid) = cursor_target_winit {
+                let host = self.secondary_windows.get_mut(&wid).expect("checked above");
+                (host.window.clone(), &mut host.state)
+            } else {
+                (window.clone(), &mut self.window_state)
+            };
+        let cursor_pointer_window = host_pointer::PointerWindow::of(&cursor_window);
+
         if let Some(mut cursor) = unbound_runtime::cursor::changed(&mut self.driver.cursor_seen) {
             let warp = cursor.warp.take();
-            let was_locked = self.window_state.grab_mode == CursorGrabMode::Locked;
+            let was_locked = cursor_window_state.grab_mode == CursorGrabMode::Locked;
             // A warp alone leaves the applied lock, visibility and image (and a pointer Escape
             // gave back) as they are.
             if warp.is_none() || self.driver.cursor.as_ref() != Some(&cursor) {
                 apply_cursor(
-                    &window,
+                    &cursor_window,
                     event_loop,
                     &cursor,
-                    &mut self.window_state,
+                    cursor_window_state,
                     self.driver.mac_warp_measured,
                     linux_x11_measured,
                     &mut self.driver.cursor_images,
@@ -1814,7 +2360,7 @@ impl App {
                 self.driver.cursor_released = false;
             }
             self.driver.cursor = Some(cursor);
-            let locked = self.window_state.grab_mode == CursorGrabMode::Locked;
+            let locked = cursor_window_state.grab_mode == CursorGrabMode::Locked;
             if !locked {
                 self.driver.pending_locked_warp_jump = None;
                 self.driver.linux_locked_engaged = false;
@@ -1824,13 +2370,13 @@ impl App {
             }
             if let Some(warp) = warp {
                 let size = (
-                    self.window_state.physical_width(),
-                    self.window_state.physical_height(),
+                    cursor_window_state.physical_width(),
+                    cursor_window_state.physical_height(),
                 );
                 match warp_cursor(
-                    &window,
-                    &mut self.window_state,
-                    pointer_window,
+                    &cursor_window,
+                    cursor_window_state,
+                    cursor_pointer_window,
                     warp,
                     self.driver.mac_warp_measured,
                     self.driver.linux_warp_measured,
@@ -1873,7 +2419,7 @@ impl App {
                     WarpAction::LinuxDeferUnlock(deferred) => {
                         // Ensure winit's X11 connection has completed `XUngrabPointer` on the
                         // server before warping over our separate X11 connection.
-                        let _ = window.inner_position();
+                        let _ = cursor_window.inner_position();
                         let _ = host_pointer::x11_warp(
                             deferred.window,
                             deferred.x,
@@ -1886,10 +2432,12 @@ impl App {
                 }
             } else if linux_x11_measured && locked && !was_locked {
                 let size = (
-                    self.window_state.physical_width(),
-                    self.window_state.physical_height(),
+                    cursor_window_state.physical_width(),
+                    cursor_window_state.physical_height(),
                 );
-                if let Some((ax, ay)) = host_pointer::x11_recenter(pointer_window, size.0, size.1) {
+                if let Some((ax, ay)) =
+                    host_pointer::x11_recenter(cursor_pointer_window, size.0, size.1)
+                {
                     self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
                 }
                 self.driver.linux_locked_engaged = true;
@@ -1901,8 +2449,8 @@ impl App {
             // Escape gives the pointer back, a click in the window takes it again (the Editor's
             // game view does so).
             if !self.driver.cursor_released && just_pressed_escape {
-                set_grab_mode(&window, &mut self.window_state, CursorGrabMode::None);
-                set_cursor_visible(&window, &mut self.window_state, true);
+                set_grab_mode(&cursor_window, cursor_window_state, CursorGrabMode::None);
+                set_cursor_visible(&cursor_window, cursor_window_state, true);
                 self.driver.cursor_released = true;
                 self.driver.pending_locked_warp_jump = None;
                 self.driver.linux_locked_engaged = false;
@@ -1918,20 +2466,20 @@ impl App {
                     self.driver.mac_warp_measured,
                     linux_x11_measured,
                 );
-                set_grab_mode(&window, &mut self.window_state, mode);
+                set_grab_mode(&cursor_window, cursor_window_state, mode);
                 set_cursor_visible(
-                    &window,
-                    &mut self.window_state,
+                    &cursor_window,
+                    cursor_window_state,
                     cursor_visible(cursor, linux_x11_measured),
                 );
                 self.driver.cursor_released = false;
-                if linux_x11_measured && self.window_state.grab_mode == CursorGrabMode::Locked {
+                if linux_x11_measured && cursor_window_state.grab_mode == CursorGrabMode::Locked {
                     let size = (
-                        self.window_state.physical_width(),
-                        self.window_state.physical_height(),
+                        cursor_window_state.physical_width(),
+                        cursor_window_state.physical_height(),
                     );
                     if let Some((ax, ay)) =
-                        host_pointer::x11_recenter(pointer_window, size.0, size.1)
+                        host_pointer::x11_recenter(cursor_pointer_window, size.0, size.1)
                     {
                         self.driver.linux_locked_anchor = Some(Vec2::new(ax as f32, ay as f32));
                     }
