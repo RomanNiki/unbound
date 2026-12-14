@@ -1613,6 +1613,13 @@ fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
 /// omitted by binary TypeTree serialization.
 fn inline_sprite(body: &mut Value) {
     let Value::Map(map) = body else { return };
+    if let Some(Value::Scalar(poly)) = get_mut(map, "m_IsPolygon") {
+        if poly == "false" {
+            *poly = "0".into();
+        } else if poly == "true" {
+            *poly = "1".into();
+        }
+    }
     if let Some(Value::Map(rect)) = get_mut(map, "m_Rect") {
         set_if_missing(rect, "serializedVersion", Value::Scalar("2".into()));
     }
@@ -2499,6 +2506,8 @@ mod crc_tests {
         rd.0.push(("m_VertexData".into(), Value::Map(vd)));
 
         let mut body = Map::default();
+        body.0
+            .push(("m_IsPolygon".into(), Value::Scalar("false".into())));
         body.0.push(("m_Rect".into(), Value::Map(rect)));
         body.0
             .push(("m_Bones".into(), Value::Seq(vec![Value::Map(bone)])));
@@ -2510,6 +2519,7 @@ mod crc_tests {
         let Value::Map(m) = &val else {
             panic!("expected map")
         };
+        assert_eq!(m.get("m_IsPolygon"), Some(&Value::Scalar("0".into())));
         let Value::Map(r) = m.get("m_Rect").unwrap() else {
             panic!()
         };
@@ -2574,5 +2584,14 @@ mod crc_tests {
             vd2.get("_typelessdata"),
             Some(&Value::Scalar("001122334455".into()))
         );
+
+        let mut true_body = Map::default();
+        true_body
+            .0
+            .push(("m_IsPolygon".into(), Value::Scalar("true".into())));
+        let mut true_val = Value::Map(true_body);
+        inline_sprite(&mut true_val);
+        let Value::Map(tm) = &true_val else { panic!() };
+        assert_eq!(tm.get("m_IsPolygon"), Some(&Value::Scalar("1".into())));
     }
 }
