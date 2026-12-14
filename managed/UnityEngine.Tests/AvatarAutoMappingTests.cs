@@ -412,5 +412,127 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(root);
             }
         }
+
+        [Fact]
+        public void CopyFromOtherClipUsesInlineClipAvatarScaleInsteadOfMismatchedSourceAvatar()
+        {
+            // Target character rig at 6x scale vs animation clip model at 1x scale (CopyFromOther).
+            var targetRoot = BuildStandardHumanHierarchy();
+            targetRoot.name = "TargetRig";
+            var clipRoot = BuildStandardHumanHierarchy();
+            clipRoot.name = "ClipRig";
+            try
+            {
+                foreach (var t in targetRoot.GetComponentsInChildren<Transform>())
+                    if (t != targetRoot.transform) t.localPosition *= 6f;
+
+                var targetAvatar = DeserializeModelHumanoidAvatar(targetRoot, autoGenerate: true);
+                var required = new[]
+                {
+                    "Hips", "Spine", "Head",
+                    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+                    "LeftUpperArm", "LeftLowerArm", "LeftHand",
+                    "RightUpperArm", "RightLowerArm", "RightHand",
+                };
+                try
+                {
+                    Assert.True(targetAvatar.isHuman);
+                    float targetHipsY = targetRoot.transform.Find("Hips").localPosition.y;
+                    float clipHipsY = clipRoot.transform.Find("Hips").localPosition.y;
+                    Assert.True(Mathf.Abs(targetHipsY / clipHipsY - 6f) < 1e-4f);
+
+                    string BuildClipYaml(bool withInlineClipAvatar, bool invalidInlineAvatar)
+                    {
+                        var sb = new System.Text.StringBuilder();
+                        sb.AppendLine("--- !u!74 &7400000");
+                        sb.AppendLine("AnimationClip:");
+                        sb.AppendLine("  m_Name: Idle");
+                        sb.AppendLine("  m_Legacy: 0");
+                        sb.AppendLine("  m_SampleRate: 30");
+                        sb.AppendLine("  m_PositionCurves:");
+                        sb.AppendLine("  - curve:");
+                        sb.AppendLine("      serializedVersion: 2");
+                        sb.AppendLine("      m_Curve:");
+                        sb.AppendLine("      - serializedVersion: 3");
+                        sb.AppendLine("        time: 0");
+                        sb.AppendLine($"        value: {{x: 0, y: {clipHipsY.ToString(System.Globalization.CultureInfo.InvariantCulture)}, z: 0}}");
+                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("      - serializedVersion: 3");
+                        sb.AppendLine("        time: 0.5");
+                        sb.AppendLine($"        value: {{x: 0, y: {clipHipsY.ToString(System.Globalization.CultureInfo.InvariantCulture)}, z: 0}}");
+                        sb.AppendLine("        inSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("        outSlope: {x: 0, y: 0, z: 0}");
+                        sb.AppendLine("    path: Hips");
+                        sb.AppendLine("  m_UnboundHumanAvatar: {fileID: 9000000}");
+                        if (withInlineClipAvatar)
+                        {
+                            sb.AppendLine("  m_UnboundClipAvatar:");
+                            sb.AppendLine("    m_Name: ClipRigAvatar");
+                            sb.AppendLine("    m_UnboundRoot: {fileID: 200}");
+                            sb.AppendLine("    m_UnboundAutoGenerateAvatarMapping: 0");
+                            sb.AppendLine("    m_UnboundHumanDescription:");
+                            sb.AppendLine("      human:");
+                            if (invalidInlineAvatar)
+                            {
+                                sb.AppendLine("      - boneName: MissingBone");
+                                sb.AppendLine("        humanName: Hips");
+                            }
+                            else
+                            {
+                                foreach (var b in required)
+                                {
+                                    sb.AppendLine($"      - boneName: {b}");
+                                    sb.AppendLine($"        humanName: {b}");
+                                }
+                            }
+                            sb.AppendLine("      skeleton: []");
+                        }
+                        return sb.ToString();
+                    }
+
+                    var resolver = new TestResolver();
+                    resolver.Add(9000000, targetAvatar);
+                    resolver.Add(200, clipRoot);
+
+                    // 1) With inline clip avatar: RootT.y is normalized against ClipRig's 1x HumanScale (~1.0),
+                    // NOT collapsed by TargetRig's 6x HumanScale (~0.21).
+                    var clipWithInline = new AnimationClip();
+                    clipWithInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(true, false)).Single().Body, resolver);
+                    var values = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                    clipWithInline.SampleHuman(0f, values);
+                    float inlineRootY = values[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+                    Assert.True(Mathf.Abs(inlineRootY - 1f) < 0.05f,
+                        $"Expected normalized RootT.y near 1.0 using clip avatar, got {inlineRootY}");
+
+                    // 2) Control without inline clip avatar: falls back to 6x TargetRig source avatar,
+                    // collapsing RootT.y to ~0.21 (proving inline clip avatar changes the result).
+                    var clipWithoutInline = new AnimationClip();
+                    clipWithoutInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(false, false)).Single().Body, resolver);
+                    var valuesNoInline = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                    clipWithoutInline.SampleHuman(0f, valuesNoInline);
+                    float fallbackRootY = valuesNoInline[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1];
+                    Assert.True(fallbackRootY < 0.35f && inlineRootY / fallbackRootY > 3.5f,
+                        $"Expected collapsed RootT.y on 6x source avatar ({fallbackRootY}) vs 1x clip avatar ({inlineRootY})");
+
+                    // 3) Invalid inline clip avatar falls back cleanly to source avatar without breaking conversion.
+                    var clipInvalidInline = new AnimationClip();
+                    clipInvalidInline.ReadSerialized(UnityYaml.Parse(BuildClipYaml(true, true)).Single().Body, resolver);
+                    var valuesInvalid = new float[Unbound.Runtime.Humanoid.HumanClipImport.CurveCount];
+                    clipInvalidInline.SampleHuman(0f, valuesInvalid);
+                    Near.Equal(fallbackRootY, valuesInvalid[Unbound.Runtime.Humanoid.HumanClipImport.RootFirst + 1], 1e-4f);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(targetAvatar);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(targetRoot);
+                Object.DestroyImmediate(clipRoot);
+            }
+        }
     }
 }

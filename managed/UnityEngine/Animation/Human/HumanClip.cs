@@ -12,6 +12,9 @@ namespace UnityEngine
         /// <summary>The avatar a Humanoid model's clip is converted with (its model's, or the one it
         /// copies).</summary>
         internal Avatar m_HumanAvatar { get => m_State.m_HumanAvatar; set => m_State.m_HumanAvatar = value; }
+        /// <summary>Fallback source avatar when a CopyFromOther clip carries an ephemeral clip avatar
+        /// built from its own humanDescription.</summary>
+        internal Avatar m_FallbackHumanAvatar { get => m_State.m_FallbackHumanAvatar; set => m_State.m_FallbackHumanAvatar = value; }
         /// <summary>A model clip's start on its take (seconds; 0 for other clips): its curves' key
         /// times are the take's less this.</summary>
         internal float m_TakeStart { get => m_State.m_TakeStart; set => m_State.m_TakeStart = value; }
@@ -515,10 +518,16 @@ namespace UnityEngine
         // would otherwise be allocated on every call.
         void ConvertHumanCurvesOnce()
         {
-            var constant = m_HumanAvatar.Constant;
+            var avatar = m_HumanAvatar;
+            var constant = avatar.BuildConstant(logError: m_FallbackHumanAvatar == null);
+            if ((constant == null || !constant.IsHuman) && m_FallbackHumanAvatar != null)
+            {
+                avatar = m_FallbackHumanAvatar;
+                constant = avatar.Constant;
+            }
             if (constant == null || !constant.IsHuman)
             {
-                Debug.LogWarning($"AnimationClip '{name}': its avatar '{m_HumanAvatar.name}' is not a valid human; the clip keeps its transform curves");
+                Debug.LogWarning($"AnimationClip '{name}': its avatar '{avatar.name}' is not a valid human; the clip keeps its transform curves");
                 return;
             }
             var skel = constant.AvatarSkeleton;

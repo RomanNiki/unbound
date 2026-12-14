@@ -4294,3 +4294,50 @@ fn legacy_copy_avatar_and_avatar_setup_rules() {
     assert!(generic_copy.avatar.is_none());
     assert!(generic_copy.animator.is_none());
 }
+
+#[test]
+fn copy_from_other_humanoid_retains_normalized_human_description_for_clips() {
+    let src_ref = "{fileID: 9000000, guid: a27eba44c20c79374a4695b6683fbfc6, type: 3}";
+    let fbx = single_keyframe_fbx(0.0, 1.0 / 30.0, 0.0);
+
+    // Populated humanDescription on CopyFromOther (avatarSetup: 2) with clips:
+    // retained and rescaled to this model's meshes.globalScale without emitting Avatar/Animator.
+    let populated_meta = meta(&format!(
+        "ModelImporter:\n  serializedVersion: 22200\n  meshes:\n    globalScale: 2\n  animationType: 3\n  avatarSetup: 2\n  lastHumanDescriptionAvatarSource: {src_ref}\n  humanDescription:\n    human:\n    - boneName: Hips\n      humanName: Hips\n    skeleton:\n    - name: Hips\n      position: {{x: 0, y: 0.5, z: 0}}\n      rotation: {{x: 0, y: 0, z: 0, w: 1}}\n      scale: {{x: 1, y: 1, z: 1}}\n    globalScale: 1\n"
+    ));
+    let populated = ModelImporter::default()
+        .import(Path::new("CopyClipWithHuman.fbx"), &fbx, &populated_meta)
+        .unwrap();
+    assert!(populated.avatar.is_none());
+    assert!(populated.animator.is_none());
+    let hd = populated
+        .human_description
+        .as_ref()
+        .expect("CopyFromOther clip model with human mapping should retain humanDescription");
+    let gs = hd.get("globalScale").and_then(Value::as_f64).unwrap();
+    assert!(
+        (gs - 2.0).abs() < 1e-5,
+        "expected globalScale 2.0, got {gs}"
+    );
+    let hips_y = hd.get("skeleton").unwrap().as_seq().unwrap()[0]
+        .get("position")
+        .unwrap()
+        .get("y")
+        .unwrap()
+        .as_f64()
+        .unwrap();
+    assert!(
+        (hips_y - 1.0).abs() < 1e-5,
+        "expected rescaled Hips.y 1.0, got {hips_y}"
+    );
+
+    // Control: CopyFromOther with empty human mapping does not retain human_description.
+    let empty_meta = meta(&format!(
+        "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 2\n  lastHumanDescriptionAvatarSource: {src_ref}\n  humanDescription:\n    human: []\n    skeleton: []\n    globalScale: 1\n"
+    ));
+    let empty = ModelImporter::default()
+        .import(Path::new("CopyClipEmptyHuman.fbx"), &fbx, &empty_meta)
+        .unwrap();
+    assert!(empty.avatar.is_none());
+    assert!(empty.human_description.is_none());
+}

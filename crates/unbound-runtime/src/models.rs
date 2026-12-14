@@ -216,8 +216,11 @@ fn documents_inner(
         docs.push(doc(MESH, mesh.file_id.id, "Mesh", map(body)));
     }
 
-    // A Humanoid model's clips are muscle clips of its avatar (or the one it copies): they carry
-    // the avatar, through which the managed side turns their transform curves into muscle curves.
+    // A Humanoid model's clips are muscle clips of its avatar: when `avatarSetup == 2`
+    // (CopyFromOther) and the clip model carries its own `humanDescription`, Unity builds an
+    // ephemeral Avatar from the clip model's own hierarchy and normalized `humanDescription`
+    // (at the clip model's own `meshes.globalScale`) without exposing an Avatar sub-asset or
+    // adding a root Animator, falling back to `source_avatar` if absent or invalid.
     let human_avatar = (settings.animation_type == 3)
         .then(|| {
             model.avatar.map(|a| local(a.id)).or_else(|| {
@@ -228,6 +231,10 @@ fn documents_inner(
             })
         })
         .flatten();
+    let clip_avatar = (settings.animation_type == 3
+        && model.avatar.is_none()
+        && model.human_description.is_some())
+    .then(|| map(avatar_body(model, false)));
     for (clip_index, clip) in model.clips.iter().enumerate() {
         let mask = match &clip.mask {
             ClipMask::Asset { guid, .. } => Some(mask_asset(db, path, &clip.name, guid, true)),
@@ -249,11 +256,15 @@ fn documents_inner(
         } else {
             clip_document(clip, mask.as_deref())
         };
-        if let (Some(avatar), false, Value::Map(map)) =
-            (&human_avatar, clip.legacy, &mut document.body)
-        {
-            map.0
-                .push(("m_UnboundHumanAvatar".to_string(), avatar.clone()));
+        if let (false, Value::Map(map)) = (clip.legacy, &mut document.body) {
+            if let Some(avatar) = &human_avatar {
+                map.0
+                    .push(("m_UnboundHumanAvatar".to_string(), avatar.clone()));
+            }
+            if let Some(inline_avatar) = &clip_avatar {
+                map.0
+                    .push(("m_UnboundClipAvatar".to_string(), inline_avatar.clone()));
+            }
         }
         docs.push(document);
     }
@@ -263,33 +274,10 @@ fn documents_inner(
     // model's root and transforms in file order, from which the managed side builds the avatar's
     // skeleton; a humanoid one also carries the meta's human description.
     let avatar = if let Some(own) = model.avatar {
-        let mut body = vec![
-            ("m_Name", scalar(format!("{}Avatar", model.name))),
-            (
-                "m_UnboundRoot",
-                local(model.nodes.first().map_or(0, |n| n.game_object.id)),
-            ),
-            (
-                "m_UnboundSkeletonOrder",
-                Value::Seq(
-                    model
-                        .file_order
-                        .iter()
-                        .filter_map(|&i| model.nodes.get(i as usize))
-                        .map(|n| local(n.transform.id))
-                        .collect(),
-                ),
-            ),
-        ];
-        if let Some(human) = &model.human_description {
-            body.push(("m_UnboundHumanDescription", human.clone()));
-            body.push((
-                "m_UnboundAutoGenerateAvatarMapping",
-                scalar(i32::from(
-                    model.settings.auto_generate_avatar_mapping_if_unspecified,
-                )),
-            ));
-        }
+        let body = avatar_body(
+            model,
+            model.settings.auto_generate_avatar_mapping_if_unspecified,
+        );
         docs.push(doc(AVATAR, own.id, "Avatar", map(body)));
         local(own.id)
     } else {
@@ -490,7 +478,9 @@ fn documents_inner(
                     // tests/projects/humanoid, the model moves with its clip).
                     (
                         "m_ApplyRootMotion",
-                        scalar(model.human_description.is_some() as i32),
+                        scalar(
+                            (model.avatar.is_some() && model.human_description.is_some()) as i32,
+                        ),
                     ),
                 ];
                 // Models containing a SkinnedMeshRenderer default to CullUpdateTransforms (1),
@@ -1045,6 +1035,35 @@ pub fn model_clip_curves_binary(
 /// position, rotation and scale curves per node path, with slopes from the neighbouring keys;
 /// curves of transforms an asset `mask` leaves out are not there. A Humanoid clip keeps every
 /// node's curves for its conversion, and the mask applies to the paths it lists as kept.
+fn avatar_body(model: &ImportedModel, auto_generate: bool) -> Vec<(&'static str, Value)> {
+    let mut body = vec![
+        ("m_Name", scalar(format!("{}Avatar", model.name))),
+        (
+            "m_UnboundRoot",
+            local(model.nodes.first().map_or(0, |n| n.game_object.id)),
+        ),
+        (
+            "m_UnboundSkeletonOrder",
+            Value::Seq(
+                model
+                    .file_order
+                    .iter()
+                    .filter_map(|&i| model.nodes.get(i as usize))
+                    .map(|n| local(n.transform.id))
+                    .collect(),
+            ),
+        ),
+    ];
+    if let Some(human) = &model.human_description {
+        body.push(("m_UnboundHumanDescription", human.clone()));
+        body.push((
+            "m_UnboundAutoGenerateAvatarMapping",
+            scalar(i32::from(auto_generate)),
+        ));
+    }
+    body
+}
+
 fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
     clip_document_inner(clip, mask, None)
 }
@@ -2414,6 +2433,110 @@ mod tests {
         assert_eq!(
             human_avatar.guid.to_string(),
             "a27eba44c20c79374a4695b6683fbfc6"
+        );
+        assert!(
+            clip_doc.body.get("m_UnboundClipAvatar").is_none(),
+            "CopyFromOther without human_description must not emit m_UnboundClipAvatar"
+        );
+    }
+
+    #[test]
+    fn copy_from_other_with_human_description_emits_inline_clip_avatar_without_avatar_subasset() {
+        use unbound_assets::meta::FileIdSource;
+        use unbound_assets::model::{
+            AdditiveReference, ClipMask, ClipSettings, FileId, ImportedModel, ModelClip,
+            ModelSettings,
+        };
+        use unbound_project::AssetDb;
+        use unbound_yaml::Guid;
+
+        let meta_val = unbound_yaml::parse_value(
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 2\n  lastHumanDescriptionAvatarSource: {fileID: 9000000, guid: a27eba44c20c79374a4695b6683fbfc6, type: 3}\n",
+        )
+        .unwrap();
+        let settings = ModelSettings::read(&meta_val);
+        let clip = ModelClip {
+            name: "Walk".to_string(),
+            file_id: FileId {
+                id: 7400000,
+                source: FileIdSource::Fixed,
+            },
+            legacy: false,
+            sample_rate: 30.0,
+            take_start: 0.0,
+            length: 1.0,
+            wrap_mode: 0,
+            loop_time: true,
+            loop_blend: false,
+            cycle_offset: 0.0,
+            curves: Vec::new(),
+            floats: Vec::new(),
+            events: Vec::new(),
+            parameters: Vec::new(),
+            mask: ClipMask::None,
+            additive_reference: AdditiveReference::default(),
+            settings: ClipSettings::default(),
+            preview: false,
+            smooth: true,
+            human_key_reduction: None,
+            human_transforms: None,
+            human_transform_channels: Vec::new(),
+            human_parts_off: 0,
+        };
+        let hd = unbound_yaml::parse_value(
+            "human:\n- boneName: Hips\n  humanName: Hips\nskeleton:\n- name: Hips\n  position: {x: 0, y: 0.35, z: 0}\nglobalScale: 1\n",
+        )
+        .unwrap();
+        let model = ImportedModel {
+            name: "WalkClip".to_string(),
+            settings,
+            nodes: Vec::new(),
+            meshes: Vec::new(),
+            materials: Vec::new(),
+            clips: vec![clip],
+            avatar: None,
+            animator: None,
+            lod_group: None,
+            file_order: Vec::new(),
+            human_description: Some(hd),
+            scale: 1.0,
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        };
+        let guid = Guid::parse("22222222222222222222222222222222").unwrap();
+        let db = AssetDb::default();
+        let docs = super::documents(guid, "Assets/WalkClip.fbx", &model, &db);
+        assert!(
+            !docs.iter().any(|d| d.class_id == super::AVATAR),
+            "CopyFromOther must not expose an Avatar sub-asset"
+        );
+        assert!(
+            !docs.iter().any(|d| d.class_id == super::ANIMATOR),
+            "CopyFromOther must not add a root Animator"
+        );
+        let clip_doc = docs
+            .iter()
+            .find(|d| d.class_id == super::ANIMATION_CLIP)
+            .expect("clip document emitted");
+        assert!(
+            clip_doc.body.get("m_UnboundHumanAvatar").is_some(),
+            "fallback m_UnboundHumanAvatar should still be emitted"
+        );
+        let inline_avatar = clip_doc
+            .body
+            .get("m_UnboundClipAvatar")
+            .expect("CopyFromOther with human_description should emit inline m_UnboundClipAvatar");
+        assert!(inline_avatar.get("m_UnboundHumanDescription").is_some());
+        assert_eq!(
+            inline_avatar
+                .get("m_UnboundAutoGenerateAvatarMapping")
+                .and_then(unbound_yaml::Value::as_i64),
+            Some(0)
         );
     }
 }

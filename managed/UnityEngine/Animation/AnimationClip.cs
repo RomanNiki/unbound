@@ -149,6 +149,7 @@ namespace UnityEngine
             internal int m_StatsVersion = -1;
             internal (int Version, float Start, float Stop)? m_KeptSettingsRange;
             internal Avatar m_HumanAvatar;
+            internal Avatar m_FallbackHumanAvatar;
             internal float m_TakeStart;
             internal bool m_HumanConverted;
             internal Unbound.Runtime.Humanoid.HumanClipMotion m_HumanClipMotion;
@@ -2493,7 +2494,19 @@ namespace Unbound.Runtime
             }
 
             var humanAvatar = body.Ref("m_UnboundHumanAvatar");
-            if (!humanAvatar.IsNull) clip.m_HumanAvatar = resolver.Resolve(humanAvatar, typeof(Avatar)) as Avatar;
+            var sourceAvatar = humanAvatar.IsNull ? null : resolver.Resolve(humanAvatar, typeof(Avatar)) as Avatar;
+            if (body.Get("m_UnboundClipAvatar") is YNode clipAvatarNode)
+            {
+                var clipAvatar = Avatar.Create();
+                clipAvatar.name = clipAvatarNode.Str("m_Name");
+                clipAvatar.ReadSerialized(clipAvatarNode, resolver);
+                clip.m_HumanAvatar = clipAvatar;
+                clip.m_FallbackHumanAvatar = sourceAvatar;
+            }
+            else if (sourceAvatar != null)
+            {
+                clip.m_HumanAvatar = sourceAvatar;
+            }
 
             var muscle = body.Get("m_MuscleClip");
             if (muscle != null && body.Int("m_MuscleClipSize") > 0) PlayerClip.Read(clip, body, muscle, resolver);

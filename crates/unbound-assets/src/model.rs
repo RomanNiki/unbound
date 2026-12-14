@@ -1193,7 +1193,8 @@ impl Importer for ModelImporter {
     // 76: rescale mismatched humanDescription.skeleton positions against meshes.globalScale on import.
     // 77: remove stale humanoid retargeting warning; expand single-key FBX curves to a 1-frame span and match Unity 6000.0.71f1 0-frame take clip handling.
     // 78: upgrade legacy ModelImporter copyAvatar (serializedVersion <= 26) into avatarSetup, apply Humanoid/None/Legacy avatarSetup consistency, and only add root Animator when avatarSetup == 1 (CreateFromThisModel).
-    const VERSION: u32 = 78;
+    // 79: retain normalized humanDescription for CopyFromOther (avatarSetup == 2) humanoid animation clips.
+    const VERSION: u32 = 79;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -1840,7 +1841,14 @@ fn import_with(
     if matches!(settings.animation_type, 2 | 3) && settings.avatar_setup == 1 {
         model.avatar = Some(ids.id(class::AVATAR, ROOT_NODE_NAME, None).into());
     }
-    if settings.animation_type == 3 && model.avatar.is_some() {
+    if settings.animation_type == 3
+        && (model.avatar.is_some()
+            || (settings.avatar_setup == 2
+                && !model.clips.is_empty()
+                && imp
+                    .get("humanDescription")
+                    .is_some_and(has_human_bone_mapping)))
+    {
         let mut hd = imp.get("humanDescription").cloned().unwrap_or(Value::Null);
         normalize_human_description_scale(&mut hd, settings.global_scale);
         model.human_description = Some(hd);
@@ -1877,6 +1885,13 @@ fn import_with(
         );
     }
     Ok(model)
+}
+
+/// Returns whether a `humanDescription` YAML value defines at least one human bone mapping.
+fn has_human_bone_mapping(hd: &Value) -> bool {
+    hd.get("human")
+        .and_then(Value::as_seq)
+        .is_some_and(|bones| !bones.is_empty())
 }
 
 /// Rescales `humanDescription.skeleton[*].position` when `humanDescription.globalScale` disagrees
