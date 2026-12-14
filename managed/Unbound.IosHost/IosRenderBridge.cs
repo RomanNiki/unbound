@@ -49,6 +49,12 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern uint unbound_ios_render_gpu_shader_caps();
 
+        [DllImport("__Internal")]
+        static extern ulong unbound_ios_render_native_texture(ulong texture, int depth);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_render_external_texture(ulong texture, ulong native, ExternalTextureInfo* info, NativeBuffer* outBuf);
+
         [UnmanagedCallersOnly]
         static void SubmitCommandsTrampoline(byte* bytes, long length) =>
             unbound_ios_render_submit_commands(bytes, length);
@@ -100,6 +106,14 @@ namespace Unbound.IosHost
         [UnmanagedCallersOnly]
         static uint GpuShaderCapsTrampoline() => unbound_ios_render_gpu_shader_caps();
 
+        [UnmanagedCallersOnly]
+        static ulong NativeTextureTrampoline(ulong texture, int depth) =>
+            unbound_ios_render_native_texture(texture, depth);
+
+        [UnmanagedCallersOnly]
+        static int ExternalTextureTrampoline(ulong texture, ulong native, ExternalTextureInfo* info, NativeBuffer* outBuf) =>
+            unbound_ios_render_external_texture(texture, native, info, outBuf);
+
         internal static void PopulateApi(ref NativeApi api)
         {
             api.SubmitCommands = &SubmitCommandsTrampoline;
@@ -115,6 +129,8 @@ namespace Unbound.IosHost
             api.ReadTexture = &ReadTextureTrampoline;
             api.ReadBuffer = &ReadBufferTrampoline;
             api.GpuShaderCaps = &GpuShaderCapsTrampoline;
+            api.NativeTexture = &NativeTextureTrampoline;
+            api.ExternalTexture = &ExternalTextureTrampoline;
         }
     }
 }

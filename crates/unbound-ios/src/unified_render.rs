@@ -7,8 +7,26 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static GPU_SHADER_CAPS: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Clone, Default)]
+struct IosGpuIdentity {
+    name: String,
+    vendor: String,
+    version: String,
+    vendor_id: u32,
+    device_id: u32,
+    memory_mb: u32,
+}
+
+static GPU_IDENTITY: OnceLock<Mutex<Option<IosGpuIdentity>>> = OnceLock::new();
+
+fn gpu_identity_slot() -> &'static Mutex<Option<IosGpuIdentity>> {
+    GPU_IDENTITY.get_or_init(|| Mutex::new(None))
+}
+
 use anyhow::Result;
-use unbound_render::protocol::{ImportedTextureInfo, MaterialPacket, MeshPacket, TexturePacket};
+use unbound_render::protocol::{
+    ExternalTextureInfo, ImportedTextureInfo, MaterialPacket, MeshPacket, TexturePacket,
+};
 use unbound_shaders::bundle::{PrecompiledShaderBundle, PrecompiledShaderIndex};
 
 #[cfg(target_os = "ios")]
@@ -192,6 +210,9 @@ pub unsafe fn attach_metal_layer(
 
     crate::metal_plugin::provide_metal_plugin_interfaces();
     let _ = crate::metal_plugin::attach_device(&resources.device, &resources.queue);
+    unbound_render::executor::set_render_buffer_texture_resolver(|handle, which| {
+        backend_arc().render_buffer_texture(handle, which)
+    });
 
     let presenter = SurfacePresenter::new(
         &resources,
@@ -211,6 +232,41 @@ pub unsafe fn attach_metal_layer(
         .unwrap_or_else(|e| e.into_inner())
         .precompiled
         .clone();
+    let adapter_info = resources.adapter.get_info();
+    let gpu_name = if adapter_info.name.is_empty() {
+        "Apple Metal GPU".to_string()
+    } else {
+        adapter_info.name.clone()
+    };
+    let gpu_version = if adapter_info.driver_info.is_empty() {
+        "Metal".to_string()
+    } else {
+        format!("Metal ({})", adapter_info.driver_info)
+    };
+    let memory_mb = {
+        let mut mb = 2048u32;
+        unsafe {
+            if let Some(hal_dev) = resources.device.as_hal::<wgpu::hal::api::Metal>() {
+                use objc2_metal::MTLDevice;
+                let bytes = hal_dev.raw_device().recommendedMaxWorkingSetSize();
+                if bytes > 0 {
+                    mb = ((bytes / (1024 * 1024)) as u64).clamp(256, u32::MAX as u64) as u32;
+                }
+            }
+        }
+        mb
+    };
+    *gpu_identity_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(IosGpuIdentity {
+        name: gpu_name,
+        vendor: "Apple".to_string(),
+        version: gpu_version,
+        vendor_id: adapter_info.vendor,
+        device_id: adapter_info.device,
+        memory_mb,
+    });
+
     let caps = unbound_render::install_unity_renderer(
         &resources,
         &backend,
@@ -284,6 +340,25 @@ pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>>
     if method == "shader-list" {
         let names = precompiled_shader_names();
         return Some(Ok(serde_json::json!(names).to_string()));
+    }
+    if method == "gpu-info" {
+        let info = gpu_identity_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let payload = match info {
+            Some(g) => serde_json::json!({
+                "available": true,
+                "name": g.name,
+                "vendor": g.vendor,
+                "version": g.version,
+                "vendorId": g.vendor_id,
+                "deviceId": g.device_id,
+                "memoryMb": g.memory_mb,
+            }),
+            None => serde_json::json!({ "available": false }),
+        };
+        return Some(Ok(payload.to_string()));
     }
     #[cfg(target_os = "ios")]
     {
@@ -599,4 +674,55 @@ pub unsafe extern "C" fn unbound_ios_render_read_buffer(
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_render_gpu_shader_caps() -> u32 {
     GPU_SHADER_CAPS.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_render_native_texture(texture: u64, depth: i32) -> u64 {
+    #[cfg(target_os = "ios")]
+    {
+        let backend = backend_arc();
+        render_ffi::native_texture(&backend, texture, depth != 0)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (texture, depth);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_render_external_texture(
+    texture: u64,
+    native: u64,
+    info: *const ExternalTextureInfo,
+    out: *mut crate::IosNativeBuffer,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = crate::IosNativeBuffer::empty() };
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let backend = backend_arc();
+        match unsafe { render_ffi::external_texture(&backend, texture, native, info) } {
+            Ok(()) => 0,
+            Err(err) => {
+                if !out.is_null() {
+                    unsafe { *out = crate::IosNativeBuffer::from_vec(err.into_bytes()) };
+                }
+                1
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (texture, native, info);
+        if !out.is_null() {
+            unsafe {
+                *out = crate::IosNativeBuffer::from_vec(
+                    b"external textures are only supported on iOS Metal".to_vec(),
+                );
+            }
+        }
+        1
+    }
 }

@@ -811,5 +811,27 @@ namespace UnityEngine.Tests
                 if (!hadAsm) assemblies.Remove(asm);
             }
         }
+
+        [Fact]
+        public void SetIosGpuPopulatesSystemInfoMetalDeviceIdentity()
+        {
+            var flags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+            var gpuField = typeof(MachineIdentity).GetField("s_AndroidGpu", flags)!;
+            var prev = gpuField.GetValue(null);
+            try
+            {
+                MachineIdentity.SetIosGpu("Apple M4 GPU", "Apple", "Metal", 0x106B, 0x0042, 4096);
+                Assert.Equal("Apple M4 GPU", SystemInfo.graphicsDeviceName);
+                Assert.Equal("Apple", SystemInfo.graphicsDeviceVendor);
+                Assert.Equal("Metal", SystemInfo.graphicsDeviceVersion);
+                Assert.Equal(0x106B, SystemInfo.graphicsDeviceVendorID);
+                Assert.Equal(0x0042, SystemInfo.graphicsDeviceID);
+                Assert.Equal(4096, SystemInfo.graphicsMemorySize);
+            }
+            finally
+            {
+                gpuField.SetValue(null, prev);
+            }
+        }
     }
 }
