@@ -3166,3 +3166,271 @@ fn e015_error_pause_shortcuts_dynamic_menu_and_status_progress() {
     app.layout.apply_preset(crate::layout::LayoutPreset::Tall);
     let _ = stable_frame(&mut app);
 }
+
+fn secondary_input(sec_id: u64, width: f32, height: f32, scale: u32) -> RawInput {
+    let vp_id = EditorApp::secondary_viewport_id(sec_id);
+    let mut raw = RawInput {
+        viewport_id: vp_id,
+        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, height))),
+        time: Some(1.),
+        ..Default::default()
+    };
+    raw.viewports.insert(
+        vp_id,
+        egui::ViewportInfo {
+            parent: Some(egui::ViewportId::ROOT),
+            native_pixels_per_point: Some(scale as f32),
+            ..Default::default()
+        },
+    );
+    raw
+}
+
+fn collect_shape_texts(output: &egui::FullOutput) -> Vec<String> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn multi_window_pop_out_renders_secondary_os_windows_routes_input_and_docks_back() {
+    use unbound_app::overlay::{
+        EditorOverlay, MonitorWorkArea, SecondaryWindowCommand, SecondaryWindowId,
+    };
+
+    let mut app = fixture();
+    app.state.scenes[0].path = "Assets/Scenes/DemoScene.unity".into();
+    let bridge = app.bridge.clone();
+    // Provide a single 1920x1080 monitor so saved off-screen Monitor-2 coordinates get clamped.
+    app.update_monitors(&[MonitorWorkArea {
+        name: Some("DP-1".into()),
+        position_px: (0, 0),
+        size_px: (1920, 1080),
+        scale_factor_millis: 1000,
+    }]);
+
+    // Pop out Game (on a disconnected second monitor) and Inspector simultaneously.
+    let offscreen_bounds = crate::layout::SecondaryWindowBounds {
+        x: Some(2500),
+        y: Some(120),
+        width: 1000,
+        height: 700,
+        maximized: false,
+        monitor_name: Some("DP-2".into()),
+    };
+    let game_id = app
+        .layout
+        .pop_out_tab(&EditorTab::Game, Some(offscreen_bounds))
+        .expect("pop out Game");
+    let insp_id = app
+        .layout
+        .pop_out_tab(&EditorTab::Inspector, None)
+        .expect("pop out Inspector");
+
+    // Reconciler must emit Open for both windows, clamping Game onto DP-1.
+    let mut cmds = Vec::new();
+    app.drain_window_commands(&mut cmds);
+    assert_eq!(cmds.len(), 2);
+    match &cmds[0] {
+        SecondaryWindowCommand::Open(spec) => {
+            assert_eq!(spec.id, SecondaryWindowId(game_id));
+            assert_eq!(spec.title, "Game — Unbound Editor");
+            let (x, y) = spec.outer_position_px.expect("clamped position");
+            assert!((0..1920).contains(&x), "x={x} should be clamped onto DP-1");
+            assert!((0..1080).contains(&y), "y={y} should be clamped onto DP-1");
+        }
+        other => panic!("expected Open for Game, got {other:?}"),
+    }
+    match &cmds[1] {
+        SecondaryWindowCommand::Open(spec) => {
+            assert_eq!(spec.id, SecondaryWindowId(insp_id));
+            assert_eq!(spec.title, "Inspector — Unbound Editor");
+        }
+        other => panic!("expected Open for Inspector, got {other:?}"),
+    }
+
+    // Second drain while pending opens are in flight must emit nothing (no duplicate OS windows).
+    cmds.clear();
+    app.drain_window_commands(&mut cmds);
+    assert!(cmds.is_empty());
+
+    // Render main window at 1x and both popped-out secondary OS windows (Game at 2x HiDPI!).
+    let mut main_out = frame(&mut app, 1);
+    main_out.textures_delta.clear();
+    let mut game_out = app
+        .secondary_ui_frame(game_id, secondary_input(game_id, 800., 600., 2))
+        .expect("Game secondary frame");
+    game_out.textures_delta.clear();
+    let mut insp_out = app
+        .secondary_ui_frame(insp_id, secondary_input(insp_id, 420., 760., 1))
+        .expect("Inspector secondary frame");
+    insp_out.textures_delta.clear();
+
+    let main_texts = collect_shape_texts(&main_out);
+    let game_texts = collect_shape_texts(&game_out);
+    let insp_texts = collect_shape_texts(&insp_out);
+
+    assert!(main_texts.iter().any(|t| t == "Scene"));
+    assert!(main_texts.iter().any(|t| t == "Hierarchy"));
+    assert!(!main_texts.iter().any(|t| t == "CapsuleCollider"));
+    assert!(
+        game_texts.iter().any(|t| t == "Game"),
+        "popped-out Game window should render Game tab header: {game_texts:?}"
+    );
+    assert!(
+        insp_texts.iter().any(|t| t == "Is Trigger"),
+        "popped-out Inspector window should render selected component fields"
+    );
+
+    // Viewport ownership & mixed-DPI routing: Scene belongs to main (1x), Game to secondary (2x).
+    assert_eq!(app.scene_viewport_window, None);
+    assert_eq!(app.game_viewport_window, Some(game_id));
+    assert!((app.game_viewport_ppp - 2.0).abs() < 0.01);
+
+    app.state.status.is_playing = true;
+    app.state.game_viewport_focused = true;
+    app.state.scene_viewport_focused = false;
+    let play_routing = app.compute_viewport_routing(1.0, (1344, 840));
+    assert_eq!(
+        play_routing.viewport_window,
+        Some(SecondaryWindowId(game_id)),
+        "Play Mode routing must target the secondary OS window hosting Game"
+    );
+    assert!(
+        play_routing.viewport_size_px.0 > 1200,
+        "2x HiDPI secondary Game window should compute physical 2x viewport size, got {:?}",
+        play_routing.viewport_size_px
+    );
+    app.state.status.is_playing = false;
+
+    // Keyboard shortcuts (e.g., Ctrl+S Save and E Rotate tool) work when a secondary window has focus!
+    let mut shortcut_raw = secondary_input(insp_id, 420., 760., 1);
+    let mods = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    shortcut_raw.events.push(egui::Event::Key {
+        key: egui::Key::S,
+        physical_key: Some(egui::Key::S),
+        pressed: true,
+        repeat: false,
+        modifiers: mods,
+    });
+    shortcut_raw.events.push(egui::Event::Key {
+        key: egui::Key::E,
+        physical_key: Some(egui::Key::E),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut shortcut_out = app
+        .secondary_ui_frame(insp_id, shortcut_raw)
+        .expect("shortcut secondary frame");
+    shortcut_out.textures_delta.clear();
+    let mut saw_save = false;
+    while let Some(cmd) = bridge.pop_native_command() {
+        if matches!(
+            cmd.command,
+            NativeGuiCommand::SceneSaveAll | NativeGuiCommand::SceneSave { .. }
+        ) {
+            saw_save = true;
+        }
+    }
+    assert!(
+        saw_save,
+        "Ctrl+S pressed while secondary Inspector window is focused must save the scene"
+    );
+    assert_eq!(
+        app.state.active_tool,
+        EditorTool::Rotate,
+        "E pressed while secondary window is focused must switch to Rotate tool"
+    );
+
+    // Dock Game back to main window -> reconciler emits Close for game_id and Game renders in main.
+    assert!(app.layout.dock_back_tab(game_id, &EditorTab::Game));
+    cmds.clear();
+    app.drain_window_commands(&mut cmds);
+    assert!(
+        cmds.contains(&SecondaryWindowCommand::Close(SecondaryWindowId(game_id))),
+        "docking back sole tab must close its secondary OS window, got {cmds:?}"
+    );
+    assert_eq!(app.layout.find_tab_window(&EditorTab::Game), Some(None));
+    let mut docked_out = frame(&mut app, 1);
+    docked_out.textures_delta.clear();
+    assert_eq!(app.game_viewport_window, None);
+}
+
+#[test]
+fn secondary_close_docks_core_tabs_and_main_close_respects_unsaved_changes() {
+    use unbound_app::overlay::{EditorOverlay, SecondaryWindowId};
+
+    let mut app = fixture();
+    app.state.scenes[0].path = "Assets/Scenes/DemoScene.unity".into();
+    let bridge = app.bridge.clone();
+
+    // Pop out Inspector (core) + add Profiler (utility) to the same secondary OS window.
+    let insp_win = app
+        .layout
+        .pop_out_tab(&EditorTab::Inspector, None)
+        .expect("pop out Inspector");
+    app.layout
+        .open_tab_in_secondary(insp_win, EditorTab::Profiler);
+
+    // Pop out a CustomWindow into a second secondary OS window.
+    let custom = EditorTab::CustomWindow {
+        window_id: "win:12:900".into(),
+        title: "Custom Tool".into(),
+    };
+    app.layout.focus_or_open(custom.clone());
+    let custom_win = app
+        .layout
+        .pop_out_tab(&custom, None)
+        .expect("pop out custom");
+
+    // Closing secondary window 1 docks Inspector back into main, closes Profiler, and never quits.
+    assert!(app.on_secondary_window_close_requested(SecondaryWindowId(insp_win)));
+    assert!(!app.state.quit_requested);
+    assert_eq!(
+        app.layout.find_tab_window(&EditorTab::Inspector),
+        Some(None)
+    );
+    assert_eq!(app.layout.find_tab_window(&EditorTab::Profiler), None);
+
+    // Closing secondary window 2 closes the CustomWindow via NativeGuiCommand and never quits.
+    assert!(app.on_secondary_window_close_requested(SecondaryWindowId(custom_win)));
+    assert!(!app.state.quit_requested);
+    let mut saw_custom_close = false;
+    while let Some(cmd) = bridge.pop_native_command() {
+        if matches!(
+            cmd.command,
+            NativeGuiCommand::CustomWindowClose { ref window_id, .. } if window_id == "win:12:900"
+        ) {
+            saw_custom_close = true;
+        }
+    }
+    assert!(
+        saw_custom_close,
+        "closing secondary CustomWindow must send CustomWindowClose"
+    );
+
+    // Closing main window with clean scene proceeds immediately.
+    assert!(app.on_main_close_requested());
+    assert!(!app.state.pending_quit_confirm);
+
+    // Closing main window with a dirty scene intercepts close and opens the Unsaved Changes modal.
+    app.state.scenes[0].is_dirty = true;
+    assert!(!app.on_main_close_requested());
+    assert!(app.state.pending_quit_confirm);
+    let modal_out = stable_frame(&mut app);
+    let modal_texts = collect_shape_texts(&modal_out);
+    assert!(
+        modal_texts.iter().any(|t| t == "Save & Quit"),
+        "dirty main close must show Unsaved Changes confirmation modal, got: {modal_texts:?}"
+    );
+}
