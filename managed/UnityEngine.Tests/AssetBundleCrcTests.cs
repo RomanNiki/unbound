@@ -365,29 +365,54 @@ namespace UnityEngine.Tests
   m_Name: selective
   m_PreloadTable:
   - {fileID: 100}
+  - {fileID: 115}
+  - {fileID: 999, guid: deadbeefdeadbeefdeadbeefdeadbeef, type: 3}
   - {fileID: 200}
+  - {fileID: 300}
+  - {fileID: 400}
+  - {fileID: 401}
+  - {fileID: 501}
   m_Container:
   - first: assets/alpha.txt
     second:
       preloadIndex: 0
-      preloadSize: 1
+      preloadSize: 3
       asset: {fileID: 100}
   - first: assets/beta.txt
     second:
-      preloadIndex: 1
+      preloadIndex: 3
       preloadSize: 1
       asset: {fileID: 200}
   - first: assets/bare.prefab
     second:
-      preloadIndex: 0
-      preloadSize: 0
+      preloadIndex: 4
+      preloadSize: 1
       asset: {fileID: 300}
+  - first: assets/split.prefab
+    second:
+      preloadIndex: 5
+      preloadSize: 2
+      asset: {fileID: 400}
+  - first: assets/orphan.prefab
+    second:
+      preloadIndex: 7
+      preloadSize: 1
+      asset: {fileID: 501}
 "));
+            var scriptDoc = (115, 115L, "MonoScript", TestYaml.DocumentBody("MonoScript:\n  m_Name: FakeScript\n  m_ClassName: MissingType\n  m_Namespace: ''\n  m_AssemblyName: ''\n"));
             var alphaDoc = (49, 100L, "TextAsset", TestYaml.DocumentBody("TextAsset:\n  m_Name: alpha\n  m_Script: hello-alpha\n"));
             var betaDoc = (49, 200L, "TextAsset", TestYaml.DocumentBody("TextAsset:\n  m_Name: beta\n  m_Script: hello-beta\n"));
             var bareGoDoc = (1, 300L, "GameObject", TestYaml.DocumentBody("GameObject:\n  m_Name: bare\n  m_Component:\n  - component: {fileID: 301}\n"));
             var bareTrDoc = (4, 301L, "Transform", TestYaml.DocumentBody("Transform:\n  m_GameObject: {fileID: 300}\n"));
-            var allDocs = new[] { headerDoc, alphaDoc, betaDoc, bareGoDoc, bareTrDoc };
+            // Split parent/child hierarchy: 400/401 lists child Transform 403, which is omitted from subset [400, 401].
+            var parentGoDoc = (1, 400L, "GameObject", TestYaml.DocumentBody("GameObject:\n  m_Name: parent\n  m_Component:\n  - component: {fileID: 401}\n"));
+            var parentTrDoc = (4, 401L, "Transform", TestYaml.DocumentBody("Transform:\n  m_GameObject: {fileID: 400}\n  m_Children:\n  - {fileID: 403}\n"));
+            var childGoDoc = (1, 402L, "GameObject", TestYaml.DocumentBody("GameObject:\n  m_Name: child\n  m_Component:\n  - component: {fileID: 403}\n"));
+            var childTrDoc = (4, 403L, "Transform", TestYaml.DocumentBody("Transform:\n  m_GameObject: {fileID: 402}\n  m_Father: {fileID: 401}\n"));
+            // Orphaned component: Transform 501 whose owner GameObject 500 is omitted from subset [501].
+            var orphanGoDoc = (1, 500L, "GameObject", TestYaml.DocumentBody("GameObject:\n  m_Name: owner\n  m_Component:\n  - component: {fileID: 501}\n"));
+            var orphanTrDoc = (4, 501L, "Transform", TestYaml.DocumentBody("Transform:\n  m_GameObject: {fileID: 500}\n"));
+            var allDocs = new[] { headerDoc, scriptDoc, alphaDoc, betaDoc, bareGoDoc, bareTrDoc, parentGoDoc, parentTrDoc, childGoDoc, childTrDoc, orphanGoDoc, orphanTrDoc };
 
             var requestedKeys = new List<string>();
             s_OpenFiles = new[] { "CAB-selective" };
@@ -395,7 +420,7 @@ namespace UnityEngine.Tests
             {
                 requestedKeys.Add(key);
                 if (key.StartsWith("bundle:header:", StringComparison.Ordinal))
-                    return EncodeUyb1(headerDoc);
+                    return EncodeUyb1(headerDoc, scriptDoc);
                 if (key.StartsWith("bundle:ids:", StringComparison.Ordinal))
                 {
                     int hash = key.LastIndexOf('#');
@@ -413,24 +438,37 @@ namespace UnityEngine.Tests
                 Assert.Single(requestedKeys);
                 Assert.StartsWith("bundle:header:", requestedKeys[0]);
 
-                // Loading alpha selectively requests only id 100.
+                // Loading alpha selectively requests only id 100 (MonoScript 115 from header and
+                // external preload 999 are both skipped).
                 var alpha = bundle.LoadAsset<TextAsset>("assets/alpha.txt");
                 Assert.NotNull(alpha);
                 Assert.Equal("hello-alpha", alpha.text);
                 Assert.Equal(2, requestedKeys.Count);
                 Assert.EndsWith("#100", requestedKeys[1]);
 
-                // Re-loading alpha hits the already-built object with zero additional native calls.
+                // Re-loading alpha (and requesting a non-matching type whose sub-asset loop skips
+                // external preload 999 and MonoScript 115) triggers zero additional native calls.
                 Assert.Same(alpha, bundle.LoadAsset<TextAsset>("assets/alpha.txt"));
+                Assert.Null(bundle.LoadAsset<Sprite>("assets/alpha.txt"));
                 Assert.Equal(2, requestedKeys.Count);
 
-                // Loading bare.prefab (missing its Transform component 301 in subset) falls back to full load
-                // while preserving exact object identity for alpha and attaching the Transform cleanly.
+                // Loading split.prefab (missing child Transform 403 in subset [400, 401]) must bail
+                // out of subset build and fall back to full load so the parent/child hierarchy stays intact.
+                var parent = bundle.LoadAsset<GameObject>("assets/split.prefab");
+                Assert.NotNull(parent);
+                Assert.Equal(1, parent.transform.childCount);
+                Assert.Equal("child", parent.transform.GetChild(0).name);
+                Assert.Same(parent.transform, parent.transform.GetChild(0).parent);
+                Assert.Contains(requestedKeys, k => k.StartsWith($"bundle:{bundle.m_NativeId}/CAB-selective", StringComparison.Ordinal));
+                Assert.Same(alpha, bundle.LoadAsset<TextAsset>("assets/alpha.txt"));
+
+                // Bare prefab and orphan transform also resolved cleanly via the intact full load.
                 var bare = bundle.LoadAsset<GameObject>("assets/bare.prefab");
                 Assert.NotNull(bare);
                 Assert.NotNull(bare.transform);
-                Assert.Contains(requestedKeys, k => k.StartsWith($"bundle:{bundle.m_NativeId}/CAB-selective", StringComparison.Ordinal));
-                Assert.Same(alpha, bundle.LoadAsset<TextAsset>("assets/alpha.txt"));
+                var orphanTr = bundle.LoadAsset<Transform>("assets/orphan.prefab");
+                Assert.NotNull(orphanTr);
+                Assert.Equal("owner", orphanTr.gameObject.name);
 
                 // LoadAllAssets returns the exact same alpha instance and beta without re-loading.
                 var all = bundle.LoadAllAssets();
@@ -440,6 +478,24 @@ namespace UnityEngine.Tests
             finally
             {
                 bundle.Unload(true);
+            }
+
+            // Dedicated control on a fresh bundle: an orphaned component subset (Transform 501 without
+            // owner GameObject 500) bails out of LoadSubset and falls back to full load cleanly.
+            requestedKeys.Clear();
+            var bundle2 = AssetBundle.LoadFromMemory(bytes);
+            Assert.NotNull(bundle2);
+            try
+            {
+                var orphanTr = bundle2.LoadAsset<Transform>("assets/orphan.prefab");
+                Assert.NotNull(orphanTr);
+                Assert.Equal("owner", orphanTr.gameObject.name);
+                Assert.Same(orphanTr, orphanTr.gameObject.transform);
+                Assert.Contains(requestedKeys, k => k.StartsWith($"bundle:{bundle2.m_NativeId}/CAB-selective", StringComparison.Ordinal));
+            }
+            finally
+            {
+                bundle2.Unload(true);
             }
         }
     }

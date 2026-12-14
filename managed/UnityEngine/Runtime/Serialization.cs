@@ -782,12 +782,19 @@ namespace Unbound.Runtime
 
         static Delegate GetFastSetter(SerializedMember member)
         {
-            if (member.FastSetterInitialized) return member.FastSetter;
-            member.FastSetterInitialized = true;
-            if (!RuntimeFeature.IsDynamicCodeSupported) return null;
+            if (System.Threading.Volatile.Read(ref member.FastSetterInitialized)) return member.FastSetter;
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+            {
+                System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
+                return null;
+            }
             var field = member.Field;
             var declaring = field.DeclaringType;
-            if (declaring == null || declaring.IsValueType || field.IsInitOnly || field.IsLiteral) return null;
+            if (declaring == null || declaring.IsValueType || field.IsInitOnly || field.IsLiteral)
+            {
+                System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
+                return null;
+            }
             var fieldType = field.FieldType;
             Type valueParam = member.Shape switch
             {
@@ -809,7 +816,11 @@ namespace Unbound.Runtime
                 Shape.Composite or Shape.GuiStyleState when !fieldType.IsValueType => typeof(object),
                 _ => null,
             };
-            if (valueParam == null) return null;
+            if (valueParam == null)
+            {
+                System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
+                return null;
+            }
             try
             {
                 var dm = new DynamicMethod(
@@ -828,10 +839,12 @@ namespace Unbound.Runtime
                 var del = dm.CreateDelegate(typeof(Action<,>).MakeGenericType(typeof(object), valueParam));
                 if (member.Shape == Shape.Enum) member.FastSetterIsInt32Enum = true;
                 member.FastSetter = del;
+                System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
                 return del;
             }
             catch
             {
+                System.Threading.Volatile.Write(ref member.FastSetterInitialized, true);
                 return null;
             }
         }

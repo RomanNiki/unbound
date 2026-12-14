@@ -51,6 +51,10 @@ namespace Unbound.Runtime
         readonly AssetImporter m_Importer;
         readonly MeasuredSchema m_Schema;
         readonly TypeTreeNode[] m_Tree;
+        YNode m_SettingsSnapshot;
+        string m_UserData;
+        string m_AssetBundleName;
+        string m_AssetBundleVariant;
         YText m_Body;
         /// <summary>A top-level field's group in the section (null: the section itself).</summary>
         readonly Dictionary<string, string> m_Groups = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -60,6 +64,15 @@ namespace Unbound.Runtime
             m_Importer = importer;
             m_Schema = schema;
             m_Tree = schema.Tree;
+            CaptureSnapshot();
+        }
+
+        void CaptureSnapshot()
+        {
+            m_SettingsSnapshot = MetaSettings.Clone(m_Importer.m_Settings);
+            m_UserData = m_Importer.userData ?? "";
+            m_AssetBundleName = m_Importer.assetBundleName ?? "";
+            m_AssetBundleVariant = m_Importer.assetBundleVariant ?? "";
         }
 
         /// <summary>The tree target of an importer whose class's tree is measured (Unity 6000.0's
@@ -103,7 +116,7 @@ namespace Unbound.Runtime
 
         public TypeTreeNode[] Tree => m_Tree;
 
-        public YText Body => m_Body ??= ToTree(m_Importer.m_Settings);
+        public YText Body => m_Body ??= ToTree(m_SettingsSnapshot);
 
         public string RootTypeName => m_Importer.m_SettingsType;
 
@@ -148,6 +161,61 @@ namespace Unbound.Runtime
                     body.Get("m_AssetBundleName")?.ToNode().AsString() ?? m_Importer.assetBundleName,
                     body.Get("m_AssetBundleVariant")?.ToNode().AsString() ?? m_Importer.assetBundleVariant);
             m_Importer.Changed();
+            CaptureSnapshot();
+        }
+
+        /// <summary>Applies only the modified top-level fields from a lazy <see cref="SerializedNode"/>
+        /// root without materializing untouched siblings or invoking native <c>texture-source</c>.</summary>
+        internal void ApplyDirtyFields(List<(int Index, YText Value)> dirtyFields)
+        {
+            var section = MetaSettings.Clone(m_Importer.m_Settings);
+            var rootKeys = m_Schema.RootKeys;
+            string updatedUserData = null;
+            string updatedBundleName = null;
+            string updatedBundleVariant = null;
+            for (int i = 0; i < dirtyFields.Count; i++)
+            {
+                var (ti, value) = dirtyFields[i];
+                if (value == null) continue;
+                var s = m_Tree[ti];
+                bool common = s.Name == "m_UserData" || s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant";
+                string raw = common ? value.ToNode().AsString() : null;
+                if (s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant")
+                {
+                    raw = UnityEditor.AssetImporter.BundleName(raw);
+                    value = Scalar(raw);
+                }
+                if (m_Body != null) m_Body.Set(s.Name, value);
+                if (s.Name == "m_UserData") updatedUserData = raw;
+                else if (s.Name == "m_AssetBundleName") updatedBundleName = raw;
+                else if (s.Name == "m_AssetBundleVariant") updatedBundleVariant = raw;
+                if (section == null || section.Kind != YKind.Map) continue;
+                var key = m_Schema.MetaKeys[ti];
+                var container = section;
+                var existing = section.Get(key);
+                if (existing == null)
+                {
+                    for (int g = 0; g < section.Keys.Length && existing == null; g++)
+                    {
+                        var group = section.Values[g];
+                        if (rootKeys.Contains(section.Keys[g]) || group.Kind != YKind.Map) continue;
+                        existing = group.Get(key);
+                        if (existing != null) container = group;
+                    }
+                }
+                if (!common && existing == null) continue;
+                if (common && existing == null && string.IsNullOrEmpty(raw)) continue;
+                Set(container, key, FromTree(s, value, existing));
+            }
+            m_Importer.m_Settings = section;
+            if (updatedUserData != null)
+                m_Importer.userData = updatedUserData;
+            if (updatedBundleName != null || updatedBundleVariant != null)
+                m_Importer.SetBundleFields(
+                    updatedBundleName ?? m_Importer.assetBundleName,
+                    updatedBundleVariant ?? m_Importer.assetBundleVariant);
+            m_Importer.Changed();
+            CaptureSnapshot();
         }
 
         // ---------------------------------------------------------------- names
@@ -165,21 +233,36 @@ namespace Unbound.Runtime
         internal int IndexOfTopLevel(string name) =>
             m_Schema.IndexByName.TryGetValue(name, out int idx) ? idx : -1;
 
-        /// <summary>Converts a single top-level field from the importer's .meta section to a
+        /// <summary>Converts a single top-level field from the constructor-time .meta snapshot to a
         /// <see cref="YText"/> node on demand without touching unrelated fields or calling native
         /// <c>texture-source</c> unless <c>m_Output</c> itself is requested.</summary>
         internal YText ReadTopLevelYText(int ti)
         {
             var s = m_Tree[ti];
             if (m_Body != null) return m_Body.Get(s.Name);
-            if (s.Name == "m_UserData") return Scalar(m_Importer.userData ?? "");
-            if (s.Name == "m_AssetBundleName") return Scalar(m_Importer.assetBundleName ?? "");
-            if (s.Name == "m_AssetBundleVariant") return Scalar(m_Importer.assetBundleVariant ?? "");
+            var section = m_SettingsSnapshot;
+            var key = m_Schema.MetaKeys[ti];
+            if (s.Name == "m_UserData")
+            {
+                if (section != null && section.Kind == YKind.Map && section.Get(key) != null)
+                    m_FromSection.Add(s.Name);
+                return Scalar(m_UserData);
+            }
+            if (s.Name == "m_AssetBundleName")
+            {
+                if (section != null && section.Kind == YKind.Map && section.Get(key) != null)
+                    m_FromSection.Add(s.Name);
+                return Scalar(m_AssetBundleName);
+            }
+            if (s.Name == "m_AssetBundleVariant")
+            {
+                if (section != null && section.Kind == YKind.Map && section.Get(key) != null)
+                    m_FromSection.Add(s.Name);
+                return Scalar(m_AssetBundleVariant);
+            }
             if (s.Name == "m_Output")
                 return m_Importer is TextureImporter texture && m_Schema.HasOutput ? BuildOutputYText(texture) : null;
-            var section = m_Importer.m_Settings;
             if (section == null || section.Kind != YKind.Map) return null;
-            var key = m_Schema.MetaKeys[ti];
             var value = section.Get(key);
             if (value == null)
             {
@@ -189,9 +272,12 @@ namespace Unbound.Runtime
                     var group = section.Values[i];
                     if (rootKeys.Contains(section.Keys[i]) || group.Kind != YKind.Map) continue;
                     value = group.Get(key);
+                    if (value != null) m_Groups[s.Name] = section.Keys[i];
                 }
             }
-            return value != null ? Node(s, value) : null;
+            if (value == null) return null;
+            m_FromSection.Add(s.Name);
+            return Node(s, value);
         }
 
         static YText BuildOutputYText(TextureImporter texture)
@@ -243,13 +329,13 @@ namespace Unbound.Runtime
                     m_FromSection.Add(s.Name);
                 }
             }
-            // Keep live AssetImporter common properties in sync with the TypeTree representation,
+            // Keep snapshot AssetImporter common properties in sync with the TypeTree representation,
             // even when a minimal .meta section omitted those keys.
             foreach (var s in m_Tree)
             {
-                if (s.Name == "m_UserData") body.Set("m_UserData", Scalar(m_Importer.userData ?? ""));
-                else if (s.Name == "m_AssetBundleName") body.Set("m_AssetBundleName", Scalar(m_Importer.assetBundleName ?? ""));
-                else if (s.Name == "m_AssetBundleVariant") body.Set("m_AssetBundleVariant", Scalar(m_Importer.assetBundleVariant ?? ""));
+                if (s.Name == "m_UserData") body.Set("m_UserData", Scalar(m_UserData));
+                else if (s.Name == "m_AssetBundleName") body.Set("m_AssetBundleName", Scalar(m_AssetBundleName));
+                else if (s.Name == "m_AssetBundleVariant") body.Set("m_AssetBundleVariant", Scalar(m_AssetBundleVariant));
             }
             // The import's output: what the source image is, the size it imported at and the
             // compressed format it chose (the uncompressed format and usage mode are not given:

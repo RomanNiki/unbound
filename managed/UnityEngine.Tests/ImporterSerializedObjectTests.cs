@@ -379,6 +379,7 @@ namespace UnityEngine.Tests
             Assert.True(root.PendingTypeTreeChildren);
             Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
             Assert.Equal(128f, importer.spritePixelsPerUnit);
+            Assert.True(root.PendingTypeTreeChildren);
 
             // Full iteration materializes all remaining top-level fields in schema order.
             var iter = so.GetIterator();
@@ -390,13 +391,36 @@ namespace UnityEngine.Tests
             Assert.Contains("m_SpritePixelsToUnits", topNames);
             Assert.Contains("m_EnableMipMap", topNames);
 
-            // MetaSettings.ToJson ASCII fast path matches System.Text.Json.JsonSerializer byte-for-byte.
+            // Snapshot isolation: direct post-construction mutations on importer stay hidden from
+            // lazy FindProperty until Update() detects the change (bumping objectVersion) and refreshes.
+            var so2 = new SerializedObject(importer);
+            Assert.True(so2.m_UnboundRoot.PendingTypeTreeChildren);
+            uint versionBefore = so2.objectVersion;
+            importer.spritePixelsPerUnit = 64f;
+            importer.userData = "post-mutation";
+            Assert.Equal(128f, so2.FindProperty("m_SpritePixelsToUnits").floatValue);
+            Assert.Equal("", so2.FindProperty("m_UserData").stringValue);
+            Assert.True(so2.m_UnboundRoot.PendingTypeTreeChildren);
+            so2.Update();
+            Assert.NotEqual(versionBefore, so2.objectVersion);
+            Assert.Equal(64f, so2.FindProperty("m_SpritePixelsToUnits").floatValue);
+            Assert.Equal("post-mutation", so2.FindProperty("m_UserData").stringValue);
+
+            // MetaSettings.ToJson ASCII fast path matches System.Text.Json.JsonSerializer byte-for-byte
+            // across all printable ASCII (0x20..0x7E, including backtick) plus control and Unicode strings.
+            for (int ch = 0x20; ch <= 0x7E; ch++)
+            {
+                var single = ((char)ch).ToString();
+                Assert.Equal(
+                    System.Text.Json.JsonSerializer.Serialize(single),
+                    MetaSettings.ToJson(YNode.MakeScalar(single)));
+            }
             var samples = new[]
             {
                 "",
                 "plain_ascii-123.png",
                 "with spaces/and:colons",
-                "quotes\"and\\slash",
+                "quotes\"and\\slash`backtick",
                 "html<tag>&'plus+sign",
                 "ctrl\n\t\r",
                 "unicode-é-日本語",

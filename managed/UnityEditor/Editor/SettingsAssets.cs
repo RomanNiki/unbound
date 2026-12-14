@@ -1410,6 +1410,24 @@ namespace Unbound.Runtime
 
         internal static void Apply(SerializedNode root, ITypeTreeTarget file)
         {
+            if (file is ImporterTypeTree importerTree && root.PendingTypeTreeChildren)
+            {
+                var slots = root.LazyTypeTreeSlots;
+                var dirty = new List<(int Index, YText Value)>();
+                if (slots != null)
+                {
+                    for (int i = 0; i < slots.Length; i++)
+                    {
+                        var child = slots[i];
+                        if (child == null || !child.Dirty || child.Schema == null) continue;
+                        var written = Write(child, child.Extra as YText, 2 + child.Name.Length + 2, 2);
+                        child.Extra = written;
+                        dirty.Add((i, written));
+                    }
+                }
+                importerTree.ApplyDirtyFields(dirty);
+                return;
+            }
             var body = file.Body;
             if (body == null) return;
             if (file is SettingsFile settings && EditorApplication.isPlaying

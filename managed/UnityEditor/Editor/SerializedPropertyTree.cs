@@ -2025,6 +2025,16 @@ namespace Unbound.Runtime
             node.Replaced = false;
             node.EditPath = null;
             if (node.PendingStringChars) return;
+            if (node.PendingTypeTreeChildren)
+            {
+                var slots = node.LazyTypeTreeSlots;
+                if (slots != null)
+                {
+                    for (int i = 0; i < slots.Length; i++)
+                        if (slots[i] != null) ClearDirty(slots[i]);
+                }
+                return;
+            }
             foreach (var child in node.Children) ClearDirty(child);
         }
 

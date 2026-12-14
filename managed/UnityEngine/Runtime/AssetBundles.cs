@@ -290,7 +290,7 @@ namespace UnityEngine
                 if (isScene) continue;
                 var documents = BundleFiles.HeaderDocuments(this, file);
                 BundleFiles.RegisterScripts(file, documents);
-                BundleFiles.Register(this, file);
+                BundleFiles.Register(this, file, documents);
                 foreach (var doc in documents)
                 {
                     if (doc.ClassId != 142) continue;
@@ -400,10 +400,11 @@ namespace UnityEngine
         {
             if (m_AssetFile == null || entry.Asset == 0) return;
             var ids = new List<long>(1 + Math.Max(0, entry.PreloadSize)) { entry.Asset };
+            var seen = new HashSet<long> { entry.Asset };
             for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
             {
                 long id = m_PreloadTable[i];
-                if (id != 0 && (i >= m_PreloadIsLocal.Count || m_PreloadIsLocal[i]) && !ids.Contains(id))
+                if (id != 0 && (i >= m_PreloadIsLocal.Count || m_PreloadIsLocal[i]) && seen.Add(id))
                     ids.Add(id);
             }
             BundleFiles.LoadSubset("bundle:" + m_AssetFile, ids);
@@ -414,14 +415,21 @@ namespace UnityEngine
             CheckName(name);
             if (type == null) throw new NullReferenceException("The input type cannot be null.");
             ThrowIfUnloaded();
+            string fileGuid = m_AssetFile != null ? "bundle:" + m_AssetFile : null;
             foreach (var entry in Lookup(name))
             {
+                if (fileGuid != null && BundleFiles.TryGetLoaded(fileGuid, entry.Asset, out var existing))
+                {
+                    var direct = Typed(existing, type);
+                    if (direct != null) return direct;
+                }
                 PreloadSubset(entry);
                 var found = Typed(Resolve(entry.Asset), type);
                 if (found != null) return found;
                 // A sub-asset of the entry (a texture's sprite).
                 for (int i = entry.PreloadIndex; i < entry.PreloadIndex + entry.PreloadSize && i < m_PreloadTable.Count; i++)
                 {
+                    if (i < m_PreloadIsLocal.Count && !m_PreloadIsLocal[i]) continue;
                     found = Typed(Resolve(m_PreloadTable[i]), type);
                     if (found != null && found.m_Name == Resolve(entry.Asset)?.m_Name) return found;
                 }
@@ -781,6 +789,7 @@ namespace Unbound.Runtime
             internal string File;
             internal List<YDocument> Documents;
             internal LoadedFile Loaded;
+            internal HashSet<long> NonObjectIds;
             internal bool FullyLoaded;
         }
 
@@ -814,6 +823,15 @@ namespace Unbound.Runtime
             {
                 return Documents(bundle, file);
             }
+        }
+
+        internal static bool TryGetLoaded(string guid, long fileId, out UnityEngine.Object obj)
+        {
+            if (fileId != 0 && s_Files.TryGetValue(guid, out var entry) && entry.Loaded != null
+                && entry.Loaded.Objects.TryGetValue(fileId, out obj))
+                return true;
+            obj = null;
+            return false;
         }
 
         /// <summary>The classes the file's MonoScripts name (by assembly, namespace and class).</summary>
@@ -870,8 +888,20 @@ namespace Unbound.Runtime
         internal static void KeepDocuments(UnityEngine.AssetBundle bundle, string file, List<YDocument> documents) =>
             s_Documents[(bundle, file)] = new WeakReference<List<YDocument>>(documents);
 
-        internal static void Register(UnityEngine.AssetBundle bundle, string file) =>
-            s_Files["bundle:" + file] = new Entry { Bundle = bundle, File = file };
+        internal static void Register(UnityEngine.AssetBundle bundle, string file, List<YDocument> headerDocs = null)
+        {
+            HashSet<long> nonObjectIds = null;
+            if (headerDocs != null)
+            {
+                for (int i = 0; i < headerDocs.Count; i++)
+                {
+                    var doc = headerDocs[i];
+                    if (doc.ClassId == 142 || doc.ClassId == 115)
+                        (nonObjectIds ??= new HashSet<long>()).Add(doc.FileId);
+                }
+            }
+            s_Files["bundle:" + file] = new Entry { Bundle = bundle, File = file, NonObjectIds = nonObjectIds };
+        }
 
         static void MergeLoaded(Entry entry, LoadedFile built)
         {
@@ -899,7 +929,9 @@ namespace Unbound.Runtime
             if (s_Documents.TryGetValue((entry.Bundle, entry.File), out var weak) && weak.TryGetTarget(out _)) return;
             var missing = new List<long>(ids.Count);
             foreach (var id in ids)
-                if (id != 0 && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id)))
+                if (id != 0
+                    && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id))
+                    && (entry.NonObjectIds == null || !entry.NonObjectIds.Contains(id)))
                     missing.Add(id);
             if (missing.Count == 0) return;
             List<YDocument> docs;
@@ -917,27 +949,56 @@ namespace Unbound.Runtime
             {
                 return;
             }
-            if (docs.Count == 0) return;
-            // Ensure every GameObject in the subset has all of its local components present (either
-            // already loaded or in this subset); otherwise let the full-file path handle it so
-            // component ownership stays complete.
-            HashSet<long> presentIds = null;
+            if (docs.Count == 0)
+            {
+                var nonObj = entry.NonObjectIds ??= new HashSet<long>();
+                foreach (var id in missing) nonObj.Add(id);
+                return;
+            }
+            // ObjectGraphBuilder attaches components and constructs Transform hierarchies before
+            // MergeLoaded merges entry.Loaded.Objects into file.Objects. Require strict
+            // self-containment within this subset for every GameObject's local components, every
+            // Component's owner GameObject, and every Transform/RectTransform's local parent and
+            // children; otherwise bail out so the full-file path builds the hierarchy intact.
+            var presentIds = new HashSet<long>(docs.Count);
+            for (int i = 0; i < docs.Count; i++) presentIds.Add(docs[i].FileId);
             for (int i = 0; i < docs.Count; i++)
             {
-                if (docs[i].ClassId != EngineTypes.GameObjectId) continue;
-                if (presentIds == null)
+                var doc = docs[i];
+                if (doc.ClassId == EngineTypes.GameObjectId)
                 {
-                    presentIds = new HashSet<long>(docs.Count);
-                    for (int j = 0; j < docs.Count; j++) presentIds.Add(docs[j].FileId);
+                    foreach (var compRef in ObjectGraphBuilder.ComponentReferences(doc.Body))
+                    {
+                        if (!compRef.IsLocal || compRef.FileId == 0) continue;
+                        if (!presentIds.Contains(compRef.FileId)) return;
+                    }
+                    continue;
                 }
-                foreach (var compRef in ObjectGraphBuilder.ComponentReferences(docs[i].Body))
+                var owner = doc.Body.Ref("m_GameObject");
+                if (!owner.IsNull)
                 {
-                    if (!compRef.IsLocal || compRef.FileId == 0) continue;
-                    if (!presentIds.Contains(compRef.FileId) && (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(compRef.FileId)))
-                        return;
+                    if (!owner.IsLocal || !presentIds.Contains(owner.FileId)) return;
+                }
+                if (doc.ClassId == EngineTypes.TransformId || doc.ClassId == EngineTypes.RectTransformId)
+                {
+                    var father = ObjectGraphBuilder.ParentOf(doc.Body);
+                    if (!father.IsNull && father.IsLocal && !presentIds.Contains(father.FileId)) return;
+                    foreach (var childRef in ObjectGraphBuilder.ChildReferences(doc.Body))
+                    {
+                        if (!childRef.IsNull && childRef.IsLocal && !presentIds.Contains(childRef.FileId))
+                            return;
+                    }
                 }
             }
             ObjectGraphBuilder.Build(docs, entry.File, guid, ObjectGraphBuilder.Kind.Bundle, null, f => MergeLoaded(entry, f));
+            // Remember requested IDs that do not produce UnityEngine.Object instances (such as
+            // MonoScript 115, AssetBundle 142, or missing scripts) so repeated LoadAsset calls do
+            // not re-decode them on every invocation.
+            foreach (var id in missing)
+            {
+                if (entry.Loaded == null || !entry.Loaded.Objects.ContainsKey(id))
+                    (entry.NonObjectIds ??= new HashSet<long>()).Add(id);
+            }
         }
 
         /// <summary>An object of a bundle file, its objects made on first use.</summary>
@@ -945,6 +1006,7 @@ namespace Unbound.Runtime
         {
             if (!s_Files.TryGetValue(guid, out var entry)) return null;
             if (entry.Loaded != null && entry.Loaded.Objects.TryGetValue(fileId, out var existing)) return existing;
+            if (entry.NonObjectIds != null && entry.NonObjectIds.Contains(fileId)) return null;
             if (!entry.FullyLoaded)
             {
                 entry.FullyLoaded = true;

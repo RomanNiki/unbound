@@ -275,7 +275,7 @@ namespace Unbound.Runtime
             {
                 char c = s[i];
                 // Match System.Text.Json's default JavaScriptEncoder escaping byte-for-byte.
-                if (c < 0x20 || c > 0x7E || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c == '\'' || c == '+')
+                if (c < 0x20 || c > 0x7E || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c == '\'' || c == '+' || c == '`')
                 {
                     sb.Append(System.Text.Json.JsonSerializer.Serialize(s));
                     return;

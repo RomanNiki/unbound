@@ -734,6 +734,7 @@ impl RuntimeState {
         });
         if prefabs {
             self.loader.invalidate(None);
+            crate::imported_prefabs::forget_preprocessed_prefab(None);
         }
         if shaders_changed {
             self.invalidate_shaders();
@@ -1610,6 +1611,7 @@ fn set_import_settings(s: &RuntimeState, request: &str) -> Result<String> {
         }
     }
     s.loader.invalidate(Some(guid));
+    crate::imported_prefabs::forget_preprocessed_prefab(Some(guid));
     s.scene_prefetch.lock_or_recover().clear(0);
     s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
     Ok("{}".to_string())
@@ -1636,6 +1638,7 @@ fn clear_import_settings(s: &RuntimeState, request: &str) -> Result<String> {
         }
     }
     s.loader.invalidate(Some(guid));
+    crate::imported_prefabs::forget_preprocessed_prefab(Some(guid));
     s.scene_prefetch.lock_or_recover().clear(0);
     s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
     Ok("{}".to_string())
@@ -5092,29 +5095,41 @@ fn prefetch_assets_by_guids_async(s: &'static RuntimeState, raw_guids: Vec<Strin
     if raw_guids.is_empty() {
         return 0;
     }
+    struct AsyncFinishGuard {
+        state: &'static RuntimeState,
+        generation: u64,
+        armed: bool,
+    }
+    impl Drop for AsyncFinishGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.state
+                    .scene_prefetch
+                    .lock_or_recover()
+                    .finish_generation(self.generation);
+            }
+        }
+    }
     let (generation, cancel) = s
         .scene_prefetch
         .lock_or_recover()
         .begin_generation_with_token();
     crate::scene_prefetch::prefetch_pool().spawn(move || {
+        let mut guard = AsyncFinishGuard {
+            state: s,
+            generation,
+            armed: true,
+        };
         if cancel.is_cancelled() {
-            s.scene_prefetch
-                .lock_or_recover()
-                .finish_generation(generation);
             return;
         }
         let Some(batch) = collect_prefetch_assets(s, &raw_guids) else {
-            s.scene_prefetch
-                .lock_or_recover()
-                .finish_generation(generation);
             return;
         };
         if cancel.is_cancelled() {
-            s.scene_prefetch
-                .lock_or_recover()
-                .finish_generation(generation);
             return;
         }
+        guard.armed = false;
         prefetch_discovered_batch(
             s,
             generation,
@@ -5405,6 +5420,33 @@ fn load_yaml_documents_cached_inner(
             .take_documents(file, &root_hash)
         && prefetched_doc_deps_valid(s, &prefetched.deps)
     {
+        if crate::imported_prefabs::preprocesses_prefabs() {
+            if off_main {
+                let any_pending = prefetched.deps.iter().any(|dep| {
+                    matches!(
+                        dep,
+                        crate::scene_prefetch::PrefetchedDocDep::File { guid, path, .. }
+                            if path
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+                                && !crate::imported_prefabs::is_prefab_preprocessed(*guid)
+                    )
+                });
+                if any_pending {
+                    return Ok(None);
+                }
+            } else {
+                for dep in &prefetched.deps {
+                    if let crate::scene_prefetch::PrefetchedDocDep::File { guid, path, .. } = dep
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+                    {
+                        crate::imported_prefabs::preprocess_prefab_if_needed(*guid);
+                    }
+                }
+            }
+        }
         return Ok(Some(prefetched.bytes));
     }
     if let Some(rh) = root_hash
@@ -11481,6 +11523,84 @@ mod tests {
                 &[Guid::parse(root_guid).unwrap()],
                 false,
             );
+        }
+
+        // Prefetched YAML documents with un-preprocessed .prefab deps defer off-main loads and
+        // notify OnPreprocessAsset on main-thread consumption.
+        {
+            use std::sync::atomic::AtomicUsize;
+            static PREPROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+            extern "C" fn stub_preprocess(
+                _key: *const u8,
+                _len: i32,
+                _sink: *mut std::ffi::c_void,
+            ) -> i32 {
+                PREPROCESS_CALLS.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+            let _pp_guard = crate::imported_prefabs::lock_postprocessing_for_tests();
+            PREPROCESS_CALLS.store(0, Ordering::SeqCst);
+            crate::imported_prefabs::set_source(Some(stub_preprocess));
+            crate::imported_prefabs::set_postprocessing_full(false, false, true, None);
+            let base_guid_parsed = Guid::parse(base_guid).unwrap();
+            let base_hash = state.imports.content_hash_of(&base_file).unwrap();
+            let base_meta_hash = state
+                .imports
+                .effective_meta_hash(&assets.join("Base.prefab.meta"));
+            let variant_hash = state.imports.content_hash_of(&variant_file).unwrap();
+            let (gen_id, _) = state
+                .scene_prefetch
+                .lock_or_recover()
+                .begin_generation_with_token();
+            let dep = crate::scene_prefetch::PrefetchedDocDep::File {
+                guid: base_guid_parsed,
+                path: base_file.clone(),
+                hash: base_hash,
+                meta_hash: base_meta_hash,
+                was_scripted: false,
+            };
+            state.scene_prefetch.lock_or_recover().insert_documents(
+                gen_id,
+                variant_file.clone(),
+                variant_hash,
+                crate::scene_prefetch::PrefetchedDocs {
+                    bytes: unbound_scene::BINARY_MAGIC.to_vec(),
+                    deps: vec![dep.clone()],
+                },
+            );
+            // Off-main must not return the prefetched bytes before OnPreprocessAsset runs.
+            assert!(
+                super::load_yaml_documents_cached_inner(&state, &variant_file, true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(PREPROCESS_CALLS.load(Ordering::SeqCst), 0);
+
+            // Re-insert into prefetch cache and consume on main thread: OnPreprocessAsset fires once.
+            state.scene_prefetch.lock_or_recover().insert_documents(
+                gen_id,
+                variant_file.clone(),
+                variant_hash,
+                crate::scene_prefetch::PrefetchedDocs {
+                    bytes: unbound_scene::BINARY_MAGIC.to_vec(),
+                    deps: vec![dep],
+                },
+            );
+            let got = super::load_yaml_documents_cached_inner(&state, &variant_file, false)
+                .unwrap()
+                .expect("main thread consumes prefetched YAML");
+            assert_eq!(got, unbound_scene::BINARY_MAGIC);
+            assert_eq!(PREPROCESS_CALLS.load(Ordering::SeqCst), 1);
+            assert!(crate::imported_prefabs::is_prefab_preprocessed(
+                base_guid_parsed
+            ));
+
+            state
+                .scene_prefetch
+                .lock_or_recover()
+                .finish_generation(gen_id);
+            crate::imported_prefabs::set_source(None);
+            crate::imported_prefabs::set_postprocessing(false, false);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
