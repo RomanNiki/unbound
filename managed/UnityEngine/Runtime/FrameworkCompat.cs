@@ -354,15 +354,6 @@ namespace Unbound
     /// </summary>
     public static class MonoAppDomain
     {
-        static bool IsUnboundTemporaryCollectible(Assembly assembly)
-        {
-            if (assembly == null) return false;
-            if (Unbound.Runtime.GameDomain.IsStaleCollectible(assembly)) return true;
-            var alc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly);
-            return alc != null && alc.IsCollectible
-                && alc.Name != null && alc.Name.StartsWith("ILPP context ", StringComparison.Ordinal);
-        }
-
         sealed class GuardedHandler
         {
             internal readonly AppDomain Domain;
@@ -410,20 +401,20 @@ namespace Unbound
         static readonly Assembly s_UnityEngineFacade = new UnityEngineFacadeAssembly();
 
         /// <summary>Returns <see cref="AppDomain.GetAssemblies()"/> with Unbound's temporary or
-        /// unloaded collectible contexts (ILPP, stale domain reloads) excluded, and with a
-        /// lightweight <c>UnityEngine</c> facade proxy appended on standalone players when NativeAOT
-        /// trimming omits the pure type-forwarding <c>UnityEngine.dll</c> assembly.</summary>
+        /// unloaded collectible contexts (ILPP, stale domain reloads, and their tracked dynamic
+        /// assemblies) excluded, and with a lightweight <c>UnityEngine</c> facade proxy appended on
+        /// standalone players when NativeAOT trimming omits the pure type-forwarding
+        /// <c>UnityEngine.dll</c> assembly.</summary>
         public static Assembly[] GetAssemblies(AppDomain domain)
         {
             if (domain is null) throw new NullReferenceException();
             var loaded = domain.GetAssemblies();
-            bool standalone = UnityEngine.ProjectInfo.IsStandalonePlayer;
-            bool hasUnityEngine = false;
+            bool needFacade = UnityEngine.ProjectInfo.IsStandalonePlayer;
             System.Collections.Generic.List<Assembly> filtered = null;
             for (int i = 0; i < loaded.Length; i++)
             {
                 var asm = loaded[i];
-                if (IsUnboundTemporaryCollectible(asm))
+                if (Unbound.Runtime.GameDomain.IsStaleCollectible(asm))
                 {
                     if (filtered == null)
                     {
@@ -433,27 +424,21 @@ namespace Unbound
                     }
                     continue;
                 }
-                if (standalone && !hasUnityEngine
-                    && string.Equals(asm.GetName().Name, "UnityEngine", StringComparison.Ordinal))
-                {
-                    hasUnityEngine = true;
-                }
+                if (needFacade && string.Equals(asm.GetName().Name, "UnityEngine", StringComparison.Ordinal))
+                    needFacade = false;
                 filtered?.Add(asm);
             }
-
-            if (standalone && !hasUnityEngine)
+            if (filtered == null)
             {
-                if (filtered != null)
-                {
-                    filtered.Add(s_UnityEngineFacade);
-                    return filtered.ToArray();
-                }
+                if (!needFacade) return loaded;
                 var result = new Assembly[loaded.Length + 1];
                 Array.Copy(loaded, result, loaded.Length);
                 result[loaded.Length] = s_UnityEngineFacade;
                 return result;
             }
-            return filtered != null ? filtered.ToArray() : loaded;
+            if (needFacade)
+                filtered.Add(s_UnityEngineFacade);
+            return filtered.ToArray();
         }
 
         sealed class UnityEngineFacadeAssembly : Assembly
@@ -734,15 +719,35 @@ namespace Unbound
         public static ModuleBuilder DefineDynamicModule(AssemblyBuilder assembly, string name, string fileName, bool emitSymbolInfo) =>
             assembly.DefineDynamicModule(name);
 
-        public static AssemblyBuilder DefineDynamicAssembly(AppDomain domain, AssemblyName name, AssemblyBuilderAccess access) =>
-            AssemblyBuilder.DefineDynamicAssembly(name, RunAccess(access));
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static AssemblyBuilder DefineDynamicAssembly(AppDomain domain, AssemblyName name, AssemblyBuilderAccess access)
+        {
+            if (domain is null) throw new NullReferenceException();
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return MonoAssemblyBuilder.Create(name, access, assemblyAttributes: null, caller);
+        }
 
-        public static AssemblyBuilder DefineDynamicAssembly(AppDomain domain, AssemblyName name, AssemblyBuilderAccess access, string dir) =>
-            AssemblyBuilder.DefineDynamicAssembly(name, RunAccess(access));
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static AssemblyBuilder DefineDynamicAssembly(AppDomain domain, AssemblyName name, AssemblyBuilderAccess access, string dir)
+        {
+            if (domain is null) throw new NullReferenceException();
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return MonoAssemblyBuilder.Create(name, access, assemblyAttributes: null, caller);
+        }
 
-        /// <summary>Saving to disk does not exist in .NET: such builders only run.</summary>
-        static AssemblyBuilderAccess RunAccess(AssemblyBuilderAccess access) =>
-            access == AssemblyBuilderAccess.RunAndCollect ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run;
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static AssemblyBuilder DefineDynamicAssembly(AppDomain domain, AssemblyName name, AssemblyBuilderAccess access, System.Collections.Generic.IEnumerable<CustomAttributeBuilder> assemblyAttributes)
+        {
+            if (domain is null) throw new NullReferenceException();
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return MonoAssemblyBuilder.Create(name, access, assemblyAttributes, caller);
+        }
 
         /// <summary>Returns <see cref="MemberInfo.MetadataToken"/> when metadata tokens are present,
         /// falling back to a deterministic name hash under NativeAOT where ECMA-335 tokens are
@@ -753,6 +758,66 @@ namespace Unbound
             if (member == null) throw new NullReferenceException();
             if (member.HasMetadataToken()) return member.MetadataToken;
             return member.Name != null ? StringComparer.Ordinal.GetHashCode(member.Name) : member.GetHashCode();
+        }
+    }
+
+    /// <summary>
+    /// <c>AssemblyBuilder.DefineDynamicAssembly</c> compatible with collectible game domains:
+    /// CoreCLR forbids a non-collectible dynamic assembly (<see cref="AssemblyBuilderAccess.Run"/>)
+    /// from referencing types in a collectible <see cref="System.Runtime.Loader.AssemblyLoadContext"/>
+    /// (<see cref="NotSupportedException"/>). When invoked from a collectible load context or while
+    /// the active <see cref="Unbound.Runtime.GameDomain"/> is collectible, dynamic assemblies are
+    /// promoted to <see cref="AssemblyBuilderAccess.RunAndCollect"/> so emitted formatters,
+    /// serializers, and proxies can reference game types and unload with the domain. Game
+    /// assemblies' calls are redirected here when they load (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoAssemblyBuilder
+    {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static AssemblyBuilder DefineDynamicAssembly(AssemblyName name, AssemblyBuilderAccess access)
+        {
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return Create(name, access, assemblyAttributes: null, caller);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static AssemblyBuilder DefineDynamicAssembly(
+            AssemblyName name,
+            AssemblyBuilderAccess access,
+            System.Collections.Generic.IEnumerable<CustomAttributeBuilder> assemblyAttributes)
+        {
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return Create(name, access, assemblyAttributes, caller);
+        }
+
+        internal static AssemblyBuilder Create(
+            AssemblyName name,
+            AssemblyBuilderAccess access,
+            System.Collections.Generic.IEnumerable<CustomAttributeBuilder> assemblyAttributes,
+            Assembly caller)
+        {
+            var callerAlc = caller != null ? System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(caller) : null;
+            var currentGame = Unbound.Runtime.GameDomain.CurrentContext;
+            bool collectible = access == AssemblyBuilderAccess.RunAndCollect
+                || (callerAlc != null && callerAlc.IsCollectible)
+                || (currentGame != null && currentGame.IsCollectible);
+            var effectiveAccess = collectible ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run;
+            var builder = assemblyAttributes != null
+                ? AssemblyBuilder.DefineDynamicAssembly(name, effectiveAccess, assemblyAttributes)
+                : AssemblyBuilder.DefineDynamicAssembly(name, effectiveAccess);
+            if (collectible)
+            {
+                var owner = callerAlc is Unbound.Runtime.GameDomain.GameLoadContext { IsCollectible: true }
+                    ? callerAlc
+                    : currentGame;
+                if (owner != null)
+                    Unbound.Runtime.GameDomain.RegisterDynamicAssembly(builder, owner);
+            }
+            return builder;
         }
     }
 

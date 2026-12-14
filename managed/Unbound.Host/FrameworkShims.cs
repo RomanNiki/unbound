@@ -63,7 +63,7 @@ static class FrameworkShims
         [("System.Reflection.MemberInfo", "get_MetadataToken")] = typeof(Unbound.FrameworkCompat).GetMethod(nameof(Unbound.FrameworkCompat.get_MetadataToken))!,
         // Keep the pure type-forwarding UnityEngine facade discoverable in AppDomain.GetAssemblies()
         // under NativeAOT, and hide Unbound's temporary/unloading collectible contexts (ILPP, stale
-        // domain reloads) so callers inspecting DefinedTypes/GetTypes never hit 0x80131509.
+        // domain reloads, and their tracked dynamic assemblies) so reflection scans never hit 0x80131509.
         [("System.AppDomain", "GetAssemblies")] = typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.GetAssemblies))!,
     };
 
@@ -104,6 +104,8 @@ static class FrameworkShims
             typeof(Unbound.MonoILGenerator).GetMethods().Where(m => m.Name == nameof(Unbound.MonoILGenerator.EmitCall)).ToArray(),
         [("System.Type", "GetType")] =
             typeof(Unbound.MonoType).GetMethods().Where(m => m.Name == nameof(Unbound.MonoType.GetType)).ToArray(),
+        [("System.Reflection.Emit.AssemblyBuilder", "DefineDynamicAssembly")] =
+            typeof(Unbound.MonoAssemblyBuilder).GetMethods().Where(m => m.Name == nameof(Unbound.MonoAssemblyBuilder.DefineDynamicAssembly)).ToArray(),
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
@@ -251,21 +253,41 @@ static class FrameworkShims
         if (element.HasThis && parameters[0].ParameterType.FullName != element.DeclaringType.FullName) return false;
         for (int i = 0; i < element.Parameters.Count; i++)
         {
-            var shimParam = parameters[i + offset].ParameterType;
-            var targetParam = element.Parameters[i].ParameterType;
-            if (shimParam.IsGenericMethodParameter)
-            {
-                if (targetParam is not Mono.Cecil.GenericParameter gp
-                    || gp.Type != Mono.Cecil.GenericParameterType.Method
-                    || gp.Position != shimParam.GenericParameterPosition)
-                    return false;
-            }
-            else if (shimParam.FullName != targetParam.FullName)
-            {
+            if (!MatchesType(parameters[i + offset].ParameterType, element.Parameters[i].ParameterType))
                 return false;
-            }
         }
         return true;
+    }
+
+    static bool MatchesType(Type shimType, Mono.Cecil.TypeReference targetType)
+    {
+        if (shimType.IsGenericMethodParameter)
+        {
+            return targetType is Mono.Cecil.GenericParameter gp
+                && gp.Type == Mono.Cecil.GenericParameterType.Method
+                && gp.Position == shimType.GenericParameterPosition;
+        }
+        if (shimType.IsByRef)
+            return targetType is Mono.Cecil.ByReferenceType br && MatchesType(shimType.GetElementType()!, br.ElementType);
+        if (shimType.IsPointer)
+            return targetType is Mono.Cecil.PointerType ptr && MatchesType(shimType.GetElementType()!, ptr.ElementType);
+        if (shimType.IsArray)
+        {
+            return targetType is Mono.Cecil.ArrayType arr
+                && arr.Rank == shimType.GetArrayRank()
+                && MatchesType(shimType.GetElementType()!, arr.ElementType);
+        }
+        if (shimType.IsGenericType && !shimType.IsGenericTypeDefinition)
+        {
+            if (targetType is not Mono.Cecil.GenericInstanceType git) return false;
+            var shimArgs = shimType.GetGenericArguments();
+            if (git.GenericArguments.Count != shimArgs.Length) return false;
+            if (shimType.GetGenericTypeDefinition().FullName != git.ElementType.FullName) return false;
+            for (int i = 0; i < shimArgs.Length; i++)
+                if (!MatchesType(shimArgs[i], git.GenericArguments[i])) return false;
+            return true;
+        }
+        return shimType.FullName == targetType.FullName;
     }
 
     static bool ReferencesShimmedNames(byte[] image)
@@ -291,8 +313,6 @@ static class FrameworkShims
     static System.Reflection.MethodInfo? FindShim(MethodReference target)
     {
         if (!target.HasThis) return null;
-        var wanted = target.Parameters.Select(p => p.ParameterType.FullName).Prepend(target.DeclaringType.FullName).ToArray();
-        return s_Shims.FirstOrDefault(m => m.Name == target.Name
-            && m.GetParameters().Select(p => p.ParameterType.FullName).SequenceEqual(wanted));
+        return s_Shims.FirstOrDefault(m => m.Name == target.Name && MatchesParameters(m, target));
     }
 }

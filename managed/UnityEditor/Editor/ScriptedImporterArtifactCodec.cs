@@ -1447,6 +1447,7 @@ namespace Unbound.Runtime
                 }
                 foreach (var loaded in AppDomain.CurrentDomain.GetAssemblies())
                 {
+                    if (GameDomain.IsStaleCollectible(loaded)) continue;
                     if (loaded.GetName().Name == assemblyName && loaded.GetType(fullName, throwOnError: false) is { } found)
                         return found;
                 }

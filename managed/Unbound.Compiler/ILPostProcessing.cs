@@ -298,7 +298,7 @@ public sealed class ILPostProcessing
             }
             finally
             {
-                context?.Unload();
+                context?.BeginUnload();
             }
         }, maxStackSize: 4 * 1024 * 1024)
         {
@@ -532,6 +532,7 @@ public sealed class ILPostProcessing
         readonly Dictionary<string, string> _hints = new(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, Assembly?> _loaded = new(StringComparer.OrdinalIgnoreCase);
         readonly object _loadLock = new();
+        volatile bool _unloading;
         static readonly HashSet<string> s_System = new(
             Directory.GetFiles(RuntimeEnvironment.GetRuntimeDirectory(), "*.dll").Select(f => Path.GetFileNameWithoutExtension(f)),
             StringComparer.OrdinalIgnoreCase);
@@ -546,9 +547,15 @@ public sealed class ILPostProcessing
             }
         }
 
+        public void BeginUnload()
+        {
+            _unloading = true;
+            Unload();
+        }
+
         protected override Assembly? Load(AssemblyName assemblyName)
         {
-            if (assemblyName.Name == null) return null;
+            if (_unloading || assemblyName.Name == null) return null;
             if (assemblyName.Name == "Unity.CompilationPipeline.Common") return typeof(ILPostProcessor).Assembly;
             if (s_System.Contains(assemblyName.Name)) return Default.LoadFromAssemblyName(assemblyName);
             lock (_loadLock)

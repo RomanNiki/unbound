@@ -57,6 +57,7 @@ namespace Unbound.Runtime
 
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_ShownFiles = new();
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_LoadedFiles = new();
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, WeakReference<AssemblyLoadContext>> s_DynamicAssemblyOwners = new();
 
         /// <summary>The file a game assembly names as its own (Assembly.Location), as in the Editor
         /// (tests/projects/compilesetup location.*): a precompiled plugin's file in the project
@@ -620,12 +621,39 @@ namespace Unbound.Runtime
             return false;
         }
 
-        /// <summary>Whether <paramref name="assembly"/> lives in a collectible game load context
-        /// that is no longer the active game domain.</summary>
-        internal static bool IsStaleCollectible(Assembly assembly) =>
-            assembly != null
-            && AssemblyLoadContext.GetLoadContext(assembly) is GameLoadContext { IsCollectible: true } alc
-            && alc != s_Context;
+        /// <summary>Records the collectible <see cref="GameLoadContext"/> that created a dynamic
+        /// assembly so <see cref="IsStaleCollectible"/> hides it once that domain reloads. Registers
+        /// both the <see cref="System.Reflection.Emit.AssemblyBuilder"/> handle and its underlying
+        /// runtime <see cref="Assembly"/> (<c>ManifestModule.Assembly</c>, which CoreCLR returns
+        /// from <see cref="AppDomain.GetAssemblies"/>), holding both keys and owner weakly.</summary>
+        internal static void RegisterDynamicAssembly(Assembly assembly, AssemblyLoadContext owner)
+        {
+            if (assembly == null || owner is not GameLoadContext { IsCollectible: true }) return;
+            var ownerRef = new WeakReference<AssemblyLoadContext>(owner);
+            s_DynamicAssemblyOwners.AddOrUpdate(assembly, ownerRef);
+            var runtimeAssembly = assembly.ManifestModule?.Assembly;
+            if (runtimeAssembly != null && !ReferenceEquals(runtimeAssembly, assembly))
+                s_DynamicAssemblyOwners.AddOrUpdate(runtimeAssembly, ownerRef);
+        }
+
+        /// <summary>Whether <paramref name="assembly"/> lives in (or was dynamically emitted by) a
+        /// collectible game load context that is no longer the active game domain, or in an
+        /// internal compiler IL post-processing load context (<c>ILPP context ...</c>).</summary>
+        internal static bool IsStaleCollectible(Assembly assembly)
+        {
+            if (assembly == null) return false;
+            var alc = AssemblyLoadContext.GetLoadContext(assembly);
+            if (alc is { IsCollectible: true })
+            {
+                if (alc is GameLoadContext)
+                    return alc != s_Context;
+                if (alc.Name != null && alc.Name.StartsWith("ILPP context", StringComparison.Ordinal))
+                    return true;
+            }
+            if (s_DynamicAssemblyOwners.TryGetValue(assembly, out var ownerWeak))
+                return !ownerWeak.TryGetTarget(out var owner) || owner != s_Context;
+            return false;
+        }
 
         /// <summary>Whether <paramref name="d"/> (or any entry in its invocation list) references a
         /// method, generic argument or target from <paramref name="context"/>.</summary>
@@ -1127,7 +1155,7 @@ namespace Unbound.Runtime
             s_Context = null;
             if (old == null) return null;
             var weak = new WeakReference(old, trackResurrection: true);
-            if (old.IsCollectible) old.Unload();
+            if (old.IsCollectible) old.BeginUnload();
             return weak;
         }
 
@@ -1728,6 +1756,7 @@ namespace Unbound.Runtime
             readonly Dictionary<string, GameAssembly> m_ByName = new Dictionary<string, GameAssembly>(StringComparer.OrdinalIgnoreCase);
             readonly Dictionary<GameAssembly, AssemblyName> m_Identities;
             readonly Dictionary<GameAssembly, ResolvedAssemblyCache> m_Resolved;
+            volatile bool m_Unloading;
             static readonly Assembly s_Engine = typeof(UnityEngine.Object).Assembly;
 
             internal GameLoadContext(string name, FacadeLoadContext facades, IReadOnlyList<GameAssembly> assemblies, bool isCollectible,
@@ -1796,8 +1825,15 @@ namespace Unbound.Runtime
 
             internal bool Has(string name) => name != null && m_ByName.ContainsKey(name);
 
+            internal void BeginUnload()
+            {
+                m_Unloading = true;
+                Unload();
+            }
+
             protected override Assembly Load(AssemblyName assemblyName)
             {
+                if (m_Unloading) return null;
                 var name = assemblyName.Name;
                 if (name == s_Engine.GetName().Name) return s_Engine;
                 if (EditorHooks.Current.EditorAssembly is { } editorAsm && name == editorAsm.GetName().Name) return editorAsm;

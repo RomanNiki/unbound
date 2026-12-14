@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -861,6 +862,356 @@ namespace UnityEngine.Tests
             {
                 ProjectInfo.IsIosPlayer = prevIos;
             }
+        }
+
+        [Fact]
+        public void DefineDynamicAssemblyPromotesToCollectibleInCollectibleContextAndReferencesGameTypes()
+        {
+            const string source = """
+                using System;
+                using System.Collections.Generic;
+                using System.Reflection;
+                using System.Reflection.Emit;
+
+                public sealed class DomainPayload
+                {
+                    public int Value;
+                }
+
+                public static class DynamicEmitProbe
+                {
+                    static int EmitAndInvoke(AssemblyBuilder asm, string typeName)
+                    {
+                        var mod = asm.DefineDynamicModule("Mod");
+                        var tb = mod.DefineType(typeName, TypeAttributes.Public | TypeAttributes.Sealed);
+                        var field = tb.DefineField("Sample", typeof(DomainPayload), FieldAttributes.Public | FieldAttributes.Static);
+                        var method = tb.DefineMethod(
+                            "ReadValue",
+                            MethodAttributes.Public | MethodAttributes.Static,
+                            typeof(int),
+                            new[] { typeof(DomainPayload) });
+                        var il = method.GetILGenerator();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Stsfld, field);
+                        il.Emit(OpCodes.Ldsfld, field);
+                        il.Emit(OpCodes.Ldfld, typeof(DomainPayload).GetField(nameof(DomainPayload.Value)));
+                        il.Emit(OpCodes.Ldc_I4_1);
+                        il.Emit(OpCodes.Add);
+                        il.Emit(OpCodes.Ret);
+
+                        var created = tb.CreateType();
+                        return (int)created.GetMethod("ReadValue").Invoke(null, new object[] { new DomainPayload { Value = 41 } });
+                    }
+
+                    public static (bool IsCollectible, int Result) RunStaticTwoArg()
+                    {
+                        var asm = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Unbound.DynProbe.Static2"), AssemblyBuilderAccess.Run);
+                        return (asm.IsCollectible, EmitAndInvoke(asm, "Helper2"));
+                    }
+
+                    public static (bool IsCollectible, int Result, string Title) RunStaticThreeArg()
+                    {
+                        var attr = new CustomAttributeBuilder(
+                            typeof(AssemblyTitleAttribute).GetConstructor(new[] { typeof(string) }),
+                            new object[] { "ProbeTitle3" });
+                        var asm = AssemblyBuilder.DefineDynamicAssembly(
+                            new AssemblyName("Unbound.DynProbe.Static3"),
+                            AssemblyBuilderAccess.Run,
+                            new[] { attr });
+                        var title = asm.GetCustomAttribute<AssemblyTitleAttribute>()?.Title;
+                        return (asm.IsCollectible, EmitAndInvoke(asm, "Helper3"), title);
+                    }
+
+                    public static bool RunNonCollectibleControl(bool requestCollectible)
+                    {
+                        var access = requestCollectible ? AssemblyBuilderAccess.RunAndCollect : AssemblyBuilderAccess.Run;
+                        var asm = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Unbound.DynProbe.Ctrl_" + requestCollectible), access);
+                        return asm.IsCollectible;
+                    }
+                }
+                """;
+
+            var raw = Compile(source);
+
+            // Negative control: a non-collectible dynamic assembly created from a non-collectible
+            // assembly (matching what FrameworkCompat in UnityEngine.CoreModule did before promoting
+            // to RunAndCollect) cannot reference a type loaded in a collectible AssemblyLoadContext.
+            CollectibleContexts.Use(nameof(DefineDynamicAssemblyPromotesToCollectibleInCollectibleContextAndReferencesGameTypes) + "_raw", context =>
+            {
+                var plugin = context.LoadFromStream(new MemoryStream(raw));
+                var payloadType = plugin.GetType("DomainPayload");
+                Assert.True(payloadType.Assembly.IsCollectible);
+                var nonCollectibleAsm = AssemblyBuilder.DefineDynamicAssembly(
+                    new AssemblyName("Unbound.DynProbe.RawNonCollectible"),
+                    AssemblyBuilderAccess.Run);
+                Assert.False(nonCollectibleAsm.IsCollectible);
+                var mod = nonCollectibleAsm.DefineDynamicModule("Mod");
+                var tb = mod.DefineType("BadHelper", System.Reflection.TypeAttributes.Public | System.Reflection.TypeAttributes.Sealed);
+                Assert.Throws<NotSupportedException>(() =>
+                {
+                    tb.DefineField("Sample", payloadType, System.Reflection.FieldAttributes.Public | System.Reflection.FieldAttributes.Static);
+                    tb.CreateType();
+                });
+            });
+
+            // Legacy AppDomain.DefineDynamicAssembly (2-arg and 3-arg with IEnumerable<CustomAttributeBuilder>)
+            // rewritten to call AppDomain instance overloads, matching .NET Framework / Mono plugins.
+            byte[] RewriteToLegacyAppDomain(byte[] input)
+            {
+                using var ms = new MemoryStream(input);
+                using var module = ModuleDefinition.ReadModule(ms);
+                var currentDomain = module.ImportReference(typeof(AppDomain).GetProperty(nameof(AppDomain.CurrentDomain)).GetMethod);
+                var appDomainType = module.ImportReference(typeof(AppDomain));
+                foreach (var methodName in new[] { "RunStaticTwoArg", "RunStaticThreeArg" })
+                {
+                    var m = module.GetType("DynamicEmitProbe").Methods.Single(x => x.Name == methodName);
+                    var call = m.Body.Instructions.Single(i =>
+                        i.Operand is MethodReference mr && mr.Name == nameof(AssemblyBuilder.DefineDynamicAssembly));
+                    var orig = (MethodReference)call.Operand;
+                    var legacy = new MethodReference(orig.Name, orig.ReturnType, appDomainType) { HasThis = true };
+                    foreach (var p in orig.Parameters)
+                        legacy.Parameters.Add(new ParameterDefinition(p.ParameterType));
+                    call.Operand = legacy;
+                    // Push AppDomain.CurrentDomain before the first argument to DefineDynamicAssembly.
+                    // In both methods, the `new AssemblyName(...)` ldstr is the first argument loaded.
+                    var anchor = m.Body.Instructions.First(i =>
+                        i.OpCode == Mono.Cecil.Cil.OpCodes.Ldstr
+                        && i.Operand is string s
+                        && s.StartsWith("Unbound.DynProbe.Static", StringComparison.Ordinal));
+                    var il = m.Body.GetILProcessor();
+                    il.InsertBefore(anchor, il.Create(Mono.Cecil.Cil.OpCodes.Call, currentDomain));
+                }
+                using var outMs = new MemoryStream();
+                module.Write(outMs);
+                return outMs.ToArray();
+            }
+
+            var redirectedStatic = FrameworkShims.Redirect(raw);
+            var redirectedPlayer = FrameworkShims.RedirectForPlayer(raw);
+            var redirectedLegacy = FrameworkShims.Redirect(RewriteToLegacyAppDomain(raw));
+            Assert.NotSame(raw, redirectedStatic);
+            Assert.NotSame(raw, redirectedPlayer);
+
+            foreach (var image in new[] { redirectedStatic, redirectedPlayer, redirectedLegacy })
+            {
+                CollectibleContexts.Use(nameof(DefineDynamicAssemblyPromotesToCollectibleInCollectibleContextAndReferencesGameTypes) + "_fixed", context =>
+                {
+                    var plugin = context.LoadFromStream(new MemoryStream(image));
+                    var probe = plugin.GetType("DynamicEmitProbe");
+                    var r2 = ((bool IsCollectible, int Result))probe.GetMethod("RunStaticTwoArg").Invoke(null, null);
+                    Assert.True(r2.IsCollectible);
+                    Assert.Equal(42, r2.Result);
+
+                    var r3 = ((bool IsCollectible, int Result, string Title))probe.GetMethod("RunStaticThreeArg").Invoke(null, null);
+                    Assert.True(r3.IsCollectible);
+                    Assert.Equal(42, r3.Result);
+                    Assert.Equal("ProbeTitle3", r3.Title);
+                });
+            }
+
+            // Control in a non-collectible context with no collectible GameDomain: Run stays non-collectible
+            // while explicit RunAndCollect remains collectible.
+            Assert.Null(Unbound.Runtime.GameDomain.CurrentContext);
+            var nonCollectible = new System.Runtime.Loader.AssemblyLoadContext(
+                "DynProbeNonCollectible_" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                isCollectible: false);
+            var ncPlugin = nonCollectible.LoadFromStream(new MemoryStream(redirectedStatic));
+            var ncProbe = ncPlugin.GetType("DynamicEmitProbe");
+            Assert.False((bool)ncProbe.GetMethod("RunNonCollectibleControl").Invoke(null, new object[] { false }));
+            Assert.True((bool)ncProbe.GetMethod("RunNonCollectibleControl").Invoke(null, new object[] { true }));
+        }
+
+        [Fact]
+        public void AppDomainGetAssembliesHidesStaleCollectibleDomainAndDynamicAssembliesAfterReload()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-appdomain-getasm-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = Unbound.Runtime.GameDomain.ImageFilter;
+            var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+            var depName = "StaleDep_" + suffix;
+            var consumerName = "StaleConsumer_" + suffix;
+            var scannerName = "StaleScanner_" + suffix;
+            Assembly pinnedGen1Consumer = null;
+            Assembly pinnedGen1Dynamic = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+                Unbound.Runtime.GameDomain.ImageFilter = (image, pdb) => (FrameworkShims.Redirect(image), pdb);
+
+                // Compile a dependency assembly and a consumer referencing it (without touching
+                // Consumer.GetTypes() in Gen 1 so its dependency type stays unresolved across unload).
+                var depComp = WideFloatsTests.Compilation("public class DepBase { }", OptimizationLevel.Release, depName);
+                var depBytes = WideFloatsTests.Emit(depComp).Image;
+                var depPath = Path.Combine(tempDir, depName + ".dll");
+                File.WriteAllBytes(depPath, depBytes);
+
+                var consumerComp = WideFloatsTests.Compilation(
+                    "public sealed class ConsumerDerived : DepBase { }",
+                    OptimizationLevel.Release,
+                    consumerName).AddReferences(MetadataReference.CreateFromImage(depBytes));
+                var consumerBytes = WideFloatsTests.Emit(consumerComp).Image;
+                var consumerPath = Path.Combine(tempDir, consumerName + ".dll");
+                File.WriteAllBytes(consumerPath, consumerBytes);
+
+                var scannerComp = WideFloatsTests.Compilation("""
+                    using System;
+                    using System.Reflection;
+                    using System.Reflection.Emit;
+
+                    public static class Scanner
+                    {
+                        public static Assembly EmitDynamic()
+                        {
+                            var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("StaleDyn_" + Guid.NewGuid().ToString("N")), AssemblyBuilderAccess.Run);
+                            var mod = ab.DefineDynamicModule("Mod");
+                            var tb = mod.DefineType("DynMarker", TypeAttributes.Public | TypeAttributes.Sealed);
+                            return tb.CreateType().Assembly;
+                        }
+
+                        public static Assembly[] LiveAssemblies() => AppDomain.CurrentDomain.GetAssemblies();
+
+                        public static Assembly[] LiveAssembliesViaDelegate()
+                        {
+                            Func<Assembly[]> fn = AppDomain.CurrentDomain.GetAssemblies;
+                            return fn();
+                        }
+
+                        public static bool NullDomainThrows()
+                        {
+                            try
+                            {
+                                AppDomain none = null;
+                                _ = none.GetAssemblies();
+                                return false;
+                            }
+                            catch (NullReferenceException)
+                            {
+                                return true;
+                            }
+                        }
+
+                        public static int CountTypesAcrossLiveAssemblies(string consumerPrefix)
+                        {
+                            int found = 0;
+                            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                            {
+                                var name = asm.GetName().Name;
+                                if (name != null && name.StartsWith(consumerPrefix, StringComparison.Ordinal))
+                                    found += asm.GetTypes().Length;
+                            }
+                            return found;
+                        }
+                    }
+                    """, OptimizationLevel.Release, scannerName);
+                var scannerBytes = WideFloatsTests.Emit(scannerComp).Image;
+                var scannerPath = Path.Combine(tempDir, scannerName + ".dll");
+                File.WriteAllBytes(scannerPath, scannerBytes);
+
+                var gameAssemblies = new List<Unbound.Runtime.GameAssembly>
+                {
+                    new() { Name = depName, Dll = depPath, SourcePath = "Assets/Dep.cs", Sources = new[] { "Assets/Dep.cs" } },
+                    new() { Name = consumerName, Dll = consumerPath, SourcePath = "Assets/Consumer.cs", Sources = new[] { "Assets/Consumer.cs" } },
+                    new() { Name = scannerName, Dll = scannerPath, SourcePath = "Assets/Scanner.cs", Sources = new[] { "Assets/Scanner.cs" } },
+                };
+
+                // Gen 1: load collectible domain, emit a dynamic assembly, and keep a strong reference
+                // to the Gen 1 consumer + dynamic assembly so Gen 1 stays alive after Unload().
+                Unbound.Runtime.GameDomain.Load(gameAssemblies, facadeDir: null, collectible: true);
+                pinnedGen1Consumer = Unbound.Runtime.GameDomain.Find(consumerName);
+                var gen1Scanner = Unbound.Runtime.GameDomain.Find(scannerName);
+                Assert.NotNull(pinnedGen1Consumer);
+                Assert.NotNull(gen1Scanner);
+                pinnedGen1Dynamic = (Assembly)gen1Scanner.GetType("Scanner").GetMethod("EmitDynamic").Invoke(null, null);
+                Assert.True(pinnedGen1Dynamic.IsCollectible);
+
+                // While Gen 1 is active, both its consumer and its emitted dynamic assembly are visible.
+                var gen1Visible = (Assembly[])gen1Scanner.GetType("Scanner").GetMethod("LiveAssemblies").Invoke(null, null);
+                Assert.Contains(pinnedGen1Consumer, gen1Visible);
+                Assert.Contains(pinnedGen1Dynamic, gen1Visible);
+                Assert.False(Unbound.Runtime.GameDomain.IsStaleCollectible(pinnedGen1Consumer));
+                Assert.False(Unbound.Runtime.GameDomain.IsStaleCollectible(pinnedGen1Dynamic));
+
+                // Reload into Gen 2 while Gen 1 stays referenced (simulating collected=False).
+                _ = Unbound.Runtime.GameDomain.UnloadCurrent();
+                Unbound.Runtime.GameDomain.ReloadAfterUnload(collectible: true);
+
+                var gen2Consumer = Unbound.Runtime.GameDomain.Find(consumerName);
+                var gen2Scanner = Unbound.Runtime.GameDomain.Find(scannerName);
+                Assert.NotNull(gen2Consumer);
+                Assert.NotSame(pinnedGen1Consumer, gen2Consumer);
+                Assert.True(Unbound.Runtime.GameDomain.IsStaleCollectible(pinnedGen1Consumer));
+                Assert.True(Unbound.Runtime.GameDomain.IsStaleCollectible(pinnedGen1Dynamic));
+                Assert.False(Unbound.Runtime.GameDomain.IsStaleCollectible(gen2Consumer));
+
+                // Negative control: raw AppDomain.CurrentDomain.GetAssemblies() still leaks the
+                // unloading Gen 1 assemblies into the process-wide AppDomain list.
+                var rawAll = AppDomain.CurrentDomain.GetAssemblies();
+                Assert.Contains(pinnedGen1Consumer, rawAll);
+                Assert.Contains(pinnedGen1Dynamic, rawAll);
+
+                // Fixed via FrameworkShims: shimmed AppDomain.GetAssemblies() hides stale Gen 1
+                // assemblies and their dynamic assemblies, exposes Gen 2, and avoids ReflectionTypeLoadException.
+                var scannerType = gen2Scanner.GetType("Scanner");
+                var gen2Visible = (Assembly[])scannerType.GetMethod("LiveAssemblies").Invoke(null, null);
+                var gen2DelegateVisible = (Assembly[])scannerType.GetMethod("LiveAssembliesViaDelegate").Invoke(null, null);
+                Assert.DoesNotContain(pinnedGen1Consumer, gen2Visible);
+                Assert.DoesNotContain(pinnedGen1Dynamic, gen2Visible);
+                Assert.Contains(gen2Consumer, gen2Visible);
+                Assert.DoesNotContain(pinnedGen1Consumer, gen2DelegateVisible);
+                Assert.Contains(gen2Consumer, gen2DelegateVisible);
+                Assert.True((bool)scannerType.GetMethod("NullDomainThrows").Invoke(null, null));
+                Assert.Equal(1, (int)scannerType.GetMethod("CountTypesAcrossLiveAssemblies").Invoke(null, new object[] { consumerName }));
+
+                // Also verify that an unloading collectible ILPP context ("ILPP context ...")
+                // whose assembly references an un-loaded dependency is hidden from shimmed
+                // AppDomain.GetAssemblies() (preventing ReflectionTypeLoadException 0x80131509),
+                // while raw AppDomain.CurrentDomain.GetAssemblies() still exposes it.
+                var ilppAlc = new UnloadingIlppProbeAlc(depBytes);
+                var ilppConsumer = ilppAlc.LoadFromStream(new MemoryStream(consumerBytes));
+                ilppAlc.Unload();
+                try
+                {
+                    Assert.True(Unbound.Runtime.GameDomain.IsStaleCollectible(ilppConsumer));
+                    Assert.Contains(ilppConsumer, AppDomain.CurrentDomain.GetAssemblies());
+                    // Negative control: calling GetTypes() on the unloading ILPP assembly throws
+                    // ReflectionTypeLoadException with 0x80131509.
+                    var rtl = Assert.Throws<ReflectionTypeLoadException>(() => ilppConsumer.GetTypes());
+                    Assert.Contains(rtl.LoaderExceptions, e => e != null && e.HResult == unchecked((int)0x80131509));
+
+                    var visibleWithIlpp = (Assembly[])scannerType.GetMethod("LiveAssemblies").Invoke(null, null);
+                    Assert.DoesNotContain(ilppConsumer, visibleWithIlpp);
+                    Assert.Equal(1, (int)scannerType.GetMethod("CountTypesAcrossLiveAssemblies").Invoke(null, new object[] { consumerName }));
+                }
+                finally
+                {
+                    ilppConsumer = null;
+                    ilppAlc = null;
+                }
+            }
+            finally
+            {
+                pinnedGen1Consumer = null;
+                pinnedGen1Dynamic = null;
+                _ = Unbound.Runtime.GameDomain.UnloadCurrent();
+                Unbound.Runtime.GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        sealed class UnloadingIlppProbeAlc : System.Runtime.Loader.AssemblyLoadContext
+        {
+            readonly byte[] m_DepBytes;
+            internal UnloadingIlppProbeAlc(byte[] depBytes) : base("ILPP context probe", isCollectible: true) => m_DepBytes = depBytes;
+            protected override Assembly Load(AssemblyName assemblyName) =>
+                assemblyName.Name != null && assemblyName.Name.StartsWith("StaleDep_", StringComparison.Ordinal)
+                    ? LoadFromStream(new MemoryStream(m_DepBytes))
+                    : null;
         }
     }
 }
