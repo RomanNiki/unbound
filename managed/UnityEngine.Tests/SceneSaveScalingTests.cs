@@ -251,7 +251,8 @@ namespace UnityEngine.Tests
             var cleanMods = cleanPi.Body.Get("m_Modification").Get("m_Modifications");
             Assert.Empty(cleanMods.Items);
 
-            // Control: mutating an LODGroup renderer reference must emit the exact override with type: 3.
+            // Control: mutating an LODGroup renderer reference to another component in the same
+            // PrefabInstance must emit the exact override pointing to its scene-local stripped stand-in.
             instLod.SetLODs(new[]
             {
                 new LOD(0.5f, new Renderer[] { instChildMr, instChildMr }),
@@ -264,7 +265,16 @@ namespace UnityEngine.Tests
             var editedMods = editedPi.Body.Get("m_Modification").Get("m_Modifications");
             Assert.Single(editedMods.Items);
             Assert.Equal("m_LODs.Array.data[0].renderers.Array.data[0].renderer", editedMods.Items[0].Get("propertyPath").Text);
-            Assert.Equal($"{{fileID: 202, guid: {prefabGuid}, type: 3}}", editedMods.Items[0].Get("objectReference").Raw);
+            var objRef = editedMods.Items[0].Get("objectReference");
+            Assert.NotNull(objRef);
+            Assert.Null(objRef.Get("guid"));
+            long strippedId = SceneFiles.ParseFileId(objRef);
+            Assert.True(strippedId > 0);
+            var strippedDoc = Assert.Single(editedDocs, d => d.FileId == strippedId && d.Header.EndsWith(" stripped", StringComparison.Ordinal));
+            Assert.Equal(6000, SceneFiles.ParseFileId(strippedDoc.Body.Get("m_PrefabInstance")));
+            var srcRef = strippedDoc.Body.Get("m_CorrespondingSourceObject");
+            Assert.Equal(202, SceneFiles.ParseFileId(srcRef));
+            Assert.Equal(prefabGuid, srcRef.Get("guid").Text);
         }
 
         [Fact]
