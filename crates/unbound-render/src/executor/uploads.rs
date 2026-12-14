@@ -1043,8 +1043,10 @@ impl UnityRenderer {
                 }
                 buffer
             }
-            _ => {
-                let alloc_size = size.next_power_of_two();
+            other => {
+                // First upload allocates exact size (most meshes are static imported assets);
+                // only growing an existing dynamic mesh rounds up to amortize reallocations.
+                let alloc_size = resources::buffer_alloc_size(data.len(), other.is_some());
                 let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: alloc_size,

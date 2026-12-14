@@ -1068,7 +1068,24 @@ namespace UnityEngine
             {
                 var t = s_Temporaries[i];
                 if (t == null) { s_Temporaries.RemoveAt(i); continue; }
-                if (t.m_PooledFree && Time.frameCount - t.m_LastUsedFrame > TemporaryLifetime)
+                int age = Time.frameCount - t.m_LastUsedFrame;
+                if (t.m_PooledFree && (age > TemporaryLifetime || age < 0))
+                {
+                    s_Temporaries.RemoveAt(i);
+                    DestroyImmediate(t);
+                }
+            }
+        }
+
+        /// <summary>Releases pooled temporary render textures on domain reload so buffers from
+        /// the previous Edit/Play session are not pinned across <see cref="Time.ResetForPlayMode"/>.</summary>
+        internal static void ReleaseTemporariesForDomainReload()
+        {
+            for (int i = s_Temporaries.Count - 1; i >= 0; i--)
+            {
+                var t = s_Temporaries[i];
+                if (t == null) { s_Temporaries.RemoveAt(i); continue; }
+                if (t.m_PooledFree)
                 {
                     s_Temporaries.RemoveAt(i);
                     DestroyImmediate(t);

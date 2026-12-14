@@ -1276,6 +1276,7 @@ namespace Unbound.Runtime
                 Immediate.Queued.Clear();
                 Culling.EndFrame();
                 RenderTexture.CollectTemporaries();
+                GpuHandleLease.DrainPendingReleases();
                 InDrawingFrame = false;
             }
         }
@@ -1363,6 +1364,7 @@ namespace Unbound.Runtime
                 Immediate.Queued.Clear();
                 Culling.EndFrame();
                 RenderTexture.CollectTemporaries();
+                GpuHandleLease.DrainPendingReleases();
                 InDrawingFrame = false;
             }
         }
@@ -1631,6 +1633,7 @@ namespace Unbound.Runtime
             Immediate.Queued.Clear();
             Culling.EndFrame();
             RenderTexture.CollectTemporaries();
+            GpuHandleLease.DrainPendingReleases();
         }
 
         /// <summary>The player loop's cameras (sorted, offscreen ones first) through the active

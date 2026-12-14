@@ -344,6 +344,18 @@ fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
 /// `MeshTopology.Quads`: drawn as two triangles per quad.
 const MESH_TOPOLOGY_QUADS: i32 = 2;
 
+/// Byte capacity for a GPU buffer upload: allocates the exact 4-byte-aligned size (minimum 16)
+/// on initial creation so static assets do not pay power-of-two slack, and rounds up to the next
+/// power of two only when growing an existing dynamic buffer.
+pub(crate) fn buffer_alloc_size(data_len: usize, growing: bool) -> u64 {
+    let size = (data_len as u64).max(16).next_multiple_of(4);
+    if growing {
+        size.next_power_of_two()
+    } else {
+        size
+    }
+}
+
 /// Grows or reuses a buffer for `data`.
 pub fn write_buffer(
     device: &wgpu::Device,
@@ -353,12 +365,12 @@ pub fn write_buffer(
     usage: wgpu::BufferUsages,
     label: &str,
 ) -> wgpu::Buffer {
-    let size = (data.len() as u64).max(16).next_multiple_of(4);
+    let size = buffer_alloc_size(data.len(), false);
     let buffer = match existing {
         Some(b) if b.size() >= size => b,
-        _ => device.create_buffer(&wgpu::BufferDescriptor {
+        other => device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: size.next_power_of_two(),
+            size: buffer_alloc_size(data.len(), other.is_some()),
             usage: usage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }),
@@ -5019,5 +5031,19 @@ mod tests {
         assert_eq!(at(255, 63), 4);
         // Smooth surfaces peak higher than fully rough surfaces at R.L == 1.
         assert!(at(255, 10) > at(255, 63));
+    }
+
+    #[test]
+    fn buffer_alloc_size_exact_on_initial_upload_and_pow2_on_growth() {
+        assert_eq!(buffer_alloc_size(0, false), 16);
+        assert_eq!(buffer_alloc_size(17, false), 20);
+        // Non-power-of-two static mesh buffer (~4.48 MiB) must not double to 8 MiB on first upload.
+        let static_mesh_bytes = 4_700_000;
+        assert_eq!(buffer_alloc_size(static_mesh_bytes, false), 4_700_000);
+        // Growing an existing dynamic buffer still amortizes reallocations via next_power_of_two.
+        assert_eq!(
+            buffer_alloc_size(static_mesh_bytes, true),
+            (static_mesh_bytes as u64).next_power_of_two()
+        );
     }
 }

@@ -31,6 +31,7 @@ namespace UnityEngine
         sealed class TextureBaseState : Unbound.Runtime.ISharedAssetState
         {
             internal ulong m_NativeHandle;
+            internal Unbound.Runtime.GpuHandleLease m_NativeLease;
             internal int m_Width;
             internal int m_Height;
             internal bool m_AstcMemoryPendingUpload;
@@ -65,6 +66,8 @@ namespace UnityEngine
                 if (m_BaseState.m_NativeHandle != value)
                 {
                     m_BaseState.m_NativeHandle = value;
+                    m_BaseState.m_NativeLease = Unbound.Runtime.GpuHandleLease.Update(
+                        m_BaseState.m_NativeLease, value, Unbound.Runtime.GpuHandleKind.Texture);
                     s_SyncEpoch++;
                 }
             }

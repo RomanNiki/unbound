@@ -157,6 +157,7 @@ namespace UnityEditor
             double msUnload = EditorSession.PlayPerfMs(t0);
             Unbound.MonoGCHandle.FinishDomainUnload(oldGeneration, freeHandles: collected);
             Unbound.Runtime.Jobs.TransformAccessArrayData.FinishDomainUnload(oldGeneration, freeHandles: collected);
+            GpuHandleLease.DrainPendingReleases(flushStream: true);
             if (!collected && !pinnedByNativeCallbacks)
                 Debug.LogWarning("Unbound: the previous collectible game domain stayed referenced after reload; continuing with a fresh domain.");
             t0 = EditorSession.PlayPerfNow();
@@ -502,6 +503,7 @@ namespace UnityEditor
             ResourcesAPI.ResetForDomainReload();
             AsyncReadbacks.ResetForDomainReload();
             RenderPipelineManager.ResetForDomainReload();
+            RenderTexture.ReleaseTemporariesForDomainReload();
             GraphicsSettings.ResetForDomainReload(oldContext);
             QualitySettings.ClearPipelineCache();
             PlayerSettings.ClearPreloadedCache();
