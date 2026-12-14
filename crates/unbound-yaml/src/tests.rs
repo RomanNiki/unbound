@@ -1293,3 +1293,73 @@ fn parse_meta_value_recovers_merge_conflicts_and_rejects_malformed_yaml() {
     assert!(is_conflict_marker_line("========"));
     assert!(is_conflict_marker_line("||||||| base"));
 }
+
+#[test]
+fn plain_scalar_continues_at_same_indent_in_indented_block_mapping() {
+    // Matches Unity 6000.0.71f1: an indented mapping's plain scalar folds following lines at the
+    // same indent when they contain no mapping `:` separator (e.g. `// @lint-ignore ...` lines
+    // inserted inside TextureImporter platformSettings in `.meta` files).
+    let meta = concat!(
+        "fileFormatVersion: 2\n",
+        "guid: a4bad31774d974484bf03b787388227c\n",
+        "TextureImporter:\n",
+        "  textureType: 8\n",
+        "  platformSettings:\n",
+        "  - serializedVersion: 3\n",
+        "    buildTarget: DefaultTexturePlatform\n",
+        "    // @lint-ignore LINT_RULE\n",
+        "    maxTextureSize: 2048\n",
+        "  spriteSheet:\n",
+        "    spriteID: 5e97eb03825dee720800000000000000\n",
+    );
+    let value = parse_value(meta).unwrap();
+    let settings = value
+        .path("TextureImporter.platformSettings")
+        .unwrap()
+        .as_seq()
+        .unwrap();
+    assert_eq!(
+        settings[0].get("buildTarget").unwrap().as_str(),
+        Some("DefaultTexturePlatform // @lint-ignore LINT_RULE")
+    );
+    assert_eq!(
+        settings[0].get("maxTextureSize").unwrap().as_i64(),
+        Some(2048)
+    );
+    assert_eq!(
+        value
+            .path("TextureImporter.spriteSheet.spriteID")
+            .unwrap()
+            .as_str(),
+        Some("5e97eb03825dee720800000000000000")
+    );
+
+    // Regular nested block mapping (not inside a sequence) behaves the same way.
+    let regular =
+        "MonoBehaviour:\n  a: hello\n  // same-indent continuation\n  b: world\n  n: 42\n";
+    let value = parse_value(regular).unwrap();
+    assert_eq!(
+        value.path("MonoBehaviour.a").unwrap().as_str(),
+        Some("hello // same-indent continuation")
+    );
+    assert_eq!(
+        value.path("MonoBehaviour.b").unwrap().as_str(),
+        Some("world")
+    );
+    assert_eq!(value.path("MonoBehaviour.n").unwrap().as_i64(), Some(42));
+
+    // Controls (measured against Unity 6000.0.71f1):
+    // 1. Column-0 lines never continue a plain scalar.
+    assert!(parse_value("a: hello\n// root-level line\nb: world\n").is_err());
+    // 2. Non-key lines after a flow value (not a plain scalar) are still rejected.
+    assert!(
+        parse_value("TextureImporter:\n  spritePivot: {x: 0.5, y: 0.5}\n  // comment\n  n: 1\n")
+            .is_err()
+    );
+    // 3. Sequence items at the same indent remain distinct items.
+    let seq = parse_value("items:\n  - first\n  - second\n").unwrap();
+    let items = seq.get("items").unwrap().as_seq().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].as_str(), Some("first"));
+    assert_eq!(items[1].as_str(), Some("second"));
+}

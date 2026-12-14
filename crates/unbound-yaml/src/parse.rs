@@ -688,7 +688,19 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if next.indent <= parent_indent {
-                break;
+                // Unity 6000.0.71f1's YAML reader continues a plain scalar value in an indented
+                // block mapping onto following lines at the same indentation (indent > 0) as long
+                // as the line is not a mapping key (no key/value `:` separator) or document marker.
+                let same_indent_mapping_continuation = sequence_indent.is_none()
+                    && self.tag_manager_lines.is_none()
+                    && parent_indent > 0
+                    && next.indent == parent_indent
+                    && !next.is_document_marker()
+                    && !next.is_document_end()
+                    && split_key(next.text, false).is_none();
+                if !same_indent_mapping_continuation {
+                    break;
+                }
             }
             if pending_breaks > 0 {
                 value.extend(std::iter::repeat_n('\n', pending_breaks));
