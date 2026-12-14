@@ -2591,6 +2591,9 @@ fn pack_reachable_scenes_and_assets(
         } else {
             continue;
         };
+        if crate::asset_discovery::has_native_bundle_segment(&unity_path) {
+            continue;
+        }
         let pack_rel = format!("assets/{unity_path}");
         let dest = unbound_assets.join(&pack_rel);
         if let Some(parent) = dest.parent() {
@@ -2887,7 +2890,7 @@ fn compress_android_textures(
     if mode == AndroidTextureCompression::None {
         return Ok(());
     }
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 5;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 6;
 
     struct TexJob {
         index: usize,
@@ -2971,27 +2974,26 @@ fn compress_android_textures(
                     unbound_assets::image_io::decode_for_path(&job.source_path, &source_bytes)
                         .ok()?;
                 let (mut w, mut h) = (decoded.width, decoded.height);
-                if let Some(max_size) = job.max_size
+                let resize_target = if let Some(max_size) = job.max_size
                     && w.max(h) > max_size
                 {
                     let (rw, rh) = unbound_assets::texture::fit_max_size(w, h, max_size);
-                    if rw >= 16 && rh >= 16 && rw % 4 == 0 && rh % 4 == 0 {
-                        decoded.rgba =
-                            unbound_assets::texture::resize_pixels(w, h, &decoded.rgba, rw, rh);
-                        w = rw;
-                        h = rh;
-                    }
-                }
+                    (rw >= 16 && rh >= 16 && rw % 4 == 0 && rh % 4 == 0).then_some((rw, rh))
+                } else {
+                    None
+                };
+                let (final_w, final_h) = resize_target.unwrap_or((w, h));
                 // wgpu block-compressed textures require dimensions to be multiples of 4×4 blocks;
                 // skip tiny or non-4×4-aligned textures so UV coordinates stay pixel-exact.
-                if w < 16 || h < 16 || w % 4 != 0 || h % 4 != 0 {
+                if final_w < 16 || final_h < 16 || final_w % 4 != 0 || final_h % 4 != 0 {
                     return None;
                 }
                 let opaque = decoded.jpeg || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
                 if !opaque && job.dilate {
-                    // Dilate transparent texel RGB into alpha == 0 pixels before block compression
-                    // (matching Unity's alphaIsTransparency importer step) so bilinear filtering
-                    // and 4×4 ETC2/ASTC blocks do not bleed black halos around sprite edges.
+                    // Dilate transparent texel RGB into alpha == 0 pixels before downscaling and
+                    // block compression (matching Unity's alphaIsTransparency importer order) so
+                    // resampling, bilinear filtering, and 4×4 ETC2/ASTC blocks do not bleed dark
+                    // halos around transparent edges.
                     unbound_assets::texture::dilate_rgba8(
                         &mut decoded.rgba,
                         w as usize,
@@ -2999,6 +3001,13 @@ fn compress_android_textures(
                         false,
                     );
                 }
+                if let Some((rw, rh)) = resize_target {
+                    decoded.rgba =
+                        unbound_assets::texture::resize_pixels(w, h, &decoded.rgba, rw, rh);
+                    w = rw;
+                    h = rh;
+                }
+                let opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
                 let (fmt, blocks) = match mode {
                     AndroidTextureCompression::Etc2 => {
                         if opaque {
@@ -4179,10 +4188,109 @@ mod tests {
         let p_android_compressed = dir.join("c.png");
         fs::write(
             format!("{}.meta", p_android_compressed.display()),
-            "fileFormatVersion: 2\nguid: 00000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    textureFormat: 47\n    textureCompression: 1\n",
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    maxTextureSize: 512\n    textureFormat: 47\n    textureCompression: 1\n",
         )
         .unwrap();
-        assert!(!texture_meta_compression_flags(&p_android_compressed).0);
+        let (uncompressed, _dilate, max_size) =
+            texture_meta_compression_flags(&p_android_compressed);
+        assert!(!uncompressed);
+        assert_eq!(max_size, Some(512));
+
+        // Sprite textures keep original dimensions (max_size = None) so baked sprite pixel rects
+        // remain valid.
+        let p_android_sprite = dir.join("sprite.png");
+        fs::write(
+            format!("{}.meta", p_android_sprite.display()),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 8\n  alphaIsTransparency: 1\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    maxTextureSize: 512\n    textureCompression: 1\n",
+        )
+        .unwrap();
+        let (sprite_uncompressed, sprite_dilate, sprite_max_size) =
+            texture_meta_compression_flags(&p_android_sprite);
+        assert!(!sprite_uncompressed);
+        assert!(sprite_dilate);
+        assert_eq!(sprite_max_size, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compress_android_textures_handles_headerless_tga_and_downscales_non_sprite() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_tga_compress_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        // Build an uncompressed 64x64 32-bit BGRA TGA (headerless, no magic bytes) with a
+        // solid bright-red left half and transparent-black right half.
+        let (w, h) = (64u16, 64u16);
+        let mut tga = vec![0u8; 18 + (w as usize) * (h as usize) * 4];
+        tga[2] = 2; // uncompressed true-color
+        tga[12..14].copy_from_slice(&w.to_le_bytes());
+        tga[14..16].copy_from_slice(&h.to_le_bytes());
+        tga[16] = 32; // 32 bpp BGRA
+        tga[17] = 0x28; // top-left origin, 8 alpha bits
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = 18 + (y * w as usize + x) * 4;
+                if x < 32 {
+                    tga[off] = 0; // B
+                    tga[off + 1] = 0; // G
+                    tga[off + 2] = 255; // R
+                    tga[off + 3] = 255; // A
+                }
+            }
+        }
+        let tga_path = assets.join("Hero.tga");
+        fs::write(&tga_path, &tga).unwrap();
+        fs::write(
+            format!("{}.meta", tga_path.display()),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000009\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  alphaIsTransparency: 1\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    maxTextureSize: 32\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).unwrap();
+        let unbound_assets = dir.join("stage/assets/unbound");
+        let staged_tga = unbound_assets.join("assets/Assets/Hero.tga");
+        fs::create_dir_all(staged_tga.parent().unwrap()).unwrap();
+        fs::copy(&tga_path, &staged_tga).unwrap();
+
+        let mut packed_assets = vec!["assets/Assets/Hero.tga".to_string()];
+        let mut asset_index = vec![PackedAssetEntry {
+            guid: "00000000000000000000000000000009".to_string(),
+            unity_path: "Assets/Hero.tga".to_string(),
+            pack_path: "assets/Assets/Hero.tga".to_string(),
+            kind: "texture".to_string(),
+            texture: None,
+        }];
+
+        compress_android_textures(
+            &project,
+            &unbound_assets,
+            &mut packed_assets,
+            &mut asset_index,
+            AndroidTextureCompression::Astc4x4,
+        )
+        .unwrap();
+
+        assert_eq!(asset_index[0].pack_path, "assets/Assets/Hero.tga.utex");
+        assert_eq!(packed_assets, vec!["assets/Assets/Hero.tga.utex"]);
+        let utex_bytes = fs::read(unbound_assets.join("assets/Assets/Hero.tga.utex")).unwrap();
+        let parsed = unbound_bundle::utex::decode(&utex_bytes).unwrap();
+        assert_eq!((parsed.width, parsed.height), (32, 32));
+        assert_eq!(parsed.format, unbound_bundle::utex::UtexFormat::Astc4x4);
 
         let _ = fs::remove_dir_all(&dir);
     }

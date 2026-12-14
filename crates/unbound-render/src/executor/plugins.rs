@@ -124,6 +124,7 @@ type RenderingEventAndData = extern "C" fn(i32, *mut c_void);
 /// storage format `stored` (None: it is): an sRGB color texture (`srgb`) of a Linear color space
 /// project (`color_space` 1) is sRGB there, `GL_SRGB8_ALPHA8` (tests/projects/nativegfx
 /// `name ...`); in a Gamma project no texture is (unmeasured: the probe's project is Linear).
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn device_format(
     stored: gl_interop::InternalFormat,
     srgb: bool,

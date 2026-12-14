@@ -759,6 +759,9 @@ mod android_impl {
             let looper_cls = env_fn!(env, FindClass)(env, c"android/os/Looper".as_ptr());
             if looper_cls.is_null() || env_fn!(env, ExceptionCheck)(env) != 0 {
                 env_fn!(env, ExceptionClear)(env);
+                if !looper_cls.is_null() {
+                    env_fn!(env, DeleteLocalRef)(env, looper_cls);
+                }
                 return false;
             }
             let my_looper_id = env_fn!(env, GetStaticMethodID)(

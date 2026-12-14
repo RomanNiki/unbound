@@ -71,18 +71,28 @@ pub fn has_test_segment(unity_path: &str, exclude_samples: bool) -> bool {
     })
 }
 
-/// Returns true if any path segment is a native Apple/macOS bundle directory (`.dSYM`,
-/// `.bundle`, `.framework`, `.xcframework`, `.app`) whose internal `Contents/Resources/`
-/// layout must not be confused with a Unity `Resources/` folder or packed as runtime assets.
+/// Returns true if any directory (non-final) path segment is a native Apple/macOS bundle
+/// directory (`.dSYM`, `.bundle`, `.framework`, `.xcframework`, `.app`) whose internal
+/// `Contents/Resources/` layout must not be confused with a Unity `Resources/` folder or packed as
+/// runtime assets. Regular files ending in `.bundle` (Unity AssetBundles / Addressables bundles)
+/// are not matched.
 pub fn has_native_bundle_segment(unity_path: &str) -> bool {
-    unity_path.split(['/', '\\']).any(|seg| {
+    let mut segments = unity_path.split(['/', '\\']).peekable();
+    while let Some(seg) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
         let lower = seg.to_ascii_lowercase();
-        lower.ends_with(".dsym")
+        if lower.ends_with(".dsym")
             || lower.ends_with(".bundle")
             || lower.ends_with(".framework")
             || lower.ends_with(".xcframework")
             || lower.ends_with(".app")
-    })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns true if any path segment matches `Resources` (case-insensitive) outside native plugin
@@ -105,9 +115,6 @@ pub fn is_streaming_assets_unity_path(unity_path: &str) -> bool {
 
 /// Returns true for compile-time/native plugin files that are not packed as runtime Unity assets.
 pub fn is_excluded_runtime_asset(path: &Path) -> bool {
-    if has_native_bundle_segment(&path.to_string_lossy()) {
-        return true;
-    }
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
@@ -246,7 +253,10 @@ pub fn discover_mobile_assets_with_scenes(
             continue;
         }
         let unity_path = asset.path.replace('\\', "/");
-        if has_editor_segment(&unity_path) || has_test_segment(&unity_path, opts.exclude_samples) {
+        if has_editor_segment(&unity_path)
+            || has_test_segment(&unity_path, opts.exclude_samples)
+            || has_native_bundle_segment(&unity_path)
+        {
             continue;
         }
 
@@ -311,6 +321,9 @@ pub fn discover_mobile_assets_with_scenes(
                 }
                 if let Ok(rel) = p.strip_prefix(&project.root) {
                     let unity_path = rel.to_string_lossy().replace('\\', "/");
+                    if has_native_bundle_segment(&unity_path) {
+                        continue;
+                    }
                     out.path_to_unity
                         .entry(p.to_path_buf())
                         .or_insert(unity_path);
@@ -716,8 +729,20 @@ mod tests {
         assert!(!has_resources_segment(
             "Assets/Plugins/Mac/Plugin.bundle/Contents/Resources/icon.png"
         ));
-        assert!(is_excluded_runtime_asset(Path::new(
-            "Assets/Plugins/Mac/Audio.bundle.dSYM/Contents/Resources/DWARF/Audio"
+        // Unity AssetBundle / Addressables `.bundle` regular files must remain included.
+        assert!(!has_native_bundle_segment(
+            "Assets/StreamingAssets/levels.bundle"
+        ));
+        assert!(!has_native_bundle_segment(
+            "Assets/StreamingAssets/aa/Android/group_all.bundle"
+        ));
+        assert!(!is_excluded_runtime_asset(Path::new(
+            "Assets/StreamingAssets/levels.bundle"
+        )));
+        // Absolute host paths containing `.app`/`.bundle` parent directories outside project.root
+        // must not cause `is_excluded_runtime_asset` to drop project assets.
+        assert!(!is_excluded_runtime_asset(Path::new(
+            "/tmp/my.app/project/Assets/Game/Resources/Hud.prefab"
         )));
         // Control: ordinary Unity Resources folder remains included.
         assert!(!has_native_bundle_segment(

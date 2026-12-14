@@ -1964,10 +1964,23 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         )?;
     }
 
+    // Parse optional `mainTemplate.gradle` once so `:unbound_compat` (Crashlytics detection) and
+    // `:app` (`build.gradle` extra dependencies) share the exact same result without redundant I/O.
+    let main_template_content = cfg
+        .plugins
+        .main_template_gradle
+        .as_ref()
+        .map(fs::read_to_string)
+        .transpose()?;
+    let main_template_extra_deps = main_template_content
+        .as_deref()
+        .map(extract_main_template_extra_dependencies)
+        .unwrap_or_default();
+
     // 3. Generate `:unbound_compat` library subproject (`com.unity3d.player.*` + `com.unbound.android.*`)
     //    so both `:app` and Unity `.androidlib` subprojects (e.g. `mobilenotifications.androidlib`)
     //    can compile against `com.unity3d.player.UnityPlayer` without duplicating classes.
-    emit_unbound_compat_subproject(out_dir, cfg)?;
+    emit_unbound_compat_subproject(out_dir, cfg, &main_template_extra_deps)?;
 
     // 4. Generate `.androidlib` library subprojects
     let mut subproject_names = Vec::new();
@@ -1988,7 +2001,12 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     fs::write(out_dir.join("build.gradle"), root_gradle)?;
 
     // 6. `:app` `build.gradle`
-    let app_gradle = generate_app_build_gradle(cfg, &subproject_names)?;
+    let app_gradle = generate_app_build_gradle(
+        cfg,
+        &subproject_names,
+        main_template_content.as_deref(),
+        &main_template_extra_deps,
+    )?;
     fs::write(app_dir.join("build.gradle"), app_gradle)?;
 
     // 7. Optional `proguard-user.txt`
@@ -2159,7 +2177,11 @@ pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option
     }
 }
 
-fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<'_>) -> Result<()> {
+fn emit_unbound_compat_subproject(
+    gradle_root: &Path,
+    cfg: &GradleProjectConfig<'_>,
+    main_template_extra_deps: &[(String, String, String, String)],
+) -> Result<()> {
     let mod_dir = gradle_root.join("unbound_compat");
     let main_dir = mod_dir.join("src/main");
     fs::create_dir_all(main_dir.join("res/values"))?;
@@ -2171,14 +2193,7 @@ fn emit_unbound_compat_subproject(gradle_root: &Path, cfg: &GradleProjectConfig<
         main_dir.join("res/values/styles.xml"),
         default_unity_android_styles_xml(),
     )?;
-    let extra_deps = cfg
-        .plugins
-        .main_template_gradle
-        .as_ref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|content| extract_main_template_extra_dependencies(&content))
-        .unwrap_or_default();
-    if has_firebase_crashlytics(cfg.plugins, &extra_deps) {
+    if has_firebase_crashlytics(cfg.plugins, main_template_extra_deps) {
         fs::write(
             main_dir.join("res/values/crashlytics_build_id.xml"),
             generate_crashlytics_build_id_xml(
@@ -2487,10 +2502,10 @@ fn generate_root_build_gradle(
 fn generate_app_build_gradle(
     cfg: &GradleProjectConfig<'_>,
     subprojects: &[String],
+    main_template_content: Option<&str>,
+    main_template_extra_deps: &[(String, String, String, String)],
 ) -> Result<String> {
-    let mut main_template_extra_deps: Vec<(String, String, String, String)> = Vec::new();
-    if let Some(tpl) = &cfg.plugins.main_template_gradle {
-        let content = fs::read_to_string(tpl)?;
+    if let Some(content) = main_template_content {
         // Unity's default `mainTemplate.gradle` targets the `com.android.library` `unityLibrary`
         // module and contains Unity-internal macros (`**APPLY_PLUGINS**`, `**IL_CPP_BUILD_SETUP**`).
         // Only use it verbatim when the project explicitly supplies a standalone `:app` template.
@@ -2498,9 +2513,8 @@ fn generate_app_build_gradle(
             && !content.contains("**APPLY_PLUGINS**")
             && !content.contains("**IL_CPP_BUILD_SETUP**");
         if is_standalone_app {
-            return Ok(substitute_unity_template_tokens(&content, cfg));
+            return Ok(substitute_unity_template_tokens(content, cfg));
         }
-        main_template_extra_deps = extract_main_template_extra_dependencies(&content);
     }
 
     let kotlin_plugin = if cfg.plugins.has_kotlin() {
@@ -2584,7 +2598,7 @@ fn generate_app_build_gradle(
             deps.push_str("    }\n");
         }
     }
-    for (config, group, artifact, version) in &main_template_extra_deps {
+    for (config, group, artifact, version) in main_template_extra_deps {
         let key = format!("{group}:{artifact}");
         if cfg.plugins.edm.packages.contains_key(&key) {
             continue;
@@ -2674,6 +2688,59 @@ dependencies {{
     ))
 }
 
+fn strip_groovy_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
+                let escaped = line[i + 1..].chars().next().unwrap();
+                out.push(escaped);
+                i += 1 + escaped.len_utf8();
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn extract_main_template_extra_dependencies(
     content: &str,
 ) -> Vec<(String, String, String, String)> {
@@ -2682,19 +2749,21 @@ fn extract_main_template_extra_dependencies(
     let mut in_deps = false;
     let mut brace_depth: usize = 0;
     let mut in_resolver_block = false;
+    let mut in_block_comment = false;
 
     for raw_line in content.lines() {
         let trimmed_raw = raw_line.trim();
-        if trimmed_raw.contains("Android Resolver Dependencies Start") {
+        if !in_block_comment && trimmed_raw.contains("Android Resolver Dependencies Start") {
             in_resolver_block = true;
             continue;
         }
-        if trimmed_raw.contains("Android Resolver Dependencies End") {
+        if !in_block_comment && trimmed_raw.contains("Android Resolver Dependencies End") {
             in_resolver_block = false;
             continue;
         }
 
-        let code = raw_line.split("//").next().unwrap_or("").trim();
+        let stripped = strip_groovy_comments(raw_line, &mut in_block_comment);
+        let code = stripped.trim();
         if code.is_empty() {
             continue;
         }
@@ -4237,6 +4306,12 @@ dependencies {
     implementation 'com.resolved:by-edm:4.0.0'
     // Android Resolver Dependencies End
     // implementation 'com.commented:out:1.0.0'
+    /* implementation 'com.block.inline:ignored:1.0.0' */
+    /*
+     * implementation 'com.google.firebase:firebase-crashlytics-unity:12.10.1'
+     * }
+     */
+    /* active after inline comment */ implementation 'com.example:after-block-comment:2.0.0'
     implementation 'androidx.work:work-runtime:2.9.1'
 }
 "#;
@@ -4268,8 +4343,18 @@ dependencies {
                     "runtime-only".to_string(),
                     "3.0.1".to_string(),
                 ),
+                (
+                    "implementation".to_string(),
+                    "com.example".to_string(),
+                    "after-block-comment".to_string(),
+                    "2.0.0".to_string(),
+                ),
             ]
         );
+        assert!(!has_firebase_crashlytics(
+            &AndroidSdkPlugins::default(),
+            &deps
+        ));
     }
 
     #[test]
