@@ -586,53 +586,118 @@ fn append_default_post_install(out: &mut String, effective_target: &str) {
 
 /// Checks whether a `project.pbxproj` file defines a `PBXNativeTarget` with the given `name`.
 pub(crate) fn pbxproj_has_native_target(pbxproj: &str, target_name: &str) -> bool {
-    let mut in_object = false;
-    let mut brace_depth: i32 = 0;
-    let mut is_native_target = false;
-    let mut matched_name = false;
+    #[derive(Default)]
+    struct PbxBlock {
+        is_native_target: bool,
+        matched_name: bool,
+    }
 
-    for raw_line in pbxproj.lines() {
-        let trimmed = raw_line.trim();
-        if !in_object {
-            if trimmed.ends_with("= {") || trimmed.ends_with("={") {
-                in_object = true;
-                brace_depth = 1;
-                is_native_target = false;
-                matched_name = false;
+    let check_stmt = |stmt: &str, stack: &mut [PbxBlock]| {
+        let Some(top) = stack.last_mut() else {
+            return;
+        };
+        let Some((key, val)) = stmt.trim().split_once('=') else {
+            return;
+        };
+        match key.trim() {
+            "isa" if val.trim() == "PBXNativeTarget" => {
+                top.is_native_target = true;
             }
-            continue;
-        }
-        if brace_depth == 1 {
-            if trimmed == "isa = PBXNativeTarget;" {
-                is_native_target = true;
-            } else if let Some(rest) = trimmed.strip_prefix("name = ")
-                && let Some(val) = rest.strip_suffix(';')
-            {
-                let unquoted = val
-                    .trim()
+            "name" => {
+                let trimmed = val.trim();
+                let unquoted = trimmed
                     .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or_else(|| val.trim());
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(trimmed);
                 if unquoted == target_name {
-                    matched_name = true;
+                    top.matched_name = true;
                 }
             }
+            _ => {}
         }
-        for ch in trimmed.chars() {
+    };
+
+    let mut stack: Vec<PbxBlock> = Vec::new();
+    let mut in_block_comment = false;
+
+    for raw_line in pbxproj.lines() {
+        let mut clean = String::with_capacity(raw_line.len());
+        let mut chars = raw_line.chars().peekable();
+        let mut in_quote = false;
+        let mut escaped = false;
+        while let Some(ch) = chars.next() {
+            if in_block_comment {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if in_quote {
+                clean.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quote = false;
+                }
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                in_block_comment = true;
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if ch == '"' {
+                in_quote = true;
+            }
+            clean.push(ch);
+        }
+
+        let mut token = String::new();
+        let mut in_q = false;
+        let mut esc = false;
+        for ch in clean.chars() {
+            if in_q {
+                token.push(ch);
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_q = false;
+                }
+                continue;
+            }
             match ch {
-                '{' => brace_depth += 1,
-                '}' => brace_depth -= 1,
-                _ => {}
+                '"' => {
+                    in_q = true;
+                    token.push(ch);
+                }
+                '{' => {
+                    token.clear();
+                    stack.push(PbxBlock::default());
+                }
+                ';' => {
+                    check_stmt(&token, &mut stack);
+                    token.clear();
+                }
+                '}' => {
+                    check_stmt(&token, &mut stack);
+                    token.clear();
+                    if let Some(popped) = stack.pop()
+                        && popped.is_native_target
+                        && popped.matched_name
+                    {
+                        return true;
+                    }
+                }
+                _ => token.push(ch),
             }
-        }
-        if brace_depth <= 0 {
-            if is_native_target && matched_name {
-                return true;
-            }
-            in_object = false;
-            brace_depth = 0;
-            is_native_target = false;
-            matched_name = false;
         }
     }
     false
@@ -683,8 +748,9 @@ fn parse_ruby_quoted_prefix(s: &str) -> Option<(&str, &str)> {
 }
 
 /// Parses `target 'Name' do` / `target "Name" do` / `target('Name') do`, returning
-/// `(target_name, is_inline_closed)` where `is_inline_closed` is true for one-line `target '...' do end`.
-fn parse_podfile_target_header(code: &str) -> Option<(&str, bool)> {
+/// `(target_name, inline_body)` where `inline_body` is `Some(body)` for one-line
+/// `target '...' do [body] end` and `None` for multi-line blocks.
+fn parse_podfile_target_header(code: &str) -> Option<(&str, Option<&str>)> {
     let trimmed = code.trim();
     let after_kw = trimmed
         .strip_prefix("target")
@@ -704,8 +770,16 @@ fn parse_podfile_target_header(code: &str) -> Option<(&str, bool)> {
         || tail.starts_with("do|")
     {
         tail = tail[2..].trim();
-        let inline_closed = tail == "end" || tail.ends_with(" end") || tail.ends_with(";end");
-        return Some((name, inline_closed));
+        let inline_body = if tail == "end" {
+            Some("")
+        } else if let Some(body) = tail.strip_suffix(" end") {
+            Some(body.trim())
+        } else if let Some(body) = tail.strip_suffix(";end") {
+            Some(body.trim())
+        } else {
+            None
+        };
+        return Some((name, inline_body));
     }
     None
 }
@@ -758,10 +832,14 @@ fn ruby_block_depth_delta(code: &str) -> i32 {
             .rfind(" do|")
             .is_some_and(|pos| trimmed[pos + 4..].contains('|'));
     let opens_kw = [
-        "if ", "unless ", "case ", "while ", "until ", "for ", "begin", "def ", "class ", "module ",
+        "if ", "unless ", "case ", "while ", "until ", "for ", "def ", "class ", "module ",
     ]
     .iter()
-    .any(|kw| trimmed == *kw || trimmed.starts_with(kw));
+    .any(|kw| trimmed.starts_with(kw))
+        || trimmed == "begin"
+        || trimmed.starts_with("begin ")
+        || trimmed.starts_with("begin\t")
+        || trimmed.starts_with("begin;");
     let closes_inline = trimmed.ends_with(" end") || trimmed.ends_with(";end");
     if (opens_do || opens_kw) && !closes_inline {
         1
@@ -888,14 +966,18 @@ pub(crate) fn reconcile_postprocess_podfile(
 
         if !in_merged_target {
             if other_top_depth == 0
-                && let Some((name, inline_closed)) = parse_podfile_target_header(trimmed)
+                && let Some((name, inline_body)) = parse_podfile_target_header(trimmed)
                 && (name == "UnityFramework" || name == "Unity-iPhone")
             {
                 if !inserted_merged_placeholder {
                     top_items.push(TopItem::MergedTarget);
                     inserted_merged_placeholder = true;
                 }
-                if !inline_closed {
+                if let Some(body) = inline_body {
+                    for stmt in body.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                        merged_body.push(format!("  {stmt}"));
+                    }
+                } else {
                     in_merged_target = true;
                     merged_target_depth = 1;
                 }
@@ -923,10 +1005,16 @@ pub(crate) fn reconcile_postprocess_podfile(
         }
 
         if merged_target_depth == 1
-            && let Some((name, inline_closed)) = parse_podfile_target_header(trimmed)
+            && let Some((name, inline_body)) = parse_podfile_target_header(trimmed)
             && (name == "UnityFramework" || name == "Unity-iPhone")
         {
-            if !inline_closed {
+            if let Some(body) = inline_body {
+                for stmt in body.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !stmt.starts_with("inherit!") {
+                        merged_body.push(format!("  {stmt}"));
+                    }
+                }
+            } else {
                 in_nested_unwrapped_target = true;
                 nested_unwrapped_depth = 1;
             }
@@ -1589,12 +1677,6 @@ fn materialize_sim_skipped_stubs_for_export(xcode_dir: &Path, managed_lib: &Path
 fn is_macho_dylib(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
-    const MH_MAGIC: u32 = 0xfeed_face;
-    const MH_CIGAM: u32 = 0xcefa_edfe;
-    const MH_MAGIC_64: u32 = 0xfeed_facf;
-    const MH_CIGAM_64: u32 = 0xcffa_edfe;
-    const FAT_MAGIC: u32 = 0xcafe_babe;
-    const FAT_MAGIC_64: u32 = 0xcafe_babf;
     const MH_DYLIB: u32 = 6;
 
     fn check_thin(file: &mut fs::File, offset: u64) -> bool {
@@ -1607,8 +1689,12 @@ fn is_macho_dylib(path: &Path) -> bool {
         }
         let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let filetype = match magic_be {
-            MH_MAGIC | MH_MAGIC_64 => u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]),
-            MH_CIGAM | MH_CIGAM_64 => u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]),
+            MACHO_MH_MAGIC | MACHO_MH_MAGIC_64 => {
+                u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]])
+            }
+            MACHO_MH_CIGAM | MACHO_MH_CIGAM_64 => {
+                u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]])
+            }
             _ => return false,
         };
         filetype == MH_DYLIB
@@ -1623,8 +1709,10 @@ fn is_macho_dylib(path: &Path) -> bool {
     }
     let magic_be = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     match magic_be {
-        MH_MAGIC | MH_MAGIC_64 | MH_CIGAM | MH_CIGAM_64 => check_thin(&mut file, 0),
-        FAT_MAGIC => {
+        MACHO_MH_MAGIC | MACHO_MH_MAGIC_64 | MACHO_MH_CIGAM | MACHO_MH_CIGAM_64 => {
+            check_thin(&mut file, 0)
+        }
+        MACHO_FAT_MAGIC => {
             let nfat = u32::from_be_bytes([head[4], head[5], head[6], head[7]]).min(32);
             for i in 0..nfat {
                 let entry_off = 8u64 + u64::from(i) * 20;
@@ -1642,7 +1730,7 @@ fn is_macho_dylib(path: &Path) -> bool {
             }
             false
         }
-        FAT_MAGIC_64 => {
+        MACHO_FAT_MAGIC_64 => {
             let nfat = u32::from_be_bytes([head[4], head[5], head[6], head[7]]).min(32);
             for i in 0..nfat {
                 let entry_off = 8u64 + u64::from(i) * 32;
@@ -1813,7 +1901,9 @@ fn for_each_ar_member(
         let Ok(member_size) = size_str.trim().parse::<u64>() else {
             break;
         };
-        let payload_start = pos + 60;
+        let Some(payload_start) = pos.checked_add(60) else {
+            break;
+        };
         let Some(payload_end) = payload_start.checked_add(member_size) else {
             break;
         };
@@ -1890,7 +1980,7 @@ fn inspect_macho_arm64_sim_support(file: &mut fs::File, offset: u64, size: u64) 
     }
     let ncmds = read_u32_endian(&hdr[16..20], little_endian);
     let sizeofcmds = read_u32_endian(&hdr[20..24], little_endian) as usize;
-    let avail = size.saturating_sub(hdr_len as u64) as usize;
+    let avail = usize::try_from(size.saturating_sub(hdr_len as u64)).unwrap_or(usize::MAX);
     let cmd_bytes_len = sizeofcmds.min(avail).min(16 * 1024 * 1024);
     if file.seek(SeekFrom::Start(offset + hdr_len as u64)).is_err() {
         return MachoArm64Check::Arm64 {
@@ -1909,12 +1999,15 @@ fn inspect_macho_arm64_sim_support(file: &mut fs::File, offset: u64, size: u64) 
     let mut has_device = false;
     let mut pos = 0usize;
     for _ in 0..ncmds {
-        if pos + 8 > cmds.len() {
+        if pos.checked_add(8).is_none_or(|end| end > cmds.len()) {
             break;
         }
         let cmd = read_u32_endian(&cmds[pos..pos + 4], little_endian);
         let cmdsize = read_u32_endian(&cmds[pos + 4..pos + 8], little_endian) as usize;
-        if cmdsize < 8 || pos + cmdsize > cmds.len() {
+        let Some(next_pos) = pos.checked_add(cmdsize) else {
+            break;
+        };
+        if cmdsize < 8 || next_pos > cmds.len() {
             break;
         }
         if cmd == MACHO_LC_BUILD_VERSION && cmdsize >= 12 {
@@ -1927,7 +2020,7 @@ fn inspect_macho_arm64_sim_support(file: &mut fs::File, offset: u64, size: u64) 
         } else if cmd == MACHO_LC_VERSION_MIN_IPHONEOS {
             has_device = true;
         }
-        pos += cmdsize;
+        pos = next_pos;
     }
     MachoArm64Check::Arm64 {
         has_sim,
@@ -1938,8 +2031,7 @@ fn inspect_macho_arm64_sim_support(file: &mut fs::File, offset: u64, size: u64) 
 fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u64) -> bool {
     let mut found_macho = false;
     let mut found_arm64 = false;
-    let mut has_sim = false;
-    let mut has_device = false;
+    let mut has_device_only = false;
 
     let is_ar = for_each_ar_member(file, offset, size, |f, m_off, m_size| {
         match inspect_macho_arm64_sim_support(f, m_off, m_size) {
@@ -1953,10 +2045,9 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
             } => {
                 found_macho = true;
                 found_arm64 = true;
-                has_sim |= s;
-                has_device |= d;
                 // Stop scanning as soon as a device-only arm64 object is found.
                 if d && !s {
+                    has_device_only = true;
                     return false;
                 }
             }
@@ -1970,7 +2061,7 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
         if !found_arm64 {
             return false;
         }
-        return has_sim || !has_device;
+        return !has_device_only;
     }
 
     match inspect_macho_arm64_sim_support(file, offset, size) {
@@ -2009,7 +2100,7 @@ fn extract_defined_c_exports_from_macho(
     };
     let ncmds = read_u32_endian(&hdr[16..20], little_endian);
     let sizeofcmds = read_u32_endian(&hdr[20..24], little_endian) as usize;
-    let avail = size.saturating_sub(hdr_len as u64) as usize;
+    let avail = usize::try_from(size.saturating_sub(hdr_len as u64)).unwrap_or(usize::MAX);
     let cmd_bytes_len = sizeofcmds.min(avail).min(16 * 1024 * 1024);
     if file.seek(SeekFrom::Start(offset + hdr_len as u64)).is_err() {
         return;
@@ -2022,12 +2113,15 @@ fn extract_defined_c_exports_from_macho(
     let mut symtab_info: Option<(u64, u32, u64, usize)> = None;
     let mut pos = 0usize;
     for _ in 0..ncmds {
-        if pos + 8 > cmds.len() {
+        if pos.checked_add(8).is_none_or(|end| end > cmds.len()) {
             break;
         }
         let cmd = read_u32_endian(&cmds[pos..pos + 4], little_endian);
         let cmdsize = read_u32_endian(&cmds[pos + 4..pos + 8], little_endian) as usize;
-        if cmdsize < 8 || pos + cmdsize > cmds.len() {
+        let Some(next_pos) = pos.checked_add(cmdsize) else {
+            break;
+        };
+        if cmdsize < 8 || next_pos > cmds.len() {
             break;
         }
         if cmd == MACHO_LC_SYMTAB && cmdsize >= 24 {
@@ -2038,7 +2132,7 @@ fn extract_defined_c_exports_from_macho(
             symtab_info = Some((symoff, nsyms, stroff, strsize));
             break;
         }
-        pos += cmdsize;
+        pos = next_pos;
     }
     let Some((symoff, nsyms, stroff, strsize)) = symtab_info else {
         return;
@@ -2122,13 +2216,16 @@ fn extract_defined_c_exports_from_archive(path: &Path, out: &mut BTreeSet<String
 
 fn xcframework_plist_supports_ios_simulator_arm64(plist: &str) -> bool {
     // Check each library <dict> entry independently so an xcframework containing device `arm64`
-    // plus simulator `x86_64` does not false-positive as supporting simulator `arm64`.
+    // plus simulator `x86_64`, or tvos/watchos simulator `arm64`, does not false-positive.
     let mut found_dict = false;
     for segment in plist.split("<dict>").skip(1) {
         let block = segment.split("</dict>").next().unwrap_or(segment);
-        if block.contains("SupportedPlatform") {
+        if block.contains("<key>SupportedPlatform</key>") {
             found_dict = true;
-            if block.contains("simulator") && block.contains("arm64") {
+            if block.contains("<string>ios</string>")
+                && block.contains("<string>simulator</string>")
+                && block.contains("<string>arm64</string>")
+            {
                 return true;
             }
         }
@@ -2136,7 +2233,9 @@ fn xcframework_plist_supports_ios_simulator_arm64(plist: &str) -> bool {
     if found_dict {
         return false;
     }
-    plist.contains("simulator")
+    plist.contains("<string>ios</string>")
+        && plist.contains("<string>simulator</string>")
+        && plist.contains("<string>arm64</string>")
 }
 
 /// Checks whether a prebuilt native iOS binary plugin (`.a`, `.dylib`, `.framework`,
@@ -3047,10 +3146,17 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             &deployment_target,
             staged_local_pods.as_ref(),
         ) {
+            let merged_target = !pbxproj_has_native_target(&pbxproj, "UnityFramework")
+                && podfile_raw.contains("UnityFramework")
+                && !reconciled.contains("UnityFramework");
             fs::write(&podfile_path, reconciled)?;
-            println!(
-                "Reconciled postprocess Podfile target 'UnityFramework' -> 'Unity-iPhone' (single-target Xcode project)"
-            );
+            if merged_target {
+                println!(
+                    "Reconciled postprocess Podfile target 'UnityFramework' -> 'Unity-iPhone' (single-target Xcode project)"
+                );
+            } else {
+                println!("Restored staged LocalPods paths in postprocess Podfile");
+            }
         }
     }
 
@@ -9636,27 +9742,91 @@ end
     #[test]
     fn reconcile_postprocess_podfile_skips_when_unity_framework_exists_or_not_referenced() {
         let two_target_pbx = "\
-\t\t1111 = {
+// !$*UTF8*$!
+{
+\tarchiveVersion = 1;
+\tclasses = {
+\t};
+\tobjectVersion = 54;
+\tobjects = {
+/* Begin PBXGroup section */
+\t\t0000 = {
+\t\t\tisa = PBXGroup;
+\t\t\tname = UnityFramework;
+\t\t};
+/* End PBXGroup section */
+/* Begin PBXNativeTarget section */
+\t\t1111 /* Unity-iPhone */ = {
 \t\t\tisa = PBXNativeTarget;
 \t\t\tname = \"Unity-iPhone\";
 \t\t};
-\t\t2222 = {
+\t\t2222 /* UnityFramework */ = {
 \t\t\tisa = PBXNativeTarget;
 \t\t\tname = UnityFramework;
 \t\t};
+/* End PBXNativeTarget section */
+\t};
+\trootObject = 9999;
+}
 ";
+        assert!(pbxproj_has_native_target(two_target_pbx, "Unity-iPhone"));
+        assert!(pbxproj_has_native_target(two_target_pbx, "UnityFramework"));
+        assert!(!pbxproj_has_native_target(two_target_pbx, "MissingTarget"));
+
         let podfile_with_fw = "target 'UnityFramework' do\n  pod 'Foo', '1.0'\nend\n";
         assert!(
             reconcile_postprocess_podfile(podfile_with_fw, two_target_pbx, "13.0", None).is_none()
         );
 
-        let single_target_pbx =
-            "\t\t1111 = {\n\t\t\tisa = PBXNativeTarget;\n\t\t\tname = \"Unity-iPhone\";\n\t\t};\n";
+        let single_target_pbx = "\
+// !$*UTF8*$!
+{
+\tarchiveVersion = 1;
+\tclasses = {
+\t};
+\tobjectVersion = 54;
+\tobjects = {
+\t\t0000 = {
+\t\t\tisa = PBXGroup;
+\t\t\tname = UnityFramework;
+\t\t};
+\t\t1111 /* Unity-iPhone */ = {
+\t\t\tisa = PBXNativeTarget;
+\t\t\tname = \"Unity-iPhone\";
+\t\t};
+\t};
+\trootObject = 9999;
+}
+";
+        assert!(pbxproj_has_native_target(single_target_pbx, "Unity-iPhone"));
+        assert!(!pbxproj_has_native_target(
+            single_target_pbx,
+            "UnityFramework"
+        ));
+
         let podfile_single = "target 'Unity-iPhone' do\n  pod 'Foo', '1.0'\nend\n";
         assert!(
             reconcile_postprocess_podfile(podfile_single, single_target_pbx, "13.0", None)
                 .is_none()
         );
+
+        // `beginning = ...` must not be treated as a Ruby `begin` block opener, and inline
+        // one-line target bodies must be preserved when merging into `Unity-iPhone`.
+        let podfile_edge = "\
+beginning = true
+begin_setup = 'ok'
+target 'UnityFramework' do pod 'InlinePod', '1.0' end
+target 'Unity-iPhone' do
+  pod 'AppPod', '2.0'
+end
+";
+        let merged_edge =
+            reconcile_postprocess_podfile(podfile_edge, single_target_pbx, "13.0", None)
+                .expect("should merge inline UnityFramework target after begin-prefixed vars");
+        assert!(!merged_edge.contains("target 'UnityFramework'"));
+        assert!(merged_edge.contains("beginning = true"));
+        assert!(merged_edge.contains("pod 'InlinePod', '1.0'"));
+        assert!(merged_edge.contains("pod 'AppPod', '2.0'"));
 
         // Portable local pod override rewrites host path back to staged LocalPods path.
         let mut overrides = BTreeMap::new();
@@ -9827,6 +9997,10 @@ end
         let dev_ar = make_synthetic_ar_archive(&[("dev.o", &dev_obj)]);
         let sim_ar = make_synthetic_ar_archive(&[("sim.o", &sim_obj)]);
         let x86_ar = make_synthetic_ar_archive(&[("x86.o", &x86_obj)]);
+        let mixed_sim_first_ar =
+            make_synthetic_ar_archive(&[("sim.o", &sim_obj), ("dev.o", &dev_obj)]);
+        let mixed_dev_first_ar =
+            make_synthetic_ar_archive(&[("dev.o", &dev_obj), ("sim.o", &sim_obj)]);
         let fat_dev_ar = make_synthetic_fat_binary(&[
             (CPU_TYPE_X86_64, &x86_ar),
             (
@@ -9839,10 +10013,24 @@ end
         let sim_path = plugins_dir.join("libSimArm64.a");
         let x86_path = plugins_dir.join("libX86Only.a");
         let fat_path = plugins_dir.join("libLegacyFat.a");
+        let mixed_a_path = dir.join("libMixedSimFirst.a");
+        let mixed_b_path = dir.join("libMixedDevFirst.a");
         fs::write(&dev_path, &dev_ar).unwrap();
         fs::write(&sim_path, &sim_ar).unwrap();
         fs::write(&x86_path, &x86_ar).unwrap();
         fs::write(&fat_path, &fat_dev_ar).unwrap();
+        fs::write(&mixed_a_path, &mixed_sim_first_ar).unwrap();
+        fs::write(&mixed_b_path, &mixed_dev_first_ar).unwrap();
+
+        // Mixed archives with any device-only arm64 member must be rejected regardless of order.
+        assert!(!binary_supports_ios_simulator_arm64(
+            &mixed_a_path,
+            IosPluginKind::StaticLib
+        ));
+        assert!(!binary_supports_ios_simulator_arm64(
+            &mixed_b_path,
+            IosPluginKind::StaticLib
+        ));
 
         // Simulator pruning keeps only arm64-simulator archive and records all 3 skipped archives.
         let (kept_sim, skipped_sim) =
@@ -9885,11 +10073,17 @@ end
         assert!(!stub_c.contains("unrelated_sym"));
         assert!(!stub_c.contains("legacy_sym"));
 
-        // xcframework plist check distinguishes device-arm64 + sim-x86_64 from sim-arm64.
+        // xcframework plist check distinguishes device-arm64 + sim-x86_64 and tvos-sim-arm64
+        // from ios-sim-arm64.
         let xcfw_no_arm64_sim = "<dict><key>SupportedPlatform</key><string>ios</string><key>SupportedArchitectures</key><array><string>arm64</string></array></dict>\
             <dict><key>SupportedPlatform</key><string>ios</string><key>SupportedPlatformVariant</key><string>simulator</string><key>SupportedArchitectures</key><array><string>x86_64</string></array></dict>";
         assert!(!xcframework_plist_supports_ios_simulator_arm64(
             xcfw_no_arm64_sim
+        ));
+        let xcfw_tvos_sim_only = "<dict><key>SupportedPlatform</key><string>ios</string><key>SupportedArchitectures</key><array><string>arm64</string></array></dict>\
+            <dict><key>SupportedPlatform</key><string>tvos</string><key>SupportedPlatformVariant</key><string>simulator</string><key>SupportedArchitectures</key><array><string>arm64</string></array></dict>";
+        assert!(!xcframework_plist_supports_ios_simulator_arm64(
+            xcfw_tvos_sim_only
         ));
         let xcfw_with_arm64_sim = "<dict><key>SupportedPlatform</key><string>ios</string><key>SupportedPlatformVariant</key><string>simulator</string><key>SupportedArchitectures</key><array><string>arm64</string><string>x86_64</string></array></dict>";
         assert!(xcframework_plist_supports_ios_simulator_arm64(
