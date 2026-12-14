@@ -1404,23 +1404,19 @@ fn noise_velocity(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn limit_velocity(
     v: &mut [f32; 3],
     animated: [f32; 3],
     p: &NativeParticle,
     age: f32,
+    keep: f32,
     cfg: &NativeStepConfig,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
 ) {
     let f = cfg.flags;
     let seed = p.random_seed;
-    let dampen = clamp01(cfg.limit_dampen);
-    let keep = if dampen >= 1.0_f32 {
-        0.0_f32
-    } else {
-        ((1.0_f32 - dampen) as f64).powf((cfg.dt * 30.0_f32) as f64) as f32
-    };
     let mut total = vec3_add(*v, animated);
     if (f & CFG_LIMIT_SEPARATE_AXES) != 0 {
         let random = module_vector(seed, LIMIT_VEL_SALT);
@@ -1477,11 +1473,13 @@ fn limit_velocity(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn move_particle(
     p: &mut NativeParticle,
     age: f32,
     group_seed: u32,
     force_sample: [f32; 3],
+    limit_keep: f32,
     cfg: &NativeStepConfig,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
@@ -1625,7 +1623,7 @@ fn move_particle(
     }
 
     if (f & CFG_LIMIT_VELOCITY_ENABLED) != 0 {
-        limit_velocity(&mut v, animated, p, age, cfg, curves, keys);
+        limit_velocity(&mut v, animated, p, age, limit_keep, cfg, curves, keys);
     }
 
     p.velocity = v;
@@ -1703,6 +1701,16 @@ fn step_chunk(
     let death_subs = (flags & CFG_DEATH_SUBS) != 0;
     let has_rot = (flags & (CFG_ROTATION_ENABLED | CFG_ROTATION_BY_SPEED_ENABLED)) != 0;
     let dt = cfg.dt;
+    let limit_keep = if (flags & CFG_LIMIT_VELOCITY_ENABLED) != 0 {
+        let dampen = clamp01(cfg.limit_dampen);
+        if dampen >= 1.0_f32 {
+            0.0_f32
+        } else {
+            ((1.0_f32 - dampen) as f64).powf((dt * 30.0_f32) as f64) as f32
+        }
+    } else {
+        1.0_f32
+    };
     let mut any_dead = false;
     let mut any_trail_carrier = false;
     let mut group_seed = 0u32;
@@ -1753,6 +1761,7 @@ fn step_chunk(
                     age_before,
                     group_seed,
                     force_sample,
+                    limit_keep,
                     cfg,
                     curves,
                     keys,
@@ -1802,6 +1811,7 @@ fn step_chunk(
                     age_before,
                     group_seed,
                     force_sample,
+                    limit_keep,
                     cfg,
                     curves,
                     keys,
@@ -1813,8 +1823,16 @@ fn step_chunk(
             continue;
         }
 
-        let (_speed_mod, moving) =
-            move_particle(p, age, group_seed, force_sample, cfg, curves, keys);
+        let (_speed_mod, moving) = move_particle(
+            p,
+            age,
+            group_seed,
+            force_sample,
+            limit_keep,
+            cfg,
+            curves,
+            keys,
+        );
         if has_rot {
             p.angular_velocity = angular_velocity(p, age, moving, cfg, curves, keys);
         }
