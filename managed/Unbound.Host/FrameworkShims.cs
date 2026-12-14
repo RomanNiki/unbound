@@ -123,7 +123,6 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"),
         ("System.Reflection.Module", "get_Name"),
-        ("System.AppDomain", "GetAssemblies"),
     };
 
     internal static byte[] Redirect(byte[] image) => Redirect(image, playerOnly: false);
