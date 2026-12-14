@@ -1221,6 +1221,31 @@ namespace Unbound.Runtime
             return name;
         }
 
+        internal static Assembly ResolveGameAssembly(string simpleName)
+        {
+            if (string.IsNullOrEmpty(simpleName)) return null;
+            for (int i = 0; i < s_Assemblies.Count; i++)
+            {
+                var asm = s_Assemblies[i];
+                if (string.Equals(asm.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
+                    return asm;
+            }
+            if (s_Context != null)
+            {
+                foreach (var asm in s_Context.Assemblies)
+                {
+                    if (string.Equals(asm.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
+                        return asm;
+                }
+                if (s_Context.Has(simpleName))
+                {
+                    try { return s_Context.LoadFromAssemblyName(new AssemblyName(simpleName)); }
+                    catch (Exception) { }
+                }
+            }
+            return null;
+        }
+
         /// <summary>Resolves an assembly name for <see cref="ResolveType"/> and <see cref="Unbound.MonoType"/>
         /// without triggering duplicate <see cref="AppDomain.AssemblyResolve"/> invocations.</summary>
         internal static Assembly ResolveAssemblyForType(AssemblyName name, AssemblyLoadContext callerAlc = null)
@@ -1912,7 +1937,7 @@ namespace Unbound.Runtime
                 {
                     depSalt = "|" + Dependencies(original, out depStamps);
                 }
-                var key = Hash(original, Path.GetFileName(game.Dll) + "|" + ImageFilterVersion + "|" + PeImage.Version + depSalt);
+                var key = Hash(original, Path.GetFileName(game.Dll) + "|" + AdaptedManifest.EffectiveFilterKey() + "|" + PeImage.Version + depSalt);
                 var record = Path.Combine(adapted, "inputs", key);
                 var path = File.Exists(record) ? File.ReadAllText(record) : null;
                 if (path == null || (path.Length > 0 && !File.Exists(path)))

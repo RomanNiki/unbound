@@ -1397,5 +1397,425 @@ namespace UnityEngine.Tests
             }
             return weak;
         }
+
+        [Fact]
+        public void BinaryFormatterDeserializeResolvesCollectibleGameDomainAssembliesAndPreservesSettings()
+        {
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-bf-collectible-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = Unbound.Runtime.GameDomain.ImageFilter;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, ProjectInfo.UnboundFolder);
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+
+                var (rawWeak, fixedWeak, failure) = RunCollectibleBinaryFormatterScenario(tempDir);
+
+                failure?.Throw();
+                Assert.True(rawWeak == null || CollectibleContexts.WaitForCollection(rawWeak), "Raw collectible GameLoadContext was not collected");
+                Assert.True(fixedWeak == null || CollectibleContexts.WaitForCollection(fixedWeak), "Redirected collectible GameLoadContext was not collected");
+            }
+            finally
+            {
+                Unbound.Runtime.GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (WeakReference RawWeak, WeakReference FixedWeak, System.Runtime.ExceptionServices.ExceptionDispatchInfo Failure)
+            RunCollectibleBinaryFormatterScenario(string tempDir)
+        {
+            var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+            var modelName = "BfDataModel_" + suffix;
+            var readerName = "BfReader_" + suffix;
+            WeakReference rawWeak = null;
+            WeakReference fixedWeak = null;
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo failure = null;
+            try
+            {
+                var srfRef = MetadataReference.CreateFromFile(
+                    typeof(System.Runtime.Serialization.Formatters.Binary.BinaryFormatter).Assembly.Location);
+
+                const string modelSource = """
+                    using System;
+                    using System.Reflection;
+
+                    [assembly: AssemblyVersion("1.0.0.0")]
+
+                    namespace BfProbeModel
+                    {
+                        [Serializable]
+                        public class RecordBase
+                        {
+                            public int Id;
+                        }
+
+                        [Serializable]
+                        public sealed class NestedPayload
+                        {
+                            public int[] Scores;
+                        }
+
+                        [Serializable]
+                        public sealed class ItemRecord : RecordBase
+                        {
+                            public string Label;
+                            public NestedPayload Nested;
+                        }
+
+                        [Serializable]
+                        public sealed class Envelope
+                        {
+                            public System.Collections.Generic.List<RecordBase> Items;
+                            public ItemRecord[] Flat;
+                            public ItemRecord[,] Grid;
+                        }
+
+                        [Serializable]
+                        public sealed class SurrogateTarget
+                        {
+                            public int Value;
+                        }
+                    }
+                    """;
+
+                var modelComp = WideFloatsTests.Compilation(modelSource, OptimizationLevel.Release, modelName);
+                var modelBytes = WideFloatsTests.Emit(modelComp).Image;
+                var modelPath = Path.Combine(tempDir, modelName + ".dll");
+                File.WriteAllBytes(modelPath, modelBytes);
+
+                const string readerSource = """
+                    using System;
+                    using System.Collections.Generic;
+                    using System.IO;
+                    using System.Runtime.Serialization;
+                    using System.Runtime.Serialization.Formatters;
+                    using System.Runtime.Serialization.Formatters.Binary;
+                    using BfProbeModel;
+
+                    #pragma warning disable SYSLIB0011
+
+                    public static class BfReaderProbe
+                    {
+                        public static byte[] SerializeEnvelope()
+                        {
+                            var a = new ItemRecord { Id = 10, Label = "alpha", Nested = new NestedPayload { Scores = new[] { 3, 5, 8 } } };
+                            var b = new ItemRecord { Id = 20, Label = "beta", Nested = new NestedPayload { Scores = new[] { 13 } } };
+                            var env = new Envelope
+                            {
+                                Items = new List<RecordBase> { a, b },
+                                Flat = new[] { a, b },
+                                Grid = new[,] { { a }, { b } },
+                            };
+                            using var ms = new MemoryStream();
+                            new BinaryFormatter().Serialize(ms, env);
+                            return ms.ToArray();
+                        }
+
+                        public static byte[] SerializeListOnly()
+                        {
+                            var list = new List<RecordBase>
+                            {
+                                new ItemRecord { Id = 42, Label = "list-item", Nested = new NestedPayload { Scores = new[] { 7, 9 } } },
+                            };
+                            using var ms = new MemoryStream();
+                            new BinaryFormatter().Serialize(ms, list);
+                            return ms.ToArray();
+                        }
+
+                        public static string DeserializeDirect(byte[] data)
+                        {
+                            var bf = new BinaryFormatter();
+                            using var ms = new MemoryStream(data);
+                            var env = (Envelope)bf.Deserialize(ms);
+                            if (bf.Binder != null) return "MUTATED_BINDER";
+                            var first = (ItemRecord)env.Items[0];
+                            var second = env.Grid[1, 0];
+                            return $"{env.Items.Count}:{first.Id}:{first.Label}:{first.Nested.Scores[2]}:{env.Flat.Length}:{second.Id}:{second.Label}";
+                        }
+
+                        public static string DeserializeListViaInterface(byte[] data)
+                        {
+                            IFormatter fmt = new BinaryFormatter();
+                            using var ms = new MemoryStream(data);
+                            var list = (List<RecordBase>)fmt.Deserialize(ms);
+                            var item = (ItemRecord)list[0];
+                            return $"{list.Count}:{item.Id}:{item.Label}:{item.Nested.Scores[1]}";
+                        }
+
+                        sealed class PassthroughBinder : SerializationBinder
+                        {
+                            public int Calls;
+                            public override Type BindToType(string assemblyName, string typeName)
+                            {
+                                Calls++;
+                                return null;
+                            }
+                        }
+
+                        sealed class RejectingBinder : SerializationBinder
+                        {
+                            public override Type BindToType(string assemblyName, string typeName) =>
+                                throw new InvalidOperationException("blocked-by-binder");
+                        }
+
+                        sealed class RemappingBinder : SerializationBinder
+                        {
+                            public override Type BindToType(string assemblyName, string typeName)
+                            {
+                                if (typeName == typeof(RecordBase).FullName)
+                                    return typeof(ItemRecord);
+                                return null;
+                            }
+                        }
+
+                        public static bool CustomBindersAreHonored(byte[] listBytes)
+                        {
+                            // 1. Passthrough custom binder returning null runs first, then falls back cleanly.
+                            var pass = new PassthroughBinder();
+                            var bfPass = new BinaryFormatter { Binder = pass };
+                            using (var ms = new MemoryStream(listBytes))
+                            {
+                                var list = (List<RecordBase>)bfPass.Deserialize(ms);
+                                if (list.Count != 1 || pass.Calls == 0 || !ReferenceEquals(bfPass.Binder, pass))
+                                    return false;
+                            }
+
+                            // 2. Rejecting custom binder exception propagates untouched.
+                            var bfReject = new BinaryFormatter { Binder = new RejectingBinder() };
+                            bool rejected = false;
+                            try
+                            {
+                                using var ms = new MemoryStream(listBytes);
+                                _ = bfReject.Deserialize(ms);
+                            }
+                            catch (SerializationException ex) when (ex.InnerException is InvalidOperationException io && io.Message == "blocked-by-binder")
+                            {
+                                rejected = true;
+                            }
+                            catch (InvalidOperationException ex) when (ex.Message == "blocked-by-binder")
+                            {
+                                rejected = true;
+                            }
+                            if (!rejected) return false;
+
+                            // 3. Remapping binder returning a non-null Type takes precedence.
+                            byte[] baseBytes;
+                            using (var ms = new MemoryStream())
+                            {
+                                new BinaryFormatter().Serialize(ms, new RecordBase { Id = 99 });
+                                baseBytes = ms.ToArray();
+                            }
+                            var bfRemap = new BinaryFormatter { Binder = new RemappingBinder() };
+                            using (var ms = new MemoryStream(baseBytes))
+                            {
+                                var obj = bfRemap.Deserialize(ms);
+                                if (obj is not ItemRecord rec || rec.Id != 99) return false;
+                            }
+                            return true;
+                        }
+
+                        sealed class TargetSurrogate : ISerializationSurrogate
+                        {
+                            public void GetObjectData(object obj, SerializationInfo info, StreamingContext context) =>
+                                info.AddValue("v", ((SurrogateTarget)obj).Value);
+
+                            public object SetObjectData(object obj, SerializationInfo info, StreamingContext context, ISurrogateSelector selector)
+                            {
+                                var t = (SurrogateTarget)obj;
+                                t.Value = info.GetInt32("v") + (int)context.Context;
+                                return t;
+                            }
+                        }
+
+                        public static int PreservesSurrogateAndContext()
+                        {
+                            var selector = new SurrogateSelector();
+                            var ctx = new StreamingContext(StreamingContextStates.Other, 100);
+                            selector.AddSurrogate(typeof(SurrogateTarget), ctx, new TargetSurrogate());
+                            var bf = new BinaryFormatter(selector, ctx);
+                            byte[] data;
+                            using (var ms = new MemoryStream())
+                            {
+                                bf.Serialize(ms, new SurrogateTarget { Value = 23 });
+                                data = ms.ToArray();
+                            }
+                            using (var ms = new MemoryStream(data))
+                            {
+                                var res = (SurrogateTarget)bf.Deserialize(ms);
+                                return res.Value;
+                            }
+                        }
+
+                        public static bool AssemblyFormatSimpleVsFull(byte[] listBytes)
+                        {
+                            // Patch "Version=1.0.0.0" -> "Version=9.0.0.0" in the serialized payload.
+                            var patched = (byte[])listBytes.Clone();
+                            var needle = System.Text.Encoding.ASCII.GetBytes("Version=1.0.0.0");
+                            var replacement = System.Text.Encoding.ASCII.GetBytes("Version=9.0.0.0");
+                            int count = 0;
+                            for (int i = 0; i <= patched.Length - needle.Length; i++)
+                            {
+                                bool match = true;
+                                for (int j = 0; j < needle.Length; j++)
+                                    if (patched[i + j] != needle[j]) { match = false; break; }
+                                if (match)
+                                {
+                                    Array.Copy(replacement, 0, patched, i, replacement.Length);
+                                    count++;
+                                }
+                            }
+                            if (count == 0) return false;
+
+                            // FormatterAssemblyStyle.Simple ignores version mismatch.
+                            var bfSimple = new BinaryFormatter { AssemblyFormat = FormatterAssemblyStyle.Simple };
+                            using (var ms = new MemoryStream(patched))
+                            {
+                                var list = (List<RecordBase>)bfSimple.Deserialize(ms);
+                                if (list.Count != 1) return false;
+                            }
+
+                            // FormatterAssemblyStyle.Full rejects version mismatch with SerializationException.
+                            var bfFull = new BinaryFormatter { AssemblyFormat = FormatterAssemblyStyle.Full };
+                            try
+                            {
+                                using var ms = new MemoryStream(patched);
+                                _ = bfFull.Deserialize(ms);
+                                return false;
+                            }
+                            catch (SerializationException)
+                            {
+                                return true;
+                            }
+                        }
+
+                        public static bool MissingAssemblyStillThrowsSerializationException(byte[] listBytes, string modelName)
+                        {
+                            var patched = (byte[])listBytes.Clone();
+                            var needle = System.Text.Encoding.ASCII.GetBytes(modelName);
+                            var replacement = System.Text.Encoding.ASCII.GetBytes("NoSuchAsm" + new string('X', modelName.Length - 9));
+                            int count = 0;
+                            for (int i = 0; i <= patched.Length - needle.Length; i++)
+                            {
+                                bool match = true;
+                                for (int j = 0; j < needle.Length; j++)
+                                    if (patched[i + j] != needle[j]) { match = false; break; }
+                                if (match)
+                                {
+                                    Array.Copy(replacement, 0, patched, i, replacement.Length);
+                                    count++;
+                                }
+                            }
+                            if (count == 0) return false;
+                            try
+                            {
+                                using var ms = new MemoryStream(patched);
+                                _ = new BinaryFormatter().Deserialize(ms);
+                                return false;
+                            }
+                            catch (SerializationException)
+                            {
+                                return true;
+                            }
+                        }
+
+                        public static bool NullReceiverThrows()
+                        {
+                            bool a = false, b = false;
+                            try { BinaryFormatter bf = null; _ = bf.Deserialize(Stream.Null); }
+                            catch (NullReferenceException) { a = true; }
+                            try { IFormatter fmt = null; _ = fmt.Deserialize(Stream.Null); }
+                            catch (NullReferenceException) { b = true; }
+                            return a && b;
+                        }
+                    }
+                    """;
+
+                var readerComp = WideFloatsTests.Compilation(readerSource, OptimizationLevel.Release, readerName)
+                    .AddReferences(MetadataReference.CreateFromImage(modelBytes), srfRef);
+                var readerBytes = WideFloatsTests.Emit(readerComp).Image;
+                var readerPath = Path.Combine(tempDir, readerName + ".dll");
+                File.WriteAllBytes(readerPath, readerBytes);
+
+                // Player-only redirect must leave BinaryFormatter.Deserialize unredirected.
+                var playerRedirected = FrameworkShims.RedirectForPlayer(readerBytes);
+                using (var playerStream = new MemoryStream(playerRedirected))
+                using (var playerModule = ModuleDefinition.ReadModule(playerStream))
+                {
+                    var calls = playerModule.GetType("BfReaderProbe").Methods
+                        .Where(m => m.HasBody)
+                        .SelectMany(m => m.Body.Instructions)
+                        .Select(i => i.Operand as MethodReference)
+                        .Where(r => r != null && r.DeclaringType.FullName == typeof(Unbound.MonoBinaryFormatter).FullName)
+                        .ToList();
+                    Assert.Empty(calls);
+                }
+
+                var gameAssemblies = new List<Unbound.Runtime.GameAssembly>
+                {
+                    new() { Name = modelName, Dll = modelPath, PluginGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SourcePath = "Assets/Plugins/Model.dll" },
+                    new() { Name = readerName, Dll = readerPath, SourcePath = "Assets/Reader.cs", Sources = new[] { "Assets/Reader.cs" } },
+                };
+
+                // Negative control WITHOUT FrameworkShims.Redirect: CoreCLR BinaryFormatter in default ALC
+                // fails with SerializationException ("Unable to find assembly '...'") on collectible GameDomain.
+                Unbound.Runtime.GameDomain.ImageFilter = null;
+                Unbound.Runtime.GameDomain.Load(gameAssemblies, facadeDir: null, collectible: true);
+                try
+                {
+                    var rawReader = Unbound.Runtime.GameDomain.Find(readerName);
+                    Assert.NotNull(rawReader);
+                    var rawProbe = rawReader.GetType("BfReaderProbe");
+                    var envBytes = (byte[])rawProbe.GetMethod("SerializeEnvelope").Invoke(null, null);
+                    var tie = Assert.Throws<TargetInvocationException>(() => rawProbe.GetMethod("DeserializeDirect").Invoke(null, new object[] { envBytes }));
+                    var serEx = Assert.IsType<System.Runtime.Serialization.SerializationException>(tie.InnerException);
+                    Assert.Contains(modelName, serEx.Message, StringComparison.Ordinal);
+                }
+                finally
+                {
+                    var oldCtx = Unbound.Runtime.GameDomain.CurrentContext;
+                    UnityEditor.EditStartupDomainReload.ClearBinaryFormatterCaches(oldCtx);
+                    rawWeak = Unbound.Runtime.GameDomain.UnloadCurrent();
+                }
+
+                // Fixed WITH FrameworkShims.Redirect: BinaryFormatter.Deserialize and IFormatter.Deserialize
+                // resolve collectible game/plugin assemblies, generics, arrays, custom binders, surrogates, and AssemblyFormat.
+                Unbound.Runtime.GameDomain.ImageFilter = (image, pdb) => (FrameworkShims.Redirect(image), pdb);
+                Unbound.Runtime.GameDomain.Load(gameAssemblies, facadeDir: null, collectible: true);
+                try
+                {
+                    var reader = Unbound.Runtime.GameDomain.Find(readerName);
+                    Assert.NotNull(reader);
+                    var probe = reader.GetType("BfReaderProbe");
+                    var envBytes = (byte[])probe.GetMethod("SerializeEnvelope").Invoke(null, null);
+                    var listBytes = (byte[])probe.GetMethod("SerializeListOnly").Invoke(null, null);
+
+                    Assert.Equal("2:10:alpha:8:2:20:beta", (string)probe.GetMethod("DeserializeDirect").Invoke(null, new object[] { envBytes }));
+                    Assert.Equal("1:42:list-item:9", (string)probe.GetMethod("DeserializeListViaInterface").Invoke(null, new object[] { listBytes }));
+                    Assert.True((bool)probe.GetMethod("CustomBindersAreHonored").Invoke(null, new object[] { listBytes }));
+                    Assert.Equal(123, (int)probe.GetMethod("PreservesSurrogateAndContext").Invoke(null, null));
+                    Assert.True((bool)probe.GetMethod("AssemblyFormatSimpleVsFull").Invoke(null, new object[] { listBytes }));
+                    Assert.True((bool)probe.GetMethod("MissingAssemblyStillThrowsSerializationException").Invoke(null, new object[] { listBytes, modelName }));
+                    Assert.True((bool)probe.GetMethod("NullReceiverThrows").Invoke(null, null));
+                }
+                finally
+                {
+                    var oldCtx = Unbound.Runtime.GameDomain.CurrentContext;
+                    UnityEditor.EditStartupDomainReload.ClearBinaryFormatterCaches(oldCtx);
+                    fixedWeak = Unbound.Runtime.GameDomain.UnloadCurrent();
+                }
+            }
+            catch (Exception e)
+            {
+                failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e);
+            }
+            return (rawWeak, fixedWeak, failure);
+        }
     }
 }

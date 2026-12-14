@@ -114,6 +114,10 @@ static class FrameworkShims
             typeof(Unbound.MonoAssemblyBuilder).GetMethods().Where(m => m.Name == nameof(Unbound.MonoAssemblyBuilder.DefineDynamicAssembly)).ToArray(),
         [("System.Diagnostics.Process", "Start")] =
             typeof(Unbound.MonoProcess).GetMethods().Where(m => m.Name == nameof(Unbound.MonoProcess.Start) && m.GetParameters().Length > 0 && m.GetParameters()[0].ParameterType != typeof(System.Diagnostics.Process)).ToArray(),
+        [("System.Runtime.Serialization.Formatters.Binary.BinaryFormatter", "Deserialize")] =
+            typeof(Unbound.MonoBinaryFormatter).GetMethods().Where(m => m.Name == nameof(Unbound.MonoBinaryFormatter.Deserialize)).ToArray(),
+        [("System.Runtime.Serialization.IFormatter", "Deserialize")] =
+            typeof(Unbound.MonoBinaryFormatter).GetMethods().Where(m => m.Name == nameof(Unbound.MonoBinaryFormatter.Deserialize)).ToArray(),
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
@@ -134,6 +138,8 @@ static class FrameworkShims
         ("System.Reflection.Module", "get_FullyQualifiedName"),
         ("System.Reflection.Module", "get_Name"),
         ("System.Diagnostics.Process", "Start"),
+        ("System.Runtime.Serialization.Formatters.Binary.BinaryFormatter", "Deserialize"),
+        ("System.Runtime.Serialization.IFormatter", "Deserialize"),
     };
 
     internal static byte[] Redirect(byte[] image) => Redirect(image, playerOnly: false);

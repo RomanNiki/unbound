@@ -702,12 +702,12 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>Evicts collectible-domain <see cref="Type"/> keys from .NET's
+        /// <summary>Evicts collectible-domain <see cref="Type"/> keys and cached entries from .NET's
         /// <c>System.Runtime.Serialization.Formatters</c> static caches (<c>BinaryFormatter</c>,
-        /// <c>SerializationEventsCache</c>, <c>FormatterServices</c>), which otherwise retain
-        /// strong <see cref="Type"/> keys across collectible domain reloads when game or package
-        /// code uses <c>BinaryFormatter</c>.</summary>
-        static void ClearBinaryFormatterCaches(AssemblyLoadContext oldContext)
+        /// <c>SerializationEventsCache</c>, <c>NameCache</c>, <c>FormatterServices</c>), which
+        /// otherwise retain strong <see cref="Type"/> references across collectible domain reloads
+        /// when game or package code uses <c>BinaryFormatter</c>.</summary>
+        internal static void ClearBinaryFormatterCaches(AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
             const BindingFlags k_Static = BindingFlags.Static | BindingFlags.NonPublic;
@@ -724,6 +724,36 @@ namespace UnityEditor
                 var eventsCacheType = asm.GetType("System.Runtime.Serialization.SerializationEventsCache");
                 if (eventsCacheType != null)
                     EvictDomainKeysFromDictionary(eventsCacheType.GetField("s_cache", k_Static)?.GetValue(null) as System.Collections.IDictionary, oldContext, lockSyncRoot: false);
+
+                var nameCacheType = asm.GetType("System.Runtime.Serialization.Formatters.Binary.NameCache");
+                var nameCacheTable = nameCacheType?.GetField("s_ht", k_Static)?.GetValue(null) as System.Collections.IDictionary;
+                if (nameCacheTable != null && nameCacheTable.Count > 0)
+                {
+                    Type lastValType = null;
+                    FieldInfo cachedTypeField = null;
+                    List<object> stale = null;
+                    foreach (System.Collections.DictionaryEntry entry in nameCacheTable)
+                    {
+                        var val = entry.Value;
+                        if (val == null) continue;
+                        if (val is Type directType)
+                        {
+                            if (GameDomain.BelongsTo(directType, oldContext))
+                                (stale ??= new List<object>()).Add(entry.Key);
+                            continue;
+                        }
+                        var valType = val.GetType();
+                        if (valType != lastValType)
+                        {
+                            lastValType = valType;
+                            cachedTypeField = valType.GetField("Type", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                        }
+                        if (cachedTypeField?.GetValue(val) is Type cachedType && GameDomain.BelongsTo(cachedType, oldContext))
+                            (stale ??= new List<object>()).Add(entry.Key);
+                    }
+                    if (stale != null)
+                        foreach (var key in stale) nameCacheTable.Remove(key);
+                }
 
                 var formatterServices = asm.GetType("System.Runtime.Serialization.FormatterServices");
                 var memberTable = formatterServices?.GetField("s_memberInfoTable", k_Static)?.GetValue(null) as System.Collections.IDictionary;

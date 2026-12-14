@@ -629,6 +629,207 @@ namespace Unbound
     }
 
     /// <summary>
+    /// <c>BinaryFormatter.Deserialize</c> compatible with collectible game domains:
+    /// <see cref="System.Runtime.Serialization.Formatters.Binary.BinaryFormatter"/> executes in
+    /// the default <see cref="System.Runtime.Loader.AssemblyLoadContext"/>, and CoreCLR forbids a
+    /// non-collectible context from resolving collectible assemblies via <c>Assembly.Load</c> or
+    /// <c>AssemblyLoadContext.Default.Resolving</c>. Deserializing through a temporary
+    /// <see cref="System.Runtime.Serialization.Formatters.Binary.BinaryFormatter"/> with a
+    /// fallback <see cref="System.Runtime.Serialization.SerializationBinder"/> preserves any
+    /// caller-supplied binder and resolves game/plugin assemblies (including generic type
+    /// arguments and arrays) in the active game domain and caller load context without mutating
+    /// the caller's formatter instance. Game assemblies' calls are redirected here when they load
+    /// (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoBinaryFormatter
+    {
+#pragma warning disable SYSLIB0011 // BinaryFormatter is obsolete in .NET 8+, required for Unity Mono parity.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static object Deserialize(
+            System.Runtime.Serialization.Formatters.Binary.BinaryFormatter formatter,
+            System.IO.Stream serializationStream)
+        {
+            if (formatter is null) throw new NullReferenceException();
+            Assembly caller;
+            try { caller = Assembly.GetCallingAssembly(); }
+            catch (PlatformNotSupportedException) { caller = null; }
+            return DeserializeCore(formatter, serializationStream, caller);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public static object Deserialize(
+            System.Runtime.Serialization.IFormatter formatter,
+            System.IO.Stream serializationStream)
+        {
+            if (formatter is null) throw new NullReferenceException();
+            if (formatter is System.Runtime.Serialization.Formatters.Binary.BinaryFormatter bf)
+            {
+                Assembly caller;
+                try { caller = Assembly.GetCallingAssembly(); }
+                catch (PlatformNotSupportedException) { caller = null; }
+                return DeserializeCore(bf, serializationStream, caller);
+            }
+            return formatter.Deserialize(serializationStream);
+        }
+
+        internal static object DeserializeCore(
+            System.Runtime.Serialization.Formatters.Binary.BinaryFormatter formatter,
+            System.IO.Stream serializationStream,
+            Assembly caller)
+        {
+            var callerAlc = caller != null ? System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(caller) : null;
+            bool needGameBinder = Unbound.Runtime.GameDomain.CurrentContext != null
+                || (callerAlc != null && callerAlc.IsCollectible);
+            if (!needGameBinder)
+                return formatter.Deserialize(serializationStream);
+
+            var wrapper = new System.Runtime.Serialization.Formatters.Binary.BinaryFormatter(
+                formatter.SurrogateSelector,
+                formatter.Context)
+            {
+                AssemblyFormat = formatter.AssemblyFormat,
+                TypeFormat = formatter.TypeFormat,
+                FilterLevel = formatter.FilterLevel,
+                Binder = new GameDomainSerializationBinder(
+                    formatter.Binder,
+                    callerAlc,
+                    formatter.AssemblyFormat == System.Runtime.Serialization.Formatters.FormatterAssemblyStyle.Simple),
+            };
+            return wrapper.Deserialize(serializationStream);
+        }
+#pragma warning restore SYSLIB0011
+
+        sealed class GameDomainSerializationBinder : System.Runtime.Serialization.SerializationBinder
+        {
+            readonly System.Runtime.Serialization.SerializationBinder m_Inner;
+            readonly System.Runtime.Loader.AssemblyLoadContext m_CallerAlc;
+            readonly bool m_IsSimpleAssembly;
+
+            internal GameDomainSerializationBinder(
+                System.Runtime.Serialization.SerializationBinder inner,
+                System.Runtime.Loader.AssemblyLoadContext callerAlc,
+                bool isSimpleAssembly)
+            {
+                m_Inner = inner;
+                m_CallerAlc = callerAlc;
+                m_IsSimpleAssembly = isSimpleAssembly;
+            }
+
+            public override Type BindToType(string assemblyName, string typeName)
+            {
+                if (m_Inner != null)
+                {
+                    var bound = m_Inner.BindToType(assemblyName, typeName);
+                    if (bound != null) return bound;
+                }
+                return ResolveType(assemblyName, typeName, m_CallerAlc, m_IsSimpleAssembly);
+            }
+        }
+
+        internal static Type ResolveType(
+            string assemblyName,
+            string typeName,
+            System.Runtime.Loader.AssemblyLoadContext callerAlc,
+            bool isSimpleAssembly)
+        {
+            if (string.IsNullOrEmpty(typeName))
+                return null;
+
+            string qualified = string.IsNullOrEmpty(assemblyName)
+                ? typeName
+                : typeName + ", " + assemblyName;
+
+            try
+            {
+                return Type.GetType(
+                    qualified,
+                    assemblyResolver: name => ResolveAssembly(name, callerAlc, isSimpleAssembly),
+                    typeResolver: (asm, name, ic) =>
+                        asm != null
+                            ? Unbound.Runtime.GameDomain.ResolveTypeInAssembly(asm, name, ic)
+                            : typeof(object).Assembly.GetType(name, throwOnError: false, ignoreCase: ic),
+                    throwOnError: false,
+                    ignoreCase: false);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        static Assembly ResolveAssembly(
+            AssemblyName name,
+            System.Runtime.Loader.AssemblyLoadContext callerAlc,
+            bool isSimpleAssembly)
+        {
+            if (name == null || string.IsNullOrEmpty(name.Name))
+                return null;
+
+            var target = Unbound.Runtime.GameDomain.StripDllSuffix(name);
+            var simple = target.Name;
+
+            if (callerAlc != null && callerAlc != System.Runtime.Loader.AssemblyLoadContext.Default)
+            {
+                foreach (var asm in callerAlc.Assemblies)
+                {
+                    if (string.Equals(asm.GetName().Name, simple, StringComparison.OrdinalIgnoreCase))
+                        return isSimpleAssembly || MatchesFullAssemblyIdentity(asm.GetName(), target) ? asm : null;
+                }
+                try
+                {
+                    var fromCaller = callerAlc.LoadFromAssemblyName(isSimpleAssembly ? new AssemblyName(simple) : target);
+                    if (fromCaller != null)
+                        return isSimpleAssembly || MatchesFullAssemblyIdentity(fromCaller.GetName(), target) ? fromCaller : null;
+                }
+                catch (Exception) { }
+            }
+
+            var gameLoaded = Unbound.Runtime.GameDomain.ResolveGameAssembly(simple);
+            if (gameLoaded != null)
+                return isSimpleAssembly || MatchesFullAssemblyIdentity(gameLoaded.GetName(), target) ? gameLoaded : null;
+
+            var resolved = Unbound.Runtime.GameDomain.ResolveAssemblyForType(target, callerAlc: null);
+            if (resolved != null)
+                return resolved;
+
+            if (isSimpleAssembly)
+            {
+                try { return Assembly.Load(new AssemblyName(simple)); }
+                catch (Exception) { }
+            }
+            return null;
+        }
+
+        static bool MatchesFullAssemblyIdentity(AssemblyName actual, AssemblyName requested)
+        {
+            if (actual == null || requested == null) return false;
+            if (!string.Equals(actual.Name, requested.Name, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (requested.Version != null && actual.Version != requested.Version)
+                return false;
+            if (requested.CultureName != null
+                && !string.Equals(actual.CultureName ?? "", requested.CultureName, StringComparison.OrdinalIgnoreCase))
+                return false;
+            var reqToken = requested.GetPublicKeyToken();
+            if (reqToken != null)
+            {
+                var actToken = actual.GetPublicKeyToken();
+                if (reqToken.Length == 0)
+                {
+                    if (actToken != null && actToken.Length != 0) return false;
+                }
+                else
+                {
+                    if (actToken == null || actToken.Length != reqToken.Length) return false;
+                    for (int i = 0; i < reqToken.Length; i++)
+                        if (actToken[i] != reqToken[i]) return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
     /// <c>Assembly.Location</c> and <c>Assembly.CodeBase</c> as the Editor answers them for the
     /// game's assemblies: a precompiled plugin's own file in the project, which Editor code walks
     /// from to find its package's other files, and a script assembly's
