@@ -3,6 +3,21 @@ use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS: u64 = 180_000;
+
+/// Returns the default execution timeout (in milliseconds) for a main-thread MCP tool.
+/// Heavy lifecycle operations (entering/exiting Play mode, domain reloads, script compilation,
+/// large scene open/save, asset refresh/reimport, test runs, and navmesh bakes) default to
+/// [`DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS`] so large projects under host load do not time out
+/// spuriously while the operation is still progressing.
+pub fn default_timeout_ms_for_tool(name: &str) -> u64 {
+    match name {
+        "play_enter" | "play_stop" | "tests_run" | "scripts_compile" | "scene_open"
+        | "scene_save" | "scene_save_as" | "scene_save_all" | "asset_refresh"
+        | "asset_reimport" | "navmesh_bake" => DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS,
+        _ => DEFAULT_COMMAND_TIMEOUT_MS,
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -619,7 +634,12 @@ fn animator_edit_operation_schema() -> Value {
     })
 }
 
-fn build_schema(properties: Value, required: &[&str], include_wait_options: bool) -> Value {
+fn build_schema_with_timeout(
+    properties: Value,
+    required: &[&str],
+    include_wait_options: bool,
+    default_timeout_ms: u64,
+) -> Value {
     let mut props_map = match properties {
         Value::Object(map) => map,
         _ => Map::new(),
@@ -638,7 +658,7 @@ fn build_schema(properties: Value, required: &[&str], include_wait_options: bool
             json!({
                 "type": "integer",
                 "minimum": 1,
-                "default": DEFAULT_COMMAND_TIMEOUT_MS,
+                "default": default_timeout_ms,
                 "description": "Maximum milliseconds to wait for readiness and execution."
             })
         });
@@ -671,7 +691,12 @@ fn main_tool(
     ToolDefinition {
         name: name.to_string(),
         description: description.to_string(),
-        input_schema: build_schema(properties, required, true),
+        input_schema: build_schema_with_timeout(
+            properties,
+            required,
+            true,
+            default_timeout_ms_for_tool(name),
+        ),
     }
 }
 
@@ -682,7 +707,12 @@ fn main_tool_with_defs(
     required: &[&str],
     defs: Value,
 ) -> ToolDefinition {
-    let mut schema = build_schema(properties, required, true);
+    let mut schema = build_schema_with_timeout(
+        properties,
+        required,
+        true,
+        default_timeout_ms_for_tool(name),
+    );
     if let Some(obj) = schema.as_object_mut() {
         obj.insert("$defs".to_string(), defs);
     }
@@ -702,7 +732,12 @@ fn immediate_tool(
     ToolDefinition {
         name: name.to_string(),
         description: description.to_string(),
-        input_schema: build_schema(properties, required, false),
+        input_schema: build_schema_with_timeout(
+            properties,
+            required,
+            false,
+            DEFAULT_COMMAND_TIMEOUT_MS,
+        ),
     }
 }
 
@@ -3428,11 +3463,18 @@ mod tests {
                     "main tool {} missing wait",
                     tool.name
                 );
-                assert!(
-                    props.contains_key("timeoutMs"),
-                    "main tool {} missing timeoutMs",
-                    tool.name
-                );
+                let timeout_prop = props
+                    .get("timeoutMs")
+                    .and_then(Value::as_object)
+                    .unwrap_or_else(|| panic!("main tool {} missing timeoutMs", tool.name));
+                if let Some(default_val) = timeout_prop.get("default").and_then(Value::as_u64) {
+                    assert_eq!(
+                        default_val,
+                        default_timeout_ms_for_tool(&tool.name),
+                        "main tool {} timeoutMs schema default mismatch",
+                        tool.name
+                    );
+                }
             }
         }
     }

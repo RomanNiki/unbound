@@ -4,7 +4,7 @@ use crate::{
         resolve_domain_call, search_tools, tools_for_mode, translate_batch_execute_arguments,
     },
     state::{ConsoleLevel, SessionPhase, SharedState},
-    tools::{DEFAULT_COMMAND_TIMEOUT_MS, is_immediate_tool},
+    tools::{default_timeout_ms_for_tool, is_immediate_tool},
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -643,29 +643,11 @@ impl Router {
             .get("wait")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let default_timeout = if name == "tests_run" {
-            180_000
-        } else if name == "build" {
-            let action = arguments
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("list_targets");
-            if action == "run" {
-                let secs = arguments
-                    .get("timeoutSeconds")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(crate::facade::DEFAULT_BUILD_TIMEOUT_SECONDS);
-                secs.saturating_mul(1000).saturating_add(10_000)
-            } else {
-                DEFAULT_COMMAND_TIMEOUT_MS
-            }
-        } else {
-            DEFAULT_COMMAND_TIMEOUT_MS
-        };
-        let timeout_ms = arguments
-            .get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(default_timeout);
+        let env_timeout_ms = std::env::var("UNBOUND_MCP_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+        let timeout_ms = resolve_tool_timeout_ms(name, &arguments, env_timeout_ms);
         let total_timeout = Duration::from_millis(timeout_ms);
         let started = Instant::now();
 
@@ -1443,4 +1425,96 @@ mod tests {
             "invalid batch_execute requests must never dispatch commands to the main thread"
         );
     }
+
+    #[test]
+    fn resolves_heavy_lifecycle_and_override_timeouts() {
+        use crate::tools::{DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS};
+
+        // Heavy lifecycle tools default to 180s so large projects under load do not spuriously time out.
+        for tool in [
+            "play_enter",
+            "play_stop",
+            "tests_run",
+            "scripts_compile",
+            "scene_open",
+            "scene_save",
+            "scene_save_as",
+            "scene_save_all",
+            "asset_refresh",
+            "asset_reimport",
+            "navmesh_bake",
+        ] {
+            assert_eq!(
+                resolve_tool_timeout_ms(tool, &json!({}), None),
+                DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS,
+                "expected 180s default timeout for {tool}"
+            );
+        }
+
+        // Ordinary tools keep the 30s default.
+        assert_eq!(
+            resolve_tool_timeout_ms("gameobject_create", &json!({}), None),
+            DEFAULT_COMMAND_TIMEOUT_MS
+        );
+
+        // Explicit timeoutMs argument always overrides defaults and env override.
+        assert_eq!(
+            resolve_tool_timeout_ms("play_enter", &json!({ "timeoutMs": 45_000 }), Some(240_000)),
+            45_000
+        );
+
+        // Zero timeoutMs falls back to resolved default rather than timing out immediately.
+        assert_eq!(
+            resolve_tool_timeout_ms("play_enter", &json!({ "timeoutMs": 0 }), None),
+            DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS
+        );
+
+        // Environment override raises/sets default for non-build-run tools.
+        assert_eq!(
+            resolve_tool_timeout_ms("play_enter", &json!({}), Some(240_000)),
+            240_000
+        );
+        assert_eq!(
+            resolve_tool_timeout_ms("gameobject_create", &json!({}), Some(90_000)),
+            90_000
+        );
+
+        // build action=run still respects timeoutSeconds + 10s slack.
+        assert_eq!(
+            resolve_tool_timeout_ms(
+                "build",
+                &json!({ "action": "run", "timeoutSeconds": 120 }),
+                Some(60_000)
+            ),
+            130_000
+        );
+    }
+}
+
+pub(crate) fn resolve_tool_timeout_ms(
+    name: &str,
+    arguments: &Value,
+    env_override_ms: Option<u64>,
+) -> u64 {
+    if let Some(explicit) = arguments
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+    {
+        return explicit;
+    }
+    if name == "build" {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list_targets");
+        if action == "run" {
+            let secs = arguments
+                .get("timeoutSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(crate::facade::DEFAULT_BUILD_TIMEOUT_SECONDS);
+            return secs.saturating_mul(1000).saturating_add(10_000);
+        }
+    }
+    env_override_ms.unwrap_or_else(|| default_timeout_ms_for_tool(name))
 }
