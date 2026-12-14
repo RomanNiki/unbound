@@ -11654,7 +11654,7 @@ mod tests {
     #[test]
     fn project_imports_stat_binary_hashes_caches_and_shortcuts_unchanged() {
         let dir = std::env::temp_dir().join(format!(
-            "unbound-o086-stat-{}",
+            "unbound-project-imports-stat-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -11749,7 +11749,7 @@ mod tests {
     #[test]
     fn asset_main_types_batch_encodes_textures_yaml_and_scripts() {
         let dir = std::env::temp_dir().join(format!(
-            "unbound-o086-maintype-{}",
+            "unbound-asset-main-type-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
