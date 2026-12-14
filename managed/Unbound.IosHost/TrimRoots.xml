@@ -110,6 +110,76 @@
     <type fullname="UnityEngine.VFX.VisualEffectAsset" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.VFX.VFXRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.U2D.SpriteAtlas" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.U2D.SpriteShapeRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AI.NavMeshAgent" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AI.NavMeshData" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AI.NavMeshObstacle" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AI.OffMeshLink" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Animations.AimConstraint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Animations.LookAtConstraint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Animations.ParentConstraint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Animations.PositionConstraint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Animations.RotationConstraint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Animations.ScaleConstraint" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ArticulationBody" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AssetBundleManifest" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Audio.AudioContainerElement" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Audio.AudioRandomContainer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioChorusFilter" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioDistortionFilter" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioEchoFilter" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioHighPassFilter" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioLowPassFilter" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioReverbFilter" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AudioReverbZone" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.BillboardAsset" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.BillboardRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ComputeShader" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ConstantForce" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ConstantForce2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.CubemapArray" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.CustomRenderTexture" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.AreaEffector2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.BuoyancyEffector2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.PlatformEffector2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.PointEffector2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.SurfaceEffector2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.DistanceJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.FixedJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.FrictionJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.HingeJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.RelativeJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.SliderJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.SpringJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TargetJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.WheelJoint2D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Flare" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.FlareLayer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Halo" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.LensFlare" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.LODGroup" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.LightProbeProxyVolume" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.OcclusionArea" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.OcclusionPortal" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ParticleSystemForceField" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Playables.PlayableDirector" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Projector" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.ShaderVariantCollection" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.SpeedTreeWindAsset" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.StreamingController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Terrain" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TerrainCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TerrainData" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TerrainLayer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TextMesh" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Texture2DArray" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Texture3D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Tree" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.VFX.VisualEffectObject" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Video.VideoClip" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.Video.VideoPlayer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.WheelCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.WindZone" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.RenderSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.LightingSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.LightmapSettings" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
