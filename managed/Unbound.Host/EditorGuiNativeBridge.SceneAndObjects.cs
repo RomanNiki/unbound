@@ -2505,4 +2505,561 @@ public static unsafe partial class EditorGuiNativeBridge
         EditModeView.EditingCollider = col;
         return null;
     }
+
+    // ── E014: Scene Visibility, Scene Picking & Multi-Selection Copy/Cut/Paste/Duplicate ──────
+
+    static UnityEngine.SceneManagement.Scene? ResolveSceneByRef(string sceneRef)
+    {
+        if (string.IsNullOrEmpty(sceneRef)) return null;
+        for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+        {
+            var s = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i);
+            if (!s.IsValid() || !s.isLoaded) continue;
+            if (string.Equals(s.path, sceneRef, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.name, sceneRef, StringComparison.OrdinalIgnoreCase))
+            {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    static List<GameObject> ResolveGameObjectHandles(ReadOnlySpan<byte> req, ref int pos)
+    {
+        int count = (int)Math.Min(ReadU32(req, ref pos), 65536u);
+        var list = new List<GameObject>(count);
+        var seen = new HashSet<int>();
+        for (int i = 0; i < count; i++)
+        {
+            string id = ReadUtf8(req, ref pos);
+            if (TryResolveGameObjectHandle(id, out var go) && go != null && !go.m_Destroyed && seen.Add(go.m_InstanceID))
+                list.Add(go);
+        }
+        return list;
+    }
+
+    static bool TryResolveGameObjectHandle(string handle, out GameObject? go)
+    {
+        go = null;
+        if (string.IsNullOrEmpty(handle)) return false;
+        try
+        {
+            go = RequireGameObjectHandle(handle);
+            return go != null && !go.m_Destroyed;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static BinVal OpSceneVisibilitySet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        // action: 0=Hide, 1=Show, 2=Toggle, 3=Isolate, 4=ExitIsolation, 5=ShowAll, 6=HideAll, 7=SetEnabled, 8=ToggleScene
+        byte action = ReadU8(req, ref pos);
+        bool includeDescendants = ReadBool(req, ref pos);
+        var svm = SceneVisibilityManager.instance;
+
+        switch (action)
+        {
+            case 0: // Hide
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count > 0) svm.Hide(gos.ToArray(), includeDescendants);
+                break;
+            }
+            case 1: // Show
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count > 0) svm.Show(gos.ToArray(), includeDescendants);
+                break;
+            }
+            case 2: // Toggle
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count == 1)
+                {
+                    svm.ToggleVisibility(gos[0], includeDescendants);
+                }
+                else if (gos.Count > 1)
+                {
+                    bool anyVisible = false;
+                    for (int i = 0; i < gos.Count; i++)
+                    {
+                        if (!svm.IsHidden(gos[i])) { anyVisible = true; break; }
+                    }
+                    if (anyVisible) svm.Hide(gos.ToArray(), includeDescendants);
+                    else svm.Show(gos.ToArray(), includeDescendants);
+                }
+                break;
+            }
+            case 3: // Isolate
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count > 0)
+                {
+                    if (svm.IsCurrentStageIsolated())
+                    {
+                        // If all targets are already the sole visible objects, toggle off isolation.
+                        bool allVisible = true;
+                        for (int i = 0; i < gos.Count; i++)
+                            if (svm.IsHidden(gos[i])) { allVisible = false; break; }
+                        if (allVisible && ActiveStageRoot == null)
+                        {
+                            svm.ExitIsolation();
+                            break;
+                        }
+                    }
+                    svm.Isolate(gos.ToArray(), includeDescendants);
+                    if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                    {
+                        svm.Hide(stageRoot, includeDescendants: true);
+                        svm.Show(gos.ToArray(), includeDescendants);
+                    }
+                }
+                break;
+            }
+            case 4: // ExitIsolation
+            {
+                _ = ReadU32(req, ref pos);
+                svm.ExitIsolation();
+                break;
+            }
+            case 5: // ShowAll
+            {
+                _ = ReadU32(req, ref pos);
+                if (svm.IsCurrentStageIsolated())
+                    svm.ExitIsolation();
+                svm.ShowAll();
+                if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                    svm.Show(stageRoot, includeDescendants: true);
+                break;
+            }
+            case 6: // HideAll
+            {
+                _ = ReadU32(req, ref pos);
+                svm.HideAll();
+                if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                    svm.Hide(stageRoot, includeDescendants: true);
+                break;
+            }
+            case 7: // SetEnabled
+            {
+                _ = ReadU32(req, ref pos);
+                svm.enableSceneVisibility = includeDescendants;
+                break;
+            }
+            case 8: // ToggleScene
+            {
+                int count = (int)Math.Min(ReadU32(req, ref pos), 64u);
+                for (int i = 0; i < count; i++)
+                {
+                    string sceneRef = ReadUtf8(req, ref pos);
+                    var sceneOpt = ResolveSceneByRef(sceneRef);
+                    if (sceneOpt is { } sc)
+                    {
+                        if (svm.IsHidden(sc)) svm.Show(sc);
+                        else svm.Hide(sc);
+                    }
+                }
+                break;
+            }
+            default:
+                throw new GuiOpError("invalid_argument", $"Unknown SceneVisibilitySet action {action}.");
+        }
+
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["isIsolated"] = BinVal.Bool(svm.IsCurrentStageIsolated()),
+            ["visibilityEnabled"] = BinVal.Bool(svm.enableSceneVisibility),
+        });
+    }
+
+    static BinVal OpScenePickingSet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        // action: 0=Disable, 1=Enable, 2=Toggle, 3=EnableAll, 4=DisableAll, 5=SetEnabled, 6=ToggleScene
+        byte action = ReadU8(req, ref pos);
+        bool includeDescendants = ReadBool(req, ref pos);
+        var svm = SceneVisibilityManager.instance;
+
+        switch (action)
+        {
+            case 0: // Disable
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count > 0) svm.DisablePicking(gos.ToArray(), includeDescendants);
+                break;
+            }
+            case 1: // Enable
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count > 0) svm.EnablePicking(gos.ToArray(), includeDescendants);
+                break;
+            }
+            case 2: // Toggle
+            {
+                var gos = ResolveGameObjectHandles(req, ref pos);
+                if (gos.Count == 1)
+                {
+                    svm.TogglePicking(gos[0], includeDescendants);
+                }
+                else if (gos.Count > 1)
+                {
+                    bool anyPickable = false;
+                    for (int i = 0; i < gos.Count; i++)
+                    {
+                        if (!svm.IsPickingDisabled(gos[i])) { anyPickable = true; break; }
+                    }
+                    if (anyPickable) svm.DisablePicking(gos.ToArray(), includeDescendants);
+                    else svm.EnablePicking(gos.ToArray(), includeDescendants);
+                }
+                break;
+            }
+            case 3: // EnableAll
+            {
+                _ = ReadU32(req, ref pos);
+                svm.EnableAllPicking();
+                if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                    svm.EnablePicking(stageRoot, includeDescendants: true);
+                break;
+            }
+            case 4: // DisableAll
+            {
+                _ = ReadU32(req, ref pos);
+                svm.DisableAllPicking();
+                if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                    svm.DisablePicking(stageRoot, includeDescendants: true);
+                break;
+            }
+            case 5: // SetEnabled
+            {
+                _ = ReadU32(req, ref pos);
+                svm.enableScenePicking = includeDescendants;
+                break;
+            }
+            case 6: // ToggleScene
+            {
+                int count = (int)Math.Min(ReadU32(req, ref pos), 64u);
+                for (int i = 0; i < count; i++)
+                {
+                    string sceneRef = ReadUtf8(req, ref pos);
+                    var sceneOpt = ResolveSceneByRef(sceneRef);
+                    if (sceneOpt is { } sc)
+                    {
+                        if (svm.IsPickingDisabled(sc)) svm.EnablePicking(sc);
+                        else svm.DisablePicking(sc);
+                    }
+                }
+                break;
+            }
+            default:
+                throw new GuiOpError("invalid_argument", $"Unknown ScenePickingSet action {action}.");
+        }
+
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["pickingEnabled"] = BinVal.Bool(svm.enableScenePicking),
+        });
+    }
+
+    // ── GameObject Clipboard (detached inactive preview holder; safe across Cut & Delete) ─────
+
+    static UnityEngine.SceneManagement.Scene s_ClipboardScene;
+    static GameObject? s_ClipboardHolder;
+    static readonly List<GameObject> s_ClipboardItems = new();
+    static int s_ClipboardDomainGen = -1;
+    static long s_ClipboardSessionGen = -1;
+
+    static void ResetClipboardIfStale()
+    {
+        if (s_ClipboardDomainGen == GameDomain.Generation
+            && s_ClipboardSessionGen == EditorSession.SessionGeneration
+            && s_ClipboardScene.IsValid()
+            && s_ClipboardHolder != null && !s_ClipboardHolder.m_Destroyed)
+        {
+            return;
+        }
+        DisposeClipboardResources();
+        s_ClipboardDomainGen = GameDomain.Generation;
+        s_ClipboardSessionGen = EditorSession.SessionGeneration;
+    }
+
+    internal static void DisposeClipboardForTests() => DisposeClipboardResources();
+
+    static void DisposeClipboardResources()
+    {
+        for (int i = 0; i < s_ClipboardItems.Count; i++)
+        {
+            var item = s_ClipboardItems[i];
+            if (item != null && !item.m_Destroyed)
+            {
+                try { Object.DestroyImmediate(item); } catch { }
+            }
+        }
+        s_ClipboardItems.Clear();
+        if (s_ClipboardHolder != null && !s_ClipboardHolder.m_Destroyed)
+        {
+            try { Object.DestroyImmediate(s_ClipboardHolder); } catch { }
+        }
+        s_ClipboardHolder = null;
+        if (s_ClipboardScene.IsValid())
+        {
+            try { EditorSceneManager.ClosePreviewScene(s_ClipboardScene); } catch { }
+            s_ClipboardScene = default;
+        }
+    }
+
+    static void EnsureClipboardHolder()
+    {
+        ResetClipboardIfStale();
+        if (!s_ClipboardScene.IsValid())
+            s_ClipboardScene = EditorSceneManager.NewPreviewScene();
+        if (s_ClipboardHolder == null || s_ClipboardHolder.m_Destroyed)
+        {
+            s_ClipboardHolder = new GameObject("__UnboundClipboardHolder")
+            {
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+            s_ClipboardHolder.SetActive(false);
+            UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(s_ClipboardHolder, s_ClipboardScene);
+        }
+    }
+
+    static List<GameObject> FilterTopLevelGameObjects(List<GameObject> input)
+    {
+        if (input.Count <= 1) return input;
+        var idSet = new HashSet<int>(input.Count);
+        for (int i = 0; i < input.Count; i++)
+            idSet.Add(input[i].m_InstanceID);
+
+        var roots = new List<GameObject>(input.Count);
+        for (int i = 0; i < input.Count; i++)
+        {
+            var go = input[i];
+            bool hasSelectedAncestor = false;
+            for (var p = go.transform.parent; p != null; p = p.parent)
+            {
+                if (idSet.Contains(p.gameObject.m_InstanceID))
+                {
+                    hasSelectedAncestor = true;
+                    break;
+                }
+            }
+            if (!hasSelectedAncestor)
+                roots.Add(go);
+        }
+        return roots;
+    }
+
+    static void SetHideFlagsRecursiveClipboard(GameObject go, HideFlags flags)
+    {
+        go.hideFlags = flags;
+        var t = go.transform;
+        for (int i = 0; i < t.childCount; i++)
+            SetHideFlagsRecursiveClipboard(t.GetChild(i).gameObject, flags);
+    }
+
+    static void CopyIntoClipboard(List<GameObject> topLevel)
+    {
+        EnsureClipboardHolder();
+        for (int i = 0; i < s_ClipboardItems.Count; i++)
+        {
+            var prev = s_ClipboardItems[i];
+            if (prev != null && !prev.m_Destroyed)
+            {
+                try { Object.DestroyImmediate(prev); } catch { }
+            }
+        }
+        s_ClipboardItems.Clear();
+
+        for (int i = 0; i < topLevel.Count; i++)
+        {
+            var src = topLevel[i];
+            if (src == null || src.m_Destroyed) continue;
+            var template = Object.Instantiate(src, s_ClipboardHolder!.transform, worldPositionStays: false);
+            template.name = src.name;
+            SetHideFlagsRecursiveClipboard(template, HideFlags.HideAndDontSave);
+            s_ClipboardItems.Add(template);
+        }
+    }
+
+    static BinVal OpGameObjectCopyPaste(ReadOnlySpan<byte> req, ref int pos)
+    {
+        // action: 0=Copy, 1=Cut, 2=Paste, 3=PasteAsChild, 4=Duplicate
+        byte action = ReadU8(req, ref pos);
+        string? targetParentId = ReadOptStr(req, ref pos);
+        string? targetSceneName = ReadOptStr(req, ref pos);
+        var requested = ResolveGameObjectHandles(req, ref pos);
+        var topLevel = FilterTopLevelGameObjects(requested);
+
+        var createdIds = new List<BinVal>();
+        var createdGos = new List<GameObject>();
+
+        switch (action)
+        {
+            case 0: // Copy
+            {
+                if (topLevel.Count > 0)
+                    CopyIntoClipboard(topLevel);
+                break;
+            }
+            case 1: // Cut
+            {
+                var stageRoot = ActiveStageRoot;
+                var cuttable = new List<GameObject>(topLevel.Count);
+                for (int i = 0; i < topLevel.Count; i++)
+                {
+                    var go = topLevel[i];
+                    if (IsObjectInReadOnlyPrefabStage(go))
+                        throw new GuiOpError("read_only", "Cannot cut objects inside a read-only Model Asset preview.");
+                    if (stageRoot != null && ReferenceEquals(go, stageRoot))
+                        continue;
+                    cuttable.Add(go);
+                }
+                if (cuttable.Count > 0)
+                {
+                    CopyIntoClipboard(cuttable);
+                    int undoGroup = BeginGuiUndo(null, "Cut GameObject");
+                    try
+                    {
+                        for (int i = 0; i < cuttable.Count; i++)
+                        {
+                            var go = cuttable[i];
+                            if (go == null || go.m_Destroyed) continue;
+                            var sc = SceneRegistry.Get(go.m_Scene);
+                            if (EditorSession.IsPlaying)
+                                Object.Destroy(go);
+                            else
+                                Undo.DestroyObjectImmediate(go);
+                            if (sc != null && !sc.IsPreview && !EditorSession.IsPlaying)
+                                EditorSceneManager.MarkSceneDirty(new UnityEngine.SceneManagement.Scene { m_Handle = sc.Handle.Value });
+                        }
+                    }
+                    finally { EndGuiUndo(undoGroup); }
+                    if (ActivePreviewStage is PrefabStage ps && ps.isValid)
+                        ps.MarkStageDirty(triggerAutoSave: true);
+                    SceneRegistry.BumpHierarchyRevision();
+                }
+                break;
+            }
+            case 2: // Paste
+            case 3: // PasteAsChild
+            {
+                ResetClipboardIfStale();
+                if (s_ClipboardItems.Count == 0)
+                    break;
+                if (ActiveStageIsReadOnly)
+                    throw new GuiOpError("read_only", "Cannot paste objects inside a read-only Model Asset preview.");
+
+                Transform? parentTr = null;
+                SceneData? destScene = null;
+                if (!string.IsNullOrEmpty(targetParentId) && TryResolveGameObjectHandle(targetParentId, out var targetGo) && targetGo != null)
+                {
+                    if (action == 3)
+                    {
+                        parentTr = targetGo.transform;
+                    }
+                    else
+                    {
+                        parentTr = targetGo.transform.parent;
+                        if (parentTr == null)
+                            destScene = SceneRegistry.Get(targetGo.m_Scene);
+                    }
+                }
+                else if (ActiveStageRoot is { } stageRoot && !stageRoot.m_Destroyed)
+                {
+                    parentTr = stageRoot.transform;
+                }
+                else if (!string.IsNullOrEmpty(targetSceneName) && ResolveSceneByRef(targetSceneName) is { } sc)
+                {
+                    destScene = SceneRegistry.Get(new SceneHandle(sc.m_Handle));
+                }
+                if (parentTr == null && destScene == null)
+                    destScene = SceneRegistry.Active;
+
+                string undoName = action == 3 ? "Paste As Child" : "Paste GameObject";
+                int undoGroup = BeginGuiUndo(null, undoName);
+                try
+                {
+                    for (int i = 0; i < s_ClipboardItems.Count; i++)
+                    {
+                        var tpl = s_ClipboardItems[i];
+                        if (tpl == null || tpl.m_Destroyed) continue;
+                        var inst = Object.Instantiate(tpl, parentTr, worldPositionStays: false);
+                        inst.name = tpl.name;
+                        SetHideFlagsRecursiveClipboard(inst, HideFlags.None);
+                        if (parentTr == null && destScene != null && inst.m_Scene != destScene.Handle)
+                            SceneRegistry.MoveToScene(inst, destScene);
+                        Undo.RegisterCreatedObjectUndo(inst, EffectiveGuiUndoName(null, undoName));
+                        MarkObjectStageOrSceneDirty(inst);
+                        createdGos.Add(inst);
+                        createdIds.Add(BinVal.Str(MakeObjectHandle(inst)));
+                    }
+                }
+                finally { EndGuiUndo(undoGroup); }
+
+                if (createdGos.Count > 0)
+                {
+                    Selection.objects = createdGos.ToArray();
+                    EditModeView.UpdatePivotFromSelection();
+                    SceneRegistry.BumpHierarchyRevision();
+                }
+                break;
+            }
+            case 4: // Duplicate (multi-selection, single Undo step)
+            {
+                var stageRoot = ActiveStageRoot;
+                var dupList = new List<GameObject>(topLevel.Count);
+                for (int i = 0; i < topLevel.Count; i++)
+                {
+                    var src = topLevel[i];
+                    if (IsObjectInReadOnlyPrefabStage(src))
+                        throw new GuiOpError("read_only", "Cannot duplicate objects inside a read-only Model Asset preview.");
+                    if (stageRoot != null && ReferenceEquals(src, stageRoot))
+                        continue;
+                    dupList.Add(src);
+                }
+                if (dupList.Count > 0)
+                {
+                    int undoGroup = BeginGuiUndo(null, "Duplicate GameObject");
+                    try
+                    {
+                        for (int i = 0; i < dupList.Count; i++)
+                        {
+                            var src = dupList[i];
+                            var parentTr = src.transform.parent;
+                            int origSibling = src.transform.GetSiblingIndex();
+                            var clone = Object.Instantiate(src, parentTr, worldPositionStays: false);
+                            clone.name = src.name;
+                            if (parentTr == null && SceneRegistry.Get(src.m_Scene) is SceneData srcScene && clone.m_Scene != srcScene.Handle)
+                                SceneRegistry.MoveToScene(clone, srcScene);
+                            if (parentTr != null)
+                                clone.transform.SetSiblingIndex(origSibling + 1);
+                            Undo.RegisterCreatedObjectUndo(clone, EffectiveGuiUndoName(null, "Duplicate GameObject"));
+                            MarkObjectStageOrSceneDirty(clone);
+                            createdGos.Add(clone);
+                            createdIds.Add(BinVal.Str(MakeObjectHandle(clone)));
+                        }
+                    }
+                    finally { EndGuiUndo(undoGroup); }
+
+                    if (createdGos.Count > 0)
+                    {
+                        Selection.objects = createdGos.ToArray();
+                        EditModeView.UpdatePivotFromSelection();
+                        SceneRegistry.BumpHierarchyRevision();
+                    }
+                }
+                break;
+            }
+            default:
+                throw new GuiOpError("invalid_argument", $"Unknown GameObjectCopyPaste action {action}.");
+        }
+
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["ids"] = BinVal.Arr(createdIds),
+            ["clipboardCount"] = BinVal.I64(s_ClipboardItems.Count),
+        });
+    }
 }

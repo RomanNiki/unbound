@@ -21,6 +21,8 @@ public static unsafe partial class EditorGuiNativeBridge
     static Light? s_AssetPreviewKeyLight;
     static Light? s_AssetPreviewFillLight;
     static RenderTexture? s_AssetPreviewRt;
+    static readonly RenderTexture?[] s_AssetThumbnailRts = new RenderTexture?[4];
+    static int s_AssetThumbnailRtCursor;
     static GameObject? s_AssetPreviewPrimitiveGo;
     static MeshFilter? s_AssetPreviewPrimitiveFilter;
     static MeshRenderer? s_AssetPreviewPrimitiveRenderer;
@@ -164,6 +166,16 @@ public static unsafe partial class EditorGuiNativeBridge
             try { s_AssetPreviewRt.Release(); Object.DestroyImmediate(s_AssetPreviewRt); } catch { }
         }
         s_AssetPreviewRt = null;
+
+        for (int i = 0; i < s_AssetThumbnailRts.Length; i++)
+        {
+            if (s_AssetThumbnailRts[i] != null && !s_AssetThumbnailRts[i]!.m_Destroyed)
+            {
+                try { s_AssetThumbnailRts[i]!.Release(); Object.DestroyImmediate(s_AssetThumbnailRts[i]!); } catch { }
+            }
+            s_AssetThumbnailRts[i] = null;
+        }
+        s_AssetThumbnailRtCursor = 0;
 
         if (s_AssetPreviewScene.IsValid())
         {
@@ -726,6 +738,389 @@ public static unsafe partial class EditorGuiNativeBridge
             ["kind"] = BinVal.Str("none"),
             ["textureHandle"] = BinVal.I64(0),
         });
+    }
+
+    // ── E014: Project Browser GPU Thumbnail Renderer (Isolated 4-slot RT ring, zero CPU readback) ──
+
+    static RenderTexture AcquireThumbnailRenderTarget(int size)
+    {
+        size = Math.Clamp(size, 32, 256);
+        int idx = s_AssetThumbnailRtCursor % s_AssetThumbnailRts.Length;
+        s_AssetThumbnailRtCursor = (idx + 1) % s_AssetThumbnailRts.Length;
+        var rt = s_AssetThumbnailRts[idx];
+        if (rt == null || rt.m_Destroyed || rt.width != size || rt.height != size)
+        {
+            if (rt != null && !rt.m_Destroyed)
+            {
+                try { rt.Release(); Object.DestroyImmediate(rt); } catch { }
+            }
+            rt = new RenderTexture(size, size, 24, RenderTextureFormat.ARGB32)
+            {
+                name = $"__UnboundAssetThumbnailRT_{idx}",
+                hideFlags = HideFlags.HideAndDontSave,
+                antiAliasing = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+            };
+            rt.Create();
+            s_AssetThumbnailRts[idx] = rt;
+        }
+        return rt;
+    }
+
+    static void RenderThumbnailSceneToTarget(RenderTexture targetRt, Bounds focusBounds, float yawDeg, float pitchDeg, float zoom)
+    {
+        if (s_AssetPreviewCamera == null || targetRt == null) return;
+
+        var prevTarget = s_AssetPreviewCamera.targetTexture;
+        var prevBg = s_AssetPreviewCamera.backgroundColor;
+        ulong prevLightMask = LightingGlobals.ActiveSceneCullingMask;
+        bool prevIsoLight = LightingGlobals.UsePrefabIsolationEnvironment;
+        bool prevWire = GL.wireframe;
+        var prevActive = RenderTexture.SaveActive();
+        try
+        {
+            s_AssetPreviewCamera.targetTexture = targetRt;
+            s_AssetPreviewCamera.backgroundColor = new Color(0.16f, 0.17f, 0.19f, 1f);
+
+            float radius = MathF.Max(focusBounds.extents.magnitude, 0.25f);
+            float halfFovRad = s_AssetPreviewCamera.fieldOfView * 0.5f * Mathf.Deg2Rad;
+            float baseDist = radius / MathF.Max(MathF.Sin(halfFovRad), 0.1f) * 1.15f;
+            float dist = Math.Clamp(baseDist / Math.Clamp(zoom, 0.2f, 5.0f), radius * 0.5f, radius * 40f);
+
+            float clampedPitch = Math.Clamp(pitchDeg, -85f, 85f);
+            var rot = Quaternion.Euler(clampedPitch, yawDeg, 0f);
+            s_AssetPreviewCamera.transform.position = focusBounds.center - (rot * Vector3.forward) * dist;
+            s_AssetPreviewCamera.transform.rotation = rot;
+            s_AssetPreviewCamera.nearClipPlane = MathF.Max(0.01f, dist - radius * 4f);
+            s_AssetPreviewCamera.farClipPlane = dist + radius * 10f;
+
+            if (s_AssetPreviewKeyLight != null)
+            {
+                s_AssetPreviewKeyLight.enabled = true;
+                s_AssetPreviewKeyLight.intensity = 1.3f;
+                s_AssetPreviewKeyLight.transform.rotation = Quaternion.Euler(35f, yawDeg - 35f, 0f);
+            }
+            if (s_AssetPreviewFillLight != null)
+            {
+                s_AssetPreviewFillLight.enabled = true;
+                s_AssetPreviewFillLight.intensity = 0.55f;
+                s_AssetPreviewFillLight.transform.rotation = Quaternion.Euler(-20f, yawDeg + 145f, 0f);
+            }
+
+            ulong previewMask = EditorSceneManager.GetSceneCullingMask(s_AssetPreviewScene);
+            s_AssetPreviewCamera.overrideSceneCullingMask = previewMask;
+            LightingGlobals.ActiveSceneCullingMask = previewMask;
+            LightingGlobals.UsePrefabIsolationEnvironment = true;
+
+            GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
+            GfxStream.SyncDefaultRenderingLayer();
+            GL.wireframe = false;
+
+            if (GraphicsSettings.currentRenderPipeline != null)
+            {
+                s_AssetPreviewCameraList.Clear();
+                s_AssetPreviewCameraList.Add(s_AssetPreviewCamera);
+                RenderPipelineManager.Render(s_AssetPreviewCameraList);
+            }
+            else
+            {
+                FrameBuilder.EmitLightingGlobals();
+                FrameBuilder.RenderCamera(s_AssetPreviewCamera);
+            }
+
+            ulong rtHandle = TextureHandles.Of(targetRt);
+            GfxStream.PublishEditorPreview(rtHandle, isRenderTarget: true, isThumbnail: true);
+            GfxStream.Flush();
+        }
+        finally
+        {
+            GL.wireframe = prevWire;
+            LightingGlobals.ActiveSceneCullingMask = prevLightMask;
+            LightingGlobals.UsePrefabIsolationEnvironment = prevIsoLight;
+            if (s_AssetPreviewCamera != null && !s_AssetPreviewCamera.m_Destroyed)
+            {
+                s_AssetPreviewCamera.targetTexture = prevTarget;
+                s_AssetPreviewCamera.backgroundColor = prevBg;
+            }
+            RenderTexture.RestoreActiveAndBind(prevActive);
+        }
+    }
+
+    static BinVal MakeIconThumbnailResponse(string path, int subAssetInstanceId) =>
+        BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["path"] = BinVal.Str(path),
+            ["subAssetId"] = BinVal.I64(subAssetInstanceId),
+            ["kind"] = BinVal.Str("icon"),
+            ["textureHandle"] = BinVal.I64(0),
+            ["width"] = BinVal.I64(0),
+            ["height"] = BinVal.I64(0),
+            ["isRenderTarget"] = BinVal.Bool(false),
+        });
+
+    static BinVal OpAssetThumbnailRender(ReadOnlySpan<byte> req, ref int pos)
+    {
+        string path = ReadUtf8(req, ref pos);
+        int subAssetInstanceId = ReadI32(req, ref pos);
+        int size = Math.Clamp(ReadI32(req, ref pos), 32, 256);
+
+        if (string.IsNullOrEmpty(path))
+            return MakeIconThumbnailResponse("", subAssetInstanceId);
+
+        path = ValidateGuiReadPath(path, "assetPath");
+        if (!AssetDatabase.AssetPathExists(path))
+            return MakeIconThumbnailResponse(path, subAssetInstanceId);
+
+        Object? target = null;
+        if (subAssetInstanceId != 0)
+        {
+            target = ObjectRegistry.FindById(subAssetInstanceId);
+            if (target == null || target.m_Destroyed)
+            {
+                var reps = AssetDatabase.LoadAllAssetRepresentationsAtPath(path);
+                for (int i = 0; i < reps.Length; i++)
+                {
+                    if (reps[i] != null && !reps[i].m_Destroyed && reps[i].GetInstanceID() == subAssetInstanceId)
+                    {
+                        target = reps[i];
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            target = AssetDatabase.LoadMainAssetAtPath(path);
+        }
+
+        if (target == null || target.m_Destroyed)
+            return MakeIconThumbnailResponse(path, subAssetInstanceId);
+
+        // 1. Sprite (sub-asset or single-sprite texture): crop exact textureRect via GPU Graphics.Blit
+        //    into a dedicated 128x128 thumbnail RT, or publish texture directly if full-rect.
+        if (target is Sprite sp && sp.texture != null && !sp.texture.m_Destroyed)
+        {
+            var tex = sp.texture;
+            var rect = sp.textureRect;
+            float tw = MathF.Max(1f, tex.width);
+            float th = MathF.Max(1f, tex.height);
+            bool isFullRect = rect.width <= 0f || rect.height <= 0f
+                || (rect.x <= 1f && rect.y <= 1f && rect.width >= tw - 2f && rect.height >= th - 2f);
+            if (isFullRect)
+            {
+                ulong handle = TextureHandles.Of(tex);
+                GfxStream.PublishEditorPreview(handle, isRenderTarget: false, isThumbnail: true);
+                GfxStream.Flush();
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["path"] = BinVal.Str(path),
+                    ["subAssetId"] = BinVal.I64(subAssetInstanceId),
+                    ["kind"] = BinVal.Str("sprite"),
+                    ["textureHandle"] = BinVal.I64(unchecked((long)handle)),
+                    ["width"] = BinVal.I64(tex.width),
+                    ["height"] = BinVal.I64(tex.height),
+                    ["isRenderTarget"] = BinVal.Bool(false),
+                });
+            }
+            var thumbRt = AcquireThumbnailRenderTarget(size);
+            var prevActive = RenderTexture.SaveActive();
+            try
+            {
+                GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
+                Vector2 scale = new Vector2(rect.width / tw, rect.height / th);
+                Vector2 offset = new Vector2(rect.x / tw, rect.y / th);
+                Graphics.Blit(tex, thumbRt, scale, offset);
+                ulong rtHandle = TextureHandles.Of(thumbRt);
+                GfxStream.PublishEditorPreview(rtHandle, isRenderTarget: true, isThumbnail: true);
+                GfxStream.Flush();
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["path"] = BinVal.Str(path),
+                    ["subAssetId"] = BinVal.I64(subAssetInstanceId),
+                    ["kind"] = BinVal.Str("sprite"),
+                    ["textureHandle"] = BinVal.I64(unchecked((long)rtHandle)),
+                    ["width"] = BinVal.I64(Math.Max(1, (int)MathF.Round(rect.width))),
+                    ["height"] = BinVal.I64(Math.Max(1, (int)MathF.Round(rect.height))),
+                    ["isRenderTarget"] = BinVal.Bool(true),
+                });
+            }
+            finally
+            {
+                RenderTexture.RestoreActiveAndBind(prevActive);
+            }
+        }
+
+        // 2. Texture2D: zero-pass direct GPU texture handle publish.
+        Texture2D? tex2d = target as Texture2D;
+        if (tex2d == null && subAssetInstanceId == 0 && AssetImporter.GetAtPath(path) is TextureImporter)
+            tex2d = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+        if (tex2d != null && !tex2d.m_Destroyed)
+        {
+            ulong handle = TextureHandles.Of(tex2d);
+            GfxStream.PublishEditorPreview(handle, isRenderTarget: false, isThumbnail: true);
+            GfxStream.Flush();
+            return BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["path"] = BinVal.Str(path),
+                ["subAssetId"] = BinVal.I64(subAssetInstanceId),
+                ["kind"] = BinVal.Str("texture"),
+                ["textureHandle"] = BinVal.I64(unchecked((long)handle)),
+                ["width"] = BinVal.I64(tex2d.width),
+                ["height"] = BinVal.I64(tex2d.height),
+                ["isRenderTarget"] = BinVal.Bool(false),
+            });
+        }
+
+        // 3. Material: 3D sphere thumbnail in isolated thumbnail RT (preserves Inspector preview state).
+        if (target is Material mat && !mat.m_Destroyed)
+        {
+            EnsureAssetPreviewScene(Math.Max(size, 64), Math.Max(size, 64));
+            var thumbRt = AcquireThumbnailRenderTarget(size);
+            bool prevObjActive = s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed && s_AssetPreviewObjectRoot.activeSelf;
+            bool prevPrimActive = s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed && s_AssetPreviewPrimitiveGo.activeSelf;
+            var prevPrimMesh = s_AssetPreviewPrimitiveFilter != null ? s_AssetPreviewPrimitiveFilter.sharedMesh : null;
+            var prevPrimMat = s_AssetPreviewPrimitiveRenderer != null ? s_AssetPreviewPrimitiveRenderer.sharedMaterial : null;
+            try
+            {
+                if (s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed)
+                    s_AssetPreviewObjectRoot.SetActive(false);
+                if (s_AssetPreviewPrimitiveGo == null || s_AssetPreviewPrimitiveGo.m_Destroyed)
+                {
+                    s_AssetPreviewPrimitiveGo = new GameObject("__UnboundPreviewPrimitive") { hideFlags = HideFlags.HideAndDontSave };
+                    SceneManager.MoveGameObjectToScene(s_AssetPreviewPrimitiveGo, s_AssetPreviewScene);
+                    s_AssetPreviewPrimitiveFilter = s_AssetPreviewPrimitiveGo.AddComponent<MeshFilter>();
+                    s_AssetPreviewPrimitiveRenderer = s_AssetPreviewPrimitiveGo.AddComponent<MeshRenderer>();
+                }
+                s_AssetPreviewPrimitiveGo.SetActive(true);
+                s_AssetPreviewPrimitiveGo.transform.position = Vector3.zero;
+                s_AssetPreviewPrimitiveGo.transform.rotation = Quaternion.identity;
+                s_AssetPreviewPrimitiveGo.transform.localScale = Vector3.one;
+                var sphere = GetOrCreatePreviewPrimitiveMesh(0);
+                s_AssetPreviewPrimitiveFilter!.sharedMesh = sphere;
+                s_AssetPreviewPrimitiveRenderer!.sharedMaterial = mat;
+                var bounds = sphere.bounds.size.sqrMagnitude > 1e-6f ? sphere.bounds : new Bounds(Vector3.zero, Vector3.one);
+                RenderThumbnailSceneToTarget(thumbRt, bounds, yawDeg: -25f, pitchDeg: 18f, zoom: 1.05f);
+                ulong rtHandle = TextureHandles.Of(thumbRt);
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["path"] = BinVal.Str(path),
+                    ["subAssetId"] = BinVal.I64(subAssetInstanceId),
+                    ["kind"] = BinVal.Str("material"),
+                    ["textureHandle"] = BinVal.I64(unchecked((long)rtHandle)),
+                    ["width"] = BinVal.I64(thumbRt.width),
+                    ["height"] = BinVal.I64(thumbRt.height),
+                    ["isRenderTarget"] = BinVal.Bool(true),
+                });
+            }
+            finally
+            {
+                if (s_AssetPreviewPrimitiveFilter != null && !s_AssetPreviewPrimitiveFilter.m_Destroyed)
+                    s_AssetPreviewPrimitiveFilter.sharedMesh = prevPrimMesh;
+                if (s_AssetPreviewPrimitiveRenderer != null && !s_AssetPreviewPrimitiveRenderer.m_Destroyed)
+                    s_AssetPreviewPrimitiveRenderer.sharedMaterial = prevPrimMat;
+                if (s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed)
+                    s_AssetPreviewPrimitiveGo.SetActive(prevPrimActive);
+                if (s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed)
+                    s_AssetPreviewObjectRoot.SetActive(prevObjActive);
+            }
+        }
+
+        // 4. Mesh / Prefab / Model: temporary sanitized 3D render into isolated thumbnail RT.
+        if (target is GameObject || target is Mesh)
+        {
+            EnsureAssetPreviewScene(Math.Max(size, 64), Math.Max(size, 64));
+            var thumbRt = AcquireThumbnailRenderTarget(size);
+            bool prevObjActive = s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed && s_AssetPreviewObjectRoot.activeSelf;
+            bool prevPrimActive = s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed && s_AssetPreviewPrimitiveGo.activeSelf;
+            GameObject? tempRoot = null;
+            try
+            {
+                if (s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed)
+                    s_AssetPreviewObjectRoot.SetActive(false);
+                if (s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed)
+                    s_AssetPreviewPrimitiveGo.SetActive(false);
+
+                if (target is GameObject assetGo)
+                {
+                    var holder = new GameObject("__UnboundThumbHolder");
+                    holder.SetActive(false);
+                    SceneManager.MoveGameObjectToScene(holder, s_AssetPreviewScene);
+                    try
+                    {
+                        var inst = Object.Instantiate(assetGo, holder.transform);
+                        inst.name = "__UnboundThumbObject";
+                        SanitizePreviewHierarchy(inst);
+                        inst.SetActive(false);
+                        inst.transform.SetParent(null, worldPositionStays: false);
+                        SetHideFlagsRecursive(inst, HideFlags.HideAndDontSave);
+                        SceneManager.MoveGameObjectToScene(inst, s_AssetPreviewScene);
+                        inst.SetActive(true);
+                        tempRoot = inst;
+                    }
+                    finally
+                    {
+                        try { Object.DestroyImmediate(holder); } catch { }
+                    }
+                }
+                else if (target is Mesh assetMesh)
+                {
+                    var meshGo = new GameObject("__UnboundThumbMesh") { hideFlags = HideFlags.HideAndDontSave };
+                    SceneManager.MoveGameObjectToScene(meshGo, s_AssetPreviewScene);
+                    var mf = meshGo.AddComponent<MeshFilter>();
+                    mf.sharedMesh = assetMesh;
+                    var mr = meshGo.AddComponent<MeshRenderer>();
+                    if (s_AssetPreviewDefaultMaterial == null || s_AssetPreviewDefaultMaterial.m_Destroyed)
+                    {
+                        var defaultShader = Shader.Find("Standard") ?? Shader.Find("Diffuse") ?? Shader.Find("Unlit/Color");
+                        if (defaultShader != null)
+                            s_AssetPreviewDefaultMaterial = new Material(defaultShader) { hideFlags = HideFlags.HideAndDontSave };
+                    }
+                    if (s_AssetPreviewDefaultMaterial != null)
+                        mr.sharedMaterial = s_AssetPreviewDefaultMaterial;
+                    tempRoot = meshGo;
+                }
+
+                if (tempRoot == null || tempRoot.m_Destroyed)
+                    return MakeIconThumbnailResponse(path, subAssetInstanceId);
+
+                var renderers = tempRoot.GetComponentsInChildren<Renderer>(includeInactive: false);
+                if (renderers.Length == 0)
+                    return MakeIconThumbnailResponse(path, subAssetInstanceId);
+
+                ComputeHierarchyMeshStats(tempRoot, out var bounds, out int verts, out _, out _);
+                if (verts == 0 && tempRoot.GetComponentsInChildren<SpriteRenderer>(includeInactive: false).Length == 0)
+                    return MakeIconThumbnailResponse(path, subAssetInstanceId);
+
+                RenderThumbnailSceneToTarget(thumbRt, bounds, yawDeg: -30f, pitchDeg: 20f, zoom: 1.05f);
+                ulong rtHandle = TextureHandles.Of(thumbRt);
+                string kind = target is Mesh ? "mesh"
+                    : path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) ? "prefab" : "model";
+                return BinVal.Obj(new Dictionary<string, BinVal>
+                {
+                    ["path"] = BinVal.Str(path),
+                    ["subAssetId"] = BinVal.I64(subAssetInstanceId),
+                    ["kind"] = BinVal.Str(kind),
+                    ["textureHandle"] = BinVal.I64(unchecked((long)rtHandle)),
+                    ["width"] = BinVal.I64(thumbRt.width),
+                    ["height"] = BinVal.I64(thumbRt.height),
+                    ["isRenderTarget"] = BinVal.Bool(true),
+                });
+            }
+            finally
+            {
+                if (tempRoot != null && !tempRoot.m_Destroyed)
+                {
+                    try { Object.DestroyImmediate(tempRoot); } catch { }
+                }
+                if (s_AssetPreviewPrimitiveGo != null && !s_AssetPreviewPrimitiveGo.m_Destroyed)
+                    s_AssetPreviewPrimitiveGo.SetActive(prevPrimActive);
+                if (s_AssetPreviewObjectRoot != null && !s_AssetPreviewObjectRoot.m_Destroyed)
+                    s_AssetPreviewObjectRoot.SetActive(prevObjActive);
+            }
+        }
+
+        return MakeIconThumbnailResponse(path, subAssetInstanceId);
     }
 
     static long EstimateTextureMemoryBytes(int w, int h, int mipCount, TextureFormat fmt)

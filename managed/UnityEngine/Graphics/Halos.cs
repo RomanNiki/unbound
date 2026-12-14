@@ -227,7 +227,7 @@ namespace Unbound.Runtime
             foreach (var light in Light.s_Enabled)
             {
                 if (light == null || !light.m_DrawHalo || !light.isActiveAndEnabled) continue;
-                if (light.m_GameObject != null && (light.m_GameObject.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
+                if (light.m_GameObject != null && (light.m_GameObject.EffectiveStageSceneCullingMask & camSceneMask) == 0UL) continue;
                 float size = light.range * strength;
                 if (size <= 0f) continue;
                 // The light's sRGB color times its intensity and the strength's sRGB encoding.
@@ -374,7 +374,7 @@ namespace Unbound.Runtime
             foreach (var light in Light.s_Enabled)
             {
                 if (light == null || !light.isActiveAndEnabled || light.flare == null) continue;
-                if (light.m_GameObject != null && (light.m_GameObject.EffectiveSceneCullingMask & LightingGlobals.ActiveSceneCullingMask) == 0UL) continue;
+                if (light.m_GameObject != null && (light.m_GameObject.EffectiveStageSceneCullingMask & LightingGlobals.ActiveSceneCullingMask) == 0UL) continue;
                 var t = light.transform;
                 bool directional = light.type == LightType.Directional;
                 var c = light.color * light.intensity;

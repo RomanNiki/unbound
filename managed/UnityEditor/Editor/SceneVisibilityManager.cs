@@ -49,42 +49,73 @@ namespace UnityEditor
         internal bool enableSceneVisibility
         {
             get => s_VisibilityActive;
-            set => s_VisibilityActive = value;
+            set
+            {
+                if (s_VisibilityActive == value) return;
+                s_VisibilityActive = value;
+                Unbound.Runtime.RenderWorldNative.RefreshAllSceneCullingMasks();
+                Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
+            }
         }
 
         internal bool enableScenePicking
         {
             get => s_PickingActive;
-            set => s_PickingActive = value;
+            set
+            {
+                if (s_PickingActive == value) return;
+                s_PickingActive = value;
+                Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
+            }
         }
 
-        internal static bool IsHiddenObject(GameObject gameObject) => gameObject != null && Hidden.Contains(gameObject.GetInstanceID());
+        internal static bool IsVisibilityEnabled => s_VisibilityActive;
+
+        internal static bool IsPickingEnabled => s_PickingActive;
+
+        internal static bool IsHiddenObject(GameObject gameObject)
+        {
+            var set = Hidden;
+            return set.Count > 0 && gameObject != null && set.Contains(gameObject.m_InstanceID);
+        }
 
         internal static bool IsHiddenAndVisibilityEnabled(GameObject gameObject) => s_VisibilityActive && IsHiddenObject(gameObject);
 
-        static bool IsPickingDisabledObject(GameObject gameObject) => gameObject != null && s_PickingDisabled.Contains(gameObject.GetInstanceID());
+        internal static bool IsPickingDisabledObject(GameObject gameObject) =>
+            s_PickingDisabled.Count > 0 && gameObject != null && s_PickingDisabled.Contains(gameObject.m_InstanceID);
+
+        internal static bool IsPickingDisabledAndEnabled(GameObject gameObject) => s_PickingActive && IsPickingDisabledObject(gameObject);
 
         /// <summary>Adds the object (and, with descendants, its hierarchy) to a set or takes it out.</summary>
         static void Set(HashSet<int> set, GameObject gameObject, bool on, bool includeDescendants)
         {
             if (gameObject == null) throw new ArgumentNullException(nameof(gameObject));
-            Mark(set, gameObject, on, includeDescendants);
+            bool affectsVisibility = !ReferenceEquals(set, s_PickingDisabled);
+            if (Mark(set, gameObject, on, includeDescendants, affectsVisibility))
+                Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
         }
 
-        static void Mark(HashSet<int> set, GameObject gameObject, bool on, bool includeDescendants)
+        static bool Mark(HashSet<int> set, GameObject gameObject, bool on, bool includeDescendants, bool affectsVisibility)
         {
-            if (on) set.Add(gameObject.GetInstanceID());
-            else set.Remove(gameObject.GetInstanceID());
-            if (!includeDescendants) return;
+            bool changed = on ? set.Add(gameObject.GetInstanceID()) : set.Remove(gameObject.GetInstanceID());
+            if (changed && affectsVisibility)
+                Unbound.Runtime.RenderWorldNative.RefreshGameObjectSceneCullingMask(gameObject);
+            if (!includeDescendants) return changed;
             var transform = gameObject.transform;
-            for (int i = 0; i < transform.childCount; i++) Mark(set, transform.GetChild(i).gameObject, on, true);
+            for (int i = 0; i < transform.childCount; i++)
+                changed |= Mark(set, transform.GetChild(i).gameObject, on, true, affectsVisibility);
+            return changed;
         }
 
         static void Set(HashSet<int> set, GameObject[] gameObjects, bool on, bool includeDescendants)
         {
             if (gameObjects == null) throw new ArgumentNullException(nameof(gameObjects));
+            bool affectsVisibility = !ReferenceEquals(set, s_PickingDisabled);
+            bool changed = false;
             foreach (var gameObject in gameObjects)
-                if (gameObject != null) Mark(set, gameObject, on, includeDescendants);
+                if (gameObject != null) changed |= Mark(set, gameObject, on, includeDescendants, affectsVisibility);
+            if (changed)
+                Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
         }
 
         /// <summary>Whether the object and, with descendants, every descendant is in the set.</summary>
@@ -131,9 +162,13 @@ namespace UnityEditor
 
         static void ForScene(HashSet<int> set, Scene scene, bool on)
         {
+            bool affectsVisibility = !ReferenceEquals(set, s_PickingDisabled);
+            bool changed = false;
             var roots = Roots(scene);
-            for (int i = 0; i < roots.Count; i++) Mark(set, roots[i], on, true);
+            for (int i = 0; i < roots.Count; i++) changed |= Mark(set, roots[i], on, true, affectsVisibility);
             roots.Clear();
+            if (changed)
+                Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
         }
 
         /// <summary>Whether every root of the scene and all its descendants are in the set (true for
@@ -280,6 +315,8 @@ namespace UnityEditor
             currentStageIsIsolated?.Invoke(true);
             s_IsolationHidden.Clear();
             HideAll();
+            Unbound.Runtime.RenderWorldNative.RefreshAllSceneCullingMasks();
+            Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
         }
 
         /// <summary>Ends isolation: the visibility from before it is back.</summary>
@@ -288,6 +325,8 @@ namespace UnityEditor
             s_Isolated = false;
             s_IsolationHidden.Clear();
             currentStageIsIsolated?.Invoke(false);
+            Unbound.Runtime.RenderWorldNative.RefreshAllSceneCullingMasks();
+            Unbound.Runtime.SceneRegistry.BumpHierarchyRevision();
         }
     }
 }

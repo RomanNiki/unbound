@@ -2383,7 +2383,7 @@ namespace Unbound.Runtime
             foreach (var l in Light.s_Enabled)
             {
                 if (!l || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity < Unbound.Runtime.LightImportance.MinimumVisibleIntensity) continue;
-                if (l.m_GameObject != null && (l.m_GameObject.EffectiveSceneCullingMask & activeLightSceneMask) == 0UL) continue;
+                if (l.m_GameObject != null && (l.m_GameObject.EffectiveStageSceneCullingMask & activeLightSceneMask) == 0UL) continue;
                 if ((l.cullingMask & (int)parameters.cullingMask) == 0 || !ShadowCasterCulling.LightVisible(l, camPlanes)) continue;
                 if (l.type == LightType.Directional) lights.Add(l);
                 else local.Add((l, (l.transform.position - origin).sqrMagnitude, local.Count));

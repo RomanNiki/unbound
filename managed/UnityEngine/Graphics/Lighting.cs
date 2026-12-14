@@ -1615,7 +1615,7 @@ namespace Unbound.Runtime
         static bool PassesSceneMask(Light l)
         {
             var go = l.m_GameObject;
-            return go == null || (go.EffectiveSceneCullingMask & ActiveSceneCullingMask) != 0UL;
+            return go == null || (go.EffectiveStageSceneCullingMask & ActiveSceneCullingMask) != 0UL;
         }
 
         static readonly Vector3 s_PrefabIsolationStudioLightDir = new Vector3(0.40f, 0.78f, -0.48f).normalized;

@@ -16,7 +16,7 @@ namespace UnityEngine.Tests
     {
         const uint MagicOpReq = 0x31514255;
         const uint MagicOpResp = 0x31524255;
-        const uint MagicHierarchy = 0x31484255;
+        const uint MagicHierarchy = 0x32484255;
         const uint MagicStatus = 0x31534255;
 
         const int OpGameObjectCreate = 50;
@@ -232,6 +232,7 @@ namespace UnityEngine.Tests
             using var r = new BinaryReader(ms, Encoding.UTF8);
             Assert.Equal(MagicHierarchy, r.ReadUInt32());
             _ = r.ReadUInt64(); // session generation
+            _ = r.ReadByte(); // headerFlags
             uint strCount = r.ReadUInt32();
             for (uint i = 0; i < strCount; i++) _ = ReadStr(r);
             uint sceneCount = r.ReadUInt32();
@@ -259,6 +260,7 @@ namespace UnityEngine.Tests
             _ = r.ReadUInt32(); // tagIdx
             _ = r.ReadInt32(); // layer
             _ = r.ReadByte(); // flags
+            _ = r.ReadByte(); // visFlags
             _ = r.ReadUInt32(); // prefabPathIdx
             uint compCount = r.ReadUInt32();
             for (uint c = 0; c < compCount; c++)

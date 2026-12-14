@@ -191,6 +191,7 @@ namespace UnityEditor
         public bool IsRenderingEditorCamera(Camera camera) => Unbound.Editor.EditModeView.IsRenderingEditorCamera(camera);
         public ulong ModifySceneCullingMask(ulong sceneCullingMask, GameObject go) =>
             go != null ? GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(sceneCullingMask, go) : sceneCullingMask;
+        public bool IsHiddenInSceneView(GameObject go) => SceneVisibilityManager.IsHiddenAndVisibilityEnabled(go);
         public bool IsPrefabStageInContextGreyedOut(out ulong contextMask, out ulong stageMask) =>
             Unbound.Editor.EditModeView.IsPrefabStageInContextGreyedOut(out contextMask, out stageMask);
         public bool UsePrefabStageIsolationLighting => Unbound.Editor.EditModeView.UsePrefabStageIsolationLighting;

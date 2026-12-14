@@ -358,7 +358,7 @@ namespace Unbound.Runtime
                 var canvas = s_Canvases[i];
                 if (!canvas || !canvas.isActiveAndEnabled) continue;
                 var cgo = canvas.m_GameObject;
-                if (cgo != null && (cgo.EffectiveSceneCullingMask & camSceneMask) == 0UL) continue;
+                if (cgo != null && (cgo.EffectiveStageSceneCullingMask & camSceneMask) == 0UL) continue;
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
                 var root = canvas.rootCanvas;
                 if (canvas != root && !canvas.m_OverrideSorting) continue;
@@ -485,7 +485,9 @@ namespace Unbound.Runtime
             float parentAlpha = InheritedAlphaAbove(canvas.transform.m_Parent);
             bool linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
             bool useAlphaBatches = CanvasRenderer.s_AlphaTextureCount > 0;
-            Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches);
+            bool isSceneView = camera != null && camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
+            ulong camSceneMask = isSceneView ? camera.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
+            Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask);
             if (camera == null || first == into.Count) return;
             // Among the camera's draws a canvas sorts as one unit, at the centre of the bounds of
             // what it draws (not at its own transform): a canvas whose content lies behind its root
@@ -560,10 +562,12 @@ namespace Unbound.Runtime
         }
 
         void Walk(Transform t, Canvas canvas, in RootPlacement root, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into,
-            int layer, int order, bool isCanvasRoot, float parentAlpha, bool linearColorSpace, bool useAlphaBatches)
+            int layer, int order, bool isCanvasRoot, float parentAlpha, bool linearColorSpace, bool useAlphaBatches,
+            bool isSceneView, ulong camSceneMask)
         {
             var go = t.m_GameObject;
             if (!go.m_IsActive) return;
+            bool hiddenInSceneView = isSceneView && (go.EffectiveSceneCullingMask & camSceneMask) == 0UL;
             var comps = go.m_Components;
             int compCount = comps.Count;
             CanvasRenderer singleCr = null;
@@ -593,7 +597,7 @@ namespace Unbound.Runtime
                         stopGroups = true;
                     }
                 }
-                else if (c is CanvasRenderer cr && !cr.m_Destroyed)
+                else if (!hiddenInSceneView && c is CanvasRenderer cr && !cr.m_Destroyed)
                 {
                     if (singleCr == null) singleCr = cr;
                     else multiCr = true;
@@ -617,7 +621,7 @@ namespace Unbound.Runtime
             var children = t.m_Children;
             int childCount = children.Count;
             for (int i = 0; i < childCount; i++)
-                Walk(children[i], canvas, in root, camera, into, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches);
+                Walk(children[i], canvas, in root, camera, into, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask);
             // A mask's pop instructions after its children: its mesh again with the materials that
             // undo its stencil (uGUI's Mask sets them; they write no colour). Without them a mask's
             // stencil stays for everything drawn after it.

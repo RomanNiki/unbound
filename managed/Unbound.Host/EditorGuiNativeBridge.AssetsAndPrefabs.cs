@@ -1063,6 +1063,21 @@ public static unsafe partial class EditorGuiNativeBridge
                 AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
                 return null;
             }
+            case "shader":
+            case "unlitshader":
+            {
+                EnsureGuiParentFolderExists(path);
+                var full = Path.Combine(ProjectInfo.ProjectPath, path);
+                if (File.Exists(full))
+                    throw new GuiOpError("already_exists", $"File '{path}' already exists.");
+                string shName = Path.GetFileNameWithoutExtension(path);
+                string body = contents ?? (kind == "unlitshader"
+                    ? $"Shader \"Unlit/{shName}\"\n{{\n    Properties\n    {{\n        _MainTex (\"Texture\", 2D) = \"white\" {{}}\n    }}\n    SubShader\n    {{\n        Tags {{ \"RenderType\"=\"Opaque\" }}\n        LOD 100\n        Pass\n        {{\n            CGPROGRAM\n            #pragma vertex vert\n            #pragma fragment frag\n            #include \"UnityCG.cginc\"\n            struct appdata {{ float4 vertex : POSITION; float2 uv : TEXCOORD0; }};\n            struct v2f {{ float2 uv : TEXCOORD0; float4 vertex : SV_POSITION; }};\n            sampler2D _MainTex;\n            float4 _MainTex_ST;\n            v2f vert (appdata v) {{ v2f o; o.vertex = UnityObjectToClipPos(v.vertex); o.uv = TRANSFORM_TEX(v.uv, _MainTex); return o; }}\n            fixed4 frag (v2f i) : SV_Target {{ return tex2D(_MainTex, i.uv); }}\n            ENDCG\n        }}\n    }}\n}}\n"
+                    : $"Shader \"Custom/{shName}\"\n{{\n    Properties\n    {{\n        _Color (\"Color\", Color) = (1,1,1,1)\n        _MainTex (\"Albedo (RGB)\", 2D) = \"white\" {{}}\n        _Glossiness (\"Smoothness\", Range(0,1)) = 0.5\n        _Metallic (\"Metallic\", Range(0,1)) = 0.0\n    }}\n    SubShader\n    {{\n        Tags {{ \"RenderType\"=\"Opaque\" }}\n        LOD 200\n        CGPROGRAM\n        #pragma surface surf Standard fullforwardshadows\n        #pragma target 3.0\n        sampler2D _MainTex;\n        struct Input {{ float2 uv_MainTex; }};\n        half _Glossiness;\n        half _Metallic;\n        fixed4 _Color;\n        void surf (Input IN, inout SurfaceOutputStandard o)\n        {{\n            fixed4 c = tex2D (_MainTex, IN.uv_MainTex) * _Color;\n            o.Albedo = c.rgb;\n            o.Metallic = _Metallic;\n            o.Smoothness = _Glossiness;\n            o.Alpha = c.a;\n        }}\n        ENDCG\n    }}\n    FallBack \"Diffuse\"\n}}\n");
+                File.WriteAllText(full, body);
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+                return null;
+            }
             default:
                 throw new GuiOpError("invalid_argument", $"Unsupported asset kind '{kind}'.");
         }
@@ -1123,7 +1138,123 @@ public static unsafe partial class EditorGuiNativeBridge
             throw new GuiOpError("not_found", $"Asset '{path}' does not exist.");
         AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
         InvalidateAssetPreviewObjectCache(path);
+        s_SpriteMetaSubAssetCache.Remove(path);
         return null;
+    }
+
+    // Cached O(1) check for whether a texture asset's .meta configures textureType: 8 (Sprite),
+    // keyed by asset path + .meta LastWriteTimeUtc ticks so ReadAssetList never loads textures.
+    static readonly Dictionary<string, (long MetaTicks, bool HasSubAssets)> s_SpriteMetaSubAssetCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    static bool AssetMayHaveSubAssets(string assetPath)
+    {
+        if (string.IsNullOrEmpty(assetPath)) return false;
+        string ext = Path.GetExtension(assetPath);
+        if (string.IsNullOrEmpty(ext)) return false;
+        if (ext.Equals(".fbx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".obj", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".glb", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".gltf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".dae", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".3ds", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".blend", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".controller", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ttf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".otf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".spriteatlas", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".spriteatlasv2", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tga", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".psd", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase))
+        {
+            return TextureMetaIsSprite(assetPath);
+        }
+        return false;
+    }
+
+    static bool TextureMetaIsSprite(string assetPath)
+    {
+        try
+        {
+            string full = ResolveProjectAbsolutePath(assetPath);
+            string metaPath = full + ".meta";
+            if (!File.Exists(metaPath)) return false;
+            long ticks = File.GetLastWriteTimeUtc(metaPath).Ticks;
+            if (s_SpriteMetaSubAssetCache.TryGetValue(assetPath, out var cached) && cached.MetaTicks == ticks)
+                return cached.HasSubAssets;
+            bool isSprite = false;
+            using (var sr = new StreamReader(metaPath))
+            {
+                string? line;
+                int linesRead = 0;
+                while ((line = sr.ReadLine()) != null && linesRead < 160)
+                {
+                    linesRead++;
+                    int idx = line.IndexOf("textureType:", StringComparison.Ordinal);
+                    if (idx >= 0)
+                    {
+                        var val = line.AsSpan(idx + "textureType:".Length).Trim();
+                        isSprite = val.SequenceEqual("8");
+                        break;
+                    }
+                }
+            }
+            if (s_SpriteMetaSubAssetCache.Count > 16384)
+                s_SpriteMetaSubAssetCache.Clear();
+            s_SpriteMetaSubAssetCache[assetPath] = (ticks, isSprite);
+            return isSprite;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static BinVal OpAssetSubAssetsGet(ReadOnlySpan<byte> req, ref int pos)
+    {
+        string path = ValidateGuiReadPath(ReadUtf8(req, ref pos), "assetPath");
+        if (string.IsNullOrEmpty(path) || !AssetDatabase.AssetPathExists(path))
+            throw new GuiOpError("not_found", $"Asset '{path}' does not exist.");
+
+        var reps = AssetDatabase.LoadAllAssetRepresentationsAtPath(path);
+        var list = new List<BinVal>(reps.Length);
+        var seen = new HashSet<int>(reps.Length);
+        for (int i = 0; i < reps.Length; i++)
+        {
+            var sub = reps[i];
+            if (sub == null || sub.m_Destroyed) continue;
+            int instId = sub.GetInstanceID();
+            if (!seen.Add(instId)) continue;
+            var t = sub.GetType();
+            long fileId = GetLocalFileId(sub);
+            list.Add(BinVal.Obj(new Dictionary<string, BinVal>
+            {
+                ["name"] = BinVal.Str(string.IsNullOrEmpty(sub.name) ? t.Name : sub.name),
+                ["typeName"] = BinVal.Str(t.FullName ?? t.Name),
+                ["shortType"] = BinVal.Str(t.Name),
+                ["instanceId"] = BinVal.I64(instId),
+                ["localFileId"] = BinVal.I64(fileId),
+                ["objectId"] = BinVal.Str(MakeObjectHandle(sub)),
+                ["assetPath"] = BinVal.Str(path),
+            }));
+        }
+
+        return BinVal.Obj(new Dictionary<string, BinVal>
+        {
+            ["path"] = BinVal.Str(path),
+            ["subAssets"] = BinVal.Arr(list),
+        });
     }
 
     // ── Menus & Custom Windows ────────────────────────────────────────────────────────────────

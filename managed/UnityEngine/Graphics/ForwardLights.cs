@@ -215,7 +215,7 @@ namespace Unbound.Runtime
             {
                 if (l == null || l.m_Destroyed || !l.isActiveAndEnabled || l == s_Main || l.IsFullyBaked) continue;
                 var lgo = l.m_GameObject;
-                if (lgo != null && (lgo.EffectiveSceneCullingMask & sceneMask) == 0UL) continue;
+                if (lgo != null && (lgo.EffectiveStageSceneCullingMask & sceneMask) == 0UL) continue;
                 if (l.type != LightType.Point && l.type != LightType.Spot && l.type != LightType.Directional) continue;
                 // As the scriptable pipelines' culling (Culling.CollectVisibleLights).
                 if (l.intensity < LightImportance.MinimumVisibleIntensity || (l.cullingMask & mask) == 0) continue;

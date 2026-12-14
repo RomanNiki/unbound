@@ -453,10 +453,9 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>Effective 64-bit scene culling mask used by native/managed rendering and
-        /// Scene View isolation (independent of release default-constructor flags and incorporating
-        /// Prefab Mode In-Context instance hiding).</summary>
-        internal ulong EffectiveSceneCullingMask
+        /// <summary>Stage &amp; Prefab-Mode-In-Context 64-bit scene culling mask (excluding per-object
+        /// Scene Visibility hiding, used for lighting and stage-level queries).</summary>
+        internal ulong EffectiveStageSceneCullingMask
         {
             get
             {
@@ -465,6 +464,20 @@ namespace UnityEngine
                     ? data.CullingMask
                     : SceneConstants.DefaultSceneCullingMask;
                 return EditorHooks.IsEditorLoaded ? EditorHooks.Current.ModifySceneCullingMask(mask, this) : mask;
+            }
+        }
+
+        /// <summary>Effective 64-bit scene culling mask used by native/managed rendering and
+        /// Scene View isolation (incorporating Prefab Mode In-Context instance hiding and
+        /// <c>SceneVisibilityManager</c> Scene-View-only hiding without affecting Game View).</summary>
+        internal ulong EffectiveSceneCullingMask
+        {
+            get
+            {
+                ulong mask = EffectiveStageSceneCullingMask;
+                if (EditorHooks.IsEditorLoaded && EditorHooks.Current.IsHiddenInSceneView(this))
+                    mask &= SceneConstants.GameViewObjects;
+                return mask;
             }
         }
 

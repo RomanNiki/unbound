@@ -17,7 +17,7 @@ namespace UnityEngine.Tests
     [Collection("Frames")]
     public sealed class HierarchyAndPrefabLookupTests : IDisposable
     {
-        const uint MagicHierarchy = 0x31484255;
+        const uint MagicHierarchy = 0x32484255;
 
         readonly IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
         readonly bool m_PrevPlaying = EditorSession.IsPlaying;
@@ -153,6 +153,7 @@ namespace UnityEngine.Tests
             using var r = new BinaryReader(ms, Encoding.UTF8);
             Assert.Equal(MagicHierarchy, r.ReadUInt32());
             _ = r.ReadUInt64(); // sessionGeneration
+            _ = r.ReadByte(); // headerFlags (scene visibility isolation/enabled)
             uint strCount = r.ReadUInt32();
             var strings = new string[strCount];
             for (uint i = 0; i < strCount; i++) strings[i] = ReadUtf8(r);
@@ -187,6 +188,7 @@ namespace UnityEngine.Tests
             node.ActiveInHierarchy = (flags & 2) != 0;
             node.IsStatic = (flags & 4) != 0;
             node.IsPrefabInstance = (flags & 8) != 0;
+            _ = r.ReadByte(); // visFlags
             uint prefabIdx = r.ReadUInt32();
             node.PrefabAssetPath = prefabIdx == uint.MaxValue ? null : strings[prefabIdx];
 

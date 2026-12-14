@@ -29,8 +29,8 @@ namespace Unbound.Host;
 /// </summary>
 public static unsafe partial class EditorGuiNativeBridge
 {
-    const uint MagicHierarchy = 0x31484255; // "UBH1"
-    const uint MagicAssets = 0x31414255;    // "UBA1"
+    const uint MagicHierarchy = 0x32484255; // "UBH2"
+    const uint MagicAssets = 0x32414255;    // "UBA2"
     const uint MagicProps = 0x32504255;     // "UBP2"
     const uint MagicGuiStream = 0x31474255; // "UBG1"
     const uint MagicWindows = 0x31574255;   // "UBW1"
@@ -86,6 +86,8 @@ public static unsafe partial class EditorGuiNativeBridge
         ObjectIconSet = 65,
         FindReferencesInScene = 66,
         ColliderEditSet = 67,
+        SceneVisibilitySet = 68,
+        ScenePickingSet = 69,
 
         PrefabInstantiate = 70,
         PrefabCreate = 71,
@@ -116,6 +118,8 @@ public static unsafe partial class EditorGuiNativeBridge
         AssetPreviewUpdate = 95,
         AudioPreviewWaveform = 96,
         AudioPreviewPlayStop = 97,
+        AssetSubAssetsGet = 98,
+        AssetThumbnailRender = 99,
 
         MenuList = 100,
         MenuExecute = 101,
@@ -143,6 +147,7 @@ public static unsafe partial class EditorGuiNativeBridge
         AnimationClipSetCurve = 131,
         AnimatorControllerInspect = 132,
         AnimatorControllerEdit = 133,
+        GameObjectCopyPaste = 135,
     }
 
     sealed class GuiOpError : Exception
@@ -353,7 +358,8 @@ public static unsafe partial class EditorGuiNativeBridge
                     if (ActiveStageIsDirty && !ActiveStageIsReadOnly) sFlags |= 2;
                     body.Write(sFlags);
                     body.Write((uint)1);
-                    WriteGameObject(body, activeStageRoot, isPlaying: false, parentActiveInHierarchy: true);
+                    WriteGameObject(body, activeStageRoot, isPlaying: false, parentActiveInHierarchy: true,
+                        parentHiddenInScene: false, parentPickingDisabled: false, out _, out _);
                 }
                 else
                 {
@@ -396,7 +402,8 @@ public static unsafe partial class EditorGuiNativeBridge
                             var root = s.Roots[r];
                             if (root == null || root.m_Destroyed)
                                 continue;
-                            WriteGameObject(body, root, isPlaying, parentActiveInHierarchy: true);
+                            WriteGameObject(body, root, isPlaying, parentActiveInHierarchy: true,
+                                parentHiddenInScene: false, parentPickingDisabled: false, out _, out _);
                         }
                     }
                 }
@@ -408,6 +415,11 @@ public static unsafe partial class EditorGuiNativeBridge
             {
                 header.Write(MagicHierarchy);
                 header.Write((ulong)EditorSession.SessionGeneration);
+                byte headerFlags = 0;
+                if (SceneVisibilityManager.instance.IsCurrentStageIsolated()) headerFlags |= 1;
+                if (SceneVisibilityManager.IsVisibilityEnabled) headerFlags |= 2;
+                if (SceneVisibilityManager.IsPickingEnabled) headerFlags |= 4;
+                header.Write(headerFlags);
                 s_Strings.WriteTo(header);
                 header.Flush();
             }
@@ -431,7 +443,16 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    static void WriteGameObject(BinaryWriter w, GameObject go, bool isPlaying, bool parentActiveInHierarchy, int depth = 0)
+    static void WriteGameObject(
+        BinaryWriter w,
+        GameObject go,
+        bool isPlaying,
+        bool parentActiveInHierarchy,
+        bool parentHiddenInScene,
+        bool parentPickingDisabled,
+        out bool subtreeHasHidden,
+        out bool subtreeHasPickingDisabled,
+        int depth = 0)
     {
         w.Write(go.m_InstanceID);
         WriteUtf8(w, go.m_Name);
@@ -478,6 +499,17 @@ public static unsafe partial class EditorGuiNativeBridge
         if (isAddedGoOverride) flags |= 64;
         if (isPrefabMissing) flags |= 128;
         w.Write(flags);
+
+        bool selfHidden = SceneVisibilityManager.IsHiddenObject(go);
+        bool selfPickDisabled = SceneVisibilityManager.IsPickingDisabledObject(go);
+        byte visFlags = 0;
+        if (selfHidden) visFlags |= 1;
+        if (parentHiddenInScene) visFlags |= 2;
+        if (selfPickDisabled) visFlags |= 8;
+        if (parentPickingDisabled) visFlags |= 16;
+        long visFlagsPos = w.BaseStream.Position;
+        w.Write(visFlags);
+
         w.Write(prefabPathIdx);
 
         int compCount = 0;
@@ -521,6 +553,10 @@ public static unsafe partial class EditorGuiNativeBridge
             }
         }
         w.Write((uint)childCount);
+        bool anyChildHidden = false;
+        bool anyChildPickDisabled = false;
+        bool nextParentHidden = parentHiddenInScene || selfHidden;
+        bool nextParentPickDisabled = parentPickingDisabled || selfPickDisabled;
         if (tr != null && depth < MaxHierarchyDepth)
         {
             for (int i = 0; i < tr.m_Children.Count; i++)
@@ -528,9 +564,22 @@ public static unsafe partial class EditorGuiNativeBridge
                 var childGo = tr.m_Children[i]?.m_GameObject;
                 if (childGo == null || childGo.m_Destroyed)
                     continue;
-                WriteGameObject(w, childGo, isPlaying, activeInHierarchy, depth + 1);
+                WriteGameObject(w, childGo, isPlaying, activeInHierarchy,
+                    nextParentHidden, nextParentPickDisabled,
+                    out bool chHidden, out bool chPickDisabled, depth + 1);
+                anyChildHidden |= chHidden;
+                anyChildPickDisabled |= chPickDisabled;
             }
         }
+        if (anyChildHidden || anyChildPickDisabled)
+        {
+            if (anyChildHidden) visFlags |= 4;
+            if (anyChildPickDisabled) visFlags |= 32;
+            w.Flush();
+            s_BodyScratch.GetBuffer()[visFlagsPos] = visFlags;
+        }
+        subtreeHasHidden = selfHidden || anyChildHidden;
+        subtreeHasPickingDisabled = selfPickDisabled || anyChildPickDisabled;
     }
 
     // ── 2. Project Asset List (binary "UBA1", string-interned, zero JSON) ───────────────────────
@@ -569,7 +618,10 @@ public static unsafe partial class EditorGuiNativeBridge
                     WriteUtf8(body, p);
                     WriteUtf8(body, AssetDatabase.AssetPathToGUID(p));
                     body.Write(s_Strings.Intern(typeName));
-                    body.Write(isFolder ? (byte)1 : (byte)0);
+                    byte assetFlags = 0;
+                    if (isFolder) assetFlags |= 1;
+                    else if (AssetMayHaveSubAssets(p)) assetFlags |= 2;
+                    body.Write(assetFlags);
                 }
                 body.Flush();
             }
@@ -2564,6 +2616,9 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.ObjectIconSet => OpObjectIconSet(req, ref pos),
         GuiOp.FindReferencesInScene => OpFindReferencesInScene(req, ref pos),
         GuiOp.ColliderEditSet => OpColliderEditSet(req, ref pos),
+        GuiOp.SceneVisibilitySet => OpSceneVisibilitySet(req, ref pos),
+        GuiOp.ScenePickingSet => OpScenePickingSet(req, ref pos),
+        GuiOp.GameObjectCopyPaste => OpGameObjectCopyPaste(req, ref pos),
 
         // Prefabs
         GuiOp.PrefabInstantiate => OpPrefabInstantiate(req, ref pos),
@@ -2594,6 +2649,8 @@ public static unsafe partial class EditorGuiNativeBridge
         GuiOp.AssetPreviewUpdate => OpAssetPreviewUpdate(req, ref pos),
         GuiOp.AudioPreviewWaveform => OpAudioPreviewWaveform(req, ref pos),
         GuiOp.AudioPreviewPlayStop => OpAudioPreviewPlayStop(req, ref pos),
+        GuiOp.AssetSubAssetsGet => OpAssetSubAssetsGet(req, ref pos),
+        GuiOp.AssetThumbnailRender => OpAssetThumbnailRender(req, ref pos),
 
         // Menus & Custom Windows
         GuiOp.MenuList => OpMenuList(req, ref pos),

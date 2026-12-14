@@ -342,7 +342,8 @@ namespace Unbound.Editor
 
         internal static int PickAll(Ray worldRay, List<PickHit> results) =>
             RaycastAll(worldRay, float.PositiveInfinity, ~0, includeRenderers: true, includeColliders: true,
-                includeInactive: false, colliderFallbackOnly: true, ignoreIds: null, results);
+                includeInactive: false, colliderFallbackOnly: true, respectSceneVisibility: true,
+                respectPickingDisable: true, ignoreIds: null, results);
 
         internal static int RaycastAll(
             Ray worldRay,
@@ -354,7 +355,8 @@ namespace Unbound.Editor
             HashSet<int> ignoreIds,
             List<PickHit> results) =>
             RaycastAll(worldRay, maxDistance, layerMask, includeRenderers, includeColliders,
-                includeInactive, colliderFallbackOnly: false, ignoreIds, results);
+                includeInactive, colliderFallbackOnly: false, respectSceneVisibility: true,
+                respectPickingDisable: false, ignoreIds, results);
 
         static int RaycastAll(
             Ray worldRay,
@@ -364,6 +366,8 @@ namespace Unbound.Editor
             bool includeColliders,
             bool includeInactive,
             bool colliderFallbackOnly,
+            bool respectSceneVisibility,
+            bool respectPickingDisable,
             HashSet<int> ignoreIds,
             List<PickHit> results)
         {
@@ -392,7 +396,8 @@ namespace Unbound.Editor
                             var root = roots[ri];
                             if (root == null || root.m_Destroyed) continue;
                             CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
-                                includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                                includeRenderers, includeColliders, includeInactive, colliderFallbackOnly,
+                                respectSceneVisibility, respectPickingDisable, ignoreIds,
                                 activeCanvas: null, ref uiOrderCounter, results);
                         }
                     }
@@ -411,7 +416,8 @@ namespace Unbound.Editor
                         var root = roots[ri];
                         if (root == null || root.m_Destroyed) continue;
                         CollectPickHits(root.m_Transform, normalizedRay, maxDistance, layerMask,
-                            includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                            includeRenderers, includeColliders, includeInactive, colliderFallbackOnly,
+                            respectSceneVisibility, respectPickingDisable, ignoreIds,
                             activeCanvas: null, ref uiOrderCounter, results);
                     }
                 }
@@ -431,6 +437,8 @@ namespace Unbound.Editor
             bool includeColliders,
             bool includeInactive,
             bool colliderFallbackOnly,
+            bool respectSceneVisibility,
+            bool respectPickingDisable,
             HashSet<int> ignoreIds,
             Canvas activeCanvas,
             ref int uiOrderCounter,
@@ -456,9 +464,11 @@ namespace Unbound.Editor
             }
 
             bool ignored = ignoreIds != null && ignoreIds.Contains(go.GetInstanceID());
+            bool excludedBySceneVis = (respectSceneVisibility && SceneVisibilityManager.IsHiddenAndVisibilityEnabled(go))
+                || (respectPickingDisable && SceneVisibilityManager.IsPickingDisabledAndEnabled(go));
             bool layerMatches = ((1 << go.layer) & layerMask) != 0;
 
-            if (!ignored && layerMatches)
+            if (!ignored && !excludedBySceneVis && layerMatches)
             {
                 bool hasMeshRenderer = false;
                 if (includeRenderers)
@@ -510,7 +520,8 @@ namespace Unbound.Editor
             var children = t.m_Children;
             for (int i = 0; i < children.Count; i++)
                 CollectPickHits(children[i], worldRay, maxDistance, layerMask,
-                    includeRenderers, includeColliders, includeInactive, colliderFallbackOnly, ignoreIds,
+                    includeRenderers, includeColliders, includeInactive, colliderFallbackOnly,
+                    respectSceneVisibility, respectPickingDisable, ignoreIds,
                     canvasHere, ref uiOrderCounter, results);
         }
 
@@ -928,8 +939,8 @@ namespace Unbound.Editor
             if (go == null || go.m_Destroyed || !go.m_IsActive) return;
             if ((go.hideFlags & HideFlags.HideAndDontSave) == HideFlags.HideAndDontSave) return;
 
-            var vis = SceneVisibilityManager.instance;
-            bool selectable = !vis.IsHidden(go) && !vis.IsPickingDisabled(go);
+            bool selectable = !SceneVisibilityManager.IsHiddenAndVisibilityEnabled(go)
+                && !SceneVisibilityManager.IsPickingDisabledAndEnabled(go);
             if (selectable && HasMarqueePickableComponent(go))
             {
                 if (ObjectIntersectsViewportRect(cam, go, uMin, vMin, uMax, vMax))
@@ -1013,7 +1024,8 @@ namespace Unbound.Editor
             var ray = cam.ScreenPointToRay(new Vector3(screenPos.x, screenPos.y, 0f));
             int count = RaycastAll(ray, float.PositiveInfinity, ~0,
                 includeRenderers: true, includeColliders: true, includeInactive: false,
-                colliderFallbackOnly: false, ignoreIds: ignoreIds, results: s_SurfaceSnapHits);
+                colliderFallbackOnly: false, respectSceneVisibility: true, respectPickingDisable: false,
+                ignoreIds: ignoreIds, results: s_SurfaceSnapHits);
             if (count <= 0) return false;
             var hit = s_SurfaceSnapHits[0];
             hitPoint = hit.WorldPoint;

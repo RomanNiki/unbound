@@ -1342,6 +1342,19 @@ namespace Unbound.Runtime
             RefreshSubtreeSceneCullingMaskCore(root.m_Transform);
         }
 
+        internal static void RefreshAllSceneCullingMasks()
+        {
+            var api = s_Api;
+            if (api == null || api->RendererSetSceneCullingMask == null) return;
+            foreach (var r in RenderRegistry.Renderers)
+            {
+                if (r == null || r.m_Destroyed || r.m_NativeRenderSlot < 0) continue;
+                var go = r.m_GameObject;
+                if (go == null || go.m_Destroyed) continue;
+                api->RendererSetSceneCullingMask((uint)r.m_NativeRenderSlot, go.EffectiveSceneCullingMask);
+            }
+        }
+
         static void RefreshSubtreeSceneCullingMaskCore(Transform t)
         {
             if (t == null) return;

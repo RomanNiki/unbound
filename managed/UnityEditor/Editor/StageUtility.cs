@@ -49,7 +49,7 @@ namespace UnityEditor.SceneManagement
         {
             if (gameObject == null || gameObject.m_Destroyed) return false;
             if (camera == null) return true;
-            return (gameObject.EffectiveSceneCullingMask & camera.EffectiveSceneCullingMask) != 0UL;
+            return (gameObject.EffectiveStageSceneCullingMask & camera.EffectiveSceneCullingMask) != 0UL;
         }
 
         public static bool IsGameObjectRenderedByCameraAndPartOfEditableScene(GameObject gameObject, Camera camera)

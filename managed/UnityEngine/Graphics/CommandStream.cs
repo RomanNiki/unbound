@@ -2319,13 +2319,15 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Publishes <paramref name="textureHandle"/> (0 to clear) into the native Editor
-        /// Asset Preview GPU slot with zero CPU pixel readback.</summary>
-        internal static void PublishEditorPreview(ulong textureHandle, bool isRenderTarget)
+        /// Asset Preview (<paramref name="isThumbnail"/> = false) or Project Browser Thumbnail
+        /// (<paramref name="isThumbnail"/> = true) GPU slot with zero CPU pixel readback.</summary>
+        internal static void PublishEditorPreview(ulong textureHandle, bool isRenderTarget, bool isThumbnail = false)
         {
             if (textureHandle != 0) TrackTexture(textureHandle);
             U8(PublishEditorPreviewOp);
             U64(textureHandle);
-            U8(isRenderTarget ? (byte)1 : (byte)0);
+            byte flags = (byte)((isRenderTarget ? 1 : 0) | (isThumbnail ? 2 : 0));
+            U8(flags);
         }
 
         /// <summary>Composites a screen-space selection silhouette outline from <paramref name="mask"/>

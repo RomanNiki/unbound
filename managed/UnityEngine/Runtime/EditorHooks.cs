@@ -118,6 +118,7 @@ namespace Unbound.Runtime
         bool EditModeViewNativeOverlayOwnsShortcuts { get; }
         bool IsRenderingEditorCamera(Camera camera);
         ulong ModifySceneCullingMask(ulong sceneCullingMask, GameObject go);
+        bool IsHiddenInSceneView(GameObject go);
         bool IsPrefabStageInContextGreyedOut(out ulong contextMask, out ulong stageMask);
         bool UsePrefabStageIsolationLighting { get; }
         void DrawEditModeOverlay(Camera camera);
@@ -409,6 +410,7 @@ namespace Unbound.Runtime
         public bool EditModeViewNativeOverlayOwnsShortcuts => false;
         public bool IsRenderingEditorCamera(Camera camera) => false;
         public ulong ModifySceneCullingMask(ulong sceneCullingMask, GameObject go) => sceneCullingMask;
+        public bool IsHiddenInSceneView(GameObject go) => false;
         public bool IsPrefabStageInContextGreyedOut(out ulong contextMask, out ulong stageMask) { contextMask = 0UL; stageMask = 0UL; return false; }
         public bool UsePrefabStageIsolationLighting => false;
         public void DrawEditModeOverlay(Camera camera) { }
