@@ -4289,6 +4289,18 @@ fn count_guid_refs_in_file(
     count
 }
 
+/// Resolves the frame limit for `unbound edit`, defaulting to 5 frames when `--screenshot` is
+/// provided without `--frames` (matching `unbound run`).
+pub(crate) fn resolve_edit_frame_limit(
+    frames: Option<u32>,
+    screenshot: Option<&std::path::Path>,
+) -> Option<u32> {
+    match (frames, screenshot) {
+        (None, Some(_)) => Some(5),
+        (frames, _) => frames,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4556,17 +4568,5 @@ mod tests {
         assert_eq!(resolve_edit_frame_limit(Some(20), Some(shot)), Some(20));
         assert_eq!(resolve_edit_frame_limit(Some(10), None), Some(10));
         assert_eq!(resolve_edit_frame_limit(Some(0), Some(shot)), Some(0));
-    }
-}
-
-/// Resolves the frame limit for `unbound edit`, defaulting to 5 frames when `--screenshot` is
-/// provided without `--frames` (matching `unbound run`).
-pub(crate) fn resolve_edit_frame_limit(
-    frames: Option<u32>,
-    screenshot: Option<&std::path::Path>,
-) -> Option<u32> {
-    match (frames, screenshot) {
-        (None, Some(_)) => Some(5),
-        (frames, _) => frames,
     }
 }
