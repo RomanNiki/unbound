@@ -76,7 +76,6 @@ static class FrameworkShims
         ("System.Reflection.Assembly", "get_EscapedCodeBase"),
         ("System.Reflection.Module", "get_FullyQualifiedName"), ("System.Reflection.Module", "get_Name"),
         ("System.Reflection.MemberInfo", "get_MetadataToken"),
-        ("System.AppDomain", "GetAssemblies"),
         ("System.Object", "GetHashCode"),
         ("System.Reflection.Emit.ILGenerator", "Emit"),
         ("System.Reflection.Emit.ILGenerator", "EmitCall"),

@@ -434,13 +434,45 @@ namespace Unbound
             public override string FullName => "UnityEngine, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
             public override string Location => string.Empty;
             public override bool IsDynamic => false;
+            public override bool ReflectionOnly => false;
+            public override MethodInfo EntryPoint => null;
+            public override string ImageRuntimeVersion => s_CoreModule.ImageRuntimeVersion;
+            public override Module ManifestModule => s_CoreModule.ManifestModule;
+            public override System.Collections.Generic.IEnumerable<TypeInfo> DefinedTypes => Array.Empty<TypeInfo>();
             public override AssemblyName GetName() => (AssemblyName)s_Name.Clone();
             public override AssemblyName GetName(bool copiedName) => (AssemblyName)s_Name.Clone();
+            public override AssemblyName[] GetReferencedAssemblies() => Array.Empty<AssemblyName>();
             public override Type[] GetTypes() => Array.Empty<Type>();
             public override Type[] GetExportedTypes() => Array.Empty<Type>();
+            public override Type[] GetForwardedTypes() => Array.Empty<Type>();
             public override Type GetType(string name) => s_CoreModule.GetType(name, throwOnError: false, ignoreCase: false);
             public override Type GetType(string name, bool throwOnError) => s_CoreModule.GetType(name, throwOnError, ignoreCase: false);
             public override Type GetType(string name, bool throwOnError, bool ignoreCase) => s_CoreModule.GetType(name, throwOnError, ignoreCase);
+            public override object[] GetCustomAttributes(bool inherit) => Array.Empty<Attribute>();
+            public override object[] GetCustomAttributes(Type attributeType, bool inherit)
+            {
+                if (attributeType is null) throw new ArgumentNullException(nameof(attributeType));
+                return Array.Empty<Attribute>();
+            }
+            public override bool IsDefined(Type attributeType, bool inherit)
+            {
+                if (attributeType is null) throw new ArgumentNullException(nameof(attributeType));
+                return false;
+            }
+            public override System.Collections.Generic.IList<CustomAttributeData> GetCustomAttributesData() =>
+                Array.Empty<CustomAttributeData>();
+            public override string[] GetManifestResourceNames() => Array.Empty<string>();
+            public override ManifestResourceInfo GetManifestResourceInfo(string resourceName) => null;
+            public override System.IO.Stream GetManifestResourceStream(string name) => null;
+            public override System.IO.Stream GetManifestResourceStream(Type type, string name) => null;
+            public override Module[] GetModules(bool getResourceModules) => new[] { s_CoreModule.ManifestModule };
+            public override Module[] GetLoadedModules(bool getResourceModules) => new[] { s_CoreModule.ManifestModule };
+            public override Module GetModule(string name) =>
+                string.Equals(name, s_CoreModule.ManifestModule.Name, StringComparison.OrdinalIgnoreCase)
+                    ? s_CoreModule.ManifestModule
+                    : null;
+            public override System.IO.FileStream[] GetFiles(bool getResourceModules) => Array.Empty<System.IO.FileStream>();
+            public override System.IO.FileStream GetFile(string name) => null;
         }
 
         public static void add_AssemblyResolve(AppDomain domain, ResolveEventHandler value)
