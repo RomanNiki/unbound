@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use unbound_yaml::{Document, Guid, Value};
 
 /// (asset GUID as 32 hex digits, length, sink): writes the asset's documents (Unity YAML) into the
@@ -61,11 +61,78 @@ pub fn documents(guid: Guid) -> Result<Vec<Document>> {
 /// loads.
 static POSTPROCESS_MODELS: AtomicBool = AtomicBool::new(false);
 static POSTPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
+/// True when `OnPreprocessAsset` exists without `OnPostprocessPrefab`: prefab documents never
+/// change and remain eligible for persistent `yaml-docs` caching, while each expanded nested
+/// prefab still receives `OnPreprocessAsset` once per session on the main thread.
+static PREPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
 static POSTPROCESS_ASSEMBLIES_HASH: RwLock<String> = RwLock::new(String::new());
+
+fn preprocessed_prefabs() -> &'static Mutex<HashSet<Guid>> {
+    static SET: OnceLock<Mutex<HashSet<Guid>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 /// Whether prefab import postprocessors (`OnPostprocessPrefab`) are active in this session.
 pub fn postprocesses_prefabs() -> bool {
     POSTPROCESS_PREFABS.load(Ordering::SeqCst)
+}
+
+/// Whether prefab imports need an `OnPreprocessAsset` notification without `OnPostprocessPrefab`.
+pub fn preprocesses_prefabs() -> bool {
+    PREPROCESS_PREFABS.load(Ordering::SeqCst)
+}
+
+/// Returns whether `guid` has already received its `OnPreprocessAsset` callback in this session.
+pub fn is_prefab_preprocessed(guid: Guid) -> bool {
+    preprocessed_prefabs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&guid)
+}
+
+/// Forgets `guid` from the per-session preprocessed-prefab set (e.g., on explicit reimport).
+pub fn forget_preprocessed_prefab(guid: Option<Guid>) {
+    let mut set = preprocessed_prefabs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match guid {
+        Some(g) => {
+            set.remove(&g);
+        }
+        None => set.clear(),
+    }
+}
+
+/// Runs the managed `OnPreprocessAsset` callback for a prefab at most once per session when
+/// `PREPROCESS_PREFABS` is active (never altering its expanded documents).
+pub fn preprocess_prefab_if_needed(guid: Guid) {
+    if !PREPROCESS_PREFABS.load(Ordering::SeqCst) || POSTPROCESS_PREFABS.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let set = preprocessed_prefabs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.contains(&guid) {
+            return;
+        }
+    }
+    let Some(source) = *SOURCE.read().unwrap() else {
+        return;
+    };
+    let key = format!("postprocess:{guid}");
+    let mut out: Vec<u8> = Vec::new();
+    let status = source(
+        key.as_ptr(),
+        key.len() as i32,
+        &mut out as *mut Vec<u8> as *mut c_void,
+    );
+    if status == 0 {
+        preprocessed_prefabs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(guid);
+    }
 }
 
 /// Whether active postprocessors apply to `file` (models check `OnPostprocessModel`, prefabs check
@@ -89,7 +156,7 @@ pub fn postprocesses_file(file: &Path) -> bool {
 
 /// Sets which imports the postprocessors change; returns true when that differs from before.
 pub fn set_postprocessing(models: bool, prefabs: bool) -> bool {
-    set_postprocessing_with_hash(models, prefabs, None)
+    set_postprocessing_full(models, prefabs, false, None)
 }
 
 /// Sets which imports the postprocessors change and the active assemblies content hash;
@@ -99,10 +166,23 @@ pub fn set_postprocessing_with_hash(
     prefabs: bool,
     assemblies_hash: Option<&str>,
 ) -> bool {
+    set_postprocessing_full(models, prefabs, false, assemblies_hash)
+}
+
+/// Sets model/prefab postprocessor flags, prefab-only `OnPreprocessAsset` observation flag, and
+/// the active assemblies content hash. Returns true only when document-mutating postprocessors or
+/// assemblies changed (invalidating expanded prefab caches).
+pub fn set_postprocessing_full(
+    models: bool,
+    prefabs: bool,
+    preprocess_prefabs: bool,
+    assemblies_hash: Option<&str>,
+) -> bool {
     let before = (
         POSTPROCESS_MODELS.swap(models, Ordering::SeqCst),
         POSTPROCESS_PREFABS.swap(prefabs, Ordering::SeqCst),
     );
+    let prev_preprocess = PREPROCESS_PREFABS.swap(preprocess_prefabs && !prefabs, Ordering::SeqCst);
     let mut hash_changed = false;
     if let Some(hash) = assemblies_hash {
         let mut guard = POSTPROCESS_ASSEMBLIES_HASH.write().unwrap();
@@ -111,6 +191,12 @@ pub fn set_postprocessing_with_hash(
             guard.push_str(hash);
             hash_changed = true;
         }
+    }
+    if before != (models, prefabs)
+        || prev_preprocess != (preprocess_prefabs && !prefabs)
+        || hash_changed
+    {
+        forget_preprocessed_prefab(None);
     }
     before != (models, prefabs) || hash_changed
 }
@@ -155,7 +241,14 @@ pub fn postprocess(
 ) -> Option<Result<Vec<Document>>> {
     let extension = file.extension()?.to_str()?.to_ascii_lowercase();
     let active = if extension == "prefab" {
-        POSTPROCESS_PREFABS.load(Ordering::SeqCst)
+        if POSTPROCESS_PREFABS.load(Ordering::SeqCst) {
+            true
+        } else {
+            if PREPROCESS_PREFABS.load(Ordering::SeqCst) {
+                preprocess_prefab_if_needed(guid);
+            }
+            false
+        }
     } else if unbound_assets::model::EXTENSIONS.contains(&extension.as_str()) {
         POSTPROCESS_MODELS.load(Ordering::SeqCst)
     } else {
@@ -434,5 +527,49 @@ mod tests {
             Some(guid)
         );
         assert!(merged[0].body.path("m_GameObject.guid").is_none());
+    }
+
+    #[test]
+    fn preprocess_only_prefabs_keep_persistent_cache_eligibility_and_dedup_callbacks() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn stub_source(_key: *const u8, _len: i32, _sink: *mut c_void) -> i32 {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let _guard = lock_postprocessing_for_tests();
+        let prev = *SOURCE.read().unwrap();
+        CALLS.store(0, Ordering::SeqCst);
+        set_source(Some(stub_source));
+
+        let guid = Guid::parse("00000000000000000000000000001234").unwrap();
+        let prefab_path = Path::new("Assets/Nested.prefab");
+        let changed = set_postprocessing_full(false, false, true, None);
+        assert!(
+            !changed,
+            "preprocess-only prefabs do not invalidate expanded prefab caches"
+        );
+        assert!(!postprocesses_prefabs());
+        assert!(!postprocesses_file(prefab_path));
+        assert!(preprocesses_prefabs());
+
+        // postprocess() notifies OnPreprocessAsset once and returns None (no document cloning).
+        assert!(postprocess(guid, prefab_path, &[]).is_none());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert!(is_prefab_preprocessed(guid));
+
+        // Second call is deduplicated in memory with zero FFI.
+        assert!(postprocess(guid, prefab_path, &[]).is_none());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        // Explicit invalidation allows the next load to re-notify.
+        forget_preprocessed_prefab(Some(guid));
+        assert!(!is_prefab_preprocessed(guid));
+        preprocess_prefab_if_needed(guid);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        set_source(prev);
+        set_postprocessing(false, false);
     }
 }

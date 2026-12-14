@@ -78,8 +78,10 @@ namespace UnityEditor
             try
             {
                 string hash = GameDomain.AllAssembliesContentHash ?? "";
+                bool preprocessPrefabs = !Prefabs && AssetPostprocessing.HasUserOnPreprocessAsset();
                 Native.Call("postprocessors", "{\"models\":" + (Models ? "true" : "false")
-                    + ",\"prefabs\":" + (PrefabImportsCalled ? "true" : "false")
+                    + ",\"prefabs\":" + (Prefabs ? "true" : "false")
+                    + ",\"preprocess_prefabs\":" + (preprocessPrefabs ? "true" : "false")
                     + ",\"assemblies_hash\":\"" + hash + "\"}");
             }
             catch (Exception e)

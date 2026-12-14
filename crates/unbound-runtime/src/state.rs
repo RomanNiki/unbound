@@ -1836,7 +1836,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 guids: Vec<String>,
             }
             let r: Request = serde_json::from_str(request)?;
-            let generation = prefetch_assets_by_guids(s, &r.guids)?;
+            let generation = prefetch_assets_by_guids_async(s, r.guids);
             Ok(json!({ "generation": generation }).to_string())
         }
         "warm-prefab" => {
@@ -2876,26 +2876,31 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 guid: String,
             }
             let r: Request = serde_json::from_str(request)?;
-            s.loader
-                .invalidate(Some(Guid::parse(&r.guid).context("bad guid")?));
+            let guid = Guid::parse(&r.guid).context("bad guid")?;
+            s.loader.invalidate(Some(guid));
+            crate::imported_prefabs::forget_preprocessed_prefab(Some(guid));
             s.scene_prefetch.lock_or_recover().clear(0);
             s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
             Ok("{}".to_string())
         }
         "postprocessors" => {
             // Which imports the editor domain's AssetPostprocessors change (models: the model
-            // callbacks; prefabs: OnPostprocessPrefab); a change forgets the expanded prefabs.
+            // callbacks; prefabs: OnPostprocessPrefab; preprocess_prefabs: OnPreprocessAsset
+            // without OnPostprocessPrefab); a document-mutating change forgets expanded prefabs.
             #[derive(Deserialize)]
             struct Request {
                 models: bool,
                 prefabs: bool,
                 #[serde(default)]
+                preprocess_prefabs: bool,
+                #[serde(default)]
                 assemblies_hash: Option<String>,
             }
             let r: Request = serde_json::from_str(request)?;
-            if crate::imported_prefabs::set_postprocessing_with_hash(
+            if crate::imported_prefabs::set_postprocessing_full(
                 r.models,
                 r.prefabs,
+                r.preprocess_prefabs,
                 r.assemblies_hash.as_deref(),
             ) {
                 s.loader.invalidate(None);
@@ -4537,6 +4542,14 @@ fn can_expand_prefab_off_main(s: &RuntimeState, guid: Guid, file: &Path) -> bool
     }
     if file
         .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+        && crate::imported_prefabs::preprocesses_prefabs()
+        && !crate::imported_prefabs::is_prefab_preprocessed(guid)
+    {
+        return false;
+    }
+    if file
+        .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("st") || e.eq_ignore_ascii_case("spm"))
     {
         return false;
@@ -4865,14 +4878,22 @@ fn has_any_play_mode_atlases(s: &RuntimeState) -> bool {
             .is_some_and(|idx| !idx.atlases.is_empty())
 }
 
-/// Pure-native parallel prefetch of transitively referenced textures, audio clips, and sprite
-/// atlases reachable from one or more root asset GUIDs (`Resources.Load`, `Resources.LoadAll`,
-/// or top-level prefab / ScriptableObject loads). Returns `0` immediately when fewer than two
-/// textures/audio assets and no unpacked atlases are discovered, avoiding thread-pool overhead on
-/// small or already-loaded assets.
-fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u64> {
+struct CollectedPrefetchBatch {
+    texture_assets: Vec<(PathBuf, PathBuf)>,
+    audio_assets: Vec<(PathBuf, PathBuf)>,
+    model_assets: Vec<(PathBuf, PathBuf)>,
+    referenced_atlases: Vec<Guid>,
+    all_guids: HashSet<Guid>,
+}
+
+/// Discovers unloaded textures, audio clips, models, and sprite atlases transitively reachable
+/// from `raw_guids`. Returns `None` when fewer than two assets and no unpacked atlases need work.
+fn collect_prefetch_assets(
+    s: &RuntimeState,
+    raw_guids: &[String],
+) -> Option<CollectedPrefetchBatch> {
     if raw_guids.is_empty() {
-        return Ok(0);
+        return None;
     }
     let db = s.db();
     let check_atlases = has_any_play_mode_atlases(s);
@@ -5021,8 +5042,28 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
     };
 
     if texture_assets.len() + audio_assets.len() + model_assets.len() <= 1 && !has_unpacked_atlas {
-        return Ok(0);
+        return None;
     }
+
+    Some(CollectedPrefetchBatch {
+        texture_assets,
+        audio_assets,
+        model_assets,
+        referenced_atlases,
+        all_guids,
+    })
+}
+
+/// Pure-native parallel prefetch of transitively referenced textures, audio clips, and sprite
+/// atlases reachable from one or more root asset GUIDs (`Resources.Load`, `Resources.LoadAll`,
+/// or top-level prefab / ScriptableObject loads). Returns `0` immediately when fewer than two
+/// textures/audio assets and no unpacked atlases are discovered, avoiding thread-pool overhead on
+/// small or already-loaded assets.
+#[cfg_attr(not(test), allow(dead_code))]
+fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u64> {
+    let Some(batch) = collect_prefetch_assets(s, raw_guids) else {
+        return Ok(0);
+    };
 
     let (generation, cancel) = s
         .scene_prefetch
@@ -5034,14 +5075,61 @@ fn prefetch_assets_by_guids(s: &RuntimeState, raw_guids: &[String]) -> Result<u6
         &cancel,
         None,
         &[],
-        &texture_assets,
-        &audio_assets,
-        &model_assets,
-        &referenced_atlases,
-        &all_guids,
+        &batch.texture_assets,
+        &batch.audio_assets,
+        &batch.model_assets,
+        &batch.referenced_atlases,
+        &batch.all_guids,
         true,
     );
     Ok(generation)
+}
+
+/// Non-blocking variant of [`prefetch_assets_by_guids`] for runtime `assets-prefetch` calls:
+/// returns a generation handle immediately while discovery and parallel asset pre-warming run on
+/// `prefetch_pool()` concurrently with main-thread YAML decoding and `ObjectGraphBuilder`.
+fn prefetch_assets_by_guids_async(s: &'static RuntimeState, raw_guids: Vec<String>) -> u64 {
+    if raw_guids.is_empty() {
+        return 0;
+    }
+    let (generation, cancel) = s
+        .scene_prefetch
+        .lock_or_recover()
+        .begin_generation_with_token();
+    crate::scene_prefetch::prefetch_pool().spawn(move || {
+        if cancel.is_cancelled() {
+            s.scene_prefetch
+                .lock_or_recover()
+                .finish_generation(generation);
+            return;
+        }
+        let Some(batch) = collect_prefetch_assets(s, &raw_guids) else {
+            s.scene_prefetch
+                .lock_or_recover()
+                .finish_generation(generation);
+            return;
+        };
+        if cancel.is_cancelled() {
+            s.scene_prefetch
+                .lock_or_recover()
+                .finish_generation(generation);
+            return;
+        }
+        prefetch_discovered_batch(
+            s,
+            generation,
+            &cancel,
+            None,
+            &[],
+            &batch.texture_assets,
+            &batch.audio_assets,
+            &batch.model_assets,
+            &batch.referenced_atlases,
+            &batch.all_guids,
+            true,
+        );
+    });
+    generation
 }
 
 /// Runs parallel native pre-warming for a scene or asset load batch on `prefetch_pool()`.
@@ -5118,7 +5206,7 @@ fn prefetch_discovered_batch(
                         return;
                     }
                     if pack_atlases {
-                        ensure_play_mode_atlases(s, referenced_atlases);
+                        ensure_play_mode_atlases_inner(s, referenced_atlases, false);
                         if cancel.is_cancelled() {
                             return;
                         }
@@ -5320,10 +5408,27 @@ fn load_yaml_documents_cached_inner(
         return Ok(Some(prefetched.bytes));
     }
     if let Some(rh) = root_hash
-        && let Some((_, kind, blob_key)) = read_valid_cached_yaml_meta(s, file, &rh)
+        && let Some((meta, kind, blob_key)) = read_valid_cached_yaml_meta(s, file, &rh)
         && let Ok(encoded) = s.imports.get_blob::<RawBytes>(kind, &blob_key)
         && encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
     {
+        if crate::imported_prefabs::preprocesses_prefabs() {
+            if off_main {
+                let any_pending = meta.deps.iter().any(|dep| {
+                    matches!(dep, CachedYamlDep::Prefab { guid, .. }
+                        if !crate::imported_prefabs::is_prefab_preprocessed(Guid(*guid)))
+                });
+                if any_pending {
+                    return Ok(None);
+                }
+            } else {
+                for dep in &meta.deps {
+                    if let CachedYamlDep::Prefab { guid, .. } = dep {
+                        crate::imported_prefabs::preprocess_prefab_if_needed(Guid(*guid));
+                    }
+                }
+            }
+        }
         return Ok(Some(encoded.0));
     }
     let (docs, deps) = if off_main {
@@ -7504,8 +7609,9 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     note_guid_only_texture(s, asset, &meta);
     let importer = texture_importer(s);
-    let mut texture = if let Ok(entry_key) = s.imports.entry_key(&importer, &asset.file, &meta)
-        && let Some(prefetched) = s.scene_prefetch.lock_or_recover().take_texture(&entry_key)
+    let entry_key = s.imports.entry_key(&importer, &asset.file, &meta).ok();
+    let mut texture = if let Some(ref key) = entry_key
+        && let Some(prefetched) = s.scene_prefetch.lock_or_recover().take_texture(key)
     {
         prefetched
     } else {
@@ -7515,6 +7621,28 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
         // The import is ours alone (the cache is on disk): take its data instead of copying it.
         Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone())
     };
+    let source_header = unbound_assets::texture::TextureSourceHeader::from_texture(&texture);
+    if let Some(key) = entry_key {
+        s.texture_sources
+            .write_or_recover()
+            .insert(key, source_header);
+    }
+    if let Some((f_stamp, m_stamp)) = file_stamp(&asset.file)
+        .filter(|st| st.0 != 0)
+        .zip(file_stamp(&meta).filter(|st| st.0 != 0))
+    {
+        s.texture_source_by_guid.write_or_recover().insert(
+            guid,
+            TextureSourceStampEntry {
+                file_stamp: f_stamp,
+                meta_stamp: m_stamp,
+                importer_rev: s.texture_importer_rev.load(Ordering::Acquire),
+                compress: GPU_BC.load(Ordering::Relaxed),
+                header: source_header,
+            },
+        );
+    }
+    let sprite_count = texture.sprites.len();
     s.textures.write_or_recover().insert(
         guid,
         TextureSprites {
@@ -7523,7 +7651,6 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
             polygon: texture.settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon,
         },
     );
-    let sprite_count = s.textures.read_or_recover()[&guid].sprites.len();
     upload_imported(s, handle, texture, Some((&asset.file, &meta)), sprite_count)
 }
 
@@ -7841,6 +7968,10 @@ fn with_atlas_index<R>(
 /// Ensures the requested Play-mode atlases (plus any variant masters) are packed and merged into
 /// `s.atlases`, skipping atlases that are already packed.
 fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
+    ensure_play_mode_atlases_inner(s, guids, true);
+}
+
+fn ensure_play_mode_atlases_inner(s: &RuntimeState, guids: &[Guid], blocking: bool) {
     if guids.is_empty() {
         return;
     }
@@ -7860,7 +7991,15 @@ fn ensure_play_mode_atlases(s: &RuntimeState, guids: &[Guid]) {
             }
         }
     }
-    let _pack_guard = s.atlas_pack_lock.lock_or_recover();
+    let _pack_guard = if blocking {
+        s.atlas_pack_lock.lock_or_recover()
+    } else {
+        match s.atlas_pack_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    };
     let missing_paths = {
         let guard = s.atlases.read_or_recover();
         if let Some(set) = guard.as_ref()
@@ -11332,6 +11471,17 @@ mod tests {
             super::prefetch_assets_by_guids(&state, &[root_guid.to_string()]).unwrap(),
             0
         );
+
+        // Non-blocking atlas packing returns immediately when atlas_pack_lock is already held
+        // (regression guard preventing prefetch pool threads from stalling or deadlocking).
+        {
+            let _held = state.atlas_pack_lock.lock_or_recover();
+            super::ensure_play_mode_atlases_inner(
+                &state,
+                &[Guid::parse(root_guid).unwrap()],
+                false,
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

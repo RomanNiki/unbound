@@ -449,14 +449,22 @@ pub fn pack_all(
             }
         }
     };
-    let outcomes: Vec<_> = if pack_concurrency(paths.len()) <= 1 {
-        paths.iter().filter_map(pack_one).collect()
-    } else if let Some(pool) = atlas_pack_pool() {
-        pool.install(|| paths.par_iter().filter_map(pack_one).collect())
+    // Always run inside the dedicated atlas pack pool when available (even for a single atlas)
+    // so inner `rayon` calls (such as dependency hashing) never execute on a caller's rayon pool
+    // and work-steal another task that tries to re-enter `atlas_pack_lock`.
+    let outcomes: Vec<_> = if let Some(pool) = atlas_pack_pool() {
+        if pack_concurrency(paths.len()) <= 1 {
+            pool.install(|| paths.iter().filter_map(pack_one).collect())
+        } else {
+            pool.install(|| paths.par_iter().filter_map(pack_one).collect())
+        }
     } else {
         paths.iter().filter_map(pack_one).collect()
     };
-    if let Err(e) = cache.save() {
+    const ATLAS_INDEX_SAVE_THRESHOLD: usize = 64;
+    if cache.dirty_updates() >= ATLAS_INDEX_SAVE_THRESHOLD
+        && let Err(e) = cache.save()
+    {
         tracing::warn!("cannot save the import cache index: {e:#}");
     }
     let mut set = AtlasSet::default();
