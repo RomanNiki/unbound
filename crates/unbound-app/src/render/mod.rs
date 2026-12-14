@@ -60,6 +60,8 @@ pub struct WindowCaptures {
     latest_game: Arc<Mutex<Option<Presented>>>,
     /// Latest published native GPU asset preview texture (zero CPU readback).
     latest_preview: Arc<Mutex<Option<PublishedPreviewTexture>>>,
+    /// Recently published native GPU thumbnail textures for the Project Browser (zero CPU readback).
+    latest_thumbnails: Arc<Mutex<Vec<PublishedPreviewTexture>>>,
 }
 
 impl WindowCaptures {
@@ -71,6 +73,7 @@ impl WindowCaptures {
             latest_scene: Arc::new(Mutex::new(None)),
             latest_game: Arc::new(Mutex::new(None)),
             latest_preview: Arc::new(Mutex::new(None)),
+            latest_thumbnails: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -116,7 +119,7 @@ pub fn install_renderer(
     executor::set_render_buffer_texture_resolver(|handle, which| {
         unbound_runtime::state::backend().render_buffer_texture(handle, which)
     });
-    let caps = unbound_render::install_unity_renderer_with_preview(
+    let caps = unbound_render::install_unity_renderer_with_editor_slots(
         resources,
         backend,
         shader_roots,
@@ -125,6 +128,7 @@ pub fn install_renderer(
         captures.latest.clone(),
         Some((captures.latest_scene.clone(), captures.latest_game.clone())),
         Some(captures.latest_preview.clone()),
+        Some(captures.latest_thumbnails.clone()),
         metal_packed_measured,
     );
     unbound_runtime::state::set_gpu_bc7(caps.bc7);
@@ -200,6 +204,9 @@ pub struct Presenter {
     preview_params: Option<wgpu::Buffer>,
     preview_params_bits: Option<[u32; 4]>,
     preview_bind_group: Option<(u64, u64, u32, wgpu::BindGroup)>,
+    /// Per-(gamma_source, srgb_target, top_down) immutable uniform buffers for thumbnail blits so
+    /// multiple thumbnail blits + Inspector preview in one encoder never clobber each other.
+    thumbnail_params: [Option<wgpu::Buffer>; 8],
 }
 
 impl Drop for Presenter {
@@ -284,6 +291,7 @@ impl Presenter {
             preview_params: None,
             preview_params_bits: None,
             preview_bind_group: None,
+            thumbnail_params: std::array::from_fn(|_| None),
         })
     }
 
@@ -600,6 +608,102 @@ impl Presenter {
         Some((preview.width, preview.height, preview.mip_count))
     }
 
+    fn blit_thumbnail_texture_into(
+        &mut self,
+        thumb: &PublishedPreviewTexture,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) -> Option<(u32, u32)> {
+        let fmt = thumb.texture.format();
+        if !matches!(
+            fmt.sample_type(None, Some(self.device.features())),
+            Some(wgpu::TextureSampleType::Float { filterable: true })
+        ) {
+            return None;
+        }
+        let pipeline = self.pipelines.blit(&self.device, target_format);
+        let idx = usize::from(thumb.gamma_source)
+            | (usize::from(target_format.is_srgb()) << 1)
+            | (usize::from(thumb.top_down) << 2);
+        let params = self.thumbnail_params[idx]
+            .get_or_insert_with(|| {
+                let buf = present_params(&self.device);
+                let mode = [
+                    if thumb.gamma_source { 1.0f32 } else { 0.0 },
+                    if target_format.is_srgb() { 1.0 } else { 0.0 },
+                    if thumb.top_down { 1.0 } else { 0.0 },
+                    1.0, // RGBA over subtle checkerboard
+                ];
+                self.queue
+                    .write_buffer(&buf, 0, bytemuck::cast_slice(&mode));
+                buf
+            })
+            .clone();
+        let view = thumb.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("unbound editor thumbnail view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unbound editor thumbnail blit"),
+            layout: &self.pipelines.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("unbound editor thumbnail blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.14,
+                        g: 0.14,
+                        b: 0.15,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let present_src = if thumb.is_render_target {
+            (thumb.width.max(1), thumb.height.max(1))
+        } else {
+            target_size
+        };
+        draw_present(
+            &mut pass,
+            (&pipeline, &bind_group),
+            target_size,
+            present_src,
+            false,
+        );
+        Some((thumb.width, thumb.height))
+    }
+
     /// Presents a composed Editor GUI + live engine viewport frame through `overlay`, and
     /// optionally captures a lossless PNG of the composed Editor window to `capture_png`.
     pub fn present_with_overlay(
@@ -623,6 +727,7 @@ impl Presenter {
         let scene_frame = self.captures.latest_scene.lock().unwrap().clone();
         let game_frame = self.captures.latest_game.lock().unwrap().clone();
         let preview_tex = self.captures.latest_preview.lock().unwrap().clone();
+        let thumbnail_texs = self.captures.latest_thumbnails.lock().unwrap().clone();
         let mut render_stats = frame.as_ref().map_or_default(|f| f.stats);
         render_stats.main_thread_ms = main_thread_ms;
         let mut game_render_stats = game_frame.as_ref().map_or(render_stats, |f| f.stats);
@@ -663,6 +768,7 @@ impl Presenter {
                     scene_frame: scene_frame.as_ref(),
                     game_frame: game_frame.as_ref(),
                     preview_tex: preview_tex.as_ref(),
+                    thumbnail_texs: &thumbnail_texs,
                 };
                 overlay.render(&ctx, &mut blitter);
             }
@@ -785,6 +891,7 @@ impl Presenter {
                             scene_frame: scene_frame.as_ref(),
                             game_frame: game_frame.as_ref(),
                             preview_tex: preview_tex.as_ref(),
+                            thumbnail_texs: &thumbnail_texs,
                         };
                         overlay.render(&ctx, &mut blitter);
                     }
@@ -985,6 +1092,7 @@ struct PresenterViewportBlitter<'a> {
     scene_frame: Option<&'a Presented>,
     game_frame: Option<&'a Presented>,
     preview_tex: Option<&'a PublishedPreviewTexture>,
+    thumbnail_texs: &'a [PublishedPreviewTexture],
 }
 
 impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
@@ -1055,6 +1163,31 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
             target_format,
             channel_mask,
             mip_level,
+        )
+    }
+
+    fn blit_thumbnail_texture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_size: (u32, u32),
+        target_format: wgpu::TextureFormat,
+        expected_handle: u64,
+    ) -> Option<(u32, u32)> {
+        if expected_handle == 0 {
+            return None;
+        }
+        let thumb = self
+            .thumbnail_texs
+            .iter()
+            .rev()
+            .find(|t| t.handle == expected_handle)?;
+        self.presenter.blit_thumbnail_texture_into(
+            thumb,
+            encoder,
+            target_view,
+            target_size,
+            target_format,
         )
     }
 }

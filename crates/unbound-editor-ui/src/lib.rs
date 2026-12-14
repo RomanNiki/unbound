@@ -10,6 +10,7 @@ pub mod panels;
 pub mod shortcuts;
 pub mod state;
 pub mod theme;
+pub mod thumbnails;
 pub mod widgets;
 
 pub use app::EditorApp;

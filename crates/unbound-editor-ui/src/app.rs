@@ -417,6 +417,9 @@ impl EditorApp {
             self.hierarchy_force_immediate = true;
             self.state.inspector_dirty = true;
             self.state.dynamic_menus_dirty = true;
+            self.state.project_thumbnails.invalidate_all();
+            self.state.project_sub_assets.clear();
+            self.state.project_sub_assets_in_flight.clear();
         }
 
         // Handle Play Mode entry / exit focus & layout transitions cleanly.
@@ -943,6 +946,20 @@ impl EditorApp {
                     looping: false,
                 });
         }
+
+        // Budgeted Project Browser GPU thumbnail requests (at most per_frame_budget/frame,
+        // only while the Project tab is visible so idle/hidden tabs do zero work).
+        if self.layout.is_tab_visible(&EditorTab::Project) {
+            let thumb_size = self.state.project_thumbnails.thumbnail_size();
+            for req in self.state.project_thumbnails.take_requests() {
+                self.bridge
+                    .request_native(NativeGuiRequest::AssetThumbnailRender {
+                        path: req.path,
+                        sub_asset_id: req.sub_asset_id,
+                        size: thumb_size,
+                    });
+            }
+        }
     }
 
     fn refresh_changed_editors(&mut self) {
@@ -1113,6 +1130,11 @@ impl EditorApp {
                 self.last_hierarchy_duration = elapsed;
                 let was_empty = self.state.scenes.is_empty();
                 self.state.search_cache = None;
+                if let Some(first_scene) = scenes.first() {
+                    self.state.hierarchy_stage_isolated = first_scene.is_stage_isolated;
+                    self.state.hierarchy_visibility_enabled = first_scene.visibility_enabled;
+                    self.state.hierarchy_picking_enabled = first_scene.picking_enabled;
+                }
                 self.state.scenes = scenes;
                 self.state.hierarchy_cache_version =
                     self.state.hierarchy_cache_version.wrapping_add(1);
@@ -1455,6 +1477,16 @@ impl EditorApp {
                 {
                     picker.results = results;
                 }
+            }
+            NativeGuiResponse::AssetSubAssets { path, sub_assets } => {
+                self.state.project_sub_assets_in_flight.remove(&path);
+                self.state.project_sub_assets.insert(path, sub_assets);
+            }
+            NativeGuiResponse::AssetThumbnailRendered { result } => {
+                let frame = self.frame_counter;
+                self.state
+                    .project_thumbnails
+                    .on_render_response(result, frame);
             }
             NativeGuiResponse::AnimationClip { data, .. } => {
                 self.state.animation_clip_raw = data;
@@ -2338,6 +2370,16 @@ impl EditorOverlay for EditorApp {
                     self.state.asset_preview.egui_texture_id = Some(egui_id);
                 }
             }
+
+            // Blit any newly rendered Project Browser GPU thumbnails into cached egui_wgpu slots.
+            self.state.project_frame_counter = self.frame_counter;
+            self.state.project_thumbnails.process_pending_blits(
+                ctx.device,
+                renderer,
+                &mut encoder,
+                blitter,
+                self.frame_counter,
+            );
         }
 
         // 2. Run immediate-mode egui pass, or reuse the cached Play Mode tessellation when idle
@@ -2439,6 +2481,7 @@ impl EditorOverlay for EditorApp {
         self.scene_viewport_target = None;
         self.game_viewport_target = None;
         self.asset_preview_target = None;
+        self.state.project_thumbnails.release_gpu();
         self.renderer = None;
         self.winit_state = None;
     }
@@ -3162,6 +3205,10 @@ pub fn parse_assets(v: &Value) -> Vec<AssetEntry> {
                 asset_type,
                 short_type,
                 is_folder: a.get("isFolder").and_then(|x| x.as_bool()).unwrap_or(false),
+                has_sub_assets: a
+                    .get("hasSubAssets")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
                 parent_folder,
                 labels,
             })

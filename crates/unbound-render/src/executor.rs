@@ -876,6 +876,7 @@ struct FramePresentationAndTelemetry {
     presented_scene: Option<Arc<Mutex<Option<Presented>>>>,
     presented_game: Option<Arc<Mutex<Option<Presented>>>>,
     published_preview: Option<Arc<Mutex<Option<PublishedPreviewTexture>>>>,
+    published_thumbnails: Option<Arc<Mutex<Vec<PublishedPreviewTexture>>>>,
     preview_generation: u64,
     fixed_game_view: bool,
     frame_is_scene_view: bool,

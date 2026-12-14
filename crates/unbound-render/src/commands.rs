@@ -558,10 +558,12 @@ pub enum Command {
         tint: [f32; 4],
     },
     /// Publishes an existing GPU texture (`Texture2D` or offscreen `RenderTexture`, `0` to clear)
-    /// into the native Editor Asset Preview slot with zero CPU readback.
+    /// into the native Editor Asset Preview slot (`is_thumbnail == false`) or Project Browser
+    /// Thumbnail slot (`is_thumbnail == true`) with zero CPU readback.
     PublishEditorPreview {
         handle: u64,
         is_render_target: bool,
+        is_thumbnail: bool,
     },
     /// Composites a crisp screen-space selection silhouette outline from `mask` (R = primary
     /// selection, G = child selection) over `target` (0: current screen) without modifying depth.
@@ -1897,10 +1899,15 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 brightness: r.f32()?,
                 tint: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
             },
-            op::PUBLISH_EDITOR_PREVIEW => Command::PublishEditorPreview {
-                handle: r.u64()?,
-                is_render_target: r.u8()? != 0,
-            },
+            op::PUBLISH_EDITOR_PREVIEW => {
+                let handle = r.u64()?;
+                let flags = r.u8()?;
+                Command::PublishEditorPreview {
+                    handle,
+                    is_render_target: (flags & 1) != 0,
+                    is_thumbnail: (flags & 2) != 0,
+                }
+            }
             op::SELECTION_OUTLINE => Command::SelectionOutline {
                 target: r.texture("SelectionOutline target")?,
                 mask: r.texture("SelectionOutline mask")?,
@@ -2507,10 +2514,12 @@ impl Writer {
             Command::PublishEditorPreview {
                 handle,
                 is_render_target,
+                is_thumbnail,
             } => {
                 self.bytes.push(op::PUBLISH_EDITOR_PREVIEW);
                 self.u64(*handle);
-                self.bytes.push(u8::from(*is_render_target));
+                self.bytes
+                    .push(u8::from(*is_render_target) | (u8::from(*is_thumbnail) << 1));
             }
             Command::SelectionOutline {
                 target,
@@ -3514,18 +3523,21 @@ mod tests {
 
     #[test]
     fn publish_editor_preview_round_trip_and_truncation_rejection() {
-        let cmd = Command::PublishEditorPreview {
-            handle: 0x1234_5678_9abc_def0,
-            is_render_target: true,
-        };
-        let mut w = Writer::default();
-        w.write(&cmd);
-        assert_eq!(w.bytes[0], op::PUBLISH_EDITOR_PREVIEW);
-        assert_eq!(w.bytes.len(), 1 + 8 + 1);
-        let decoded = parse(&w.bytes).expect("publish editor preview decode");
-        assert_eq!(decoded, CommandBatch::from(vec![cmd]));
-        for end in 1..w.bytes.len() {
-            assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
+        for (is_render_target, is_thumbnail) in [(true, false), (false, true), (true, true)] {
+            let cmd = Command::PublishEditorPreview {
+                handle: 0x1234_5678_9abc_def0,
+                is_render_target,
+                is_thumbnail,
+            };
+            let mut w = Writer::default();
+            w.write(&cmd);
+            assert_eq!(w.bytes[0], op::PUBLISH_EDITOR_PREVIEW);
+            assert_eq!(w.bytes.len(), 1 + 8 + 1);
+            let decoded = parse(&w.bytes).expect("publish editor preview decode");
+            assert_eq!(decoded, CommandBatch::from(vec![cmd]));
+            for end in 1..w.bytes.len() {
+                assert!(parse(&w.bytes[..end]).is_err(), "truncated at {end}");
+            }
         }
     }
 

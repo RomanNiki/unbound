@@ -41,6 +41,7 @@ impl UnityRenderer {
         let mut end_frame = false;
         let mut end_frames_seen = 0usize;
         let mut preview_publish: Option<(u64, bool)> = None;
+        let mut thumbnail_publishes: Vec<(u64, bool)> = Vec::new();
         let mut closed_in_encode = false;
         let mut draws = 0usize;
         // The instances an instance multiplier adds to a mesh-instancing call, drawn after its
@@ -2018,12 +2019,19 @@ impl UnityRenderer {
                     &Command::PublishEditorPreview {
                         handle,
                         is_render_target,
+                        is_thumbnail,
                     } => {
                         if handle != 0 {
                             self.mark_pending_texture(handle);
                         }
                         open = false;
-                        preview_publish = Some((handle, is_render_target));
+                        if is_thumbnail {
+                            if handle != 0 {
+                                thumbnail_publishes.push((handle, is_render_target));
+                            }
+                        } else {
+                            preview_publish = Some((handle, is_render_target));
+                        }
                     }
                     &Command::SelectionOutline {
                         target,
@@ -2067,7 +2075,11 @@ impl UnityRenderer {
             // Batch mid-frame command submissions into a single `CommandEncoder` / `queue.submit`
             // until `Command::EndFrame` or a synchronization/hazard boundary (bounded by the
             // pending budget so offscreen workloads without `EndFrame` stay memory-bounded).
-            if !end_frame && preview_publish.is_none() && !self.exceeds_pending_budget(&passes) {
+            if !end_frame
+                && preview_publish.is_none()
+                && thumbnail_publishes.is_empty()
+                && !self.exceeds_pending_budget(&passes)
+            {
                 if passes.is_empty() {
                     self.recycle_passes_scratch(std::mem::take(&mut passes));
                 } else {
@@ -2133,6 +2145,49 @@ impl UnityRenderer {
                 } else {
                     *slot.lock().unwrap() = None;
                 };
+            }
+            if !thumbnail_publishes.is_empty()
+                && let Some(slot) = self.frame.published_thumbnails.as_ref()
+            {
+                let mut guard = slot.lock().unwrap();
+                for (handle, is_render_target) in thumbnail_publishes.drain(..) {
+                    if let Some(gpu) = self.resources.textures.get(&handle)
+                        && gpu.texture.dimension() == wgpu::TextureDimension::D2
+                        && !gpu.depth_only
+                        && gpu.samples == 1
+                    {
+                        let size = gpu.texture.size();
+                        let fmt = gpu.texture.format();
+                        let gamma_source = if is_render_target {
+                            self.targets.color_space == 0 && !fmt.is_srgb()
+                        } else {
+                            !fmt.is_srgb()
+                        };
+                        let top_down = is_render_target && self.gpu.conventions.top_down(false);
+                        let mip_count = gpu.texture.mip_level_count().max(1);
+                        self.frame.preview_generation =
+                            self.frame.preview_generation.wrapping_add(1).max(1);
+                        let entry = PublishedPreviewTexture {
+                            handle,
+                            texture: gpu.texture.clone(),
+                            width: size.width,
+                            height: size.height,
+                            mip_count,
+                            top_down,
+                            gamma_source,
+                            is_render_target,
+                            generation: self.frame.preview_generation,
+                        };
+                        if let Some(pos) = guard.iter().position(|e| e.handle == handle) {
+                            guard[pos] = entry;
+                        } else {
+                            if guard.len() >= 16 {
+                                guard.remove(0);
+                            }
+                            guard.push(entry);
+                        }
+                    }
+                }
             }
             true
         };

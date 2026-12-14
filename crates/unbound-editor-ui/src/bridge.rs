@@ -10,7 +10,8 @@ use crate::{
     imgui_stream::{GuiEvent, GuiStreamSnapshot},
     state::{
         AssetEntry, ComponentCatalogItem, ComponentPropMeta, DynamicMenuItem, PrefabOverridesData,
-        RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp, TransformData,
+        RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp, SubAssetEntry,
+        TransformData,
     },
 };
 use serde_json::Value;
@@ -23,7 +24,7 @@ use std::{
     time::Duration,
 };
 use unbound_mcp::SharedState;
-pub use unbound_runtime::editor_gui_ffi::EditorCameraPatch;
+pub use unbound_runtime::editor_gui_ffi::{EditorCameraPatch, NativeThumbnailResult};
 use unbound_runtime::editor_gui_ubi1::{
     ImporterApplyAction, NativeAssetPreviewInfo, NativeAudioPlaybackState, NativeAudioWaveform,
     NativeImporterData, NativeShaderInfo,
@@ -206,6 +207,14 @@ pub enum NativeGuiRequest {
         asset_type: Option<String>,
         limit: usize,
     },
+    AssetSubAssetsGet {
+        path: String,
+    },
+    AssetThumbnailRender {
+        path: String,
+        sub_asset_id: i32,
+        size: u32,
+    },
     AnimationClipGet {
         path: String,
     },
@@ -320,6 +329,28 @@ pub enum NativeGuiCommand {
     },
     GameObjectDelete {
         id: String,
+    },
+    /// Scene Visibility mutation (`0=Hide, 1=Show, 2=Toggle, 3=Isolate, 4=ExitIsolation,
+    /// 5=ShowAll, 6=HideAll, 7=SetEnabled, 8=ToggleScene`).
+    SceneVisibilitySet {
+        action: u8,
+        include_descendants: bool,
+        ids: Vec<String>,
+    },
+    /// Scene Picking mutation (`0=Disable, 1=Enable, 2=Toggle, 3=EnableAll, 4=DisableAll,
+    /// 5=SetEnabled, 6=ToggleScene`).
+    ScenePickingSet {
+        action: u8,
+        include_descendants: bool,
+        ids: Vec<String>,
+    },
+    /// Multi-selection Copy/Cut/Paste/PasteAsChild/Duplicate (`0=Copy, 1=Cut, 2=Paste,
+    /// 3=PasteAsChild, 4=Duplicate`) with a single Undo group.
+    GameObjectCopyPaste {
+        action: u8,
+        target_parent_id: Option<String>,
+        target_scene: Option<String>,
+        ids: Vec<String>,
     },
     GameObjectModify {
         id: String,
@@ -634,6 +665,9 @@ impl NativeGuiCommand {
             Self::AnimatorControllerEdit { .. } => "animator_controller_edit",
             Self::ImporterApply { .. } => "importer_apply",
             Self::MaterialSetShader { .. } => "material_set_shader",
+            Self::SceneVisibilitySet { .. } => "scene_visibility_set",
+            Self::ScenePickingSet { .. } => "scene_picking_set",
+            Self::GameObjectCopyPaste { .. } => "gameobject_copy_paste",
         }
     }
 }
@@ -765,6 +799,13 @@ pub enum NativeGuiResponse {
     AssetFind {
         query_id: u64,
         results: Vec<AssetEntry>,
+    },
+    AssetSubAssets {
+        path: String,
+        sub_assets: Vec<SubAssetEntry>,
+    },
+    AssetThumbnailRendered {
+        result: NativeThumbnailResult,
     },
     AnimationClip {
         path: String,

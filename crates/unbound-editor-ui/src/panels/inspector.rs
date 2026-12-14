@@ -389,6 +389,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 component_short_names: go.components.iter().map(|c| c.short_name.clone()).collect(),
                 component_full_names: go.components.iter().map(|c| c.type_name.clone()).collect(),
             })
+    } else if let Some(ref sub) = state.project_drag_sub_asset {
+        Some(InspectorDragPayload::ProjectSubAsset {
+            object_id: sub.object_id.clone(),
+            path: sub.asset_path.clone(),
+            name: sub.name.clone(),
+            asset_type: sub.type_name.clone(),
+            short_type: sub.short_type.clone(),
+        })
     } else if let Some(ref drag_path) = state.project_drag_asset {
         let (asset_type, short_type) = state
             .find_asset_by_path(drag_path)
@@ -497,6 +505,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let (ping_req, drop_consumed) = property_drawers::take_frame_object_field_events(ui.ctx());
     if drop_consumed {
         state.project_drag_asset = None;
+        state.project_drag_sub_asset = None;
         state.hierarchy_drag_id = None;
     }
     if let Some(ping) = ping_req {

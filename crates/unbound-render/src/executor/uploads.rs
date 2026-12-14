@@ -512,6 +512,7 @@ impl UnityRenderer {
                 presented_scene: None,
                 presented_game: None,
                 published_preview: None,
+                published_thumbnails: None,
                 preview_generation: 0,
                 fixed_game_view: false,
                 frame_is_scene_view: false,
@@ -572,6 +573,15 @@ impl UnityRenderer {
         published_preview: Arc<Mutex<Option<PublishedPreviewTexture>>>,
     ) -> Self {
         self.frame.published_preview = Some(published_preview);
+        self
+    }
+
+    /// Attaches the shared native GPU thumbnail ring slot for the Project Browser.
+    pub fn with_thumbnail_slot(
+        mut self,
+        published_thumbnails: Arc<Mutex<Vec<PublishedPreviewTexture>>>,
+    ) -> Self {
+        self.frame.published_thumbnails = Some(published_thumbnails);
         self
     }
 

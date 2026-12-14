@@ -2402,6 +2402,7 @@ fn prefab_stage_breadcrumb_bar_dirty_modal_ctrl_s_and_hierarchy_open_arrow() {
         is_loaded: true,
         is_dirty: false,
         roots: vec![inst],
+        ..Default::default()
     }];
     app.bridge.shared().update_snapshot(|snap| {
         snap.phase = unbound_mcp::SessionPhase::Edit;
@@ -2655,6 +2656,7 @@ fn prefab_stage_in_context_and_overrides_visual_proof() {
         is_loaded: true,
         is_dirty: true,
         roots: vec![totem],
+        ..Default::default()
     }];
     app.state.hierarchy_expanded = ["HeroTotem"].map(String::from).into();
     if let Some(scene_path) = std::env::var_os("UNBOUND_UI_SCENE_PREFAB") {
@@ -2702,6 +2704,7 @@ fn prefab_stage_in_context_and_overrides_visual_proof() {
         is_loaded: true,
         is_dirty: false,
         roots: vec![inst],
+        ..Default::default()
     }];
     ov_app.state.active_selection_id = Some("HeroTotem".into());
     ov_app.state.selected_ids = vec!["HeroTotem".into()];
@@ -2861,6 +2864,9 @@ fn zero_json_static_guard_for_scene_view_and_chrome() {
             include_str!("panels/gizmo_overlay.rs"),
         ),
         ("panels/chrome.rs", include_str!("panels/chrome.rs")),
+        ("panels/hierarchy.rs", include_str!("panels/hierarchy.rs")),
+        ("panels/project.rs", include_str!("panels/project.rs")),
+        ("thumbnails.rs", include_str!("thumbnails.rs")),
         ("app.rs", include_str!("app.rs")),
     ];
     for (name, src) in sources {

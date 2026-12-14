@@ -268,6 +268,13 @@ pub enum InspectorDragPayload {
         asset_type: String,
         short_type: String,
     },
+    ProjectSubAsset {
+        object_id: String,
+        path: String,
+        name: String,
+        asset_type: String,
+        short_type: String,
+    },
 }
 
 /// Ping request emitted when the user clicks an assigned `ObjectField` body.
@@ -344,6 +351,26 @@ pub fn is_drag_compatible_with_object_field(
                     && component_short_names
                         .iter()
                         .any(|s| s.to_ascii_lowercase().contains("renderer")))
+        }
+        InspectorDragPayload::ProjectSubAsset {
+            asset_type,
+            short_type,
+            ..
+        } => {
+            let st = short_type.to_ascii_lowercase();
+            let at = asset_type.to_ascii_lowercase();
+            if st == exp || at == exp || at.ends_with(&format!(".{exp}")) {
+                return true;
+            }
+            match exp.as_str() {
+                "texture" | "texture2d" => st.contains("texture"),
+                "sprite" => st == "sprite",
+                "mesh" => st == "mesh",
+                "material" => st.contains("material"),
+                "animationclip" | "motion" => st.contains("animationclip"),
+                "avatar" => st == "avatar",
+                _ => false,
+            }
         }
         InspectorDragPayload::ProjectAsset {
             path,
@@ -2016,8 +2043,19 @@ pub(crate) fn draw_serialized_prop_with_label(
                     && let Some(payload) = &active_drag
                 {
                     let drop_val = match payload {
-                        InspectorDragPayload::HierarchyObject { id, .. } => json!(id),
-                        InspectorDragPayload::ProjectAsset { path, .. } => json!(path),
+                        InspectorDragPayload::HierarchyObject { id, .. } => {
+                            Value::String(id.clone())
+                        }
+                        InspectorDragPayload::ProjectAsset { path, .. } => {
+                            Value::String(path.clone())
+                        }
+                        InspectorDragPayload::ProjectSubAsset {
+                            object_id, path, ..
+                        } => Value::String(if !object_id.is_empty() {
+                            object_id.clone()
+                        } else {
+                            path.clone()
+                        }),
                     };
                     pending_commit = Some(drop_val);
                     ui.ctx().data_mut(|d| {

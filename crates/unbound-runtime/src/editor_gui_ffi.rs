@@ -23,7 +23,9 @@ pub use crate::editor_gui_ubi1::{
 const BRIDGE_TYPE: &str = "Unbound.Host.EditorGuiNativeBridge, Unbound.Host";
 
 const MAGIC_HIERARCHY: u32 = 0x3148_4255; // "UBH1"
+const MAGIC_HIERARCHY_V2: u32 = 0x3248_4255; // "UBH2"
 const MAGIC_ASSETS: u32 = 0x3141_4255; // "UBA1"
+const MAGIC_ASSETS_V2: u32 = 0x3241_4255; // "UBA2"
 const MAGIC_PROPS_V1: u32 = 0x3150_4255; // "UBP1"
 const MAGIC_PROPS: u32 = 0x3250_4255; // "UBP2"
 const MAGIC_GUI_STREAM: u32 = 0x3147_4255; // "UBG1"
@@ -99,6 +101,8 @@ pub enum GuiOpCode {
     ObjectIconSet = 65,
     FindReferencesInScene = 66,
     ColliderEditSet = 67,
+    SceneVisibilitySet = 68,
+    ScenePickingSet = 69,
 
     // Prefabs (70..79)
     PrefabInstantiate = 70,
@@ -131,6 +135,8 @@ pub enum GuiOpCode {
     AssetPreviewUpdate = 95,
     AudioPreviewWaveform = 96,
     AudioPreviewPlayStop = 97,
+    AssetSubAssetsGet = 98,
+    AssetThumbnailRender = 99,
 
     // Menus & Custom Windows (100..109)
     MenuList = 100,
@@ -161,6 +167,7 @@ pub enum GuiOpCode {
     AnimationClipSetCurve = 131,
     AnimatorControllerInspect = 132,
     AnimatorControllerEdit = 133,
+    GameObjectCopyPaste = 135,
 }
 
 /// Strictly typed binary patch for `GuiOpCode::EditorCameraSet` (`"UBC1"`, zero JSON).
@@ -695,6 +702,12 @@ pub struct NativeGameObjectNode {
     pub is_prefab_asset_missing: bool,
     pub prefab_asset_path: Option<String>,
     pub has_prefab_overrides: bool,
+    pub is_hidden_in_scene: bool,
+    pub is_hidden_by_parent: bool,
+    pub has_hidden_descendants: bool,
+    pub is_picking_disabled: bool,
+    pub is_picking_disabled_by_parent: bool,
+    pub has_picking_disabled_descendants: bool,
     pub components: Vec<NativeComponentSummary>,
     pub children: Vec<NativeGameObjectNode>,
 }
@@ -706,6 +719,9 @@ pub struct NativeSceneTree {
     pub is_loaded: bool,
     pub is_dirty: bool,
     pub is_active: bool,
+    pub is_stage_isolated: bool,
+    pub visibility_enabled: bool,
+    pub picking_enabled: bool,
     pub roots: Vec<NativeGameObjectNode>,
 }
 
@@ -717,8 +733,31 @@ pub struct NativeAssetEntry {
     pub asset_type: String,
     pub short_type: String,
     pub is_folder: bool,
+    pub has_sub_assets: bool,
     pub parent_folder: String,
     pub labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeSubAssetEntry {
+    pub name: String,
+    pub type_name: String,
+    pub short_type: String,
+    pub instance_id: i32,
+    pub local_file_id: i64,
+    pub object_id: String,
+    pub asset_path: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeThumbnailResult {
+    pub path: String,
+    pub sub_asset_id: i32,
+    pub kind: String,
+    pub texture_handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub is_render_target: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1293,10 +1332,18 @@ pub fn decode_hierarchy(bytes: &[u8]) -> Result<Vec<NativeSceneTree>> {
     }
     let mut r = BinReader::new(bytes);
     let magic = r.read_u32()?;
-    if magic != MAGIC_HIERARCHY {
-        bail!("invalid hierarchy binary magic: 0x{magic:08x}");
-    }
+    let is_v2 = match magic {
+        MAGIC_HIERARCHY => false,
+        MAGIC_HIERARCHY_V2 => true,
+        _ => bail!("invalid hierarchy binary magic: 0x{magic:08x}"),
+    };
     let session_gen = r.read_u64()?;
+    let (is_stage_isolated, visibility_enabled, picking_enabled) = if is_v2 {
+        let hf = r.read_u8()?;
+        ((hf & 1) != 0, (hf & 2) != 0, (hf & 4) != 0)
+    } else {
+        (false, true, true)
+    };
     let strings = r.read_string_table()?;
     let scene_count = r.read_u32()? as usize;
     let mut scenes = Vec::with_capacity(scene_count.min(64));
@@ -1307,7 +1354,7 @@ pub fn decode_hierarchy(bytes: &[u8]) -> Result<Vec<NativeSceneTree>> {
         let root_count = r.read_u32()? as usize;
         let mut roots = Vec::with_capacity(root_count.min(4096));
         for _ in 0..root_count {
-            roots.push(decode_go_node(&mut r, session_gen, &strings, "", 0)?);
+            roots.push(decode_go_node(&mut r, session_gen, &strings, "", 0, is_v2)?);
         }
         scenes.push(NativeSceneTree {
             name,
@@ -1315,6 +1362,9 @@ pub fn decode_hierarchy(bytes: &[u8]) -> Result<Vec<NativeSceneTree>> {
             is_loaded: (s_flags & 1) != 0,
             is_dirty: (s_flags & 2) != 0,
             is_active: (s_flags & 4) != 0,
+            is_stage_isolated,
+            visibility_enabled,
+            picking_enabled,
             roots,
         });
     }
@@ -1327,6 +1377,7 @@ fn decode_go_node(
     strings: &[String],
     parent_path: &str,
     depth: usize,
+    is_v2: bool,
 ) -> Result<NativeGameObjectNode> {
     if depth > MAX_HIERARCHY_DEPTH {
         bail!("hierarchy binary nesting depth exceeded ({MAX_HIERARCHY_DEPTH})");
@@ -1340,6 +1391,7 @@ fn decode_go_node(
         .unwrap_or_else(|| "Untagged".into());
     let layer = r.read_i32()?;
     let flags = r.read_u8()?;
+    let vis_flags = if is_v2 { r.read_u8()? } else { 0 };
     let prefab_idx = r.read_u32()?;
     let prefab_asset_path = if prefab_idx == u32::MAX {
         None
@@ -1388,7 +1440,14 @@ fn decode_go_node(
     let child_count = r.read_u32()? as usize;
     let mut children = Vec::with_capacity(child_count.min(256));
     for _ in 0..child_count {
-        children.push(decode_go_node(r, session_gen, strings, &path, depth + 1)?);
+        children.push(decode_go_node(
+            r,
+            session_gen,
+            strings,
+            &path,
+            depth + 1,
+            is_v2,
+        )?);
     }
 
     Ok(NativeGameObjectNode {
@@ -1408,6 +1467,12 @@ fn decode_go_node(
         is_prefab_asset_missing: (flags & 128) != 0,
         prefab_asset_path,
         has_prefab_overrides: false,
+        is_hidden_in_scene: (vis_flags & 1) != 0,
+        is_hidden_by_parent: (vis_flags & 2) != 0,
+        has_hidden_descendants: (vis_flags & 4) != 0,
+        is_picking_disabled: (vis_flags & 8) != 0,
+        is_picking_disabled_by_parent: (vis_flags & 16) != 0,
+        has_picking_disabled_descendants: (vis_flags & 32) != 0,
         components,
         children,
     })
@@ -1419,9 +1484,11 @@ pub fn decode_asset_list(bytes: &[u8]) -> Result<Vec<NativeAssetEntry>> {
     }
     let mut r = BinReader::new(bytes);
     let magic = r.read_u32()?;
-    if magic != MAGIC_ASSETS {
-        bail!("invalid asset list binary magic: 0x{magic:08x}");
-    }
+    let is_v2 = match magic {
+        MAGIC_ASSETS => false,
+        MAGIC_ASSETS_V2 => true,
+        _ => bail!("invalid asset list binary magic: 0x{magic:08x}"),
+    };
     let strings = r.read_string_table()?;
     let count = r.read_u32()? as usize;
     let mut assets = Vec::with_capacity(count.min(8192));
@@ -1429,7 +1496,9 @@ pub fn decode_asset_list(bytes: &[u8]) -> Result<Vec<NativeAssetEntry>> {
         let path = r.read_str()?;
         let guid = r.read_str()?;
         let type_idx = r.read_u32()? as usize;
-        let is_folder = r.read_u8()? != 0;
+        let flags = r.read_u8()?;
+        let is_folder = (flags & 1) != 0;
+        let has_sub_assets = is_v2 && (flags & 2) != 0;
         let asset_type = strings
             .get(type_idx)
             .cloned()
@@ -1451,6 +1520,7 @@ pub fn decode_asset_list(bytes: &[u8]) -> Result<Vec<NativeAssetEntry>> {
             asset_type,
             short_type,
             is_folder,
+            has_sub_assets,
             parent_folder,
             labels: Vec::new(),
         });

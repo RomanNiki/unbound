@@ -18,6 +18,10 @@ use std::collections::HashSet;
 const ROW_HEIGHT: f32 = crate::theme::FIELD_HEIGHT;
 const SCENE_HEADER_HEIGHT: f32 = ROW_HEIGHT;
 const INDENT_STEP: f32 = 15.;
+/// Left gutter width reserved for Unity's Eye (Scene Visibility) and Hand (Scene Picking) columns.
+const GUTTER_WIDTH: f32 = 34.0;
+const EYE_COL_CENTER_X: f32 = 10.0;
+const HAND_COL_CENTER_X: f32 = 25.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct HierarchyCacheKey {
@@ -246,7 +250,36 @@ enum HierarchyAction {
     ClearSelection,
     FocusObject(String),
     ToggleExpand(String),
+    ToggleExpandRecursive(String),
     ToggleSceneCollapsed(String),
+    ToggleVisibility {
+        ids: Vec<String>,
+        include_descendants: bool,
+    },
+    IsolateVisibility {
+        ids: Vec<String>,
+        include_descendants: bool,
+    },
+    ShowAllVisibility,
+    ExitIsolation,
+    ToggleSceneVisibility(String),
+    TogglePicking {
+        ids: Vec<String>,
+        include_descendants: bool,
+    },
+    EnableAllPicking,
+    ToggleScenePicking(String),
+    CopyObjects(Vec<String>),
+    CutObjects(Vec<String>),
+    PasteObjects {
+        target_id: Option<String>,
+        as_child: bool,
+        scene: Option<String>,
+    },
+    DuplicateObjects(Vec<String>),
+    DeleteObjects(Vec<String>),
+    SelectChildren(String),
+    SelectPrefabAsset(String),
     BeginRename(String, String),
     CommitRename(String, String),
     CancelRename,
@@ -277,8 +310,6 @@ enum HierarchyAction {
         parent_id: Option<String>,
         scene: Option<String>,
     },
-    Duplicate(String),
-    Delete(String),
     ToggleActive(String, bool),
     CreatePrefab {
         id: String,
@@ -356,9 +387,87 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     });
                 });
 
-                widgets::search_field(ui, &theme, &mut state.hierarchy_search, "Search Hierarchy");
+                widgets::search_field(
+                    ui,
+                    &theme,
+                    &mut state.hierarchy_search,
+                    "Search (name, t:Light)",
+                );
             });
         });
+
+    // Scene Visibility / Picking summary strip when any objects are hidden, unpickable, or isolated.
+    let (hidden_count, locked_count) = count_scene_vis_and_picking(&state.scenes);
+    if hidden_count > 0 || locked_count > 0 || state.hierarchy_stage_isolated {
+        egui::Panel::top(ui.scope_id().with("hierarchy_vis_strip"))
+            .show_separator_line(false)
+            .exact_size(22.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.elevated)
+                    .inner_margin(Margin::symmetric(8, 2)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if state.hierarchy_stage_isolated
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Exit Isolation")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme.selected_text()),
+                                )
+                                .fill(theme.sem_prefab)
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .on_hover_text("Exit Scene Visibility Isolation (Shift+H)")
+                            .clicked()
+                    {
+                        actions.push(HierarchyAction::ExitIsolation);
+                    }
+                    if hidden_count > 0
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "Hidden: {hidden_count} (Show All)"
+                                    ))
+                                    .size(10.0)
+                                    .color(theme.sem_warn),
+                                )
+                                .fill(theme.panel)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .on_hover_text("Show all hidden objects in Scene View")
+                            .clicked()
+                    {
+                        actions.push(HierarchyAction::ShowAllVisibility);
+                    }
+                    if locked_count > 0
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!(
+                                        "Locked: {locked_count} (Unlock All)"
+                                    ))
+                                    .size(10.0)
+                                    .color(theme.text_2),
+                                )
+                                .fill(theme.panel)
+                                .stroke(Stroke::new(1.0, theme.border))
+                                .corner_radius(theme.small_radius()),
+                            )
+                            .on_hover_text("Enable Scene View picking for all objects")
+                            .clicked()
+                    {
+                        actions.push(HierarchyAction::EnableAllPicking);
+                    }
+                });
+            });
+    }
 
     // Unity-style Prefab Stage header bar (< Back | PrefabName[*] | Save / Read-Only Importer).
     if let Some(stage_path) = prefab_stage_path.as_deref() {
@@ -597,11 +706,45 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                     });
                 });
             } else {
+                // Keyboard arrow-key navigation when Hierarchy panel is hovered and no text field
+                // or inline rename has focus.
+                let panel_hovered = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| panel_rect.contains(p));
+                if panel_hovered && rename_buf.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+                    let (down, up, right, left, shift) = ui.input(|i| {
+                        (
+                            i.key_pressed(Key::ArrowDown),
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::ArrowRight),
+                            i.key_pressed(Key::ArrowLeft),
+                            i.modifiers.shift,
+                        )
+                    });
+                    if down || up || right || left {
+                        let nav = navigate_hierarchy_arrow(
+                            &state.hierarchy_flat_cache.rows,
+                            &state.hierarchy_flat_cache.visible_ids,
+                            state.active_selection_id.as_deref(),
+                            down,
+                            up,
+                            right,
+                            left,
+                            shift,
+                        );
+                        if let Some(act) = nav {
+                            actions.push(act);
+                        }
+                    }
+                }
+
                 let rows = &state.hierarchy_flat_cache.rows;
                 let mut ctx_tree = TreeDrawCtx {
                     theme: &theme,
                     selected: &selected_set,
+                    selected_ids: &state.selected_ids,
                     active_selection_id: state.active_selection_id.as_deref(),
+                    clipboard_count: state.hierarchy_clipboard_count,
                     rename: &mut rename_buf,
                     active_go_drag: active_go_drag.as_deref(),
                     active_prefab_drag: active_prefab_drag.as_deref(),
@@ -628,14 +771,22 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 let Some(scene) = state.scenes.get(*scene_idx) else {
                                     continue;
                                 };
-                                let header_resp = paint_scene_header(
+                                let (header_resp, eye_clicked, hand_clicked) = paint_scene_header(
                                     ui,
                                     &theme,
                                     scene,
                                     *is_collapsed,
                                     active_go_drag.is_some() || active_prefab_drag.is_some(),
                                 );
-                                if header_resp.clicked() {
+                                if eye_clicked {
+                                    ctx_tree
+                                        .actions
+                                        .push(HierarchyAction::ToggleSceneVisibility(sref.clone()));
+                                } else if hand_clicked {
+                                    ctx_tree
+                                        .actions
+                                        .push(HierarchyAction::ToggleScenePicking(sref.clone()));
+                                } else if header_resp.clicked() {
                                     ctx_tree.actions.push(HierarchyAction::ToggleSceneCollapsed(
                                         collapsed_key.clone(),
                                     ));
@@ -775,6 +926,17 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         actions.push(HierarchyAction::ClearSelection);
                     }
                     empty_resp.context_menu(|ui| {
+                        if state.hierarchy_clipboard_count > 0 {
+                            if ui.button("Paste").clicked() {
+                                actions.push(HierarchyAction::PasteObjects {
+                                    target_id: None,
+                                    as_child: false,
+                                    scene: None,
+                                });
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
                         show_create_menu(ui, None, None, &mut actions);
                     });
                 }
@@ -818,7 +980,9 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
 struct TreeDrawCtx<'a> {
     theme: &'a Theme,
     selected: &'a HashSet<&'a str>,
+    selected_ids: &'a [String],
     active_selection_id: Option<&'a str>,
+    clipboard_count: usize,
     rename: &'a mut Option<(String, String)>,
     active_go_drag: Option<&'a str>,
     active_prefab_drag: Option<&'a str>,
@@ -849,7 +1013,25 @@ fn draw_node_row(
     let (row_rect, row_resp) =
         ui.allocate_exact_size(vec2(avail_w, ROW_HEIGHT), Sense::click_and_drag());
 
-    let indent = 22.0 + (depth as f32) * INDENT_STEP;
+    // Unity-style left gutter: Eye (Scene Visibility) and Hand (Scene Picking) columns.
+    let eye_rect = Rect::from_center_size(
+        pos2(row_rect.left() + EYE_COL_CENTER_X, row_rect.center().y),
+        vec2(14.0, 14.0),
+    );
+    let hand_rect = Rect::from_center_size(
+        pos2(row_rect.left() + HAND_COL_CENTER_X, row_rect.center().y),
+        vec2(14.0, 14.0),
+    );
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let interact_pos = ui.input(|i| i.pointer.interact_pos());
+    let eye_hovered = hover_pos.is_some_and(|p| eye_rect.expand(1.5).contains(p));
+    let hand_hovered = hover_pos.is_some_and(|p| hand_rect.expand(1.5).contains(p));
+    let eye_clicked =
+        row_resp.clicked() && interact_pos.is_some_and(|p| eye_rect.expand(1.5).contains(p));
+    let hand_clicked =
+        row_resp.clicked() && interact_pos.is_some_and(|p| hand_rect.expand(1.5).contains(p));
+
+    let indent = GUTTER_WIDTH + 6.0 + (depth as f32) * INDENT_STEP;
     let chevron_rect = Rect::from_min_size(
         pos2(row_rect.left() + indent, row_rect.top() + 3.0),
         vec2(14.0, 16.0),
@@ -857,9 +1039,7 @@ fn draw_node_row(
 
     let chevron_clicked = has_children
         && row_resp.clicked()
-        && ui
-            .input(|i| i.pointer.interact_pos())
-            .is_some_and(|p| chevron_rect.expand(2.0).contains(p));
+        && interact_pos.is_some_and(|p| chevron_rect.expand(2.0).contains(p));
 
     // Right-edge ">" button on Prefab instance root rows to enter Prefab Stage In-Context.
     let open_prefab_path = (node.is_prefab_root && !node.is_prefab_asset_missing)
@@ -894,11 +1074,66 @@ fn draw_node_row(
             painter.rect_filled(row_rect, CornerRadius::ZERO, ctx.theme.hover);
         }
 
+        // Subtle gutter background separator + Eye (Scene Visibility) and Hand (Scene Picking) columns.
+        let gutter_sep_x = row_rect.left() + GUTTER_WIDTH;
+        painter.line_segment(
+            [
+                pos2(gutter_sep_x, row_rect.top()),
+                pos2(gutter_sep_x, row_rect.bottom()),
+            ],
+            Stroke::new(1.0, ctx.theme.border.linear_multiply(0.45)),
+        );
+        let show_eye = row_resp.hovered() || node.is_hidden_in_scene || node.has_hidden_descendants;
+        if show_eye {
+            if eye_hovered {
+                painter.rect_filled(eye_rect, CornerRadius::same(2), ctx.theme.elevated);
+            }
+            let eye_col = if node.is_hidden_in_scene {
+                ctx.theme.sem_warn
+            } else if node.has_hidden_descendants {
+                ctx.theme.sem_warn.linear_multiply(0.65)
+            } else if eye_hovered {
+                ctx.theme.text
+            } else {
+                ctx.theme.text_3
+            };
+            paint_eye_icon(
+                painter,
+                eye_rect,
+                node.is_hidden_in_scene,
+                !node.is_hidden_in_scene && node.has_hidden_descendants,
+                eye_col,
+            );
+        }
+        let show_hand =
+            row_resp.hovered() || node.is_picking_disabled || node.has_picking_disabled_descendants;
+        if show_hand {
+            if hand_hovered {
+                painter.rect_filled(hand_rect, CornerRadius::same(2), ctx.theme.elevated);
+            }
+            let hand_col = if node.is_picking_disabled {
+                ctx.theme.sem_prefab
+            } else if node.has_picking_disabled_descendants {
+                ctx.theme.sem_prefab.linear_multiply(0.65)
+            } else if hand_hovered {
+                ctx.theme.text
+            } else {
+                ctx.theme.text_3
+            };
+            paint_hand_icon(
+                painter,
+                hand_rect,
+                node.is_picking_disabled,
+                !node.is_picking_disabled && node.has_picking_disabled_descendants,
+                hand_col,
+            );
+        }
+
         // Prefab override left stripe
         if node.has_prefab_overrides {
             let stripe = Rect::from_min_max(
-                pos2(row_rect.left(), row_rect.top() + 1.0),
-                pos2(row_rect.left() + 3.0, row_rect.bottom() - 1.0),
+                pos2(gutter_sep_x + 1.0, row_rect.top() + 1.0),
+                pos2(gutter_sep_x + 3.5, row_rect.bottom() - 1.0),
             );
             painter.rect_filled(stripe, CornerRadius::ZERO, ctx.theme.sem_override);
         }
@@ -1041,7 +1276,7 @@ fn draw_node_row(
             } else {
                 ctx.theme.text
             };
-            if !node.active_in_hierarchy {
+            if !node.active_in_hierarchy || node.is_hidden_in_scene {
                 label_col = dim_color(label_col);
             }
             let font = if node.has_prefab_overrides {
@@ -1062,7 +1297,36 @@ fn draw_node_row(
 
     // Handle clicks, double-clicks, and drag-start (only when not renaming).
     if !is_renaming {
-        if open_arrow_clicked {
+        if eye_clicked {
+            let (alt, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
+            let target_ids = if is_selected && ctx.selected_ids.len() > 1 {
+                ctx.selected_ids.to_vec()
+            } else {
+                vec![node.id.clone()]
+            };
+            if shift {
+                ctx.actions.push(HierarchyAction::IsolateVisibility {
+                    ids: target_ids,
+                    include_descendants: !alt,
+                });
+            } else {
+                ctx.actions.push(HierarchyAction::ToggleVisibility {
+                    ids: target_ids,
+                    include_descendants: !alt,
+                });
+            }
+        } else if hand_clicked {
+            let alt = ui.input(|i| i.modifiers.alt);
+            let target_ids = if is_selected && ctx.selected_ids.len() > 1 {
+                ctx.selected_ids.to_vec()
+            } else {
+                vec![node.id.clone()]
+            };
+            ctx.actions.push(HierarchyAction::TogglePicking {
+                ids: target_ids,
+                include_descendants: !alt,
+            });
+        } else if open_arrow_clicked {
             if let Some(prefab_path) = open_prefab_path {
                 let alt = ui.input(|i| i.modifiers.alt);
                 ctx.actions.push(HierarchyAction::OpenPrefab {
@@ -1072,8 +1336,13 @@ fn draw_node_row(
                 });
             }
         } else if chevron_clicked {
-            ctx.actions
-                .push(HierarchyAction::ToggleExpand(node.id.clone()));
+            if ui.input(|i| i.modifiers.alt) {
+                ctx.actions
+                    .push(HierarchyAction::ToggleExpandRecursive(node.id.clone()));
+            } else {
+                ctx.actions
+                    .push(HierarchyAction::ToggleExpand(node.id.clone()));
+            }
         } else if row_resp.double_clicked() {
             ctx.actions
                 .push(HierarchyAction::SelectSingle(node.id.clone()));
@@ -1167,33 +1436,46 @@ fn draw_node_row(
         }
     }
 
-    // Right-click context menu on GameObject row.
+    // Right-click context menu on GameObject row (Unity 6000.0 parity).
+    let target_ids_for_menu = if is_selected && ctx.selected_ids.len() > 1 {
+        ctx.selected_ids.to_vec()
+    } else {
+        vec![node.id.clone()]
+    };
     row_resp.context_menu(|ui| {
-        if ui.button("Create Empty Child").clicked() {
-            ctx.actions.push(HierarchyAction::CreateEmpty {
-                parent_id: Some(node.id.clone()),
+        if ui.button("Cut").clicked() {
+            ctx.actions
+                .push(HierarchyAction::CutObjects(target_ids_for_menu.clone()));
+            ui.close();
+        }
+        if ui.button("Copy").clicked() {
+            ctx.actions
+                .push(HierarchyAction::CopyObjects(target_ids_for_menu.clone()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(ctx.clipboard_count > 0, egui::Button::new("Paste"))
+            .clicked()
+        {
+            ctx.actions.push(HierarchyAction::PasteObjects {
+                target_id: Some(node.id.clone()),
+                as_child: false,
                 scene: None,
             });
             ui.close();
         }
-        ui.menu_button("3D Object", |ui| {
-            for prim in ["Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"] {
-                if ui.button(prim).clicked() {
-                    ctx.actions.push(HierarchyAction::CreatePrimitive {
-                        primitive: prim,
-                        parent_id: Some(node.id.clone()),
-                        scene: None,
-                    });
-                    ui.close();
-                }
-            }
-        });
-        ui.separator();
-        if ui.button("Duplicate").clicked() {
-            ctx.actions
-                .push(HierarchyAction::Duplicate(node.id.clone()));
+        if ui
+            .add_enabled(ctx.clipboard_count > 0, egui::Button::new("Paste As Child"))
+            .clicked()
+        {
+            ctx.actions.push(HierarchyAction::PasteObjects {
+                target_id: Some(node.id.clone()),
+                as_child: true,
+                scene: None,
+            });
             ui.close();
         }
+        ui.separator();
         if ui.button("Rename").clicked() {
             ctx.actions.push(HierarchyAction::BeginRename(
                 node.id.clone(),
@@ -1201,8 +1483,24 @@ fn draw_node_row(
             ));
             ui.close();
         }
+        if ui.button("Duplicate").clicked() {
+            ctx.actions.push(HierarchyAction::DuplicateObjects(
+                target_ids_for_menu.clone(),
+            ));
+            ui.close();
+        }
         if ui.button("Delete").clicked() {
-            ctx.actions.push(HierarchyAction::Delete(node.id.clone()));
+            ctx.actions
+                .push(HierarchyAction::DeleteObjects(target_ids_for_menu.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(has_children, egui::Button::new("Select Children"))
+            .clicked()
+        {
+            ctx.actions
+                .push(HierarchyAction::SelectChildren(node.id.clone()));
             ui.close();
         }
         let toggle_label = if node.active_self {
@@ -1222,53 +1520,103 @@ fn draw_node_row(
                 .push(HierarchyAction::FocusObject(node.id.clone()));
             ui.close();
         }
+        ui.menu_button("Scene Visibility", |ui| {
+            let vis_lbl = if node.is_hidden_in_scene {
+                "Show in Scene View"
+            } else {
+                "Hide in Scene View"
+            };
+            if ui.button(vis_lbl).clicked() {
+                ctx.actions.push(HierarchyAction::ToggleVisibility {
+                    ids: target_ids_for_menu.clone(),
+                    include_descendants: true,
+                });
+                ui.close();
+            }
+            if ui.button("Isolate in Scene View").clicked() {
+                ctx.actions.push(HierarchyAction::IsolateVisibility {
+                    ids: target_ids_for_menu.clone(),
+                    include_descendants: true,
+                });
+                ui.close();
+            }
+            if ui.button("Show All").clicked() {
+                ctx.actions.push(HierarchyAction::ShowAllVisibility);
+                ui.close();
+            }
+            ui.separator();
+            let pick_lbl = if node.is_picking_disabled {
+                "Enable Picking"
+            } else {
+                "Disable Picking"
+            };
+            if ui.button(pick_lbl).clicked() {
+                ctx.actions.push(HierarchyAction::TogglePicking {
+                    ids: target_ids_for_menu.clone(),
+                    include_descendants: true,
+                });
+                ui.close();
+            }
+            if ui.button("Enable All Picking").clicked() {
+                ctx.actions.push(HierarchyAction::EnableAllPicking);
+                ui.close();
+            }
+        });
         ui.separator();
-        if ui.button("Create Prefab").clicked() {
+        if node.is_prefab_instance {
+            ui.menu_button("Prefab", |ui| {
+                if let Some(prefab_path) = node
+                    .prefab_asset_path
+                    .as_deref()
+                    .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
+                {
+                    if ui.button("Open Asset in Context").clicked() {
+                        ctx.actions.push(HierarchyAction::OpenPrefab {
+                            asset_path: prefab_path.to_string(),
+                            opened_from_instance_id: Some(node.id.clone()),
+                            mode: 2,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Open Asset in Isolation").clicked() {
+                        ctx.actions.push(HierarchyAction::OpenPrefab {
+                            asset_path: prefab_path.to_string(),
+                            opened_from_instance_id: None,
+                            mode: 1,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Select Asset").clicked() {
+                        ctx.actions
+                            .push(HierarchyAction::SelectPrefabAsset(prefab_path.to_string()));
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                if ui.button("Unpack").clicked() {
+                    ctx.actions.push(HierarchyAction::UnpackPrefab {
+                        id: node.id.clone(),
+                        completely: false,
+                    });
+                    ui.close();
+                }
+                if ui.button("Unpack Completely").clicked() {
+                    ctx.actions.push(HierarchyAction::UnpackPrefab {
+                        id: node.id.clone(),
+                        completely: true,
+                    });
+                    ui.close();
+                }
+            });
+        } else if ui.button("Create Prefab").clicked() {
             ctx.actions.push(HierarchyAction::CreatePrefab {
                 id: node.id.clone(),
                 name: node.name.clone(),
             });
             ui.close();
         }
-        if node.is_prefab_instance {
-            if let Some(prefab_path) = node
-                .prefab_asset_path
-                .as_deref()
-                .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
-            {
-                if ui.button("Open Prefab in Context").clicked() {
-                    ctx.actions.push(HierarchyAction::OpenPrefab {
-                        asset_path: prefab_path.to_string(),
-                        opened_from_instance_id: Some(node.id.clone()),
-                        mode: 2,
-                    });
-                    ui.close();
-                }
-                if ui.button("Open Prefab in Isolation").clicked() {
-                    ctx.actions.push(HierarchyAction::OpenPrefab {
-                        asset_path: prefab_path.to_string(),
-                        opened_from_instance_id: None,
-                        mode: 1,
-                    });
-                    ui.close();
-                }
-                ui.separator();
-            }
-            if ui.button("Unpack Prefab").clicked() {
-                ctx.actions.push(HierarchyAction::UnpackPrefab {
-                    id: node.id.clone(),
-                    completely: false,
-                });
-                ui.close();
-            }
-            if ui.button("Unpack Prefab Completely").clicked() {
-                ctx.actions.push(HierarchyAction::UnpackPrefab {
-                    id: node.id.clone(),
-                    completely: true,
-                });
-                ui.close();
-            }
-        }
+        ui.separator();
+        show_create_menu(ui, Some(node.id.as_str()), None, ctx.actions);
     });
 }
 
@@ -1402,9 +1750,26 @@ fn paint_scene_header(
     scene: &SceneTree,
     is_collapsed: bool,
     drag_active: bool,
-) -> Response {
+) -> (Response, bool, bool) {
     let avail_w = ui.available_width().max(1.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, SCENE_HEADER_HEIGHT), Sense::click());
+    let eye_rect = Rect::from_center_size(
+        pos2(rect.left() + EYE_COL_CENTER_X, rect.center().y),
+        vec2(14.0, 14.0),
+    );
+    let hand_rect = Rect::from_center_size(
+        pos2(rect.left() + HAND_COL_CENTER_X, rect.center().y),
+        vec2(14.0, 14.0),
+    );
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let interact_pos = ui.input(|i| i.pointer.interact_pos());
+    let eye_hovered = hover_pos.is_some_and(|p| eye_rect.expand(1.5).contains(p));
+    let hand_hovered = hover_pos.is_some_and(|p| hand_rect.expand(1.5).contains(p));
+    let eye_clicked =
+        resp.clicked() && interact_pos.is_some_and(|p| eye_rect.expand(1.5).contains(p));
+    let hand_clicked =
+        resp.clicked() && interact_pos.is_some_and(|p| hand_rect.expand(1.5).contains(p));
+
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let bg = if resp.hovered() && drag_active {
@@ -1424,8 +1789,63 @@ fn paint_scene_header(
             );
         }
 
-        let chev_rect =
-            Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(12.0, 12.0));
+        // Scene-level Eye & Hand visibility/picking gutter toggles.
+        let (all_hidden, any_hidden, all_locked, any_locked) = scene_vis_summary(scene);
+        let gutter_sep_x = rect.left() + GUTTER_WIDTH;
+        painter.line_segment(
+            [
+                pos2(gutter_sep_x, rect.top()),
+                pos2(gutter_sep_x, rect.bottom()),
+            ],
+            Stroke::new(1.0, theme.border.linear_multiply(0.45)),
+        );
+        if resp.hovered() || any_hidden {
+            if eye_hovered {
+                painter.rect_filled(eye_rect, CornerRadius::same(2), theme.elevated);
+            }
+            let eye_col = if all_hidden {
+                theme.sem_warn
+            } else if any_hidden {
+                theme.sem_warn.linear_multiply(0.65)
+            } else if eye_hovered {
+                theme.text
+            } else {
+                theme.text_3
+            };
+            paint_eye_icon(
+                painter,
+                eye_rect,
+                all_hidden,
+                !all_hidden && any_hidden,
+                eye_col,
+            );
+        }
+        if resp.hovered() || any_locked {
+            if hand_hovered {
+                painter.rect_filled(hand_rect, CornerRadius::same(2), theme.elevated);
+            }
+            let hand_col = if all_locked {
+                theme.sem_prefab
+            } else if any_locked {
+                theme.sem_prefab.linear_multiply(0.65)
+            } else if hand_hovered {
+                theme.text
+            } else {
+                theme.text_3
+            };
+            paint_hand_icon(
+                painter,
+                hand_rect,
+                all_locked,
+                !all_locked && any_locked,
+                hand_col,
+            );
+        }
+
+        let chev_rect = Rect::from_center_size(
+            pos2(rect.left() + GUTTER_WIDTH + 12.0, rect.center().y),
+            vec2(12.0, 12.0),
+        );
         widgets::paint_icon(
             painter,
             chev_rect,
@@ -1490,7 +1910,128 @@ fn paint_scene_header(
             );
         }
     }
-    resp
+    (resp, eye_clicked, hand_clicked)
+}
+
+/// Paints a crisp Unity-style Eye (Scene Visibility) vector glyph.
+fn paint_eye_icon(painter: &egui::Painter, rect: Rect, hidden: bool, mixed: bool, color: Color32) {
+    let c = rect.center();
+    let rx = (rect.width() * 0.40).max(3.5);
+    let ry = (rect.height() * 0.24).max(2.2);
+    let stroke = Stroke::new(1.2, color);
+    // Almond eye outline (top and bottom arcs built from 5 smooth segments).
+    let mut top = Vec::with_capacity(7);
+    let mut bot = Vec::with_capacity(7);
+    for i in 0..=6 {
+        let t = (i as f32) / 6.0;
+        let x = c.x - rx + 2.0 * rx * t;
+        let arch = (t * std::f32::consts::PI).sin() * ry;
+        top.push(pos2(x, c.y - arch));
+        bot.push(pos2(x, c.y + arch));
+    }
+    painter.add(egui::Shape::line(top, stroke));
+    painter.add(egui::Shape::line(bot, stroke));
+    if mixed {
+        painter.circle_stroke(c, (ry * 0.65).max(1.5), stroke);
+    } else {
+        painter.circle_filled(c, (ry * 0.62).max(1.5), color);
+    }
+    if hidden {
+        painter.line_segment(
+            [
+                pos2(c.x - rx * 0.95, c.y + ry * 1.45),
+                pos2(c.x + rx * 0.95, c.y - ry * 1.45),
+            ],
+            Stroke::new(1.5, color),
+        );
+    }
+}
+
+/// Paints a crisp Unity-style Hand (Scene Picking) vector glyph.
+fn paint_hand_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    disabled: bool,
+    mixed: bool,
+    color: Color32,
+) {
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(11.5, 11.5));
+    let draw_col = if mixed {
+        color.linear_multiply(0.75)
+    } else {
+        color
+    };
+    widgets::paint_icon(painter, icon_rect, IconKind::ViewTool, draw_col);
+    if disabled {
+        let r = rect.shrink(1.8);
+        painter.line_segment(
+            [pos2(r.left(), r.bottom()), pos2(r.right(), r.top())],
+            Stroke::new(1.5, color),
+        );
+    }
+}
+
+fn scene_vis_summary(scene: &SceneTree) -> (bool, bool, bool, bool) {
+    if scene.roots.is_empty() {
+        return (false, false, false, false);
+    }
+    let mut all_hidden = true;
+    let mut any_hidden = false;
+    let mut all_locked = true;
+    let mut any_locked = false;
+    fn visit(
+        n: &GameObjectNode,
+        all_h: &mut bool,
+        any_h: &mut bool,
+        all_l: &mut bool,
+        any_l: &mut bool,
+    ) {
+        if n.is_hidden_in_scene {
+            *any_h = true;
+        } else {
+            *all_h = false;
+        }
+        if n.is_picking_disabled {
+            *any_l = true;
+        } else {
+            *all_l = false;
+        }
+        for c in &n.children {
+            visit(c, all_h, any_h, all_l, any_l);
+        }
+    }
+    for root in &scene.roots {
+        visit(
+            root,
+            &mut all_hidden,
+            &mut any_hidden,
+            &mut all_locked,
+            &mut any_locked,
+        );
+    }
+    (all_hidden, any_hidden, all_locked, any_locked)
+}
+
+fn count_scene_vis_and_picking(scenes: &[SceneTree]) -> (usize, usize) {
+    let mut hidden = 0usize;
+    let mut locked = 0usize;
+    fn visit(n: &GameObjectNode, hidden: &mut usize, locked: &mut usize) {
+        if n.is_hidden_in_scene {
+            *hidden += 1;
+        }
+        if n.is_picking_disabled {
+            *locked += 1;
+        }
+        for c in &n.children {
+            visit(c, hidden, locked);
+        }
+    }
+    for s in scenes {
+        for r in &s.roots {
+            visit(r, &mut hidden, &mut locked);
+        }
+    }
+    (hidden, locked)
 }
 
 fn paint_drop_indicator(
@@ -1671,11 +2212,230 @@ fn apply_action(
             }
             state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
         }
+        HierarchyAction::ToggleExpandRecursive(id) => {
+            if let Some(node) = state.find_gameobject(&id).cloned() {
+                toggle_expand_subtree(&node, &mut state.hierarchy_expanded);
+                state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
+            }
+        }
         HierarchyAction::ToggleSceneCollapsed(key) => {
             if !state.hierarchy_expanded.remove(&key) {
                 state.hierarchy_expanded.insert(key);
             }
             state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
+        }
+        HierarchyAction::ToggleVisibility {
+            ids,
+            include_descendants,
+        } => {
+            bridge.send_command(
+                NativeGuiCommand::SceneVisibilitySet {
+                    action: 2,
+                    include_descendants,
+                    ids,
+                },
+                "Toggle Scene Visibility",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::IsolateVisibility {
+            ids,
+            include_descendants,
+        } => {
+            bridge.send_command(
+                NativeGuiCommand::SceneVisibilitySet {
+                    action: 3,
+                    include_descendants,
+                    ids,
+                },
+                "Isolate in Scene View",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::ShowAllVisibility => {
+            bridge.send_command(
+                NativeGuiCommand::SceneVisibilitySet {
+                    action: 5,
+                    include_descendants: true,
+                    ids: Vec::new(),
+                },
+                "Show All in Scene View",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::ExitIsolation => {
+            bridge.send_command(
+                NativeGuiCommand::SceneVisibilitySet {
+                    action: 4,
+                    include_descendants: true,
+                    ids: Vec::new(),
+                },
+                "Exit Scene Isolation",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::ToggleSceneVisibility(scene_ref) => {
+            bridge.send_command(
+                NativeGuiCommand::SceneVisibilitySet {
+                    action: 8,
+                    include_descendants: true,
+                    ids: vec![scene_ref],
+                },
+                "Toggle Scene Visibility",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::TogglePicking {
+            ids,
+            include_descendants,
+        } => {
+            bridge.send_command(
+                NativeGuiCommand::ScenePickingSet {
+                    action: 2,
+                    include_descendants,
+                    ids,
+                },
+                "Toggle Scene Picking",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::EnableAllPicking => {
+            bridge.send_command(
+                NativeGuiCommand::ScenePickingSet {
+                    action: 3,
+                    include_descendants: true,
+                    ids: Vec::new(),
+                },
+                "Enable All Scene Picking",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::ToggleScenePicking(scene_ref) => {
+            bridge.send_command(
+                NativeGuiCommand::ScenePickingSet {
+                    action: 6,
+                    include_descendants: true,
+                    ids: vec![scene_ref],
+                },
+                "Toggle Scene Picking",
+                RefreshFlags::new(true, false, false),
+            );
+        }
+        HierarchyAction::CopyObjects(ids) => {
+            state.hierarchy_clipboard_count = ids.len();
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCopyPaste {
+                    action: 0,
+                    target_parent_id: None,
+                    target_scene: None,
+                    ids,
+                },
+                "Copy GameObject",
+                RefreshFlags::NONE,
+            );
+            state.toast("Copied to clipboard");
+        }
+        HierarchyAction::CutObjects(ids) => {
+            state.hierarchy_clipboard_count = ids.len();
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCopyPaste {
+                    action: 1,
+                    target_parent_id: None,
+                    target_scene: None,
+                    ids,
+                },
+                "Cut GameObject",
+                RefreshFlags::new(true, true, false),
+            );
+        }
+        HierarchyAction::PasteObjects {
+            target_id,
+            as_child,
+            scene,
+        } => {
+            if as_child
+                && let Some(pid) = target_id.as_ref()
+                && state.hierarchy_expanded.insert(pid.clone())
+            {
+                state.hierarchy_expanded_version = state.hierarchy_expanded_version.wrapping_add(1);
+            }
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCopyPaste {
+                    action: if as_child { 3 } else { 2 },
+                    target_parent_id: target_id,
+                    target_scene: scene,
+                    ids: Vec::new(),
+                },
+                if as_child {
+                    "Paste As Child"
+                } else {
+                    "Paste GameObject"
+                },
+                RefreshFlags::new(true, true, false),
+            );
+        }
+        HierarchyAction::DuplicateObjects(ids) => {
+            bridge.send_command(
+                NativeGuiCommand::GameObjectCopyPaste {
+                    action: 4,
+                    target_parent_id: None,
+                    target_scene: None,
+                    ids,
+                },
+                "Duplicate",
+                RefreshFlags::new(true, true, false),
+            );
+        }
+        HierarchyAction::DeleteObjects(ids) => {
+            for id in ids {
+                bridge.send_command(
+                    NativeGuiCommand::GameObjectDelete { id },
+                    "Delete",
+                    RefreshFlags::new(true, true, false),
+                );
+            }
+        }
+        HierarchyAction::SelectChildren(id) => {
+            if let Some(node) = state.find_gameobject(&id).cloned()
+                && !node.children.is_empty()
+            {
+                if state.hierarchy_expanded.insert(id) {
+                    state.hierarchy_expanded_version =
+                        state.hierarchy_expanded_version.wrapping_add(1);
+                }
+                let child_ids: Vec<String> = node.children.iter().map(|c| c.id.clone()).collect();
+                let active = child_ids.first().cloned();
+                state.selected_ids = child_ids.clone();
+                state.active_selection_id = active.clone();
+                state.selected_asset_path = None;
+                state.inspector_dirty = true;
+                bridge.send_command(
+                    NativeGuiCommand::EditorSelectionSet {
+                        clear: false,
+                        ids: child_ids,
+                        active_id: active,
+                    },
+                    "Select Children",
+                    RefreshFlags::new(false, true, false),
+                );
+            }
+        }
+        HierarchyAction::SelectPrefabAsset(asset_path) => {
+            if let Some((parent, _)) = asset_path.rsplit_once('/') {
+                state.project_current_folder = parent.to_string();
+                let mut cur = String::new();
+                for seg in parent.split('/') {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    state.project_expanded_folders.insert(cur.clone());
+                }
+                state.project_expanded_version = state.project_expanded_version.wrapping_add(1);
+            }
+            state.selected_asset_path = Some(asset_path.clone());
+            state.project_ping_path = Some((asset_path, std::time::Instant::now()));
+            state.open_tab(crate::layout::EditorTab::Project);
         }
         HierarchyAction::BeginRename(id, current_name) => {
             state.hierarchy_rename = Some((id, current_name));
@@ -1826,20 +2586,6 @@ fn apply_action(
                     scene,
                 },
                 format!("Create UI {kind}"),
-                RefreshFlags::new(true, true, false),
-            );
-        }
-        HierarchyAction::Duplicate(id) => {
-            bridge.send_command(
-                NativeGuiCommand::GameObjectDuplicate { id },
-                "Duplicate",
-                RefreshFlags::new(true, true, false),
-            );
-        }
-        HierarchyAction::Delete(id) => {
-            bridge.send_command(
-                NativeGuiCommand::GameObjectDelete { id },
-                "Delete",
                 RefreshFlags::new(true, true, false),
             );
         }
@@ -2055,19 +2801,156 @@ fn scene_collapsed_key(scene: &SceneTree) -> String {
     format!("__scene_collapsed::{}", scene_ref(scene))
 }
 
-fn node_matches_query(node: &GameObjectNode, query: &str) -> bool {
-    if node.name.to_ascii_lowercase().contains(query) {
-        return true;
+/// Recursively expands or collapses `node` and all of its descendants (`Alt+Click` on chevron).
+pub(crate) fn toggle_expand_subtree(node: &GameObjectNode, expanded: &mut HashSet<String>) {
+    let expand = !expanded.contains(&node.id);
+    fn visit(n: &GameObjectNode, expanded: &mut HashSet<String>, expand: bool) {
+        if !n.children.is_empty() {
+            if expand {
+                expanded.insert(n.id.clone());
+            } else {
+                expanded.remove(&n.id);
+            }
+            for c in &n.children {
+                visit(c, expanded, expand);
+            }
+        }
     }
-    if !node.tag.is_empty()
-        && node.tag != "Untagged"
-        && node.tag.to_ascii_lowercase().contains(query)
-    {
-        return true;
+    visit(node, expanded, expand);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn navigate_hierarchy_arrow(
+    rows: &[FlatHierarchyRow],
+    visible_ids: &[String],
+    active_id: Option<&str>,
+    down: bool,
+    up: bool,
+    right: bool,
+    left: bool,
+    shift: bool,
+) -> Option<HierarchyAction> {
+    if visible_ids.is_empty() {
+        return None;
     }
-    node.components
+    let Some(cur_id) = active_id else {
+        return Some(HierarchyAction::SelectSingle(visible_ids[0].clone()));
+    };
+    let cur_vis_idx = visible_ids.iter().position(|id| id == cur_id)?;
+    if down {
+        let next_idx = (cur_vis_idx + 1).min(visible_ids.len() - 1);
+        let next_id = visible_ids[next_idx].clone();
+        return Some(if shift {
+            HierarchyAction::RangeSelect(next_id)
+        } else {
+            HierarchyAction::SelectSingle(next_id)
+        });
+    }
+    if up {
+        let prev_idx = cur_vis_idx.saturating_sub(1);
+        let prev_id = visible_ids[prev_idx].clone();
+        return Some(if shift {
+            HierarchyAction::RangeSelect(prev_id)
+        } else {
+            HierarchyAction::SelectSingle(prev_id)
+        });
+    }
+    let cur_row = rows
         .iter()
-        .any(|c| c.short_name.to_ascii_lowercase().contains(query))
+        .find(|r| matches!(r, FlatHierarchyRow::GameObject { id, .. } if id == cur_id));
+    if let Some(FlatHierarchyRow::GameObject {
+        parent_id,
+        has_children,
+        is_expanded,
+        ..
+    }) = cur_row
+    {
+        if right {
+            if *has_children && !*is_expanded {
+                return Some(HierarchyAction::ToggleExpand(cur_id.to_string()));
+            }
+            if *has_children && *is_expanded && cur_vis_idx + 1 < visible_ids.len() {
+                return Some(HierarchyAction::SelectSingle(
+                    visible_ids[cur_vis_idx + 1].clone(),
+                ));
+            }
+        } else if left {
+            if *has_children && *is_expanded {
+                return Some(HierarchyAction::ToggleExpand(cur_id.to_string()));
+            }
+            if let Some(pid) = parent_id {
+                return Some(HierarchyAction::SelectSingle(pid.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates Unity 6000.0 Hierarchy search tokens:
+/// - `t:<ComponentType>` matches components (multiple `t:` tokens OR together)
+/// - `tag:<TagName>` matches `node.tag`
+/// - plain tokens all match `node.name` (and also tag/component short name when no explicit prefix
+///   token is present).
+pub(crate) fn node_matches_query(node: &GameObjectNode, query: &str) -> bool {
+    let mut type_tokens: Vec<&str> = Vec::new();
+    let mut tag_tokens: Vec<&str> = Vec::new();
+    let mut plain_tokens: Vec<&str> = Vec::new();
+    for raw in query.split_whitespace() {
+        if let Some(ty) = raw.strip_prefix("t:") {
+            if !ty.is_empty() {
+                type_tokens.push(ty);
+            }
+        } else if let Some(tg) = raw.strip_prefix("tag:") {
+            if !tg.is_empty() {
+                tag_tokens.push(tg);
+            }
+        } else if !raw.is_empty() {
+            plain_tokens.push(raw);
+        }
+    }
+    if type_tokens.is_empty() && tag_tokens.is_empty() && plain_tokens.is_empty() {
+        return true;
+    }
+
+    if !type_tokens.is_empty() {
+        let matches_type = type_tokens.iter().any(|ty| {
+            node.components.iter().any(|c| {
+                c.short_name.to_ascii_lowercase().contains(ty)
+                    || c.type_name.to_ascii_lowercase().contains(ty)
+            })
+        });
+        if !matches_type {
+            return false;
+        }
+    }
+
+    if !tag_tokens.is_empty() {
+        let node_tag = node.tag.to_ascii_lowercase();
+        if !tag_tokens.iter().any(|tg| node_tag.contains(tg)) {
+            return false;
+        }
+    }
+
+    if !plain_tokens.is_empty() {
+        let name_lower = node.name.to_ascii_lowercase();
+        let allow_broad = type_tokens.is_empty() && tag_tokens.is_empty();
+        for tok in &plain_tokens {
+            let in_name = name_lower.contains(tok);
+            let in_broad = allow_broad
+                && ((!node.tag.is_empty()
+                    && node.tag != "Untagged"
+                    && node.tag.to_ascii_lowercase().contains(tok))
+                    || node
+                        .components
+                        .iter()
+                        .any(|c| c.short_name.to_ascii_lowercase().contains(tok)));
+            if !in_name && !in_broad {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 fn collect_subtree_ids(node: &GameObjectNode) -> HashSet<String> {
@@ -2171,5 +3054,98 @@ mod tests {
         cache.ensure_fresh(&scenes, 1, &expanded, 2, false, "");
         assert_eq!(cache.rebuild_count, 3);
         assert_eq!(cache.rows.len(), 2501 - 49);
+    }
+
+    fn make_go_with_comps(
+        id: &str,
+        name: &str,
+        tag: &str,
+        comps: &[&str],
+        children: Vec<GameObjectNode>,
+    ) -> GameObjectNode {
+        GameObjectNode {
+            id: id.into(),
+            name: name.into(),
+            tag: tag.into(),
+            active_self: true,
+            active_in_hierarchy: true,
+            components: comps
+                .iter()
+                .enumerate()
+                .map(|(i, c)| crate::state::ComponentSummary {
+                    id: format!("comp:{id}:{i}"),
+                    type_name: format!("UnityEngine.{c}"),
+                    short_name: (*c).into(),
+                    enabled: Some(true),
+                })
+                .collect(),
+            children,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hierarchy_type_and_tag_search_filters_components_accurately() {
+        let sun = make_go_with_comps(
+            "go:1",
+            "Directional Light",
+            "Untagged",
+            &["Transform", "Light"],
+            vec![],
+        );
+        let flashlight_mesh = make_go_with_comps(
+            "go:2",
+            "FlashlightProp",
+            "Prop",
+            &["Transform", "MeshRenderer"],
+            vec![],
+        );
+        let cam = make_go_with_comps(
+            "go:3",
+            "Main Camera",
+            "MainCamera",
+            &["Transform", "Camera"],
+            vec![],
+        );
+
+        // `t:light` matches ONLY objects with a Light component, NOT "FlashlightProp".
+        assert!(node_matches_query(&sun, "t:light"));
+        assert!(!node_matches_query(&flashlight_mesh, "t:light"));
+        assert!(!node_matches_query(&cam, "t:light"));
+
+        // `t:meshrenderer` matches the mesh prop.
+        assert!(node_matches_query(&flashlight_mesh, "t:meshrenderer"));
+        assert!(!node_matches_query(&sun, "t:meshrenderer"));
+
+        // Multiple `t:` tokens OR together.
+        assert!(node_matches_query(&sun, "t:light t:camera"));
+        assert!(node_matches_query(&cam, "t:light t:camera"));
+        assert!(!node_matches_query(&flashlight_mesh, "t:light t:camera"));
+
+        // Combined `t:` + name token requires both.
+        assert!(node_matches_query(&sun, "t:light directional"));
+        assert!(!node_matches_query(&sun, "t:light point"));
+
+        // `tag:` matches tag explicitly.
+        assert!(node_matches_query(&cam, "tag:maincamera"));
+        assert!(!node_matches_query(&sun, "tag:maincamera"));
+    }
+
+    #[test]
+    fn alt_click_recursive_expand_and_collapse_toggles_entire_subtree() {
+        let leaf = make_go("go:leaf", "Leaf", vec![]);
+        let mid = make_go("go:mid", "Mid", vec![leaf]);
+        let root = make_go("go:root", "Root", vec![mid]);
+
+        let mut expanded = HashSet::new();
+        toggle_expand_subtree(&root, &mut expanded);
+        assert!(expanded.contains("go:root"));
+        assert!(expanded.contains("go:mid"));
+        assert!(!expanded.contains("go:leaf")); // leaf has no children
+
+        // Alt+Click again collapses the entire subtree.
+        toggle_expand_subtree(&root, &mut expanded);
+        assert!(!expanded.contains("go:root"));
+        assert!(!expanded.contains("go:mid"));
     }
 }

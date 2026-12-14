@@ -21,7 +21,7 @@ use unbound_editor_ui::{
     state::{
         AssetEntry, ComponentCatalogItem, ComponentPropMeta, ComponentSummary, GameObjectNode,
         PrefabOverridesData, RuntimeStatsData, SceneReferenceMatch, SceneTree, SerializedProp,
-        TransformData,
+        SubAssetEntry, TransformData,
     },
 };
 use unbound_mcp::{
@@ -629,6 +629,7 @@ impl EditSession {
                             asset_type: a.asset_type,
                             short_type: a.short_type,
                             is_folder: a.is_folder,
+                            has_sub_assets: a.has_sub_assets,
                             parent_folder: a.parent_folder,
                             labels: a.labels,
                         })
@@ -1234,6 +1235,96 @@ impl EditSession {
                     query_id,
                     results: parse_assets(&data),
                 }
+            }
+            NativeGuiRequest::AssetSubAssetsGet { path } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path);
+                let data = exec_op_value(&ffi, GuiOpCode::AssetSubAssetsGet, &w.finish());
+                let sub_assets = data
+                    .get("subAssets")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|item| SubAssetEntry {
+                                name: item
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                type_name: item
+                                    .get("typeName")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                short_type: item
+                                    .get("shortType")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                instance_id: item
+                                    .get("instanceId")
+                                    .and_then(|x| x.as_i64())
+                                    .unwrap_or(0)
+                                    as i32,
+                                local_file_id: item
+                                    .get("localFileId")
+                                    .and_then(|x| x.as_i64())
+                                    .unwrap_or(0),
+                                object_id: item
+                                    .get("objectId")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                asset_path: item
+                                    .get("assetPath")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or(&path)
+                                    .to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                NativeGuiResponse::AssetSubAssets { path, sub_assets }
+            }
+            NativeGuiRequest::AssetThumbnailRender {
+                path,
+                sub_asset_id,
+                size,
+            } => {
+                let mut w = BinOpWriter::new();
+                w.write_str(&path)
+                    .write_i32(sub_asset_id)
+                    .write_i32(size.clamp(32, 256) as i32);
+                let data = exec_op_value(&ffi, GuiOpCode::AssetThumbnailRender, &w.finish());
+                let result = unbound_runtime::editor_gui_ffi::NativeThumbnailResult {
+                    path: data
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&path)
+                        .to_string(),
+                    sub_asset_id: data
+                        .get("subAssetId")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(i64::from(sub_asset_id))
+                        as i32,
+                    kind: data
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("icon")
+                        .to_string(),
+                    texture_handle: data
+                        .get("textureHandle")
+                        .and_then(|v| v.as_i64())
+                        .map(|h| h as u64)
+                        .unwrap_or(0),
+                    width: data.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    height: data.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    is_render_target: data
+                        .get("isRenderTarget")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                };
+                NativeGuiResponse::AssetThumbnailRendered { result }
             }
             NativeGuiRequest::AnimationClipGet { path } => {
                 let mut w = BinOpWriter::new();
@@ -3389,6 +3480,20 @@ fn empty_native_gui_response(req: NativeGuiRequest) -> NativeGuiResponse {
             query_id,
             results: Vec::new(),
         },
+        NativeGuiRequest::AssetSubAssetsGet { path } => NativeGuiResponse::AssetSubAssets {
+            path,
+            sub_assets: Vec::new(),
+        },
+        NativeGuiRequest::AssetThumbnailRender {
+            path, sub_asset_id, ..
+        } => NativeGuiResponse::AssetThumbnailRendered {
+            result: unbound_runtime::editor_gui_ffi::NativeThumbnailResult {
+                path,
+                sub_asset_id,
+                kind: "icon".into(),
+                ..Default::default()
+            },
+        },
         NativeGuiRequest::AnimationClipGet { path } => NativeGuiResponse::AnimationClip {
             path,
             data: Value::Null,
@@ -3813,6 +3918,41 @@ fn encode_native_gui_command(cmd: &NativeGuiCommand) -> (GuiOpCode, Vec<u8>) {
             w.write_opt_str(comp_id.as_deref());
             (GuiOpCode::ColliderEditSet, w.finish())
         }
+        NativeGuiCommand::SceneVisibilitySet {
+            action,
+            include_descendants,
+            ids,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_u8(*action)
+                .write_bool(*include_descendants)
+                .write_str_slice(ids);
+            (GuiOpCode::SceneVisibilitySet, w.finish())
+        }
+        NativeGuiCommand::ScenePickingSet {
+            action,
+            include_descendants,
+            ids,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_u8(*action)
+                .write_bool(*include_descendants)
+                .write_str_slice(ids);
+            (GuiOpCode::ScenePickingSet, w.finish())
+        }
+        NativeGuiCommand::GameObjectCopyPaste {
+            action,
+            target_parent_id,
+            target_scene,
+            ids,
+        } => {
+            let mut w = BinOpWriter::new();
+            w.write_u8(*action)
+                .write_opt_str(target_parent_id.as_deref())
+                .write_opt_str(target_scene.as_deref())
+                .write_str_slice(ids);
+            (GuiOpCode::GameObjectCopyPaste, w.finish())
+        }
         NativeGuiCommand::UiCreate {
             kind,
             parent_id,
@@ -4056,6 +4196,9 @@ fn convert_native_scene(s: unbound_runtime::editor_gui_ffi::NativeSceneTree) -> 
         is_loaded: s.is_loaded,
         is_dirty: s.is_dirty,
         is_active: s.is_active,
+        is_stage_isolated: s.is_stage_isolated,
+        visibility_enabled: s.visibility_enabled,
+        picking_enabled: s.picking_enabled,
         roots: s.roots.into_iter().map(convert_native_go).collect(),
     }
 }
@@ -4078,6 +4221,12 @@ fn convert_native_go(n: unbound_runtime::editor_gui_ffi::NativeGameObjectNode) -
         is_prefab_asset_missing: n.is_prefab_asset_missing,
         prefab_asset_path: n.prefab_asset_path,
         has_prefab_overrides: n.has_prefab_overrides,
+        is_hidden_in_scene: n.is_hidden_in_scene,
+        is_hidden_by_parent: n.is_hidden_by_parent,
+        has_hidden_descendants: n.has_hidden_descendants,
+        is_picking_disabled: n.is_picking_disabled,
+        is_picking_disabled_by_parent: n.is_picking_disabled_by_parent,
+        has_picking_disabled_descendants: n.has_picking_disabled_descendants,
         components: n
             .components
             .into_iter()

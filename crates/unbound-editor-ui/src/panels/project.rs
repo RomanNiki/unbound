@@ -7,8 +7,9 @@
 use crate::{
     bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
     layout::EditorTab,
-    state::{AssetEntry, EditorState, ProjectBrowserLayout, ProjectSearchScope},
+    state::{AssetEntry, EditorState, ProjectBrowserLayout, ProjectSearchScope, SubAssetEntry},
     theme::Theme,
+    thumbnails::{ThumbnailCache, ThumbnailEntry},
     widgets,
 };
 use egui::{
@@ -28,8 +29,9 @@ const LIST_ROW_H: f32 = 21.0;
 const ONE_COL_ROW_H: f32 = 20.0;
 const ONE_COL_INDENT: f32 = 14.0;
 
-const FAV_PREFABS: &str = "__fav::Prefab";
 const FAV_MATERIALS: &str = "__fav::Material";
+const FAV_MODELS: &str = "__fav::Model";
+const FAV_PREFABS: &str = "__fav::Prefab";
 const FAV_SCRIPTS: &str = "__fav::Script";
 const FAV_SCENES: &str = "__fav::Scene";
 
@@ -55,6 +57,7 @@ struct VisibleAssetsCacheKey {
     current_folder: String,
     search: String,
     type_filter: String,
+    label_filter: String,
     search_scope: ProjectSearchScope,
     layout: ProjectBrowserLayout,
 }
@@ -249,9 +252,15 @@ enum ProjectAction {
         path: String,
         sync_folder: Option<String>,
     },
+    SelectSubAsset(SubAssetEntry),
+    ToggleSubAssets(String),
     OpenAsset {
         asset: AssetEntry,
         from_search: bool,
+    },
+    FindReferencesInScene {
+        path: String,
+        name: String,
     },
     StartCreate {
         kind: &'static str,
@@ -343,6 +352,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let pointer_released = ui.input(|i| i.pointer.primary_released());
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         state.project_drag_asset = None;
+        state.project_drag_sub_asset = None;
         state.project_create_modal = None;
         rename_state = None;
     }
@@ -366,6 +376,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     let create_target_folder = effective_writable_folder(&state.project_current_folder);
     let active_drag = state.project_drag_asset.clone();
     let mut new_drag_asset: Option<String> = None;
+    let mut new_drag_sub_asset: Option<SubAssetEntry> = None;
     let mut consumed_asset_drop = false;
 
     // 1. Top subbar: `+` create menu, Refresh, breadcrumbs, Type filter, Search, Layout toggle, `...`.
@@ -429,7 +440,48 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                                 "Search Project",
                             );
                         },
-                    );
+                    )
+                    .response
+                    .on_hover_text("Filter by name, type (t:Material), or label (l:Label)");
+
+                    // Search by Label (`l:`) dropdown
+                    let current_label_text = if state.project_label_filter.is_empty() {
+                        "l:".to_owned()
+                    } else {
+                        format!("l:{}", state.project_label_filter)
+                    };
+                    widgets::toolbar_menu(ui, &theme, None, &current_label_text, false, |ui| {
+                        let mut known_labels: Vec<String> = state
+                            .assets
+                            .iter()
+                            .flat_map(|a| a.labels.iter().cloned())
+                            .collect();
+                        known_labels.sort();
+                        known_labels.dedup();
+                        if ui
+                            .selectable_label(state.project_label_filter.is_empty(), "All Labels")
+                            .clicked()
+                        {
+                            state.project_label_filter.clear();
+                            ui.close();
+                        }
+                        if known_labels.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No asset labels")
+                                    .size(10.5)
+                                    .color(theme.text_3),
+                            );
+                        } else {
+                            ui.separator();
+                            for lbl in &known_labels {
+                                let selected = state.project_label_filter == *lbl;
+                                if ui.selectable_label(selected, lbl).clicked() {
+                                    state.project_label_filter = lbl.clone();
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
 
                     let current_type_label = if state.project_type_filter.is_empty() {
                         "All"
@@ -464,11 +516,12 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             });
         });
 
-    let search_active =
-        !state.project_search.trim().is_empty() || !state.project_type_filter.is_empty();
+    let search_active = !state.project_search.trim().is_empty()
+        || !state.project_type_filter.is_empty()
+        || !state.project_label_filter.is_empty();
 
-    // Cache visible/filtered assets, invalidating whenever assets, folder, query, type, scope, or layout changes.
-    let cache_id = ui.scope_id().with("project_visible_cache_v2");
+    // Cache visible/filtered assets, invalidating whenever assets, folder, query, type, label, scope, or layout changes.
+    let cache_id = ui.scope_id().with("project_visible_cache_v3");
     let visible_entries: Arc<Vec<AssetEntry>> =
         if state.project_layout == ProjectBrowserLayout::OneColumn && !search_active {
             Arc::new(Vec::new())
@@ -478,6 +531,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 current_folder: state.project_current_folder.clone(),
                 search: state.project_search.clone(),
                 type_filter: state.project_type_filter.clone(),
+                label_filter: state.project_label_filter.clone(),
                 search_scope: state.project_search_scope,
                 layout: state.project_layout,
             };
@@ -543,6 +597,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                         {
                             state.project_search.clear();
                             state.project_type_filter.clear();
+                            state.project_label_filter.clear();
                         }
                         let n = visible_entries.len();
                         let count_label = if n == 1 {
@@ -667,6 +722,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 &mut hovered_this_frame,
                 &mut actions,
                 &mut new_drag_asset,
+                &mut new_drag_sub_asset,
                 &mut consumed_asset_drop,
             );
         }
@@ -702,6 +758,7 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
                 &mut hovered_this_frame,
                 &mut actions,
                 &mut new_drag_asset,
+                &mut new_drag_sub_asset,
                 &mut consumed_asset_drop,
             );
         }
@@ -720,14 +777,25 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
         ui.ctx().request_repaint();
     }
 
-    // Manage asset drag state (order-independent with Hierarchy `.prefab` drop handling).
-    if let Some(path) = new_drag_asset {
+    // Manage asset & sub-asset drag state (order-independent with Hierarchy/Inspector drop handling).
+    if let Some(sub) = new_drag_sub_asset {
+        state.project_drag_sub_asset = Some(sub);
+        state.project_drag_asset = None;
+    } else if let Some(path) = new_drag_asset {
         state.project_drag_asset = Some(path);
+        state.project_drag_sub_asset = None;
     } else if consumed_asset_drop || (!pointer_down && !pointer_released) {
         state.project_drag_asset = None;
+        state.project_drag_sub_asset = None;
     }
 
-    if let Some(drag_path) = state.project_drag_asset.as_deref()
+    if let Some(drag_sub) = state.project_drag_sub_asset.as_ref()
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        let drag_icon = classify_asset_icon(&drag_sub.type_name, &drag_sub.asset_path, false);
+        let label = format!("{} ({})", drag_sub.name, drag_sub.short_type);
+        paint_asset_drag_ghost(ui.ctx(), &theme, pos, &label, drag_icon);
+    } else if let Some(drag_path) = state.project_drag_asset.as_deref()
         && let Some(pos) = ui.ctx().pointer_latest_pos()
     {
         let label = drag_path.rsplit('/').next().unwrap_or(drag_path);
@@ -760,6 +828,32 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     });
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum ProjectDisplayItem<'a> {
+    Main(&'a AssetEntry),
+    SubAsset(&'a SubAssetEntry),
+}
+
+pub(crate) fn build_project_display_items<'a>(
+    entries: &'a [AssetEntry],
+    expanded_sub_assets: &HashSet<String>,
+    sub_assets_map: &'a std::collections::HashMap<String, Vec<SubAssetEntry>>,
+) -> Vec<ProjectDisplayItem<'a>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        out.push(ProjectDisplayItem::Main(entry));
+        if entry.has_sub_assets
+            && expanded_sub_assets.contains(&entry.path)
+            && let Some(subs) = sub_assets_map.get(&entry.path)
+        {
+            for sub in subs {
+                out.push(ProjectDisplayItem::SubAsset(sub));
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_two_column_body(
     ui: &mut Ui,
@@ -775,6 +869,7 @@ fn show_two_column_body(
     hovered_this_frame: &mut Option<String>,
     actions: &mut Vec<ProjectAction>,
     new_drag_asset: &mut Option<String>,
+    new_drag_sub_asset: &mut Option<SubAssetEntry>,
     consumed_asset_drop: &mut bool,
 ) {
     // Left sidebar: Favorites + collapsible `Assets/` and `Packages/` folder tree.
@@ -816,8 +911,9 @@ fn show_two_column_body(
                     }
                     if open {
                         for (key, label, icon) in [
-                            (FAV_PREFABS, "All Prefabs", ProjectIconKind::Prefab),
                             (FAV_MATERIALS, "All Materials", ProjectIconKind::Material),
+                            (FAV_MODELS, "All Models", ProjectIconKind::Mesh),
+                            (FAV_PREFABS, "All Prefabs", ProjectIconKind::Prefab),
                             (FAV_SCRIPTS, "All Scripts", ProjectIconKind::Script),
                             (FAV_SCENES, "All Scenes", ProjectIconKind::Scene),
                         ] {
@@ -944,53 +1040,106 @@ fn show_two_column_body(
                     });
                 });
             } else if is_list_mode {
-                let total_rows = visible_entries.len();
+                let display_items = build_project_display_items(
+                    visible_entries,
+                    &state.project_expanded_sub_assets,
+                    &state.project_sub_assets,
+                );
+                let total_rows = display_items.len();
                 let sel_path = state.selected_asset_path.as_deref();
+                let sel_sub_id = state.selected_sub_asset.as_ref().map(|s| s.instance_id);
+                let frame_no = state.project_frame_counter;
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let scroll_out = scroll.show_rows(ui, LIST_ROW_H, total_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for idx in row_range {
-                        let asset = &visible_entries[idx];
-                        let is_selected = sel_path == Some(asset.path.as_str());
-                        let is_drop_target = asset.is_folder
-                            && active_drag.is_some_and(|src| can_move_asset_into(src, &asset.path));
-                        let resp = paint_list_row(
-                            ui,
-                            theme,
-                            asset,
-                            idx,
-                            is_selected,
-                            search_active,
-                            is_drop_target,
-                            rename_state,
-                            actions,
-                        );
-                        if resp.hovered() {
-                            *hovered_this_frame = Some(asset.path.clone());
-                        }
-                        if is_drop_target && resp.hovered() && pointer_released {
-                            if let Some(src) = active_drag {
-                                actions.push(ProjectAction::MoveAsset {
-                                    source_path: src.to_string(),
-                                    target_folder: asset.path.clone(),
-                                });
-                                *consumed_asset_drop = true;
+                        match &display_items[idx] {
+                            ProjectDisplayItem::Main(asset) => {
+                                let is_selected =
+                                    sel_path == Some(asset.path.as_str()) && sel_sub_id.is_none();
+                                let is_drop_target = asset.is_folder
+                                    && active_drag
+                                        .is_some_and(|src| can_move_asset_into(src, &asset.path));
+                                let sub_expanded =
+                                    state.project_expanded_sub_assets.contains(&asset.path);
+                                let (resp, expand_clicked) = paint_list_row(
+                                    ui,
+                                    theme,
+                                    asset,
+                                    idx,
+                                    is_selected,
+                                    search_active,
+                                    is_drop_target,
+                                    sub_expanded,
+                                    rename_state,
+                                    actions,
+                                );
+                                if expand_clicked {
+                                    actions
+                                        .push(ProjectAction::ToggleSubAssets(asset.path.clone()));
+                                    continue;
+                                }
+                                if resp.hovered() {
+                                    *hovered_this_frame = Some(asset.path.clone());
+                                }
+                                if is_drop_target && resp.hovered() && pointer_released {
+                                    if let Some(src) = active_drag {
+                                        actions.push(ProjectAction::MoveAsset {
+                                            source_path: src.to_string(),
+                                            target_folder: asset.path.clone(),
+                                        });
+                                        *consumed_asset_drop = true;
+                                    }
+                                }
+                                let is_renaming = rename_state
+                                    .as_ref()
+                                    .is_some_and(|r| r.source_path == asset.path);
+                                if !is_renaming {
+                                    handle_asset_interactions(
+                                        &resp,
+                                        asset,
+                                        create_target_folder,
+                                        &state.project_favorites,
+                                        search_active,
+                                        false,
+                                        actions,
+                                        new_drag_asset,
+                                    );
+                                }
                             }
-                        }
-                        let is_renaming = rename_state
-                            .as_ref()
-                            .is_some_and(|r| r.source_path == asset.path);
-                        if !is_renaming {
-                            handle_asset_interactions(
-                                &resp,
-                                asset,
-                                create_target_folder,
-                                &state.project_favorites,
-                                search_active,
-                                false,
-                                actions,
-                                new_drag_asset,
-                            );
+                            ProjectDisplayItem::SubAsset(sub) => {
+                                let is_selected = sel_sub_id == Some(sub.instance_id)
+                                    && sel_path == Some(sub.asset_path.as_str());
+                                let thumb = if ThumbnailCache::is_sub_asset_thumbnail_eligible(
+                                    &sub.short_type,
+                                ) {
+                                    state.project_thumbnails.lookup_or_enqueue(
+                                        &sub.asset_path,
+                                        sub.instance_id,
+                                        frame_no,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let resp = paint_sub_asset_list_row(
+                                    ui,
+                                    theme,
+                                    sub,
+                                    idx,
+                                    is_selected,
+                                    thumb,
+                                );
+                                if resp.hovered() {
+                                    *hovered_this_frame =
+                                        Some(format!("{} / {}", sub.asset_path, sub.name));
+                                }
+                                if resp.clicked() {
+                                    actions.push(ProjectAction::SelectSubAsset((*sub).clone()));
+                                }
+                                if resp.drag_started() {
+                                    *new_drag_sub_asset = Some((*sub).clone());
+                                }
+                            }
                         }
                     }
                 });
@@ -1004,7 +1153,13 @@ fn show_two_column_body(
                     actions,
                 );
             } else {
-                // Virtualized tight, dense icon tile grid with zero horizontal overflow.
+                // Virtualized tight, dense icon tile grid with live GPU thumbnails and inline
+                // expandable sub-assets (`>` button on sprite sheets, models/FBX, etc.).
+                let display_items = build_project_display_items(
+                    visible_entries,
+                    &state.project_expanded_sub_assets,
+                    &state.project_sub_assets,
+                );
                 let s = state.project_icon_size;
                 let gap = 5.0;
                 let avail_w = (panel_rect.width() - 12.0).max(48.0);
@@ -1013,57 +1168,127 @@ fn show_two_column_body(
                 let max_col_w = (avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32;
                 let tile_w = base_tile_w.min(max_col_w).max(40.0);
                 let tile_h = (s - 8.).max(24.) + TILE_LABEL_H + TILE_PAD * 2.0 + 13.;
-                let num_rows = visible_entries.len().div_ceil(cols);
+                let num_rows = display_items.len().div_ceil(cols);
                 let sel_path = state.selected_asset_path.as_deref();
+                let sel_sub_id = state.selected_sub_asset.as_ref().map(|s| s.instance_id);
+                let frame_no = state.project_frame_counter;
 
                 ui.spacing_mut().item_spacing = vec2(gap, gap);
                 let scroll_out = scroll.show_rows(ui, tile_h, num_rows, |ui, row_range| {
                     ui.spacing_mut().item_spacing = vec2(gap, gap);
                     for row_idx in row_range {
                         let start = row_idx * cols;
-                        let end = (start + cols).min(visible_entries.len());
-                        let chunk = &visible_entries[start..end];
+                        let end = (start + cols).min(display_items.len());
+                        let chunk = &display_items[start..end];
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            for asset in chunk {
-                                let is_selected = sel_path == Some(asset.path.as_str());
-                                let is_drop_target = asset.is_folder
-                                    && active_drag
-                                        .is_some_and(|src| can_move_asset_into(src, &asset.path));
-                                let resp = paint_dense_tile(
-                                    ui,
-                                    theme,
-                                    asset,
-                                    vec2(tile_w, tile_h),
-                                    is_selected,
-                                    is_drop_target,
-                                );
-                                if resp.hovered() {
-                                    *hovered_this_frame = Some(asset.path.clone());
-                                }
-                                if is_drop_target && resp.hovered() && pointer_released {
-                                    if let Some(src) = active_drag {
-                                        actions.push(ProjectAction::MoveAsset {
-                                            source_path: src.to_string(),
-                                            target_folder: asset.path.clone(),
-                                        });
-                                        *consumed_asset_drop = true;
+                            for item in chunk {
+                                match item {
+                                    ProjectDisplayItem::Main(asset) => {
+                                        let is_selected = sel_path == Some(asset.path.as_str())
+                                            && sel_sub_id.is_none();
+                                        let is_drop_target = asset.is_folder
+                                            && active_drag.is_some_and(|src| {
+                                                can_move_asset_into(src, &asset.path)
+                                            });
+                                        let sub_expanded =
+                                            state.project_expanded_sub_assets.contains(&asset.path);
+                                        let thumb = if ThumbnailCache::is_thumbnail_eligible(
+                                            &asset.asset_type,
+                                            &asset.path,
+                                            asset.is_folder,
+                                        ) {
+                                            state.project_thumbnails.lookup_or_enqueue(
+                                                &asset.path,
+                                                0,
+                                                frame_no,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        let (resp, expand_clicked) = paint_dense_tile(
+                                            ui,
+                                            theme,
+                                            asset,
+                                            vec2(tile_w, tile_h),
+                                            is_selected,
+                                            is_drop_target,
+                                            sub_expanded,
+                                            thumb,
+                                        );
+                                        if expand_clicked {
+                                            actions.push(ProjectAction::ToggleSubAssets(
+                                                asset.path.clone(),
+                                            ));
+                                            continue;
+                                        }
+                                        if resp.hovered() {
+                                            *hovered_this_frame = Some(asset.path.clone());
+                                        }
+                                        if is_drop_target && resp.hovered() && pointer_released {
+                                            if let Some(src) = active_drag {
+                                                actions.push(ProjectAction::MoveAsset {
+                                                    source_path: src.to_string(),
+                                                    target_folder: asset.path.clone(),
+                                                });
+                                                *consumed_asset_drop = true;
+                                            }
+                                        }
+                                        handle_asset_interactions(
+                                            &resp,
+                                            asset,
+                                            create_target_folder,
+                                            &state.project_favorites,
+                                            search_active,
+                                            false,
+                                            actions,
+                                            new_drag_asset,
+                                        );
+                                    }
+                                    ProjectDisplayItem::SubAsset(sub) => {
+                                        let is_selected = sel_sub_id == Some(sub.instance_id)
+                                            && sel_path == Some(sub.asset_path.as_str());
+                                        let thumb =
+                                            if ThumbnailCache::is_sub_asset_thumbnail_eligible(
+                                                &sub.short_type,
+                                            ) {
+                                                state.project_thumbnails.lookup_or_enqueue(
+                                                    &sub.asset_path,
+                                                    sub.instance_id,
+                                                    frame_no,
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                        let resp = paint_sub_asset_tile(
+                                            ui,
+                                            theme,
+                                            sub,
+                                            vec2(tile_w, tile_h),
+                                            is_selected,
+                                            thumb,
+                                        );
+                                        if resp.hovered() {
+                                            *hovered_this_frame =
+                                                Some(format!("{} / {}", sub.asset_path, sub.name));
+                                        }
+                                        if resp.clicked() {
+                                            actions.push(ProjectAction::SelectSubAsset(
+                                                (*sub).clone(),
+                                            ));
+                                        }
+                                        if resp.drag_started() {
+                                            *new_drag_sub_asset = Some((*sub).clone());
+                                        }
                                     }
                                 }
-                                handle_asset_interactions(
-                                    &resp,
-                                    asset,
-                                    create_target_folder,
-                                    &state.project_favorites,
-                                    search_active,
-                                    false,
-                                    actions,
-                                    new_drag_asset,
-                                );
                             }
                         });
                     }
                 });
+                if state.project_thumbnails.has_pending_work() {
+                    ui.ctx().request_repaint();
+                }
                 let total_h = (num_rows as f32) * (tile_h + gap);
                 paint_project_empty_context_menu(
                     ui,
@@ -1134,6 +1359,7 @@ fn show_one_column_body(
     hovered_this_frame: &mut Option<String>,
     actions: &mut Vec<ProjectAction>,
     new_drag_asset: &mut Option<String>,
+    _new_drag_sub_asset: &mut Option<SubAssetEntry>,
     consumed_asset_drop: &mut bool,
 ) {
     egui::CentralPanel::default()
@@ -1677,11 +1903,43 @@ fn paint_one_col_search_row(
 }
 
 fn show_create_asset_menu(ui: &mut Ui, target_folder: &str, actions: &mut Vec<ProjectAction>) {
+    if ui.button("Folder").clicked() {
+        actions.push(ProjectAction::StartCreate {
+            kind: "folder",
+            folder: target_folder.to_string(),
+        });
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("C# Script").clicked() {
+        actions.push(ProjectAction::StartCreate {
+            kind: "script",
+            folder: target_folder.to_string(),
+        });
+        ui.close();
+    }
+    ui.menu_button("Shader", |ui| {
+        if ui.button("Standard Surface Shader").clicked() {
+            actions.push(ProjectAction::StartCreate {
+                kind: "shader",
+                folder: target_folder.to_string(),
+            });
+            ui.close();
+        }
+        if ui.button("Unlit Shader").clicked() {
+            actions.push(ProjectAction::StartCreate {
+                kind: "unlitshader",
+                folder: target_folder.to_string(),
+            });
+            ui.close();
+        }
+    });
+    ui.separator();
     for (label, kind) in [
-        ("Folder", "folder"),
-        ("C# Script", "script"),
         ("Material", "material"),
+        ("Prefab", "prefab"),
         ("Scene", "scene"),
+        ("Animation Clip", "animationclip"),
     ] {
         if ui.button(label).clicked() {
             actions.push(ProjectAction::StartCreate {
@@ -1708,8 +1966,12 @@ fn show_create_inline_bar(
     let kind_label = match kind.as_str() {
         "folder" => "Folder",
         "script" => "C# Script",
+        "shader" => "Standard Surface Shader",
+        "unlitshader" => "Unlit Shader",
         "material" => "Material",
+        "prefab" => "Prefab",
         "scene" => "Scene",
+        "animationclip" => "Animation Clip",
         _ => "Asset",
     };
 
@@ -1922,6 +2184,63 @@ fn submit_asset_create(
                     type_name: None,
                 },
                 "Create Material",
+                RefreshFlags::new(false, false, true),
+            );
+        }
+        "shader" | "unlitshader" => {
+            let file_name = if name.ends_with(".shader") {
+                name.to_string()
+            } else {
+                format!("{name}.shader")
+            };
+            let path = format!("{folder}/{file_name}");
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: kind.to_string(),
+                    path,
+                    shader: None,
+                    contents: None,
+                    type_name: None,
+                },
+                "Create Shader",
+                RefreshFlags::new(false, false, true),
+            );
+        }
+        "prefab" => {
+            let file_name = if name.ends_with(".prefab") {
+                name.to_string()
+            } else {
+                format!("{name}.prefab")
+            };
+            let path = format!("{folder}/{file_name}");
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: "prefab".into(),
+                    path,
+                    shader: None,
+                    contents: None,
+                    type_name: None,
+                },
+                "Create Prefab",
+                RefreshFlags::new(false, false, true),
+            );
+        }
+        "animationclip" => {
+            let file_name = if name.ends_with(".anim") {
+                name.to_string()
+            } else {
+                format!("{name}.anim")
+            };
+            let path = format!("{folder}/{file_name}");
+            bridge.send_command(
+                NativeGuiCommand::AssetCreate {
+                    kind: "animationclip".into(),
+                    path,
+                    shader: None,
+                    contents: None,
+                    type_name: None,
+                },
+                "Create Animation Clip",
                 RefreshFlags::new(false, false, true),
             );
         }
@@ -2354,7 +2673,22 @@ fn paint_disclosure_triangle(
     );
 }
 
-/// Paints a tight, dense Unity-style asset tile with crisp filled/tinted icon and single-line label.
+/// Fits a thumbnail with `aspect = width / height` inside `bounds`, centered with zero distortion.
+fn fit_thumbnail_rect(bounds: Rect, aspect: f32) -> Rect {
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let a = aspect.clamp(0.15, 6.0);
+    let (w, h) = if bw / bh > a {
+        (bh * a, bh)
+    } else {
+        (bw, bw / a)
+    };
+    Rect::from_center_size(bounds.center(), vec2(w.max(4.0), h.max(4.0)))
+}
+
+/// Paints a tight, dense Unity-style asset tile with live GPU thumbnail (or crisp vector icon
+/// fallback), optional circular `>` sub-asset expand button, and single-line label.
+#[allow(clippy::too_many_arguments)]
 fn paint_dense_tile(
     ui: &mut Ui,
     theme: &Theme,
@@ -2362,8 +2696,23 @@ fn paint_dense_tile(
     size: egui::Vec2,
     is_selected: bool,
     is_drop_target: bool,
-) -> Response {
+    sub_expanded: bool,
+    thumbnail: Option<ThumbnailEntry>,
+) -> (Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let expand_btn_rect = asset.has_sub_assets.then(|| {
+        Rect::from_center_size(
+            pos2(rect.right() - 8.5, rect.center().y - TILE_LABEL_H * 0.35),
+            vec2(14.0, 14.0),
+        )
+    });
+    let expand_clicked = expand_btn_rect.is_some_and(|r| {
+        resp.clicked()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| r.expand(2.5).contains(p))
+    });
+
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let radius = theme.small_radius();
@@ -2390,17 +2739,73 @@ fn paint_dense_tile(
 
         let icon_kind = classify_asset_icon(&asset.asset_type, &asset.path, asset.is_folder);
 
-        // Tight icon box (~74% of tile height) with compact padding.
+        // Tight icon / GPU thumbnail box (~74% of tile height) with compact padding.
         let icon_area_h = (rect.height() - TILE_LABEL_H - TILE_PAD * 2.0).max(16.0);
-        let icon_side = (icon_area_h - 13.)
-            .max(16.)
-            .min(rect.width() - TILE_PAD * 2.0);
+        let icon_side = (icon_area_h - 6.0)
+            .max(16.0)
+            .min(rect.width() - TILE_PAD * 2.0 - if asset.has_sub_assets { 6.0 } else { 0.0 });
         let icon_center = pos2(
-            rect.center().x,
-            rect.top() + TILE_PAD + 4. + icon_side * 0.5,
+            rect.center().x - if asset.has_sub_assets { 2.0 } else { 0.0 },
+            rect.top() + TILE_PAD + 3.0 + icon_side * 0.5,
         );
         let icon_rect = Rect::from_center_size(icon_center, vec2(icon_side, icon_side));
-        paint_asset_icon(painter, icon_rect, icon_kind, theme);
+
+        if let Some(thumb) = thumbnail {
+            let draw_rect = fit_thumbnail_rect(icon_rect, thumb.aspect());
+            painter.rect_filled(icon_rect, CornerRadius::same(3), theme.bg);
+            painter.image(
+                thumb.egui_id,
+                draw_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.rect_stroke(
+                icon_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, theme.border),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            paint_asset_icon(painter, icon_rect, icon_kind, theme);
+        }
+
+        // Unity-style circular `>` / `<` expand button on multi-asset files (sprite sheets, FBX).
+        if let Some(btn_r) = expand_btn_rect {
+            let btn_hovered = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| btn_r.expand(2.5).contains(p));
+            let fill = if sub_expanded {
+                theme.sem_prefab
+            } else if btn_hovered {
+                theme.elevated
+            } else {
+                theme.panel_alt
+            };
+            let stroke_col = if sub_expanded || btn_hovered {
+                theme.sem_prefab
+            } else {
+                theme.border_strong
+            };
+            painter.circle(btn_r.center(), 6.5, fill, Stroke::new(1.0, stroke_col));
+            let arrow_col = if sub_expanded {
+                theme.selected_text()
+            } else if btn_hovered {
+                theme.text
+            } else {
+                theme.text_2
+            };
+            let c = btn_r.center();
+            let dir = if sub_expanded { -1.0 } else { 1.0 };
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(c.x - 1.8 * dir, c.y - 3.0),
+                    pos2(c.x + 2.4 * dir, c.y),
+                    pos2(c.x - 1.8 * dir, c.y + 3.0),
+                ],
+                arrow_col,
+                Stroke::NONE,
+            ));
+        }
 
         // Crisp single-line truncated filename directly below icon.
         let label_rect = Rect::from_min_max(
@@ -2422,7 +2827,176 @@ fn paint_dense_tile(
             .with_clip_rect(label_rect)
             .galley(pos2(tx, ty), galley, text_col);
     }
-    resp.on_hover_text(&asset.path)
+    (resp.on_hover_text(&asset.path), expand_clicked)
+}
+
+/// Paints an inline expanded sub-asset tile (Sprite from sprite sheet, Mesh/Material/Clip from FBX).
+fn paint_sub_asset_tile(
+    ui: &mut Ui,
+    theme: &Theme,
+    sub: &SubAssetEntry,
+    size: egui::Vec2,
+    is_selected: bool,
+    thumbnail: Option<ThumbnailEntry>,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = theme.small_radius();
+        let bg = if is_selected {
+            theme.selected_strong
+        } else if resp.hovered() {
+            theme.hover
+        } else {
+            theme.panel_alt
+        };
+        let border_col = if is_selected {
+            theme.sem_prefab
+        } else {
+            theme.border
+        };
+        painter.rect(
+            rect,
+            radius,
+            bg,
+            Stroke::new(1.0, border_col),
+            egui::StrokeKind::Inside,
+        );
+        // Subtle left accent stripe indicating inline sub-asset membership.
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left() + 1.0, rect.top() + 3.0),
+                pos2(rect.left() + 3.0, rect.bottom() - 3.0),
+            ),
+            CornerRadius::same(1),
+            theme.sem_prefab.linear_multiply(0.75),
+        );
+
+        let icon_area_h = (rect.height() - TILE_LABEL_H - TILE_PAD * 2.0).max(16.0);
+        let icon_side = (icon_area_h - 8.0)
+            .max(16.0)
+            .min(rect.width() - TILE_PAD * 2.0 - 4.0);
+        let icon_center = pos2(
+            rect.center().x + 1.0,
+            rect.top() + TILE_PAD + 3.0 + icon_side * 0.5,
+        );
+        let icon_rect = Rect::from_center_size(icon_center, vec2(icon_side, icon_side));
+
+        if let Some(thumb) = thumbnail {
+            let draw_rect = fit_thumbnail_rect(icon_rect, thumb.aspect());
+            painter.rect_filled(icon_rect, CornerRadius::same(3), theme.bg);
+            painter.image(
+                thumb.egui_id,
+                draw_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.rect_stroke(
+                icon_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, theme.border),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            let icon_kind = classify_asset_icon(&sub.type_name, &sub.asset_path, false);
+            paint_asset_icon(painter, icon_rect, icon_kind, theme);
+        }
+
+        let label_rect = Rect::from_min_max(
+            pos2(
+                rect.left() + TILE_PAD + 2.0,
+                rect.bottom() - TILE_LABEL_H - 2.0,
+            ),
+            pos2(rect.right() - TILE_PAD, rect.bottom() - 2.0),
+        );
+        let truncated = truncate_single_line(
+            painter,
+            &sub.name,
+            FontId::proportional(11.0),
+            label_rect.width().max(12.0),
+        );
+        let galley = painter.layout_no_wrap(truncated, FontId::proportional(11.0), theme.text_2);
+        let tx = (label_rect.center().x - galley.size().x * 0.5).max(label_rect.left());
+        let ty = label_rect.center().y - galley.size().y * 0.5;
+        painter
+            .with_clip_rect(label_rect)
+            .galley(pos2(tx, ty), galley, theme.text_2);
+    }
+    resp.on_hover_text(format!(
+        "{} ({})\nSub-asset of {}",
+        sub.name, sub.short_type, sub.asset_path
+    ))
+}
+
+/// Paints an indented child row for an expanded sub-asset in Two Column List view.
+fn paint_sub_asset_list_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    sub: &SubAssetEntry,
+    idx: usize,
+    is_selected: bool,
+    thumbnail: Option<ThumbnailEntry>,
+) -> Response {
+    let avail_w = ui.available_width().max(1.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, LIST_ROW_H), Sense::click_and_drag());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if is_selected {
+            painter.rect_filled(rect, CornerRadius::ZERO, theme.selected_strong);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::ZERO, theme.hover);
+        } else if idx % 2 == 1 {
+            painter.rect_filled(rect, CornerRadius::ZERO, theme.panel_alt);
+        }
+
+        let icon_rect =
+            Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(15.0, 15.0));
+        if let Some(thumb) = thumbnail {
+            let draw_rect = fit_thumbnail_rect(icon_rect, thumb.aspect());
+            painter.image(
+                thumb.egui_id,
+                draw_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            let icon_kind = classify_asset_icon(&sub.type_name, &sub.asset_path, false);
+            paint_asset_icon(painter, icon_rect, icon_kind, theme);
+        }
+
+        let type_galley = painter.layout_no_wrap(
+            sub.short_type.clone(),
+            FontId::proportional(10.0),
+            theme.text_3,
+        );
+        let type_x = (rect.right() - type_galley.size().x - 8.0).max(rect.left() + 80.0);
+        painter.galley(
+            pos2(type_x, rect.center().y - type_galley.size().y * 0.5),
+            type_galley,
+            theme.text_3,
+        );
+
+        let text_left = icon_rect.right() + 7.0;
+        let text_right = (type_x - 8.0).max(text_left + 16.0);
+        let text_col = if is_selected {
+            theme.text
+        } else {
+            theme.text_2
+        };
+        let name_galley =
+            painter.layout_no_wrap(sub.name.clone(), FontId::proportional(11.0), text_col);
+        let text_rect =
+            Rect::from_min_max(pos2(text_left, rect.top()), pos2(text_right, rect.bottom()));
+        painter.with_clip_rect(text_rect).galley(
+            pos2(
+                text_rect.left(),
+                rect.center().y - name_galley.size().y * 0.5,
+            ),
+            name_galley,
+            text_col,
+        );
+    }
+    resp.on_hover_text(format!("{} ({})", sub.name, sub.short_type))
 }
 
 /// Paints a compact 1-row list item when `project_icon_size <= 22.0` in Two Column layout.
@@ -2435,11 +3009,21 @@ fn paint_list_row(
     is_selected: bool,
     show_parent_path: bool,
     is_drop_target: bool,
+    sub_expanded: bool,
     rename_state: &mut Option<InlineRenameState>,
     actions: &mut Vec<ProjectAction>,
-) -> Response {
+) -> (Response, bool) {
     let avail_w = ui.available_width().max(1.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(avail_w, LIST_ROW_H), Sense::click_and_drag());
+    let chev_rect = asset.has_sub_assets.then(|| {
+        Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), vec2(12.0, 12.0))
+    });
+    let expand_clicked = chev_rect.is_some_and(|r| {
+        resp.clicked()
+            && ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| r.expand(2.5).contains(p))
+    });
     let is_renaming = rename_state
         .as_ref()
         .is_some_and(|r| r.source_path == asset.path);
@@ -2463,9 +3047,22 @@ fn paint_list_row(
                 );
             }
 
+            if let Some(cr) = chev_rect {
+                paint_disclosure_triangle(
+                    painter,
+                    cr.center(),
+                    sub_expanded,
+                    if resp.hovered() {
+                        theme.text
+                    } else {
+                        theme.text_3
+                    },
+                );
+            }
+
             let icon_kind = classify_asset_icon(&asset.asset_type, &asset.path, asset.is_folder);
             let icon_rect =
-                Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(15.0, 15.0));
+                Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(15.0, 15.0));
             paint_asset_icon(painter, icon_rect, icon_kind, theme);
 
             let type_badge = if asset.is_folder {
@@ -2549,7 +3146,7 @@ fn paint_list_row(
             );
         }
     }
-    resp.on_hover_text(&asset.path)
+    (resp.on_hover_text(&asset.path), expand_clicked)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2612,6 +3209,13 @@ fn show_asset_context_menu(
             show_create_asset_menu(ui, folder, actions);
         });
         ui.separator();
+        if !asset.is_folder && ui.button("Open").clicked() {
+            actions.push(ProjectAction::OpenAsset {
+                asset: asset.clone(),
+                from_search: false,
+            });
+            ui.close();
+        }
         if ui.button("Show in Inspector").clicked() {
             actions.push(ProjectAction::ShowInInspector(asset.path.clone()));
             ui.close();
@@ -2622,6 +3226,13 @@ fn show_asset_context_menu(
         }
         if ui.button("Copy Path").clicked() {
             actions.push(ProjectAction::CopyPath(asset.path.clone()));
+            ui.close();
+        }
+        if !asset.is_folder && ui.button("Find References In Scene").clicked() {
+            actions.push(ProjectAction::FindReferencesInScene {
+                path: asset.path.clone(),
+                name: asset.name.clone(),
+            });
             ui.close();
         }
         ui.separator();
@@ -2645,6 +3256,10 @@ fn show_asset_context_menu(
         }
         if ui.button("Reimport").clicked() {
             actions.push(ProjectAction::Reimport(asset.path.clone()));
+            ui.close();
+        }
+        if ui.button("Reimport All").clicked() {
+            actions.push(ProjectAction::RefreshAssets);
             ui.close();
         }
         if !asset.is_folder && ui.button("Duplicate").clicked() {
@@ -2702,7 +3317,30 @@ fn apply_project_action(
             if let Some(folder) = sync_folder {
                 state.project_current_folder = folder;
             }
+            state.selected_sub_asset = None;
             select_asset_for_inspector(&path, state, bridge);
+        }
+        ProjectAction::SelectSubAsset(sub) => {
+            let parent_path = sub.asset_path.clone();
+            state.selected_sub_asset = Some(sub);
+            select_asset_for_inspector(&parent_path, state, bridge);
+        }
+        ProjectAction::ToggleSubAssets(path) => {
+            if !state.project_expanded_sub_assets.remove(&path) {
+                state.project_expanded_sub_assets.insert(path.clone());
+                if !state.project_sub_assets.contains_key(&path)
+                    && state.project_sub_assets_in_flight.insert(path.clone())
+                {
+                    bridge.request_native(NativeGuiRequest::AssetSubAssetsGet { path });
+                }
+            }
+        }
+        ProjectAction::FindReferencesInScene { path, name } => {
+            bridge.request_native(NativeGuiRequest::FindReferencesInScene {
+                target_id: path,
+                label: name,
+            });
+            state.open_tab(EditorTab::Inspector);
         }
         ProjectAction::OpenAsset { asset, from_search } => {
             if asset.is_folder {
@@ -2772,8 +3410,12 @@ fn apply_project_action(
             let default_name = match kind {
                 "folder" => "NewFolder",
                 "script" => "NewBehaviourScript",
+                "shader" => "NewSurfaceShader",
+                "unlitshader" => "NewUnlitShader",
                 "material" => "NewMaterial",
+                "prefab" => "NewPrefab",
                 "scene" => "NewScene",
+                "animationclip" => "NewAnimation",
                 _ => "NewAsset",
             };
             state.project_create_modal = Some((kind.to_string(), default_name.to_string()));
@@ -2815,6 +3457,8 @@ fn apply_project_action(
             if state.project_current_folder == source_path {
                 state.project_current_folder = dest_path.clone();
             }
+            state.project_thumbnails.invalidate_path(&source_path);
+            state.project_sub_assets.remove(&source_path);
             bridge.send_command(
                 NativeGuiCommand::AssetMove {
                     source_path,
@@ -2871,6 +3515,9 @@ fn apply_project_action(
             }
         }
         ProjectAction::RefreshAssets => {
+            state.project_thumbnails.invalidate_all();
+            state.project_sub_assets.clear();
+            state.project_sub_assets_in_flight.clear();
             bridge.send_command(
                 NativeGuiCommand::AssetRefresh,
                 "Refresh Assets",
@@ -2883,6 +3530,9 @@ fn apply_project_action(
             state.open_tab(EditorTab::Inspector);
         }
         ProjectAction::Reimport(path) => {
+            state.project_thumbnails.invalidate_path(&path);
+            state.project_sub_assets.remove(&path);
+            state.project_sub_assets_in_flight.remove(&path);
             bridge.send_command(
                 NativeGuiCommand::AssetReimport { path },
                 "Reimport Asset",
@@ -2907,7 +3557,11 @@ fn apply_project_action(
             }
             if state.selected_asset_path.as_deref() == Some(path.as_str()) {
                 state.selected_asset_path = None;
+                state.selected_sub_asset = None;
             }
+            state.project_thumbnails.invalidate_path(&path);
+            state.project_sub_assets.remove(&path);
+            state.project_expanded_sub_assets.remove(&path);
             bridge.send_command(
                 NativeGuiCommand::AssetDelete { path },
                 "Delete Asset",
@@ -2977,11 +3631,17 @@ fn collect_visible_assets(
     state: &EditorState,
     folder_tree: &BTreeMap<String, Vec<String>>,
 ) -> Vec<AssetEntry> {
-    let parsed_query = ParsedSearchQuery::parse(&state.project_search);
+    let mut parsed_query = ParsedSearchQuery::parse(&state.project_search);
+    if !state.project_label_filter.is_empty() {
+        parsed_query
+            .label_tokens
+            .push(state.project_label_filter.to_ascii_lowercase());
+    }
     let fav_filter = if state.project_layout == ProjectBrowserLayout::TwoColumn {
         match state.project_current_folder.as_str() {
-            FAV_PREFABS => Some("Prefab"),
             FAV_MATERIALS => Some("Material"),
+            FAV_MODELS => Some("Model"),
+            FAV_PREFABS => Some("Prefab"),
             FAV_SCRIPTS => Some("Script"),
             FAV_SCENES => Some("Scene"),
             _ => None,
@@ -3487,6 +4147,7 @@ fn synthetic_folder_entry(path: &str) -> AssetEntry {
         asset_type: "UnityEditor.DefaultAsset".into(),
         short_type: "Folder".into(),
         is_folder: true,
+        has_sub_assets: false,
         parent_folder,
         labels: Vec::new(),
     }
@@ -3531,8 +4192,9 @@ fn effective_search_folder(current: &str) -> &str {
 
 fn favorite_display_name(folder: &str) -> &str {
     match folder {
-        FAV_PREFABS => "All Prefabs",
         FAV_MATERIALS => "All Materials",
+        FAV_MODELS => "All Models",
+        FAV_PREFABS => "All Prefabs",
         FAV_SCRIPTS => "All Scripts",
         FAV_SCENES => "All Scenes",
         other => other,
@@ -3663,6 +4325,7 @@ mod tests {
             asset_type: asset_type.to_string(),
             short_type,
             is_folder,
+            has_sub_assets: false,
             parent_folder,
             labels: Vec::new(),
         }
@@ -3951,6 +4614,86 @@ mod tests {
             state
                 .find_asset_by_path("Assets/DoesNotExist.mat")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn sub_asset_expansion_inlines_children_and_drag_drop_payload_matches_object_fields() {
+        let mut sheet = make_entry(
+            "Assets/Sprites/HeroSheet.png",
+            "UnityEngine.Texture2D",
+            false,
+        );
+        sheet.has_sub_assets = true;
+        let mat = make_entry("Assets/Materials/Body.mat", "UnityEngine.Material", false);
+        let entries = vec![sheet, mat];
+
+        let mut expanded = HashSet::new();
+        let mut sub_map = std::collections::HashMap::new();
+        let sprite_a = SubAssetEntry {
+            name: "Hero_Idle_0".into(),
+            type_name: "UnityEngine.Sprite".into(),
+            short_type: "Sprite".into(),
+            instance_id: 101,
+            local_file_id: 21300000,
+            object_id: "obj:1:101".into(),
+            asset_path: "Assets/Sprites/HeroSheet.png".into(),
+        };
+        let sprite_b = SubAssetEntry {
+            name: "Hero_Idle_1".into(),
+            type_name: "UnityEngine.Sprite".into(),
+            short_type: "Sprite".into(),
+            instance_id: 102,
+            local_file_id: 21300002,
+            object_id: "obj:1:102".into(),
+            asset_path: "Assets/Sprites/HeroSheet.png".into(),
+        };
+        sub_map.insert(
+            "Assets/Sprites/HeroSheet.png".to_string(),
+            vec![sprite_a.clone(), sprite_b],
+        );
+
+        // Collapsed: only the 2 main assets appear.
+        let collapsed = build_project_display_items(&entries, &expanded, &sub_map);
+        assert_eq!(collapsed.len(), 2);
+
+        // Expanded: HeroSheet.png is followed immediately by its 2 Sprite sub-assets, then Body.mat.
+        expanded.insert("Assets/Sprites/HeroSheet.png".to_string());
+        let expanded_items = build_project_display_items(&entries, &expanded, &sub_map);
+        assert_eq!(expanded_items.len(), 4);
+        assert!(
+            matches!(expanded_items[0], ProjectDisplayItem::Main(e) if e.name == "HeroSheet.png")
+        );
+        assert!(
+            matches!(expanded_items[1], ProjectDisplayItem::SubAsset(s) if s.name == "Hero_Idle_0")
+        );
+        assert!(
+            matches!(expanded_items[2], ProjectDisplayItem::SubAsset(s) if s.name == "Hero_Idle_1")
+        );
+        assert!(matches!(expanded_items[3], ProjectDisplayItem::Main(e) if e.name == "Body.mat"));
+
+        // Sub-asset drag payload matches Sprite ObjectFields and rejects mismatched types.
+        let payload = crate::panels::property_drawers::InspectorDragPayload::ProjectSubAsset {
+            object_id: sprite_a.object_id.clone(),
+            path: sprite_a.asset_path.clone(),
+            name: sprite_a.name.clone(),
+            asset_type: sprite_a.type_name.clone(),
+            short_type: sprite_a.short_type.clone(),
+        };
+        assert!(
+            crate::panels::property_drawers::is_drag_compatible_with_object_field(
+                &payload, "Sprite"
+            )
+        );
+        assert!(
+            crate::panels::property_drawers::is_drag_compatible_with_object_field(
+                &payload, "Object"
+            )
+        );
+        assert!(
+            !crate::panels::property_drawers::is_drag_compatible_with_object_field(
+                &payload, "Material"
+            )
         );
     }
 }

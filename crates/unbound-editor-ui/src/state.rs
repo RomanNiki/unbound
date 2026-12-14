@@ -435,6 +435,12 @@ pub struct GameObjectNode {
     pub is_prefab_asset_missing: bool,
     pub prefab_asset_path: Option<String>,
     pub has_prefab_overrides: bool,
+    pub is_hidden_in_scene: bool,
+    pub is_hidden_by_parent: bool,
+    pub has_hidden_descendants: bool,
+    pub is_picking_disabled: bool,
+    pub is_picking_disabled_by_parent: bool,
+    pub has_picking_disabled_descendants: bool,
     pub components: Vec<ComponentSummary>,
     pub children: Vec<GameObjectNode>,
 }
@@ -446,6 +452,9 @@ pub struct SceneTree {
     pub is_loaded: bool,
     pub is_dirty: bool,
     pub is_active: bool,
+    pub is_stage_isolated: bool,
+    pub visibility_enabled: bool,
+    pub picking_enabled: bool,
     pub roots: Vec<GameObjectNode>,
 }
 
@@ -576,8 +585,20 @@ pub struct AssetEntry {
     pub asset_type: String,
     pub short_type: String,
     pub is_folder: bool,
+    pub has_sub_assets: bool,
     pub parent_folder: String,
     pub labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubAssetEntry {
+    pub name: String,
+    pub type_name: String,
+    pub short_type: String,
+    pub instance_id: i32,
+    pub local_file_id: i64,
+    pub object_id: String,
+    pub asset_path: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -866,6 +887,10 @@ pub struct EditorState {
     pub hierarchy_dirty: bool,
     pub hierarchy_cache_version: u64,
     pub hierarchy_expanded_version: u64,
+    pub hierarchy_stage_isolated: bool,
+    pub hierarchy_visibility_enabled: bool,
+    pub hierarchy_picking_enabled: bool,
+    pub hierarchy_clipboard_count: usize,
     pub(crate) hierarchy_flat_cache: crate::panels::hierarchy::HierarchyFlatCache,
 
     // Inspector
@@ -928,10 +953,18 @@ pub struct EditorState {
     pub(crate) project_one_col_cache: crate::panels::project::OneColumnFlatCache,
     pub project_search: String,
     pub project_type_filter: String,
+    pub project_label_filter: String,
     pub project_icon_size: f32,
     pub project_favorites: Vec<String>,
     pub selected_asset_path: Option<String>,
+    pub selected_sub_asset: Option<SubAssetEntry>,
     pub project_drag_asset: Option<String>,
+    pub project_drag_sub_asset: Option<SubAssetEntry>,
+    pub project_sub_assets: HashMap<String, Vec<SubAssetEntry>>,
+    pub project_expanded_sub_assets: HashSet<String>,
+    pub project_sub_assets_in_flight: HashSet<String>,
+    pub project_thumbnails: crate::thumbnails::ThumbnailCache,
+    pub project_frame_counter: u64,
     pub project_create_modal: Option<(String, String)>,
     pub assets_dirty: bool,
 
@@ -1126,6 +1159,10 @@ impl EditorState {
             hierarchy_dirty: true,
             hierarchy_cache_version: 0,
             hierarchy_expanded_version: 0,
+            hierarchy_stage_isolated: false,
+            hierarchy_visibility_enabled: true,
+            hierarchy_picking_enabled: true,
+            hierarchy_clipboard_count: 0,
             hierarchy_flat_cache: crate::panels::hierarchy::HierarchyFlatCache::default(),
             inspector_lock: false,
             inspector_locked_id: None,
@@ -1184,10 +1221,18 @@ impl EditorState {
             project_one_col_cache: crate::panels::project::OneColumnFlatCache::default(),
             project_search: String::new(),
             project_type_filter: String::new(),
+            project_label_filter: String::new(),
             project_icon_size: 52.0,
             project_favorites: vec!["Assets".into()],
             selected_asset_path: None,
+            selected_sub_asset: None,
             project_drag_asset: None,
+            project_drag_sub_asset: None,
+            project_sub_assets: HashMap::new(),
+            project_expanded_sub_assets: HashSet::new(),
+            project_sub_assets_in_flight: HashSet::new(),
+            project_thumbnails: crate::thumbnails::ThumbnailCache::default(),
+            project_frame_counter: 0,
             project_create_modal: None,
             assets_dirty: true,
             console_entries: Vec::new(),

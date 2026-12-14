@@ -116,6 +116,20 @@ pub trait ViewportBlitter {
     ) -> Option<(u32, u32, u32)> {
         None
     }
+
+    /// Blits a published native GPU thumbnail texture matching `expected_handle` directly into
+    /// `target_view` (zero CPU readback, isolated from Inspector preview).
+    /// Returns `Some((tex_width, tex_height))` on success.
+    fn blit_thumbnail_texture(
+        &mut self,
+        _encoder: &mut wgpu::CommandEncoder,
+        _target_view: &wgpu::TextureView,
+        _target_size: (u32, u32),
+        _target_format: wgpu::TextureFormat,
+        _expected_handle: u64,
+    ) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// Native GPU overlay rendered over (and embedding) the engine's live viewport.
