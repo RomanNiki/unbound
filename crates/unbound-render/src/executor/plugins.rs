@@ -238,7 +238,10 @@ fn external_format(format: gl_interop::InternalFormat) -> Option<i32> {
 
 /// A render buffer pointer (`RenderBuffer.GetNativeRenderBufferPtr`, managed `NativePlugins`):
 /// its render texture's handle and whether it is the depth buffer.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "ios")),
+    allow(dead_code)
+)]
 pub(super) fn render_buffer(pointer: u64) -> (u64, bool) {
     const BASE: u64 = 0x5500_0000_0000_0000;
     let rest = pointer.wrapping_sub(BASE);
@@ -289,7 +292,7 @@ impl UnityRenderer {
         if self.gpu.vulkan_plugins.is_some() {
             return self.vulkan_native_texture(handle, depth);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.gpu.metal_plugins.is_some() {
             return self.metal_native_texture(handle, depth);
         }
@@ -501,7 +504,7 @@ impl UnityRenderer {
         if let Some(plugins) = self.gpu.vulkan_plugins.as_mut() {
             plugins.release(handle);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let Some(plugins) = self.gpu.metal_plugins.as_mut() {
             plugins.release(handle);
         }
@@ -525,7 +528,7 @@ impl UnityRenderer {
         if self.gpu.vulkan_plugins.is_some() {
             return self.external_texture_vulkan(handle, native, info);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.gpu.metal_plugins.is_some() {
             return self.external_texture_metal(handle, native, info);
         }
@@ -706,7 +709,7 @@ impl UnityRenderer {
             }
             return;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.gpu.metal_plugins.is_some() {
             // The Metal device: the plugin encodes into a command buffer of the renderer's queue
             // (`plugins_metal`); texture updates upload as on every device.

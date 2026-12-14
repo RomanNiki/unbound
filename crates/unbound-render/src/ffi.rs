@@ -6,8 +6,8 @@ use crate::{
     backend::GpuBackend,
     commands,
     protocol::{
-        MESH_PACKET_DEFORMED_ONLY, MaterialPacket, MeshPacket, RenderBackend, TexturePacket,
-        TextureReadOptions, handle, owned,
+        ExternalTextureInfo, MESH_PACKET_DEFORMED_ONLY, MaterialPacket, MeshPacket, RenderBackend,
+        TexturePacket, TextureReadOptions, handle, owned,
     },
 };
 use anyhow::Result;
@@ -158,6 +158,34 @@ pub fn release_texture(backend: &GpuBackend, tex_handle: u64) {
         map.remove(&tex_handle);
     }
     backend.release_texture(tex_handle);
+}
+
+/// Returns the backend's native texture pointer (`MTLTexture` / `VkImage` / GL name) for
+/// `Texture.GetNativeTexturePtr` / `RenderTexture.GetNativeDepthBufferPtr`.
+pub fn native_texture(backend: &GpuBackend, tex_handle: u64, depth: bool) -> u64 {
+    if let Err(err) = handle::plain(tex_handle, "native_texture") {
+        tracing::error!("{err}");
+        return 0;
+    }
+    backend.native_texture(tex_handle, depth)
+}
+
+/// Binds a native plugin texture (`Texture2D.CreateExternalTexture` / `UpdateExternalTexture`)
+/// to `tex_handle` inside `backend`.
+///
+/// # Safety
+/// `info`, if non-null, must point to an initialized [`ExternalTextureInfo`].
+pub unsafe fn external_texture(
+    backend: &GpuBackend,
+    tex_handle: u64,
+    native: u64,
+    info: *const ExternalTextureInfo,
+) -> std::result::Result<(), String> {
+    let tex_handle = handle::plain(tex_handle, "external_texture")?;
+    let info =
+        unsafe { info.as_ref() }.ok_or_else(|| "external texture metadata is null".to_string())?;
+    info.validate()?;
+    backend.external_texture(tex_handle, native, info)
 }
 
 /// Updates a material packet on `backend`.
