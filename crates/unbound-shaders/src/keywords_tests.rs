@@ -543,6 +543,43 @@ fn measured_surface_options_match_editor_keywords_and_passes() {
     assert!(!kws_af_nolm.iter().any(|k| k == "LIGHTMAP_ON"));
     assert!(!kws_af_nolm.iter().any(|k| k == "SHADOWS_SCREEN"));
 
+    // Measured surface options: exclude_path:deferred, noshadow, nometa, and controls
+    // (matches Unity 6000.0.71f1, tests/projects/surfaceshaderoptions).
+    let (passes_ex_def, kws_ex_def) = run(&["exclude_path:deferred"]);
+    assert_eq!(passes_ex_def, 3);
+    assert!(!kws_ex_def.iter().any(|k| k == "UNITY_HDR_ON"));
+    assert!(kws_ex_def.iter().any(|k| k == "EDITOR_VISUALIZATION"));
+    assert!(kws_ex_def.iter().any(|k| k == "SHADOWS_SCREEN"));
+
+    let (passes_noshad, kws_noshad) = run(&["noshadow"]);
+    assert_eq!(passes_noshad, 4);
+    assert!(!kws_noshad.iter().any(|k| k == "SHADOWS_SCREEN"));
+    assert!(!kws_noshad.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+    assert!(kws_noshad.iter().any(|k| k == "LIGHTMAP_SHADOW_MIXING"));
+    assert!(kws_noshad.iter().any(|k| k == "UNITY_HDR_ON"));
+
+    let (passes_noshad_nolm, kws_noshad_nolm) = run(&["noshadow", "nolightmap"]);
+    assert_eq!(passes_noshad_nolm, 3);
+    assert!(!kws_noshad_nolm.iter().any(|k| k == "SHADOWS_SCREEN"));
+    assert!(!kws_noshad_nolm.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+    assert!(!kws_noshad_nolm.iter().any(|k| k == "LIGHTMAP_ON"));
+    assert!(
+        !kws_noshad_nolm
+            .iter()
+            .any(|k| k == "LIGHTMAP_SHADOW_MIXING")
+    );
+
+    let (passes_nometa, kws_nometa) = run(&["nometa"]);
+    assert_eq!(passes_nometa, 3);
+    assert!(!kws_nometa.iter().any(|k| k == "EDITOR_VISUALIZATION"));
+    assert!(kws_nometa.iter().any(|k| k == "UNITY_HDR_ON"));
+
+    let (passes_ex_def_noshad, kws_ex_def_noshad) = run(&["exclude_path:deferred", "noshadow"]);
+    assert_eq!(passes_ex_def_noshad, 3);
+    assert!(!kws_ex_def_noshad.iter().any(|k| k == "UNITY_HDR_ON"));
+    assert!(!kws_ex_def_noshad.iter().any(|k| k == "SHADOWS_SCREEN"));
+    assert!(!kws_ex_def_noshad.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
+
     // Custom lighting model without Lighting<Model>_Deferred omits Deferred and UNITY_HDR_ON,
     // while one with Lighting<Model>_Deferred keeps both.
     let mut no_def = Space::shader();
@@ -578,7 +615,7 @@ fn unmeasured_surface_options_and_lightpass_order_are_rejected() {
     );
     for option in [
         "noinstancing",
-        "noshadow",
+        "noambient",
         "alpha:premul",
         "dualforward",
         "alphatest:",

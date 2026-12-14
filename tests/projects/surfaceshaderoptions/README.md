@@ -3,7 +3,7 @@
 Unity 6000.0.71f1 reference probe for `#pragma surface` options (`nofog`, `fullforwardshadows`,
 `nodirlightmap`, `nolightmap`, `nodynlightmap`, `alpha:fade`, `alpha:blend`, `noforwardadd`,
 `alphatest:<var>`, `vertex:<fn>`, `keepalpha`, `addshadow`, `novertexlights`, `halfasview`,
-`interpolateview`) and `multi_compile_fwdbase` (`nodirlightmap`, `nolightmap`, `noshadowmask`),
+`interpolateview`, `exclude_path:deferred`, `noshadow`, `nometa`) and `multi_compile_fwdbase` (`nodirlightmap`, `nolightmap`, `noshadowmask`),
 `multi_compile_fwdbase_fullshadows`, and `multi_compile_prepassfinal` (`nodirlightmap`).
 
 ## Controls
@@ -14,6 +14,8 @@ Unity 6000.0.71f1 reference probe for `#pragma surface` options (`nofog`, `fullf
   `Probe/SurfAlphaTest`, `Probe/SurfVertexMod`, `Probe/SurfKeepAlpha`, `Probe/SurfNoLightmap`,
   `Probe/SurfNoDynLightmap`, `Probe/SurfAlphaBlend`, `Probe/SurfAddShadow`,
   `Probe/SurfNoVertexLights`, `Probe/SurfHalfAsView`, `Probe/SurfInterpolateView`,
+  `Probe/SurfExcludeDeferred`, `Probe/SurfNoShadow`, `Probe/SurfNoShadowNoLightmap`,
+  `Probe/SurfNoMeta`, `Probe/SurfExcludeDeferredNoShadow`,
   `Probe/SurfCustomModel` (custom lighting model without `Lighting<Model>_Deferred`).
 - Direct `#pragma multi_compile_fwdbase nodirlightmap`, `#pragma multi_compile_fwdbase_fullshadows`,
   `#pragma multi_compile_fwdbase nolightmap`, `#pragma multi_compile_fwdbase noshadowmask`, and

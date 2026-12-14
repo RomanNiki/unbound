@@ -105,7 +105,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 5;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 6;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.

@@ -409,9 +409,9 @@ impl Space {
         }
         let own = declarations(pragmas)?;
         let has = |w: &str| options.iter().any(|o| o == w);
-        // `alpha:fade` and `alpha:blend` disable shadow reception on both forward passes (matches
-        // the Unity 6000.0.71f1 Editor, tests/projects/surfaceshaderoptions).
-        let no_shadow = has("alpha:fade") || has("alpha:blend");
+        // `alpha:fade`, `alpha:blend`, and `noshadow` disable shadow reception on both forward
+        // passes (matches the Unity 6000.0.71f1 Editor, tests/projects/surfaceshaderoptions).
+        let no_shadow = has("alpha:fade") || has("alpha:blend") || has("noshadow");
         let no_lightmap = has("nolightmap");
         let no_dyn_lightmap = has("nodynlightmap") || no_lightmap;
         let no_dir_lightmap = has("nodirlightmap") || no_lightmap;
@@ -535,6 +535,9 @@ pub fn is_measured_surface_option(option: &str) -> bool {
             | "novertexlights"
             | "halfasview"
             | "interpolateview"
+            | "exclude_path:deferred"
+            | "noshadow"
+            | "nometa"
     ) || option
         .strip_prefix("alphatest:")
         .is_some_and(|v| !v.is_empty())

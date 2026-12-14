@@ -71,6 +71,7 @@ pub(crate) struct Surface {
     vertex_lights: bool,
     half_as_view: bool,
     full_forward_shadows: bool,
+    shadows: bool,
     dir_lightmap: bool,
     lightmap: bool,
     dyn_lightmap: bool,
@@ -97,6 +98,7 @@ impl Surface {
             vertex_lights: true,
             half_as_view: false,
             full_forward_shadows: false,
+            shadows: true,
             dir_lightmap: true,
             lightmap: true,
             dyn_lightmap: true,
@@ -134,6 +136,7 @@ impl Surface {
                 ("novertexlights", None) => s.vertex_lights = false,
                 ("halfasview", None) => s.half_as_view = true,
                 ("fullforwardshadows", None) => s.full_forward_shadows = true,
+                ("noshadow", None) => s.shadows = false,
                 ("nodirlightmap", None) => s.dir_lightmap = false,
                 ("nolightmap", None) => {
                     s.lightmap = false;
@@ -202,7 +205,7 @@ impl Surface {
                 line("#pragma multi_compile_shadowcaster");
             }
             PassKind::ForwardAdd => {
-                if self.full_forward_shadows && self.alpha == Alpha::Opaque {
+                if self.full_forward_shadows && self.alpha == Alpha::Opaque && self.shadows {
                     line("#pragma multi_compile_fwdadd_fullshadows");
                 } else {
                     line("#pragma multi_compile_fwdadd");
@@ -214,7 +217,7 @@ impl Surface {
                 } else {
                     "#pragma multi_compile_fwdbase"
                 });
-                if self.alpha != Alpha::Opaque {
+                if self.alpha != Alpha::Opaque || !self.shadows {
                     pragma.push_str(" noshadow");
                 }
                 if !self.lightmap {
@@ -1420,6 +1423,22 @@ void flat (Input IN, inout SurfaceOutput o) { o.Albedo = o.Normal; }
             "{fade_add}"
         );
         assert!(!fade_add.contains("multi_compile_fwdadd_fullshadows"));
+
+        // Control: noshadow emits `multi_compile_fwdbase noshadow` and suppresses
+        // `multi_compile_fwdadd_fullshadows` even when combined with `fullforwardshadows`.
+        let noshad_full =
+            Surface::parse(&words("surf Lambert noshadow fullforwardshadows")).unwrap();
+        let noshad_base = noshad_full.head(false, PassKind::ForwardBase);
+        assert!(
+            noshad_base.contains("#pragma multi_compile_fwdbase noshadow\n"),
+            "{noshad_base}"
+        );
+        let noshad_add = noshad_full.head(false, PassKind::ForwardAdd);
+        assert!(
+            noshad_add.contains("#pragma multi_compile_fwdadd\n"),
+            "{noshad_add}"
+        );
+        assert!(!noshad_add.contains("multi_compile_fwdadd_fullshadows"));
     }
 
     #[test]
