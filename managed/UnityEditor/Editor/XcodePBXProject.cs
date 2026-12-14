@@ -477,21 +477,11 @@ namespace UnityEditor.iOS.Xcode
         string m_UnityMainTargetGuid;
         string m_UnityFrameworkTargetGuid;
         string m_UnityTestTargetGuid;
-        readonly PbxProjectSectionCompat m_ProjectSection = new PbxProjectSectionCompat();
+        readonly PBX.PBXProjectSection m_ProjectSection = new PBX.PBXProjectSection();
 
-        // Internal projection for UnityEditor.iOS.Xcode compatibility when postprocessors reflect
-        // on PBXProject.project.project.entitlementsFile.
-        internal PbxProjectSectionCompat project => m_ProjectSection;
-
-        internal sealed class PbxProjectSectionCompat
-        {
-            internal PbxProjectObjectDataCompat project { get; } = new PbxProjectObjectDataCompat();
-        }
-
-        internal sealed class PbxProjectObjectDataCompat
-        {
-            internal string entitlementsFile;
-        }
+        // Internal projection matching UnityEditor.iOS.Xcode.PBXProject.project when
+        // postprocessors reflect on PBXProject.project.project.entitlementsFile.
+        internal PBX.PBXProjectSection project => m_ProjectSection;
 
         static readonly Dictionary<string, (string FileType, string Phase)> s_ExtensionInfo =
             new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase)
@@ -1479,6 +1469,34 @@ namespace UnityEditor.iOS.Xcode.Extensions
 
 namespace UnityEditor.iOS.Xcode.PBX
 {
+    internal partial class PBXObjectData
+    {
+    }
+
+    internal partial class PBXProjectObjectData : PBXObjectData
+    {
+        public string entitlementsFile;
+    }
+
+    internal abstract partial class SectionBase
+    {
+        protected SectionBase() { }
+    }
+
+    internal partial class KnownSectionBase<T> : SectionBase where T : PBXObjectData, new()
+    {
+        public KnownSectionBase(string sectionName) { }
+
+        public T this[string guid] => null;
+    }
+
+    internal partial class PBXProjectSection : KnownSectionBase<PBXProjectObjectData>
+    {
+        public PBXProjectSection() : base("PBXProject") { }
+
+        public PBXProjectObjectData project { get; } = new PBXProjectObjectData();
+    }
+
     internal enum PBXFileType
     {
         NotBuildable = 0,
