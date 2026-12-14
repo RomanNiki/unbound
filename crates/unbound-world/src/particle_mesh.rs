@@ -673,8 +673,18 @@ impl MeshScratch {
     }
 }
 
+#[derive(Default)]
+struct TrailParallelScratch {
+    v_offsets: Vec<usize>,
+    i_offsets: Vec<usize>,
+    chunk_bounds: Vec<([f32; 3], [f32; 3])>,
+}
+
 thread_local! {
     static SCRATCH: RefCell<MeshScratch> = RefCell::new(MeshScratch::new());
+    /// Calling-thread scratch for parallel trail fan-out; never borrowed by worker closures.
+    static TRAIL_PARALLEL_SCRATCH: RefCell<TrailParallelScratch> =
+        RefCell::new(TrailParallelScratch::default());
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,12 +1297,16 @@ fn eval_single_gradient(
             let k1 = color_keys[1];
             if grad_mode == GRAD_INTERP_FIXED {
                 (k1, k1, -1.0_f32)
-            } else if grad_mode != GRAD_INTERP_PERCEPTUAL
+            } else if !time.is_nan()
+                && grad_mode != GRAD_INTERP_PERCEPTUAL
                 && k0.color[0] == k1.color[0]
                 && k0.color[1] == k1.color[1]
                 && k0.color[2] == k1.color[2]
+                && k0.color[0].is_finite()
+                && k0.color[1].is_finite()
+                && k0.color[2].is_finite()
             {
-                // Alpha-only fade gradients share constant RGB across both endpoints.
+                // Alpha-only fade gradients share constant finite RGB across both endpoints.
                 (k0, k0, -1.0_f32)
             } else {
                 let s0 = key_step(k0.time);
@@ -1344,7 +1358,7 @@ fn eval_single_gradient(
             let k1 = alpha_keys[1];
             if grad_mode == GRAD_INTERP_FIXED {
                 k1.alpha
-            } else if k0.alpha == k1.alpha && k0.alpha.is_finite() {
+            } else if !time.is_nan() && k0.alpha == k1.alpha && k0.alpha.is_finite() {
                 k0.alpha
             } else {
                 let s0 = key_step(k0.time);
@@ -4267,13 +4281,10 @@ fn build_trails_impl(
         && trails.iter().all(|t| (t.flags & TRAIL_INPUT_RIBBON) == 0);
 
     if can_parallel {
-        let mut v_offsets = Vec::with_capacity(trails.len());
-        let mut i_offsets = Vec::with_capacity(trails.len());
+        // Pre-sum without allocating so short-trail systems stay completely allocation-free.
         let mut total_v = 0usize;
         let mut total_i = 0usize;
         for trail in trails {
-            v_offsets.push(total_v);
-            i_offsets.push(total_i);
             let p_cnt = trail.point_count as usize;
             if p_cnt == 0 {
                 continue;
@@ -4298,61 +4309,86 @@ fn build_trails_impl(
             return Some(NativeParticleMeshResult::default());
         }
         if total_v >= PARALLEL_TRAIL_MIN_VERTS {
-            let sync_out = SyncOutputs(*outputs);
-            let chunks = trails.len().div_ceil(TRAIL_CHUNK_SIZE);
-            let mut chunk_bounds = vec![([f32::MAX; 3], [-f32::MAX; 3]); chunks];
-            #[derive(Clone, Copy)]
-            struct MutBoundsPtr(*mut ([f32; 3], [f32; 3]));
-            impl MutBoundsPtr {
-                #[inline(always)]
-                fn get(self) -> *mut ([f32; 3], [f32; 3]) {
-                    self.0
-                }
-            }
-            unsafe impl Send for MutBoundsPtr {}
-            unsafe impl Sync for MutBoundsPtr {}
-            let bounds_ptr = MutBoundsPtr(chunk_bounds.as_mut_ptr());
-            let vo_slice = v_offsets.as_slice();
-            let io_slice = i_offsets.as_slice();
-            unbound_jobs::parallel_for(chunks, |chunk_idx| {
-                let start = chunk_idx * TRAIL_CHUNK_SIZE;
-                let end = (start + TRAIL_CHUNK_SIZE).min(trails.len());
-                let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
-                let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
-                SCRATCH.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let s = &mut *guard;
-                    for ti in start..end {
-                        let mut vc = vo_slice[ti];
-                        let mut ic = io_slice[ti];
-                        let _ = emit_single_trail(
-                            &trails[ti],
-                            all_points,
-                            all_times,
-                            ribbon_widths,
-                            ribbon_colors,
-                            cfg,
-                            keys,
-                            color_keys,
-                            alpha_keys,
-                            streams,
-                            sync_out.get(),
-                            s,
-                            &mut vc,
-                            &mut ic,
-                            &mut cmin,
-                            &mut cmax,
-                        );
+            let (min_pt, max_pt) = TRAIL_PARALLEL_SCRATCH.with(|cell| {
+                let mut ps = cell.borrow_mut();
+                let TrailParallelScratch {
+                    v_offsets,
+                    i_offsets,
+                    chunk_bounds,
+                } = &mut *ps;
+                v_offsets.clear();
+                i_offsets.clear();
+                v_offsets.reserve(trails.len());
+                i_offsets.reserve(trails.len());
+                let mut cur_v = 0usize;
+                let mut cur_i = 0usize;
+                for trail in trails {
+                    v_offsets.push(cur_v);
+                    i_offsets.push(cur_i);
+                    let p_cnt = trail.point_count as usize;
+                    if p_cnt > 0 {
+                        cur_v += (p_cnt + 1) * 2;
+                        cur_i += p_cnt * 6;
                     }
+                }
+                let chunks = trails.len().div_ceil(TRAIL_CHUNK_SIZE);
+                chunk_bounds.clear();
+                chunk_bounds.resize(chunks, ([f32::MAX; 3], [-f32::MAX; 3]));
+                let sync_out = SyncOutputs(*outputs);
+                #[derive(Clone, Copy)]
+                struct MutBoundsPtr(*mut ([f32; 3], [f32; 3]));
+                impl MutBoundsPtr {
+                    #[inline(always)]
+                    fn get(self) -> *mut ([f32; 3], [f32; 3]) {
+                        self.0
+                    }
+                }
+                unsafe impl Send for MutBoundsPtr {}
+                unsafe impl Sync for MutBoundsPtr {}
+                let bounds_ptr = MutBoundsPtr(chunk_bounds.as_mut_ptr());
+                let vo_slice = v_offsets.as_slice();
+                let io_slice = i_offsets.as_slice();
+                unbound_jobs::parallel_for(chunks, |chunk_idx| {
+                    let start = chunk_idx * TRAIL_CHUNK_SIZE;
+                    let end = (start + TRAIL_CHUNK_SIZE).min(trails.len());
+                    let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+                    let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+                    SCRATCH.with(|cell| {
+                        let mut guard = cell.borrow_mut();
+                        let s = &mut *guard;
+                        for ti in start..end {
+                            let mut vc = vo_slice[ti];
+                            let mut ic = io_slice[ti];
+                            let _ = emit_single_trail(
+                                &trails[ti],
+                                all_points,
+                                all_times,
+                                ribbon_widths,
+                                ribbon_colors,
+                                cfg,
+                                keys,
+                                color_keys,
+                                alpha_keys,
+                                streams,
+                                sync_out.get(),
+                                s,
+                                &mut vc,
+                                &mut ic,
+                                &mut cmin,
+                                &mut cmax,
+                            );
+                        }
+                    });
+                    unsafe { *bounds_ptr.get().add(chunk_idx) = (cmin, cmax) };
                 });
-                unsafe { *bounds_ptr.get().add(chunk_idx) = (cmin, cmax) };
+                let mut mn = [f32::MAX; 3];
+                let mut mx = [-f32::MAX; 3];
+                for &(cmin, cmax) in chunk_bounds.iter() {
+                    mn = vec3_min(mn, cmin);
+                    mx = vec3_max(mx, cmax);
+                }
+                (mn, mx)
             });
-            let mut min_pt = [f32::MAX; 3];
-            let mut max_pt = [-f32::MAX; 3];
-            for (cmin, cmax) in chunk_bounds {
-                min_pt = vec3_min(min_pt, cmin);
-                max_pt = vec3_max(max_pt, cmax);
-            }
             let last_finite = unsafe { vec3_is_finite(*outputs.positions.add(total_v - 1)) };
             return Some(NativeParticleMeshResult {
                 vertex_count: total_v as u32,
@@ -6505,6 +6541,363 @@ mod tests {
 
             let c = eval_single_gradient(GRAD_INTERP_BLEND, false, &color_const, &alpha_const, t);
             assert_eq!(c, [0.4, 0.6, 0.8, 0.75]);
+        }
+        // NaN time must not take the 2-key constant shortcut (must match general path NaN propagation).
+        let nan_2 = eval_single_gradient(
+            GRAD_INTERP_BLEND,
+            false,
+            &color_const,
+            &alpha_const,
+            f32::NAN,
+        );
+        let alpha_const_3 = [
+            alpha_const[0],
+            NativeGradientAlphaKey {
+                alpha: 0.75,
+                time: 0.5,
+            },
+            alpha_const[1],
+        ];
+        let nan_3 = eval_single_gradient(
+            GRAD_INTERP_BLEND,
+            false,
+            &color_const_3,
+            &alpha_const_3,
+            f32::NAN,
+        );
+        for ch in 0..4 {
+            assert_eq!(nan_2[ch].is_nan(), nan_3[ch].is_nan());
+        }
+    }
+
+    #[test]
+    fn parallel_trails_match_sequential_bit_for_bit() {
+        let mut trails = Vec::new();
+        let mut all_points = Vec::new();
+        let mut all_times = Vec::new();
+        // Mix empty, 1-point, and long trails to exceed both PARALLEL_TRAIL_MIN_TRAILS (16)
+        // and PARALLEL_TRAIL_MIN_VERTS (2048).
+        for t in 0..24usize {
+            let p_off = all_points.len() as u32;
+            let p_cnt: usize = match t % 4 {
+                0 => 0,
+                1 => 1,
+                _ => 90,
+            };
+            for j in 0..p_cnt {
+                let fj = j as f32;
+                let ft = t as f32;
+                all_points.push([ft * 0.5 + fj * 0.1, (fj * 0.2).sin(), ft * 0.3 + fj * 0.05]);
+                all_times.push(fj * 0.01);
+            }
+            trails.push(NativeTrailInput {
+                head: [t as f32 * 0.5 + p_cnt as f32 * 0.1, 0.5, t as f32 * 0.3],
+                width: 0.2 + (t % 5) as f32 * 0.05,
+                color: [200, 120, 80, 255],
+                lifetime: 1.0,
+                head_time: 1.0,
+                width_random: 0.5,
+                color_random: 0.5,
+                point_offset: p_off,
+                point_count: p_cnt as u32,
+                ribbon_offset: 0,
+                flags: 0,
+            });
+        }
+        let total_v: usize = trails
+            .iter()
+            .filter(|t| t.point_count > 0)
+            .map(|t| (t.point_count as usize + 1) * 2)
+            .sum();
+        let total_i: usize = trails
+            .iter()
+            .filter(|t| t.point_count > 0)
+            .map(|t| t.point_count as usize * 6)
+            .sum();
+        assert!(total_v >= PARALLEL_TRAIL_MIN_VERTS);
+
+        let color_keys = [
+            NativeGradientColorKey {
+                color: [1.0, 0.5, 0.25, 1.0],
+                time: 0.0,
+            },
+            NativeGradientColorKey {
+                color: [0.25, 0.75, 1.0, 1.0],
+                time: 1.0,
+            },
+        ];
+        let alpha_keys = [
+            NativeGradientAlphaKey {
+                alpha: 1.0,
+                time: 0.0,
+            },
+            NativeGradientAlphaKey {
+                alpha: 0.0,
+                time: 1.0,
+            },
+        ];
+        let mut cfg = NativeTrailBuildConfig {
+            flags: TRAIL_FLAG_MEASURED
+                | TRAIL_FLAG_LINEAR
+                | TRAIL_FLAG_STREAM_NORMALS
+                | TRAIL_FLAG_STREAM_TANGENTS
+                | TRAIL_FLAG_STREAM_COLORS
+                | TRAIL_FLAG_FAST_DEFAULT_UV,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            trail_time: 1.0,
+            uniform_scale: 1.0,
+            maximum_size: 1.0,
+            texture_scale_x: 1.0,
+            view: default_view(),
+            width_over_trail: NativeCurve {
+                scalar: 1.0,
+                ..Default::default()
+            },
+            color_over_trail: NativeGradient {
+                mode: GRADIENT_MODE_GRADIENT,
+                color_max: [1.0; 4],
+                color_min: [1.0; 4],
+                max_color_offset: 0,
+                max_color_count: 2,
+                max_alpha_offset: 0,
+                max_alpha_count: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let streams = [STREAM_UV];
+        cfg.stream_count = streams.len() as u8;
+
+        // Parallel run via build_trails_impl.
+        let mut par_pos = vec![[0.0_f32; 3]; total_v];
+        let mut par_nrm = vec![[0.0_f32; 3]; total_v];
+        let mut par_tan = vec![[0.0_f32; 4]; total_v];
+        let mut par_col = vec![[0u8; 4]; total_v];
+        let mut par_uv0 = vec![[0.0_f32; 4]; total_v];
+        let mut par_idx = vec![0i32; total_i];
+        let par_out = NativeParticleMeshOutputs {
+            positions: par_pos.as_mut_ptr(),
+            normals: par_nrm.as_mut_ptr(),
+            tangents: par_tan.as_mut_ptr(),
+            colors: par_col.as_mut_ptr(),
+            uvs: [
+                par_uv0.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            indices: par_idx.as_mut_ptr(),
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            vertex_capacity: total_v as u32,
+            index_capacity: total_i as u32,
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let par_res = build_trails_impl(
+            &trails,
+            &all_points,
+            &all_times,
+            &[],
+            &[],
+            &cfg,
+            &[],
+            &color_keys,
+            &alpha_keys,
+            &streams,
+            &par_out,
+        )
+        .expect("parallel trails build");
+
+        // Sequential reference via direct emit_single_trail over all trails.
+        let mut seq_pos = vec![[0.0_f32; 3]; total_v];
+        let mut seq_nrm = vec![[0.0_f32; 3]; total_v];
+        let mut seq_tan = vec![[0.0_f32; 4]; total_v];
+        let mut seq_col = vec![[0u8; 4]; total_v];
+        let mut seq_uv0 = vec![[0.0_f32; 4]; total_v];
+        let mut seq_idx = vec![0i32; total_i];
+        let seq_out = NativeParticleMeshOutputs {
+            positions: seq_pos.as_mut_ptr(),
+            normals: seq_nrm.as_mut_ptr(),
+            tangents: seq_tan.as_mut_ptr(),
+            colors: seq_col.as_mut_ptr(),
+            uvs: [
+                seq_uv0.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            indices: seq_idx.as_mut_ptr(),
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            vertex_capacity: total_v as u32,
+            index_capacity: total_i as u32,
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut s = MeshScratch::new();
+        let mut vc = 0usize;
+        let mut ic = 0usize;
+        let mut cmin = [f32::MAX; 3];
+        let mut cmax = [-f32::MAX; 3];
+        for trail in &trails {
+            assert!(emit_single_trail(
+                trail,
+                &all_points,
+                &all_times,
+                &[],
+                &[],
+                &cfg,
+                &[],
+                &color_keys,
+                &alpha_keys,
+                &streams,
+                &seq_out,
+                &mut s,
+                &mut vc,
+                &mut ic,
+                &mut cmin,
+                &mut cmax,
+            ));
+        }
+        assert_eq!(par_res.vertex_count as usize, vc);
+        assert_eq!(par_res.index_count as usize, ic);
+        assert_eq!(par_pos, seq_pos);
+        assert_eq!(par_nrm, seq_nrm);
+        assert_eq!(par_tan, seq_tan);
+        assert_eq!(par_col, seq_col);
+        assert_eq!(par_uv0, seq_uv0);
+        assert_eq!(par_idx, seq_idx);
+        assert_eq!(par_res.center, vec3_scale_scalar(vec3_add(cmin, cmax), 0.5));
+    }
+
+    #[test]
+    fn write_particle_streams_fast_paths_match_expected_layout() {
+        let cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED,
+            uv_channel_count: 1,
+            ..Default::default()
+        };
+        let mut p = sample_particle(0);
+        p.position = [1.0, 2.0, 3.0];
+        p.start_lifetime = 2.0;
+        p.lifetime = 1.5;
+        p.start_size = [2.0, 3.0, 4.0];
+        p.rotation = [0.1, 0.2, 0.3];
+        p.random_seed = 42;
+        p.start_color = [255, 128, 64, 255];
+        let corner_uvs = [
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let corner_colors = [[255u8, 128, 64, 255]; 4];
+
+        // Fast Path 1: n_varying == 0 (all invariant streams: Center + AgePercent -> packed into UV0).
+        let streams_inv = [STREAM_CENTER, STREAM_AGE_PERCENT];
+        let ctx_inv = BuildContext {
+            cfg: &cfg,
+            curves: &[],
+            keys: &[],
+            gradients: &[],
+            color_keys: &[],
+            alpha_keys: &[],
+            sprite_rects: &[],
+            streams: &streams_inv,
+            custom1: &[],
+            custom2: &[],
+        };
+        let mut uv0_inv = [[0.0_f32; 4]; 4];
+        let ptrs_inv = [
+            uv0_inv.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ];
+        unsafe {
+            write_particle_streams(
+                &ctx_inv,
+                &p,
+                0,
+                0,
+                4,
+                [1.0, 2.0, 3.0],
+                [2.0, 3.0, 4.0],
+                [0.5, 0.0, 0.0],
+                0.25,
+                0.0,
+                [0.0, 0.0, 1.0, 1.0],
+                corner_uvs.as_ptr(),
+                corner_colors.as_ptr(),
+                [255, 128, 64, 255],
+                None,
+                &ptrs_inv,
+            );
+        }
+        for v in 0..4 {
+            assert_eq!(uv0_inv[v], [1.0, 2.0, 3.0, 0.25]);
+        }
+
+        // Fast Path 2: single STREAM_UV at slot 0 + invariant AgePercent + InvStartLifetime -> UV0.xy + zw.
+        let streams_uv_inv = [STREAM_UV, STREAM_AGE_PERCENT, STREAM_INV_START_LIFETIME];
+        let ctx_uv_inv = BuildContext {
+            streams: &streams_uv_inv,
+            ..ctx_inv
+        };
+        let mut uv0_fast2 = [[0.0_f32; 4]; 4];
+        let ptrs_fast2 = [
+            uv0_fast2.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ];
+        unsafe {
+            write_particle_streams(
+                &ctx_uv_inv,
+                &p,
+                0,
+                0,
+                4,
+                [1.0, 2.0, 3.0],
+                [2.0, 3.0, 4.0],
+                [0.5, 0.0, 0.0],
+                0.25,
+                0.0,
+                [0.0, 0.0, 1.0, 1.0],
+                corner_uvs.as_ptr(),
+                corner_colors.as_ptr(),
+                [255, 128, 64, 255],
+                None,
+                &ptrs_fast2,
+            );
+        }
+        for v in 0..4 {
+            assert_eq!(
+                uv0_fast2[v],
+                [corner_uvs[v][0], corner_uvs[v][1], 0.25, 0.5]
+            );
         }
     }
 }

@@ -1052,7 +1052,11 @@ namespace Unbound.Runtime
         /// requests): drawing outside them takes GL's matrices.</summary>
         static int s_CameraRenderings;
         internal static bool CameraRendering => s_CameraRenderings > 0;
-        internal static void BeginCameraRendering() => s_CameraRenderings++;
+        internal static void BeginCameraRendering()
+        {
+            s_CameraRenderings++;
+            s_CameraRenderEpoch++;
+        }
         internal static void EndCameraRendering() => s_CameraRenderings--;
 
         static readonly List<Camera> s_EditSingleCamera = new List<Camera>(1);
@@ -7043,7 +7047,6 @@ namespace Unbound.Runtime
 
         static void RenderCameraCore(Camera camera, bool automatic, bool restoreActive)
         {
-            s_CameraRenderEpoch++;
             Unbound.Runtime.Profiling.RenderStats.BeginRender();
             using var temporaries = new CameraTemporaries();
             var previousCamera = Camera.current;
@@ -7107,8 +7110,14 @@ namespace Unbound.Runtime
                 s_CameraView = context.View;
                 if (messages)
                 {
-                    SendToCamera(camera, m => m.OnPreRender);
-                    Camera.onPreRender?.Invoke(camera);
+                    bool preRenderRan = SendToCamera(camera, m => m.OnPreRender);
+                    var onPreRender = Camera.onPreRender;
+                    if (onPreRender != null)
+                    {
+                        onPreRender.Invoke(camera);
+                        preRenderRan = true;
+                    }
+                    if (preRenderRan) s_CameraRenderEpoch++;
                     // A camera's render, not the engine's own captures of the environment.
                     Unbound.Runtime.NativePlugins.QueryStereoOverride(3);
                 }
@@ -7616,13 +7625,16 @@ namespace Unbound.Runtime
             }
         }
 
-        static void SendToCamera(Camera camera, Func<ScriptMessages, Action<MonoBehaviour>> message)
+        static bool SendToCamera(Camera camera, Func<ScriptMessages, Action<MonoBehaviour>> message)
         {
             // Rendering callbacks cannot remove components immediately. Additions participate
             // in this same message pass (destroyphases' manual-camera addition control).
+            bool invoked = false;
             var components = camera.m_GameObject.m_Components;
             for (int i = 0; i < components.Count; i++)
-                if (components[i] is MonoBehaviour script) SendMessage(script, message);
+                if (components[i] is MonoBehaviour script && SendMessage(script, message))
+                    invoked = true;
+            return invoked;
         }
 
         /// <summary>A message every active script with it receives (OnRenderObject).</summary>
@@ -7651,13 +7663,14 @@ namespace Unbound.Runtime
             }
         }
 
-        static void SendMessage(MonoBehaviour script, Func<ScriptMessages, Action<MonoBehaviour>> message)
+        static bool SendMessage(MonoBehaviour script, Func<ScriptMessages, Action<MonoBehaviour>> message)
         {
-            if (!script.IsActiveAndEnabledNoThrow) return;
+            if (!script.IsActiveAndEnabledNoThrow) return false;
             var action = message(ScriptMessages.For(script.GetType()));
-            if (action == null) return;
+            if (action == null) return false;
             try { action(script); }
             catch (Exception e) { Debug.LogException(e, script); }
+            return true;
         }
 
         /// <summary>The command buffers at a camera event; the camera's target and matrices are set

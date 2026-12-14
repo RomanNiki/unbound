@@ -362,6 +362,9 @@ namespace UnityEngine
             ulong m_LastNativeBufferId;
             ulong m_LastNativeMeshHandle;
             int m_LastNativeStateVersion;
+            int m_LastNativeSettingsVersion;
+            int m_LastNativeTransformVersion;
+            ulong m_LastNativeSourceMeshesHash;
             int m_LastNativeParticleCount;
             ParticleSystemRenderMode m_LastNativeRenderMode;
             ParticleSystemSortMode m_LastNativeSortMode;
@@ -369,9 +372,23 @@ namespace UnityEngine
             View m_LastNativeView;
             int m_LastNativeStreamsCount;
             int m_LastNativeTrailCount;
-            double m_LastNativeTrailTime;
+            long m_LastNativeTrailTimeBits;
             Vector3 m_LastNativeEmitterScale;
             bool m_LastNativeBuilt;
+
+            static ulong SourceMeshesStamp(ParticleSystemRenderer r)
+            {
+                if (r.m_RenderMode != ParticleSystemRenderMode.Mesh) return 0;
+                ulong h = 14695981039346656037UL;
+                var meshes = r.m_Meshes;
+                for (int i = 0; i < meshes.Count; i++)
+                {
+                    var m = meshes[i];
+                    ulong v = m != null ? ((ulong)(uint)m.GetInstanceID() << 32) | (uint)m.m_ContentVersion : 0UL;
+                    h = (h ^ v) * 1099511628211UL;
+                }
+                return h;
+            }
 
             /// <summary>Builds particle geometry straight into a reusable native Rust staging buffer
             /// and uploads it to a per-camera native mesh handle with zero managed <see cref="Mesh"/>
@@ -383,6 +400,8 @@ namespace UnityEngine
                 if (bufferId == 0) return false;
                 ulong candidateHandle = r.MeshHandleFor(camera);
                 long epoch = FrameBuilder.s_CameraRenderEpoch;
+                int transformVersion = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.SyncedVersion : 0;
+                ulong sourceMeshesStamp = SourceMeshesStamp(r);
                 var toWorld = ps.SimulationToWorld();
                 var emitterScale = ps.EmitterScale();
                 if (epoch > 0
@@ -391,12 +410,15 @@ namespace UnityEngine
                     && m_LastNativeBufferId == bufferId
                     && m_LastNativeMeshHandle == candidateHandle
                     && m_LastNativeStateVersion == ps.m_ParticleStateVersion
+                    && m_LastNativeSettingsVersion == r.m_SettingsVersion
+                    && m_LastNativeTransformVersion == transformVersion
+                    && m_LastNativeSourceMeshesHash == sourceMeshesStamp
                     && m_LastNativeParticleCount == ps.m_Count
                     && m_LastNativeRenderMode == r.m_RenderMode
                     && m_LastNativeSortMode == r.m_SortMode
                     && m_LastNativeStreamsCount == r.m_VertexStreams.Count
-                    && m_LastNativeToWorld.Equals(toWorld)
-                    && m_LastNativeEmitterScale == emitterScale
+                    && View.SameMatrixBits(in m_LastNativeToWorld, in toWorld)
+                    && View.SameVector3Bits(in m_LastNativeEmitterScale, in emitterScale)
                     && m_LastNativeView.ExactEquals(in view))
                 {
                     if (!m_LastNativeBuilt) return false;
@@ -411,6 +433,9 @@ namespace UnityEngine
                 m_LastNativeBufferId = bufferId;
                 m_LastNativeMeshHandle = candidateHandle;
                 m_LastNativeStateVersion = ps.m_ParticleStateVersion;
+                m_LastNativeSettingsVersion = r.m_SettingsVersion;
+                m_LastNativeTransformVersion = transformVersion;
+                m_LastNativeSourceMeshesHash = sourceMeshesStamp;
                 m_LastNativeParticleCount = ps.m_Count;
                 m_LastNativeRenderMode = r.m_RenderMode;
                 m_LastNativeSortMode = r.m_SortMode;
@@ -452,6 +477,7 @@ namespace UnityEngine
                 out Mesh streamingMesh,
                 out bool built)
             {
+                m_LastNativeRenderEpoch = 0;
                 streamingMesh = null;
                 built = false;
                 if (!ParticleMeshNative.Enabled) return false;
@@ -701,6 +727,8 @@ namespace UnityEngine
                 if (bufferId == 0) return false;
                 ulong candidateHandle = r.TrailMeshHandleFor(camera);
                 long epoch = FrameBuilder.s_CameraRenderEpoch;
+                int transformVersion = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.SyncedVersion : 0;
+                long trailTimeBits = BitConverter.DoubleToInt64Bits(ps.m_TrailTime);
                 var toWorld = ps.m_Trails.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld();
                 var emitterScale = ps.EmitterScale();
                 if (epoch > 0
@@ -709,12 +737,14 @@ namespace UnityEngine
                     && m_LastNativeBufferId == bufferId
                     && m_LastNativeMeshHandle == candidateHandle
                     && m_LastNativeStateVersion == ps.m_ParticleStateVersion
+                    && m_LastNativeSettingsVersion == r.m_SettingsVersion
+                    && m_LastNativeTransformVersion == transformVersion
                     && m_LastNativeParticleCount == ps.m_Count
                     && m_LastNativeTrailCount == ps.m_TrailList.Count
-                    && m_LastNativeTrailTime == ps.m_TrailTime
+                    && m_LastNativeTrailTimeBits == trailTimeBits
                     && m_LastNativeStreamsCount == (streams != null ? streams.Count : 0)
-                    && m_LastNativeToWorld.Equals(toWorld)
-                    && m_LastNativeEmitterScale == emitterScale
+                    && View.SameMatrixBits(in m_LastNativeToWorld, in toWorld)
+                    && View.SameVector3Bits(in m_LastNativeEmitterScale, in emitterScale)
                     && m_LastNativeView.ExactEquals(in view))
                 {
                     if (!m_LastNativeBuilt) return false;
@@ -729,9 +759,11 @@ namespace UnityEngine
                 m_LastNativeBufferId = bufferId;
                 m_LastNativeMeshHandle = candidateHandle;
                 m_LastNativeStateVersion = ps.m_ParticleStateVersion;
+                m_LastNativeSettingsVersion = r.m_SettingsVersion;
+                m_LastNativeTransformVersion = transformVersion;
                 m_LastNativeParticleCount = ps.m_Count;
                 m_LastNativeTrailCount = ps.m_TrailList.Count;
-                m_LastNativeTrailTime = ps.m_TrailTime;
+                m_LastNativeTrailTimeBits = trailTimeBits;
                 m_LastNativeStreamsCount = streams != null ? streams.Count : 0;
                 m_LastNativeToWorld = toWorld;
                 m_LastNativeEmitterScale = emitterScale;
@@ -781,6 +813,7 @@ namespace UnityEngine
                 out Mesh streamingMesh,
                 out bool built)
             {
+                m_LastNativeRenderEpoch = 0;
                 streamingMesh = null;
                 built = false;
                 if (!ParticleMeshNative.Enabled) return false;

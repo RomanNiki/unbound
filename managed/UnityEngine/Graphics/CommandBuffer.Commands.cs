@@ -471,6 +471,7 @@ namespace UnityEngine.Rendering
                     if (camera == null) return;
                     using var ctxScope = Unbound.Runtime.FrameBuilder.RentContext(camera);
                     using var itemsScope = Unbound.Runtime.FrameBuilder.RentDrawItems(out var items);
+                    Unbound.Runtime.FrameBuilder.s_CameraRenderEpoch++;
                     using (Unbound.Runtime.FrameBuilder.SuspendListFilter())
                         renderer.CollectDraws(ctxScope.Context, items);
                     ulong handle = material.Sync(profileDraw: false);

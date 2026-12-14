@@ -86,7 +86,9 @@ namespace UnityEngine
             }
         }
 
-        public ParticleSystemRenderSpace alignment { get => m_RenderAlignment; set => m_RenderAlignment = value; }
+        internal int m_SettingsVersion;
+
+        public ParticleSystemRenderSpace alignment { get => m_RenderAlignment; set { m_RenderAlignment = value; m_SettingsVersion++; } }
         /// <summary>Mesh mode needs the particles' axes of rotation: a system switched to it turns
         /// the particles it already holds about up (6000.0.71f1, tests/projects/particlerender
         /// bake/mesh against meshrot/*); setting Mesh again changes nothing.</summary>
@@ -97,28 +99,29 @@ namespace UnityEngine
             {
                 bool switched = value == ParticleSystemRenderMode.Mesh && m_RenderMode != ParticleSystemRenderMode.Mesh;
                 m_RenderMode = value;
+                m_SettingsVersion++;
                 if (switched) System?.MaterializeAxisOfRotation();
             }
         }
 
-        public ParticleSystemMeshDistribution meshDistribution { get => m_MeshDistribution; set => m_MeshDistribution = value; }
-        public ParticleSystemSortMode sortMode { get => m_SortMode; set => m_SortMode = value; }
-        public float lengthScale { get => m_LengthScale; set => m_LengthScale = value; }
-        public float velocityScale { get => m_VelocityScale; set => m_VelocityScale = value; }
-        public float cameraVelocityScale { get => m_CameraVelocityScale; set => m_CameraVelocityScale = value; }
-        public float normalDirection { get => m_NormalDirection; set => m_NormalDirection = value; }
+        public ParticleSystemMeshDistribution meshDistribution { get => m_MeshDistribution; set { m_MeshDistribution = value; m_SettingsVersion++; } }
+        public ParticleSystemSortMode sortMode { get => m_SortMode; set { m_SortMode = value; m_SettingsVersion++; } }
+        public float lengthScale { get => m_LengthScale; set { m_LengthScale = value; m_SettingsVersion++; } }
+        public float velocityScale { get => m_VelocityScale; set { m_VelocityScale = value; m_SettingsVersion++; } }
+        public float cameraVelocityScale { get => m_CameraVelocityScale; set { m_CameraVelocityScale = value; m_SettingsVersion++; } }
+        public float normalDirection { get => m_NormalDirection; set { m_NormalDirection = value; m_SettingsVersion++; } }
         public float shadowBias { get => m_ShadowBias; set => m_ShadowBias = value; }
         public float sortingFudge { get => m_SortingFudge; set => m_SortingFudge = value; }
-        public float minParticleSize { get => m_MinParticleSize; set => m_MinParticleSize = value; }
-        public float maxParticleSize { get => m_MaxParticleSize; set => m_MaxParticleSize = value; }
-        public Vector3 pivot { get => m_Pivot; set => m_Pivot = value; }
-        public Vector3 flip { get => m_Flip; set => m_Flip = value; }
+        public float minParticleSize { get => m_MinParticleSize; set { m_MinParticleSize = value; m_SettingsVersion++; } }
+        public float maxParticleSize { get => m_MaxParticleSize; set { m_MaxParticleSize = value; m_SettingsVersion++; } }
+        public Vector3 pivot { get => m_Pivot; set { m_Pivot = value; m_SettingsVersion++; } }
+        public Vector3 flip { get => m_Flip; set { m_Flip = value; m_SettingsVersion++; } }
         public SpriteMaskInteraction maskInteraction { get => m_MaskInteraction; set => m_MaskInteraction = value; }
         internal override SpriteMaskInteraction MaskInteraction => m_MaskInteraction;
         public bool enableGPUInstancing { get => m_EnableGPUInstancing; set => m_EnableGPUInstancing = value; }
-        public bool allowRoll { get => m_AllowRoll; set => m_AllowRoll = value; }
-        public bool freeformStretching { get => m_FreeformStretching; set => m_FreeformStretching = value; }
-        public bool rotateWithStretchDirection { get => m_RotateWithStretchDirection; set => m_RotateWithStretchDirection = value; }
+        public bool allowRoll { get => m_AllowRoll; set { m_AllowRoll = value; m_SettingsVersion++; } }
+        public bool freeformStretching { get => m_FreeformStretching; set { m_FreeformStretching = value; m_SettingsVersion++; } }
+        public bool rotateWithStretchDirection { get => m_RotateWithStretchDirection; set { m_RotateWithStretchDirection = value; m_SettingsVersion++; } }
 
         public Material trailMaterial
         {
@@ -142,6 +145,7 @@ namespace UnityEngine
             {
                 if (m_Meshes.Count == 0) m_Meshes.Add(value);
                 else m_Meshes[0] = value;
+                m_SettingsVersion++;
             }
         }
 
@@ -174,6 +178,7 @@ namespace UnityEngine
         public void SetMeshes(Mesh[] meshes, int size)
         {
             m_Meshes.Clear();
+            m_SettingsVersion++;
             if (meshes == null) return;
             for (int i = 0; i < size && i < meshes.Length; i++) m_Meshes.Add(meshes[i]);
         }
@@ -191,6 +196,7 @@ namespace UnityEngine
         public void SetMeshWeightings(float[] weightings, int size)
         {
             m_MeshWeightings.Clear();
+            m_SettingsVersion++;
             if (weightings == null) return;
             for (int i = 0; i < size && i < weightings.Length; i++) m_MeshWeightings.Add(weightings[i]);
         }
@@ -202,6 +208,7 @@ namespace UnityEngine
             m_VertexStreams.Clear();
             if (streams != null) m_VertexStreams.AddRange(streams);
             m_CustomVertexStreams = true;
+            m_SettingsVersion++;
         }
 
         public void GetActiveVertexStreams(List<ParticleSystemVertexStream> streams)
@@ -216,6 +223,7 @@ namespace UnityEngine
             m_CustomTrailStreams = true;
             m_TrailVertexStreams.Clear();
             if (streams != null) m_TrailVertexStreams.AddRange(streams);
+            m_SettingsVersion++;
         }
 
         public void GetActiveTrailVertexStreams(List<ParticleSystemVertexStream> streams)
@@ -1101,10 +1109,28 @@ namespace UnityEngine
                 };
             }
 
+            internal static bool SameFloatBits(float a, float b) =>
+                BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
+
+            internal static bool SameVector3Bits(in Vector3 a, in Vector3 b) =>
+                SameFloatBits(a.x, b.x) && SameFloatBits(a.y, b.y) && SameFloatBits(a.z, b.z);
+
+            internal static bool SameMatrixBits(in Matrix4x4 a, in Matrix4x4 b) =>
+                SameFloatBits(a.m00, b.m00) && SameFloatBits(a.m01, b.m01) && SameFloatBits(a.m02, b.m02) && SameFloatBits(a.m03, b.m03)
+                && SameFloatBits(a.m10, b.m10) && SameFloatBits(a.m11, b.m11) && SameFloatBits(a.m12, b.m12) && SameFloatBits(a.m13, b.m13)
+                && SameFloatBits(a.m20, b.m20) && SameFloatBits(a.m21, b.m21) && SameFloatBits(a.m22, b.m22) && SameFloatBits(a.m23, b.m23)
+                && SameFloatBits(a.m30, b.m30) && SameFloatBits(a.m31, b.m31) && SameFloatBits(a.m32, b.m32) && SameFloatBits(a.m33, b.m33);
+
             internal bool ExactEquals(in View other) =>
-                Position == other.Position && Right == other.Right && Up == other.Up && Forward == other.Forward
-                && Orthographic == other.Orthographic && OrthographicSize == other.OrthographicSize
-                && TanHalfFov == other.TanHalfFov && Velocity == other.Velocity && Aspect == other.Aspect;
+                SameVector3Bits(in Position, in other.Position)
+                && SameVector3Bits(in Right, in other.Right)
+                && SameVector3Bits(in Up, in other.Up)
+                && SameVector3Bits(in Forward, in other.Forward)
+                && Orthographic == other.Orthographic
+                && SameFloatBits(OrthographicSize, other.OrthographicSize)
+                && SameFloatBits(TanHalfFov, other.TanHalfFov)
+                && SameVector3Bits(in Velocity, in other.Velocity)
+                && SameFloatBits(Aspect, other.Aspect);
         }
 
         /// <summary>Builds the particles' vertices for one view, reusing its buffers.</summary>

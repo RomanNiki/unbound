@@ -386,6 +386,7 @@ namespace UnityEngine
                 int lod = EffectiveLOD;
                 bool nullCacheValid = m_PassInfo == null
                     && Unbound.Runtime.ShaderPassInfo.s_CallForTests == null
+                    && Unbound.Runtime.Native.CallOverride == null
                     && Unbound.Runtime.Native.IsReady
                     && m_PassInfoCacheCount == Unbound.Runtime.ShaderPassInfo.s_CacheCount;
                 if (m_PassInfoGeneration != Unbound.Runtime.ShaderPassInfo.s_Generation || lod != m_PassInfoLod

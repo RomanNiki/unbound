@@ -1133,6 +1133,7 @@ namespace UnityEngine
             var data = EnsureCustom((int)streamIndex);
             int n = Math.Min(customData.Count, m_Count);
             for (int i = 0; i < n; i++) data[i] = customData[i];
+            BumpParticleStateVersion();
         }
 
         public int GetCustomParticleData(List<Vector4> customData, ParticleSystemCustomData streamIndex)
