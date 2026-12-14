@@ -15,31 +15,9 @@ pub const VERTEX_STREAM_EXTRA: u8 = 1 << 4;
 pub const VERTEX_STREAM_BASE_ALL: u8 =
     VERTEX_STREAM_POS | VERTEX_STREAM_UV0 | VERTEX_STREAM_NT | VERTEX_STREAM_CUV;
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct PositionVertex {
-    pub position: [f32; 3],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct Uv0Vertex {
-    pub uv0: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct NormalTangentVertex {
-    pub normal: [f32; 3],
-    pub tangent: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ColorUv123Vertex {
-    pub color: [f32; 4],
-    pub uv123: [[f32; 4]; 3],
-}
+pub use crate::protocol::{
+    ColorUv123Vertex, ExtraVertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
+};
 
 pub const POS_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
     0 => Float32x3,
@@ -90,34 +68,6 @@ pub fn color_uv123_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-/// Byte offsets of the 4 SoA attribute sections inside one mesh vertex buffer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VertexSections {
-    pub vertices: u32,
-    pub uv0_offset: u64,
-    pub nt_offset: u64,
-    pub cuv_offset: u64,
-    pub total_bytes: u64,
-}
-
-impl VertexSections {
-    pub fn of(vertices: u32) -> Self {
-        let n = u64::from(vertices);
-        let uv0_offset = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
-        let nt_offset = (uv0_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
-        let cuv_offset =
-            (nt_offset + n * size_of::<NormalTangentVertex>() as u64).next_multiple_of(16);
-        let total_bytes = (cuv_offset + n * size_of::<ColorUv123Vertex>() as u64).max(16);
-        Self {
-            vertices,
-            uv0_offset,
-            nt_offset,
-            cuv_offset,
-            total_bytes,
-        }
-    }
-}
-
 /// The one vertex layout every mesh is uploaded with (`VertexIn` in unity.wgsl).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -126,14 +76,6 @@ pub struct Vertex {
     pub normal: [f32; 3],
     pub tangent: [f32; 4],
     pub color: [f32; 4],
-    pub uv: [[f32; 4]; 4],
-}
-
-/// The texture coordinate channels 4..7 (`TEXCOORD4..7`), in a second vertex buffer that only
-/// meshes with them have (UI Toolkit's vertices use all eight channels).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub struct ExtraVertex {
     pub uv: [[f32; 4]; 4],
 }
 
@@ -256,30 +198,45 @@ pub fn build_mesh_soa(
 ) -> (VertexSections, Vec<u32>, Vec<SubMesh>) {
     let n = mesh.positions.len();
     let sections = VertexSections::of(n as u32);
-    out_bytes.clear();
-    out_bytes.resize(sections.total_bytes as usize, 0);
+    let total = sections.total_bytes as usize;
+    if out_bytes.len() < total {
+        out_bytes.resize(total, 0);
+    } else {
+        out_bytes.truncate(total);
+    }
 
     let sources: [Option<usize>; 4] =
         std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
 
-    if n > 0 {
+    if n == 0 {
+        out_bytes.fill(0);
+    } else {
         // Section 0: Position (12 B/vert)
         let pos_bytes = n * size_of::<PositionVertex>();
         write_positions_section(&mesh.positions, &mut out_bytes[..pos_bytes]);
+        let uv0_start = sections.uv0_offset as usize;
+        out_bytes[pos_bytes..uv0_start].fill(0);
 
         // Section 1: UV0 (16 B/vert)
+        let nt_start = sections.nt_offset as usize;
         if let Some(src_ch) = sources[0] {
-            let uv0_start = sections.uv0_offset as usize;
+            let src = &mesh.uv[src_ch];
             let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
             let uv0_dst: &mut [Uv0Vertex] =
                 bytemuck::cast_slice_mut(&mut out_bytes[uv0_start..uv0_end]);
-            for (dst, u) in uv0_dst.iter_mut().zip(&mesh.uv[src_ch]) {
+            let copy_n = src.len().min(n);
+            for (dst, u) in uv0_dst[..copy_n].iter_mut().zip(&src[..copy_n]) {
                 dst.uv0 = [u.x, u.y, u.z, u.w];
             }
+            if copy_n < n {
+                uv0_dst[copy_n..].fill(Uv0Vertex { uv0: [0.0; 4] });
+            }
+            out_bytes[uv0_end..nt_start].fill(0);
+        } else {
+            out_bytes[uv0_start..nt_start].fill(0);
         }
 
         // Section 2: Normal + Tangent (28 B/vert)
-        let nt_start = sections.nt_offset as usize;
         let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
         write_normal_tangent_section(
             n,
@@ -287,9 +244,10 @@ pub fn build_mesh_soa(
             &mesh.tangents,
             &mut out_bytes[nt_start..nt_end],
         );
+        let cuv_start = sections.cuv_offset as usize;
+        out_bytes[nt_end..cuv_start].fill(0);
 
         // Section 3: Color + UV1..3 (64 B/vert)
-        let cuv_start = sections.cuv_offset as usize;
         let cuv_end = cuv_start + n * size_of::<ColorUv123Vertex>();
         let cuv_dst: &mut [ColorUv123Vertex] =
             bytemuck::cast_slice_mut(&mut out_bytes[cuv_start..cuv_end]);
@@ -301,6 +259,11 @@ pub fn build_mesh_soa(
                 uv123: [[0.0; 4]; 3],
             };
             cuv_dst.fill(default_v);
+        } else if has_colors && !any_uv123 && mesh.colors.len() >= n {
+            for (dst, c) in cuv_dst.iter_mut().zip(&mesh.colors) {
+                dst.color = [c.x, c.y, c.z, c.w];
+                dst.uv123 = [[0.0; 4]; 3];
+            }
         } else {
             for (i, dst) in cuv_dst.iter_mut().enumerate() {
                 dst.color = mesh
@@ -308,12 +271,13 @@ pub fn build_mesh_soa(
                     .get(i)
                     .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
                 for (k, out) in dst.uv123.iter_mut().enumerate() {
-                    if let Some(v) = sources[k + 1].and_then(|source| mesh.uv[source].get(i)) {
-                        *out = [v.x, v.y, v.z, v.w];
-                    }
+                    *out = sources[k + 1]
+                        .and_then(|source| mesh.uv[source].get(i))
+                        .map_or([0.0; 4], |v| [v.x, v.y, v.z, v.w]);
                 }
             }
         }
+        out_bytes[cuv_end..total].fill(0);
     }
 
     let (indices, submeshes) = build_mesh_indices(mesh);
@@ -4866,6 +4830,176 @@ mod tests {
         assert_eq!(cuv[0].uv123[0], [0.1, 0.2, 0.3, 0.4]);
         assert_eq!(cuv[0].uv123[1], [2.0, 2.1, 2.2, 2.3]);
         assert_eq!(cuv[0].uv123[2], [2.0, 2.1, 2.2, 2.3]);
+    }
+
+    #[test]
+    fn pack_particle_mesh_soa_matches_build_mesh_soa_byte_for_byte_and_dirty_scratch() {
+        use super::{build_extra, build_mesh_soa};
+        use crate::protocol::{SubMeshPacket, Vector3, Vector4, owned};
+
+        const INV_255: f32 = 1.0 / 255.0;
+        let positions = [[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
+        let normals = [[0.0_f32, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let tangents = [
+            [1.0_f32, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let colors_u8 = [[255u8, 128, 64, 255], [0, 255, 0, 128], [10, 20, 30, 40]];
+        let uv0 = [
+            [0.1_f32, 0.2, 0.3, 0.4],
+            [0.5, 0.6, 0.7, 0.8],
+            [0.9, 1.0, 1.1, 1.2],
+        ];
+        let uv2 = [
+            [2.0_f32, 2.1, 2.2, 2.3],
+            [3.0, 3.1, 3.2, 3.3],
+            [4.0, 4.1, 4.2, 4.3],
+        ];
+        let uv5 = [
+            [5.0_f32, 5.1, 5.2, 5.3],
+            [6.0, 6.1, 6.2, 6.3],
+            [7.0, 7.1, 7.2, 7.3],
+        ];
+        let indices = [0i32, 1, 2];
+
+        for &(with_normals, with_tangents, with_colors, with_uv2, with_uv5) in &[
+            (true, true, true, false, false),
+            (true, false, true, false, false),
+            (false, false, false, false, false),
+            (true, true, true, true, true),
+        ] {
+            let mut uv_owned: [Vec<Vector4>; 8] = Default::default();
+            uv_owned[0] = uv0
+                .iter()
+                .map(|u| Vector4 {
+                    x: u[0],
+                    y: u[1],
+                    z: u[2],
+                    w: u[3],
+                })
+                .collect();
+            if with_uv2 {
+                uv_owned[2] = uv2
+                    .iter()
+                    .map(|u| Vector4 {
+                        x: u[0],
+                        y: u[1],
+                        z: u[2],
+                        w: u[3],
+                    })
+                    .collect();
+            }
+            if with_uv5 {
+                uv_owned[5] = uv5
+                    .iter()
+                    .map(|u| Vector4 {
+                        x: u[0],
+                        y: u[1],
+                        z: u[2],
+                        w: u[3],
+                    })
+                    .collect();
+            }
+            let mesh = owned::Mesh {
+                positions: positions
+                    .iter()
+                    .map(|p| Vector3 {
+                        x: p[0],
+                        y: p[1],
+                        z: p[2],
+                    })
+                    .collect(),
+                normals: if with_normals {
+                    normals
+                        .iter()
+                        .map(|n| Vector3 {
+                            x: n[0],
+                            y: n[1],
+                            z: n[2],
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                tangents: if with_tangents {
+                    tangents
+                        .iter()
+                        .map(|t| Vector4 {
+                            x: t[0],
+                            y: t[1],
+                            z: t[2],
+                            w: t[3],
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                colors: if with_colors {
+                    colors_u8
+                        .iter()
+                        .map(|c| Vector4 {
+                            x: c[0] as f32 * INV_255,
+                            y: c[1] as f32 * INV_255,
+                            z: c[2] as f32 * INV_255,
+                            w: c[3] as f32 * INV_255,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                uv: uv_owned,
+                indices: indices.iter().map(|&i| i as u32).collect(),
+                submeshes: vec![SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            };
+
+            // Verify dirty reused scratch buffer produces exact same bytes as fresh buffer.
+            let mut dirty_buf = vec![0xAAu8; 4096];
+            let (sec_ref, idx_ref, _) = build_mesh_soa(&mesh, &mut dirty_buf);
+            let extra_ref = build_extra(&mesh);
+
+            let empty: &[[f32; 4]] = &[];
+            let uvs: [&[[f32; 4]]; 8] = [
+                &uv0,
+                empty,
+                if with_uv2 { &uv2 } else { empty },
+                empty,
+                empty,
+                if with_uv5 { &uv5 } else { empty },
+                empty,
+                empty,
+            ];
+            let mut prepacked = owned::pack_particle_mesh_soa(
+                &positions,
+                if with_normals { &normals } else { &[] },
+                if with_tangents { &tangents } else { &[] },
+                if with_colors { &colors_u8 } else { &[] },
+                uvs,
+                &indices,
+                indices.len(),
+            );
+            assert_eq!(prepacked.sections, sec_ref);
+            assert_eq!(prepacked.vertex_bytes, dirty_buf);
+            assert_eq!(prepacked.indices, idx_ref);
+            assert!(!prepacked.all_positions_zero);
+            match (&prepacked.extra_vertices, &extra_ref) {
+                (None, None) => {}
+                (Some(a), Some(b)) => assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(a),
+                    bytemuck::cast_slice::<_, u8>(b)
+                ),
+                _ => panic!("extra_vertices presence mismatch"),
+            }
+            // Poison and recycle pooled buffers so subsequent iterations exercise dirty-pool reuse.
+            prepacked.vertex_bytes.fill(0x55);
+            prepacked.indices.fill(0xDEAD_BEEF);
+            owned::recycle_prepacked_mesh(prepacked);
+        }
     }
 
     #[test]

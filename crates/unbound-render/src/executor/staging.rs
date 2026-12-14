@@ -16,7 +16,7 @@ const HIGH_WATER_CHUNK_BYTES: u64 = 1024 * 1024;
 const IDLE_CHUNK_FRAMES: u64 = 16;
 /// Maximum number of free staging chunks retained in the pool to bound steady-state VRAM/RSS
 /// while covering multi-frame in-flight uniform + upload staging across asynchronous GPU frames.
-const MAX_RETAINED_CHUNKS: usize = 12;
+const MAX_RETAINED_CHUNKS: usize = 24;
 
 /// Smooth GPU buffer sizing: power-of-two up to 1 MiB, then 1 MiB steps with ~6.25% headroom so
 /// multi-megabyte uniform/staging buffers avoid 2x power-of-two VRAM bloat while preventing
