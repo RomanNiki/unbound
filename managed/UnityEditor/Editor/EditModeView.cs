@@ -270,7 +270,8 @@ namespace Unbound.Editor
                     s_Is2DMode,
                     CurrentDrawCameraMode());
             }
-            float viewSize = cam.orthographic ? cam.orthographicSize : Mathf.Max(0.25f, s_PivotDistance * 0.5f);
+            float halfFovRad = Mathf.Clamp(cam.fieldOfView, 5f, 170f) * 0.5f * Mathf.Deg2Rad;
+            float viewSize = cam.orthographic ? cam.orthographicSize : Mathf.Max(0.25f, s_PivotDistance * Mathf.Sin(halfFovRad));
             s_SceneView.SyncBackingCameraAndTransform(cam, s_Pivot, cam.transform.rotation, viewSize, cam.orthographic);
             return s_SceneView;
         }
@@ -1242,15 +1243,15 @@ namespace Unbound.Editor
             bool prevEdit = s_RenderingEditCamera;
             SceneView prevDrawingSv = null;
             bool pushedDrawingSv = false;
-            if (isEditorCam)
-            {
-                var backingSv = SyncBackingSceneView(s_CaptureCameras[0]);
-                prevDrawingSv = SceneView.SetCurrentDrawingSceneView(backingSv);
-                pushedDrawingSv = true;
-                s_RenderingEditCamera = true;
-            }
             try
             {
+                if (isEditorCam)
+                {
+                    var backingSv = SyncBackingSceneView(s_CaptureCameras[0]);
+                    prevDrawingSv = SceneView.SetCurrentDrawingSceneView(backingSv);
+                    pushedDrawingSv = true;
+                    s_RenderingEditCamera = true;
+                }
                 FrameBuilder.RenderCamerasToTarget(s_CaptureCameras, rt, drawOverlayCanvases);
                 var rgba = Native.ReadPixels(rt.EnsureCreated(), 0, 0, width, height, false);
                 if (rgba == null || rgba.Length != width * height * 4)

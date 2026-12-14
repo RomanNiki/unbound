@@ -144,7 +144,7 @@ namespace UnityEditor
             }
             EnsureAnimFields();
             m_SceneViewState ??= new SceneViewState();
-            if (m_2DMode || EditorSettings.defaultBehaviorMode == EditorBehaviorMode.Mode2D)
+            if (s_PendingExternalCamera == null && (m_2DMode || EditorSettings.defaultBehaviorMode == EditorBehaviorMode.Mode2D))
             {
                 m_LastSceneViewRotation = kDefaultRotation;
                 m_LastSceneViewOrtho = false;

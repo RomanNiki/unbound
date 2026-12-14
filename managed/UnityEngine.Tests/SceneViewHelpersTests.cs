@@ -877,6 +877,8 @@ namespace UnityEngine.Tests
             bool prevPost = EditModeView.ShowPostProcessing;
             bool prevLighting = EditModeView.SceneLighting;
             bool prev2D = EditModeView.Is2DMode;
+            var prevBehaviorMode = EditorSettings.defaultBehaviorMode;
+            var prevTool = Tools.current;
             EditModeView.DisposeBackingSceneView();
             try
             {
@@ -888,6 +890,11 @@ namespace UnityEngine.Tests
                 Assert.False(HasPostProcessingEnabledForSceneCamera(cam));
                 Assert.False(HasFogEnabledForSceneCamera(cam));
 
+                // In 2D default projects, lazily creating the backing SceneView must NOT mutate
+                // Tools.current (e.g. from Tool.Move to Tool.Rect).
+                EditorSettings.defaultBehaviorMode = EditorBehaviorMode.Mode2D;
+                Tools.current = Tool.Move;
+
                 // Syncing registers a backing SceneView bound to EditModeView's camera with
                 // default FX enabled (post-processing, fog, skybox) and Textured draw mode.
                 EditModeView.ShadingMode = 0;
@@ -896,6 +903,7 @@ namespace UnityEngine.Tests
                 EditModeView.SceneLighting = true;
                 var sv = EditModeView.SyncBackingSceneView(cam);
                 Assert.NotNull(sv);
+                Assert.Equal(Tool.Move, Tools.current);
                 Assert.Same(cam, sv.camera);
                 Assert.True(SceneView.sceneViews.Contains(sv));
                 Assert.True(HasPostProcessingEnabledForSceneCamera(cam));
@@ -903,6 +911,23 @@ namespace UnityEngine.Tests
                 Assert.True(sv.sceneViewState.skyboxEnabled);
                 Assert.Equal(DrawCameraMode.Textured, sv.cameraMode.drawMode);
                 Assert.True(sv.sceneLighting);
+
+                // Domain reload cleanup (EditStartupDomainReload.ClearDomainState) disposes the
+                // backing SceneView so instance event subscribers cannot pin an unloaded ALC,
+                // while keeping EditModeView's camera alive for clean recreation on next sync.
+                int lightingCallbacks = 0;
+                sv.sceneLightingChanged += _ => lightingCallbacks++;
+                EditStartupDomainReload.ClearDomainState(null);
+                Assert.Null(EditModeView.BackingSceneView);
+                Assert.False(SceneView.sceneViews.Contains(sv));
+                Assert.False(cam.m_Destroyed);
+                sv = EditModeView.SyncBackingSceneView(cam);
+                Assert.NotNull(sv);
+                Assert.Same(cam, sv.camera);
+                Assert.True(HasPostProcessingEnabledForSceneCamera(cam));
+                sv.sceneLighting = false;
+                Assert.Equal(0, lightingCallbacks);
+                sv.sceneLighting = true;
 
                 // Wireframe shading mode must disable post-processing (matches CoreUtils.ArePostProcessesEnabled).
                 EditModeView.ShadingMode = 1;
@@ -959,6 +984,8 @@ namespace UnityEngine.Tests
                 EditModeView.ShowPostProcessing = prevPost;
                 EditModeView.SceneLighting = prevLighting;
                 EditModeView.Is2DMode = prev2D;
+                EditorSettings.defaultBehaviorMode = prevBehaviorMode;
+                Tools.current = prevTool;
             }
         }
     }

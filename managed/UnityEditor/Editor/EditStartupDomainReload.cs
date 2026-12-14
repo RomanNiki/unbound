@@ -511,6 +511,7 @@ namespace UnityEditor
             EditorWindow.ClearDomainState(oldContext);
             InspectorWindow.ClearDomainState();
             ActiveEditorTracker.ClearDomainState();
+            Unbound.Editor.EditModeView.DisposeBackingSceneView();
             SceneView.ClearDomainState();
             SceneViewGrid.ResetDomainState();
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
