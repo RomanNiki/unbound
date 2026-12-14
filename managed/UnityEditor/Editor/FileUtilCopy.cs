@@ -266,12 +266,61 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(project)) project = Directory.GetCurrentDirectory();
             if (OperatingSystem.IsWindows())
             {
-                project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)).Replace('\\', '/') + "/";
+                string fullProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)).Replace('\\', '/');
+                string projectPrefix = fullProject + "/";
                 string normalized = path.Replace('\\', '/');
-                return normalized.StartsWith(project, StringComparison.OrdinalIgnoreCase) ? normalized.Substring(project.Length) : "";
+                if (normalized.StartsWith(projectPrefix, StringComparison.OrdinalIgnoreCase))
+                    return normalized.Substring(projectPrefix.Length);
+                return GetProjectRelativeViaSymlink(normalized, fullProject, StringComparison.OrdinalIgnoreCase);
             }
-            project = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)) + "/";
-            return path.StartsWith(project, StringComparison.Ordinal) ? path.Substring(project.Length) : "";
+            string unixProject = Path.TrimEndingDirectorySeparator(Path.GetFullPath(project));
+            string unixPrefix = unixProject + "/";
+            if (path.StartsWith(unixPrefix, StringComparison.Ordinal))
+                return path.Substring(unixPrefix.Length);
+            return GetProjectRelativeViaSymlink(path, unixProject, StringComparison.Ordinal);
+        }
+
+        /// <summary>Fallback when either the project root or an ancestor of <paramref name="path"/>
+        /// passes through a symlink (such as macOS <c>/tmp</c> -&gt; <c>/private/tmp</c>): resolves
+        /// only ancestor directories up to the project root so links inside <c>ProjectView</c>
+        /// (such as <c>Assets</c> or <c>Packages/&lt;name&gt;</c>) are never followed and the
+        /// returned tail keeps its original spelling.</summary>
+        static string GetProjectRelativeViaSymlink(string path, string project, StringComparison comparison)
+        {
+            if (!Path.IsPathRooted(path)) return "";
+            string physicalProject;
+            try { physicalProject = Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(project)).Replace('\\', '/'); }
+            catch (Exception) { return ""; }
+            string physicalPrefix = physicalProject + "/";
+            if (path.StartsWith(physicalPrefix, comparison))
+                return path.Substring(physicalPrefix.Length);
+
+            // Walk slash-delimited prefixes of `path` (without collapsing `..` in the tail) to see
+            // if a symlinked ancestor prefix resolves to `physicalProject`.
+            int search = 1;
+            while (search < path.Length)
+            {
+                int slash = path.IndexOf('/', search);
+                if (slash < 0) break;
+                int segLen = slash - search;
+                if ((segLen == 1 && path[search] == '.')
+                    || (segLen == 2 && path[search] == '.' && path[search + 1] == '.'))
+                    break;
+                string prefix = path.Substring(0, slash);
+                if (!Directory.Exists(prefix)) break;
+                try
+                {
+                    string resolved = Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(prefix)).Replace('\\', '/');
+                    if (string.Equals(resolved, physicalProject, comparison))
+                        return path.Substring(slash + 1);
+                }
+                catch (Exception)
+                {
+                    break;
+                }
+                search = slash + 1;
+            }
+            return "";
         }
 
         // The start of a path's last component: slashes separate, backslashes are name characters.

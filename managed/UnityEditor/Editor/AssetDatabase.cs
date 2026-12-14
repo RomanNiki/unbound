@@ -1733,13 +1733,29 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(disk) || !System.IO.File.Exists(disk)) return;
             string root = System.IO.Path.GetFullPath(ProjectInfo.ProjectPath);
             if (!root.EndsWith(System.IO.Path.DirectorySeparatorChar)) root += System.IO.Path.DirectorySeparatorChar;
+            string physicalRoot = null;
+            try
+            {
+                string resolved = ConsoleLogPath.Resolve(ProjectInfo.ProjectPath);
+                if (!string.IsNullOrEmpty(resolved))
+                {
+                    if (!resolved.EndsWith(System.IO.Path.DirectorySeparatorChar)) resolved += System.IO.Path.DirectorySeparatorChar;
+                    if (!string.Equals(resolved, root, StringComparison.OrdinalIgnoreCase)) physicalRoot = resolved;
+                }
+            }
+            catch (Exception) { }
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { System.IO.Path.GetFullPath(disk) };
             try
             {
                 AppendShaderIncludes(disk, visited, _ => { }, full =>
                 {
-                    if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return;
-                    string rel = full.Substring(root.Length).Replace('\\', '/');
+                    string rel;
+                    if (full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                        rel = full.Substring(root.Length).Replace('\\', '/');
+                    else if (physicalRoot != null && full.StartsWith(physicalRoot, StringComparison.OrdinalIgnoreCase))
+                        rel = full.Substring(physicalRoot.Length).Replace('\\', '/');
+                    else
+                        return;
                     if (!string.IsNullOrEmpty(AssetPathToGUID(rel, AssetPathToGUIDOptions.OnlyExistingAssets)))
                         results.Add(rel);
                 });

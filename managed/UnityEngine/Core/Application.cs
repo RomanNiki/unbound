@@ -451,13 +451,33 @@ namespace UnityEngine
             return !string.IsNullOrEmpty(projectRoot);
         }
 
+        internal static bool SameDirectoryPath(string a, string b)
+        {
+            if (string.Equals(a, b, StringComparison.Ordinal)) return true;
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            string ta = Path.TrimEndingDirectorySeparator(a);
+            string tb = Path.TrimEndingDirectorySeparator(b);
+            if (string.Equals(ta, tb, StringComparison.Ordinal)) return true;
+            try
+            {
+                return string.Equals(
+                    Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(ta)),
+                    Path.TrimEndingDirectorySeparator(ConsoleLogPath.Resolve(tb)),
+                    StringComparison.Ordinal);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
         /// <summary>Unbound's directory for a project path, the one place that names it: what
         /// the host resolved for the running project; without a host, or for another path,
         /// the default place (the path is the project's root, or its view, which is in that
         /// directory).</summary>
         internal static string UnboundDirectory(string projectPath)
         {
-            if (UnboundDirectoryPath.Length > 0 && projectPath == ProjectPath) return UnboundDirectoryPath;
+            if (UnboundDirectoryPath.Length > 0 && SameDirectoryPath(projectPath, ProjectPath)) return UnboundDirectoryPath;
             string trimmed = Path.TrimEndingDirectorySeparator(projectPath ?? "");
             string parent = Path.GetDirectoryName(trimmed);
             if (parent != null && Path.GetFileName(trimmed) == ViewFolder && IsDefaultUnboundDirectory(parent)) return parent;

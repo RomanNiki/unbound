@@ -372,5 +372,67 @@ namespace UnityEngine.Tests
                 ProjectInfo.ProjectPath = previousProject;
             }
         }
+
+        [Fact]
+        public void SymlinkedProjectViewAndProjectDataPathsAgreeOnRelativeAndUnboundLookups()
+        {
+            if (OperatingSystem.IsWindows()) return;
+            string realBase = At("real");
+            string realProject = Path.Combine(realBase, "project");
+            string realData = Path.Combine(realBase, "pdata");
+            string realView = Path.Combine(realData, "ProjectView");
+            Directory.CreateDirectory(Path.Combine(realProject, "Assets"));
+            Directory.CreateDirectory(Path.Combine(realView, "Packages"));
+            Directory.CreateSymbolicLink(Path.Combine(realView, "Assets"), Path.Combine(realProject, "Assets"));
+            string externalPkg = Path.Combine(realBase, "pkg-ext");
+            Directory.CreateDirectory(Path.Combine(externalPkg, "Editor"));
+            Directory.CreateSymbolicLink(Path.Combine(realView, "Packages", "com.test.pkg"), externalPkg);
+
+            string linkBase = At("link");
+            Directory.CreateSymbolicLink(linkBase, realBase);
+            string linkData = Path.Combine(linkBase, "pdata");
+            string linkView = Path.Combine(linkData, "ProjectView");
+
+            string prevProject = ProjectInfo.ProjectPath;
+            string prevRoot = ProjectInfo.ProjectRootPath;
+            string prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            try
+            {
+                // Case 1: ProjectPath uses symlink spelling, query path uses canonical physical spelling
+                // (mirrors macOS `/tmp/.../ProjectView` vs `getcwd()` `/private/tmp/.../ProjectView`).
+                ProjectInfo.ProjectPath = linkView;
+                ProjectInfo.ProjectRootPath = realProject;
+                ProjectInfo.UnboundDirectoryPath = realData;
+
+                string physicalView = Unbound.Runtime.ConsoleLogPath.Resolve(realView);
+                Assert.Equal(
+                    "Packages/com.test.pkg/Editor",
+                    FileUtil.GetProjectRelativePath(physicalView + "/Packages/com.test.pkg/Editor"));
+                Assert.Equal(
+                    "Assets/a.txt",
+                    FileUtil.GetProjectRelativePath(physicalView + "/Assets/a.txt"));
+                Assert.Equal(realData, ProjectInfo.UnboundDirectory(physicalView));
+                Assert.Equal(realData, ProjectInfo.UnboundDirectory(linkView));
+
+                // Case 2: ProjectPath uses canonical physical spelling, query path uses symlink spelling.
+                ProjectInfo.ProjectPath = physicalView;
+                Assert.Equal(
+                    "Packages/com.test.pkg/Editor",
+                    FileUtil.GetProjectRelativePath(linkView + "/Packages/com.test.pkg/Editor"));
+                Assert.Equal(
+                    "Assets/../ProjectSettings/y",
+                    FileUtil.GetProjectRelativePath(linkView + "/Assets/../ProjectSettings/y"));
+                Assert.Equal("", FileUtil.GetProjectRelativePath(linkView));
+                Assert.Equal("", FileUtil.GetProjectRelativePath(linkView + "/"));
+                Assert.Equal("", FileUtil.GetProjectRelativePath(At("outside/file.txt")));
+                Assert.Equal(realData, ProjectInfo.UnboundDirectory(linkView));
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.ProjectRootPath = prevRoot;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+            }
+        }
     }
 }

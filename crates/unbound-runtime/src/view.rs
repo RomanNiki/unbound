@@ -33,10 +33,24 @@ pub fn unity_path(project: &Project, path: &Path) -> String {
 
 pub fn to_view(project: &Project, path: &Path) -> PathBuf {
     let view = dir(project);
+    let unbound = project.unbound_dir();
+    if let Some(mapped) = map_to_view(project, &view, &unbound, path) {
+        return mapped;
+    }
+    let landed = unbound_project::landing(path);
+    if landed != path
+        && let Some(mapped) = map_to_view(project, &view, &unbound, &landed)
+    {
+        return mapped;
+    }
+    path.to_path_buf()
+}
+
+fn map_to_view(project: &Project, view: &Path, unbound: &Path, path: &Path) -> Option<PathBuf> {
     // Unbound's own files (compiled assemblies, caches) are no part of the view, wherever the
     // directory is: they keep their paths.
-    if path.starts_with(project.unbound_dir()) {
-        return path.to_path_buf();
+    if path.starts_with(unbound) {
+        return Some(path.to_path_buf());
     }
     // Packages first: an embedded package lives under the project's Packages/ folder too.
     let mut best: Option<(&Package, usize)> = None;
@@ -51,7 +65,7 @@ pub fn to_view(project: &Project, path: &Path) -> PathBuf {
     if let Some((package, _)) = best
         && let Ok(rest) = path.strip_prefix(&package.root)
     {
-        return view.join("Packages").join(&package.name).join(rest);
+        return Some(view.join("Packages").join(&package.name).join(rest));
     }
     // Unity's Library/ and a former Unbound directory are no part of the view (the view's Library/
     // is Unbound's own).
@@ -60,9 +74,9 @@ pub fn to_view(project: &Project, path: &Path) -> PathBuf {
         && !rest.starts_with("Library")
         && !rest.starts_with(unbound_project::FORMER_UNBOUND_DIR)
     {
-        return view.join(rest);
+        return Some(view.join(rest));
     }
-    path.to_path_buf()
+    None
 }
 
 /// Builds (or rebuilds) the project view and returns its directory.
@@ -158,7 +172,7 @@ pub fn build(project: &Project) -> Result<PathBuf> {
             link(&package.root, &target)?;
         }
     }
-    Ok(view)
+    Ok(unbound_project::canonical(&view).unwrap_or(view))
 }
 
 /// Syncs newly created or modified files from a mirrored `ProjectView/Library` directory back into
@@ -870,6 +884,52 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(view_lib.join("same_len.txt")).unwrap(),
             "bbbb"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn to_view_and_build_canonicalize_symlinked_project_paths() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-view-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        let proj_dir = real.join("project");
+        std::fs::create_dir_all(proj_dir.join("Assets/Scripts")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("Packages")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        std::fs::write(proj_dir.join("Assets/Scripts/Test.cs"), "").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Open through the symlinked parent (analogous to macOS `/tmp` -> `/private/tmp`).
+        let project = Project::open(&link.join("project")).unwrap();
+        let built = build(&project).unwrap();
+        let expected_view = dir(&project);
+        assert_eq!(built, expected_view);
+        assert_eq!(built, unbound_project::canonical(&built).unwrap());
+
+        // Symlink-spelled asset path still maps cleanly into the canonical ProjectView.
+        let symlinked_asset = link.join("project/Assets/Scripts/Test.cs");
+        assert_eq!(
+            to_view(&project, &symlinked_asset),
+            built.join("Assets/Scripts/Test.cs")
+        );
+        assert_eq!(
+            unity_path(&project, &symlinked_asset),
+            "Assets/Scripts/Test.cs"
         );
 
         std::fs::remove_dir_all(&base).unwrap();

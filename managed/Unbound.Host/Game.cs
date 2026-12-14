@@ -483,11 +483,22 @@ public static unsafe class Game
         if (Unbound.Runtime.Compat.ScriptFloatsWide) GameDomain.GeneratedAssemblies[WideFloats.EngineMathAssembly] = WideFloats.EngineMathImage;
     }
 
+    static string ResolveHostPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return path ?? "";
+        try { return ConsoleLogPath.Resolve(path); }
+        catch (Exception) { return path; }
+    }
+
     static void Configure(GameConfig c)
     {
-        ProjectInfo.ProjectPath = c.ProjectPath;
-        ProjectInfo.ProjectRootPath = c.ProjectRoot;
-        ProjectInfo.UnboundDirectoryPath = c.ProjectData;
+        string projectPath = ResolveHostPath(c.ProjectPath);
+        string projectRoot = ResolveHostPath(c.ProjectRoot);
+        string projectData = ResolveHostPath(c.ProjectData);
+        string workingDirectory = string.IsNullOrEmpty(c.WorkingDirectory) ? projectPath : ResolveHostPath(c.WorkingDirectory);
+        ProjectInfo.ProjectPath = projectPath;
+        ProjectInfo.ProjectRootPath = projectRoot;
+        ProjectInfo.UnboundDirectoryPath = projectData;
         ProjectInfo.ReadOnly = c.ReadOnly;
         Unbound.EditorProcess.s_CommandLine = c.CommandLine.Count > 0 ? c.CommandLine.ToArray() : null;
         UnityEditor.VirtualPlayerActivation.Configure(
@@ -499,11 +510,11 @@ public static unsafe class Game
             : UnityEditor.Compilation.CodeOptimization.Release;
         // The Editor runs in the project's directory: game and plugin code open "Assets/..." and
         // "Packages/<name>/..." relatively; the project view resolves both.
-        System.IO.Directory.SetCurrentDirectory(string.IsNullOrEmpty(c.WorkingDirectory) ? c.ProjectPath : c.WorkingDirectory);
+        System.IO.Directory.SetCurrentDirectory(workingDirectory);
         UnityEditor.PackageManager.PackageInfo.Register(c.Packages.Select(p => UnityEditor.PackageManager.PackageInfo.Create(
             p.Name, p.Version, (UnityEditor.PackageManager.PackageSource)p.Source, p.ResolvedPath, p.DisplayName,
             p.Description, p.Category, p.Type, p.Keywords.ToArray(), p.IsDirectDependency)));
-        ProjectInfo.AssetsPath = System.IO.Path.Combine(c.ProjectPath, "Assets");
+        ProjectInfo.AssetsPath = System.IO.Path.Combine(projectPath, "Assets");
         if (string.IsNullOrEmpty(c.UnityVersion))
             throw new InvalidOperationException("the host named no Unity release for the project");
         ProjectInfo.UnityVersion = c.UnityVersion;

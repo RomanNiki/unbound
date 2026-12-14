@@ -111,8 +111,9 @@ namespace UnityEditor
                 // The view is in Unbound's directory, which the host places (by default in the
                 // project's folder, which is then the folder that holds it).
                 string unbound = Path.GetDirectoryName(view);
+                string expectedUnbound = Path.TrimEndingDirectorySeparator(Path.GetFullPath(UnityEngine.ProjectInfo.UnboundDirectory(UnityEngine.ProjectInfo.ProjectPath)));
                 if (Path.GetFileName(view) != UnityEngine.ProjectInfo.ViewFolder
-                    || !string.Equals(unbound, Path.TrimEndingDirectorySeparator(Path.GetFullPath(UnityEngine.ProjectInfo.UnboundDirectory(UnityEngine.ProjectInfo.ProjectPath))), StringComparison.Ordinal))
+                    || !UnityEngine.ProjectInfo.SameDirectoryPath(unbound, expectedUnbound))
                     return null;
                 string project = UnityEngine.ProjectInfo.ProjectRootPath;
                 if (string.IsNullOrEmpty(project))
