@@ -373,6 +373,7 @@ impl EditSession {
                 | NativeGuiCommand::PropertySet { .. }
                 | NativeGuiCommand::MultiPropertySet { .. }
                 | NativeGuiCommand::AssetPropertySet { .. }
+                | NativeGuiCommand::MaterialSetShader { .. }
                 | NativeGuiCommand::ComponentReset { .. }
                 | NativeGuiCommand::ObjectIconSet { .. }
                 | NativeGuiCommand::ColliderEditSet { .. }

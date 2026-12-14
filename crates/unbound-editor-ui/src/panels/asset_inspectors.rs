@@ -100,7 +100,7 @@ pub fn show_specialized_asset_inspector(
     let mut trigger_open_scene: Option<&'static str> = None;
     let mut trigger_select_asset: Option<String> = None;
 
-    let Some(mut draft) = state.inspected_importer_draft.clone() else {
+    let Some(mut draft) = state.inspected_importer_draft.take() else {
         return false;
     };
     let main_inst_id = draft.main_asset_instance_id;
@@ -141,23 +141,24 @@ pub fn show_specialized_asset_inspector(
             true
         }
         NativeImporterPayload::Material(mat) => {
-            let shader_list = state.shader_catalog.clone();
             let custom_gui = state
                 .inspected_asset_custom_gui
                 .as_ref()
                 .filter(|(p, _)| p == asset_path)
-                .map(|(_, s)| s.clone());
+                .map(|(_, s)| s);
+            let has_shader_gui =
+                custom_gui.is_some_and(|s| s.has_custom_editor && !s.commands.is_empty());
             let mut dispatch_gui_events = Vec::new();
             let prev_use_shader_gui = state.inspected_material_use_shader_gui;
             show_material_inspector(
                 ui,
                 theme,
                 mat,
-                &shader_list,
+                &state.shader_catalog,
                 &mut state.shader_picker_open,
                 &mut state.shader_picker_search,
                 &mut state.inspected_material_use_shader_gui,
-                custom_gui.as_ref(),
+                custom_gui,
                 &mut state.inspector_custom_foldouts,
                 &mut trigger_set_shader,
                 &mut dispatch_gui_events,
@@ -182,7 +183,8 @@ pub fn show_specialized_asset_inspector(
                     path: asset_path.to_string(),
                 });
             }
-            if !state.inspected_material_use_shader_gui {
+            let showing_shader_gui = state.inspected_material_use_shader_gui && has_shader_gui;
+            if !showing_shader_gui {
                 show_revert_apply_bar(ui, theme, dirty, &mut trigger_revert, &mut trigger_apply);
             }
             true
@@ -210,7 +212,6 @@ pub fn show_specialized_asset_inspector(
                 .inspected_asset_custom_gui
                 .as_ref()
                 .filter(|(p, s)| p == asset_path && s.has_custom_editor)
-                .cloned()
             {
                 let mut events = Vec::new();
                 card_frame(ui, theme, |ui| {
@@ -253,6 +254,10 @@ pub fn show_specialized_asset_inspector(
         apply_importer_draft(state, bridge, action);
     }
     if let Some(shader_name) = trigger_set_shader {
+        // Clear any stale dirty draft so the inspector refresh fetches the new shader's properties.
+        state.inspected_importer_draft = None;
+        state.inspected_importer_clean = None;
+        state.inspected_material_use_shader_gui = false;
         bridge.send_command(
             NativeGuiCommand::MaterialSetShader {
                 path: asset_path.to_string(),
@@ -1449,10 +1454,9 @@ fn show_material_inspector(
         }
 
         // Mode toggle when a MaterialEditor / custom ShaderGUI stream is available
-        if let Some(stream) = custom_gui_stream
-            && stream.has_custom_editor
-            && !stream.commands.is_empty()
-        {
+        let has_shader_gui =
+            custom_gui_stream.is_some_and(|s| s.has_custom_editor && !s.commands.is_empty());
+        if has_shader_gui {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let gui_label = if !mat.custom_shader_gui.is_empty() {
@@ -1472,6 +1476,7 @@ fn show_material_inspector(
     if *use_shader_gui
         && let Some(stream) = custom_gui_stream
         && stream.has_custom_editor
+        && !stream.commands.is_empty()
     {
         card_frame(ui, theme, |ui| {
             let events = imgui_stream::render_gui_stream(

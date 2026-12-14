@@ -529,7 +529,15 @@ pub fn encode_ubi1(data: &NativeImporterData, action: ImporterApplyAction) -> Ve
             for prop in &m.properties {
                 push_str(&mut buf, &prop.name);
                 push_str(&mut buf, &prop.display_name);
-                buf.push(prop.prop_type);
+                let wire_prop_type: u8 = match &prop.value {
+                    MaterialShaderPropValue::Color(_) => 0,
+                    MaterialShaderPropValue::Vector(_) => 1,
+                    MaterialShaderPropValue::Float(_) => 2,
+                    MaterialShaderPropValue::Range(_) => 3,
+                    MaterialShaderPropValue::Texture { .. } => 4,
+                    MaterialShaderPropValue::Int(_) => 5,
+                };
+                buf.push(wire_prop_type);
                 buf.extend_from_slice(&prop.flags.to_le_bytes());
                 buf.extend_from_slice(&prop.range_min.to_le_bytes());
                 buf.extend_from_slice(&prop.range_max.to_le_bytes());

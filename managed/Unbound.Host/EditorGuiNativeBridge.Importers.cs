@@ -497,7 +497,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 if (allAssets[i] is Material mat && !AssetDatabase.IsMainAsset(mat) && !string.IsNullOrEmpty(mat.name))
                 {
                     string safeName = SanitizeAssetFileName(mat.name);
-                    string dstPath = $"{targetFolder.TrimEnd('/')}/{safeName}.mat";
+                    string dstPath = AssetDatabase.GenerateUniqueAssetPath($"{targetFolder.TrimEnd('/')}/{safeName}.mat");
                     string err = AssetDatabase.ExtractAsset(mat, dstPath);
                     if (!string.IsNullOrEmpty(err))
                         throw new GuiOpError("extract_failed", $"Failed to extract material '{mat.name}': {err}");
@@ -1001,6 +1001,7 @@ public static unsafe partial class EditorGuiNativeBridge
         ulong fileSize = 0;
         bool truncated = false;
         const int MaxPreviewBytes = 16 * 1024;
+        const int MaxLineCountScanBytes = 256 * 1024;
 
         if (File.Exists(full))
         {
@@ -1011,23 +1012,36 @@ public static unsafe partial class EditorGuiNativeBridge
                 using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
                 var sb = new StringBuilder(Math.Min((int)Math.Min(fileSize, MaxPreviewBytes), MaxPreviewBytes));
-                string? line;
-                while ((line = sr.ReadLine()) != null)
+                var chunk = new char[4096];
+                int scannedChars = 0;
+                bool sawAnyChar = false;
+                bool lastWasNewline = false;
+                while (scannedChars < MaxLineCountScanBytes)
                 {
-                    totalLines++;
-                    if (!truncated)
+                    int toRead = Math.Min(chunk.Length, MaxLineCountScanBytes - scannedChars);
+                    int n = sr.Read(chunk, 0, toRead);
+                    if (n <= 0) break;
+                    scannedChars += n;
+                    sawAnyChar = true;
+                    for (int i = 0; i < n; i++)
                     {
-                        if (sb.Length + line.Length + 1 <= MaxPreviewBytes)
+                        char c = chunk[i];
+                        if (c == '\n')
+                            totalLines++;
+                        if (!truncated && c != '\r')
                         {
-                            if (sb.Length > 0) sb.Append('\n');
-                            sb.Append(line);
-                        }
-                        else
-                        {
-                            truncated = true;
+                            if (sb.Length < MaxPreviewBytes)
+                                sb.Append(c);
+                            else
+                                truncated = true;
                         }
                     }
+                    lastWasNewline = chunk[n - 1] == '\n';
                 }
+                if (sawAnyChar && !lastWasNewline)
+                    totalLines++;
+                if (fs.Position < fs.Length)
+                    truncated = true;
                 preview = sb.ToString();
             }
             catch { }

@@ -266,6 +266,8 @@ fn effective_preview_kind(state: &EditorState, asset_path: &str) -> PreviewKind 
         || lower.ends_with(".obj")
         || lower.ends_with(".glb")
         || lower.ends_with(".gltf")
+        || lower.ends_with(".dae")
+        || lower.ends_with(".blend")
         || lower.ends_with(".prefab")
     {
         PreviewKind::ModelOrPrefab

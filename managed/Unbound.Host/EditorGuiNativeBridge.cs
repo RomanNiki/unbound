@@ -1589,6 +1589,14 @@ public static unsafe partial class EditorGuiNativeBridge
         if (entry == null || entry.Editor == null)
             return 0;
 
+        // Reject interactive writes against immutable package assets (read-only).
+        if (events.Count > 0)
+        {
+            string targetAssetPath = AssetDatabase.GetAssetPath(target);
+            if (!string.IsNullOrEmpty(targetAssetPath) && AssetDatabase.IsImmutablePackagePath(targetAssetPath))
+                events = s_EmptyEvents;
+        }
+
         string editorTypeName = entry.Editor is MaterialEditor matEd && matEd.customShaderGUI != null
             ? (matEd.customShaderGUI.GetType().FullName ?? entry.EditorType?.FullName ?? "")
             : (entry.EditorType?.FullName ?? entry.Editor.GetType().FullName ?? "");
@@ -1623,7 +1631,9 @@ public static unsafe partial class EditorGuiNativeBridge
             {
                 materialEditor.firstInspectedEditor = true;
                 bool useDefaultProps = materialEditor.customShaderGUI != null
-                    && materialEditor.customShaderGUI.GetType().GetMethod("OnGUI") is { } onGuiMethod
+                    && materialEditor.customShaderGUI.GetType().GetMethod(
+                        "OnGUI",
+                        new[] { typeof(MaterialEditor), typeof(MaterialProperty[]) }) is { } onGuiMethod
                     && onGuiMethod.IsDefined(typeof(Unbound.StubAttribute), inherit: false);
                 cmds = EditorGuiStream.Record(
                     materialEditor.GetInstanceID(),

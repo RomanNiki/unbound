@@ -25,6 +25,7 @@ public static unsafe partial class EditorGuiNativeBridge
     static MeshFilter? s_AssetPreviewPrimitiveFilter;
     static MeshRenderer? s_AssetPreviewPrimitiveRenderer;
     static readonly Mesh?[] s_AssetPreviewMeshes = new Mesh?[4]; // 0=Sphere, 1=Cube, 2=Cylinder, 3=Torus
+    static Material? s_AssetPreviewDefaultMaterial;
     static GameObject? s_AssetPreviewObjectRoot;
     static string? s_AssetPreviewObjectPath;
     static int s_AssetPreviewObjectMainId;
@@ -132,6 +133,11 @@ public static unsafe partial class EditorGuiNativeBridge
             }
             s_AssetPreviewMeshes[i] = null;
         }
+        if (s_AssetPreviewDefaultMaterial != null && !s_AssetPreviewDefaultMaterial.m_Destroyed)
+        {
+            try { Object.DestroyImmediate(s_AssetPreviewDefaultMaterial); } catch { }
+        }
+        s_AssetPreviewDefaultMaterial = null;
 
         if (s_AssetPreviewCamera != null && !s_AssetPreviewCamera.m_Destroyed)
         {
@@ -262,12 +268,10 @@ public static unsafe partial class EditorGuiNativeBridge
                 2 => PrimitiveType.Cylinder,
                 _ => PrimitiveType.Sphere,
             };
-            var temp = GameObject.CreatePrimitive(pt);
-            var mf = temp.GetComponent<MeshFilter>();
-            mesh = mf != null && mf.sharedMesh != null
-                ? Object.Instantiate(mf.sharedMesh)
+            var builtin = Primitives.MeshOf(pt);
+            mesh = builtin != null
+                ? Object.Instantiate(builtin)
                 : BuildTorusMesh(0.42f, 0.17f, 24, 14);
-            Object.DestroyImmediate(temp);
         }
         mesh.hideFlags = HideFlags.HideAndDontSave;
         s_AssetPreviewMeshes[idx] = mesh;
@@ -655,9 +659,14 @@ public static unsafe partial class EditorGuiNativeBridge
                     var mf = meshGo.AddComponent<MeshFilter>();
                     mf.sharedMesh = assetMesh;
                     var mr = meshGo.AddComponent<MeshRenderer>();
-                    var defaultShader = Shader.Find("Standard") ?? Shader.Find("Diffuse") ?? Shader.Find("Unlit/Color");
-                    if (defaultShader != null)
-                        mr.sharedMaterial = new Material(defaultShader) { hideFlags = HideFlags.HideAndDontSave };
+                    if (s_AssetPreviewDefaultMaterial == null || s_AssetPreviewDefaultMaterial.m_Destroyed)
+                    {
+                        var defaultShader = Shader.Find("Standard") ?? Shader.Find("Diffuse") ?? Shader.Find("Unlit/Color");
+                        if (defaultShader != null)
+                            s_AssetPreviewDefaultMaterial = new Material(defaultShader) { hideFlags = HideFlags.HideAndDontSave };
+                    }
+                    if (s_AssetPreviewDefaultMaterial != null)
+                        mr.sharedMaterial = s_AssetPreviewDefaultMaterial;
                     s_AssetPreviewObjectRoot = meshGo;
                 }
 
@@ -843,13 +852,30 @@ public static unsafe partial class EditorGuiNativeBridge
 
     static void SanitizePreviewHierarchy(GameObject root)
     {
+        // Strip MonoBehaviours while the preview hierarchy is still under the inactive holder
+        // so Lifecycle.Activate never invokes Awake/OnEnable (even in Play Mode or [ExecuteAlways]),
+        // and because they were never awakened, OnDestroy is not called either.
+        var monoBehaviours = root.GetComponentsInChildren<MonoBehaviour>(true);
+        for (int i = 0; i < monoBehaviours.Length; i++)
+        {
+            if (monoBehaviours[i] != null && !monoBehaviours[i].m_Destroyed)
+                Object.DestroyImmediate(monoBehaviours[i]);
+        }
+
         var behaviours = root.GetComponentsInChildren<Behaviour>(true);
         for (int i = 0; i < behaviours.Length; i++)
-            behaviours[i].enabled = false;
+        {
+            if (behaviours[i] != null && !behaviours[i].m_Destroyed)
+                behaviours[i].enabled = false;
+        }
 
         var colliders = root.GetComponentsInChildren<Collider>(true);
         for (int i = 0; i < colliders.Length; i++)
             colliders[i].enabled = false;
+
+        var colliders2D = root.GetComponentsInChildren<Collider2D>(true);
+        for (int i = 0; i < colliders2D.Length; i++)
+            colliders2D[i].enabled = false;
 
         var rigidbodies = root.GetComponentsInChildren<Rigidbody>(true);
         for (int i = 0; i < rigidbodies.Length; i++)
@@ -857,6 +883,14 @@ public static unsafe partial class EditorGuiNativeBridge
             rigidbodies[i].isKinematic = true;
             rigidbodies[i].detectCollisions = false;
         }
+
+        var rigidbodies2D = root.GetComponentsInChildren<Rigidbody2D>(true);
+        for (int i = 0; i < rigidbodies2D.Length; i++)
+            rigidbodies2D[i].simulated = false;
+
+        var articulations = root.GetComponentsInChildren<ArticulationBody>(true);
+        for (int i = 0; i < articulations.Length; i++)
+            articulations[i].enabled = false;
 
         var particles = root.GetComponentsInChildren<ParticleSystem>(true);
         for (int i = 0; i < particles.Length; i++)
@@ -907,24 +941,34 @@ public static unsafe partial class EditorGuiNativeBridge
                 throw new GuiOpError("not_found", $"AudioClip asset '{validPath}' not found.");
 
             clip.EnsureNativeSamplesLoaded();
-            if (s_AudioPreviewVoiceHandle == 0)
-                s_AudioPreviewVoiceHandle = AudioBackend.NextHandle();
-
-            s_AudioPreviewClipPath = validPath;
-            s_AudioPreviewClip = clip;
-            s_AudioPreviewLoop = loopArg;
-            PushAudioPreviewPacket(clip, s_AudioPreviewLoop);
-            backend.Command(s_AudioPreviewVoiceHandle, new AudioSourceCommand
+            if (clip.m_Handle == 0 || clip.length <= 0f)
             {
-                Kind = AudioCommandKind.Play,
-                Clip = clip.m_Handle,
-                Time = 0.0,
-                VolumeScale = 1f,
-            });
-            s_AudioPreviewPlaying = true;
-            s_AudioPreviewPaused = false;
-            s_AudioPreviewStartedDsp = backend.DspTime;
-            s_AudioPreviewPauseOffset = 0f;
+                StopAudioPreview();
+                s_AudioPreviewClipPath = validPath;
+                s_AudioPreviewClip = clip;
+                s_AudioPreviewLoop = loopArg;
+            }
+            else
+            {
+                if (s_AudioPreviewVoiceHandle == 0)
+                    s_AudioPreviewVoiceHandle = AudioBackend.NextHandle();
+
+                s_AudioPreviewClipPath = validPath;
+                s_AudioPreviewClip = clip;
+                s_AudioPreviewLoop = loopArg;
+                PushAudioPreviewPacket(clip, s_AudioPreviewLoop);
+                backend.Command(s_AudioPreviewVoiceHandle, new AudioSourceCommand
+                {
+                    Kind = AudioCommandKind.Play,
+                    Clip = clip.m_Handle,
+                    Time = 0.0,
+                    VolumeScale = 1f,
+                });
+                s_AudioPreviewPlaying = true;
+                s_AudioPreviewPaused = false;
+                s_AudioPreviewStartedDsp = backend.DspTime;
+                s_AudioPreviewPauseOffset = 0f;
+            }
         }
 
         // Auto-stop tracking once non-looping clip reaches end.

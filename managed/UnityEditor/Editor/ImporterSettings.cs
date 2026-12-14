@@ -642,16 +642,22 @@ namespace UnityEditor
             Int("mipmaps.fadeOut", s => s.fadeOut ? 1 : 0, (s, v) => s.fadeOut = v != 0),
             Int("mipmaps.mipMapsPreserveCoverage", s => s.mipMapsPreserveCoverage ? 1 : 0, (s, v) => s.mipMapsPreserveCoverage = v != 0),
             Float("mipmaps.alphaTestReferenceValue", AlphaTestReference, s => s.alphaTestReferenceValue, (s, v) => s.alphaTestReferenceValue = v),
+            Int("streamingMipmaps", s => s.streamingMipmaps ? 1 : 0, (s, v) => s.streamingMipmaps = v != 0),
             Int("bumpmap.convertToNormalMap", s => s.convertToNormalMap ? 1 : 0, (s, v) => s.convertToNormalMap = v != 0),
+            Float("bumpmap.heightScale", 0.25f, s => s.heightmapScale, (s, v) => s.heightmapScale = v),
+            Int("bumpmap.flipGreenChannel", s => s.flipGreenChannel ? 1 : 0, (s, v) => s.flipGreenChannel = v != 0),
             Int("isReadable", s => s.readable ? 1 : 0, (s, v) => s.readable = v != 0),
             Int("nPOTScale", s => (int)s.npotScale, (s, v) => s.npotScale = (TextureImporterNPOTScale)v),
             Int("alphaUsage", s => (int)s.alphaSource, (s, v) => s.alphaSource = (TextureImporterAlphaSource)v),
             Int("alphaIsTransparency", s => s.alphaIsTransparency ? 1 : 0, (s, v) => s.alphaIsTransparency = v != 0),
             Int("spriteMode", s => s.spriteMode, (s, v) => s.spriteMode = v),
             Int("spriteMeshType", s => (int)s.spriteMeshType, (s, v) => s.spriteMeshType = (SpriteMeshType)v),
+            Int("spriteExtrude", s => (int)s.spriteExtrude, (s, v) => s.spriteExtrude = (uint)Math.Max(0, v)),
+            Int("spriteGenerateFallbackPhysicsShape", s => s.spriteGenerateFallbackPhysicsShape ? 1 : 0, (s, v) => s.spriteGenerateFallbackPhysicsShape = v != 0),
             Int("singleChannelComponent", s => (int)s.singleChannelComponent, (s, v) => s.singleChannelComponent = (TextureImporterSingleChannelComponent)v),
             Int("textureSettings.filterMode", s => (int)s.filterMode, (s, v) => s.filterMode = (FilterMode)v),
             Int("textureSettings.aniso", s => s.aniso, (s, v) => s.aniso = v),
+            Float("textureSettings.mipBias", 0f, s => s.mipmapBias, (s, v) => s.mipmapBias = v),
             Int("textureSettings.wrapU", s => (int)s.wrapModeU, (s, v) => s.wrapModeU = (TextureWrapMode)v),
             Int("textureSettings.wrapV", s => (int)s.wrapModeV, (s, v) => s.wrapModeV = (TextureWrapMode)v),
             Int("textureSettings.wrapW", s => (int)s.wrapModeW, (s, v) => s.wrapModeW = (TextureWrapMode)v),
@@ -732,7 +738,8 @@ namespace UnityEditor
             "textureSettings.wrapU" or "textureSettings.wrapV" or "textureSettings.wrapW" =>
                 MetaSettings.Int(root, "textureType") is 8 or 2 or 7 ? 1 : 0,
             "textureSettings.filterMode" or "textureSettings.aniso" or "mipmaps.enableMipMap" or "mipmaps.sRGBTexture"
-                or "nPOTScale" or "alphaUsage" or "textureShape" or "spriteMeshType" or "flipbookRows" or "flipbookColumns" => 1,
+                or "nPOTScale" or "alphaUsage" or "textureShape" or "spriteMeshType" or "spriteExtrude"
+                or "spriteGenerateFallbackPhysicsShape" or "flipbookRows" or "flipbookColumns" => 1,
             "generateCubemap" => 6,
             _ => 0,
         };

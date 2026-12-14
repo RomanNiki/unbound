@@ -14,6 +14,9 @@ namespace UnityEngine.Tests
 {
     public sealed class E012TestShaderGUI : ShaderGUI
     {
+        // Overload ensures MaterialEditor dispatch uses parameter-typed MethodInfo lookup (no AmbiguousMatchException).
+        public void OnGUI(string unusedHelper) { }
+
         public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
         {
             var color = FindProperty("_Color", properties);
@@ -201,7 +204,8 @@ namespace UnityEngine.Tests
                 w.Write((byte)1); // Texture
                 w.Write((int)TextureImporterType.Sprite);
                 w.Write(texShape);
-                byte newFlags = (byte)(flags | (1 << 1) | (1 << 2)); // alphaIsTransparency | isReadable
+                // Set alphaIsTransparency, isReadable, streamingMipmaps, flipGreenChannel; clear spriteGenerateFallbackPhysicsShape.
+                byte newFlags = (byte)((flags | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6)) & ~(1 << 7));
                 w.Write(newFlags);
                 w.Write(alphaSrc);
                 w.Write(npot);
@@ -210,12 +214,12 @@ namespace UnityEngine.Tests
                 w.Write((int)TextureWrapMode.Clamp);
                 w.Write((int)FilterMode.Point);
                 w.Write(4);
-                w.Write(mipBias);
-                w.Write(heightScale);
+                w.Write(-0.5f); // mipMapBias
+                w.Write(0.75f); // heightmapScale
                 w.Write((int)SpriteImportMode.Single);
                 w.Write(64f);
                 w.Write(spriteMesh);
-                w.Write(spriteExtrude);
+                w.Write(4u); // spriteExtrude
                 w.Write(pX); w.Write(pY);
                 w.Write(bX); w.Write(bY); w.Write(bZ); w.Write(bW);
                 w.Write(srcW); w.Write(srcH);
@@ -250,8 +254,18 @@ namespace UnityEngine.Tests
             var ti = Assert.IsType<TextureImporter>(AssetImporter.GetAtPath(texPath));
             Assert.Equal(TextureImporterType.Sprite, ti.textureType);
             Assert.True(ti.isReadable);
+            Assert.True(ti.streamingMipmaps);
             Assert.Equal(FilterMode.Point, ti.filterMode);
+            Assert.Equal(-0.5f, ti.mipMapBias, 3);
             Assert.Equal(64f, ti.spritePixelsPerUnit);
+            var readSettings = new TextureImporterSettings();
+            ti.ReadTextureSettings(readSettings);
+            Assert.True(readSettings.streamingMipmaps);
+            Assert.Equal(-0.5f, readSettings.mipmapBias, 3);
+            Assert.Equal(0.75f, readSettings.heightmapScale, 3);
+            Assert.True(readSettings.flipGreenChannel);
+            Assert.Equal(4u, readSettings.spriteExtrude);
+            Assert.False(readSettings.spriteGenerateFallbackPhysicsShape);
             var androidPs = ti.GetPlatformTextureSettings("Android");
             Assert.True(androidPs.overridden);
             Assert.Equal(512, androidPs.maxTextureSize);
@@ -605,24 +619,37 @@ namespace UnityEngine.Tests
             AssetDatabase.Refresh();
 
             // 1. AudioPreviewWaveform extracts bins over binary FFI
-            var waveBytes = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+            var waveResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
                 OpAudioPreviewWaveform,
-                BuildReq(w => { WriteUtf8(w, clipPath); w.Write(64); }));
-            Assert.Equal(MagicOpResp, BitConverter.ToUInt32(waveBytes, 0));
-            Assert.Equal((byte)0, waveBytes[4]); // status = Ok
+                BuildReq(w => { WriteUtf8(w, clipPath); w.Write(64); })));
+            Assert.Equal(clipPath, waveResp["path"]);
+            Assert.Equal(1L, waveResp["channels"]);
+            Assert.Equal(44100L, waveResp["frequency"]);
+            var mins = Assert.IsType<List<object?>>(waveResp["mins"]);
+            var maxs = Assert.IsType<List<object?>>(waveResp["maxs"]);
+            Assert.Equal(64, mins.Count);
+            Assert.Equal(64, maxs.Count);
+            double minPeak = double.MaxValue, maxPeak = double.MinValue;
+            for (int i = 0; i < 64; i++)
+            {
+                minPeak = Math.Min(minPeak, (double)mins[i]!);
+                maxPeak = Math.Max(maxPeak, (double)maxs[i]!);
+            }
+            Assert.True(minPeak < -0.5, $"Expected negative waveform peak < -0.5, got {minPeak}");
+            Assert.True(maxPeak > 0.5, $"Expected positive waveform peak > 0.5, got {maxPeak}");
 
-            // 2. AudioPreviewPlayStop Play -> Query -> Pause -> Stop over binary FFI
-            var playBytes = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+            // 2. AudioPreviewPlayStop Play -> Stop over binary FFI
+            var playResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
                 OpAudioPreviewPlayStop,
-                BuildReq(w => { w.Write((byte)1); w.Write((byte)1); WriteUtf8(w, clipPath); w.Write((byte)1); }));
-            Assert.Equal(MagicOpResp, BitConverter.ToUInt32(playBytes, 0));
-            Assert.Equal((byte)0, playBytes[4]);
+                BuildReq(w => { w.Write((byte)1); w.Write((byte)1); WriteUtf8(w, clipPath); w.Write((byte)1); })));
+            Assert.Equal(clipPath, playResp["path"]);
+            Assert.Equal(true, playResp["isPlaying"]);
+            Assert.Equal(true, playResp["loop"]);
 
-            var stopBytes = EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+            var stopResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
                 OpAudioPreviewPlayStop,
-                BuildReq(w => { w.Write((byte)2); w.Write((byte)0); w.Write((byte)0); }));
-            Assert.Equal(MagicOpResp, BitConverter.ToUInt32(stopBytes, 0));
-            Assert.Equal((byte)0, stopBytes[4]);
+                BuildReq(w => { w.Write((byte)2); w.Write((byte)0); w.Write((byte)0); })));
+            Assert.Equal(false, stopResp["isPlaying"]);
         }
 
         static Dictionary<string, object?> DecodeUbr1Object(byte[] bytes)
@@ -673,7 +700,18 @@ namespace UnityEngine.Tests
             }
         }
 
+        [ExecuteAlways]
         sealed class PreviewSideEffectProbe : MonoBehaviour
+        {
+            public static int AwakeCount;
+            public static int OnEnableCount;
+            public static int OnDestroyCount;
+            void Awake() => AwakeCount++;
+            void OnEnable() => OnEnableCount++;
+            void OnDestroy() => OnDestroyCount++;
+        }
+
+        sealed class PlayModeSideEffectProbe : MonoBehaviour
         {
             public static int AwakeCount;
             public static int OnEnableCount;
@@ -713,8 +751,6 @@ namespace UnityEngine.Tests
             string prefabGuid = Guid.NewGuid().ToString("N");
             File.WriteAllText(Path.Combine(m_Project, prefabPath), "%YAML 1.1\n");
             File.WriteAllText(Path.Combine(m_Project, prefabPath + ".meta"), $"fileFormatVersion: 2\nguid: {prefabGuid}\nPrefabImporter:\n");
-            PreviewSideEffectProbe.AwakeCount = 0;
-            PreviewSideEffectProbe.OnEnableCount = 0;
             GameObject prefabGo;
             using (ObjectRegistry.AsAssets())
             {
@@ -723,6 +759,15 @@ namespace UnityEngine.Tests
                 prefabGo.AddComponent<BoxCollider>();
                 m_CreatedObjects.Add(prefabGo);
             }
+            PreviewSideEffectProbe.AwakeCount = 0;
+            PreviewSideEffectProbe.OnEnableCount = 0;
+            PreviewSideEffectProbe.OnDestroyCount = 0;
+            // Positive control: normal instantiation of this [ExecuteAlways] prefab DOES invoke Awake & OnEnable.
+            var controlInst = Object.Instantiate(prefabGo);
+            Assert.Equal(1, PreviewSideEffectProbe.AwakeCount);
+            Assert.Equal(1, PreviewSideEffectProbe.OnEnableCount);
+            Object.DestroyImmediate(controlInst);
+            Assert.Equal(1, PreviewSideEffectProbe.OnDestroyCount);
             var prefabLoaded = new LoadedFile { Path = prefabPath, Guid = prefabGuid, MainObject = prefabGo };
             prefabLoaded.Objects[100000] = prefabGo;
             AssetDatabaseRuntime.AddLoaded(prefabLoaded);
@@ -759,11 +804,53 @@ namespace UnityEngine.Tests
 
             int awakeBefore = PreviewSideEffectProbe.AwakeCount;
             int enableBefore = PreviewSideEffectProbe.OnEnableCount;
+            int destroyBefore = PreviewSideEffectProbe.OnDestroyCount;
             var prefabResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
                 OpAssetPreviewUpdate, BuildPreviewReq(prefabPath)));
             Assert.Equal("prefab", prefabResp["kind"]);
             Assert.Equal(awakeBefore, PreviewSideEffectProbe.AwakeCount);
             Assert.Equal(enableBefore, PreviewSideEffectProbe.OnEnableCount);
+            Assert.Equal(destroyBefore, PreviewSideEffectProbe.OnDestroyCount);
+
+            // Also verify Play Mode preview on a fresh prefab with a normal MonoBehaviour never fires Awake/OnEnable.
+            const string playPrefabPath = "Assets/PreviewActorPlay.prefab";
+            string playPrefabGuid = Guid.NewGuid().ToString("N");
+            File.WriteAllText(Path.Combine(m_Project, playPrefabPath), "%YAML 1.1\n");
+            File.WriteAllText(Path.Combine(m_Project, playPrefabPath + ".meta"), $"fileFormatVersion: 2\nguid: {playPrefabGuid}\nPrefabImporter:\n");
+            GameObject playPrefabGo;
+            using (ObjectRegistry.AsAssets())
+            {
+                playPrefabGo = new GameObject("PreviewActorPlay") { IsPersistentAsset = true };
+                playPrefabGo.AddComponent<PlayModeSideEffectProbe>();
+                m_CreatedObjects.Add(playPrefabGo);
+            }
+            PlayModeSideEffectProbe.AwakeCount = 0;
+            PlayModeSideEffectProbe.OnEnableCount = 0;
+            var playPrefabLoaded = new LoadedFile { Path = playPrefabPath, Guid = playPrefabGuid, MainObject = playPrefabGo };
+            playPrefabLoaded.Objects[100001] = playPrefabGo;
+            AssetDatabaseRuntime.AddLoaded(playPrefabLoaded);
+            m_LoadedFiles.Add(playPrefabLoaded);
+            AssetDatabase.Refresh();
+
+            EditorSession.IsPlaying = true;
+            try
+            {
+                // Positive control: normal instantiation in Play Mode fires Awake & OnEnable.
+                var playControl = Object.Instantiate(playPrefabGo);
+                Assert.Equal(1, PlayModeSideEffectProbe.AwakeCount);
+                Assert.Equal(1, PlayModeSideEffectProbe.OnEnableCount);
+                Object.DestroyImmediate(playControl);
+
+                var playPrefabResp = DecodeUbr1Object(EditorGuiNativeBridge.ExecuteGuiOpBytesForTests(
+                    OpAssetPreviewUpdate, BuildPreviewReq(playPrefabPath)));
+                Assert.Equal("prefab", playPrefabResp["kind"]);
+                Assert.Equal(1, PlayModeSideEffectProbe.AwakeCount);
+                Assert.Equal(1, PlayModeSideEffectProbe.OnEnableCount);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = false;
+            }
             var activeRoots = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects();
             Assert.DoesNotContain(activeRoots, go => go.name.StartsWith("__UnboundPreview", StringComparison.Ordinal));
         }

@@ -866,6 +866,15 @@ impl EditorApp {
                         looping: self.state.asset_preview.audio_playback.looping,
                     });
             }
+        } else if self.state.asset_preview.audio_playback.is_playing {
+            self.state.asset_preview.audio_playback.is_playing = false;
+            self.state.asset_preview.audio_playback.is_paused = false;
+            self.bridge
+                .request_native(NativeGuiRequest::AudioPreviewPlayStop {
+                    action: 2,
+                    path: None,
+                    looping: false,
+                });
         }
     }
 
@@ -974,6 +983,16 @@ impl EditorApp {
         } else if let Some(asset_path) = self.state.selected_asset_path.clone() {
             let switched = self.state.inspected_asset_path.as_deref() != Some(asset_path.as_str());
             if switched {
+                if self.state.asset_preview.audio_playback.is_playing {
+                    self.state.asset_preview.audio_playback.is_playing = false;
+                    self.state.asset_preview.audio_playback.is_paused = false;
+                    self.bridge
+                        .request_native(NativeGuiRequest::AudioPreviewPlayStop {
+                            action: 2,
+                            path: None,
+                            looping: false,
+                        });
+                }
                 self.state.inspected_asset_path = Some(asset_path.clone());
                 self.state.inspected_asset_info = None;
                 self.state.inspected_asset_props.clear();
@@ -981,6 +1000,7 @@ impl EditorApp {
                 self.state.inspected_importer_draft = None;
                 self.state.inspected_importer_error = None;
                 self.state.inspected_asset_custom_gui = None;
+                self.state.inspected_material_use_shader_gui = false;
                 self.state.shader_picker_open = false;
                 self.state.asset_preview.select_asset(&asset_path);
             } else {
