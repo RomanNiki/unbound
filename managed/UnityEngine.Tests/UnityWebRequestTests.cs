@@ -256,7 +256,8 @@ namespace UnityEngine.Tests
                     Assert.Equal("from disk", reqTwoSlash.downloadHandler.text);
 
                     var rawUri = new Uri(twoSlash);
-                    var resolved = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.AbsoluteUri);
+                    var resolved = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.OriginalString);
+                    Assert.Equal(path, resolved);
                     Assert.StartsWith("/", resolved);
                     Assert.DoesNotContain("\\", resolved);
 
@@ -266,8 +267,14 @@ namespace UnityEngine.Tests
                     Assert.Equal(UnityWebRequest.Result.Success, reqViaUri.result);
                     Assert.Equal("from disk", reqViaUri.downloadHandler.text);
 
-                    var withQuery = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.AbsoluteUri + "?v=1#frag");
+                    var withQuery = UnityWebRequest.ResolveLocalFilePath(rawUri, rawUri.OriginalString + "?v=1#frag");
                     Assert.Equal(resolved, withQuery);
+
+                    // Non-file:// UNC syntax Uris must retain their file:// scheme rather than falling through to http://.
+                    var uncUri = new Uri(@"\\host\share\file.txt");
+                    using var reqUnc = new UnityWebRequest();
+                    reqUnc.uri = uncUri;
+                    Assert.StartsWith("file://", reqUnc.url, StringComparison.OrdinalIgnoreCase);
                 }
             }
             finally

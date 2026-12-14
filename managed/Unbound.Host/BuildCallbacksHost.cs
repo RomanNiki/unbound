@@ -857,15 +857,13 @@ public static class BuildCallbacksHost
         // only the derived concrete type in ILC XML does not retain un-overridden lifecycle
         // methods (`Awake`, `OnDestroy`, `OnEnable`, etc.) declared on the base class.
         var inheritedBaseFullNames = new HashSet<string>(StringComparer.Ordinal);
-        var inheritedBaseSimpleNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var e in unityEntries)
         {
             if (!string.IsNullOrEmpty(e.BaseFull)) inheritedBaseFullNames.Add(e.BaseFull);
-            if (!string.IsNullOrEmpty(e.BaseSimple)) inheritedBaseSimpleNames.Add(e.BaseSimple);
         }
         foreach (var e in unityEntries)
         {
-            if ((inheritedBaseFullNames.Contains(e.FullName) || inheritedBaseSimpleNames.Contains(e.SimpleName))
+            if (inheritedBaseFullNames.Contains(e.FullName)
                 && matched.Add((e.Assembly, e.FullName)))
             {
                 response.Types.Add(new ScannedPluginType
