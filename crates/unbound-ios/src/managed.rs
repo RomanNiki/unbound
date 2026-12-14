@@ -2,6 +2,7 @@
 //! plus live iOS display metrics, touch snapshots, and `os_log`/`NSLog` routing.
 use std::collections::VecDeque;
 use std::ffi::{CString, c_char};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub use unbound_mobile_runtime::input::{
@@ -136,9 +137,15 @@ impl Default for ManagedBridgeState {
 }
 
 static BRIDGE: OnceLock<Mutex<ManagedBridgeState>> = OnceLock::new();
+static DISPLAY_VERSION: AtomicU64 = AtomicU64::new(1);
 
 fn bridge() -> &'static Mutex<ManagedBridgeState> {
     BRIDGE.get_or_init(|| Mutex::new(ManagedBridgeState::default()))
+}
+
+/// Returns the current iOS display-metrics version without taking a lock.
+pub fn display_version() -> u64 {
+    DISPLAY_VERSION.load(Ordering::Acquire)
 }
 
 /// Registers an Objective-C/iOS `os_log`/`NSLog` sink for native & managed log lines.
@@ -288,14 +295,28 @@ pub fn update_display_metrics_from_insets(
     let mut state = bridge()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let next_scale = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        state.snapshot.screen_scale
+    };
+    let next_dpi = if dpi > 0.0 && dpi.is_finite() {
+        dpi
+    } else {
+        state.snapshot.screen_dpi
+    };
+    let display_changed = state.snapshot.screen_width != w
+        || state.snapshot.screen_height != h
+        || state.snapshot.screen_scale.to_bits() != next_scale.to_bits()
+        || state.snapshot.screen_dpi.to_bits() != next_dpi.to_bits()
+        || state.snapshot.safe_area_x.to_bits() != safe_area[0].to_bits()
+        || state.snapshot.safe_area_y.to_bits() != safe_area[1].to_bits()
+        || state.snapshot.safe_area_width.to_bits() != safe_area[2].to_bits()
+        || state.snapshot.safe_area_height.to_bits() != safe_area[3].to_bits();
     state.snapshot.screen_width = w;
     state.snapshot.screen_height = h;
-    if scale > 0.0 && scale.is_finite() {
-        state.snapshot.screen_scale = scale;
-    }
-    if dpi > 0.0 && dpi.is_finite() {
-        state.snapshot.screen_dpi = dpi;
-    }
+    state.snapshot.screen_scale = next_scale;
+    state.snapshot.screen_dpi = next_dpi;
     state.snapshot.safe_area_x = safe_area[0];
     state.snapshot.safe_area_y = safe_area[1];
     state.snapshot.safe_area_width = safe_area[2];
@@ -306,7 +327,10 @@ pub fn update_display_metrics_from_insets(
     state.snapshot.low_power_mode = low_power_mode;
     state.snapshot.cutouts = cutouts;
     state.snapshot.cutout_count = cutout_count;
-    state.display_version = state.display_version.wrapping_add(1).max(1);
+    if display_changed {
+        state.display_version = state.display_version.wrapping_add(1).max(1);
+        DISPLAY_VERSION.store(state.display_version, Ordering::Release);
+    }
 }
 
 /// Updates cached display metrics from `UnityAppController`.
@@ -325,14 +349,34 @@ pub fn update_display_metrics(
     let mut state = bridge()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut display_changed = false;
     if width > 0 && height > 0 {
+        if state.snapshot.screen_width != width || state.snapshot.screen_height != height {
+            display_changed = true;
+        }
         state.snapshot.screen_width = width;
         state.snapshot.screen_height = height;
     }
-    if dpi > 0.0 {
+    if dpi > 0.0 && dpi.is_finite() {
+        if state.snapshot.screen_dpi.to_bits() != dpi.to_bits() {
+            display_changed = true;
+        }
         state.snapshot.screen_dpi = dpi;
     }
-    if safe_w > 0.0 && safe_h > 0.0 {
+    if safe_x.is_finite()
+        && safe_y.is_finite()
+        && safe_w.is_finite()
+        && safe_h.is_finite()
+        && safe_w > 0.0
+        && safe_h > 0.0
+    {
+        if state.snapshot.safe_area_x.to_bits() != safe_x.to_bits()
+            || state.snapshot.safe_area_y.to_bits() != safe_y.to_bits()
+            || state.snapshot.safe_area_width.to_bits() != safe_w.to_bits()
+            || state.snapshot.safe_area_height.to_bits() != safe_h.to_bits()
+        {
+            display_changed = true;
+        }
         state.snapshot.safe_area_x = safe_x;
         state.snapshot.safe_area_y = safe_y;
         state.snapshot.safe_area_width = safe_w;
@@ -342,7 +386,10 @@ pub fn update_display_metrics(
         state.snapshot.screen_orientation = orientation;
     }
     state.snapshot.low_power_mode = low_power_mode;
-    state.display_version = state.display_version.wrapping_add(1).max(1);
+    if display_changed {
+        state.display_version = state.display_version.wrapping_add(1).max(1);
+        DISPLAY_VERSION.store(state.display_version, Ordering::Release);
+    }
 }
 
 /// Handles the `display-info` native RPC for `Screen.currentResolution`, `Screen.resolutions`,
@@ -380,17 +427,20 @@ pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
     } else {
         (dpi / 160.0).max(1.0)
     };
-    let work_x = snap.safe_area_x.round() as i32;
-    let work_y = snap.safe_area_y.round() as i32;
-    let work_w = if snap.safe_area_width > 0.0 {
-        snap.safe_area_width.round() as i32
+    let safe_valid = snap.safe_area_x.is_finite()
+        && snap.safe_area_y.is_finite()
+        && snap.safe_area_width.is_finite()
+        && snap.safe_area_height.is_finite()
+        && snap.safe_area_width > 0.0
+        && snap.safe_area_height > 0.0;
+    let (work_x, work_y, work_w, work_h) = if safe_valid {
+        let wx = (snap.safe_area_x.round() as i32).clamp(0, width - 1);
+        let wy = (snap.safe_area_y.round() as i32).clamp(0, height - 1);
+        let ww = (snap.safe_area_width.round() as i32).clamp(1, width - wx);
+        let wh = (snap.safe_area_height.round() as i32).clamp(1, height - wy);
+        (wx, wy, ww, wh)
     } else {
-        width
-    };
-    let work_h = if snap.safe_area_height > 0.0 {
-        snap.safe_area_height.round() as i32
-    } else {
-        height
+        (0, 0, width, height)
     };
     let rate = serde_json::json!({ "numerator": 60u32, "denominator": 1u32 });
     Ok(serde_json::json!({
@@ -398,17 +448,17 @@ pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
         "available": true,
         "id": 0u64,
         "dpi": dpi,
-        "infoRefreshRate": rate,
+        "infoRefreshRate": &rate,
         "workArea": [work_x, work_y, work_w, work_h],
         "name": "iOS Display",
         "width": width,
         "height": height,
-        "refreshRate": { "numerator": 60u32, "denominator": 1u32 },
+        "refreshRate": &rate,
         "scaleFactor": scale,
         "modes": [{
             "width": width,
             "height": height,
-            "refreshRate": { "numerator": 60u32, "denominator": 1u32 },
+            "refreshRate": &rate,
         }],
     })
     .to_string())
@@ -977,6 +1027,11 @@ mod tests {
         assert_eq!(initial["modes"][0]["height"], 1179);
         let ver = initial["version"].as_u64().unwrap();
         assert!(ver >= 1);
+        assert_eq!(display_version(), ver);
+
+        // Identical display metrics must not bump version.
+        update_display_metrics_from_insets(2556, 1179, 3.0, 460.0, 59.0, 0.0, 59.0, 21.0, 3, 0);
+        assert_eq!(display_version(), ver);
 
         let cached: serde_json::Value =
             serde_json::from_str(&handle_display_info(&format!(r#"{{"since":{ver}}}"#)).unwrap())
@@ -984,13 +1039,31 @@ mod tests {
         assert_eq!(cached["unchanged"], true);
         assert_eq!(cached["version"], ver);
 
-        update_display_metrics_from_insets(1179, 2556, 3.0, 460.0, 0.0, 59.0, 0.0, 34.0, 1, 0);
-        let updated: serde_json::Value =
+        // Non-finite inputs must be ignored without corrupting snapshot or bumping version.
+        update_display_metrics(
+            2556,
+            1179,
+            f32::INFINITY,
+            f32::NAN,
+            -10.0,
+            f32::INFINITY,
+            100.0,
+            3,
+            0,
+        );
+        assert_eq!(display_version(), ver);
+
+        // Sub-pixel / negative safe area must clamp cleanly to non-negative origin and >= 1 size.
+        update_display_metrics(1179, 2556, 460.0, -5.0, -2.0, 0.25, 0.25, 1, 0);
+        let clamped: serde_json::Value =
             serde_json::from_str(&handle_display_info(&format!(r#"{{"since":{ver}}}"#)).unwrap())
                 .unwrap();
-        assert_eq!(updated["available"], true);
-        assert_eq!(updated["width"], 1179);
-        assert_eq!(updated["height"], 2556);
-        assert_ne!(updated["version"].as_u64().unwrap(), ver);
+        assert_eq!(clamped["available"], true);
+        assert_eq!(clamped["width"], 1179);
+        assert_eq!(clamped["height"], 2556);
+        assert_eq!(clamped["workArea"], serde_json::json!([0, 0, 1, 1]));
+        let ver2 = clamped["version"].as_u64().unwrap();
+        assert_ne!(ver2, ver);
+        assert_eq!(display_version(), ver2);
     }
 }

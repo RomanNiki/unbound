@@ -208,8 +208,7 @@ pub unsafe fn attach_metal_layer(
         None,
     )?;
 
-    crate::metal_plugin::provide_metal_plugin_interfaces();
-    let _ = crate::metal_plugin::attach_device(&resources.device, &resources.queue);
+    unbound_render::executor::provide_metal_plugin_interfaces();
     unbound_render::executor::set_render_buffer_texture_resolver(|handle, which| {
         backend_arc().render_buffer_texture(handle, which)
     });
@@ -247,10 +246,14 @@ pub unsafe fn attach_metal_layer(
         let mut mb = 2048u32;
         unsafe {
             if let Some(hal_dev) = resources.device.as_hal::<wgpu::hal::api::Metal>() {
+                use objc2::runtime::NSObjectProtocol;
                 use objc2_metal::MTLDevice;
-                let bytes = hal_dev.raw_device().recommendedMaxWorkingSetSize();
-                if bytes > 0 {
-                    mb = ((bytes / (1024 * 1024)) as u64).clamp(256, u32::MAX as u64) as u32;
+                let raw_dev = hal_dev.raw_device();
+                if raw_dev.respondsToSelector(objc2::sel!(recommendedMaxWorkingSetSize)) {
+                    let bytes = raw_dev.recommendedMaxWorkingSetSize();
+                    if bytes > 0 {
+                        mb = (bytes / (1024 * 1024)).clamp(256, i32::MAX as u64) as u32;
+                    }
                 }
             }
         }
@@ -310,11 +313,10 @@ pub fn present_latest_frame() -> Result<()> {
         .clone();
     let mut st = render_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(presenter) = st.presenter.as_mut() {
-        let _ = presenter.present_frame(frame.as_ref(), |tex| {
+        let _ = presenter.present_frame(frame.as_ref(), |_tex| {
             if crate::plugins::has_queued_render_events() {
-                crate::metal_plugin::with_frame_scope(tex, || {
-                    let _ = crate::plugins::execute_queued_render_events();
-                });
+                let _ = crate::plugins::execute_queued_render_events();
+                unbound_render::executor::commit_metal_plugin_outside();
             }
         });
     }
@@ -331,7 +333,6 @@ pub fn shutdown() {
     }
     st.presenter = None;
     st.resources = None;
-    crate::metal_plugin::detach_device();
 }
 
 /// Dispatches rendering RPCs (`shader-passes`, `shader-warmup`, `graphics-fence`,

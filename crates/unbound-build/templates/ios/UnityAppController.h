@@ -156,6 +156,7 @@ int32_t unbound_ios_render_read_pixels(uint64_t texture, int32_t x, int32_t y, i
 int32_t unbound_ios_render_read_texture(uint64_t texture, int32_t mip, int32_t layer, int32_t x, int32_t y, int32_t width, int32_t height, int32_t flags, void* out_buf);
 int32_t unbound_ios_render_read_buffer(uint64_t buffer, int64_t offset, int64_t size, void* out_buf);
 uint32_t unbound_ios_render_gpu_shader_caps(void);
+uint64_t unbound_ios_display_version(void);
 uint64_t unbound_ios_render_native_texture(uint64_t texture, int32_t depth);
 int32_t unbound_ios_render_external_texture(uint64_t texture, uint64_t native, const void* info, void* out_buf);
 int32_t unbound_ios_font_glyph(uint64_t font, uint32_t codepoint, float size, int32_t style, void* out_info, void* out_buf);
