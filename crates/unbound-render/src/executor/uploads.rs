@@ -471,6 +471,8 @@ impl UnityRenderer {
                 buffer_slot_scratch: Vec::new(),
                 planned_scratch: Vec::new(),
                 pass_indices_scratch: Vec::new(),
+                #[cfg(feature = "runtime-shader-compile")]
+                precompile_keywords: Vec::new(),
                 instanced_fallback_overrides: Vec::new(),
                 last_prop_summary: None,
                 batch_id: 1,

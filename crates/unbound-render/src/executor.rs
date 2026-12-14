@@ -29,6 +29,7 @@ mod copy_blit;
 mod draw;
 mod encode;
 mod execute;
+mod precompile;
 pub(crate) mod readback;
 pub(super) mod staging;
 mod targets;
@@ -806,6 +807,9 @@ struct DrawBatchAndStagingState {
     planned_scratch: Vec<Planned>,
     /// Reusable per-draw scratch buffer of `(pass_index, source)` (0=forward, 1=all, 2=explicit_all).
     pass_indices_scratch: Vec<(usize, u8)>,
+    /// Reusable simulated keyword list for zero-allocation batch pre-compilation scanning.
+    #[cfg(feature = "runtime-shader-compile")]
+    precompile_keywords: Vec<PropName>,
     /// Reusable override scratch buffer for GPU instanced fallback replay with per-instance props.
     instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
     /// Per-batch 1-entry cache of `scan_draw_properties` keyed by `draw.properties` arena range

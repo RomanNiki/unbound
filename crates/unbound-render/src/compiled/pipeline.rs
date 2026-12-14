@@ -270,6 +270,18 @@ pub(crate) fn build_program_gpu(
     })
 }
 
+/// Cloned immutable inputs for building a `wgpu::RenderPipeline` off the render thread.
+pub(crate) struct PsoBuildInputs {
+    pub(crate) shader: String,
+    pub(crate) layout: wgpu::PipelineLayout,
+    pub(crate) vertex: wgpu::ShaderModule,
+    pub(crate) fragment: wgpu::ShaderModule,
+    pub(crate) program: Arc<Compiled>,
+    pub(crate) vertex_stream_mask: u8,
+    pub(crate) native_stages: Option<wgpu::NativeGraphicsStages>,
+    pub(crate) depthless: Option<Result<Depthless, String>>,
+}
+
 /// Builds a `wgpu::RenderPipeline` for a compiled program and `PipelineKey`, optionally creating
 /// a depth-stripped fragment module when drawing into a target without a depth buffer. Shared by
 /// synchronous pipeline creation and background async shader workers.
@@ -714,37 +726,7 @@ impl CompiledPrograms {
             match res {
                 #[cfg(feature = "runtime-shader-compile")]
                 crate::async_shader::AsyncResult::VariantGpuReady { key, gpu } => {
-                    if let Some(&existing_id) = self.variant_cache.get(&key) {
-                        if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
-                            if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
-                                existing_gpu.depthless = gpu.depthless;
-                            }
-                            for (pk, pipeline) in gpu.pipelines {
-                                existing_gpu.pipelines.entry(pk).or_insert(pipeline);
-                            }
-                        }
-                        continue;
-                    }
-                    let canonical_key = crate::async_shader::VariantKey::from_hash(
-                        key.program_hash,
-                        &gpu.program.keywords,
-                        key.linear,
-                        &key.uav_formats,
-                    );
-                    if let Some(&existing_id) = self.canonical_variants.get(&canonical_key) {
-                        self.variant_cache.insert(key, existing_id);
-                        if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
-                            if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
-                                existing_gpu.depthless = gpu.depthless;
-                            }
-                            for (pk, pipeline) in gpu.pipelines {
-                                existing_gpu.pipelines.entry(pk).or_insert(pipeline);
-                            }
-                        }
-                        continue;
-                    }
-                    let ptr_key = Arc::as_ptr(&gpu.program) as usize;
-                    self.install_program_gpu(Some(ptr_key), Some(key), Some(canonical_key), *gpu);
+                    self.merge_or_install_program_gpu(key, *gpu);
                 }
                 #[cfg(feature = "runtime-shader-compile")]
                 crate::async_shader::AsyncResult::VariantCompiled {
@@ -852,6 +834,121 @@ impl CompiledPrograms {
             }
         }
         count
+    }
+
+    /// Cloned immutable GPU handles needed to build a `wgpu::RenderPipeline` for an already
+    /// compiled `ProgramGpu` on a worker thread.
+    pub(crate) fn clone_pso_inputs(&self, id: u32) -> Option<PsoBuildInputs> {
+        let gpu = self.programs.get(id as usize)?;
+        Some(PsoBuildInputs {
+            shader: gpu.shader.clone(),
+            layout: gpu.layout.clone(),
+            vertex: gpu.vertex.clone(),
+            fragment: gpu.fragment.clone(),
+            program: Arc::clone(&gpu.program),
+            vertex_stream_mask: gpu.vertex_stream_mask,
+            native_stages: gpu.native_stages.clone(),
+            depthless: gpu.depthless.clone(),
+        })
+    }
+
+    /// Merges a prebuilt [`ProgramGpu`] (and any prebuilt render pipelines) into the variant and
+    /// canonical caches, deduplicating against existing entries.
+    pub(crate) fn merge_or_install_program_gpu(
+        &mut self,
+        key: crate::async_shader::VariantKey,
+        gpu: ProgramGpu,
+    ) {
+        if let Some(&existing_id) = self.variant_cache.get(&key) {
+            if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
+                if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
+                    existing_gpu.depthless = gpu.depthless;
+                }
+                for (pk, pipeline) in gpu.pipelines {
+                    existing_gpu.pipelines.entry(pk).or_insert(pipeline);
+                }
+            }
+            return;
+        }
+        let canonical_key = crate::async_shader::VariantKey::from_hash(
+            key.program_hash,
+            &gpu.program.keywords,
+            key.linear,
+            &key.uav_formats,
+        );
+        if let Some(&existing_id) = self.canonical_variants.get(&canonical_key) {
+            self.variant_cache.insert(key, existing_id);
+            if let Some(existing_gpu) = self.programs.get_mut(existing_id as usize) {
+                if existing_gpu.depthless.is_none() && gpu.depthless.is_some() {
+                    existing_gpu.depthless = gpu.depthless;
+                }
+                for (pk, pipeline) in gpu.pipelines {
+                    existing_gpu.pipelines.entry(pk).or_insert(pipeline);
+                }
+            }
+            return;
+        }
+        let ptr_key = Arc::as_ptr(&gpu.program) as usize;
+        self.install_program_gpu(Some(ptr_key), Some(key), Some(canonical_key), gpu);
+    }
+
+    /// Installs a variant compilation outcome produced by scoped parallel batch pre-compilation.
+    #[cfg(feature = "runtime-shader-compile")]
+    pub(crate) fn install_precompiled_variant(
+        &mut self,
+        key: crate::async_shader::VariantKey,
+        shader: &str,
+        result: Result<ProgramGpu, String>,
+    ) {
+        match result {
+            Ok(gpu) => self.merge_or_install_program_gpu(key, gpu),
+            Err(reason) => {
+                if !self.failed.contains(&key) {
+                    tracing::warn!(
+                        "shader `{shader}` (keywords: {}): a pass does not compile for Unbound, so it draws with the error shader: {reason}",
+                        if key.keywords.is_empty() {
+                            "none".to_string()
+                        } else {
+                            key.keywords.join(" ")
+                        }
+                    );
+                    self.failed.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Installs a render pipeline built by scoped parallel batch pre-compilation for an already
+    /// compiled `ProgramGpu`.
+    pub(crate) fn install_precompiled_pipeline(
+        &mut self,
+        id: u32,
+        key: PipelineKey,
+        result: Result<
+            (wgpu::RenderPipeline, Option<Result<Depthless, String>>),
+            (String, Option<Result<Depthless, String>>),
+        >,
+    ) {
+        let Some(gpu) = self.programs.get_mut(id as usize) else {
+            return;
+        };
+        match result {
+            Ok((pipeline, depthless)) => {
+                if gpu.depthless.is_none()
+                    && let Some(d) = depthless
+                {
+                    gpu.depthless = Some(d);
+                }
+                gpu.pipelines.entry(key).or_insert(pipeline);
+            }
+            Err((_, depthless)) => {
+                if gpu.depthless.is_none()
+                    && let Some(d) = depthless
+                {
+                    gpu.depthless = Some(d);
+                }
+            }
+        }
     }
 
     pub(super) fn install_program_gpu(
