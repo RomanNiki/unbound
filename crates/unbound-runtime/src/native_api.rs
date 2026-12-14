@@ -2059,6 +2059,27 @@ fn upload_particle_mesh_native_inner(handle: u64, buffer_id: u64) {
     if handle == 0 || buffer_id == 0 {
         return;
     }
+    let backend = state::backend();
+    if backend.is_null() {
+        return;
+    }
+    if backend.supports_prepacked_mesh() {
+        let prepacked = unbound_world::particle_mesh::with_native_mesh(buffer_id, |snap| {
+            owned::pack_particle_mesh_soa(
+                snap.positions,
+                snap.normals,
+                snap.tangents,
+                snap.colors,
+                snap.uvs,
+                snap.indices,
+                snap.index_count,
+            )
+        });
+        if let Some(prepacked) = prepacked {
+            backend.upload_mesh_prepacked(handle, prepacked);
+        }
+        return;
+    }
     let mesh = unbound_world::particle_mesh::with_native_mesh(buffer_id, |snap| {
         const INV_255: f32 = 1.0 / 255.0;
         let positions: Vec<Vector3> = snap
@@ -2128,7 +2149,7 @@ fn upload_particle_mesh_native_inner(handle: u64, buffer_id: u64) {
         }
     });
     if let Some(mesh) = mesh {
-        state::backend().upload_mesh(handle, mesh);
+        backend.upload_mesh(handle, mesh);
     }
 }
 

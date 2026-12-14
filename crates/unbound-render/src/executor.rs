@@ -74,6 +74,7 @@ use unbound_shaders::SampleKind;
 #[derive(Debug)]
 pub enum Upload {
     UploadMesh(u64, owned::Mesh),
+    UploadMeshPrepacked(u64, owned::PrepackedMesh),
     UploadMeshDeformed {
         handle: u64,
         positions: Vec<crate::protocol::Vector3>,

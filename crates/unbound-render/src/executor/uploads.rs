@@ -3,8 +3,9 @@
 use super::*;
 
 /// Maximum coalesced CPU-to-GPU staging payload accumulated in a single deferred batch before
-/// forcing a submission, bounding transient upload memory on large loads or offscreen runs.
-pub(super) const MAX_STAGING_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// forcing a submission, bounding transient upload memory on large loads or offscreen runs while
+/// keeping dynamic particle-heavy frames inside the reusable `StagingRing`.
+pub(super) const MAX_STAGING_BATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Largest individual buffer upload coalesced through the shared staging buffer; larger single
 /// uploads write directly via `wgpu::Queue::write_buffer` so the reusable staging buffer does not
 /// grow to hold one-off giant assets.
@@ -874,7 +875,9 @@ impl UnityRenderer {
             | Upload::TextureMipBias(_, _)
             | Upload::TextureMipLimit(_, _, _)
             | Upload::TextureSampler(_, _) => false,
-            Upload::UploadMesh(handle, _) | Upload::UploadMeshDeformed { handle, .. } => {
+            Upload::UploadMesh(handle, _)
+            | Upload::UploadMeshPrepacked(handle, _)
+            | Upload::UploadMeshDeformed { handle, .. } => {
                 self.batch.pending_mesh_handles.contains(handle)
             }
             Upload::UploadTexture(handle, _) | Upload::ReleaseTexture(handle) => {
@@ -948,7 +951,11 @@ impl UnityRenderer {
             .last()
             .is_none_or(|c| c.chunk.buffer.size().saturating_sub(c.written) < aligned_u64);
         if need_new_chunk {
-            let req = aligned_u64.max(256 * 1024);
+            // Scale subsequent chunks in the same frame (256 KiB -> 512 KiB -> 1 MiB -> 2 MiB) so
+            // heavy dynamic particle/mesh upload frames reuse a handful of larger mapped chunks
+            // instead of churning dozens of 256 KiB buffers past `MAX_RETAINED_CHUNKS`.
+            let min_chunk = (256 * 1024u64) << self.batch.pre_stage_direct_chunks.len().min(3);
+            let req = aligned_u64.max(min_chunk);
             let Some(chunk) =
                 self.batch
                     .staging_ring
@@ -1195,6 +1202,64 @@ impl UnityRenderer {
                     .positions
                     .iter()
                     .all(|p| p.x == 0.0 && p.y == 0.0 && p.z == 0.0);
+                self.resources.meshes.insert(
+                    handle,
+                    GpuMesh {
+                        vertex,
+                        sections,
+                        extra,
+                        index,
+                        submeshes,
+                        all_positions_zero,
+                    },
+                );
+            }
+            Upload::UploadMeshPrepacked(handle, mut mesh) => {
+                let old = self.resources.meshes.remove(&handle);
+                let (old_vertex, old_extra, old_index) = match old {
+                    Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
+                    None => (None, None, None),
+                };
+                let extra = mesh.extra_vertices.take().map(|e| {
+                    self.write_mesh_buffer(
+                        old_extra,
+                        bytemuck::cast_slice(&e),
+                        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                        "unbound extra vertices",
+                    )
+                });
+                let vertex = self.write_mesh_buffer(
+                    old_vertex,
+                    &mesh.vertex_bytes,
+                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+                    "unbound vertices",
+                );
+                let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
+                    && old_index.as_ref().is_some_and(|buffer| {
+                        buffer.size() >= (mesh.indices.len() as u64 * 4).max(16)
+                    });
+                self.invalidate_mesh_buffers(handle, keep_gpu_indices);
+                let index = if keep_gpu_indices {
+                    old_index.unwrap()
+                } else {
+                    self.write_mesh_buffer(
+                        old_index,
+                        bytemuck::cast_slice(&mesh.indices),
+                        wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
+                        "unbound indices",
+                    )
+                };
+                let submeshes = vec![resources::SubMesh {
+                    start: 0,
+                    count: mesh.index_count,
+                    quad_start: 0,
+                    quad_count: 0,
+                    base_vertex: 0,
+                    topology: resources::Topology::Triangles,
+                }];
+                let sections = mesh.sections;
+                let all_positions_zero = mesh.all_positions_zero;
+                crate::protocol::owned::recycle_prepacked_mesh(mesh);
                 self.resources.meshes.insert(
                     handle,
                     GpuMesh {
