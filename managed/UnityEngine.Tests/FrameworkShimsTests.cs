@@ -1414,9 +1414,15 @@ namespace UnityEngine.Tests
 
                 var (rawWeak, fixedWeak, failure) = RunCollectibleBinaryFormatterScenario(tempDir);
 
+                // Drain every unloaded collectible context before returning or rethrowing so deferred
+                // collection never flushes CoreCLR's cast table during a later test (CollectibleContexts contract).
+                bool rawCollected = rawWeak == null || CollectibleContexts.WaitForCollection(rawWeak);
+                bool fixedCollected = fixedWeak == null || CollectibleContexts.WaitForCollection(fixedWeak);
                 failure?.Throw();
-                Assert.True(rawWeak == null || CollectibleContexts.WaitForCollection(rawWeak), "Raw collectible GameLoadContext was not collected");
-                Assert.True(fixedWeak == null || CollectibleContexts.WaitForCollection(fixedWeak), "Redirected collectible GameLoadContext was not collected");
+                Assert.NotNull(rawWeak);
+                Assert.NotNull(fixedWeak);
+                Assert.True(rawCollected, "Raw collectible GameLoadContext was not collected");
+                Assert.True(fixedCollected, "Redirected collectible GameLoadContext was not collected");
             }
             finally
             {
@@ -1734,6 +1740,29 @@ namespace UnityEngine.Tests
                             catch (NullReferenceException) { b = true; }
                             return a && b;
                         }
+
+                        sealed class CustomFormatter : IFormatter
+                        {
+                            public SerializationBinder Binder { get; set; }
+                            public StreamingContext Context { get; set; }
+                            public ISurrogateSelector SurrogateSelector { get; set; }
+                            public int DeserializeCalls;
+                            public object Deserialize(Stream serializationStream)
+                            {
+                                DeserializeCalls++;
+                                return "custom:" + serializationStream.Length;
+                            }
+                            public void Serialize(Stream serializationStream, object graph) => throw new NotImplementedException();
+                        }
+
+                        public static string CustomIFormatterPassthrough()
+                        {
+                            var custom = new CustomFormatter();
+                            IFormatter fmt = custom;
+                            using var ms = new MemoryStream(new byte[] { 1, 2, 3, 4 });
+                            var result = (string)fmt.Deserialize(ms);
+                            return $"{result}:{custom.DeserializeCalls}";
+                        }
                     }
                     """;
 
@@ -1803,6 +1832,7 @@ namespace UnityEngine.Tests
                     Assert.True((bool)probe.GetMethod("AssemblyFormatSimpleVsFull").Invoke(null, new object[] { listBytes }));
                     Assert.True((bool)probe.GetMethod("MissingAssemblyStillThrowsSerializationException").Invoke(null, new object[] { listBytes, modelName }));
                     Assert.True((bool)probe.GetMethod("NullReceiverThrows").Invoke(null, null));
+                    Assert.Equal("custom:4:1", (string)probe.GetMethod("CustomIFormatterPassthrough").Invoke(null, null));
                 }
                 finally
                 {

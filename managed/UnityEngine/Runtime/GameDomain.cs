@@ -1037,7 +1037,7 @@ namespace Unbound.Runtime
             sb.Append(typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId.ToString("N"));
             if (EditorHooks.Current.EditorAssembly is Assembly editorAsm)
                 sb.Append('|').Append(editorAsm.ManifestModule.ModuleVersionId.ToString("N"));
-            sb.Append('|').Append(ImageFilterVersion ?? "").Append('\n');
+            sb.Append('|').Append(AdaptedManifest.EffectiveFilterKey()).Append('\n');
             foreach (var pair in entries)
                 sb.Append(pair.Key).Append('=').Append(pair.Value).Append('\n');
             return GameLoadContext.Hash(Encoding.UTF8.GetBytes(sb.ToString()), "all-assemblies");
@@ -1230,16 +1230,17 @@ namespace Unbound.Runtime
                 if (string.Equals(asm.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
                     return asm;
             }
-            if (s_Context != null)
+            var ctx = s_Context;
+            if (ctx != null)
             {
-                foreach (var asm in s_Context.Assemblies)
+                foreach (var asm in ctx.Assemblies)
                 {
                     if (string.Equals(asm.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
                         return asm;
                 }
-                if (s_Context.Has(simpleName))
+                if (ctx.Has(simpleName))
                 {
-                    try { return s_Context.LoadFromAssemblyName(new AssemblyName(simpleName)); }
+                    try { return ctx.LoadFromAssemblyName(new AssemblyName(simpleName)); }
                     catch (Exception) { }
                 }
             }
