@@ -132,13 +132,23 @@ namespace Unity.Collections.LowLevel.Unsafe
         {
             if (!type.IsValueType || type.IsPointer || type.IsFunctionPointer) return IntPtr.Size;
             if (TryGetKnownPrimitiveSize(type, out int known)) return known;
+            var nullableUnderlying = Nullable.GetUnderlyingType(type);
+            if (nullableUnderlying != null)
+            {
+                int align = ComputeAlignmentNoDynamicCode(nullableUnderlying);
+                int elemSize = ComputeSizeOfNoDynamicCode(nullableUnderlying);
+                int valueOffset = align <= 1 ? 1 : ((1 + align - 1) / align) * align;
+                int total = valueOffset + elemSize;
+                int remN = total % align;
+                return remN == 0 ? total : total + (align - remN);
+            }
 
             int pack = 0;
             int explicitSize = 0;
             var layout = type.StructLayoutAttribute;
             if (layout != null)
             {
-                pack = layout.Pack;
+                if (layout.Value != LayoutKind.Auto) pack = layout.Pack;
                 explicitSize = layout.Size;
             }
 
@@ -158,7 +168,8 @@ namespace Unity.Collections.LowLevel.Unsafe
                 int fieldOffset = ComputeFieldOffsetNoDynamicCode(field);
                 int fieldSize = ComputeSizeOfNoDynamicCode(field.FieldType);
                 int fieldAlign = ComputeAlignmentNoDynamicCode(field.FieldType);
-                if (pack > 0 && fieldAlign > pack) fieldAlign = pack;
+                if (pack > 0 && field.FieldType.IsValueType && !field.FieldType.IsPointer && !field.FieldType.IsFunctionPointer && fieldAlign > pack)
+                    fieldAlign = pack;
                 if (fieldAlign > maxAlign) maxAlign = fieldAlign;
                 int end = fieldOffset + fieldSize;
                 if (end > maxEnd) maxEnd = end;
@@ -173,6 +184,8 @@ namespace Unity.Collections.LowLevel.Unsafe
         static int ComputeAlignmentNoDynamicCode(Type type)
         {
             if (!type.IsValueType || type.IsPointer || type.IsFunctionPointer) return IntPtr.Size;
+            var nullableUnderlying = Nullable.GetUnderlyingType(type);
+            if (nullableUnderlying != null) return ComputeAlignmentNoDynamicCode(nullableUnderlying);
             if (type.IsEnum) type = Enum.GetUnderlyingType(type);
             if (type == typeof(bool) || type == typeof(byte) || type == typeof(sbyte)) return 1;
             if (type == typeof(short) || type == typeof(ushort) || type == typeof(char)) return 2;
@@ -181,12 +194,14 @@ namespace Unity.Collections.LowLevel.Unsafe
             if (type == typeof(IntPtr) || type == typeof(UIntPtr)) return IntPtr.Size;
             if (type == typeof(decimal)) return 8;
 
-            int pack = type.StructLayoutAttribute?.Pack ?? 0;
+            var layout = type.StructLayoutAttribute;
+            int pack = layout != null && layout.Value != LayoutKind.Auto ? layout.Pack : 0;
             int maxAlign = 1;
             foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
             {
                 int fieldAlign = ComputeAlignmentNoDynamicCode(field.FieldType);
-                if (pack > 0 && fieldAlign > pack) fieldAlign = pack;
+                if (pack > 0 && field.FieldType.IsValueType && !field.FieldType.IsPointer && !field.FieldType.IsFunctionPointer && fieldAlign > pack)
+                    fieldAlign = pack;
                 if (fieldAlign > maxAlign) maxAlign = fieldAlign;
             }
             return maxAlign;

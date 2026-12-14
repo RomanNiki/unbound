@@ -1701,6 +1701,31 @@ fn parse_ld_undefined_symbols(output: &str) -> BTreeSet<String> {
     undefs
 }
 
+fn unescape_pbx_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            match next {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn unquote_pbx_token(raw: &str) -> &str {
     let s = raw
         .trim()
@@ -1775,22 +1800,44 @@ fn remap_force_load_to_plugins_path(
     if !candidate.exists() {
         return None;
     }
-    let rewritten = if let Some(rest) = raw_trimmed.strip_prefix("Libraries/") {
-        format!("Libraries/Plugins/{rest}")
-    } else if let Some(idx) = raw_trimmed.find("/Libraries/") {
-        let mut s = String::with_capacity(raw_trimmed.len() + "/Plugins".len());
-        s.push_str(&raw_trimmed[..idx + "/Libraries/".len()]);
-        s.push_str("Plugins/");
-        s.push_str(&raw_trimmed[idx + "/Libraries/".len()..]);
-        s
-    } else {
-        return None;
-    };
+    let xcode_dir_prefix = format!(
+        "{}/Libraries/",
+        xcode_dir.to_string_lossy().trim_end_matches('/')
+    );
+    let known_prefixes = [
+        "Libraries/",
+        "$(PROJECT_DIR)/Libraries/",
+        "${PROJECT_DIR}/Libraries/",
+        "$(SRCROOT)/Libraries/",
+        "${SRCROOT}/Libraries/",
+        xcode_dir_prefix.as_str(),
+    ];
+    let rewritten = known_prefixes.iter().find_map(|prefix| {
+        raw_trimmed
+            .strip_prefix(prefix)
+            .map(|rest| format!("{prefix}Plugins/{rest}"))
+    })?;
     Some((rewritten, candidate))
 }
 
+fn format_force_load_path_arg(rewritten: &str, was_inner_quoted: bool) -> String {
+    if was_inner_quoted || rewritten.chars().any(char::is_whitespace) {
+        format!("\"{rewritten}\"")
+    } else {
+        rewritten.to_string()
+    }
+}
+
 fn evaluate_force_load_entry(xcode_dir: &Path, raw_path: &str, sdk: IosSdk) -> ForceLoadAction {
-    let trimmed = raw_path.trim().trim_matches('"');
+    let unescaped = unescape_pbx_string(raw_path.trim());
+    let raw_inner = unescaped.trim();
+    let was_inner_quoted =
+        raw_inner.len() >= 2 && raw_inner.starts_with('"') && raw_inner.ends_with('"');
+    let trimmed = if was_inner_quoted {
+        &raw_inner[1..raw_inner.len() - 1]
+    } else {
+        raw_inner
+    };
     if trimmed.is_empty() {
         return ForceLoadAction::Keep;
     }
@@ -1831,7 +1878,10 @@ fn evaluate_force_load_entry(xcode_dir: &Path, raw_path: &str, sdk: IosSdk) -> F
     } else if let Some((rewritten, candidate)) =
         remap_force_load_to_plugins_path(xcode_dir, trimmed, &resolved)
     {
-        (candidate, Some(rewritten))
+        (
+            candidate,
+            Some(format_force_load_path_arg(&rewritten, was_inner_quoted)),
+        )
     } else {
         return ForceLoadAction::PruneMissing;
     };
@@ -2559,6 +2609,7 @@ const MACHO_N_STAB: u8 = 0xe0;
 const MACHO_N_TYPE: u8 = 0x0e;
 const MACHO_N_EXT: u8 = 0x01;
 const MACHO_N_UNDF: u8 = 0x00;
+const MACHO_N_WEAK_REF: u16 = 0x0040;
 const MACHO_N_WEAK_DEF: u16 = 0x0080;
 
 fn read_u16_endian(bytes: &[u8], little_endian: bool) -> u16 {
@@ -2852,6 +2903,7 @@ struct MachoExtSym<'a> {
     name: &'a str,
     is_defined: bool,
     is_text: bool,
+    is_weak_ref: bool,
     is_weak_def: bool,
 }
 
@@ -2989,6 +3041,7 @@ fn visit_macho_ext_symbols(
             name: sym_str,
             is_defined,
             is_text,
+            is_weak_ref: (n_desc & MACHO_N_WEAK_REF) != 0,
             is_weak_def: (n_desc & MACHO_N_WEAK_DEF) != 0,
         });
     }
@@ -3071,7 +3124,7 @@ fn arm64_ar_slice_is_complete_against_peers(
         visit_macho_ext_symbols(f, m_off, m_size, &mut |sym| {
             if sym.is_defined {
                 arm64_defined.insert(sym.name.to_string());
-            } else {
+            } else if !sym.is_weak_ref {
                 arm64_undef.insert(sym.name.to_string());
             }
         });
@@ -6594,23 +6647,29 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
             return Ok(0);
         };
         let tmp_path = archive_path.with_extension(format!("dedup.{}.tmp", std::process::id()));
-        fs::write(&tmp_path, &out)?;
-        fs::rename(&tmp_path, archive_path)?;
-
-        #[cfg(target_os = "macos")]
-        {
-            let ranlib = Command::new("/usr/bin/ranlib")
-                .arg(archive_path)
-                .output()
-                .context("running ranlib after archive member deduplication")?;
-            if !ranlib.status.success() {
-                bail!(
-                    "ranlib failed on {}: {}",
-                    archive_path.display(),
-                    String::from_utf8_lossy(&ranlib.stderr).trim()
-                );
+        let replace_result = (|| -> Result<()> {
+            fs::write(&tmp_path, &out)?;
+            #[cfg(target_os = "macos")]
+            {
+                let ranlib = Command::new("/usr/bin/ranlib")
+                    .arg(&tmp_path)
+                    .output()
+                    .context("running ranlib after archive member deduplication")?;
+                if !ranlib.status.success() {
+                    bail!(
+                        "ranlib failed on {}: {}",
+                        archive_path.display(),
+                        String::from_utf8_lossy(&ranlib.stderr).trim()
+                    );
+                }
             }
+            fs::rename(&tmp_path, archive_path)?;
+            Ok(())
+        })();
+        if replace_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
+        replace_result?;
         return Ok(dropped);
     }
 
@@ -6629,50 +6688,54 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
         };
         let tmp_slice =
             archive_path.with_extension(format!("arm64.dedup.{}.a", std::process::id()));
-        fs::write(&tmp_slice, &out)?;
+        let tmp_fat = archive_path.with_extension(format!("fat.dedup.{}.a", std::process::id()));
+        let replace_result = (|| -> Result<()> {
+            fs::write(&tmp_slice, &out)?;
 
-        #[cfg(target_os = "macos")]
-        {
-            let ranlib = Command::new("/usr/bin/ranlib")
-                .arg(&tmp_slice)
-                .output()
-                .context("running ranlib on deduplicated arm64 fat archive slice")?;
-            if !ranlib.status.success() {
-                let _ = fs::remove_file(&tmp_slice);
-                bail!(
-                    "ranlib failed on {}: {}",
-                    tmp_slice.display(),
-                    String::from_utf8_lossy(&ranlib.stderr).trim()
-                );
+            #[cfg(target_os = "macos")]
+            {
+                let ranlib = Command::new("/usr/bin/ranlib")
+                    .arg(&tmp_slice)
+                    .output()
+                    .context("running ranlib on deduplicated arm64 fat archive slice")?;
+                if !ranlib.status.success() {
+                    bail!(
+                        "ranlib failed on {}: {}",
+                        tmp_slice.display(),
+                        String::from_utf8_lossy(&ranlib.stderr).trim()
+                    );
+                }
+                let lipo = Command::new("/usr/bin/lipo")
+                    .arg(archive_path)
+                    .args(["-replace", "arm64"])
+                    .arg(&tmp_slice)
+                    .arg("-output")
+                    .arg(&tmp_fat)
+                    .output()
+                    .context("running lipo -replace arm64 after archive member deduplication")?;
+                if !lipo.status.success() {
+                    bail!(
+                        "lipo -replace arm64 failed on {}: {}",
+                        archive_path.display(),
+                        String::from_utf8_lossy(&lipo.stderr).trim()
+                    );
+                }
+                fs::rename(&tmp_fat, archive_path)?;
+                Ok(())
             }
-            let tmp_fat =
-                archive_path.with_extension(format!("fat.dedup.{}.a", std::process::id()));
-            let lipo = Command::new("/usr/bin/lipo")
-                .arg(archive_path)
-                .args(["-replace", "arm64"])
-                .arg(&tmp_slice)
-                .arg("-output")
-                .arg(&tmp_fat)
-                .output()
-                .context("running lipo -replace arm64 after archive member deduplication")?;
-            let _ = fs::remove_file(&tmp_slice);
-            if !lipo.status.success() {
-                let _ = fs::remove_file(&tmp_fat);
-                bail!(
-                    "lipo -replace arm64 failed on {}: {}",
-                    archive_path.display(),
-                    String::from_utf8_lossy(&lipo.stderr).trim()
-                );
-            }
-            fs::rename(&tmp_fat, archive_path)?;
-            return Ok(dropped);
-        }
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            fs::rename(&tmp_slice, archive_path)?;
-            return Ok(dropped);
+            #[cfg(not(target_os = "macos"))]
+            {
+                fs::rename(&tmp_slice, archive_path)?;
+                Ok(())
+            }
+        })();
+        let _ = fs::remove_file(&tmp_slice);
+        if replace_result.is_err() {
+            let _ = fs::remove_file(&tmp_fat);
         }
+        replace_result?;
+        return Ok(dropped);
     }
 
     Ok(0)
@@ -12255,9 +12318,12 @@ ld: unresolved entries not found for architecture arm64
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let xcode_dir = dir.join("XcodeProject");
+        // Nest xcode_dir under a parent directory named "Libraries" to prove prefix remapping
+        // never rewrites ancestor path segments above xcode_dir.
+        let xcode_dir = dir.join("Libraries/XcodeProject");
         fs::create_dir_all(xcode_dir.join("Unity-iPhone.xcodeproj")).unwrap();
         fs::create_dir_all(xcode_dir.join("Libraries/Plugins/SampleKit/Plugins/iOS")).unwrap();
+        fs::create_dir_all(xcode_dir.join("Libraries/Plugins/Vendor v4.12/iOS")).unwrap();
 
         let dev_obj = make_synthetic_macho64_object(
             MACHO_CPU_TYPE_ARM64,
@@ -12271,32 +12337,55 @@ ld: unresolved entries not found for architecture arm64
             &dev_ar,
         )
         .unwrap();
+        fs::write(
+            xcode_dir.join("Libraries/Plugins/Vendor v4.12/iOS/libSpaced.a"),
+            &dev_ar,
+        )
+        .unwrap();
 
-        let pbxproj = r#"// !$*UTF8*$!
-{
-	objects = {
-		CCCC1111CCCC1111CCCC1111 /* Release */ = {
+        let abs_unmapped = xcode_dir
+            .join("Libraries/SampleKit/Plugins/iOS/libSample.a")
+            .to_string_lossy()
+            .into_owned();
+        let abs_expected = xcode_dir
+            .join("Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a")
+            .to_string_lossy()
+            .into_owned();
+
+        let pbxproj = format!(
+            r#"// !$*UTF8*$!
+{{
+	objects = {{
+		CCCC1111CCCC1111CCCC1111 /* Release */ = {{
 			isa = XCBuildConfiguration;
-			buildSettings = {
+			buildSettings = {{
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-force_load $(PROJECT_DIR)/Libraries/SampleKit/Plugins/iOS/libSample.a",
 					"-Wl,-force_load,$(SRCROOT)/Libraries/SampleKit/Plugins/iOS/libSample.a",
 					"-force_load",
 					"$(PROJECT_DIR)/Libraries/SampleKit/Plugins/iOS/libSample.a",
+					"-force_load \"{abs_unmapped}\"",
+					"-force_load \"$(SRCROOT)/Libraries/Plugins/Vendor v4.12/iOS/libSpaced.a\"",
+					"-force_load \"$(PROJECT_DIR)/Libraries/Vendor v4.12/iOS/libSpaced.a\"",
+					"-force_load",
+					"\"$(PROJECT_DIR)/Libraries/Vendor v4.12/iOS/libSpaced.a\"",
 					"-force_load $(PROJECT_DIR)/Libraries/MissingKit/libMissing.a",
 					"-force_load $(PODS_ROOT)/SamplePod/libPod.a",
 				);
-			};
+			}};
 			name = Release;
-		};
-	};
-}
-"#;
+		}};
+	}};
+}}
+"#
+        );
         let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
-        fs::write(&pbxproj_path, pbxproj).unwrap();
+        fs::write(&pbxproj_path, &pbxproj).unwrap();
 
-        // Device build remaps Unity's Libraries/<subpath> to Libraries/Plugins/<subpath> and prunes truly missing flags.
+        // Device build remaps Unity's Libraries/<subpath> to Libraries/Plugins/<subpath>, preserves
+        // escaped-quoted existing spaced paths, preserves inner quotes on remapped spaced paths,
+        // never corrupts ancestor `/Libraries/` segments, and prunes truly missing flags.
         let skipped_dev = sanitize_postprocess_pbxproj(&xcode_dir, IosSdk::Device).unwrap();
         assert!(skipped_dev.is_empty());
         let updated_dev = fs::read_to_string(&pbxproj_path).unwrap();
@@ -12310,20 +12399,39 @@ ld: unresolved entries not found for architecture arm64
             updated_dev
                 .contains("\"$(PROJECT_DIR)/Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a\"")
         );
+        assert!(updated_dev.contains(&format!("\"-force_load \\\"{abs_expected}\\\"\"")));
+        assert!(updated_dev.contains(
+            "\"-force_load \\\"$(SRCROOT)/Libraries/Plugins/Vendor v4.12/iOS/libSpaced.a\\\"\""
+        ));
+        assert!(updated_dev.contains(
+            "\"-force_load \\\"$(PROJECT_DIR)/Libraries/Plugins/Vendor v4.12/iOS/libSpaced.a\\\"\""
+        ));
+        assert!(
+            updated_dev.contains(
+                "\"\\\"$(PROJECT_DIR)/Libraries/Plugins/Vendor v4.12/iOS/libSpaced.a\\\"\""
+            )
+        );
         assert!(!updated_dev.contains("libMissing.a"));
         assert!(updated_dev.contains("$(PODS_ROOT)/SamplePod/libPod.a"));
 
-        // Control: Simulator build prunes the remapped device-only archive and returns it for weak-stub extraction.
-        fs::write(&pbxproj_path, pbxproj).unwrap();
+        // Control: Simulator build prunes the remapped and spaced device-only archives and returns
+        // them for weak-stub extraction.
+        fs::write(&pbxproj_path, &pbxproj).unwrap();
         let skipped_sim = sanitize_postprocess_pbxproj(&xcode_dir, IosSdk::Simulator).unwrap();
         assert!(!skipped_sim.is_empty());
         assert!(
             skipped_sim
                 .iter()
-                .all(|p| p.ends_with("Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a"))
+                .any(|p| p.ends_with("Libraries/Plugins/SampleKit/Plugins/iOS/libSample.a"))
+        );
+        assert!(
+            skipped_sim
+                .iter()
+                .any(|p| p.ends_with("Libraries/Plugins/Vendor v4.12/iOS/libSpaced.a"))
         );
         let updated_sim = fs::read_to_string(&pbxproj_path).unwrap();
         assert!(!updated_sim.contains("libSample.a"));
+        assert!(!updated_sim.contains("libSpaced.a"));
         assert!(!updated_sim.contains("libMissing.a"));
         assert!(updated_sim.contains("$(PODS_ROOT)/SamplePod/libPod.a"));
 
@@ -12417,8 +12525,8 @@ ld: unresolved entries not found for architecture arm64
         let dup_b = make_ranlib_valid_macho64_object(&["_proto_desc_init", "_proto_status_init"]);
         let unique = make_ranlib_valid_macho64_object(&["_rpc_channel_open"]);
         let arm64_ar = make_synthetic_ar_archive(&[
-            ("descriptor.upb.o", &dup_a),
-            ("descriptor.upb.o", &dup_b),
+            ("dup_member.o", &dup_a),
+            ("dup_member.o", &dup_b),
             ("channel.o", &unique),
         ]);
         let x86_obj = make_synthetic_macho64_object(

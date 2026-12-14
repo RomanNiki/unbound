@@ -265,10 +265,10 @@ namespace Unbound.Runtime.Jobs
         {
             var invoke = delegateType.GetMethod("Invoke");
             var parameters = invoke?.GetParameters();
-            if (parameters == null || parameters.Length != 5 || !parameters[0].ParameterType.IsByRef ||
+            if (invoke == null || invoke.ReturnType != typeof(void) || parameters == null || parameters.Length != 5 || !parameters[0].ParameterType.IsByRef ||
                 parameters[1].ParameterType != typeof(IntPtr) || parameters[2].ParameterType != typeof(IntPtr) ||
                 parameters[3].ParameterType != typeof(JobRanges).MakeByRefType() || parameters[4].ParameterType != typeof(int))
-                throw new InvalidOperationException($"Unbound: the job function {delegateType} does not have the signature (ref T, IntPtr, IntPtr, ref JobRanges, int) the job system calls");
+                throw new InvalidOperationException($"Unbound: the job function {delegateType} does not have the signature void (ref T, IntPtr, IntPtr, ref JobRanges, int) the job system calls");
             return invoke;
         }
 
@@ -298,8 +298,8 @@ namespace Unbound.Runtime.Jobs
         {
             if (function == null) throw new ArgumentNullException(nameof(function));
             ValidateJobDelegateSignature(function.GetType());
-            if (function.Target != null)
-                throw new NotSupportedException($"Unbound: job function {function.GetType()} must be a static method under NativeAOT");
+            if (function.Target != null || !function.Method.IsStatic || function.GetInvocationList().Length != 1)
+                throw new NotSupportedException($"Unbound: job function {function.GetType()} must be a single static method under NativeAOT");
             IntPtr fnPtr = function.Method.MethodHandle.GetFunctionPointer();
             if (fnPtr == IntPtr.Zero || (fnPtr.ToInt64() & 0x3) != 0)
                 throw new NotSupportedException($"Unbound: job function {function.GetType()} returned unsupported function pointer 0x{fnPtr.ToInt64():x} under NativeAOT");

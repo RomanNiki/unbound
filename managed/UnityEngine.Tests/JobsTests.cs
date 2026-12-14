@@ -546,6 +546,7 @@ namespace UnityEngine.Tests
         struct AotEmptyStruct { }
         struct AotSmall3Struct { public byte A, B, C; }
         struct AotNestedStruct { public byte X; public AotSmall3Struct S; public NativeArray<int> Arr; public long Y; }
+        struct AotNullableStruct { public byte Tag; public int? MaybeCount; public double? MaybeScore; }
 
         [System.Runtime.CompilerServices.InlineArray(5)]
         struct AotInlineArray5 { private int _elem; }
@@ -554,11 +555,19 @@ namespace UnityEngine.Tests
 
         struct AotJobData { public int Seed; public int Result; }
         delegate void AotExecuteDelegate(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex);
+        delegate int AotNonVoidExecuteDelegate(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex);
         static void AotStaticJobExecute(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex)
         {
             data.Result = data.Seed + (int)additional + (int)patch + ranges.TotalIterationCount + jobIndex;
             ranges.TotalIterationCount += 10;
         }
+        static int AotNonVoidStaticJobExecute(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex) => 42;
+        struct AotOpenInstanceJobStruct
+        {
+            public int Seed;
+            public void OpenExecute(IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex) { }
+        }
+        delegate void AotOpenInstanceDelegate(ref AotOpenInstanceJobStruct self, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex);
         sealed class AotInstanceTarget
         {
             public void InstanceExecute(ref AotJobData data, IntPtr additional, IntPtr patch, ref JobRanges ranges, int jobIndex) { }
@@ -570,6 +579,10 @@ namespace UnityEngine.Tests
             Assert.Equal(UnsafeUtility.SizeOf<bool>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(bool)));
             Assert.Equal(UnsafeUtility.SizeOf<int>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(int)));
             Assert.Equal(UnsafeUtility.SizeOf<decimal>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(decimal)));
+            Assert.Equal(System.Runtime.CompilerServices.Unsafe.SizeOf<byte?>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(byte?)));
+            Assert.Equal(System.Runtime.CompilerServices.Unsafe.SizeOf<int?>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(int?)));
+            Assert.Equal(System.Runtime.CompilerServices.Unsafe.SizeOf<double?>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(double?)));
+            Assert.Equal(UnsafeUtility.SizeOf<AotNullableStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotNullableStruct)));
             Assert.Equal(UnsafeUtility.SizeOf<AotEmptyStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotEmptyStruct)));
             Assert.Equal(UnsafeUtility.SizeOf<AotSmall3Struct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotSmall3Struct)));
             Assert.Equal(UnsafeUtility.SizeOf<AotPackedStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotPackedStruct)));
@@ -582,7 +595,7 @@ namespace UnityEngine.Tests
 
             const System.Reflection.BindingFlags Flags =
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
-            foreach (var type in new[] { typeof(NativeArray<int>), typeof(AotNestedStruct), typeof(AotPackedStruct), typeof(AotExplicitStruct) })
+            foreach (var type in new[] { typeof(NativeArray<int>), typeof(AotNestedStruct), typeof(AotPackedStruct), typeof(AotExplicitStruct), typeof(AotNullableStruct) })
             {
                 foreach (var field in type.GetFields(Flags))
                     Assert.Equal(UnsafeUtility.GetFieldOffset(field), UnsafeUtility.ComputeFieldOffsetNoDynamicCode(field));
@@ -604,6 +617,17 @@ namespace UnityEngine.Tests
             var target = new AotInstanceTarget();
             Assert.Throws<NotSupportedException>(() =>
                 Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new AotExecuteDelegate(target.InstanceExecute)));
+            var openInstance = (AotOpenInstanceDelegate)Delegate.CreateDelegate(
+                typeof(AotOpenInstanceDelegate),
+                typeof(AotOpenInstanceJobStruct).GetMethod(nameof(AotOpenInstanceJobStruct.OpenExecute))!);
+            Assert.Throws<NotSupportedException>(() =>
+                Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(openInstance));
+            AotExecuteDelegate multicast = AotStaticJobExecute;
+            multicast += AotStaticJobExecute;
+            Assert.Throws<NotSupportedException>(() =>
+                Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(multicast));
+            Assert.Throws<InvalidOperationException>(() =>
+                Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new AotNonVoidExecuteDelegate(AotNonVoidStaticJobExecute)));
             Assert.Throws<InvalidOperationException>(() =>
                 Unbound.Runtime.Jobs.JobSystem.InvokerForNoDynamicCode(new Action(() => { })));
         }
