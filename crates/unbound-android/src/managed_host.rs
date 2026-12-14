@@ -77,6 +77,7 @@ pub struct AndroidGpuIdentity {
     pub version: String,
     pub vendor_id: i32,
     pub device_id: i32,
+    pub memory_mb: u32,
 }
 
 // -----------------------------------------------------------------------------
@@ -187,6 +188,8 @@ impl Default for AndroidDisplayMetrics {
 #[derive(Debug, Clone, Copy)]
 struct RawAndroidDisplayMetrics {
     version: u64,
+    screen_width: i32,
+    screen_height: i32,
     dpi: f32,
     inset_left: i32,
     inset_top: i32,
@@ -200,7 +203,9 @@ struct RawAndroidDisplayMetrics {
 impl Default for RawAndroidDisplayMetrics {
     fn default() -> Self {
         Self {
-            version: 0,
+            version: 1,
+            screen_width: 1080,
+            screen_height: 1920,
             dpi: 0.0,
             inset_left: 0,
             inset_top: 0,
@@ -214,19 +219,39 @@ impl Default for RawAndroidDisplayMetrics {
 }
 
 static DISPLAY_METRICS: OnceLock<Mutex<RawAndroidDisplayMetrics>> = OnceLock::new();
-static DISPLAY_METRICS_VERSION: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_METRICS_VERSION: AtomicU64 = AtomicU64::new(1);
 
 fn display_metrics_slot() -> &'static Mutex<RawAndroidDisplayMetrics> {
     DISPLAY_METRICS.get_or_init(|| Mutex::new(RawAndroidDisplayMetrics::default()))
 }
 
-/// Lock-free version counter bumped whenever `UnityPlayerActivity` reports updated display metrics.
+/// Lock-free version counter bumped whenever `UnityPlayerActivity` reports updated display metrics
+/// or the Android surface changes size.
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_display_metrics_version() -> u64 {
     DISPLAY_METRICS_VERSION.load(Ordering::Acquire)
 }
 
+/// Records the live Android surface pixel dimensions `(width, height)` for `display-info`.
+/// Only bumps `DISPLAY_METRICS_VERSION` when the dimensions actually change.
+pub fn set_android_display_size(width: i32, height: i32) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    if let Ok(mut slot) = display_metrics_slot().lock() {
+        if slot.screen_width != width || slot.screen_height != height {
+            slot.screen_width = width;
+            slot.screen_height = height;
+            let next_version = slot.version.wrapping_add(1).max(1);
+            slot.version = next_version;
+            DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
+        }
+    }
+}
+
 /// Records fresh Android display metrics from `UnityPlayerActivity`.
+/// Only bumps `DISPLAY_METRICS_VERSION` when at least one metric changes so repeated identical
+/// layout callbacks never trigger redundant `display-info` RPCs.
 #[allow(clippy::too_many_arguments)]
 pub fn set_android_display_metrics(
     dpi: f32,
@@ -238,28 +263,84 @@ pub fn set_android_display_metrics(
     raw_cutouts_ltrb: &[[i32; 4]],
 ) {
     if let Ok(mut slot) = display_metrics_slot().lock() {
-        let next_version = slot.version.wrapping_add(1).max(1);
-        slot.version = next_version;
-        if dpi > 0.0 && dpi.is_finite() {
+        let mut changed = false;
+        if dpi > 0.0 && dpi.is_finite() && slot.dpi.to_bits() != dpi.to_bits() {
             slot.dpi = dpi;
+            changed = true;
         }
-        slot.inset_left = inset_left.max(0);
-        slot.inset_top = inset_top.max(0);
-        slot.inset_right = inset_right.max(0);
-        slot.inset_bottom = inset_bottom.max(0);
-        if orientation > 0 {
+        let il = inset_left.max(0);
+        let it = inset_top.max(0);
+        let ir = inset_right.max(0);
+        let ib = inset_bottom.max(0);
+        if slot.inset_left != il
+            || slot.inset_top != it
+            || slot.inset_right != ir
+            || slot.inset_bottom != ib
+        {
+            slot.inset_left = il;
+            slot.inset_top = it;
+            slot.inset_right = ir;
+            slot.inset_bottom = ib;
+            changed = true;
+        }
+        if orientation > 0 && slot.orientation != orientation {
             slot.orientation = orientation;
+            changed = true;
         }
         let n = raw_cutouts_ltrb.len().min(MAX_ANDROID_CUTOUTS);
-        slot.cutout_count = n;
-        for (dst, src) in slot.raw_cutouts_ltrb[..n]
-            .iter_mut()
-            .zip(&raw_cutouts_ltrb[..n])
-        {
-            *dst = *src;
+        if slot.cutout_count != n || slot.raw_cutouts_ltrb[..n] != raw_cutouts_ltrb[..n] {
+            slot.cutout_count = n;
+            for (dst, src) in slot.raw_cutouts_ltrb[..n]
+                .iter_mut()
+                .zip(&raw_cutouts_ltrb[..n])
+            {
+                *dst = *src;
+            }
+            changed = true;
         }
-        DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
+        if changed {
+            let next_version = slot.version.wrapping_add(1).max(1);
+            slot.version = next_version;
+            DISPLAY_METRICS_VERSION.store(next_version, Ordering::Release);
+        }
     }
+}
+
+/// Handles the `display-info` native RPC for `Screen.currentResolution`, `Screen.resolutions`,
+/// `Screen.dpi`, and `Screen.mainWindowDisplayInfo` using live Android display metrics.
+pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
+    let raw = *display_metrics_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let width = raw.screen_width.max(1);
+    let height = raw.screen_height.max(1);
+    let (safe, _, _) = compute_android_safe_area_and_cutouts(
+        width,
+        height,
+        raw.inset_left,
+        raw.inset_top,
+        raw.inset_right,
+        raw.inset_bottom,
+        &raw.raw_cutouts_ltrb[..raw.cutout_count],
+    );
+    unbound_mobile_runtime::input::build_display_info_json(
+        request,
+        &unbound_mobile_runtime::input::MobileDisplayInfo {
+            version: raw.version,
+            name: "Android Display",
+            width,
+            height,
+            dpi: raw.dpi,
+            default_dpi: 320.0,
+            scale_factor: 0.0,
+            safe_area_x: safe[0],
+            safe_area_y: safe[1],
+            safe_area_width: safe[2],
+            safe_area_height: safe[3],
+            refresh_numerator: 60,
+            refresh_denominator: 1,
+        },
+    )
 }
 
 /// Populates `out` with current Android display metrics converted to Unity bottom-left coordinates
@@ -998,6 +1079,17 @@ pub unsafe extern "C" fn unbound_android_call(
         };
     }
     match name.as_ref() {
+        "display-info" => match handle_display_info(&req_str) {
+            Ok(reply) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                0
+            }
+            Err(err) => {
+                let msg = format!("display-info: {err:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
+        },
         "asset-info" => {
             let req_json: serde_json::Value =
                 serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
@@ -1614,6 +1706,7 @@ mod android_coreclr {
         graphics_device_version: &'a str,
         graphics_device_vendor_id: i32,
         graphics_device_id: i32,
+        graphics_device_memory_mb: u32,
         operating_system: String,
         device_model: String,
         first_scene: String,
@@ -2113,6 +2206,7 @@ mod android_coreclr {
                 .map(|s| s.unity_path.clone())
                 .unwrap_or_default();
 
+            set_android_display_size(screen_width.max(1) as i32, screen_height.max(1) as i32);
             let cfg = BootConfigJson {
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 managed_dir: managed_dir.to_string_lossy().into_owned(),
@@ -2128,6 +2222,7 @@ mod android_coreclr {
                 graphics_device_version: &gpu.version,
                 graphics_device_vendor_id: gpu.vendor_id,
                 graphics_device_id: gpu.device_id,
+                graphics_device_memory_mb: gpu.memory_mb,
                 operating_system: android_operating_system_string(),
                 device_model: android_device_model_string(),
                 first_scene,
@@ -2715,5 +2810,103 @@ mod tests {
             (128.0, 48.0, 2272.0, 1032.0)
         );
         assert_eq!(out.cutouts[0].y, 1080.0 - 599.0);
+
+        // Identical display metrics must not spuriously bump version.
+        set_android_display_metrics(420.0, 128, 0, 0, 48, 3, &[[0, 481, 128, 599]]);
+        assert_eq!(unbound_android_display_metrics_version(), rotated);
+    }
+
+    #[test]
+    fn android_display_info_and_gpu_info_rpcs_return_live_data_and_cache_versions() {
+        let _guard = DISPLAY_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        set_android_display_size(1440, 3120);
+        set_android_display_metrics(560.0, 0, 104, 0, 52, 1, &[[660, 0, 780, 104]]);
+        let ver = unbound_android_display_metrics_version();
+        assert!(ver >= 1);
+
+        let call_rpc = |method: &str, req: &str| -> (i32, String) {
+            let mut out = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut out,
+                )
+            };
+            let text = if !out.data.is_null() && out.length > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(out.data, out.length as usize) };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                String::new()
+            };
+            unsafe { unbound_android_free_buffer(out) };
+            (rc, text)
+        };
+
+        let (rc, body) = call_rpc("display-info", "{}");
+        assert_eq!(rc, 0, "display-info failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["available"], true);
+        assert_eq!(v["version"], ver);
+        assert_eq!(v["name"], "Android Display");
+        assert_eq!(v["width"], 1440);
+        assert_eq!(v["height"], 3120);
+        assert_eq!(v["dpi"], 560.0);
+        assert_eq!(v["workArea"], serde_json::json!([0, 52, 1440, 2964]));
+
+        let (rc_same, body_same) = call_rpc("display-info", &format!(r#"{{"since":{ver}}}"#));
+        assert_eq!(rc_same, 0);
+        let same: serde_json::Value = serde_json::from_str(&body_same).unwrap();
+        assert_eq!(same["version"], ver);
+        assert_eq!(same["unchanged"], true);
+
+        // Resizing bumps version and invalidates the cached display-info answer.
+        set_android_display_size(3120, 1440);
+        let ver2 = unbound_android_display_metrics_version();
+        assert_ne!(ver2, ver);
+        let (rc2, body2) = call_rpc("display-info", &format!(r#"{{"since":{ver}}}"#));
+        assert_eq!(rc2, 0);
+        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(v2["version"], ver2);
+        assert_eq!(v2["available"], true);
+        assert_eq!(v2["width"], 3120);
+        assert_eq!(v2["height"], 1440);
+
+        // gpu-info RPC: unavailable before adapter attaches, populated afterward.
+        crate::unified_render::set_gpu_identity(None);
+        let (rc_none, body_none) = call_rpc("gpu-info", "{}");
+        assert_eq!(rc_none, 0);
+        let none_json: serde_json::Value = serde_json::from_str(&body_none).unwrap();
+        assert_eq!(none_json["available"], false);
+
+        assert_eq!(crate::unified_render::gpu_vendor_name(0x5143), "Qualcomm");
+        assert_eq!(crate::unified_render::gpu_vendor_name(0x13B5), "ARM");
+        assert_eq!(crate::unified_render::gpu_vendor_name(0x9999), "0x9999");
+
+        crate::unified_render::set_gpu_identity(Some(AndroidGpuIdentity {
+            device_type: "Vulkan",
+            name: "Adreno (TM) 750".to_string(),
+            vendor: crate::unified_render::gpu_vendor_name(0x5143),
+            version: "Vulkan 1.3.268".to_string(),
+            vendor_id: 0x5143,
+            device_id: 0x4305,
+            memory_mb: 4096,
+        }));
+        let (rc_gpu, body_gpu) = call_rpc("gpu-info", "{}");
+        assert_eq!(rc_gpu, 0);
+        let gpu_json: serde_json::Value = serde_json::from_str(&body_gpu).unwrap();
+        assert_eq!(gpu_json["available"], true);
+        assert_eq!(gpu_json["name"], "Adreno (TM) 750");
+        assert_eq!(gpu_json["vendor"], "Qualcomm");
+        assert_eq!(gpu_json["version"], "Vulkan 1.3.268");
+        assert_eq!(gpu_json["vendorId"], 0x5143);
+        assert_eq!(gpu_json["deviceId"], 0x4305);
+        assert_eq!(gpu_json["memoryMb"], 4096);
+        crate::unified_render::set_gpu_identity(None);
     }
 }

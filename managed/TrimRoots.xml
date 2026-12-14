@@ -4,7 +4,8 @@
        Resources.Load*, without forcing NativeAOT to compile unused desktop/Editor methods. -->
   <!-- Keep the UnityEngine type-forwarding facade's Application/RuntimePlatform forwarders
        so plugins reflecting `Assembly("UnityEngine").GetType("UnityEngine.Application")`
-       detect `RuntimePlatform.IPhonePlayer` under NativeAOT without rooting all of CoreModule. -->
+       detect `RuntimePlatform.IPhonePlayer` / `RuntimePlatform.Android` under NativeAOT
+       without rooting all of CoreModule. -->
   <assembly fullname="UnityEngine">
     <type fullname="UnityEngine.Application" preserve="all" />
     <type fullname="UnityEngine.RuntimePlatform" preserve="all" />

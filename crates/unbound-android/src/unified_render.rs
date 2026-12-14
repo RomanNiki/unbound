@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static GPU_SHADER_CAPS: AtomicU32 = AtomicU32::new(0);
 
+use crate::managed_host::AndroidGpuIdentity;
 use anyhow::Result;
-use unbound_render::protocol::{MaterialPacket, MeshPacket, TexturePacket, owned};
+use unbound_render::protocol::{
+    ExternalTextureInfo, MaterialPacket, MeshPacket, TexturePacket, owned,
+};
 use unbound_shaders::bundle::{PrecompiledShaderBundle, PrecompiledShaderIndex};
 
 #[cfg(target_os = "android")]
 use crate::asset_pack::AndroidPackManifest;
-#[cfg(target_os = "android")]
-use crate::managed_host::AndroidGpuIdentity;
 #[cfg(target_os = "android")]
 use crate::plugins;
 #[cfg(target_os = "android")]
@@ -37,9 +38,36 @@ struct PrecompiledHolder {
 }
 
 static PRECOMPILED: OnceLock<Mutex<PrecompiledHolder>> = OnceLock::new();
+static GPU_IDENTITY: OnceLock<Mutex<Option<AndroidGpuIdentity>>> = OnceLock::new();
 
 fn precompiled_state() -> &'static Mutex<PrecompiledHolder> {
     PRECOMPILED.get_or_init(|| Mutex::new(PrecompiledHolder::default()))
+}
+
+fn gpu_identity_slot() -> &'static Mutex<Option<AndroidGpuIdentity>> {
+    GPU_IDENTITY.get_or_init(|| Mutex::new(None))
+}
+
+/// Updates the cached Android GPU adapter identity returned by the `gpu-info` RPC.
+pub fn set_gpu_identity(identity: Option<AndroidGpuIdentity>) {
+    *gpu_identity_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = identity;
+}
+
+/// Maps well-known PCI / mobile GPU vendor IDs to human-readable vendor names for `SystemInfo`.
+pub fn gpu_vendor_name(vendor_id: u32) -> String {
+    match vendor_id {
+        0x5143 => "Qualcomm".to_string(),
+        0x13B5 => "ARM".to_string(),
+        0x1010 => "Imagination Technologies".to_string(),
+        0x10DE => "NVIDIA".to_string(),
+        0x1002 => "AMD".to_string(),
+        0x8086 => "Intel".to_string(),
+        0x144D => "Samsung".to_string(),
+        0x1AE0 => "Google".to_string(),
+        _ => format!("0x{vendor_id:04x}"),
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -166,12 +194,31 @@ pub fn upload_imported_texture(handle: u64, texture: owned::Texture) {
     let _ = (handle, texture);
 }
 
-/// Dispatches rendering RPCs (`shader-passes`, `shader-list`, `shader-warmup`, `graphics-fence`,
-/// `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`).
+/// Dispatches rendering RPCs (`shader-passes`, `shader-list`, `gpu-info`, `shader-warmup`,
+/// `graphics-fence`, `texture-sampling-properties`, `texture-mipmap-limit`, `texture-sampler-state`).
 pub fn handle_render_call(method: &str, request: &str) -> Option<Result<String>> {
     if method == "shader-list" {
         let names = precompiled_shader_names();
         return Some(Ok(serde_json::json!(names).to_string()));
+    }
+    if method == "gpu-info" {
+        let info = gpu_identity_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let payload = match info {
+            Some(g) => serde_json::json!({
+                "available": true,
+                "name": g.name,
+                "vendor": g.vendor,
+                "version": g.version,
+                "vendorId": g.vendor_id,
+                "deviceId": g.device_id,
+                "memoryMb": g.memory_mb,
+            }),
+            None => serde_json::json!({ "available": false }),
+        };
+        return Some(Ok(payload.to_string()));
     }
     #[cfg(target_os = "android")]
     {
@@ -296,10 +343,11 @@ impl AndroidUnifiedRenderer {
         };
 
         let info = &resources.adapter_info;
+        let memory_mb = query_android_gpu_memory_mb(&resources.device);
         let gpu_identity = AndroidGpuIdentity {
             device_type: device_type_name,
             name: info.name.clone(),
-            vendor: format!("0x{:04x}", info.vendor),
+            vendor: gpu_vendor_name(info.vendor),
             version: if info.driver_info.is_empty() {
                 format!("{:?}", info.backend)
             } else {
@@ -307,7 +355,9 @@ impl AndroidUnifiedRenderer {
             },
             vendor_id: info.vendor as i32,
             device_id: info.device as i32,
+            memory_mb,
         };
+        set_gpu_identity(Some(gpu_identity.clone()));
 
         Ok(Self {
             resources,
@@ -386,6 +436,33 @@ fn select_backend_order(apis: &[String]) -> Vec<wgpu::Backends> {
         vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
     } else {
         order
+    }
+}
+
+#[cfg(target_os = "android")]
+fn query_android_gpu_memory_mb(device: &wgpu::Device) -> u32 {
+    use ash::vk;
+    use wgpu::hal::api::Vulkan;
+
+    let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
+        return 1024;
+    };
+    let props = unsafe {
+        hal.shared_instance()
+            .raw_instance()
+            .get_physical_device_memory_properties(hal.raw_physical_device())
+    };
+    let mut device_local_bytes = 0u64;
+    for i in 0..(props.memory_heap_count as usize).min(props.memory_heaps.len()) {
+        let heap = props.memory_heaps[i];
+        if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            device_local_bytes = device_local_bytes.saturating_add(heap.size);
+        }
+    }
+    if device_local_bytes > 0 {
+        (device_local_bytes / (1024 * 1024)).clamp(256, i32::MAX as u64) as u32
+    } else {
+        1024
     }
 }
 
@@ -618,4 +695,55 @@ pub unsafe extern "C" fn unbound_android_read_buffer(
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_android_gpu_shader_caps() -> u32 {
     GPU_SHADER_CAPS.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_android_native_texture(texture: u64, depth: i32) -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        render_ffi::native_texture(&backend, texture, depth != 0)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (texture, depth);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_external_texture(
+    texture: u64,
+    native: u64,
+    info: *const ExternalTextureInfo,
+    out: *mut crate::managed_host::NativeBuffer,
+) -> i32 {
+    if !out.is_null() {
+        unsafe { *out = crate::managed_host::NativeBuffer::empty() };
+    }
+    #[cfg(target_os = "android")]
+    {
+        let backend = backend_arc();
+        match unsafe { render_ffi::external_texture(&backend, texture, native, info) } {
+            Ok(()) => 0,
+            Err(err) => {
+                if !out.is_null() {
+                    unsafe { *out = crate::managed_host::NativeBuffer::from_vec(err.into_bytes()) };
+                }
+                1
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (texture, native, info);
+        if !out.is_null() {
+            unsafe {
+                *out = crate::managed_host::NativeBuffer::from_vec(
+                    b"external textures are only supported on Android Vulkan/GLES".to_vec(),
+                );
+            }
+        }
+        1
+    }
 }

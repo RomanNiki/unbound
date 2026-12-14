@@ -223,6 +223,10 @@ mod app_loop {
             let win_size = window.inner_size();
             if win_size.width > 0 && win_size.height > 0 {
                 self.view_size = (win_size.width, win_size.height);
+                crate::managed_host::set_android_display_size(
+                    win_size.width as i32,
+                    win_size.height as i32,
+                );
             }
             if let Some(renderer) = &mut self.renderer {
                 crate::audio::resume_device();
@@ -316,6 +320,10 @@ mod app_loop {
                 WindowEvent::Resized(size) => {
                     if size.width > 0 && size.height > 0 {
                         self.view_size = (size.width, size.height);
+                        crate::managed_host::set_android_display_size(
+                            size.width as i32,
+                            size.height as i32,
+                        );
                     }
                     if let Some(renderer) = &mut self.renderer {
                         renderer.resize(size.width, size.height);

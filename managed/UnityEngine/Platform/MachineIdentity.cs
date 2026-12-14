@@ -56,9 +56,9 @@ namespace Unbound.Runtime
         static string s_AndroidDeviceModel;
 
         /// <summary>Sets the live Android GPU identity read from `wgpu::Adapter::get_info()`.</summary>
-        internal static void SetAndroidGpu(string name, string vendor, string version, int vendorId, int deviceId)
+        internal static void SetAndroidGpu(string name, string vendor, string version, int vendorId, int deviceId, int memoryMb = 1024)
         {
-            SetMobileGpu(name, vendor, version, vendorId, deviceId, 1024, "OpenGL ES 3.0");
+            SetMobileGpu(name, vendor, version, vendorId, deviceId, memoryMb > 0 ? memoryMb : 1024, "OpenGL ES 3.0");
         }
 
         /// <summary>Sets the live iOS Metal GPU identity read from `wgpu::Adapter::get_info()`.</summary>

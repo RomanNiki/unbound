@@ -1247,7 +1247,7 @@ namespace Unbound.Runtime
 
         /// <summary>Linux Editor display answers measured by inputplatform on 6000.0.71f1.
         /// Screen's resolution choices describe the Editor, while DisplayInfo comes from the OS.</summary>
-        internal static bool EditorDisplayMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
+        internal static bool EditorDisplayMeasured => !UnityEngine.ProjectInfo.IsStandalonePlayer && OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Linux keyboard-map notifications in the 6000.0 Editor (inputframes).</summary>
         internal static bool KeyboardConfigurationMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
@@ -1257,7 +1257,7 @@ namespace Unbound.Runtime
         /// the host's exact refresh ratio; the resolutions the display modes' sizes at that rate,
         /// the current mode's as the usable area, plus the desktop's size in points without a rate.
         /// Other releases keep the host's answers until measured.</summary>
-        internal static bool MacEditorDisplayMeasured => OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
+        internal static bool MacEditorDisplayMeasured => !UnityEngine.ProjectInfo.IsStandalonePlayer && OperatingSystem.IsMacOS() && Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>macOS SystemInfo machine identity, hardware, Metal GPU identity/memory and
         /// battery readings measured on the Unity 6000.0.71f1 macOS Editor

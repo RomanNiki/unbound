@@ -36,7 +36,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
-    <TrimmerRootDescriptor Include="TrimRoots.xml" />
+    <TrimmerRootDescriptor Include="../TrimRoots.xml" />
     <!-- Resolve [DllImport("__Internal")] directly against static Obj-C/C++/Rust entry points
          in the final iOS executable (matches Unity iOS IL2CPP static linking). -->
     <DirectPInvoke Include="__Internal" />

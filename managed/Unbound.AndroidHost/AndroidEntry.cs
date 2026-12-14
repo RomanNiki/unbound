@@ -27,6 +27,7 @@ internal sealed class AndroidBootConfig
     public string GraphicsDeviceVersion { get; set; } = "";
     public int GraphicsDeviceVendorId { get; set; }
     public int GraphicsDeviceId { get; set; }
+    public int GraphicsDeviceMemoryMb { get; set; }
     public string OperatingSystem { get; set; } = "";
     public string DeviceModel { get; set; } = "";
     public string FirstScene { get; set; } = "";
@@ -306,6 +307,12 @@ public static unsafe class AndroidEntry
     [DllImport(Lib, EntryPoint = "unbound_android_gpu_shader_caps", CallingConvention = CallingConvention.Cdecl)]
     static extern uint NativeGpuShaderCaps();
 
+    [DllImport(Lib, EntryPoint = "unbound_android_native_texture", CallingConvention = CallingConvention.Cdecl)]
+    static extern ulong NativeTexture(ulong texture, int depth);
+
+    [DllImport(Lib, EntryPoint = "unbound_android_external_texture", CallingConvention = CallingConvention.Cdecl)]
+    static extern int NativeExternalTexture(ulong texture, ulong native, ExternalTextureInfo* info, NativeBuffer* outBuf);
+
     [DllImport(Lib, EntryPoint = "unbound_android_update_material", CallingConvention = CallingConvention.Cdecl)]
     static extern void NativeUpdateMaterial(ulong handle, MaterialPacket* material);
 
@@ -387,6 +394,13 @@ public static unsafe class AndroidEntry
 
     [UnmanagedCallersOnly]
     static uint GpuShaderCapsTrampoline() => NativeGpuShaderCaps();
+
+    [UnmanagedCallersOnly]
+    static ulong NativeTextureTrampoline(ulong texture, int depth) => NativeTexture(texture, depth);
+
+    [UnmanagedCallersOnly]
+    static int ExternalTextureTrampoline(ulong texture, ulong native, ExternalTextureInfo* info, NativeBuffer* outBuf) =>
+        NativeExternalTexture(texture, native, info, outBuf);
 
     [UnmanagedCallersOnly]
     static int ImageDecodeTrampoline(byte* bytes, int length, int* width, int* height, int* isJpeg, NativeBuffer* outBuf) =>
@@ -536,6 +550,8 @@ public static unsafe class AndroidEntry
                 ReadTexture = &ReadTextureTrampoline,
                 ReadBuffer = &ReadBufferTrampoline,
                 GpuShaderCaps = &GpuShaderCapsTrampoline,
+                NativeTexture = &NativeTextureTrampoline,
+                ExternalTexture = &ExternalTextureTrampoline,
                 ImageDecode = &ImageDecodeTrampoline,
                 FontGlyph = &FontGlyphTrampoline,
                 FontGlyphIndex = &FontGlyphIndexTrampoline,
@@ -581,15 +597,7 @@ public static unsafe class AndroidEntry
             Directory.CreateDirectory(ProjectInfo.PersistentDataPath);
             if (Directory.Exists(cfg.DataDir)) Directory.SetCurrentDirectory(cfg.DataDir);
 
-            if (!string.IsNullOrEmpty(cfg.GraphicsDeviceName))
-            {
-                MachineIdentity.SetAndroidGpu(
-                    cfg.GraphicsDeviceName,
-                    cfg.GraphicsDeviceVendor,
-                    cfg.GraphicsDeviceVersion,
-                    cfg.GraphicsDeviceVendorId,
-                    cfg.GraphicsDeviceId);
-            }
+            ConfigureAndroidGpuIdentity(cfg);
             MachineIdentity.SetAndroidOs(cfg.OperatingSystem, cfg.DeviceModel);
 
             // Match the Vulkan conventions baked into Android's precompiled `shaders.ushader`
@@ -656,6 +664,7 @@ public static unsafe class AndroidEntry
             }
 
             string facadeDir = Directory.Exists(cfg.FacadeDir) ? cfg.FacadeDir : cfg.ManagedDir;
+            Unbound.MonoTypeNames.FacadeDir = facadeDir;
             GameDomain.Load(gameAssemblies, facadeDir, collectible: false);
             InstallNativePluginResolvers();
 
@@ -716,6 +725,7 @@ public static unsafe class AndroidEntry
                     // presentation; enabling desktop PlayerLoopDriver.Pace() here slept BEFORE
                     // present_frame() and halved Android Emulator throughput (~30 FPS instead of 60).
                     Paced = 0,
+                    DisplayVersion = s_LastDisplayMetricsVersion,
                 };
                 PlayerLoopDriver.Tick(&input);
             }
@@ -774,6 +784,44 @@ public static unsafe class AndroidEntry
             safe,
             cutouts,
             (ScreenOrientation)metrics.Orientation);
+        Screen.UpdateDisplayVersion(metrics.Version);
+    }
+
+    static void ConfigureAndroidGpuIdentity(AndroidBootConfig cfg)
+    {
+        if (!string.IsNullOrEmpty(cfg.GraphicsDeviceName))
+        {
+            MachineIdentity.SetAndroidGpu(
+                cfg.GraphicsDeviceName,
+                cfg.GraphicsDeviceVendor,
+                cfg.GraphicsDeviceVersion,
+                cfg.GraphicsDeviceVendorId,
+                cfg.GraphicsDeviceId,
+                cfg.GraphicsDeviceMemoryMb);
+            return;
+        }
+        try
+        {
+            string json = Native.Call("gpu-info", "{}");
+            if (string.IsNullOrEmpty(json)) return;
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("available", out var avail) || !avail.GetBoolean())
+                return;
+            string name = root.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+            string vendor = root.TryGetProperty("vendor", out var v) ? v.GetString() ?? "Unknown" : "Unknown";
+            string version = root.TryGetProperty("version", out var ver) ? ver.GetString() ?? "Vulkan" : "Vulkan";
+            int vendorId = root.TryGetProperty("vendorId", out var vid) && vid.TryGetInt32(out int vi) ? vi : 0;
+            int deviceId = root.TryGetProperty("deviceId", out var did) && did.TryGetInt32(out int di) ? di : 0;
+            int memoryMb = root.TryGetProperty("memoryMb", out var mem) && mem.TryGetUInt64(out ulong m)
+                ? (int)Math.Min(m, (ulong)int.MaxValue)
+                : 1024;
+            MachineIdentity.SetAndroidGpu(name, vendor, version, vendorId, deviceId, memoryMb);
+        }
+        catch
+        {
+            // Keep default GPU identity if gpu-info RPC is unavailable.
+        }
     }
 
     static void PollAndApplyTouches(
@@ -1016,6 +1064,7 @@ public static unsafe class AndroidEntry
         cfg.GraphicsDeviceVersion = Str(root, "graphicsDeviceVersion");
         cfg.GraphicsDeviceVendorId = Int(root, "graphicsDeviceVendorId", 0);
         cfg.GraphicsDeviceId = Int(root, "graphicsDeviceId", 0);
+        cfg.GraphicsDeviceMemoryMb = Int(root, "graphicsDeviceMemoryMb", 0);
         cfg.OperatingSystem = Str(root, "operatingSystem");
         cfg.DeviceModel = Str(root, "deviceModel");
         cfg.FirstScene = Str(root, "firstScene");

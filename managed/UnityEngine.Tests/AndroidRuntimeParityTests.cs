@@ -1,12 +1,16 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Xml.Linq;
 using Unbound.Runtime;
 using UnityEngine;
 using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public class AndroidRuntimeParityTests
     {
         static YNode Scalar(string value) => new YNode { Kind = YKind.Scalar, Scalar = value };
@@ -419,6 +423,223 @@ public static class HashShimProbe
                 UnityEditor.PlayerSettings.s_PreloadedRefs.AddRange(prevRefs);
                 UnityEditor.PlayerSettings.s_Preloaded = prevPreloaded;
                 UnityEngine.Object.DestroyImmediate(fixture);
+            }
+        }
+
+        static string FindRepoRoot()
+        {
+            string dir = AppContext.BaseDirectory;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                if (File.Exists(Path.Combine(dir, "Cargo.toml"))
+                    && Directory.Exists(Path.Combine(dir, "managed")))
+                {
+                    return dir;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+            throw new InvalidOperationException("Could not locate Unbound repository root from " + AppContext.BaseDirectory);
+        }
+
+        [Fact]
+        public void SharedMobileTrimRootsCoversBuiltInClassIdsAndIsReferencedByBothMobileHosts()
+        {
+            string root = FindRepoRoot();
+            string sharedTrimRoots = Path.Combine(root, "managed", "TrimRoots.xml");
+            Assert.True(File.Exists(sharedTrimRoots), "Expected shared managed/TrimRoots.xml to exist");
+            Assert.False(
+                File.Exists(Path.Combine(root, "managed", "Unbound.IosHost", "TrimRoots.xml")),
+                "TrimRoots.xml must not be duplicated inside Unbound.IosHost");
+            Assert.False(
+                File.Exists(Path.Combine(root, "managed", "Unbound.AndroidHost", "TrimRoots.xml")),
+                "TrimRoots.xml must not be duplicated inside Unbound.AndroidHost");
+
+            var iosCsproj = XDocument.Load(Path.Combine(root, "managed", "Unbound.IosHost", "Unbound.IosHost.csproj"));
+            var androidCsproj = XDocument.Load(Path.Combine(root, "managed", "Unbound.AndroidHost", "Unbound.AndroidHost.csproj"));
+            Assert.Contains(
+                iosCsproj.Descendants("TrimmerRootDescriptor").Select(e => e.Attribute("Include")?.Value),
+                v => string.Equals(v, "../TrimRoots.xml", StringComparison.Ordinal));
+            Assert.Contains(
+                androidCsproj.Descendants("TrimmerRootDescriptor").Select(e => e.Attribute("Include")?.Value),
+                v => string.Equals(v, "../TrimRoots.xml", StringComparison.Ordinal));
+
+            var rootsDoc = XDocument.Load(sharedTrimRoots);
+            var preservedCoreTypes = new HashSet<string>(
+                rootsDoc
+                    .Descendants("assembly")
+                    .Where(a => string.Equals(a.Attribute("fullname")?.Value, "UnityEngine.CoreModule", StringComparison.Ordinal))
+                    .Descendants("type")
+                    .Select(t => t.Attribute("fullname")?.Value ?? ""),
+                StringComparer.Ordinal);
+
+            Assert.Contains("UnityEngine.AI.NavMeshAgent", preservedCoreTypes);
+            Assert.Contains("UnityEngine.AI.NavMeshObstacle", preservedCoreTypes);
+            Assert.Contains("UnityEngine.AI.OffMeshLink", preservedCoreTypes);
+            Assert.Contains("UnityEngine.Playables.PlayableDirector", preservedCoreTypes);
+            Assert.Contains("UnityEngine.LODGroup", preservedCoreTypes);
+            Assert.Contains("Unbound.FrameworkCompat", preservedCoreTypes);
+            Assert.Contains("Unbound.MonoAppDomain", preservedCoreTypes);
+            Assert.Contains("Unbound.MonoType", preservedCoreTypes);
+        }
+
+        [Fact]
+        public void AndroidDisplayInfoRpcPopulatesScreenWithoutWarningsAndRespectsVersionCache()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            var prevCall = Screen.s_DisplayCallForTests;
+            var prevFrame = Screen.s_DisplayFrameForTests;
+            var warnings = new List<string>();
+            Application.LogCallback onLog = (msg, _, type) =>
+            {
+                if (type == LogType.Warning || type == LogType.Error || type == LogType.Exception)
+                    warnings.Add(msg);
+            };
+            int rpcCalls = 0;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsIosPlayer = false;
+                Application.logMessageReceived += onLog;
+                Screen.ResetDisplayForTests();
+                Screen.ResetMobileDisplayMetricsForTests();
+                Screen.s_DisplayFrameForTests = null;
+
+                ulong currentVersion = 1;
+                int width = 1080;
+                int height = 2400;
+                float dpi = 420f;
+
+                Screen.s_DisplayCallForTests = (method, req) =>
+                {
+                    Assert.Equal("display-info", method);
+                    rpcCalls++;
+                    if (req.Contains("\"since\":" + currentVersion, StringComparison.Ordinal))
+                        return "{\"version\":" + currentVersion + ",\"unchanged\":true}";
+                    return "{"
+                        + "\"version\":" + currentVersion + ","
+                        + "\"available\":true,"
+                        + "\"id\":0,"
+                        + "\"dpi\":" + dpi + ","
+                        + "\"infoRefreshRate\":{\"numerator\":60,\"denominator\":1},"
+                        + "\"workArea\":[0,48," + width + "," + (height - 176) + "],"
+                        + "\"name\":\"Android Display\","
+                        + "\"width\":" + width + ","
+                        + "\"height\":" + height + ","
+                        + "\"refreshRate\":{\"numerator\":60,\"denominator\":1},"
+                        + "\"scaleFactor\":2.625,"
+                        + "\"modes\":[{\"width\":" + width + ",\"height\":" + height + ",\"refreshRate\":{\"numerator\":60,\"denominator\":1}}]"
+                        + "}";
+                };
+
+                Screen.UpdateDisplayVersion(currentVersion);
+                var res1 = Screen.currentResolution;
+                Assert.Equal(1080, res1.width);
+                Assert.Equal(2400, res1.height);
+                Assert.Equal(420f, Screen.dpi);
+                Assert.Equal("Android Display", Screen.mainWindowDisplayInfo.name);
+                Assert.Single(Screen.resolutions);
+                Assert.Equal(1, rpcCalls);
+
+                // Subsequent reads at the same host display version hit the zero-RPC cache.
+                _ = Screen.currentResolution;
+                _ = Screen.dpi;
+                _ = Screen.mainWindowDisplayInfo;
+                Assert.Equal(1, rpcCalls);
+
+                // Rotation bumps the host display version and refreshes cached Screen values.
+                currentVersion = 2;
+                width = 2400;
+                height = 1080;
+                Screen.UpdateDisplayVersion(currentVersion);
+                var res2 = Screen.currentResolution;
+                Assert.Equal(2400, res2.width);
+                Assert.Equal(1080, res2.height);
+                Assert.Equal(2, rpcCalls);
+                Assert.Empty(warnings);
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+                Screen.s_DisplayCallForTests = prevCall;
+                Screen.s_DisplayFrameForTests = prevFrame;
+                Screen.ResetDisplayForTests();
+                Screen.ResetMobileDisplayMetricsForTests();
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
+
+        [Fact]
+        public void AndroidGpuIdentityPopulatesSystemInfoWithCustomMemorySize()
+        {
+            var gpuField = typeof(MachineIdentity).GetField("s_AndroidGpu", BindingFlags.Static | BindingFlags.NonPublic);
+            object prevGpu = gpuField?.GetValue(null);
+            try
+            {
+                MachineIdentity.SetAndroidGpu("Adreno (TM) 750", "Qualcomm", "Vulkan 1.3.268", 0x5143, 0x4305, 4096);
+                Assert.Equal("Adreno (TM) 750", SystemInfo.graphicsDeviceName);
+                Assert.Equal("Qualcomm", SystemInfo.graphicsDeviceVendor);
+                Assert.Equal("Vulkan 1.3.268", SystemInfo.graphicsDeviceVersion);
+                Assert.Equal(0x5143, SystemInfo.graphicsDeviceVendorID);
+                Assert.Equal(0x4305, SystemInfo.graphicsDeviceID);
+                Assert.Equal(4096, SystemInfo.graphicsMemorySize);
+
+                // Fallback memory when 0 is supplied.
+                MachineIdentity.SetAndroidGpu("Mali-G715", "ARM", "", 0x13B5, 0x9999, 0);
+                Assert.Equal(1024, SystemInfo.graphicsMemorySize);
+                Assert.Equal("OpenGL ES 3.0", SystemInfo.graphicsDeviceVersion);
+            }
+            finally
+            {
+                gpuField?.SetValue(null, prevGpu);
+            }
+        }
+
+        [Fact]
+        public void AndroidStandalonePlayerExposesUnityEngineFacadeAndGuardsReflection()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            var prevGetAttrs = ConsoleLogPath.s_GetAttributes;
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = true;
+                ProjectInfo.IsIosPlayer = false;
+
+                Assert.True(ProjectInfo.IsStandalonePlayer);
+                Assert.Equal(RuntimePlatform.Android, Application.platform);
+                Assert.False(Application.isEditor);
+                Assert.True(Application.isMobilePlatform);
+
+                var assemblies = Unbound.MonoAppDomain.GetAssemblies(AppDomain.CurrentDomain);
+                var facade = assemblies.FirstOrDefault(a => string.Equals(a.GetName().Name, "UnityEngine", StringComparison.Ordinal));
+                Assert.NotNull(facade);
+                var appType = facade.GetType("UnityEngine.Application");
+                Assert.Equal(typeof(Application), appType);
+
+                // MonoType.Resolve works when Assembly.GetCallingAssembly is unavailable (null caller).
+                Assert.Equal(typeof(GameObject), Unbound.MonoType.Resolve(null, "UnityEngine.GameObject, UnityEngine.dll", false, false));
+
+                // ConsoleLogPath survives POSIX getgroups() OverflowException under sandboxed mobile runtimes.
+                ConsoleLogPath.s_GetAttributes = _ => throw new OverflowException("simulated getgroups overflow");
+                string tempFile = Path.Combine(Path.GetTempPath(), $"unbound-android-log-{Guid.NewGuid():N}.log");
+                File.WriteAllText(tempFile, "ok");
+                try
+                {
+                    var resolved = ConsoleLogPath.Resolve(tempFile);
+                    Assert.Equal(Path.GetFullPath(tempFile), resolved);
+                }
+                finally
+                {
+                    try { File.Delete(tempFile); } catch { }
+                }
+            }
+            finally
+            {
+                ConsoleLogPath.s_GetAttributes = prevGetAttrs;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
             }
         }
     }

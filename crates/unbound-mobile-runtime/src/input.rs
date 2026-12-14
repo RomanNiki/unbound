@@ -455,6 +455,104 @@ pub fn top_left_pixels_to_unity_bottom_left(x: f32, y: f32, screen_h: f32) -> (f
     (sx, sh - sy)
 }
 
+/// Platform-neutral display snapshot used to answer Unity's `display-info` RPC on mobile hosts
+/// (`Screen.currentResolution`, `Screen.resolutions`, `Screen.dpi`, `Screen.mainWindowDisplayInfo`).
+#[derive(Debug, Clone, Copy)]
+pub struct MobileDisplayInfo<'a> {
+    pub version: u64,
+    pub name: &'a str,
+    pub width: i32,
+    pub height: i32,
+    pub dpi: f32,
+    pub default_dpi: f32,
+    pub scale_factor: f32,
+    pub safe_area_x: f32,
+    pub safe_area_y: f32,
+    pub safe_area_width: f32,
+    pub safe_area_height: f32,
+    pub refresh_numerator: u32,
+    pub refresh_denominator: u32,
+}
+
+/// Formats the `display-info` native RPC JSON response shared by iOS and Android hosts.
+/// Returns `{"version": v, "unchanged": true}` when `request` supplies a matching `"since"` version.
+pub fn build_display_info_json(
+    request: &str,
+    info: &MobileDisplayInfo<'_>,
+) -> anyhow::Result<String> {
+    let since = if request.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(request)
+            .ok()
+            .and_then(|v| v.get("since").and_then(serde_json::Value::as_u64))
+    };
+    if since == Some(info.version) {
+        return Ok(serde_json::json!({
+            "version": info.version,
+            "unchanged": true,
+        })
+        .to_string());
+    }
+    let width = info.width.max(1);
+    let height = info.height.max(1);
+    let fallback_dpi = if info.default_dpi > 0.0 && info.default_dpi.is_finite() {
+        info.default_dpi
+    } else {
+        320.0
+    };
+    let dpi = if info.dpi > 0.0 && info.dpi.is_finite() {
+        info.dpi
+    } else {
+        fallback_dpi
+    };
+    let scale = if info.scale_factor > 0.0 && info.scale_factor.is_finite() {
+        info.scale_factor
+    } else {
+        (dpi / 160.0).max(1.0)
+    };
+    let safe_valid = info.safe_area_x.is_finite()
+        && info.safe_area_y.is_finite()
+        && info.safe_area_width.is_finite()
+        && info.safe_area_height.is_finite()
+        && info.safe_area_width > 0.0
+        && info.safe_area_height > 0.0;
+    let (work_x, work_y, work_w, work_h) = if safe_valid {
+        let wx = (info.safe_area_x.round() as i32).clamp(0, width - 1);
+        let wy = (info.safe_area_y.round() as i32).clamp(0, height - 1);
+        let ww = (info.safe_area_width.round() as i32).clamp(1, width - wx);
+        let wh = (info.safe_area_height.round() as i32).clamp(1, height - wy);
+        (wx, wy, ww, wh)
+    } else {
+        (0, 0, width, height)
+    };
+    let (num, den) = if info.refresh_numerator > 0 && info.refresh_denominator > 0 {
+        (info.refresh_numerator, info.refresh_denominator)
+    } else {
+        (60u32, 1u32)
+    };
+    let rate = serde_json::json!({ "numerator": num, "denominator": den });
+    Ok(serde_json::json!({
+        "version": info.version,
+        "available": true,
+        "id": 0u64,
+        "dpi": dpi,
+        "infoRefreshRate": &rate,
+        "workArea": [work_x, work_y, work_w, work_h],
+        "name": info.name,
+        "width": width,
+        "height": height,
+        "refreshRate": &rate,
+        "scaleFactor": scale,
+        "modes": [{
+            "width": width,
+            "height": height,
+            "refreshRate": &rate,
+        }],
+    })
+    .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +667,70 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(cutouts[0].y, 2556.0 - 177.0);
         assert_eq!(cutouts[0].height, 177.0);
+    }
+
+    #[test]
+    fn build_display_info_json_formats_payload_and_respects_since_version() {
+        let info = MobileDisplayInfo {
+            version: 7,
+            name: "Android Display",
+            width: 1080,
+            height: 2400,
+            dpi: 420.0,
+            default_dpi: 320.0,
+            scale_factor: 0.0,
+            safe_area_x: 0.0,
+            safe_area_y: 48.0,
+            safe_area_width: 1080.0,
+            safe_area_height: 2224.0,
+            refresh_numerator: 60,
+            refresh_denominator: 1,
+        };
+        let full: serde_json::Value =
+            serde_json::from_str(&build_display_info_json("{}", &info).unwrap()).unwrap();
+        assert_eq!(full["version"], 7);
+        assert_eq!(full["available"], true);
+        assert_eq!(full["name"], "Android Display");
+        assert_eq!(full["width"], 1080);
+        assert_eq!(full["height"], 2400);
+        assert_eq!(full["dpi"], 420.0);
+        assert_eq!(full["workArea"], serde_json::json!([0, 48, 1080, 2224]));
+        assert_eq!(full["modes"][0]["width"], 1080);
+        assert_eq!(full["modes"][0]["height"], 2400);
+        assert!((full["scaleFactor"].as_f64().unwrap() - (420.0 / 160.0)).abs() < 1e-4);
+
+        let unchanged: serde_json::Value =
+            serde_json::from_str(&build_display_info_json(r#"{"since":7}"#, &info).unwrap())
+                .unwrap();
+        assert_eq!(unchanged["version"], 7);
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("available").is_none());
+
+        // Stale since returns full payload; invalid DPI/safe area fall back safely.
+        let invalid = MobileDisplayInfo {
+            version: 8,
+            name: "Android Display",
+            width: 0,
+            height: -5,
+            dpi: f32::NAN,
+            default_dpi: 320.0,
+            scale_factor: f32::INFINITY,
+            safe_area_x: f32::NAN,
+            safe_area_y: 0.0,
+            safe_area_width: -10.0,
+            safe_area_height: 0.0,
+            refresh_numerator: 0,
+            refresh_denominator: 0,
+        };
+        let fallback: serde_json::Value =
+            serde_json::from_str(&build_display_info_json(r#"{"since":7}"#, &invalid).unwrap())
+                .unwrap();
+        assert_eq!(fallback["version"], 8);
+        assert_eq!(fallback["width"], 1);
+        assert_eq!(fallback["height"], 1);
+        assert_eq!(fallback["dpi"], 320.0);
+        assert_eq!(fallback["workArea"], serde_json::json!([0, 0, 1, 1]));
+        assert_eq!(fallback["refreshRate"]["numerator"], 60);
+        assert_eq!(fallback["refreshRate"]["denominator"], 1);
     }
 }

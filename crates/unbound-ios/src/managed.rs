@@ -395,73 +395,30 @@ pub fn update_display_metrics(
 /// Handles the `display-info` native RPC for `Screen.currentResolution`, `Screen.resolutions`,
 /// `Screen.dpi`, and `Screen.mainWindowDisplayInfo` using live UIKit display metrics.
 pub fn handle_display_info(request: &str) -> anyhow::Result<String> {
-    let since = if request.trim().is_empty() {
-        None
-    } else {
-        serde_json::from_str::<serde_json::Value>(request)
-            .ok()
-            .and_then(|v| v.get("since").and_then(serde_json::Value::as_u64))
-    };
     let (version, snap) = {
         let state = bridge()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (state.display_version, state.snapshot)
     };
-    if since == Some(version) {
-        return Ok(serde_json::json!({
-            "version": version,
-            "unchanged": true,
-        })
-        .to_string());
-    }
-    let width = snap.screen_width.max(1);
-    let height = snap.screen_height.max(1);
-    let dpi = if snap.screen_dpi > 0.0 && snap.screen_dpi.is_finite() {
-        snap.screen_dpi
-    } else {
-        326.0
-    };
-    let scale = if snap.screen_scale > 0.0 && snap.screen_scale.is_finite() {
-        snap.screen_scale
-    } else {
-        (dpi / 160.0).max(1.0)
-    };
-    let safe_valid = snap.safe_area_x.is_finite()
-        && snap.safe_area_y.is_finite()
-        && snap.safe_area_width.is_finite()
-        && snap.safe_area_height.is_finite()
-        && snap.safe_area_width > 0.0
-        && snap.safe_area_height > 0.0;
-    let (work_x, work_y, work_w, work_h) = if safe_valid {
-        let wx = (snap.safe_area_x.round() as i32).clamp(0, width - 1);
-        let wy = (snap.safe_area_y.round() as i32).clamp(0, height - 1);
-        let ww = (snap.safe_area_width.round() as i32).clamp(1, width - wx);
-        let wh = (snap.safe_area_height.round() as i32).clamp(1, height - wy);
-        (wx, wy, ww, wh)
-    } else {
-        (0, 0, width, height)
-    };
-    let rate = serde_json::json!({ "numerator": 60u32, "denominator": 1u32 });
-    Ok(serde_json::json!({
-        "version": version,
-        "available": true,
-        "id": 0u64,
-        "dpi": dpi,
-        "infoRefreshRate": &rate,
-        "workArea": [work_x, work_y, work_w, work_h],
-        "name": "iOS Display",
-        "width": width,
-        "height": height,
-        "refreshRate": &rate,
-        "scaleFactor": scale,
-        "modes": [{
-            "width": width,
-            "height": height,
-            "refreshRate": &rate,
-        }],
-    })
-    .to_string())
+    unbound_mobile_runtime::input::build_display_info_json(
+        request,
+        &unbound_mobile_runtime::input::MobileDisplayInfo {
+            version,
+            name: "iOS Display",
+            width: snap.screen_width,
+            height: snap.screen_height,
+            dpi: snap.screen_dpi,
+            default_dpi: 326.0,
+            scale_factor: snap.screen_scale,
+            safe_area_x: snap.safe_area_x,
+            safe_area_y: snap.safe_area_y,
+            safe_area_width: snap.safe_area_width,
+            safe_area_height: snap.safe_area_height,
+            refresh_numerator: 60,
+            refresh_denominator: 1,
+        },
+    )
 }
 
 #[cfg(test)]
