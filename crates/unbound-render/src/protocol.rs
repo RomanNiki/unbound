@@ -751,88 +751,126 @@ pub mod owned {
         pub all_positions_zero: bool,
     }
 
-    const PREPACKED_POOL_MAX_BUFFERS: usize = 512;
+    const PREPACKED_POOL_BUCKETS: usize = 16;
+    const PREPACKED_POOL_MAX_PER_BUCKET: usize = 64;
+    const PREPACKED_VERTEX_MIN_SHIFT: u32 = 12; // bucket 0 covers <= 4 KiB; bucket 15 covers <= 128 MiB
+    const PREPACKED_INDEX_MIN_SHIFT: u32 = 10; // bucket 0 covers <= 1024 indices
     const PREPACKED_POOL_MAX_VERTEX_BYTES: usize = 4 * 1024 * 1024;
     const PREPACKED_POOL_MAX_INDICES: usize = 512 * 1024;
 
-    static PREPACKED_VERTEX_POOL: std::sync::Mutex<Vec<Vec<u8>>> =
-        std::sync::Mutex::new(Vec::new());
-    static PREPACKED_INDEX_POOL: std::sync::Mutex<Vec<Vec<u32>>> =
-        std::sync::Mutex::new(Vec::new());
+    static PREPACKED_VERTEX_BUCKETS: [std::sync::Mutex<Vec<Vec<u8>>>; PREPACKED_POOL_BUCKETS] =
+        [const { std::sync::Mutex::new(Vec::new()) }; PREPACKED_POOL_BUCKETS];
+    static PREPACKED_INDEX_BUCKETS: [std::sync::Mutex<Vec<Vec<u32>>>; PREPACKED_POOL_BUCKETS] =
+        [const { std::sync::Mutex::new(Vec::new()) }; PREPACKED_POOL_BUCKETS];
+
+    #[inline(always)]
+    fn size_bucket(needed: usize, min_shift: u32) -> usize {
+        if needed <= (1usize << min_shift) {
+            return 0;
+        }
+        let bits = usize::BITS - (needed - 1).leading_zeros();
+        (bits.saturating_sub(min_shift) as usize).min(PREPACKED_POOL_BUCKETS - 1)
+    }
+
+    #[inline(always)]
+    fn cap_bucket(cap: usize, min_shift: u32) -> usize {
+        if cap < (1usize << min_shift) {
+            return 0;
+        }
+        // Place a buffer of capacity `cap` in the highest bucket whose minimum size <= `cap`
+        // so any pop from that bucket is guaranteed to have capacity >= needed without realloc.
+        let floor_log2 = usize::BITS - 1 - cap.leading_zeros();
+        (floor_log2.saturating_sub(min_shift) as usize).min(PREPACKED_POOL_BUCKETS - 1)
+    }
 
     fn take_prepacked_vertex_buf(total: usize) -> Vec<u8> {
+        let b = size_bucket(total, PREPACKED_VERTEX_MIN_SHIFT);
         let mut buf = {
-            let mut pool = PREPACKED_VERTEX_POOL
+            let mut popped = PREPACKED_VERTEX_BUCKETS[b]
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // Prefer the smallest pooled buffer that already covers `total` (avoids realloc),
-            // else reuse the largest pooled buffer so capacity grows smoothly.
-            let mut best_fit: Option<(usize, usize)> = None;
-            let mut largest: Option<(usize, usize)> = None;
-            for (idx, v) in pool.iter().enumerate() {
-                let cap = v.capacity();
-                if cap >= total && best_fit.is_none_or(|(_, c)| cap < c) {
-                    best_fit = Some((idx, cap));
-                }
-                if largest.is_none_or(|(_, c)| cap > c) {
-                    largest = Some((idx, cap));
-                }
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            if popped.is_none() && b + 1 < PREPACKED_POOL_BUCKETS {
+                popped = PREPACKED_VERTEX_BUCKETS[b + 1]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop();
             }
-            best_fit
-                .or(largest)
-                .map(|(idx, _)| pool.swap_remove(idx))
-                .unwrap_or_default()
+            popped.unwrap_or_else(|| {
+                let target_cap = if total <= PREPACKED_POOL_MAX_VERTEX_BYTES {
+                    total
+                        .next_power_of_two()
+                        .max(1usize << PREPACKED_VERTEX_MIN_SHIFT)
+                } else {
+                    total
+                };
+                Vec::with_capacity(target_cap)
+            })
         };
-        if buf.len() < total {
-            buf.resize(total, 0);
-        } else {
-            buf.truncate(total);
+        if buf.capacity() < total {
+            buf.reserve(total - buf.len());
+        }
+        // SAFETY: `u8` has no drop glue or validity invariants, and `pack_particle_mesh_soa`
+        // initializes every byte in `[0..total]` across all four sections and alignment padding
+        // before returning or reading `vertex_bytes`.
+        unsafe {
+            buf.set_len(total);
         }
         buf
     }
 
     fn take_prepacked_index_buf(count: usize) -> Vec<u32> {
+        let b = size_bucket(count, PREPACKED_INDEX_MIN_SHIFT);
         let mut buf = {
-            let mut pool = PREPACKED_INDEX_POOL
+            let mut popped = PREPACKED_INDEX_BUCKETS[b]
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut best_fit: Option<(usize, usize)> = None;
-            let mut largest: Option<(usize, usize)> = None;
-            for (idx, v) in pool.iter().enumerate() {
-                let cap = v.capacity();
-                if cap >= count && best_fit.is_none_or(|(_, c)| cap < c) {
-                    best_fit = Some((idx, cap));
-                }
-                if largest.is_none_or(|(_, c)| cap > c) {
-                    largest = Some((idx, cap));
-                }
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            if popped.is_none() && b + 1 < PREPACKED_POOL_BUCKETS {
+                popped = PREPACKED_INDEX_BUCKETS[b + 1]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop();
             }
-            best_fit
-                .or(largest)
-                .map(|(idx, _)| pool.swap_remove(idx))
-                .unwrap_or_default()
+            popped.unwrap_or_else(|| {
+                let target_cap = if count <= PREPACKED_POOL_MAX_INDICES {
+                    count
+                        .next_power_of_two()
+                        .max(1usize << PREPACKED_INDEX_MIN_SHIFT)
+                } else {
+                    count
+                };
+                Vec::with_capacity(target_cap)
+            })
         };
         buf.clear();
-        buf.reserve(count);
+        if buf.capacity() < count {
+            buf.reserve(count);
+        }
         buf
     }
 
-    /// Returns consumed [`PrepackedMesh`] buffers to the reusable pool after GPU staging copy,
-    /// eliminating per-frame large-allocation `malloc`/`madvise` churn on dynamic particle meshes.
+    /// Returns consumed [`PrepackedMesh`] buffers to power-of-two sharded pools after GPU staging
+    /// copy, eliminating both per-frame `malloc`/`madvise` churn and cross-core mutex contention.
     pub fn recycle_prepacked_mesh(mesh: PrepackedMesh) {
-        if mesh.vertex_bytes.capacity() > 0
-            && mesh.vertex_bytes.capacity() <= PREPACKED_POOL_MAX_VERTEX_BYTES
-            && let Ok(mut pool) = PREPACKED_VERTEX_POOL.lock()
-            && pool.len() < PREPACKED_POOL_MAX_BUFFERS
+        let vcap = mesh.vertex_bytes.capacity();
+        if vcap >= (1usize << PREPACKED_VERTEX_MIN_SHIFT) && vcap <= PREPACKED_POOL_MAX_VERTEX_BYTES
         {
-            pool.push(mesh.vertex_bytes);
+            let b = cap_bucket(vcap, PREPACKED_VERTEX_MIN_SHIFT);
+            if let Ok(mut pool) = PREPACKED_VERTEX_BUCKETS[b].lock()
+                && pool.len() < PREPACKED_POOL_MAX_PER_BUCKET
+            {
+                pool.push(mesh.vertex_bytes);
+            }
         }
-        if mesh.indices.capacity() > 0
-            && mesh.indices.capacity() <= PREPACKED_POOL_MAX_INDICES
-            && let Ok(mut pool) = PREPACKED_INDEX_POOL.lock()
-            && pool.len() < PREPACKED_POOL_MAX_BUFFERS
-        {
-            pool.push(mesh.indices);
+        let icap = mesh.indices.capacity();
+        if icap >= (1usize << PREPACKED_INDEX_MIN_SHIFT) && icap <= PREPACKED_POOL_MAX_INDICES {
+            let b = cap_bucket(icap, PREPACKED_INDEX_MIN_SHIFT);
+            if let Ok(mut pool) = PREPACKED_INDEX_BUCKETS[b].lock()
+                && pool.len() < PREPACKED_POOL_MAX_PER_BUCKET
+            {
+                pool.push(mesh.indices);
+            }
         }
     }
 
@@ -1405,6 +1443,59 @@ mod tests {
         assert_eq!(stand_in.samples, 8);
         let plain = unsafe { owned::Texture::from_packet(&packet(1 | (8 << 8))) };
         assert!(!plain.screen_order);
+    }
+
+    #[test]
+    fn prepacked_pool_reuses_dirty_buffers_with_exact_zero_padding() {
+        let pos = [[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
+        let nrm = [[0.0_f32, 1.0, 0.0]; 3];
+        let col = [[255u8, 128, 64, 255]; 3];
+        let uv0 = [[0.25_f32, 0.75, 0.0, 0.0]; 3];
+        let idx = [0i32, 1, 2];
+        let empty_uv: &[[f32; 4]] = &[];
+
+        let first = owned::pack_particle_mesh_soa(
+            &pos,
+            &nrm,
+            &[],
+            &col,
+            [
+                &uv0, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv,
+            ],
+            &idx,
+            3,
+        );
+        let expected_bytes = first.vertex_bytes.clone();
+        let expected_indices = first.indices.clone();
+
+        // Poison the entire buffer with 0xAA before recycling to prove `pack_particle_mesh_soa`
+        // overwrites every byte including inter-section alignment padding (no stale garbage).
+        let mut dirty = first;
+        dirty.vertex_bytes.fill(0xAA);
+        dirty.indices.fill(0xDEAD_BEEF);
+        owned::recycle_prepacked_mesh(dirty);
+
+        let second = owned::pack_particle_mesh_soa(
+            &pos,
+            &nrm,
+            &[],
+            &col,
+            [
+                &uv0, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv,
+            ],
+            &idx,
+            3,
+        );
+        assert_eq!(second.vertex_bytes, expected_bytes);
+        assert_eq!(second.indices, expected_indices);
+        assert!(!second.all_positions_zero);
+        owned::recycle_prepacked_mesh(second);
+
+        // Empty mesh case (n == 0) must also produce all-zero bytes from a dirty recycled buffer.
+        let empty = owned::pack_particle_mesh_soa(&[], &[], &[], &[], [empty_uv; 8], &[], 0);
+        assert!(empty.vertex_bytes.iter().all(|&b| b == 0));
+        assert!(empty.all_positions_zero);
+        owned::recycle_prepacked_mesh(empty);
     }
 }
 

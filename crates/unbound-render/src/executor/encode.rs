@@ -433,6 +433,7 @@ impl UnityRenderer {
         }
         let mut direct_pre_chunks = std::mem::take(&mut self.batch.pre_stage_direct_chunks);
         let direct_pre_copies = std::mem::take(&mut self.batch.pre_stage_direct_copies);
+        self.batch.pre_stage_direct_targets.clear();
         self.batch.pre_stage_direct_bytes = 0;
         for dc in &direct_pre_chunks {
             dc.chunk.buffer.unmap();

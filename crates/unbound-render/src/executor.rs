@@ -772,6 +772,9 @@ struct DrawBatchAndStagingState {
     pre_stage_direct_chunks: Vec<DirectPreStageChunk>,
     /// Pre-pass copies referencing [`Self::pre_stage_direct_chunks`].
     pre_stage_direct_copies: Vec<DirectPreStageCopy>,
+    /// Buffers already targeted by [`Self::pre_stage_direct_copies`] in the current batch,
+    /// allowing `stage_direct_write` to skip O(N) overlap scans on distinct mesh uploads.
+    pre_stage_direct_targets: rustc_hash::FxHashSet<wgpu::Buffer>,
     /// Total bytes written across [`Self::pre_stage_direct_chunks`] in the current batch.
     pre_stage_direct_bytes: usize,
     /// Buffer handles written by pending [`Self::pre_stage_copies`] so oversized direct writes
@@ -1024,6 +1027,7 @@ impl Drop for UnityRenderer {
             self.batch.staging_ring.return_mapped_unused(dc.chunk);
         }
         self.batch.pre_stage_direct_copies.clear();
+        self.batch.pre_stage_direct_targets.clear();
         self.batch.pre_stage_direct_bytes = 0;
         self.batch.staging_ring.clear();
         self.resources.readback_hub.clear();

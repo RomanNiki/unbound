@@ -453,6 +453,7 @@ impl UnityRenderer {
                 pre_stage_copies: Vec::new(),
                 pre_stage_direct_chunks: Vec::new(),
                 pre_stage_direct_copies: Vec::new(),
+                pre_stage_direct_targets: Default::default(),
                 pre_stage_direct_bytes: 0,
                 pre_stage_buffer_handles: Default::default(),
                 staging_ring: Default::default(),
@@ -825,6 +826,7 @@ impl UnityRenderer {
             self.batch.staging_ring.return_mapped_unused(dc.chunk);
         }
         self.batch.pre_stage_direct_copies.clear();
+        self.batch.pre_stage_direct_targets.clear();
         self.batch.pre_stage_direct_bytes = 0;
         self.batch.pre_stage_buffer_handles.clear();
         self.batch.pending_mesh_handles.clear();
@@ -964,16 +966,23 @@ impl UnityRenderer {
         let aligned_u64 = aligned as u64;
         let end_dst = dst_offset + aligned_u64;
         // Drop any earlier staged copy whose destination range is fully overwritten by this write.
-        self.batch.pre_stage_direct_copies.retain(|c| {
-            !(c.destination == *buffer
-                && c.dst_offset >= dst_offset
-                && c.dst_offset + c.size <= end_dst)
-        });
-        self.batch.pre_stage_copies.retain(|c| {
-            !(c.destination == *buffer
-                && c.destination_offset >= dst_offset
-                && c.destination_offset + c.size <= end_dst)
-        });
+        // Fast path: when this buffer has not been direct-staged yet in this batch (typical for
+        // distinct dynamic particle/trail meshes), skip the O(N) scan of `pre_stage_direct_copies`.
+        let already_direct_targeted = self.batch.pre_stage_direct_targets.contains(buffer);
+        if already_direct_targeted {
+            self.batch.pre_stage_direct_copies.retain(|c| {
+                !(c.destination == *buffer
+                    && c.dst_offset >= dst_offset
+                    && c.dst_offset + c.size <= end_dst)
+            });
+        }
+        if !self.batch.pre_stage_copies.is_empty() {
+            self.batch.pre_stage_copies.retain(|c| {
+                !(c.destination == *buffer
+                    && c.destination_offset >= dst_offset
+                    && c.destination_offset + c.size <= end_dst)
+            });
+        }
         let need_new_chunk = self
             .batch
             .pre_stage_direct_chunks
@@ -1014,6 +1023,9 @@ impl UnityRenderer {
         drop(mapped);
         dc.written += aligned_u64;
         self.batch.pre_stage_direct_bytes += aligned;
+        if !already_direct_targeted {
+            self.batch.pre_stage_direct_targets.insert(buffer.clone());
+        }
         self.batch.pre_stage_direct_copies.push(DirectPreStageCopy {
             chunk_idx,
             src_offset,
@@ -1044,9 +1056,11 @@ impl UnityRenderer {
                     self.batch
                         .pre_stage_copies
                         .retain(|c| c.destination != buffer);
-                    self.batch
-                        .pre_stage_direct_copies
-                        .retain(|c| c.destination != buffer);
+                    if self.batch.pre_stage_direct_targets.remove(&buffer) {
+                        self.batch
+                            .pre_stage_direct_copies
+                            .retain(|c| c.destination != buffer);
+                    }
                     return resources::write_buffer(
                         &self.gpu.device,
                         &self.gpu.queue,
@@ -1128,6 +1142,54 @@ impl UnityRenderer {
         handle: u64,
         mut mesh: crate::protocol::owned::PrepackedMesh,
     ) {
+        // Steady-state fast path for dynamic particle/trail meshes whose existing GPU buffers
+        // already cover the new upload: stage directly in place without removing/reinserting the
+        // `GpuMesh`, allocating a fresh `Vec<SubMesh>`, or churning `wgpu::Buffer` handles.
+        let v_size = (mesh.vertex_bytes.len() as u64).max(16).next_multiple_of(4);
+        let idx_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+        let i_size = (idx_bytes.len() as u64).max(16).next_multiple_of(4);
+        if mesh.extra_vertices.is_none()
+            && !self.mesh_has_gpu_indices(handle)
+            && let Some((vertex_buf, index_buf)) =
+                self.resources.meshes.get(&handle).and_then(|m| {
+                    if m.extra.is_none() && m.vertex.size() >= v_size && m.index.size() >= i_size {
+                        Some((m.vertex.clone(), m.index.clone()))
+                    } else {
+                        None
+                    }
+                })
+        {
+            let v_ok = mesh.vertex_bytes.is_empty()
+                || self.stage_direct_write(&vertex_buf, 0, &mesh.vertex_bytes);
+            if v_ok {
+                let i_ok =
+                    idx_bytes.is_empty() || self.stage_direct_write(&index_buf, 0, idx_bytes);
+                if i_ok {
+                    self.invalidate_mesh_buffers(handle, false);
+                    if let Some(existing) = self.resources.meshes.get_mut(&handle) {
+                        existing.sections = mesh.sections;
+                        existing.all_positions_zero = mesh.all_positions_zero;
+                        let sub = resources::SubMesh {
+                            start: 0,
+                            count: mesh.index_count,
+                            quad_start: 0,
+                            quad_count: 0,
+                            base_vertex: 0,
+                            topology: resources::Topology::Triangles,
+                        };
+                        if existing.submeshes.len() == 1 {
+                            existing.submeshes[0] = sub;
+                        } else {
+                            existing.submeshes.clear();
+                            existing.submeshes.push(sub);
+                        }
+                    }
+                    crate::protocol::owned::recycle_prepacked_mesh(mesh);
+                    return;
+                }
+            }
+        }
+
         let old = self.resources.meshes.remove(&handle);
         let (old_vertex, old_extra, old_index) = match old {
             Some(m) => (Some(m.vertex), m.extra, Some(m.index)),

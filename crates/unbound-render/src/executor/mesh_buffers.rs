@@ -305,6 +305,11 @@ impl UnityRenderer {
     }
 
     pub(super) fn invalidate_mesh_buffers(&mut self, mesh: u64, keep_indices: bool) {
+        if self.resources.mesh_buffer_meshes.is_empty()
+            || !self.resources.mesh_buffer_meshes.contains(&mesh)
+        {
+            return;
+        }
         for slot in 0..4 {
             if let Some(binding) = self.resources.mesh_buffers.get_mut(&(mesh, slot)) {
                 for conversion in &mut binding.conversions {
