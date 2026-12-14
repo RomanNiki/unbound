@@ -404,6 +404,33 @@ impl UnityRenderer {
         let (srgb, color_space) = (gpu.srgb_view.is_some(), self.targets.color_space);
         let shape = Shape::of(gpu);
         let texture = gpu.texture.clone();
+        #[cfg(target_os = "android")]
+        {
+            let _ = (srgb, color_space, shape);
+            let names = match samples {
+                Some(samples) => Names {
+                    color: storage,
+                    depth: gpu
+                        .native_depth
+                        .as_ref()
+                        .map(|r| gl_name(r.view.texture()))
+                        .transpose()?,
+                    samples: Some((samples, depth)),
+                },
+                None => Names {
+                    color: storage,
+                    depth,
+                    samples: None,
+                },
+            };
+            return Ok(Native {
+                texture,
+                named,
+                names,
+                views: [None; 2],
+            });
+        }
+        #[cfg(not(target_os = "android"))]
         gl_interop::with(|interop| {
             let mut views = [None; 2];
             let names = {
@@ -1030,8 +1057,8 @@ fn forget(native: Native) {
     }
 }
 
-/// The OpenGL texture name of a renderer texture (wgpu's OpenGL backend).
-#[cfg(target_os = "linux")]
+/// The OpenGL texture name of a renderer texture (wgpu's OpenGL/GLES backend).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn gl_name(texture: &wgpu::Texture) -> Result<u32, String> {
     // SAFETY: the hal texture is only read, while the wgpu texture lives.
     match unsafe { texture.as_hal::<wgpu::hal::api::Gles>() }.map(|hal| hal.inner.clone()) {
@@ -1041,14 +1068,14 @@ fn gl_name(texture: &wgpu::Texture) -> Result<u32, String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn gl_name(_: &wgpu::Texture) -> Result<u32, String> {
-    Err("textures are shared with native plugins on Linux only".into())
+    Err("textures are shared with native plugins on Linux and Android only".into())
 }
 
 /// A renderer texture over a plugin's own OpenGL texture `name` (2D, `desc`'s shape): the
 /// renderer samples it and never deletes it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn plugin_texture(
     device: &wgpu::Device,
     name: u32,
@@ -1087,7 +1114,7 @@ fn plugin_texture(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn plugin_texture(
     device: &wgpu::Device,
     _: u32,

@@ -220,6 +220,20 @@ pub fn build(project: &Project) -> Result<PathBuf> {
             link(&package.root, &target)?;
         }
     }
+    // Preserve literal directory names for embedded packages inside Packages/ (for example
+    // `Packages/com.example.pkg@1.0.0`) so Editor build scripts resolving paths relative to the
+    // project root find them just as they do in Unity alongside the canonical `Packages/<name>` link.
+    if let Ok(entries) = std::fs::read_dir(project.packages_root.join("Packages")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let target = packages.join(entry.file_name());
+                if !target.exists() {
+                    link(&path, &target)?;
+                }
+            }
+        }
+    }
     Ok(unbound_project::canonical(&view).unwrap_or(view))
 }
 
@@ -1076,6 +1090,46 @@ mod tests {
                 "deeper child package must precede shorter landed parent prefix: {map:?}"
             );
         }
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_preserves_literal_embedded_package_directory_names() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-view-embedded-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("project");
+        let embedded = proj_dir.join("Packages/com.example.tool@1.2.3");
+        std::fs::create_dir_all(proj_dir.join("Assets")).unwrap();
+        std::fs::create_dir_all(&embedded).unwrap();
+        std::fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            embedded.join("package.json"),
+            r#"{"name":"com.example.tool","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        std::fs::write(embedded.join("marker.txt"), "ok").unwrap();
+        std::fs::write(
+            proj_dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&proj_dir).unwrap();
+        let built = build(&project).unwrap();
+        assert!(built.join("Packages/com.example.tool/marker.txt").is_file());
+        assert!(
+            built
+                .join("Packages/com.example.tool@1.2.3/marker.txt")
+                .is_file()
+        );
 
         std::fs::remove_dir_all(&base).unwrap();
     }
