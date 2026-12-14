@@ -1112,8 +1112,15 @@ namespace Unbound.Runtime
                 if (o is Component c && !script && !Writable(c.GetType()) && Enabled(c) == null) return;
                 var source = PrefabLinks.Source(o);
                 if (source == null) return;
-                var current = Fields(o);
-                var original = Fields(source);
+                // Compare instance fields (remapping only internal references of this PrefabInstance
+                // to their counterparts in the immediate source prefab) against the source object's
+                // unremapped fields. Do not remap the source object through nested prefab links, or
+                // unchanged internal references inside nested prefabs (such as SkinnedMeshRenderer
+                // bone transforms) compare unequal and emit spurious overrides.
+                var refs = new ValueReferences();
+                var toSource = PrefabInstances.ToSource(state.Data);
+                var original = PrefabValues.Fields(source, null, refs);
+                var current = PrefabValues.Fields(o, toSource, refs);
                 var before = new Dictionary<string, YText>(StringComparer.Ordinal);
                 foreach (var (path, value) in PrefabValues.Flatten(original)) before[path] = value;
                 // A stored modification takes the value the object has now, also one back at its
@@ -1122,25 +1129,40 @@ namespace Unbound.Runtime
                 var stored = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var m in state.Data.Stored)
                     if (!m.Target.IsNull && m.Target.FileId == link.SourceFileId) stored.Add(m.Path);
+                Dictionary<string, YText> liveByPath = null;
                 foreach (var (path, value) in PrefabValues.Flatten(current))
                 {
                     if (!stored.Contains(path) && before.TryGetValue(path, out var was) && PrefabValues.Same(was, value)) continue;
-                    state.Changes.Add((link.SourceFileId, path, value.Kind == YKind.Map ? null : value, value.Kind == YKind.Map ? value : null));
+                    if (value.Kind == YKind.Map)
+                    {
+                        liveByPath ??= PrefabValues.ByPath(PrefabValues.Flatten(PrefabValues.Fields(o, null, refs)));
+                        var liveRef = liveByPath.TryGetValue(path, out var lr) ? lr : value;
+                        state.Changes.Add((link.SourceFileId, path, null, FormatModificationReference(liveRef, refs)));
+                    }
+                    else
+                    {
+                        state.Changes.Add((link.SourceFileId, path, value, null));
+                    }
                 }
             }
 
-            /// <summary>The fields Unbound writes of an object, references to an instance's objects
-            /// written as the source objects they stand for (so an instance and its source compare
-            /// alike).</summary>
-            YText Fields(Object o)
+            /// <summary>Formats an overridden object reference for a PrefabInstance modification:
+            /// objects in this file (including stripped stand-ins of prefab instances) use local
+            /// fileIDs and are recorded during pass 1 so stand-ins are created; persistent assets
+            /// use external GUID references.</summary>
+            YText FormatModificationReference(YText liveRef, ValueReferences refs)
             {
-                string Sourced(Object target)
+                if (liveRef == null || liveRef.Kind != YKind.Map) return FlowValue("{fileID: 0}");
+                if (liveRef.Get("guid") != null) return liveRef;
+                var target = refs.ObjectOf(liveRef);
+                if (target == null) return FlowValue("{fileID: 0}");
+                var written = FlowValue(new UnityYamlWriter.Writer(new StringBuilder(), m_Ids, null, Record, m_Locations).ReferenceText(target));
+                if (IsUnlocated(written))
                 {
-                    var l = Link(target);
-                    if (l != null) return $"{{fileID: {l.SourceFileId}, guid: {l.SourceGuid}, type: 3}}";
-                    return null;
+                    m_UnlocatedCount++;
+                    return FlowValue("{fileID: 0}");
                 }
-                return PrefabValues.Fields(o, Sourced, m_Ids, m_Locations);
+                return written;
             }
 
             void AddedComponent(InstanceState state, Component c, GameObject go, PrefabLink goLink, bool last)
