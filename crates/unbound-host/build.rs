@@ -393,8 +393,16 @@ fn build_physx(root: &Path, out_dir: &Path) -> bool {
         if target_os != "macos" {
             link.args(["-lpthread", "-ldl", "-lm"]);
         } else {
-            // The TLS shim reads the system's trusted roots from the keychain.
-            link.args(["-framework", "Security", "-framework", "CoreFoundation"]);
+            // Use a relocatable @rpath install name (not the build-runner absolute output path),
+            // and link Apple frameworks for the TLS shim's keychain trusted roots.
+            link.args([
+                "-install_name",
+                "@rpath/libunbound_physx.dylib",
+                "-framework",
+                "Security",
+                "-framework",
+                "CoreFoundation",
+            ]);
         }
     }
     let started = Instant::now();

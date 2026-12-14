@@ -69,6 +69,32 @@ def validate_managed_dir(managed, platform_name):
     return missing
 
 
+def parse_otool_dylib_id(stdout):
+    """Extract the LC_ID_DYLIB install name from `otool -D <dylib>` output."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    return lines[1] if len(lines) >= 2 else ''
+
+
+def verify_macos_dylib_install_names(managed, run_cmd=subprocess.run):
+    """Return errors for any packaged `libunbound_*.dylib` whose LC_ID_DYLIB is not `@rpath/<name>`."""
+    errors = []
+    for dylib in sorted(managed.glob('libunbound_*.dylib')):
+        result = run_cmd(
+            ['otool', '-D', str(dylib)],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+        )
+        install_name = parse_otool_dylib_id(result.stdout)
+        expected = f'@rpath/{dylib.name}'
+        if install_name != expected:
+            errors.append(
+                f'{dylib.name}: LC_ID_DYLIB is "{install_name}", expected "{expected}"'
+            )
+    return errors
+
+
 def write_zip_archive(package_dir, archive_path):
     with zipfile.ZipFile(
         archive_path,
@@ -133,6 +159,13 @@ def main():
         else:
             subprocess.run(['strip', '--strip-debug', packed_binary], check=True)
     shutil.copytree(managed, package / 'managed', symlinks=not windows)
+    if host.system() == 'Darwin':
+        dylib_errors = verify_macos_dylib_install_names(package / 'managed')
+        if dylib_errors:
+            sys.exit(
+                'package: macOS dylib install name check failed: '
+                + '; '.join(dylib_errors)
+            )
     shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
     shutil.copy2(ROOT / 'README.md', package / 'README.md')
     (package / 'VERSION').write_text(version + '\n', encoding='utf-8')

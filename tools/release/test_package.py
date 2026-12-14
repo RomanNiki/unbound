@@ -81,6 +81,35 @@ class PackageHelperTests(unittest.TestCase):
                 (managed / 'unbound_physx.dll').write_bytes(b'pe')
                 self.assertEqual(package.validate_managed_dir(managed, 'windows-x86_64'), [])
 
+    def test_verify_macos_dylib_install_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = Path(tmp) / 'managed'
+            managed.mkdir()
+            (managed / 'libunbound_physx.dylib').write_bytes(b'macho')
+            (managed / 'libunbound_launch_guard.dylib').write_bytes(b'macho')
+
+            def fake_otool_ok(cmd, **_kwargs):
+                dylib = Path(cmd[2])
+                return mock.Mock(stdout=f'{dylib}:\n@rpath/{dylib.name}\n')
+
+            self.assertEqual(
+                package.verify_macos_dylib_install_names(managed, run_cmd=fake_otool_ok),
+                [],
+            )
+
+            def fake_otool_abs(cmd, **_kwargs):
+                dylib = Path(cmd[2])
+                if dylib.name == 'libunbound_physx.dylib':
+                    return mock.Mock(
+                        stdout=f'{dylib}:\n/Users/runner/work/unbound/unbound/target/managed/libunbound_physx.dylib\n'
+                    )
+                return mock.Mock(stdout=f'{dylib}:\n@rpath/{dylib.name}\n')
+
+            errors = package.verify_macos_dylib_install_names(managed, run_cmd=fake_otool_abs)
+            self.assertEqual(len(errors), 1)
+            self.assertIn('libunbound_physx.dylib', errors[0])
+            self.assertIn('@rpath/libunbound_physx.dylib', errors[0])
+
 
 if __name__ == '__main__':
     unittest.main()
