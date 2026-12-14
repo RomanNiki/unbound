@@ -1390,10 +1390,10 @@ fn scan_ios_plugins_with_skipped(
 }
 
 const SIM_SKIPPED_STUBS_REL_PATH: &str = "Libraries/Plugins/UnboundSimSkippedStubs.c";
-const SIM_SKIPPED_SYMBOLS_REL_PATH: &str = "UnboundManaged/sim-skipped-symbols.txt";
+const SIM_SKIPPED_EXPORTS_REL_PATH: &str = "UnboundManaged/sim-skipped-exports.txt";
 
-fn filter_stubbable_c_symbol(raw_sym: &str) -> Option<&str> {
-    let c_name = raw_sym.trim().strip_prefix('_')?;
+fn filter_stubbable_c_export(raw_name: &str) -> Option<&str> {
+    let c_name = raw_name.trim().strip_prefix('_')?;
     if !c_name.is_empty()
         && !c_name.starts_with("_Z")
         && !c_name.starts_with("OBJC_")
@@ -1407,7 +1407,7 @@ fn filter_stubbable_c_symbol(raw_sym: &str) -> Option<&str> {
     }
 }
 
-fn undefined_c_symbols_in_managed_lib(managed_lib: &Path) -> Result<BTreeSet<String>> {
+fn undefined_c_exports_in_managed_lib(managed_lib: &Path) -> Result<BTreeSet<String>> {
     let mut needed = BTreeSet::new();
     if !managed_lib.is_file() {
         return Ok(needed);
@@ -1417,7 +1417,7 @@ fn undefined_c_symbols_in_managed_lib(managed_lib: &Path) -> Result<BTreeSet<Str
         return Ok(needed);
     }
     for line in String::from_utf8_lossy(&undef_out.stdout).lines() {
-        if let Some(c_name) = filter_stubbable_c_symbol(line) {
+        if let Some(c_name) = filter_stubbable_c_export(line) {
             needed.insert(c_name.to_string());
         }
     }
@@ -1490,14 +1490,14 @@ fn generate_sim_skipped_archive_stubs(
     if skipped_archives.is_empty() || !managed_lib.is_file() {
         return Ok(None);
     }
-    let needed = undefined_c_symbols_in_managed_lib(managed_lib)?;
+    let needed = undefined_c_exports_in_managed_lib(managed_lib)?;
     if needed.is_empty() {
         return Ok(None);
     }
 
     let mut defined_in_skipped = BTreeSet::new();
     for archive in skipped_archives {
-        extract_defined_c_symbols_from_archive(archive, &mut defined_in_skipped);
+        extract_defined_c_exports_from_archive(archive, &mut defined_in_skipped);
     }
     let stub_syms: BTreeSet<String> = defined_in_skipped.intersection(&needed).cloned().collect();
     if stub_syms.is_empty() {
@@ -1513,8 +1513,8 @@ fn generate_sim_skipped_archive_stubs(
     Ok(Some(staged))
 }
 
-/// For portable `--export-xcode --simulator` exports, extracts the defined C symbols from all
-/// pruned device-only `.a` archives into `UnboundManaged/sim-skipped-symbols.txt` and registers
+/// For portable `--export-xcode --simulator` exports, extracts the defined C entry points from all
+/// pruned device-only `.a` archives into `UnboundManaged/sim-skipped-exports.txt` and registers
 /// `Libraries/Plugins/UnboundSimSkippedStubs.c` in the Xcode project so `--build-exported-libs`
 /// can populate the exact weak stubs once `libunbound_managed.a` is built on macOS.
 fn stage_sim_skipped_stubs_for_export(
@@ -1524,27 +1524,27 @@ fn stage_sim_skipped_stubs_for_export(
     if skipped_archives.is_empty() {
         return Ok(None);
     }
-    let mut candidate_syms = BTreeSet::new();
+    let mut candidate_exports = BTreeSet::new();
     for archive in skipped_archives {
-        extract_defined_c_symbols_from_archive(archive, &mut candidate_syms);
+        extract_defined_c_exports_from_archive(archive, &mut candidate_exports);
     }
-    if candidate_syms.is_empty() {
+    if candidate_exports.is_empty() {
         return Ok(None);
     }
-    let syms_path = xcode_dir.join(SIM_SKIPPED_SYMBOLS_REL_PATH);
-    if let Some(parent) = syms_path.parent() {
+    let exports_path = xcode_dir.join(SIM_SKIPPED_EXPORTS_REL_PATH);
+    if let Some(parent) = exports_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut text = String::new();
-    for sym in &candidate_syms {
-        text.push_str(sym);
+    for name in &candidate_exports {
+        text.push_str(name);
         text.push('\n');
     }
-    fs::write(&syms_path, text)?;
+    fs::write(&exports_path, text)?;
     let staged = write_sim_skipped_stubs_c(xcode_dir, &BTreeSet::new())?;
     println!(
-        "Recorded {} candidate symbol(s) from {} skipped device-only .a plugin(s) for Simulator weak stubs",
-        candidate_syms.len(),
+        "Recorded {} candidate export(s) from {} skipped device-only .a plugin(s) for Simulator weak stubs",
+        candidate_exports.len(),
         skipped_archives.len()
     );
     Ok(Some(staged))
@@ -1554,11 +1554,11 @@ fn materialize_sim_skipped_stubs_from_needed(
     xcode_dir: &Path,
     needed: &BTreeSet<String>,
 ) -> Result<usize> {
-    let syms_path = xcode_dir.join(SIM_SKIPPED_SYMBOLS_REL_PATH);
-    if !syms_path.is_file() {
+    let exports_path = xcode_dir.join(SIM_SKIPPED_EXPORTS_REL_PATH);
+    if !exports_path.is_file() {
         return Ok(0);
     }
-    let text = fs::read_to_string(&syms_path)?;
+    let text = fs::read_to_string(&exports_path)?;
     let stub_syms: BTreeSet<String> = text
         .lines()
         .map(str::trim)
@@ -1570,11 +1570,11 @@ fn materialize_sim_skipped_stubs_from_needed(
 }
 
 fn materialize_sim_skipped_stubs_for_export(xcode_dir: &Path, managed_lib: &Path) -> Result<()> {
-    let syms_path = xcode_dir.join(SIM_SKIPPED_SYMBOLS_REL_PATH);
-    if !syms_path.is_file() {
+    let exports_path = xcode_dir.join(SIM_SKIPPED_EXPORTS_REL_PATH);
+    if !exports_path.is_file() {
         return Ok(());
     }
-    let needed = undefined_c_symbols_in_managed_lib(managed_lib)?;
+    let needed = undefined_c_exports_in_managed_lib(managed_lib)?;
     let count = materialize_sim_skipped_stubs_from_needed(xcode_dir, &needed)?;
     if count > 0 {
         println!(
@@ -1983,7 +1983,7 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
     }
 }
 
-fn extract_defined_c_symbols_from_macho(
+fn extract_defined_c_exports_from_macho(
     file: &mut fs::File,
     offset: u64,
     size: u64,
@@ -2079,16 +2079,16 @@ fn extract_defined_c_symbols_from_macho(
         let tail = &str_buf[n_strx..];
         let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
         if let Ok(sym_str) = std::str::from_utf8(&tail[..end])
-            && let Some(c_name) = filter_stubbable_c_symbol(sym_str)
+            && let Some(c_name) = filter_stubbable_c_export(sym_str)
         {
             out.insert(c_name.to_string());
         }
     }
 }
 
-/// Pure-Rust Mach-O / `ar` symbol extractor for skipped iOS static archives, working identically
+/// Pure-Rust Mach-O / `ar` export extractor for skipped iOS static archives, working identically
 /// on Linux, macOS, and Windows without invoking `nm`.
-fn extract_defined_c_symbols_from_archive(path: &Path, out: &mut BTreeSet<String>) {
+fn extract_defined_c_exports_from_archive(path: &Path, out: &mut BTreeSet<String>) {
     let Ok(mut file) = fs::File::open(path) else {
         return;
     };
@@ -2112,11 +2112,11 @@ fn extract_defined_c_symbols_from_archive(path: &Path, out: &mut BTreeSet<String
     };
 
     let is_ar = for_each_ar_member(&mut file, slice_off, slice_size, |f, m_off, m_size| {
-        extract_defined_c_symbols_from_macho(f, m_off, m_size, out);
+        extract_defined_c_exports_from_macho(f, m_off, m_size, out);
         true
     });
     if !is_ar {
-        extract_defined_c_symbols_from_macho(&mut file, slice_off, slice_size, out);
+        extract_defined_c_exports_from_macho(&mut file, slice_off, slice_size, out);
     }
 }
 
@@ -9680,7 +9680,7 @@ end
         cputype: u32,
         platform: Option<u32>,
         legacy_iphoneos: bool,
-        symbols: &[(&str, u8)],
+        entries: &[(&str, u8)],
     ) -> Vec<u8> {
         let mut cmds = Vec::new();
         let mut ncmds = 0u32;
@@ -9702,8 +9702,8 @@ end
         }
         let mut symtab_bytes = Vec::new();
         let mut strtab_bytes = vec![0u8];
-        if !symbols.is_empty() {
-            for &(name, n_type) in symbols {
+        if !entries.is_empty() {
+            for &(name, n_type) in entries {
                 let strx = strtab_bytes.len() as u32;
                 strtab_bytes.extend_from_slice(name.as_bytes());
                 strtab_bytes.push(0);
@@ -9715,16 +9715,16 @@ end
             }
             ncmds += 1;
         }
-        let symtab_cmd_size = if !symbols.is_empty() { 24u32 } else { 0 };
+        let symtab_cmd_size = if !entries.is_empty() { 24u32 } else { 0 };
         let sizeofcmds = cmds.len() as u32 + symtab_cmd_size;
         let symoff = 32u32 + sizeofcmds;
         let stroff = symoff + symtab_bytes.len() as u32;
 
-        if !symbols.is_empty() {
+        if !entries.is_empty() {
             cmds.extend_from_slice(&MACHO_LC_SYMTAB.to_le_bytes());
             cmds.extend_from_slice(&24u32.to_le_bytes());
             cmds.extend_from_slice(&symoff.to_le_bytes());
-            cmds.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+            cmds.extend_from_slice(&(entries.len() as u32).to_le_bytes());
             cmds.extend_from_slice(&stroff.to_le_bytes());
             cmds.extend_from_slice(&(strtab_bytes.len() as u32).to_le_bytes());
         }
@@ -9857,13 +9857,13 @@ end
         assert_eq!(kept_dev.len(), 4);
         assert!(skipped_dev.is_empty());
 
-        // Export stub staging records candidate C symbols and registers placeholder C file.
+        // Export stub staging records candidate C exports and registers placeholder C file.
         let xcode_dir = dir.join("ExportedXcode");
         let staged = stage_sim_skipped_stubs_for_export(&xcode_dir, &skipped_sim)
             .unwrap()
             .expect("should stage simulator stubs placeholder");
         assert_eq!(staged.xcode_rel_path, SIM_SKIPPED_STUBS_REL_PATH);
-        let syms_txt = fs::read_to_string(xcode_dir.join(SIM_SKIPPED_SYMBOLS_REL_PATH)).unwrap();
+        let syms_txt = fs::read_to_string(xcode_dir.join(SIM_SKIPPED_EXPORTS_REL_PATH)).unwrap();
         assert!(syms_txt.lines().any(|l| l == "plugin_init"));
         assert!(syms_txt.lines().any(|l| l == "plugin_DefaultName_get"));
         assert!(syms_txt.lines().any(|l| l == "x86_only_sym"));
@@ -9872,7 +9872,7 @@ end
         assert!(!syms_txt.contains("OBJC_CLASS"));
         assert!(!syms_txt.contains("extern_dep"));
 
-        // Materializing stubs populates weak C functions only for managed-referenced symbols.
+        // Materializing stubs populates weak C functions only for managed-referenced exports.
         let needed: BTreeSet<String> = ["plugin_init", "plugin_DefaultName_get", "unrelated_sym"]
             .into_iter()
             .map(str::to_string)
