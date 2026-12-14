@@ -35,6 +35,16 @@ public sealed class CompileRequest
     public List<string> Analyzers { get; set; } = new();
     /// <summary>The project directory, which the Editor passes to source generators.</summary>
     public string ProjectPath { get; set; } = "";
+    /// <summary>Prefix mappings (<c>From</c> -&gt; <c>To</c>) applied to emitted PDB document paths
+    /// and <c>[CallerFilePath]</c> values so stack traces agree with the runtime <c>ProjectView</c>
+    /// directory (<c>Application.dataPath</c>).</summary>
+    public List<PathMapEntry> PathMap { get; set; } = new();
+}
+
+public sealed class PathMapEntry
+{
+    public string From { get; set; } = "";
+    public string To { get; set; } = "";
 }
 
 public sealed class AssemblySpec

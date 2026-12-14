@@ -33,6 +33,19 @@ pub struct CompileRequest {
     pub analyzers: Vec<PathBuf>,
     /// The project directory, which the Editor hands to source generators.
     pub project_path: PathBuf,
+    /// Prefix mappings (`from` -> `to`) applied to emitted PDB document paths and
+    /// `[CallerFilePath]` values so stack traces agree with the runtime `ProjectView` directory
+    /// (`Application.dataPath`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_map: Vec<PathMapEntry>,
+}
+
+/// A source path prefix mapping applied when emitting debug info and `[CallerFilePath]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PathMapEntry {
+    pub from: PathBuf,
+    pub to: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -376,6 +389,7 @@ impl Project {
                 .map(|g| self.install.data.join(g))
                 .collect(),
             project_path: self.root.clone(),
+            path_map: Vec::new(),
         }
     }
 }

@@ -526,7 +526,9 @@ pub fn prepare_with_scan(
     // Play mode runs inside the Editor, which has every editor assembly loaded (importers, editor
     // windows, [InitializeOnLoad] code); a player has none.
     let editor = options.mode == CompileMode::EditorPlayMode;
-    let request = project.compile_request(&graph, options.mode, editor, options.code_optimization);
+    let mut request =
+        project.compile_request(&graph, options.mode, editor, options.code_optimization);
+    request.path_map = crate::view::compile_path_map(project);
     let compiled: CompileResponse = runtime.call("compile", &request)?;
     if compiled.failed > 0 {
         let mut message = String::new();

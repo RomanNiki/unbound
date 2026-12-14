@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-13";
+    const string FormatVersion = "unbound-compiler-14";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -1243,6 +1243,14 @@ public sealed partial class CompilerService
         string? RuleSet);
 
     /// <summary>Options that change what the compiler does but that Unbound does not apply.</summary>
+    static string EnsureDirectoryPrefix(string path)
+    {
+        char last = path[^1];
+        return (last == Path.DirectorySeparatorChar || last == Path.AltDirectorySeparatorChar)
+            ? path
+            : path + Path.DirectorySeparatorChar;
+    }
+
     static readonly string[] s_IgnoredOptions = { "analyzer", "a", "additionalfile", "resource", "res", "linkresource", "linkres",
         "link", "l", "addmodule", "keyfile", "keycontainer", "delaysign", "publicsign", "win32res", "win32icon", "win32manifest", "doc", "generatedfilesout",
         "features", "analyzerconfig", "globalconfig", "platform", "target", "t", "recurse", "lib", "main", "m", "out", "refout", "refonly",
@@ -1285,6 +1293,20 @@ public sealed partial class CompilerService
                 return s_IgnoredOptions.Contains(name, StringComparer.OrdinalIgnoreCase);
             }).ToList();
             var c = parsed.CompilationOptions;
+            SourceReferenceResolver? sourceResolver = null;
+            if (request.PathMap.Count > 0)
+            {
+                var map = ImmutableArray.CreateBuilder<KeyValuePair<string, string>>(request.PathMap.Count);
+                foreach (var entry in request.PathMap)
+                {
+                    if (!string.IsNullOrEmpty(entry.From) && !string.IsNullOrEmpty(entry.To))
+                        map.Add(new KeyValuePair<string, string>(
+                            EnsureDirectoryPrefix(entry.From),
+                            EnsureDirectoryPrefix(entry.To)));
+                }
+                if (map.Count > 0)
+                    sourceResolver = new SourceFileResolver(ImmutableArray<string>.Empty, baseDirectory: null, pathMap: map.ToImmutable());
+            }
             // Binding redirect notes that the Editor does not show either.
             var diagnostics = c.SpecificDiagnosticOptions.SetItem("CS1701", ReportDiagnostic.Suppress).SetItem("CS1702", ReportDiagnostic.Suppress);
             var compilationConcurrent = new CSharpCompilationOptions(
@@ -1298,6 +1320,7 @@ public sealed partial class CompilerService
                     generalDiagnosticOption: c.GeneralDiagnosticOption,
                     warningLevel: c.WarningLevel,
                     specificDiagnosticOptions: diagnostics,
+                    sourceReferenceResolver: sourceResolver,
                     assemblyIdentityComparer: DesktopAssemblyIdentityComparer.Default);
             var compilationSingleThread = compilationConcurrent.WithConcurrentBuild(false);
             return new ParsedCommandLine(language, parsed.ParseOptions.PreprocessorSymbolNames.ToImmutableArray(), compilationConcurrent, compilationSingleThread, errors, ignored, parsed.RuleSetPath);
@@ -1429,6 +1452,8 @@ public sealed partial class CompilerService
             }
         }
         builder.Append(request.ProjectPath).Append('\n');
+        foreach (var entry in request.PathMap)
+            builder.Append("pathmap ").Append(entry.From).Append('=').Append(entry.To).Append('\n');
         var baseKey = Hash(Encoding.UTF8.GetBytes(builder.ToString())).Substring(0, 32);
 
         var fullBuilder = new StringBuilder(64 + spec.Defines.Count * 24);

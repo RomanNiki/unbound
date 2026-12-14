@@ -671,12 +671,13 @@ pub fn compile(args: &ProjectArgs, editor_assemblies: bool, repeat: u32) -> Resu
     let project = open(args)?;
     let plugins = unbound_runtime::prepare_plugins(&project);
     let graph = project.script_graph_with_plugins(mode(args), &args.target, &plugins)?;
-    let request = project.compile_request(
+    let mut request = project.compile_request(
         &graph,
         mode(args),
         editor_assemblies,
         unbound_project::CodeOptimization::at_startup(&[]),
     );
+    request.path_map = unbound_runtime::view::compile_path_map(&project);
     let prepared = start.elapsed();
     let runtime = unbound_host::ManagedRuntime::start()?;
     let started = start.elapsed();

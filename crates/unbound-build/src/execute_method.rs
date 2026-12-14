@@ -659,12 +659,13 @@ fn prepare_editor_build_domain(
         );
     }
 
-    let request = project.compile_request(
+    let mut request = project.compile_request(
         &graph,
         CompileMode::EditorPlayMode,
         true,
         unbound_project::CodeOptimization::Debug,
     );
+    request.path_map = unbound_runtime::view::compile_path_map(project);
     if request.assemblies.is_empty() {
         bail!(
             "project `{}` produced no compilable Editor assemblies",

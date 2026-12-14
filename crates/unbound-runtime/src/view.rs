@@ -46,6 +46,48 @@ pub fn to_view(project: &Project, path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Prefix mappings from real project/package source directories into `ProjectView` for Roslyn
+/// `/pathmap` so emitted PDBs and `[CallerFilePath]` match `Application.dataPath` (`<view>/Assets`)
+/// and `<view>/Packages/<name>`. Ordered longest-prefix first so embedded packages under
+/// `<project>/Packages/` win over `<project>`.
+pub fn compile_path_map(project: &Project) -> Vec<unbound_project::compile::PathMapEntry> {
+    let view = dir(project);
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_pair = |from: PathBuf, to: PathBuf| {
+        if from != to && seen.insert(from.clone()) {
+            entries.push(unbound_project::compile::PathMapEntry { from, to });
+        }
+    };
+
+    let mut packages: Vec<&Package> = project.packages.iter().collect();
+    packages.sort_by(|a, b| {
+        b.root
+            .components()
+            .count()
+            .cmp(&a.root.components().count())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for package in packages {
+        let target = view.join("Packages").join(&package.name);
+        push_pair(package.root.clone(), target.clone());
+        let landed = unbound_project::landing(&package.root);
+        if landed != package.root {
+            push_pair(landed, target);
+        }
+    }
+
+    let assets_src = project.root.join("Assets");
+    let assets_dst = view.join("Assets");
+    push_pair(assets_src.clone(), assets_dst.clone());
+    let landed_assets = unbound_project::landing(&assets_src);
+    if landed_assets != assets_src {
+        push_pair(landed_assets, assets_dst);
+    }
+
+    entries
+}
+
 fn map_to_view(project: &Project, view: &Path, unbound: &Path, path: &Path) -> Option<PathBuf> {
     // Unbound's own files (compiled assemblies, caches) are no part of the view, wherever the
     // directory is: they keep their paths.
@@ -930,6 +972,57 @@ mod tests {
         assert_eq!(
             unity_path(&project, &symlinked_asset),
             "Assets/Scripts/Test.cs"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn compile_path_map_orders_packages_before_assets_and_maps_into_view() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-view-compile-path-map-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_dir = base.join("project");
+        let embedded = proj_dir.join("Packages/com.example.embedded");
+        std::fs::create_dir_all(proj_dir.join("Assets/Scripts")).unwrap();
+        std::fs::create_dir_all(&embedded).unwrap();
+        std::fs::create_dir_all(proj_dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            embedded.join("package.json"),
+            r#"{"name":"com.example.embedded","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&proj_dir).unwrap();
+        let map = compile_path_map(&project);
+        let view = dir(&project);
+
+        let pkg_idx = map
+            .iter()
+            .position(|e| {
+                e.from == project.root.join("Packages/com.example.embedded")
+                    && e.to == view.join("Packages/com.example.embedded")
+            })
+            .expect("embedded package mapping present");
+        let assets_idx = map
+            .iter()
+            .position(|e| e.from == project.root.join("Assets") && e.to == view.join("Assets"))
+            .expect("Assets mapping present");
+        assert!(
+            pkg_idx < assets_idx,
+            "package prefixes must precede Assets: {map:?}"
         );
 
         std::fs::remove_dir_all(&base).unwrap();
