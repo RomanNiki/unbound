@@ -536,8 +536,12 @@ pub fn is_measured_surface_option(option: &str) -> bool {
             | "halfasview"
             | "interpolateview"
             | "exclude_path:deferred"
+            | "exclude_path:prepass"
             | "noshadow"
             | "nometa"
+            | "nolppv"
+            | "noambient"
+            | "noinstancing"
     ) || option
         .strip_prefix("alphatest:")
         .is_some_and(|v| !v.is_empty())

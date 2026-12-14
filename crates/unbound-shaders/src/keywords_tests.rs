@@ -580,6 +580,30 @@ fn measured_surface_options_match_editor_keywords_and_passes() {
     assert!(!kws_ex_def_noshad.iter().any(|k| k == "SHADOWS_SCREEN"));
     assert!(!kws_ex_def_noshad.iter().any(|k| k == "SHADOWS_SHADOWMASK"));
 
+    let (passes_noshad_full, kws_noshad_full) = run(&["noshadow", "fullforwardshadows"]);
+    assert_eq!(passes_noshad_full, 4);
+    assert!(!kws_noshad_full.iter().any(|k| k == "SHADOWS_SCREEN"));
+    assert!(!kws_noshad_full.iter().any(|k| k == "SHADOWS_DEPTH"));
+    assert!(!kws_noshad_full.iter().any(|k| k == "SHADOWS_CUBE"));
+
+    let (passes_ex_prepass, kws_ex_prepass) = run(&["exclude_path:prepass"]);
+    assert_eq!(passes_ex_prepass, 4);
+    assert!(kws_ex_prepass.iter().any(|k| k == "UNITY_HDR_ON"));
+    assert!(kws_ex_prepass.iter().any(|k| k == "INSTANCING_ON"));
+
+    let (passes_nolppv, kws_nolppv) = run(&["nolppv"]);
+    assert_eq!(passes_nolppv, 4);
+    assert!(kws_nolppv.iter().any(|k| k == "SHADOWS_SCREEN"));
+
+    let (passes_noamb, kws_noamb) = run(&["noambient"]);
+    assert_eq!(passes_noamb, 4);
+    assert!(kws_noamb.iter().any(|k| k == "LIGHTPROBE_SH"));
+
+    let (passes_noinst, kws_noinst) = run(&["noinstancing"]);
+    assert_eq!(passes_noinst, 4);
+    assert!(!kws_noinst.iter().any(|k| k == "INSTANCING_ON"));
+    assert!(kws_noinst.iter().any(|k| k == "UNITY_HDR_ON"));
+
     // Custom lighting model without Lighting<Model>_Deferred omits Deferred and UNITY_HDR_ON,
     // while one with Lighting<Model>_Deferred keeps both.
     let mut no_def = Space::shader();
@@ -614,8 +638,8 @@ fn unmeasured_surface_options_and_lightpass_order_are_rejected() {
             .is_err()
     );
     for option in [
-        "noinstancing",
-        "noambient",
+        "noshadowmask",
+        "dithercrossfade",
         "alpha:premul",
         "dualforward",
         "alphatest:",
