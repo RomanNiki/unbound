@@ -926,10 +926,8 @@ typedef struct {
     unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_MEMORY_WARNING, NULL);
 }
 
-- (BOOL)application:(UIApplication*)app
-            openURL:(NSURL*)url
-            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id>*)options {
-    (void)app;
+- (BOOL)unboundHandleOpenURL:(NSURL*)url
+                     options:(NSDictionary<UIApplicationOpenURLOptionsKey, id>*)options {
     NSString* urlString = url.absoluteString ?: @"";
     unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_OPEN_URL, urlString.UTF8String);
     NSMutableDictionary* info = [NSMutableDictionary dictionary];
@@ -948,8 +946,16 @@ typedef struct {
 
 - (BOOL)application:(UIApplication*)app
             openURL:(NSURL*)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id>*)options {
+    (void)app;
+    return [self unboundHandleOpenURL:url options:options];
+}
+
+- (BOOL)application:(UIApplication*)app
+            openURL:(NSURL*)url
   sourceApplication:(NSString*)sourceApplication
          annotation:(id)annotation {
+    (void)app;
     NSMutableDictionary<UIApplicationOpenURLOptionsKey, id>* options = [NSMutableDictionary dictionary];
     if (sourceApplication != nil) {
         options[UIApplicationOpenURLOptionsSourceApplicationKey] = sourceApplication;
@@ -957,7 +963,7 @@ typedef struct {
     if (annotation != nil) {
         options[UIApplicationOpenURLOptionsAnnotationKey] = annotation;
     }
-    return [self application:app openURL:url options:options];
+    return [self unboundHandleOpenURL:url options:options];
 }
 
 - (BOOL)application:(UIApplication*)application

@@ -1565,16 +1565,18 @@ fn write_sim_postprocess_stubs_mm(
          #include <stdint.h>\n\
          #include <string.h>\n\n",
     );
-    let mut objc_classes: Vec<&str> = Vec::new();
+    let mut objc_classes: BTreeSet<&str> = BTreeSet::new();
     let mut c_funcs: Vec<&str> = Vec::new();
     let mut c_data: Vec<&str> = Vec::new();
     for (raw_sym, kind) in syms {
         match kind {
             SimExportKind::ObjcClass => {
-                if let Some(cls) = raw_sym.strip_prefix("_OBJC_CLASS_$_")
+                if let Some(cls) = raw_sym
+                    .strip_prefix("_OBJC_CLASS_$_")
+                    .or_else(|| raw_sym.strip_prefix("_OBJC_METACLASS_$_"))
                     && is_valid_c_ident(cls)
                 {
-                    objc_classes.push(cls);
+                    objc_classes.insert(cls);
                 }
             }
             SimExportKind::CFunc => {
@@ -1752,23 +1754,58 @@ fn plugin_kind_for_binary_path(path: &Path) -> Option<IosPluginKind> {
     }
 }
 
-fn should_prune_force_load_path(xcode_dir: &Path, raw_path: &str) -> bool {
+enum ForceLoadSimAction {
+    Keep,
+    PruneMissing,
+    PruneDeviceOnly(PathBuf, IosPluginKind),
+}
+
+fn evaluate_force_load_for_simulator(xcode_dir: &Path, raw_path: &str) -> ForceLoadSimAction {
     let trimmed = raw_path.trim().trim_matches('"');
     if trimmed.is_empty() {
-        return false;
+        return ForceLoadSimAction::Keep;
     }
     // Never prune Unbound's own managed bootstrap or core static libraries.
     if trimmed.contains("libunbound_") {
-        return false;
+        return ForceLoadSimAction::Keep;
     }
-    let resolved = expand_xcode_path(xcode_dir, trimmed);
+    let dir_str = xcode_dir.to_string_lossy();
+    let expanded = trimmed
+        .replace("$(PROJECT_DIR)", &dir_str)
+        .replace("${PROJECT_DIR}", &dir_str)
+        .replace("$(SRCROOT)", &dir_str)
+        .replace("${SRCROOT}", &dir_str);
+    // Preserve flags using unexpanded Xcode build settings such as $(PODS_ROOT),
+    // $(BUILT_PRODUCTS_DIR), $(CONFIGURATION_BUILD_DIR), $(SDKROOT), etc.
+    if expanded.contains("$(") || expanded.contains("${") {
+        return ForceLoadSimAction::Keep;
+    }
+    let resolved = {
+        let p = PathBuf::from(&expanded);
+        if p.is_absolute() {
+            p
+        } else {
+            xcode_dir.join(p)
+        }
+    };
+    // CocoaPods has not populated Pods/ yet when sanitize_pbxproj_for_ios_simulator runs.
+    if resolved
+        .strip_prefix(xcode_dir)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|c| c.as_os_str() == "Pods")
+    {
+        return ForceLoadSimAction::Keep;
+    }
     if !resolved.exists() {
-        return true;
+        return ForceLoadSimAction::PruneMissing;
     }
-    if let Some(kind) = plugin_kind_for_binary_path(&resolved) {
-        return !binary_supports_ios_simulator_arm64(&resolved, kind);
+    if let Some(kind) = plugin_kind_for_binary_path(&resolved)
+        && !binary_supports_ios_simulator_arm64(&resolved, kind)
+    {
+        return ForceLoadSimAction::PruneDeviceOnly(resolved, kind);
     }
-    false
+    ForceLoadSimAction::Keep
 }
 
 /// Iterates top-level `<GUID> [/* comment */] = { ... };` object blocks in a `project.pbxproj`,
@@ -1944,40 +1981,79 @@ fn sanitize_pbxproj_for_ios_simulator(xcode_dir: &Path) -> Result<Vec<PathBuf>> 
                 continue;
             }
             let tok = unquote_pbx_token(trimmed);
-            if let Some(rest) = tok.strip_prefix("-force_load ")
-                && should_prune_force_load_path(xcode_dir, rest)
-            {
-                println!(
-                    "Removed missing/device-only Simulator linker flag: -force_load {}",
-                    rest.trim()
-                );
-                changed = true;
-                i += 1;
-                continue;
+            if let Some(rest) = tok.strip_prefix("-force_load ") {
+                match evaluate_force_load_for_simulator(xcode_dir, rest) {
+                    ForceLoadSimAction::Keep => {}
+                    ForceLoadSimAction::PruneMissing => {
+                        println!(
+                            "Removed missing/device-only Simulator linker flag: -force_load {}",
+                            rest.trim()
+                        );
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    ForceLoadSimAction::PruneDeviceOnly(resolved, kind) => {
+                        println!(
+                            "Removed missing/device-only Simulator linker flag: -force_load {}",
+                            rest.trim()
+                        );
+                        push_skipped_sim_binary_paths(&resolved, kind, &mut skipped_binaries);
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                }
             }
-            if let Some(rest) = tok.strip_prefix("-Wl,-force_load,")
-                && should_prune_force_load_path(xcode_dir, rest)
-            {
-                println!(
-                    "Removed missing/device-only Simulator linker flag: -Wl,-force_load,{}",
-                    rest.trim()
-                );
-                changed = true;
-                i += 1;
-                continue;
+            if let Some(rest) = tok.strip_prefix("-Wl,-force_load,") {
+                match evaluate_force_load_for_simulator(xcode_dir, rest) {
+                    ForceLoadSimAction::Keep => {}
+                    ForceLoadSimAction::PruneMissing => {
+                        println!(
+                            "Removed missing/device-only Simulator linker flag: -Wl,-force_load,{}",
+                            rest.trim()
+                        );
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    ForceLoadSimAction::PruneDeviceOnly(resolved, kind) => {
+                        println!(
+                            "Removed missing/device-only Simulator linker flag: -Wl,-force_load,{}",
+                            rest.trim()
+                        );
+                        push_skipped_sim_binary_paths(&resolved, kind, &mut skipped_binaries);
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                }
             }
             if tok == "-force_load" && i + 1 < lines.len() {
                 let next_trimmed = lines[i + 1].trim();
                 if next_trimmed != ");" {
                     let next_tok = unquote_pbx_token(next_trimmed);
-                    if should_prune_force_load_path(xcode_dir, next_tok) {
-                        println!(
-                            "Removed missing/device-only Simulator linker flag: -force_load {}",
-                            next_tok.trim()
-                        );
-                        changed = true;
-                        i += 2;
-                        continue;
+                    match evaluate_force_load_for_simulator(xcode_dir, next_tok) {
+                        ForceLoadSimAction::Keep => {}
+                        ForceLoadSimAction::PruneMissing => {
+                            println!(
+                                "Removed missing/device-only Simulator linker flag: -force_load {}",
+                                next_tok.trim()
+                            );
+                            changed = true;
+                            i += 2;
+                            continue;
+                        }
+                        ForceLoadSimAction::PruneDeviceOnly(resolved, kind) => {
+                            println!(
+                                "Removed missing/device-only Simulator linker flag: -force_load {}",
+                                next_tok.trim()
+                            );
+                            push_skipped_sim_binary_paths(&resolved, kind, &mut skipped_binaries);
+                            changed = true;
+                            i += 2;
+                            continue;
+                        }
                     }
                 }
             }
@@ -2594,11 +2670,14 @@ fn slice_supports_ios_simulator_arm64(file: &mut fs::File, offset: u64, size: u6
     }
 }
 
-fn extract_defined_sim_exports_from_macho(
+/// Shared pure-Rust Mach-O defined external export visitor.
+/// Invokes `visitor(name, is_text_section)` for every non-STAB, defined external entry in
+/// `LC_SYMTAB` without external tools (`nm`/`otool`).
+fn visit_defined_macho_exports(
     file: &mut fs::File,
     offset: u64,
     size: u64,
-    out: &mut BTreeMap<String, SimExportKind>,
+    visitor: &mut impl FnMut(&str, bool),
 ) {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -2718,24 +2797,15 @@ fn extract_defined_sim_exports_from_macho(
         let Ok(sym_str) = std::str::from_utf8(&tail[..end]) else {
             continue;
         };
-        if let Some(cls) = sym_str.strip_prefix("_OBJC_CLASS_$_")
-            && is_valid_c_ident(cls)
-        {
-            out.entry(sym_str.to_string())
-                .or_insert(SimExportKind::ObjcClass);
-        } else if filter_stubbable_c_export(sym_str).is_some() {
-            let kind =
-                if n_sect > 0 && n_sect <= section_is_text.len() && !section_is_text[n_sect - 1] {
-                    SimExportKind::CData
-                } else {
-                    SimExportKind::CFunc
-                };
-            out.entry(sym_str.to_string()).or_insert(kind);
-        }
+        let is_text =
+            !(n_sect > 0 && n_sect <= section_is_text.len() && !section_is_text[n_sect - 1]);
+        visitor(sym_str, is_text);
     }
 }
 
-fn extract_defined_sim_exports_from_binary(path: &Path, out: &mut BTreeMap<String, SimExportKind>) {
+/// Visits defined external Mach-O exports across thin, fat/universal (preferring arm64), and `ar`
+/// static-archive binaries.
+fn visit_defined_binary_exports(path: &Path, visitor: &mut impl FnMut(&str, bool)) {
     let Ok(mut file) = fs::File::open(path) else {
         return;
     };
@@ -2759,152 +2829,46 @@ fn extract_defined_sim_exports_from_binary(path: &Path, out: &mut BTreeMap<Strin
     };
 
     let is_ar = for_each_ar_member(&mut file, slice_off, slice_size, |f, m_off, m_size| {
-        extract_defined_sim_exports_from_macho(f, m_off, m_size, out);
+        visit_defined_macho_exports(f, m_off, m_size, visitor);
         true
     });
     if !is_ar {
-        extract_defined_sim_exports_from_macho(&mut file, slice_off, slice_size, out);
+        visit_defined_macho_exports(&mut file, slice_off, slice_size, visitor);
     }
 }
 
-fn extract_defined_c_exports_from_macho(
-    file: &mut fs::File,
-    offset: u64,
-    size: u64,
-    out: &mut BTreeSet<String>,
-) {
-    use std::io::{Read, Seek, SeekFrom};
-
-    if size < 28 || file.seek(SeekFrom::Start(offset)).is_err() {
-        return;
-    }
-    let mut hdr = [0u8; 32];
-    let to_read = (size as usize).min(32);
-    if file.read_exact(&mut hdr[..to_read]).is_err() {
-        return;
-    }
-    let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-    let (little_endian, is_64, hdr_len) = match magic_be {
-        MACHO_MH_MAGIC => (false, false, 28usize),
-        MACHO_MH_CIGAM => (true, false, 28usize),
-        MACHO_MH_MAGIC_64 if to_read >= 32 => (false, true, 32usize),
-        MACHO_MH_CIGAM_64 if to_read >= 32 => (true, true, 32usize),
-        _ => return,
-    };
-    let ncmds = read_u32_endian(&hdr[16..20], little_endian);
-    let sizeofcmds = read_u32_endian(&hdr[20..24], little_endian) as usize;
-    let avail = usize::try_from(size.saturating_sub(hdr_len as u64)).unwrap_or(usize::MAX);
-    let cmd_bytes_len = sizeofcmds.min(avail).min(16 * 1024 * 1024);
-    if file.seek(SeekFrom::Start(offset + hdr_len as u64)).is_err() {
-        return;
-    }
-    let mut cmds = vec![0u8; cmd_bytes_len];
-    if file.read_exact(&mut cmds).is_err() {
-        return;
-    }
-
-    let mut symtab_info: Option<(u64, u32, u64, usize)> = None;
-    let mut pos = 0usize;
-    for _ in 0..ncmds {
-        if pos.checked_add(8).is_none_or(|end| end > cmds.len()) {
-            break;
-        }
-        let cmd = read_u32_endian(&cmds[pos..pos + 4], little_endian);
-        let cmdsize = read_u32_endian(&cmds[pos + 4..pos + 8], little_endian) as usize;
-        let Some(next_pos) = pos.checked_add(cmdsize) else {
-            break;
-        };
-        if cmdsize < 8 || next_pos > cmds.len() {
-            break;
-        }
-        if cmd == MACHO_LC_SYMTAB && cmdsize >= 24 {
-            let symoff = read_u32_endian(&cmds[pos + 8..pos + 12], little_endian) as u64;
-            let nsyms = read_u32_endian(&cmds[pos + 12..pos + 16], little_endian);
-            let stroff = read_u32_endian(&cmds[pos + 16..pos + 20], little_endian) as u64;
-            let strsize = read_u32_endian(&cmds[pos + 20..pos + 24], little_endian) as usize;
-            symtab_info = Some((symoff, nsyms, stroff, strsize));
-            break;
-        }
-        pos = next_pos;
-    }
-    let Some((symoff, nsyms, stroff, strsize)) = symtab_info else {
-        return;
-    };
-    let entry_size = if is_64 { 16usize } else { 12usize };
-    let Some(syms_bytes_len) = (nsyms as usize).checked_mul(entry_size) else {
-        return;
-    };
-    if symoff.saturating_add(syms_bytes_len as u64) > size
-        || stroff.saturating_add(strsize as u64) > size
-        || syms_bytes_len > 64 * 1024 * 1024
-        || strsize > 64 * 1024 * 1024
-    {
-        return;
-    }
-    let mut sym_buf = vec![0u8; syms_bytes_len];
-    let mut str_buf = vec![0u8; strsize];
-    if file.seek(SeekFrom::Start(offset + symoff)).is_err()
-        || file.read_exact(&mut sym_buf).is_err()
-        || file.seek(SeekFrom::Start(offset + stroff)).is_err()
-        || file.read_exact(&mut str_buf).is_err()
-    {
-        return;
-    }
-
-    for chunk in sym_buf.chunks_exact(entry_size) {
-        let n_type = chunk[4];
-        if (n_type & MACHO_N_STAB) != 0
-            || (n_type & MACHO_N_EXT) == 0
-            || (n_type & MACHO_N_TYPE) == MACHO_N_UNDF
+fn extract_defined_sim_exports_from_binary(path: &Path, out: &mut BTreeMap<String, SimExportKind>) {
+    visit_defined_binary_exports(path, &mut |sym_str, is_text| {
+        if let Some(cls) = sym_str
+            .strip_prefix("_OBJC_CLASS_$_")
+            .or_else(|| sym_str.strip_prefix("_OBJC_METACLASS_$_"))
+            && is_valid_c_ident(cls)
         {
-            continue;
+            // `@implementation <cls>` defines both class and metaclass linker entries; register
+            // both so subclassing a skipped Objective-C class also resolves cleanly.
+            out.entry(format!("_OBJC_CLASS_$_{cls}"))
+                .or_insert(SimExportKind::ObjcClass);
+            out.entry(format!("_OBJC_METACLASS_$_{cls}"))
+                .or_insert(SimExportKind::ObjcClass);
+        } else if filter_stubbable_c_export(sym_str).is_some() {
+            let kind = if is_text {
+                SimExportKind::CFunc
+            } else {
+                SimExportKind::CData
+            };
+            out.entry(sym_str.to_string()).or_insert(kind);
         }
-        let n_strx = read_u32_endian(&chunk[0..4], little_endian) as usize;
-        if n_strx >= str_buf.len() {
-            continue;
-        }
-        let tail = &str_buf[n_strx..];
-        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-        if let Ok(sym_str) = std::str::from_utf8(&tail[..end])
-            && let Some(c_name) = filter_stubbable_c_export(sym_str)
-        {
-            out.insert(c_name.to_string());
-        }
-    }
+    });
 }
 
 /// Pure-Rust Mach-O / `ar` export extractor for skipped iOS static archives, working identically
 /// on Linux, macOS, and Windows without invoking `nm`.
 fn extract_defined_c_exports_from_archive(path: &Path, out: &mut BTreeSet<String>) {
-    let Ok(mut file) = fs::File::open(path) else {
-        return;
-    };
-    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-        return;
-    };
-    let (slice_off, slice_size) = if let Some(slices) = read_fat_slices(&mut file, file_len) {
-        if let Some((_, off, sz)) = slices
-            .iter()
-            .copied()
-            .find(|(cpu, _, _)| *cpu == MACHO_CPU_TYPE_ARM64)
-        {
-            (off, sz)
-        } else if let Some((_, off, sz)) = slices.first().copied() {
-            (off, sz)
-        } else {
-            return;
+    visit_defined_binary_exports(path, &mut |sym_str, _| {
+        if let Some(c_name) = filter_stubbable_c_export(sym_str) {
+            out.insert(c_name.to_string());
         }
-    } else {
-        (0, file_len)
-    };
-
-    let is_ar = for_each_ar_member(&mut file, slice_off, slice_size, |f, m_off, m_size| {
-        extract_defined_c_exports_from_macho(f, m_off, m_size, out);
-        true
     });
-    if !is_ar {
-        extract_defined_c_exports_from_macho(&mut file, slice_off, slice_size, out);
-    }
 }
 
 fn xcframework_plist_supports_ios_simulator_arm64(plist: &str) -> bool {
@@ -6180,6 +6144,12 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
         }
         let next_pos = payload_end + (payload_end & 1);
         let raw_name = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim();
+        // SysV/GNU extended filename table (`//`) is referenced by `/<offset>` members; bail out
+        // cleanly without modifying the archive (iOS static libraries use BSD `ar`).
+        if raw_name == "//" {
+            return Ok(0);
+        }
+        let is_sysv_symdef = raw_name == "/";
         let (member_name, obj_offset, obj_size) = if let Some(ext_len_str) =
             raw_name.strip_prefix("#1/")
             && let Ok(ext_len) = ext_len_str.parse::<usize>()
@@ -6202,26 +6172,29 @@ fn deduplicate_archive_members(archive_path: &Path) -> Result<usize> {
             )
         };
 
-        let is_symdef = member_name == "__.SYMDEF"
-            || member_name == "__.SYMDEF SORTED"
-            || member_name == "/"
-            || member_name == "//";
+        // Strip BSD 32/64-bit (`__.SYMDEF`, `__.SYMDEF SORTED`, `__.SYMDEF_64`, `__.SYMDEF_64 SORTED`)
+        // and SysV (`/`) archive index tables; `ranlib` rebuilds a fresh index after rewriting.
+        let is_symdef = is_sysv_symdef || member_name.starts_with("__.SYMDEF");
 
         let mut drop_this = false;
         if !is_symdef && !member_name.is_empty() && obj_size >= 28 {
-            let mut exports = BTreeMap::new();
-            extract_defined_sim_exports_from_macho(
+            let mut exports: BTreeSet<String> = BTreeSet::new();
+            visit_defined_macho_exports(
                 &mut file_for_macho,
                 obj_offset as u64,
                 obj_size as u64,
-                &mut exports,
+                &mut |sym_str, _| {
+                    exports.insert(sym_str.to_string());
+                },
             );
             if !exports.is_empty() {
                 let entry = seen_member_symbols.entry(member_name.clone()).or_default();
-                if exports.keys().any(|sym| entry.contains(sym)) {
+                // Drop a same-basename member only when every defined external export (including
+                // C++ `_Z...` mangled exports) is already provided by an earlier member.
+                if exports.iter().all(|sym| entry.contains(sym)) {
                     drop_this = true;
                 } else {
-                    entry.extend(exports.into_keys());
+                    entry.extend(exports);
                 }
             }
         }
@@ -11058,14 +11031,23 @@ end
     fn make_synthetic_ar_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = b"!<arch>\n".to_vec();
         for &(name, data) in members {
-            let hdr = format!(
-                "{name:<16}0           0     0     100644  {:<10}`\n",
-                data.len()
-            );
+            let (hdr_name, ext_name_bytes) = if name.len() > 16 || name.contains(' ') {
+                let mut padded = name.as_bytes().to_vec();
+                padded.push(0);
+                while !padded.len().is_multiple_of(4) {
+                    padded.push(0);
+                }
+                (format!("#1/{}", padded.len()), padded)
+            } else {
+                (name.to_string(), Vec::new())
+            };
+            let total_size = ext_name_bytes.len() + data.len();
+            let hdr = format!("{hdr_name:<16}0           0     0     100644  {total_size:<10}`\n");
             assert_eq!(hdr.len(), 60);
             out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(&ext_name_bytes);
             out.extend_from_slice(data);
-            if data.len() % 2 == 1 {
+            if total_size % 2 == 1 {
                 out.push(b'\n');
             }
         }
@@ -11268,6 +11250,14 @@ end
             &sim_obj,
         )
         .unwrap();
+        // Existing local device-only static archive referenced only via -force_load.
+        fs::create_dir_all(xcode_dir.join("Libraries/DeviceForceLoad")).unwrap();
+        let dev_ar = make_synthetic_ar_archive(&[("dev_fl.o", &dev_obj)]);
+        fs::write(
+            xcode_dir.join("Libraries/DeviceForceLoad/libDeviceOnlyForce.a"),
+            &dev_ar,
+        )
+        .unwrap();
 
         // Mix multi-line PBXProject.WriteToFile entries and single-line Xcode entries.
         let pbxproj = r#"// !$*UTF8*$!
@@ -11311,6 +11301,14 @@ end
 					"-ObjC",
 					"-force_load",
 					"$(PROJECT_DIR)/Libraries/MissingPlugin/libMissing.a",
+					"-force_load",
+					"$(PROJECT_DIR)/Libraries/DeviceForceLoad/libDeviceOnlyForce.a",
+					"-force_load",
+					"$(PODS_ROOT)/SamplePod/libSamplePod.a",
+					"-force_load",
+					"$(BUILT_PRODUCTS_DIR)/libBuilt.a",
+					"-force_load",
+					"$(PROJECT_DIR)/Pods/SamplePod/libDeferredPod.a",
 				);
 			};
 			name = Release;
@@ -11323,8 +11321,17 @@ end
         fs::write(&pbxproj_path, pbxproj).unwrap();
 
         let skipped = sanitize_pbxproj_for_ios_simulator(&xcode_dir).unwrap();
-        assert_eq!(skipped.len(), 1);
-        assert!(skipped[0].ends_with("Vendor/DeviceOnly.framework/DeviceOnly"));
+        assert_eq!(skipped.len(), 2);
+        assert!(
+            skipped
+                .iter()
+                .any(|p| p.ends_with("Vendor/DeviceOnly.framework/DeviceOnly"))
+        );
+        assert!(
+            skipped
+                .iter()
+                .any(|p| p.ends_with("Libraries/DeviceForceLoad/libDeviceOnlyForce.a"))
+        );
 
         let updated = fs::read_to_string(&pbxproj_path).unwrap();
         // Device-only framework unlinked from Frameworks build phase, but PBXFileReference stays for headers.
@@ -11337,9 +11344,12 @@ end
         assert!(updated.contains("BBBB1111BBBB1111BBBB1111"));
         // Control: simulator-compatible framework remains linked.
         assert!(frameworks_phase.contains("AAAA2222AAAA2222AAAA2222"));
-        // Missing -force_load pair pruned while -ObjC remains.
-        assert!(!updated.contains("-force_load"));
+        // Missing & device-only -force_load pairs pruned while Xcode build-var & Pods/ flags remain.
         assert!(!updated.contains("libMissing.a"));
+        assert!(!updated.contains("libDeviceOnlyForce.a"));
+        assert!(updated.contains("$(PODS_ROOT)/SamplePod/libSamplePod.a"));
+        assert!(updated.contains("$(BUILT_PRODUCTS_DIR)/libBuilt.a"));
+        assert!(updated.contains("$(PROJECT_DIR)/Pods/SamplePod/libDeferredPod.a"));
         assert!(updated.contains("\"-ObjC\""));
 
         let _ = fs::remove_dir_all(&dir);
@@ -11347,6 +11357,7 @@ end
 
     #[test]
     fn parse_ld_undefined_and_write_sim_postprocess_stubs() {
+        const N_SECT_EXT: u8 = 0x0e | MACHO_N_EXT;
         let ld_stderr = "\
 Undefined entries for architecture arm64:
   \"_sample_c_init\", referenced from:
@@ -11355,19 +11366,44 @@ Undefined entries for architecture arm64:
       _bridge_start in Bridge.o
   \"_OBJC_CLASS_$_SampleVendorSdk\", referenced from:
       __OBJC_CLASSLIST_REFERENCES_$_ in Bridge.o
+  \"_OBJC_METACLASS_$_SampleVendorSdk\", referenced from:
+      __OBJC_METACLASS_RO_$_SubVendorSdk in Bridge.o
 ld: unresolved entries not found for architecture arm64
 ";
         let undefs = parse_ld_undefined_symbols(ld_stderr);
         assert!(undefs.contains("_sample_c_init"));
         assert!(undefs.contains("_kSampleDataKey"));
         assert!(undefs.contains("_OBJC_CLASS_$_SampleVendorSdk"));
-        assert_eq!(undefs.len(), 3);
+        assert!(undefs.contains("_OBJC_METACLASS_$_SampleVendorSdk"));
+        assert_eq!(undefs.len(), 4);
 
         let dir = std::env::temp_dir().join(format!(
             "unbound-ios-sim-postprocess-stubs-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Verify Mach-O extraction registers both _OBJC_CLASS_$_ and _OBJC_METACLASS_$_.
+        let objc_obj = make_synthetic_macho64_object(
+            MACHO_CPU_TYPE_ARM64,
+            Some(MACHO_PLATFORM_IOS),
+            false,
+            &[("_OBJC_CLASS_$_SampleVendorSdk", N_SECT_EXT)],
+        );
+        let objc_path = dir.join("SampleVendor.o");
+        fs::write(&objc_path, &objc_obj).unwrap();
+        let mut extracted = BTreeMap::new();
+        extract_defined_sim_exports_from_binary(&objc_path, &mut extracted);
+        assert_eq!(
+            extracted.get("_OBJC_CLASS_$_SampleVendorSdk"),
+            Some(&SimExportKind::ObjcClass)
+        );
+        assert_eq!(
+            extracted.get("_OBJC_METACLASS_$_SampleVendorSdk"),
+            Some(&SimExportKind::ObjcClass)
+        );
+
         let xcode_dir = dir.join("XcodeProject");
         let mut syms = BTreeMap::new();
         syms.insert("_sample_c_init".to_string(), SimExportKind::CFunc);
@@ -11376,14 +11412,21 @@ ld: unresolved entries not found for architecture arm64
             "_OBJC_CLASS_$_SampleVendorSdk".to_string(),
             SimExportKind::ObjcClass,
         );
+        syms.insert(
+            "_OBJC_METACLASS_$_SampleVendorSdk".to_string(),
+            SimExportKind::ObjcClass,
+        );
 
         let staged = write_sim_postprocess_stubs_mm(&xcode_dir, &syms).unwrap();
         assert_eq!(staged.xcode_rel_path, SIM_POSTPROCESS_STUBS_REL_PATH);
         let mm = fs::read_to_string(xcode_dir.join(SIM_POSTPROCESS_STUBS_REL_PATH)).unwrap();
         assert!(mm.contains("__attribute__((weak)) intptr_t sample_c_init(void)"));
         assert!(mm.contains("__attribute__((weak)) void* kSampleDataKey = NULL;"));
-        assert!(mm.contains("@interface SampleVendorSdk : UnboundSimStubObject\n@end"));
-        assert!(mm.contains("@implementation SampleVendorSdk\n@end"));
+        // Class + metaclass entries coalesce into a single @interface/@implementation pair.
+        assert_eq!(
+            mm.matches("@implementation SampleVendorSdk\n@end").count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -11475,17 +11518,38 @@ ld: unresolved entries not found for architecture arm64
         fs::create_dir_all(&dir).unwrap();
         let dup_a = make_ranlib_valid_macho64_object(&["_rng_next", "_rng_init"]);
         let dup_b = make_ranlib_valid_macho64_object(&["_rng_next", "_rng_init"]);
+        // Control: same basename with a unique extra C++ export must NOT be dropped.
+        let partial_distinct =
+            make_ranlib_valid_macho64_object(&["_rng_next", "__ZN6Custom3runEv"]);
+        // Exact duplicate C++-only object SHOULD be dropped.
+        let cpp_dup_a = make_ranlib_valid_macho64_object(&["__ZN4Math3addEii"]);
+        let cpp_dup_b = make_ranlib_valid_macho64_object(&["__ZN4Math3addEii"]);
         let unique = make_ranlib_valid_macho64_object(&["_unique_helper"]);
+        // Include a 64-bit BSD archive index table to ensure it is stripped cleanly.
+        let fake_symdef64 = [0u8; 16];
         let archive_bytes = make_synthetic_ar_archive(&[
+            ("__.SYMDEF_64 SORTED", &fake_symdef64),
             ("rng.c.o", &dup_a),
             ("unique.c.o", &unique),
             ("rng.c.o", &dup_b),
+            ("rng.c.o", &partial_distinct),
+            ("math.cpp.o", &cpp_dup_a),
+            ("math.cpp.o", &cpp_dup_b),
         ]);
         let archive_path = dir.join("libMerged.a");
         fs::write(&archive_path, &archive_bytes).unwrap();
 
         let removed = deduplicate_archive_members(&archive_path).unwrap();
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 2);
+        // Verify unique C++ export from partial_distinct survived while exact duplicates were removed.
+        let mut surviving = BTreeSet::new();
+        visit_defined_binary_exports(&archive_path, &mut |sym, _| {
+            surviving.insert(sym.to_string());
+        });
+        assert!(surviving.contains("_rng_next"));
+        assert!(surviving.contains("__ZN6Custom3runEv"));
+        assert!(surviving.contains("__ZN4Math3addEii"));
+        assert!(surviving.contains("_unique_helper"));
         // Running a second time is a no-op (control).
         assert_eq!(deduplicate_archive_members(&archive_path).unwrap(), 0);
 
@@ -11547,5 +11611,12 @@ ld: unresolved entries not found for architecture arm64
         assert!(app_controller_mm.contains("void UnitySetAbsoluteURL(const char* url)"));
         assert!(app_controller_mm.contains("sourceApplication:(NSString*)sourceApplication"));
         assert!(app_controller_mm.contains("annotation:(id)annotation"));
+        // Both openURL delegate entry points route through the private helper to prevent mutual recursion.
+        assert_eq!(
+            app_controller_mm
+                .matches("[self unboundHandleOpenURL:url options:options]")
+                .count(),
+            2
+        );
     }
 }

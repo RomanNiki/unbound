@@ -277,7 +277,7 @@ namespace UnityEngine.Tests
             addBuildFileImpl.Invoke(proj, new object[] { targetGuid, fileGuid, false, null });
             Assert.Contains(fileGuid, proj.WriteToString());
 
-            // Internal project.project.entitlementsFile member reflects target entitlements assignment.
+            // Internal project.project.entitlementsFile stays synchronized with CODE_SIGN_ENTITLEMENTS and ReadFromString.
             var projectProp = typeof(PBXProject).GetProperty("project", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
             Assert.NotNull(projectProp);
             object projData = projectProp.GetValue(proj);
@@ -288,8 +288,24 @@ namespace UnityEngine.Tests
             Assert.NotNull(innerProject);
             var entField = innerProject.GetType().GetField("entitlementsFile", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
             Assert.NotNull(entField);
-            entField.SetValue(innerProject, "App.entitlements");
-            Assert.Equal("App.entitlements", entField.GetValue(innerProject));
+            Assert.Null(entField.GetValue(innerProject));
+
+            // Setting CODE_SIGN_ENTITLEMENTS synchronizes entitlementsFile and survives ReadFromString round-trip.
+            proj.SetBuildProperty(targetGuid, "CODE_SIGN_ENTITLEMENTS", "Unity-iPhone/App.entitlements");
+            Assert.Equal("Unity-iPhone/App.entitlements", entField.GetValue(innerProject));
+            Assert.Equal("Unity-iPhone/App.entitlements", proj.GetEntitlementFilePathForTarget(targetGuid));
+
+            var reloaded = new PBXProject();
+            reloaded.ReadFromString(proj.WriteToString());
+            object reloadedInner = innerProjectProp.GetValue(projectProp.GetValue(reloaded));
+            Assert.Equal("Unity-iPhone/App.entitlements", entField.GetValue(reloadedInner));
+
+            // Fallback: assigning entitlementsFile directly is surfaced by GetEntitlementFilePathForTarget when no config property is set.
+            var fallbackProj = new PBXProject();
+            fallbackProj.ReadFromString(SamplePbxproj);
+            object fallbackInner = innerProjectProp.GetValue(projectProp.GetValue(fallbackProj));
+            entField.SetValue(fallbackInner, "Fallback.entitlements");
+            Assert.Equal("Fallback.entitlements", fallbackProj.GetEntitlementFilePathForTarget(fallbackProj.GetUnityMainTargetGuid()));
         }
     }
 }
