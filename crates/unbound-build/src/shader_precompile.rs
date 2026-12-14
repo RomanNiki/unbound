@@ -150,7 +150,7 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile shader precompilation selection & keyword rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 6;
+const PRECOMPILE_CACHE_VERSION: u32 = 7;
 
 /// Precompiles project, package, and built-in Unity shaders into `output_path` (`shaders.ushader`).
 pub fn precompile_project_shaders(
@@ -477,11 +477,32 @@ fn build_compile_jobs(
         for pipe in pipelines_to_scan {
             lab.select(pipe);
             for pass in &lab.passes {
-                let Some(pass_prog) = pass.program.as_ref() else {
+                if pass.glsl || pass.grab.is_some() || pass.unsupported_surface_pass() {
                     continue;
+                }
+                let raw_light_mode = pass.states.tags.get("LightMode").cloned();
+                let (cg, source, light_mode) = match pass.program.as_ref() {
+                    Some(pass_prog) => {
+                        let lm = if pass_prog.surface {
+                            raw_light_mode.or_else(|| Some("ForwardBase".into()))
+                        } else {
+                            raw_light_mode
+                        };
+                        (pass_prog.cg, pass_prog.code.clone(), lm)
+                    }
+                    None => {
+                        if pass.use_pass.is_some() && pass.states.fixed.stages.is_empty() {
+                            continue;
+                        }
+                        let Ok(generated) =
+                            unbound_shaders::fixed::generate(&pass.states.fixed_function())
+                        else {
+                            continue;
+                        };
+                        (true, generated, raw_light_mode)
+                    }
                 };
-                let key = program_key(pass_prog.cg, &pass_prog.code);
-                let light_mode = pass.states.tags.get("LightMode").cloned();
+                let key = program_key(cg, &source);
                 let candidates =
                     build_candidate_keyword_sets(name, light_mode.as_deref(), &mat_sets, has_urp);
                 let entry =
@@ -492,8 +513,8 @@ fn build_compile_jobs(
                             program_key: key,
                             program: Program {
                                 file: path.clone(),
-                                source: pass_prog.code.clone(),
-                                cg: pass_prog.cg,
+                                source,
+                                cg,
                                 light_mode,
                             },
                             linear,
@@ -1366,5 +1387,80 @@ mod tests {
         assert_ne!(h1.finalize(), h2.finalize());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fixed_function_particle_shader_generates_matching_precompile_job() {
+        let ff_shader = r#"Shader "Mobile/Particles/Alpha Blended" {
+Properties {
+    _MainTex ("Particle Texture", 2D) = "white" {}
+}
+Category {
+    Tags { "Queue"="Transparent" "IgnoreProjector"="True" "RenderType"="Transparent" }
+    Blend SrcAlpha OneMinusSrcAlpha
+    Cull Off Lighting Off ZWrite Off
+    BindChannels {
+        Bind "Color", color
+        Bind "Vertex", vertex
+        Bind "TexCoord", texcoord
+    }
+    SubShader {
+        Pass {
+            SetTexture [_MainTex] {
+                combine texture * primary
+            }
+        }
+    }
+}
+}"#;
+        let grab_only_shader = r#"Shader "Custom/GrabOnly" {
+SubShader {
+    GrabPass { "_GrabTex" }
+}
+}"#;
+        let sources = vec![
+            (
+                "Mobile/Particles/Alpha Blended".to_string(),
+                PathBuf::from("Mobile-Particle-Alpha.shader"),
+                None,
+                ff_shader.to_string(),
+            ),
+            (
+                "Custom/GrabOnly".to_string(),
+                PathBuf::from("GrabOnly.shader"),
+                None,
+                grab_only_shader.to_string(),
+            ),
+        ];
+        let (entries, jobs) = build_compile_jobs(
+            &sources,
+            &BTreeMap::new(),
+            "",
+            GraphicsDevice::Metal,
+            false,
+            false,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            jobs.len(),
+            1,
+            "fixed-function pass must produce a compile job while GrabPass must be skipped"
+        );
+        let job = &jobs[0];
+        assert_eq!(job.shader_name, "Mobile/Particles/Alpha Blended");
+        assert!(job.program.cg);
+
+        // Verify the runtime parser produces the exact same program_key from stripped_shaderlab.
+        let mut parsed = ShaderLab::parse_file_for_rules(
+            &entries[0].stripped_shaderlab,
+            Path::new(&entries[0].virtual_path),
+            GraphicsDevice::Metal.pragma_renderer(),
+            Some(SelectionRules::Unity6000_0),
+        )
+        .expect("stripped fixed-function shader should parse");
+        parsed.select("");
+        let generated = unbound_shaders::fixed::generate(&parsed.passes[0].states.fixed_function())
+            .expect("fixed-function codegen should succeed");
+        assert_eq!(program_key(true, &generated), job.program_key);
     }
 }

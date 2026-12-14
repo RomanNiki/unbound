@@ -298,6 +298,12 @@ fn is_audio_asset_ext(ext: &str) -> bool {
     matches!(ext, "wav" | "mp3" | "ogg" | "aif" | "aiff")
 }
 
+/// Packs audio bytes for any asset in a reachability-pruned build or under `Resources/`, and
+/// caps unpruned fallback scans at 512 KiB so stray unused audio files do not bloat bundles.
+fn should_pack_audio_bytes(has_reachability: bool, is_resource: bool, byte_len: u64) -> bool {
+    has_reachability || is_resource || byte_len <= 512 * 1024
+}
+
 /// Computes the GUID index across `Assets/` and resolved packages using `Project::asset_db()`,
 /// plus the set of asset files reachable from enabled build scenes in `EditorBuildSettings.asset`,
 /// `Resources/` folders (outside `Editor/`/`Tests/`), and `ProjectSettings/`.
@@ -667,8 +673,11 @@ pub fn pack_ios_assets_with_scripted(
             }
         } else if is_audio_asset_ext(&ext) {
             if let Ok(meta) = fs::metadata(path) {
-                if (resource_path.is_some() || meta.len() <= 512 * 1024)
-                    && let Ok(bytes) = fs::read(path)
+                if should_pack_audio_bytes(
+                    walk.reachable.is_some(),
+                    resource_path.is_some(),
+                    meta.len(),
+                ) && let Ok(bytes) = fs::read(path)
                 {
                     let out_file = audio_out.join(format!("{guid}.{ext}"));
                     fs::write(&out_file, bytes)?;
@@ -2305,5 +2314,14 @@ Material:
         let synth_op = synthesize_shadergraph_header("Shader Graphs/Wall", opaque);
         assert!(!synth_op.contains("Transparent"));
         assert!(!synth_op.contains("ZWrite Off"));
+    }
+
+    #[test]
+    fn reachable_audio_assets_exceeding_fallback_size_cap_are_packed() {
+        let large_wav = 921_644; // > 512 KiB
+        assert!(should_pack_audio_bytes(true, false, large_wav));
+        assert!(should_pack_audio_bytes(false, true, large_wav));
+        assert!(should_pack_audio_bytes(false, false, 512 * 1024));
+        assert!(!should_pack_audio_bytes(false, false, large_wav));
     }
 }
